@@ -188,7 +188,7 @@ fn a_blocking_opening_hears_a_queued_refusal_or_waits_out_silence() {
             far.write_all(REFUSAL).unwrap();
         }
         watched(patience() + LAST_ANSWER_TIME, move || {
-            let handshake = ClientHandshake::try_new().unwrap();
+            let handshake = ClientHandshake::template();
             let start = Instant::now();
             let error = blocking::connect_with(near, "a.example", "/", &handshake).unwrap_err();
             if answers {
@@ -223,7 +223,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
         });
         let clock = HandClock::new();
         let dialer = Dialer::new().with_clock(clock.handle());
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
         let mut near = ws.into_inner();
         let mut far = peer.join().unwrap();
@@ -237,7 +237,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
             far.write_all(REFUSAL).unwrap();
             far
         });
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         let error = blocking::connect_until(near, "a.example", "/", &handshake, Deadline::NEVER)
             .unwrap_err();
         assert!(

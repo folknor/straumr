@@ -91,7 +91,7 @@ where
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let (client, server) = tokio::io::duplex(1024);
 /// let policy = AcceptPolicy::new().with_protocols(&["jmap"])?;
-/// let offer = ClientHandshake::try_new()?
+/// let offer = ClientHandshake::template()
 ///     .with_protocols(&["jmap"])?
 ///     .with_header("authorization", b"Bearer t")?;
 /// let (accepted, connected) = tokio::join!(
@@ -199,13 +199,13 @@ pub async fn connect<S>(stream: S, host: &str, path: &str) -> Result<WebSocket<S
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let handshake = ClientHandshake::try_new()?;
+    let handshake = ClientHandshake::template();
     Ok(connect_with(stream, host, path, &handshake).await?.0)
 }
 
-/// As [`connect`] with a prepared [`ClientHandshake`] (subprotocols, `Origin`,
+/// As [`connect`] with reusable [`crate::ClientOptions`] (subprotocols, `Origin`,
 /// extra headers, limits, keepalive); also returns the selected subprotocol.
-/// Make a new handshake for each connection: its nonce is for one.
+/// Each connection draws a fresh nonce from the configured source.
 ///
 /// # Errors
 ///
@@ -218,7 +218,7 @@ pub async fn connect_with<S>(
     stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
 ) -> Result<(WebSocket<S>, Option<String>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -230,7 +230,7 @@ async fn connect_on<S>(
     mut stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Option<String>), Error>
 where
@@ -257,7 +257,7 @@ pub async fn connect_until<S>(
     stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Option<String>), Error>
 where

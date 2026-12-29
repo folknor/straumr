@@ -180,16 +180,15 @@ impl Plan {
         Ok(field("sec-websocket-key").unwrap_or_default())
     }
 
-    fn client(offers: &[&str], nonce: Nonce) -> Result<ClientHandshake, Failure> {
+    fn client(offers: &[&str], nonce: Nonce) -> Result<straumr_ws::ClientOptions, Failure> {
         let handshake = match nonce {
-            Nonce::System => ClientHandshake::try_new(),
-            Nonce::Fixed => ClientHandshake::try_with_entropy(&*entropy_source(|bytes| {
+            Nonce::System => ClientHandshake::template(),
+            Nonce::Fixed => ClientHandshake::template().with_entropy(entropy_source(|bytes| {
                 bytes.fill(7);
                 Ok(())
             })),
         };
         handshake
-            .map_err(|e| e.to_string())?
             .with_origin(ORIGIN)
             .and_then(|handshake| handshake.with_protocols(offers))
             .and_then(|handshake| {
@@ -236,8 +235,7 @@ impl Memory {
         let (input, at) = if plan.side == Side::Server {
             (plan.request(), 0)
         } else {
-            let offers = plan.offered();
-            let handshake = Plan::client(&strs(&offers), Nonce::Fixed)?;
+            let handshake = ClientHandshake::with_nonce([7; 16]);
             let key = handshake.key();
             let input = plan.response(accept_key(key.as_bytes()).as_str());
             let at = input.len();

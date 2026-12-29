@@ -42,7 +42,7 @@ fn test_invalid_requests_dial_nothing() {
     let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
 
-    let plain = ClientHandshake::try_new().unwrap();
+    let plain = ClientHandshake::template();
     for name in [
         "Proxy-Authorization",
         "Keep-Alive",

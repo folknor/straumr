@@ -103,7 +103,7 @@ mod polled {
         }
     }
 
-    pub(super) fn connect(stream: Broken<'_>, handshake: &ClientHandshake) -> Error {
+    pub(super) fn connect(stream: Broken<'_>, handshake: &straumr_ws::ClientOptions) -> Error {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -185,7 +185,7 @@ mod polled {
             Some(&TlsError::CertificateRequired)
         );
         cut.store(BROKEN, Ordering::Relaxed);
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         let near = near.unwrap();
         let error = straumr_ws::tokio::connect_with(near, "localhost", "/", &handshake).await;
         let error = io_error(error.unwrap_err());
@@ -201,7 +201,15 @@ mod polled {
 /// What the driver reports that is polled, and how often it read. A blocking one is looked at
 /// here as well: over a stream that keeps to no time it reads nothing.
 fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Error, usize)> {
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake =
+        ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+            if bytes.len() == 16 {
+                bytes.copy_from_slice(b"the sample nonce");
+            } else {
+                bytes.fill(7);
+            }
+            Ok(())
+        }));
     #[cfg_attr(not(feature = "tokio"), expect(unused_mut))]
     let mut told = Vec::new();
     for flush in [false, true] {
@@ -410,7 +418,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
         broken(&mut far);
         let read = near.read(&mut [0]).unwrap_err();
         assert_eq!(TlsError::of(&read), Some(&expected));
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         let error = blocking::connect_over(
             near,
             "localhost",

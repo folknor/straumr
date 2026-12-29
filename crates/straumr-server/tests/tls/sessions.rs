@@ -3,7 +3,7 @@ use straumr_test_support::read_head;
 
 /// The socket is a peer of the tests, which has timeouts of its own.
 fn websocket<S: Read + Write>(stream: S, path: &str) -> straumr_ws::blocking::WebSocket<S> {
-    let handshake = straumr_ws::ClientHandshake::try_new().unwrap();
+    let handshake = straumr_ws::ClientHandshake::template();
     let end = straumr_ws::Deadline::NEVER;
     straumr_ws::blocking::connect_over(stream, "localhost", path, &handshake, end)
         .unwrap()

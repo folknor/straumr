@@ -103,7 +103,7 @@ fn exercise() {
         }
 
         let url = format!("ws://{NOBODY}/");
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         let connector = Arc::new(HttpConnector::new(proxied()));
         for dialer in [Dialer::new(), Dialer::new().with_connector(connector)] {
             let errors = [

@@ -48,7 +48,7 @@ use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way
 /// ```
 pub fn dial(
     url: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     dialer: &Dialer,
 ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
     let opened = dialer.open_blocking(url, handshake)?;

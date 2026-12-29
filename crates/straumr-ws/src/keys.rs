@@ -18,7 +18,8 @@ use straumr_crypto::{
 use crate::{WsError, tuning::OS_BATCH};
 
 pub(crate) type Nonce = [u8; 16];
-pub(crate) type EncodedNonce = [u8; size_of::<Nonce>().div_ceil(3) * 4];
+#[derive(PartialEq, Eq)]
+pub(crate) struct EncodedNonce([u8; size_of::<Nonce>().div_ceil(3) * 4]);
 type Mask = [u8; 4];
 const WIDTH: usize = size_of::<Mask>();
 const _: () = assert!(OS_BATCH > 0 && OS_BATCH.is_multiple_of(WIDTH));
@@ -98,10 +99,19 @@ pub fn accept_key(key: &[u8]) -> AcceptKey {
     AcceptKey(base64::encode_array(&digest))
 }
 
-/// Whether this is the Base64 of 16 bytes, in the one form there is of it.
-pub(crate) fn is_opening_key(key: &[u8]) -> bool {
-    let mut bytes = 0_usize;
-    base64::decode(key.iter().copied(), |_| bytes += 1).is_ok() && bytes == size_of::<Nonce>()
+impl EncodedNonce {
+    pub(crate) fn new(nonce: Nonce) -> Self {
+        Self(base64::encode_array(&nonce))
+    }
+    pub(crate) fn parse(key: &[u8]) -> Option<Self> {
+        let encoded = Self(key.try_into().ok()?);
+        let mut bytes = 0_usize;
+        base64::decode(key.iter().copied(), |_| bytes += 1).ok()?;
+        (bytes == size_of::<Nonce>()).then_some(encoded)
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {

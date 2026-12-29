@@ -14,7 +14,7 @@ use straumr_time::{
 };
 
 use crate::{
-    AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error,
+    AcceptPolicy, Accepted, Acceptor, ClientOpening, ClientOptions, Connection, Error,
     RequestRefusal,
     error::{is_timeout, said_by_peer},
 };
@@ -287,9 +287,18 @@ pub(crate) async fn connect(
     io: &mut impl OpeningIo,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &ClientOptions,
 ) -> Result<(Connection, Option<String>), Error> {
-    drive_client(io, ClientOpening::new(handshake.clone(), host, path)?).await
+    drive_client(
+        io,
+        ClientOpening::with_entropy(
+            handshake,
+            host,
+            path,
+            std::sync::Arc::new(straumr_crypto::rng::OsRng),
+        )?,
+    )
+    .await
 }
 
 /// Sends the request and reads the answer.

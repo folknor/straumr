@@ -62,8 +62,7 @@ impl<E> Default for HeadReader<E> {
 }
 
 impl<E> HeadReader<E> {
-    /// A reader at the start of a head. The first call to [`HeadReader::server`]
-    /// or [`HeadReader::client`] determines the reader's error type.
+    /// A reader at the start of a head. For a client, use [`crate::ClientHandshake::reader`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()

@@ -39,7 +39,7 @@ use std::task::ready;
 /// ```
 pub async fn dial(
     url: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     dialer: &Dialer,
 ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
     let opened = dialer.open(url, handshake).await?;

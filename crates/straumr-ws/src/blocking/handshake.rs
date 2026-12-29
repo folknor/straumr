@@ -199,7 +199,7 @@ pub fn accept<S: Punctual>(stream: S) -> Result<WebSocket<S>, Error> {
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// # let addr = listener.local_addr()?;
 /// # let client = std::thread::spawn(move || {
-/// #     let hs = ClientHandshake::try_new().unwrap().with_origin("https://app.example").unwrap();
+/// #     let hs = ClientHandshake::template().with_origin("https://app.example").unwrap();
 /// #     let stream = TimedSocket::new(std::net::TcpStream::connect(addr).unwrap()).unwrap();
 /// #     blocking::connect_with(stream, &addr.to_string(), "/chat", &hs).unwrap();
 /// # });
@@ -343,13 +343,13 @@ where
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn connect<S: Punctual>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error> {
-    let handshake = ClientHandshake::try_new()?;
+    let handshake = ClientHandshake::template();
     connect_with(stream, host, path, &handshake).map(|(ws, _)| ws)
 }
 
-/// As [`connect`] with a prepared [`ClientHandshake`] (subprotocols,
+/// As [`connect`] with reusable [`crate::ClientOptions`] (subprotocols,
 /// `Origin`, extra headers, limits, keepalive); also returns the selected
-/// subprotocol. Make a new handshake for each connection: its nonce is for one.
+/// subprotocol. Each connection draws a fresh nonce from the configured source.
 ///
 /// # Errors
 ///
@@ -368,7 +368,7 @@ pub fn connect<S: Punctual>(stream: S, host: &str, path: &str) -> Result<WebSock
 /// #     let policy = AcceptPolicy::new().with_protocols(&["rpc.v2"]).unwrap();
 /// #     blocking::accept_with(TimedSocket::new(listener.accept().unwrap().0).unwrap(), &policy).unwrap();
 /// # });
-/// let hs = ClientHandshake::try_new()?.with_protocols(&["rpc.v2"])?.with_header("authorization", b"Bearer t")?;
+/// let hs = ClientHandshake::template().with_protocols(&["rpc.v2"])?.with_header("authorization", b"Bearer t")?;
 /// let stream = TimedSocket::new(TcpStream::connect(&addr)?)?;
 /// let (ws, protocol) = blocking::connect_with(stream, &addr, "/rpc", &hs)?;
 /// assert_eq!(protocol.as_deref(), Some("rpc.v2"));
@@ -380,7 +380,7 @@ pub fn connect_with<S: Punctual>(
     stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
     connect_by(
         stream,
@@ -406,7 +406,7 @@ pub fn connect_until<S: Punctual>(
     stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     deadline: Deadline,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
     connect_by(
@@ -449,7 +449,7 @@ pub fn connect_until<S: Punctual>(
 /// stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 /// stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 /// let deadline = Deadline::after(Instant::now(), Duration::from_secs(10));
-/// let hs = ClientHandshake::try_new()?;
+/// let hs = ClientHandshake::template();
 /// let (ws, _) = blocking::connect_over(stream, &addr, "/", &hs, deadline)?;
 /// # drop(ws);
 /// # server.join().unwrap();
@@ -459,7 +459,7 @@ pub fn connect_over<S: Read + Write>(
     stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     deadline: Deadline,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
     connect_by(stream, host, path, handshake, deadline, Mode::BestEffort)
@@ -469,7 +469,7 @@ fn connect_by<S: Read + Write>(
     mut stream: S,
     host: &str,
     path: &str,
-    handshake: &ClientHandshake,
+    handshake: &crate::ClientOptions,
     end: Deadline,
     mode: Mode<S>,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
@@ -523,7 +523,7 @@ mod tests {
         use io::ErrorKind::{BrokenPipe, ConnectionReset, Other, TimedOut, WouldBlock};
         const REFUSAL: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 Not now\r\n\r\n";
         const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-        let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+        let handshake = sample_options();
         for kind in [BrokenPipe, ConnectionReset, Other, TimedOut, WouldBlock] {
             for (flush, bounded) in [(false, true), (true, true), (false, false)] {
                 for reply in [REFUSAL, SWITCH, &REFUSAL[..40], b""] {
@@ -572,7 +572,7 @@ mod tests {
     fn an_answer_that_comes_too_late_after_a_failed_write_is_none() {
         const REFUSAL: &[u8] = b"HTTP/1.1 503 Not now\r\n\r\n";
         const SHORT: Duration = Duration::from_millis(50);
-        let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+        let handshake = sample_options();
         for (whole, slow) in [
             (SHORT, SHORT * 2),
             (Duration::MAX, straumr_time::LAST_ANSWER_TIME + SHORT),
@@ -643,5 +643,15 @@ mod tests {
         );
         assert!(error.unwrap_err().is_timeout());
         assert!(Instant::now() >= soon);
+    }
+    fn sample_options() -> crate::ClientOptions {
+        ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+            if bytes.len() == 16 {
+                bytes.copy_from_slice(b"the sample nonce");
+            } else {
+                bytes.fill(7);
+            }
+            Ok(())
+        }))
     }
 }

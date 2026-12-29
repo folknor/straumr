@@ -86,7 +86,7 @@ fn test_freed_buffers_hold_no_message_bytes() {
             let handshake = ClientHandshake::with_nonce([0; 16])
                 .with_header("authorization", small.as_bytes())
                 .unwrap();
-            let opening = ClientOpening::new(handshake.clone(), "example.org", &target).unwrap();
+            let opening = ClientOpening::new(handshake, "example.org", &target).unwrap();
             let (parsed, _) = ServerHandshake::from_head(opening.request())
                 .unwrap()
                 .unwrap();

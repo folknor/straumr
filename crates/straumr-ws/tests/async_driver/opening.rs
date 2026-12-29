@@ -20,8 +20,7 @@ async fn test_async_tcp_echo_and_close_both_roles() {
         ws.finish().await.unwrap();
         (request.target().to_owned(), control)
     });
-    let offer = ClientHandshake::try_new()
-        .unwrap()
+    let offer = ClientHandshake::template()
         .with_protocols(&["jmap"])
         .unwrap()
         .with_header("authorization", b"Bearer t")
@@ -67,8 +66,7 @@ async fn test_async_tcp_echo_and_close_both_roles() {
 #[tokio::test]
 async fn test_async_refusals_reach_both_ends() {
     let (a, b) = duplex(4096);
-    let hs = ClientHandshake::try_new()
-        .unwrap()
+    let hs = ClientHandshake::template()
         .with_origin("https://evil.example")
         .unwrap();
     let (s, c) = join_woken!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
@@ -125,7 +123,15 @@ async fn test_async_handshake_bytewise() {
 #[tokio::test]
 async fn test_async_client_limits_hold_from_the_first_byte() {
     let (mut peer, stream) = duplex(4096);
-    let hs = ClientHandshake::with_nonce(*b"the sample nonce")
+    let hs = ClientHandshake::template()
+        .with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+            if bytes.len() == 16 {
+                bytes.copy_from_slice(b"the sample nonce");
+            } else {
+                bytes.fill(7);
+            }
+            Ok(())
+        }))
         .with_limits(Limits::new().with_max_message(200));
     let answer = async {
         let mut head = [0; 1024];

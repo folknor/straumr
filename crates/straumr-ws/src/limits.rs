@@ -3,7 +3,7 @@
 use crate::frame::MAX_CONTROL_PAYLOAD;
 
 /// A rejected byte budget and its inclusive bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InvalidLimit {
     /// Which budget.
     pub budget: Budget,
@@ -28,7 +28,7 @@ impl core::fmt::Display for InvalidLimit {
 impl std::error::Error for InvalidLimit where Self: Send + Sync + 'static {}
 
 /// A byte budget that has bounds. It is written as the name of its getter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Budget {
     /// [`Limits::max_frame`].

@@ -6,12 +6,34 @@ use std::sync::Arc;
 use straumr_crypto::{Zeroizing, rng::EntropySource};
 use straumr_http_core::{Method, Parsed};
 
-impl HeadReader<ResponseRejected> {
+/// Incremental verifier bound to one challenge and response budget.
+#[derive(Debug)]
+pub struct ResponseReader<'a> {
+    handshake: &'a ClientHandshake,
+    reader: HeadReader<ResponseRejected>,
+}
+
+impl ClientHandshake {
+    /// Begin scanning the response to this challenge.
+    #[must_use]
+    pub fn reader(&self) -> ResponseReader<'_> {
+        ResponseReader {
+            handshake: self,
+            reader: HeadReader::new(),
+        }
+    }
+}
+
+impl<'c> ResponseReader<'c> {
+    /// Restart scanning with the same challenge and budget.
+    pub fn reset(&mut self) {
+        self.reader.reset();
+    }
+
     /// Reads a server's response head from `bytes` (the same buffer as on
     /// the previous call, grown at the end) and verifies it against
     /// `handshake`: `Ok(None)` until the head is complete, then what was
-    /// verified and the total length including informational responses. Pass the same
-    /// handshake each time. Its
+    /// verified and the total length including informational responses. Its
     /// [`max_response_head`](ClientHandshake::max_response_head) is the budget.
     ///
     /// # Errors
@@ -23,26 +45,28 @@ impl HeadReader<ResponseRejected> {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{ClientHandshake, HeadReader};
+    /// use straumr_ws::ClientHandshake;
     ///
     /// let client = ClientHandshake::with_nonce(*b"the sample nonce");
     /// let response = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
     ///     Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-    /// let mut reader = HeadReader::new();
-    /// assert_eq!(reader.client(&client, &response[..20])?, None);
-    /// let (answer, len) = reader.client(&client, response)?.expect("complete");
+    /// let mut reader = client.reader();
+    /// assert_eq!(reader.read(&response[..20])?, None);
+    /// let (answer, len) = reader.read(response)?.expect("complete");
     /// let straumr_ws::OpeningResponse::Opened { protocol } = answer else { panic!("refused") };
     /// assert_eq!((protocol, len), (None, response.len()));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn client<'c>(
+    pub fn read(
         &mut self,
-        handshake: &'c ClientHandshake,
         bytes: &[u8],
     ) -> Result<Option<(OpeningResponse<'c>, usize)>, HeadReadError<ResponseRejected>> {
-        self.read(bytes.len(), |reader| reader.read_client(handshake, bytes))
+        self.reader.read(bytes.len(), |reader| {
+            reader.read_client(self.handshake, bytes)
+        })
     }
-
+}
+impl HeadReader<ResponseRejected> {
     pub(crate) fn read_client<'c>(
         &mut self,
         handshake: &'c ClientHandshake,
@@ -52,7 +76,6 @@ impl HeadReader<ResponseRejected> {
             // The public reader checks length before scanning. Drivers
             // own the buffer and only append between calls.
             let remaining = &bytes[self.interim..];
-            // Another handshake may allow less than this has read. Nothing left is refused.
             let budget = handshake.max_response_head().saturating_sub(self.interim);
             let Parsed::Complete { head, len } = self
                 .scan
@@ -119,11 +142,11 @@ impl core::fmt::Debug for Opened<'_> {
 }
 
 impl ClientOpening {
-    /// Prepare the request with the supplied handshake nonce and OS masking keys.
+    /// Prepare the request with the supplied handshake nonce and its mask source.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Config`] for an invalid request or missing nonce
+    /// Returns [`Error::Config`] for an invalid request
     /// and [`Error::Protocol`] if masking entropy is unavailable.
     pub fn new(handshake: ClientHandshake, authority: &str, target: &str) -> Result<Self, Error> {
         Self::prepare(handshake, authority, target, ClientHandshake::connection)
@@ -136,7 +159,7 @@ impl ClientOpening {
     ///
     /// As [`Self::new`], including failure to draw a nonce.
     pub fn with_entropy(
-        template: &ClientHandshake,
+        template: &crate::ClientOptions,
         authority: &str,
         target: &str,
         source: Arc<dyn EntropySource>,
@@ -146,16 +169,15 @@ impl ClientOpening {
 
     /// For the connection with this number.
     pub(crate) fn numbered(
-        template: &ClientHandshake,
+        template: &crate::ClientOptions,
         authority: &str,
         target: &str,
         source: Arc<dyn EntropySource>,
         id: crate::conn::Id,
     ) -> Result<Self, Error> {
-        let handshake = template.renewed(&*source)?;
-        Self::prepare(handshake, authority, target, |h| {
-            h.numbered_connection(source, id)
-        })
+        template.request_size(authority, target)?;
+        let handshake = template.renewed(source)?;
+        Self::prepare(handshake, authority, target, |h| h.numbered_connection(id))
     }
 
     fn prepare(

@@ -232,7 +232,7 @@ async fn tls_goes_on() {
 async fn websockets_go_on() {
     let clock = HandClock::new();
     let within = Cutoff::after(clock.handle(), SECOND);
-    let handshake = ClientHandshake::try_new().unwrap();
+    let handshake = ClientHandshake::template();
     let policy = AcceptPolicy::new();
 
     let (near, _far) = tokio::io::duplex(1024);
@@ -246,7 +246,7 @@ async fn websockets_go_on() {
 
     let (near, far) = tokio::io::duplex(1024);
     let ((near, calls), (far, _)) = (Cut::new(near), Cut::new(far));
-    let handshake = ClientHandshake::try_new().unwrap();
+    let handshake = ClientHandshake::template();
     let (near, far) = straumr_test_support::join_woken!(
         ws::connect_until(near, "a.test", "/", &handshake, &within),
         ws::accept_until(far, &policy, &within)

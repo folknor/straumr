@@ -43,7 +43,7 @@ fn client_head(data: &[u8], marks: &mut Marks) {
         .with_protocols(&["chat", "v2"])
         .unwrap();
     let one_shot = client.verify_head(data).map_err(HeadReadError::Rejected);
-    assert_eq!(one_shot, HeadReader::new().client(&client, data));
+    assert_eq!(one_shot, client.reader().read(data));
     if let Ok(Some((straumr_ws::OpeningResponse::Opened { protocol }, len))) = one_shot {
         assert!(protocol.is_none_or(|p| p == "chat" || p == "v2"));
         let start = data[..len - 4]

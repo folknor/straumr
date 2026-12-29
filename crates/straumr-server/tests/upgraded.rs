@@ -105,7 +105,7 @@ impl Sessions {
     fn connect(&self) -> WebSocket<Box<dyn support::Stream>> {
         let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         let end = Deadline::NEVER;
         blocking::connect_over(stream, "localhost", "/ws", &handshake, end)
             .unwrap()

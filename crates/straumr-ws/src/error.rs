@@ -472,8 +472,6 @@ pub enum ResponseRejected {
     UnexpectedExtension,
     /// Invalid, repeated, or unoffered subprotocol.
     InvalidProtocol,
-    /// The handshake has no opening nonce.
-    MissingNonce,
 }
 
 impl fmt::Display for ResponseRejected {
@@ -491,7 +489,6 @@ impl fmt::Display for ResponseRejected {
                 f.write_str("server accepted an extension that was not offered")
             }
             Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
-            Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
         }
     }
 }
@@ -503,6 +500,8 @@ impl core::error::Error for ResponseRejected where Self: Send + Sync + 'static {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConfigError {
+    /// Request budget outside the supported interval.
+    Limit(crate::InvalidLimit),
     /// Invalid request host, empty Host allowlist or invalid entry.
     InvalidHost,
     /// Invalid Origin header or origin allowlist entry.
@@ -528,13 +527,12 @@ pub enum ConfigError {
     InvalidProtocol,
     /// An extra handshake header has a reserved name or invalid syntax.
     InvalidExtraHeader,
-    /// The handshake has no opening nonce.
-    MissingNonce,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Limit(limit) => limit.fmt(f),
             Self::RequestTooLarge { bytes, limit } => {
                 write!(f, "opening request of {bytes} bytes exceeds {limit}")
             }
@@ -546,7 +544,6 @@ impl fmt::Display for ConfigError {
             Self::InvalidTarget => f.write_str("invalid request target"),
             Self::InvalidProtocol => f.write_str("invalid configured subprotocol list"),
             Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
-            Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
         }
     }
 }
@@ -843,7 +840,6 @@ pub(crate) fn unverified(why: &ResponseRejected) -> &'static str {
     match why {
         ResponseRejected::HeadTooLarge => TOO_LARGE,
         ResponseRejected::HttpHead(error) if crate::head::exceeds_budget(*error) => TOO_LARGE,
-        ResponseRejected::MissingNonce => "the server's answer cannot be checked",
         _ => "the server's answer breaks the rules",
     }
 }
@@ -962,7 +958,6 @@ mod tests {
             Error::from(RequestRefusal::NotGet),
             Error::from(ResponseRejected::AcceptMismatch),
             Error::from(ResponseRejected::HeadTooLarge),
-            Error::from(ResponseRejected::MissingNonce),
             Error::from(ConfigError::InvalidHost),
         ] {
             let source = std::error::Error::source(&error).unwrap().to_string();
@@ -983,7 +978,6 @@ mod tests {
         let broken = says(ResponseRejected::HttpHead(PeerError::InvalidStatus));
         assert_eq!(broken, says(ResponseRejected::AcceptMismatch));
         assert_ne!(broken, TOO_LARGE);
-        assert_ne!(broken, says(ResponseRejected::MissingNonce));
     }
 
     #[test]

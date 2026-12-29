@@ -94,6 +94,15 @@ fn keepalive() -> Keepalive {
     Keepalive::new().with_idle_timeout(ms(30_000))
 }
 
+fn options() -> straumr_ws::ClientOptions {
+    ClientHandshake::template()
+        .with_keepalive(keepalive())
+        .with_entropy(straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
+            bytes.fill(0);
+            Ok(())
+        }))
+}
+
 fn handshake() -> ClientHandshake {
     ClientHandshake::with_nonce([0; 16]).with_keepalive(keepalive())
 }
@@ -543,11 +552,11 @@ fn openings(data: &[u8], marks: &mut Marks) {
             if mode == Mode::Over {
                 let stream = Blocking(line.clone());
                 let end = Deadline::NEVER;
-                let over = blocking::connect_over(stream, HOST, "/", &handshake(), end);
+                let over = blocking::connect_over(stream, HOST, "/", &options(), end);
                 return done(&line, opened(over).map(|(ws, _)| ws)).await;
             }
             let dialer = drivers::dialer(line.clone(), false, shared()).with_timeout(ms(deadline));
-            let dial = dialled(blocking::dial(drivers::URL, &handshake(), &dialer));
+            let dial = dialled(blocking::dial(drivers::URL, &options(), &dialer));
             let socket = dial.map(|(mut ws, _)| {
                 ws.get_mut().set_write_timeout(Some(ms(10_000)));
                 ws
@@ -559,8 +568,7 @@ fn openings(data: &[u8], marks: &mut Marks) {
                 match mode {
                     Mode::Connect => {
                         let stream = line.clone();
-                        let work =
-                            ws::connect_until(stream, HOST, "/", &handshake(), &cutoff).await;
+                        let work = ws::connect_until(stream, HOST, "/", &options(), &cutoff).await;
                         done(&line, opened(work).map(|(ws, _)| ws)).await
                     }
                     Mode::Accept => {
@@ -571,7 +579,7 @@ fn openings(data: &[u8], marks: &mut Marks) {
                         let clock: Arc<dyn Clock> = shared();
                         let dialer = drivers::dialer(line.clone(), false, clock);
                         let dialer = dialer.with_timeout(ms(deadline));
-                        let work = ws::dial(drivers::URL, &handshake(), &dialer).await;
+                        let work = ws::dial(drivers::URL, &options(), &dialer).await;
                         done(&line, dialled(work).map(|(ws, _)| ws)).await
                     }
                 }

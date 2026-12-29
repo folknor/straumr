@@ -18,7 +18,7 @@ fn entropy_failure_is_reported_at_construction() {
     let cause = RngError::Os(42);
     let fail = entropy_source(move |_| Err(cause));
     assert!(matches!(
-        ClientHandshake::try_with_entropy(&*fail),
+        ClientHandshake::try_with_entropy(fail.clone()),
         Err(WsError::RandomUnavailable(error)) if error == cause
     ));
     assert!(matches!(
@@ -43,7 +43,9 @@ fn configured_protocol_lists_match_wire_constraints() {
         .collect();
     let tokens: Vec<_> = names.iter().map(String::as_str).collect();
     let client = ClientHandshake::with_nonce([0; 16]);
-    let full = client.clone().with_protocols(&tokens[1..]).unwrap();
+    let full = ClientHandshake::with_nonce([0; 16])
+        .with_protocols(&tokens[1..])
+        .unwrap();
     let mut wire = Vec::new();
     full.write_request("a", "/", &mut wire).unwrap();
     let (parsed, _) = ServerHandshake::from_head(&wire).unwrap().unwrap();
@@ -58,7 +60,9 @@ fn configured_protocol_lists_match_wire_constraints() {
 #[test]
 fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
     let plain = ClientHandshake::with_nonce([0; 16]);
-    let raised = plain.clone().try_with_max_request_head(20_000).unwrap();
+    let raised = ClientHandshake::with_nonce([0; 16])
+        .try_with_max_request_head(20_000)
+        .unwrap();
     for (client, most) in [
         (plain, ClientHandshake::DEFAULT_MAX_REQUEST_HEAD),
         (raised, 20_000),
@@ -125,7 +129,7 @@ fn the_request_budget_can_be_set() {
             .unwrap_err();
         assert_eq!(
             client.clone().try_with_max_request_head(bytes),
-            Err(request)
+            Err(ConfigError::Limit(request))
         );
         let response = client
             .clone()
@@ -403,7 +407,7 @@ fn test_client_handshake_raw_heads_round_trip() {
         bytes.copy_from_slice(b"the sample nonce");
         Ok(())
     });
-    let client = ClientHandshake::try_with_entropy(&*source)
+    let client = ClientHandshake::try_with_entropy(source)
         .unwrap()
         .with_protocols(&["chat", "superchat"])
         .unwrap()
@@ -476,7 +480,7 @@ fn test_client_verify_head_bad_responses_refused() {
         "https://a\t",
     ] {
         assert_eq!(
-            client.clone().with_origin(bad),
+            ClientHandshake::with_nonce([1; 16]).with_origin(bad),
             Err(ConfigError::InvalidOrigin)
         );
     }
@@ -704,7 +708,7 @@ fn protocol_contract_unique_nonempty_offers() {
     }
     let client = ClientHandshake::with_nonce([3; 16]);
     assert_eq!(
-        client.clone().with_protocols(&["a", "b", "a"]),
+        ClientHandshake::with_nonce([3; 16]).with_protocols(&["a", "b", "a"]),
         Err(ConfigError::InvalidProtocol)
     );
     let mut wire = Vec::new();
@@ -914,38 +918,17 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
 }
 
 #[test]
-fn template_has_no_nonce_for_writing_or_verification() {
-    let client = ClientHandshake::template();
-    let mut out = Vec::new();
-    assert_eq!(
-        client.write_request("host", "/", &mut out),
-        Err(ConfigError::MissingNonce)
-    );
-    assert!(out.is_empty());
-    assert_eq!(
-        client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, []),
-        Err(ResponseRejected::MissingNonce)
-    );
-}
-
-#[test]
 fn shrinking_after_an_interim_response_is_a_sticky_reader_error() {
-    use straumr_ws::{HeadReadError, HeadReader};
+    use straumr_ws::HeadReadError;
 
     let client = ClientHandshake::with_nonce([1; 16]);
-    let mut reader = HeadReader::new();
+    let mut reader = client.reader();
     let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 ";
-    assert_eq!(reader.client(&client, bytes), Ok(None));
-    assert_eq!(
-        reader.client(&client, &[]),
-        Err(HeadReadError::BufferShrank)
-    );
-    assert_eq!(
-        reader.client(&client, bytes),
-        Err(HeadReadError::BufferShrank)
-    );
+    assert_eq!(reader.read(bytes), Ok(None));
+    assert_eq!(reader.read(&[]), Err(HeadReadError::BufferShrank));
+    assert_eq!(reader.read(bytes), Err(HeadReadError::BufferShrank));
     reader.reset();
-    assert_eq!(reader.client(&client, bytes), Ok(None));
+    assert_eq!(reader.read(bytes), Ok(None));
 }
 
 #[test]
@@ -1131,13 +1114,15 @@ fn test_client_upgrade_must_be_websocket_alone() {
 
 #[test]
 fn test_driver_opening_debug_omits_wire_values() {
-    let client = ClientHandshake::with_nonce(*b"the sample nonce")
-        .with_origin("https://private.example")
-        .unwrap()
-        .with_protocols(&["token42"])
-        .unwrap();
-    let mut opening =
-        straumr_ws::ClientOpening::new(client.clone(), "private.example", "/").unwrap();
+    let prepared = || {
+        ClientHandshake::with_nonce(*b"the sample nonce")
+            .with_origin("https://private.example")
+            .unwrap()
+            .with_protocols(&["token42"])
+            .unwrap()
+    };
+    let client = prepared();
+    let mut opening = straumr_ws::ClientOpening::new(prepared(), "private.example", "/").unwrap();
     let policy = AcceptPolicy::new().with_protocols(&["token42"]).unwrap();
     let accepted = straumr_ws::Acceptor::with_policy(policy.clone())
         .accept(opening.request())

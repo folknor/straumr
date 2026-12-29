@@ -39,8 +39,7 @@ fn test_blocking_echo_round_trip_and_close() {
         seen
     });
     let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
-    let hs = ClientHandshake::try_new()
-        .unwrap()
+    let hs = ClientHandshake::template()
         .with_origin(&format!("http://{addr}"))
         .unwrap();
     let (mut ws, protocol) = blocking::connect_with(stream, &addr, "/echo", &hs).unwrap();
@@ -82,8 +81,7 @@ fn test_blocking_foreign_origin_refused_403() {
         blocking::accept(TimedSocket::new(stream).unwrap()).map(|_| ())
     });
     let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
-    let hs = ClientHandshake::try_new()
-        .unwrap()
+    let hs = ClientHandshake::template()
         .with_origin("https://evil.example")
         .unwrap();
     let e = blocking::connect_with(stream, &addr, "/", &hs).unwrap_err();
@@ -113,8 +111,7 @@ fn test_blocking_policy_selects_protocol() {
         request.target().to_string()
     });
     let stream = TimedSocket::new(TcpStream::connect(&addr).unwrap()).unwrap();
-    let hs = ClientHandshake::try_new()
-        .unwrap()
+    let hs = ClientHandshake::template()
         .with_protocols(&["rpc.v1", "rpc.v2"])
         .unwrap()
         .with_header("authorization", b"Bearer t")

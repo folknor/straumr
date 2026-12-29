@@ -144,7 +144,7 @@ fn every_blocking_handshake_gets_its_timeout() {
     let error = under_signals(move || {
         let mut socket = TimedSocket::new(socket).unwrap();
         socket.set_read_timeout(None);
-        let handshake = ClientHandshake::try_new().unwrap();
+        let handshake = ClientHandshake::template();
         blocking::connect_until(
             socket,
             "localhost",
@@ -469,7 +469,7 @@ fn an_opening_over_tls_gets_its_deadline() {
         tls.get_mut().set_read_timeout(own);
         let (error, took) = under_signals(move || {
             let begun = Instant::now();
-            let handshake = ClientHandshake::try_new().unwrap();
+            let handshake = ClientHandshake::template();
             let opened = blocking::connect_until(
                 tls,
                 "localhost",

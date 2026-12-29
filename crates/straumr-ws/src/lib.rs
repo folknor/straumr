@@ -28,7 +28,7 @@
 //!
 //! let url = WsUrl::parse("ws://127.0.0.1:9222/devtools/page/1")?;
 //! let stream = TimedSocket::new(TcpStream::connect((url.host(), url.port()))?)?;
-//! let handshake = ClientHandshake::try_new()?
+//! let handshake = ClientHandshake::template()
 //!     .with_limits(Limits::new().with_max_message(1 << 30))
 //!     .with_write_timeout(Duration::from_secs(30));
 //! let deadline = Deadline::after(Instant::now(), Duration::from_secs(10));
@@ -140,7 +140,10 @@ pub use straumr_diagnostics::{WsRefusal as PolicyRefusal, WsRole as Role};
 /// HTTP types used by the handshake adapters.
 pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};
 
-pub use client::{ClientHandshake, ClientOpening, Opened, OpeningResponse};
+pub use client::{
+    Challenge, ClientHandshake, ClientOpening, ClientOptions, ClientRequest, Opened,
+    OpeningResponse, ResponseReader,
+};
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
 pub use conn::{Connection, Event, Sender, State};
 #[cfg(feature = "dial")]

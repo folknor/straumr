@@ -169,9 +169,8 @@ fn through(proxy: SocketAddr, origin: TlsPolicy) -> Dialer {
     Dialer::new().with_connector(Arc::new(HttpConnector::new(routes).forward_http()))
 }
 
-fn request() -> ClientHandshake {
-    ClientHandshake::try_new()
-        .unwrap()
+fn request() -> straumr_ws::ClientOptions {
+    ClientHandshake::template()
         .with_protocols(&["jmap"])
         .unwrap()
         .with_header("authorization", b"Bearer t0k3n")
@@ -186,7 +185,12 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// Dials in both drivers and wants the same kind of failure from each.
-fn fails(url: &str, request: &ClientHandshake, dialer: &Dialer, check: impl Fn(&DialError)) {
+fn fails(
+    url: &str,
+    request: &straumr_ws::ClientOptions,
+    dialer: &Dialer,
+    check: impl Fn(&DialError),
+) {
     check(&blocking::dial(url, request, dialer).unwrap_err());
     let e = runtime().block_on(async { ws::dial(url, request, dialer).await.unwrap_err() });
     check(&e);
@@ -612,8 +616,11 @@ fn test_every_dial_sends_a_fresh_nonce() {
         let key = head.lines().find(|l| l.starts_with("sec-websocket-key"));
         keys.send(key.unwrap().to_owned()).unwrap();
     });
-    let request = ClientHandshake::with_nonce([7; 16]);
-    let own = format!("sec-websocket-key: {}", request.key());
+    let request = ClientHandshake::template();
+    let own = format!(
+        "sec-websocket-key: {}",
+        ClientHandshake::with_nonce([7; 16]).key()
+    );
     fails(&format!("ws://{addr}/"), &request, &Dialer::new(), |e| {
         assert!(matches!(e, DialError::Io(_)), "{e:?}");
     });

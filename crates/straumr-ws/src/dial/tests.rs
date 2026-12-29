@@ -1,4 +1,5 @@
 use super::*;
+use crate::ClientHandshake;
 
 #[test]
 fn connector_rejection_is_specific_to_dial() {

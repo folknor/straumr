@@ -11,6 +11,27 @@ use crate::{
     keys::{EncodedNonce, Nonce, opening_nonce},
 };
 
+/// Reusable settings. A template cannot emit or verify an opening.
+///
+/// ```compile_fail
+/// let options = straumr_ws::ClientHandshake::template();
+/// options.write_request("localhost", "/", &mut Vec::new()).unwrap();
+/// ```
+pub type ClientOptions = ClientRequest<()>;
+
+/// One request challenge. It cannot be cloned into a second opening.
+#[derive(PartialEq, Eq)]
+pub struct Challenge(pub(super) EncodedNonce, pub(super) AcceptKey);
+
+#[derive(Clone)]
+struct Source(Arc<dyn EntropySource>);
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Source {}
+
 /// The client side of the opening handshake: the request to send and the
 /// check of the server's response.
 ///
@@ -36,9 +57,13 @@ use crate::{
 /// assert_eq!(conn.role(), straumr_ws::Role::Client);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+pub type ClientHandshake = ClientRequest<Challenge>;
+
+/// Request settings with either no challenge or one prepared challenge.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ClientHandshake {
-    pub(super) opening: Option<(EncodedNonce, AcceptKey)>,
+pub struct ClientRequest<K> {
+    pub(super) opening: K,
+    source: Option<Source>,
     pub(super) protocols: Vec<Subprotocol>,
     origin: Option<ClientOrigin>,
     headers: Vec<ExtraHeader>,
@@ -86,18 +111,16 @@ impl ClientHandshake {
     /// # Errors
     ///
     /// Returns [`WsError::RandomUnavailable`] with the entropy source's error.
-    pub fn try_with_entropy(source: &dyn EntropySource) -> Result<Self, WsError> {
-        Ok(Self::with_nonce(opening_nonce(source)?))
+    pub fn try_with_entropy(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
+        Self::template().renewed(source)
     }
 
-    /// Request options for a dialer, which draws a fresh nonce on each opening.
-    ///
-    /// Calling [`Self::write_request`] or [`Self::verify`] directly on a template
-    /// returns [`ConfigError::MissingNonce`] or [`crate::ResponseRejected::MissingNonce`].
+    /// Reusable options for a stream or dial. Each attempt draws a fresh nonce.
     #[must_use]
-    pub const fn template() -> Self {
-        Self {
-            opening: None,
+    pub const fn template() -> ClientOptions {
+        ClientOptions {
+            opening: (),
+            source: None,
             protocols: Vec::new(),
             origin: None,
             headers: Vec::new(),
@@ -115,42 +138,67 @@ impl ClientHandshake {
     /// See [`ClientHandshake`].
     #[must_use]
     pub fn with_nonce(nonce: Nonce) -> Self {
-        let key = straumr_base::base64::encode_array(&nonce);
-        Self {
-            opening: Some((key, accept_key(&key))),
-            ..Self::template()
+        Self::template().prepare(nonce)
+    }
+}
+
+impl ClientOptions {
+    /// Select a cryptographic source for both the nonce and masking keys.
+    /// This overrides the dialer's default source.
+    #[must_use]
+    pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
+        self.source = Some(Source(source));
+        self
+    }
+
+    pub(crate) fn renewed(
+        &self,
+        fallback: Arc<dyn EntropySource>,
+    ) -> Result<ClientHandshake, WsError> {
+        let source = self.source.as_ref().map_or(fallback, |s| s.0.clone());
+        let nonce = opening_nonce(&*source)?;
+        Ok(self.clone().with_entropy(source).prepare(nonce))
+    }
+
+    fn prepare(self, nonce: Nonce) -> ClientHandshake {
+        let key = EncodedNonce::new(nonce);
+        let expected = accept_key(key.bytes());
+        ClientHandshake {
+            opening: Challenge(key, expected),
+            source: self.source,
+            protocols: self.protocols,
+            origin: self.origin,
+            headers: self.headers,
+            max_request_head: self.max_request_head,
+            max_response_head: self.max_response_head,
+            settings: self.settings,
         }
     }
+}
 
-    /// Resolve the request options with a fresh nonce from the dialer's source.
-    pub(crate) fn renewed(&self, source: &dyn EntropySource) -> Result<Self, WsError> {
-        let fresh = Self::with_nonce(opening_nonce(source)?);
-        Ok(Self {
-            opening: fresh.opening,
-            ..self.clone()
-        })
-    }
-
+impl<K> ClientRequest<K> {
     /// Sets how large the request may be. A larger one is not sent, but
     /// [`ConfigError::RequestTooLarge`]. Raise it for long credentials or cookies, if the server
     /// takes them: what is too large for it, it answers with a `431` at best.
     ///
     /// # Errors
     ///
-    /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
+    /// [`ConfigError::Limit`] outside 256 bytes through 16 MiB, or [`ConfigError::RequestTooLarge`] for existing fields.
     ///
     /// # Examples
     ///
     /// ```
     /// let cookie = [b'c'; 20 * 1024];
-    /// let request = straumr_ws::ClientHandshake::try_new()?.with_header("cookie", &cookie)?;
-    /// let mut out = Vec::new();
-    /// assert!(request.write_request("a.example", "/", &mut out).is_err());
-    /// request.try_with_max_request_head(32 * 1024)?.write_request("a.example", "/", &mut out)?;
+    /// let request = straumr_ws::ClientHandshake::template();
+    /// assert!(request.clone().with_header("cookie", &cookie).is_err());
+    /// let request = request.try_with_max_request_head(32 * 1024)?.with_header("cookie", &cookie)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        self.max_request_head = Budget::MaxRequestHead.head(bytes)?;
+    pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, ConfigError> {
+        self.max_request_head = Budget::MaxRequestHead
+            .head(bytes)
+            .map_err(ConfigError::Limit)?;
+        self.minimum_size()?;
         Ok(self)
     }
 
@@ -264,6 +312,7 @@ impl ClientHandshake {
     /// ```
     pub fn with_protocols(mut self, protocols: &[&str]) -> Result<Self, ConfigError> {
         self.protocols = Subprotocol::offer(protocols)?;
+        self.minimum_size()?;
         Ok(self)
     }
 
@@ -289,7 +338,12 @@ impl ClientHandshake {
         {
             return Err(ConfigError::InvalidOrigin);
         }
-        // budget: caller
+        self.origin = None;
+        self.check_size(
+            self.minimum_size()?
+                .saturating_add(fields::ORIGIN.len() + 4 + origin.len()),
+        )?;
+        // budget: max_head
         self.origin = Some(ClientOrigin(origin.to_owned()));
         Ok(self)
     }
@@ -320,25 +374,25 @@ impl ClientHandshake {
     /// ```
     pub fn with_header(mut self, name: &str, value: &[u8]) -> Result<Self, ConfigError> {
         check_extra(name, value)?;
-        // budget: caller
+        self.check_size(
+            self.minimum_size()?
+                .saturating_add(name.len() + 4)
+                .saturating_add(value.len()),
+        )?;
+        // budget: max_head
         self.headers.push(ExtraHeader {
             name: name.to_owned(),
             value: value.to_vec().into(),
         });
         Ok(self)
     }
+}
 
-    /// The `Sec-WebSocket-Key` value, or an empty string before a nonce is available.
-    ///
-    /// # Examples
-    ///
-    /// See [`ClientHandshake`].
+impl ClientHandshake {
+    /// The encoded challenge.
     #[must_use]
     pub fn key(&self) -> &str {
-        self.opening
-            .as_ref()
-            .and_then(|(key, _)| core::str::from_utf8(key).ok())
-            .unwrap_or("")
+        core::str::from_utf8(self.opening.0.bytes()).expect("base64 is ASCII")
     }
 
     /// Writes the opening request for `path` on `host` (the `Host` value,
@@ -346,7 +400,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::MissingNonce`] for a template, or a [`ConfigError`]
+    /// A [`ConfigError`]
     /// naming the invalid host or request target. [`ConfigError::RequestTooLarge`]
     /// if the request exceeds [`max_request_head`](Self::max_request_head). On error
     /// the original contents of the destination are preserved.
@@ -360,7 +414,20 @@ impl ClientHandshake {
         path: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), ConfigError> {
-        let (key, _) = self.opening.as_ref().ok_or(ConfigError::MissingNonce)?;
+        let key = self.opening.0.bytes();
+        let size = self.request_size(host, path)?;
+        // budget: max_head: size checked before copying any credentials
+        out.reserve_exact(size);
+        self.emit_request(host, path, key, out)
+    }
+}
+impl<K> ClientRequest<K> {
+    fn minimum_size(&self) -> Result<usize, ConfigError> {
+        self.request_size("a", "/")
+    }
+    pub(crate) fn request_size(&self, host: &str, path: &str) -> Result<usize, ConfigError> {
+        // The nonce always encodes to exactly 24 visible bytes.
+        let key = b"AAAAAAAAAAAAAAAAAAAAAA==";
         if grammar::HostPort::parse(host.as_bytes()).is_none() {
             return Err(ConfigError::InvalidHost);
         }
@@ -370,17 +437,17 @@ impl ClientHandshake {
         // destination grow with the credentials of this request in it.
         let mut size = fields::Size(0);
         self.emit_request(host, path, key, &mut size)?;
-        if size.0 > self.max_request_head {
+        self.check_size(size.0)
+    }
+    fn check_size(&self, bytes: usize) -> Result<usize, ConfigError> {
+        if bytes > self.max_request_head {
             return Err(ConfigError::RequestTooLarge {
-                bytes: size.0,
+                bytes,
                 limit: self.max_request_head,
             });
         }
-        // budget: max_head: size checked before copying any credentials
-        out.reserve_exact(size.0);
-        self.emit_request(host, path, key, out)
+        Ok(bytes)
     }
-
     fn emit_request(
         &self,
         host: &str,
@@ -420,8 +487,7 @@ impl ClientHandshake {
     }
 
     /// The client [`Connection`] for a verified response, with this
-    /// handshake's limits and timeouts, and masking keys from the operating
-    /// system.
+    /// handshake's limits and timeouts, and masks from the request's source.
     ///
     /// # Errors
     ///
@@ -444,33 +510,26 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn connection(&self) -> Result<Connection, crate::WsError> {
-        Ok(self.settings.apply(Connection::try_client()?))
-    }
-
-    /// Makes a client connection using the caller's cryptographic source
-    /// for masking keys.
-    pub fn connection_with_entropy(
-        &self,
-        source: Arc<dyn EntropySource>,
-    ) -> Result<Connection, crate::WsError> {
-        self.numbered_connection(source, crate::conn::fresh_id())
+        self.numbered_connection(crate::conn::fresh_id())
     }
 
     pub(crate) fn numbered_connection(
         &self,
-        source: Arc<dyn EntropySource>,
         id: crate::conn::Id,
     ) -> Result<Connection, crate::WsError> {
+        let source = self.source.as_ref().map_or_else(
+            || Arc::new(OsRng) as Arc<dyn EntropySource>,
+            |s| s.0.clone(),
+        );
         let connection = Connection::numbered_client(source, id)?;
         Ok(self.settings.apply(connection))
     }
 }
 /// Header names only: extra headers carry credentials (`Authorization`,
 /// `Cookie`).
-impl fmt::Debug for ClientHandshake {
+impl<K> fmt::Debug for ClientRequest<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientHandshake")
-            .field("has_nonce", &self.opening.is_some())
             // Their number: some servers take a token that way.
             .field("protocols", &self.protocols.len())
             .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))

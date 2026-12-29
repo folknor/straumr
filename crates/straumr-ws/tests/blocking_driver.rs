@@ -225,7 +225,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
         until: None,
         then_soon: None,
     };
-    let hs = ClientHandshake::try_new().unwrap().with_limits(
+    let hs = ClientHandshake::template().with_limits(
         Limits::new()
             .try_with_max_frame(1 << 30)
             .unwrap()
@@ -619,7 +619,15 @@ fn test_blocking_client_head_cut_anywhere() {
         &server_frame(0x1, true, b"second"),
     ]
     .concat();
-    let hs = ClientHandshake::with_nonce(*b"the sample nonce");
+    let hs =
+        ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+            if bytes.len() == 16 {
+                bytes.copy_from_slice(b"the sample nonce");
+            } else {
+                bytes.fill(7);
+            }
+            Ok(())
+        }));
     for cut in 1..response.len() {
         let (a, b) = response.split_at(cut);
         let script = Script::reads([a.to_vec(), b.to_vec()]);

@@ -10,7 +10,7 @@ use crate::{
     conn::memory::WipedText,
     grammar::{self, HostPort, Listed, Singleton},
     head::{self, is_visible},
-    keys::is_opening_key,
+    keys::EncodedNonce,
     limits::Budget,
 };
 
@@ -273,9 +273,7 @@ impl ServerHandshake {
             return Err(RequestRefusal::UnsupportedVersion);
         }
         let key = key.one().ok_or(RequestRefusal::MissingKey)?;
-        if !is_opening_key(key) {
-            return Err(RequestRefusal::InvalidKey);
-        }
+        let key = EncodedNonce::parse(key).ok_or(RequestRefusal::InvalidKey)?;
         // Two Origins would let a policy check read one and a later layer
         // trust the other; refuse rather than pick.
         let origin = match origin {
@@ -307,7 +305,7 @@ impl ServerHandshake {
         let offered = start..buf.len();
         Ok(Self {
             connection: number.unwrap_or_else(crate::conn::fresh_id),
-            accept: accept_key(key),
+            accept: accept_key(key.bytes()),
             buf,
             target,
             host,

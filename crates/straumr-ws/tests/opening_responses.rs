@@ -3,7 +3,7 @@
 use std::io::{Cursor, Read, Write};
 
 use straumr_ws::{
-    ClientHandshake, Deadline, Error, HeadReader, Message, OpeningResponse,
+    ClientHandshake, Deadline, Error, Message, OpeningResponse,
     blocking::{self, TimedSocket},
 };
 
@@ -81,7 +81,7 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
         }
     }
 
-    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    let client = sample_options();
     let connect = |overreport| {
         let stream = Stream {
             input: Cursor::new(SWITCH),
@@ -107,15 +107,15 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
 fn one_shot_and_incremental_agree_at_every_interim_and_final_cut() {
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     for (wire, switches) in cases() {
-        let mut reader = HeadReader::new();
+        let mut reader = handshake.reader();
         let end = wire.len() - 4;
         for cut in 0..end {
             let prefix = &wire[..cut];
             assert_eq!(handshake.verify_head(prefix), Ok(None), "cut {cut}");
-            assert_eq!(reader.client(&handshake, prefix), Ok(None), "cut {cut}");
+            assert_eq!(reader.read(prefix), Ok(None), "cut {cut}");
         }
         let answer = handshake.verify_head(&wire).unwrap();
-        assert_eq!(reader.client(&handshake, &wire).unwrap(), answer);
+        assert_eq!(reader.read(&wire).unwrap(), answer);
         let (answer, consumed) = answer.unwrap();
         assert_eq!(consumed, end);
         match answer {
@@ -167,7 +167,7 @@ fn refusal_keeps_order_case_and_bytes_without_disclosing_values() {
 
 #[test]
 fn incomplete_response_at_eof_and_failed_refusal_write() {
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     let stream = Scripted(Cursor::new(INTERIM.to_vec()));
     let err = blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER)
         .unwrap_err();
@@ -189,7 +189,7 @@ fn incomplete_response_at_eof_and_failed_refusal_write() {
 
 #[test]
 fn test_blocking_opening_responses() {
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     for (reply, switches) in cases() {
         let stream = Scripted(Cursor::new(reply));
         match blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER) {
@@ -205,7 +205,7 @@ fn test_blocking_opening_responses() {
 async fn test_tokio_opening_responses() {
     use tokio::io::AsyncWriteExt;
 
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     for (reply, switches) in cases() {
         let (client, mut server) = tokio::io::duplex(4096);
         server.write_all(&reply).await.unwrap();
@@ -301,7 +301,7 @@ async fn a_dead_stream_is_not_the_deadline_of_the_opening() {
     }
 
     let deadline = within(Duration::from_secs(60));
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     let mut errors = Vec::new();
     for writes in [false, true] {
         let stream = Dead(writes);
@@ -354,7 +354,7 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     let mut client = TimedSocket::new(client).unwrap();
     client.set_read_timeout(Some(Duration::ZERO));
     client.set_write_timeout(Some(Duration::ZERO));
-    let handshake = ClientHandshake::try_new().unwrap();
+    let handshake = ClientHandshake::template();
     let (mut ws, _) =
         blocking::connect_until(client, "localhost", "/", &handshake, Deadline::NEVER).unwrap();
     assert!(ws.read().unwrap_err().is_timeout());
@@ -429,17 +429,12 @@ fn test_opening_response_budget_is_cumulative() {
     use straumr_ws::{HeadReadError, ResponseRejected};
     const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-    let mut reader = HeadReader::new();
+    let mut reader = handshake.reader();
     let ordinary = [INTERIM, SWITCH].concat();
     for end in 0..ordinary.len() - 4 {
-        assert!(
-            reader
-                .client(&handshake, &ordinary[..end])
-                .unwrap()
-                .is_none()
-        );
+        assert!(reader.read(&ordinary[..end]).unwrap().is_none());
     }
-    let (_, len) = reader.client(&handshake, &ordinary).unwrap().unwrap();
+    let (_, len) = reader.read(&ordinary).unwrap().unwrap();
     assert_eq!(&ordinary[len..], b"\x81\x02hi");
 
     reader.reset();
@@ -447,29 +442,28 @@ fn test_opening_response_budget_is_cumulative() {
     let mut large = filler.to_vec();
     large.resize(MOST - 10, b'x');
     large.extend_from_slice(b"\r\n\r\n");
-    assert!(reader.client(&handshake, &large).unwrap().is_none());
+    assert!(reader.read(&large).unwrap().is_none());
     large.extend_from_slice(SWITCH);
     assert_eq!(
         handshake.verify_head(&large),
         Err(ResponseRejected::HeadTooLarge)
     );
     assert_eq!(
-        reader.client(&handshake, &large),
+        reader.read(&large),
         Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
     );
-    let raised = handshake
-        .clone()
+    let raised = ClientHandshake::with_nonce(*b"the sample nonce")
         .try_with_max_response_head(large.len())
         .unwrap();
     assert!(raised.verify_head(&large).unwrap().is_some());
 
-    // A reader that is given another handshake goes by what that one allows.
-    reader.reset();
+    // Each reader keeps the budget of its own request.
+    let mut reader = raised.reader();
     let interim = &large[..large.len() - SWITCH.len()];
-    assert!(reader.client(&raised, interim).unwrap().is_none());
+    assert!(reader.read(interim).unwrap().is_none());
     let small = handshake.try_with_max_response_head(1000).unwrap();
     assert_eq!(
-        reader.client(&small, &large),
+        small.reader().read(&large),
         Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
     );
 }
@@ -484,7 +478,7 @@ fn a_large_refusal_is_read_up_to_the_budget() {
         wire.extend_from_slice(b"\r\n\r\n");
         wire
     };
-    let default = ClientHandshake::with_nonce(*b"the sample nonce");
+    let default = sample_options();
     let raised = default.clone().try_with_max_response_head(100_000).unwrap();
     for (handshake, most) in [(default, 64 * 1024), (raised, 100_000)] {
         let connect = |wire| {
@@ -514,11 +508,10 @@ fn a_server_reads_a_large_request_if_it_is_told_to() {
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let client = std::thread::spawn(move || {
             let cookie = [b'c'; 40_000];
-            let handshake = ClientHandshake::try_new()
+            let handshake = ClientHandshake::template()
+                .try_with_max_request_head(50_000)
                 .unwrap()
                 .with_header("cookie", &cookie)
-                .unwrap()
-                .try_with_max_request_head(50_000)
                 .unwrap();
             let stream = TimedSocket::new(stream).unwrap();
             blocking::connect_with(stream, "localhost", "/", &handshake).map(drop)
@@ -579,7 +572,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
             .unwrap();
             assert!(matches!(error, Error::Request(_)));
         } else {
-            let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+            let handshake = sample_options();
             let error = blocking::connect_until(
                 TimedSocket::new(stream).unwrap(),
                 "localhost",
@@ -713,7 +706,7 @@ async fn failed_opening_write_waits_a_second_for_the_answer() {
         Broken,
         TimedOut,
     }
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     let minute = Duration::from_secs(60);
     let halves = REFUSAL.split_at(20);
     let cases: [(&[&[u8]], Duration, End, Duration); 5] = [
@@ -801,7 +794,7 @@ async fn a_loss_beside_a_read_is_a_failed_write() {
             unreachable!()
         }
     }
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     let second = straumr_time::LAST_ANSWER_TIME;
     let (reset, aborted) = (ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted);
     for (reply, wait, says, told) in [
@@ -870,7 +863,7 @@ async fn an_opening_that_has_ended_both_ways_waits_for_nothing() {
             unreachable!()
         }
     }
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     for reply in [b"", INTERIM] {
         let start = tokio::time::Instant::now();
         let stream = Ends(reply, false);
@@ -924,7 +917,7 @@ async fn an_opening_that_is_out_of_time_says_so_behind_a_failed_write() {
             unreachable!()
         }
     }
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     let limit = Duration::from_millis(700);
     let half = limit / 2;
     for (took, late) in [
@@ -1004,7 +997,7 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
         }
     }
 
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     for how in [&[false][..], &[true], &[false, true]] {
         for (times, found) in [(3, true), (usize::MAX, false)] {
             let clock = straumr_test_support::HandClock::new();
@@ -1044,7 +1037,7 @@ fn answered_unheard() -> (tokio::net::TcpStream, std::net::TcpStream) {
 async fn failed_opening_write_finds_a_reply_before_the_reactor_does() {
     use tokio::io::{duplex, join, split};
 
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     let (writer, peer) = duplex(1);
     drop(peer);
     let (client, _server) = answered_unheard();
@@ -1175,7 +1168,7 @@ fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
     use std::time::{Duration, Instant};
     let short = Duration::from_millis(50);
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let handshake = sample_options();
     for (timeout, deadline) in [(None, Some(short)), (Some(short), None)] {
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut stream = TimedSocket::new(stream).unwrap();
@@ -1186,4 +1179,64 @@ fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
         assert!(opened.unwrap_err().is_timeout());
         assert!(start.elapsed() >= short);
     }
+}
+
+fn sample_options() -> straumr_ws::ClientOptions {
+    ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+        if bytes.len() == 16 {
+            bytes.copy_from_slice(b"the sample nonce");
+        } else {
+            bytes.fill(7);
+        }
+        Ok(())
+    }))
+}
+
+#[test]
+fn test_request_size_is_checked_before_cloning_or_entropy() {
+    use straumr_ws::ConfigError::RequestTooLarge;
+    let options = ClientHandshake::template()
+        .with_header("cookie", &[b'a'; 256])
+        .unwrap();
+    assert!(matches!(
+        options.try_with_max_request_head(256),
+        Err(RequestTooLarge { limit: 256, .. })
+    ));
+    let small = ClientHandshake::template()
+        .try_with_max_request_head(256)
+        .unwrap();
+    assert!(matches!(
+        small.clone().with_header("cookie", &[b'a'; 256]),
+        Err(RequestTooLarge { limit: 256, .. })
+    ));
+    let source = straumr_crypto::rng::entropy_source(|_| panic!("size precedes entropy"));
+    let path = format!("/{}", "a".repeat(256));
+    assert!(matches!(
+        straumr_ws::ClientOpening::with_entropy(&small, "a", &path, source),
+        Err(Error::Config(RequestTooLarge { limit: 256, .. }))
+    ));
+}
+
+#[test]
+fn test_stream_options_draw_nonce_then_masks_each_time() {
+    use std::sync::{Arc, Mutex};
+    let draws = Arc::new(Mutex::new(Vec::new()));
+    let observed = draws.clone();
+    let options = ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(
+        move |bytes| {
+            let mut log = observed.lock().unwrap();
+            log.push(bytes.len());
+            bytes.fill(u8::try_from(log.len()).unwrap());
+            Ok(())
+        },
+    ));
+    for _ in 0..2 {
+        let stream = Scripted(Cursor::new(Vec::new()));
+        assert!(blocking::connect_over(stream, "a", "/", &options, Deadline::NEVER).is_err());
+    }
+    let log = draws.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(&log[..2], &log[2..]);
+    assert_eq!(log[0], 16);
+    assert!(log[1] > 16);
 }

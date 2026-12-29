@@ -19,7 +19,6 @@ impl ClientHandshake {
     /// [`ResponseRejected::HttpHead`] for invalid HTTP,
     /// [`ResponseRejected::HeadTooLarge`] for one with too many bytes, though too many fields are
     /// invalid HTTP,
-    /// [`ResponseRejected::MissingNonce`] for a template,
     /// [`MissingUpgrade`](ResponseRejected::MissingUpgrade),
     /// [`MissingConnectionUpgrade`](ResponseRejected::MissingConnectionUpgrade),
     /// [`AcceptMismatch`](ResponseRejected::AcceptMismatch),
@@ -80,10 +79,7 @@ impl ClientHandshake {
         // no ground for failing the connection in RFC 6455 section 4.1.
         let status = response.status();
         let headers = response.headers();
-        let (_, expected) = self
-            .opening
-            .as_ref()
-            .ok_or(ResponseRejected::MissingNonce)?;
+        let expected = &self.opening.1;
         use straumr_http_core::status::Disposition;
         match status.disposition() {
             Disposition::Continue | Disposition::Interim(_) => return Ok(None),

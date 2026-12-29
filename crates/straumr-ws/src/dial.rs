@@ -27,7 +27,7 @@ use straumr_http::{
 use straumr_time::{Clock, Cutoff, over, poll_stream};
 
 use crate::{
-    ClientHandshake, ClientOpening, Error, Refusal,
+    ClientOpening, Error, Refusal,
     conn::Connection,
     error::{ConfigError, ResponseRejected, UrlError},
     opening::{self, OpeningIo},
@@ -312,7 +312,7 @@ impl Dialer {
     fn prepare(
         &self,
         url: &str,
-        handshake: &ClientHandshake,
+        handshake: &crate::ClientOptions,
         driver: Driver,
     ) -> Result<Opening, DialError> {
         let clock = self.clock.clone().unwrap_or_else(|| driver.clock());
@@ -339,13 +339,17 @@ impl Dialer {
         Ok(Opening { target, client })
     }
 
-    fn open_blocking(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
+    fn open_blocking(
+        &self,
+        url: &str,
+        handshake: &crate::ClientOptions,
+    ) -> Result<Opened, DialError> {
         let opening = self.prepare(url, handshake, Driver::Blocking)?;
         future::block_on(self.establish(opening))
     }
 
     #[cfg(feature = "tokio")]
-    async fn open(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
+    async fn open(&self, url: &str, handshake: &crate::ClientOptions) -> Result<Opened, DialError> {
         let opening = self.prepare(url, handshake, Driver::Tokio)?;
         let mut work = std::pin::pin!(self.establish(opening));
         // Declared after the work, so that it is dropped before it.
@@ -649,7 +653,7 @@ pub enum DialError {
     /// followed.
     Refused(Refusal),
     /// The server's answer is not HTTP/1.1, or a `101` that breaks the rules, or its head is larger than
-    /// [`ClientHandshake::max_response_head`] or has too many fields.
+    /// [`crate::ClientHandshake::max_response_head`] or has too many fields.
     Response(ResponseRejected),
     /// The stream broke during the upgrade, or ended.
     Io(HttpError),

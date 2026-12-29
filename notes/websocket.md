@@ -27,24 +27,6 @@ place is said in the hygiene accounts.
 
 # Openings
 
-## WSK-001 - A handshake is a template in one place and one opening in another
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Template and live opening share one type.** In `client/request.rs` the optional nonce lets a template reach write or verification before MissingNonce is returned. The key getter returns an empty string in that state. The stream helper in `opening::connect` clones a borrowed handshake including its nonce, while `ClientOpening::numbered` renews the nonce on each use. The documentation asks for a fresh choice per connection. `try_with_entropy` supplies the nonce only, and following it with `ClientOpening::new` selects OS masks. `ClientOpening::with_entropy` instead draws both. Split reusable options from a single opening that owns its nonce, expected answer and mask source. Let the stream drivers take options and instantiate them once per attempt. Keep an explicit supplied-nonce constructor for wire tests. Enforce by signatures, a compile-fail template example and a recording entropy source across two openings. The existing OS convenience constructors can select the default at the outer boundary.
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The same handshake type means two different things.** Both standalone `connect_with` paths borrow an already numbered nonce-bearing handshake, clone it in `opening::connect` and use `ClientOpening::new`. The caller must supply a fresh one each time. A template fails here. Dial accepts the same type, renews it on every call and ignores any supplied nonce. Standalone `connect` draws from the OS before creating the default deadline. Standalone masking goes through `ClientHandshake::connection` even if the caller supplied entropy for the nonce. Dial has a source for both and starts timing before preparation. Make reusable options and a prepared opening distinct, consume the prepared opening, and share the source-aware preparation path with dial. Test fresh draws, their order, failure propagation and elapsed preparation time through all three entry points. The existing dial draw test is a useful starting point.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`client/request.rs` puts `Option<([u8; 24], AcceptKey)>` in a cloneable configuration. Absent means an empty string from `key`, a configuration error when writing, a response rejection when checking, and no impediment to `connection`. A present pair may be copied into several requests. The blocking API even asks callers to make a new handshake each time.
-
-Use cloneable client options, a validated encoded opening key and a non-cloneable pending request. Generate the key when starting an attempt, derive its expected response there, and make the explicit supplied-nonce constructor an alternative at that boundary. `keys.rs::is_opening_key` and construction from a nonce should yield the same key type. Keep the general hash helper separate if useful. Bind the response reader to the pending request for its lifetime. Currently `HeadReader<ResponseRejected>::client` takes a fresh handshake argument on each call while retaining the interim byte count and scanner. A final accepted result should carry settings and selection. A refusal should end that attempt. Preserve the high-level opening's useful guarantee that mask initialization can fail before any request is sent.
-
-**When is a fresh challenge generated?** `dial.rs` uses `ClientOpening::numbered`, as does `with_entropy`, and renews even an already keyed handshake. `opening::connect` clones its argument into `ClientOpening::new`, which uses the existing pair. Both blocking and Tokio direct connections take that path. A template works for dialing and fails for direct connect. Reusing a keyed argument repeats the key on the direct path. Let client options start one attempt in all adapters, and reserve an already keyed attempt for explicit one-shot use.
-
 ## WSK-002 - The protocol that the server chose is thrown away after the answer
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -54,10 +36,6 @@ In `server/policy.rs`, `AcceptPolicy::judge` picks a protocol in server preferen
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 client/verify finds a member of the offered grammar::Subprotocol list and immediately projects to &str. ClientOpening::feed copies it to String. opening::drive_client, dial::Opened and both drivers then pass Option<String> and public tuples. Carry a SelectedProtocol minted by verification and expose it on a named opening result. Give it redacted Debug. The existing internal Subprotocol derives Debug over the string. Do not expose that representation by accident.
-
-## WSK-007 - An opening request that is too large is found late
-
-Client options still allow a configuration that is too large for any destination. Validate the fixed cost before cloning or drawing entropy, including after lowering the request budget. The raw writers now report actual and allowed bytes and the response has a bounded writer.
 
 ## WSK-009 - Schemes are parsed twice, and dialing changes what a URL may be
 
