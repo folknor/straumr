@@ -61,7 +61,7 @@ pub const TARGETS: &[Target] = &[Target {
     seeds: || {
         vec![
             Seed::new("wss", b"wss://a.example:8443/x?y=%20", &["url"]),
-            Seed::new("bad name", b"ws://xn--a:80/x", &["connector"]),
+            Seed::new("bad name", b"ws://xn--a:80/x", &["connector", "url"]),
         ]
     },
     mutate: None,

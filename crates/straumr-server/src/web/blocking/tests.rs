@@ -544,6 +544,8 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
             if let Poll::Ready(ended) = session.as_mut().poll(&mut cx) {
                 break ended.unwrap_err();
             }
+            // The pump can still be settling. Consume each poll's wait as the driver does.
+            assert!(matches!(cell.take(), Some(Ask::Sent(..))));
             assert!(
                 start.elapsed() < straumr_test_support::patience(),
                 "it waits on"
