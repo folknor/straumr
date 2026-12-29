@@ -15,7 +15,7 @@ struct Reply<T> {
     events: straumr_diagnostics::PendingEvents,
 }
 /// If nobody takes it any more the thread reports by itself: nobody waits for it either.
-fn deliver<T>(
+pub(super) fn deliver<T>(
     to: &async_channel::Sender<Reply<T>>,
     answer: Result<T>,
     events: straumr_diagnostics::PendingEvents,
@@ -25,7 +25,7 @@ fn deliver<T>(
     }
 }
 /// A reply that comes when the time is up is no answer, but its events are reported.
-fn receive<T>(
+pub(super) fn receive<T>(
     budget: &Cutoff,
     from: &async_channel::Receiver<Reply<T>>,
 ) -> std::result::Result<Result<T>, NoAnswer> {

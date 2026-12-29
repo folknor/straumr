@@ -217,7 +217,7 @@ fn an_answer_that_was_read_contradicts_the_load() {
 /// that stay with the thread.
 #[test]
 fn a_reply_that_is_too_late_is_drained() {
-    use super::super::{deliver, receive};
+    use super::super::worker::{deliver, receive};
     let (to, from) = async_channel::bounded(1);
     let past = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::ZERO);
     let (answer, events) = gather(|| receive::<()>(&past, &from));

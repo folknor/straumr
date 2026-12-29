@@ -201,7 +201,7 @@ pub(super) mod tests {
     fn malformed_native_settings_retain_their_positions() {
         for key in ["__SCOPED__", "HTTPEnable", "ProxyAutoDiscoveryEnable"] {
             let s = settings(&of([(key, Value::Other)])).unwrap();
-            assert!(matches!(s.proxies.fallback, crate::ProxySlot::Invalid(_)));
+            assert_eq!(s.source_problem, Some(crate::SettingCause::Malformed));
         }
         let list = Value::List(vec![Some("".into()), None, Some("bad:port".into())]);
         let s = settings(&of([("ExceptionsList", list)])).unwrap();

@@ -229,12 +229,12 @@ mod tests {
         let verdict = |failure: FetchFailure| match &failure.into() {
             Loaded::Unreachable(why) => {
                 assert!(matches!(why, PacUnreachable::Http(_)));
-                "unreachable".into()
+                "unreachable"
             }
-            Loaded::Failed(why) if why.says() == Says::Time => "late".into(),
+            Loaded::Failed(why) if why.says() == Says::Time => "late",
             Loaded::Failed(why) => {
                 assert!(why.http().is_some());
-                FAILED.into()
+                FAILED
             }
             _ => panic!("expected a transport failure"),
         };
