@@ -4,10 +4,7 @@ use std::{
     task::{Wake, ready},
     time::Instant,
 };
-use straumr_base::{
-    nothing_locked,
-    panics::{let_go, waker_of},
-};
+use straumr_base::panics::{CallerWaker, wake_all};
 use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
@@ -113,7 +110,7 @@ struct Count {
     wakes: u64,
     /// Of these a wait has told already.
     told: u64,
-    waiter: Option<Waker>,
+    waiter: Option<CallerWaker>,
 }
 
 impl Wakes {
@@ -127,13 +124,13 @@ impl Wakes {
 
     /// Ready if there was a wake since this was last ready, however long ago.
     fn poll_new(&self, cx: &Context<'_>) -> Poll<()> {
-        let waiter = Some(waker_of(cx));
+        let waiter = Some(CallerWaker::new(cx.waker()));
         let (new, before) = self.with(|count| {
             let new = count.wakes != count.told;
             count.told = count.wakes;
             (new, std::mem::replace(&mut count.waiter, waiter))
         });
-        let_go(before);
+        drop(before);
         if new { Poll::Ready(()) } else { Poll::Pending }
     }
 }
@@ -148,10 +145,7 @@ impl Wake for Wakes {
             count.wakes = count.wakes.wrapping_add(1);
             count.waiter.take()
         });
-        if let Some(waiter) = waiter {
-            nothing_locked();
-            waiter.wake();
-        }
+        wake_all(waiter);
     }
 }
 

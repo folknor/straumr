@@ -8,11 +8,11 @@ use super::crew::Place;
 use crate::locks::PromisedLock;
 use alloc::sync::Arc;
 use core::future::poll_fn;
-use core::task::{Poll, Waker};
+use core::task::Poll;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use straumr_base::{
-    RankedGuard, nothing_locked,
-    panics::{discard, waker_of},
+    RankedGuard,
+    panics::{CallerWaker, discard, wake_all},
 };
 
 /// What a thread has for a task, or a panic on its way there.
@@ -22,7 +22,7 @@ struct Slot<T>(PromisedLock<Held<T>>);
 struct Held<T> {
     outcome: Option<Outcome<T>>,
     /// Of the last poll.
-    waker: Option<Waker>,
+    waker: Option<CallerWaker>,
     /// Nobody waits any more.
     gone: bool,
     /// What the work takes up until its outcome is somebody else's.
@@ -77,10 +77,7 @@ impl<T> Promise<T> {
             held.waker.take()
         };
         drop(self);
-        if let Some(waker) = waker {
-            nothing_locked();
-            waker.wake();
-        }
+        wake_all(waker);
     }
 
     /// Drops what nobody waits for, and then only the place: that drop can hang as the work
@@ -96,7 +93,7 @@ impl<T> Awaited<T> {
     /// A panic goes on here.
     pub(super) async fn wait(self) -> T {
         let outcome = poll_fn(|cx| {
-            let mut waker = Some(waker_of(cx));
+            let mut waker = Some(CallerWaker::new(cx.waker()));
             let mut held = self.0.lock();
             let outcome = held.outcome.take();
             if outcome.is_none() {
@@ -104,7 +101,7 @@ impl<T> Awaited<T> {
             }
             drop(held);
             // The one before, or this one if it is not needed.
-            discard(waker);
+            drop(waker);
             outcome.map_or(Poll::Pending, Poll::Ready)
         })
         .await;
@@ -124,7 +121,7 @@ impl<T> Drop for Awaited<T> {
         drop(held);
         let (outcome, waker) = left;
         discard(outcome);
-        discard(waker);
+        drop(waker);
     }
 }
 
@@ -133,7 +130,8 @@ pub(super) mod tests {
     use super::*;
     use alloc::boxed::Box;
     use core::pin::{Pin, pin};
-    use core::task::Context;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::{Context, Waker};
     use std::sync::mpsc;
     use std::task::Wake;
 
@@ -188,6 +186,45 @@ pub(super) mod tests {
             self.0.send(()).unwrap();
             std::panic::panic_any(Bomb(self.0.clone()));
         }
+    }
+
+    /// It panics when it is woken and when it is dropped, and counts both.
+    pub(in crate::stream) struct Worst(Arc<[AtomicUsize; 2]>);
+    impl Worst {
+        /// It, and how often it was woken and dropped.
+        pub(in crate::stream) fn counted() -> (Waker, impl Fn() -> [usize; 2]) {
+            let counts = Arc::new([0, 0].map(AtomicUsize::new));
+            let waker = Arc::new(Self(Arc::clone(&counts))).into();
+            let seen = move || counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+            (waker, seen)
+        }
+    }
+    impl Wake for Worst {
+        fn wake(self: Arc<Self>) {
+            self.0[0].fetch_add(1, Ordering::Relaxed);
+            panic!("woken");
+        }
+    }
+    impl Drop for Worst {
+        fn drop(&mut self) {
+            self.0[1].fetch_add(1, Ordering::Relaxed);
+            panic!("dropped");
+        }
+    }
+
+    /// Nobody else has it, so that it goes with the wake.
+    #[test]
+    fn a_promise_is_kept_though_the_waker_panics_in_every_way() {
+        let (kept, over) = promise(None);
+        let mut wait = pin!(over.wait());
+        let (waker, seen) = Worst::counted();
+        let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        drop(waker);
+        kept.fulfil(|| 1);
+        assert_eq!(seen(), [1, 1]);
+        let polled = wait.poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(polled, Poll::Ready(1)));
     }
 
     /// Only the waker of the last poll is kept, and none once nobody waits, though the promise

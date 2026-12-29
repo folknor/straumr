@@ -13,6 +13,8 @@ use std::{
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
+#[cfg(feature = "tokio")]
+use straumr_base::panics::CallerWaker;
 use straumr_base::panics::{contain, discard};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
@@ -497,15 +499,15 @@ struct Relay(Arc<Slot>);
 /// The task to wake. No waker is called, cloned or dropped with this locked.
 #[cfg(feature = "tokio")]
 #[derive(Default)]
-struct Slot(crate::locks::DialingLock<Option<Waker>>);
+struct Slot(crate::locks::DialingLock<Option<CallerWaker>>);
 
 #[cfg(feature = "tokio")]
 impl Relay {
     fn poll<F: Future>(&self, cx: &Context<'_>, work: Pin<&mut F>) -> Poll<F::Output> {
         // Before the poll, since that can wake at once.
-        let task = straumr_base::panics::waker_of(cx);
+        let task = CallerWaker::new(cx.waker());
         let before = self.0.0.lock().replace(task);
-        straumr_base::panics::let_go(before);
+        drop(before);
         let waker = Waker::from(Arc::clone(&self.0));
         work.poll(&mut Context::from_waker(&waker))
     }
@@ -516,7 +518,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         let task = self.0.0.lock().take();
-        discard(task);
+        drop(task);
     }
 }
 
@@ -528,11 +530,9 @@ impl std::task::Wake for Slot {
 
     fn wake_by_ref(self: &Arc<Self>) {
         let task = self.0.lock().take();
-        if let Some(task) = task {
-            // The executor can run other I/O inline. Neither its report of a lost
-            // write nor its panic belongs to the stream that woke this dial.
-            straumr_time::apart(|| straumr_base::panics::wake(task));
-        }
+        // The executor can run other I/O inline. Neither its report of a lost
+        // write nor its panic belongs to the stream that woke this dial.
+        straumr_time::apart(|| straumr_base::panics::wake_all(task));
     }
 }
 

@@ -17,7 +17,10 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     task::Wake,
 };
-use straumr_base::panics::{contain, discard, run_both};
+use straumr_base::{
+    nothing_locked,
+    panics::{contain, discard, run_both},
+};
 use straumr_time::{Asked, Clock, SystemClock, apart, ask, put_off};
 
 /// How the driver reaches a transport of type `S`.
@@ -316,9 +319,40 @@ pub(super) enum Ending {
 pub(super) type Waiters = [Option<Waiter>; 2];
 
 pub(super) struct Waiter {
-    waker: Waker,
+    task: Task,
     /// Output was in its way, or could not leave.
     output: bool,
+}
+
+/// The waker of a task, to keep. All that is done with one can run any code, which has no part in
+/// the read that runs. A panic as it is woken or dropped is not for whoever happens to do that: a
+/// transport can wake it in the middle of a call, and the connection would end for the panic of a
+/// task that is long gone.
+struct Task(Waker);
+impl Task {
+    /// A panic of the clone goes on.
+    fn of(waker: &Waker) -> Self {
+        apart(|| {
+            nothing_locked();
+            Self(waker.clone())
+        })
+    }
+    fn waker(&self) -> &Waker {
+        &self.0
+    }
+    /// It keeps the waker, as whoever wakes [`Both`] may do so again.
+    fn notify(&self) {
+        apart(|| {
+            nothing_locked();
+            contain(|| self.waker().wake_by_ref());
+        });
+    }
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        let waker = core::mem::replace(&mut self.0, Waker::noop().clone());
+        apart(|| discard(waker));
+    }
 }
 
 impl Side {
@@ -330,17 +364,12 @@ impl Side {
     }
 }
 
-/// The wakers of both sides in one. What is done with the two can run any code, and that has no
-/// part in the read that runs. The transport can be the last that has this. Only its drop takes them.
-pub(super) struct Both(Option<[Waker; 2]>);
+/// The wakers of both sides in one. The transport can be the last that has this, and drop it as it
+/// wakes it.
+pub(super) struct Both([Task; 2]);
 impl Both {
     pub(super) fn of(first: &Waker, second: &Waker) -> Waker {
-        apart(|| alloc::sync::Arc::new(Self(Some([first.clone(), second.clone()]))).into())
-    }
-}
-impl Drop for Both {
-    fn drop(&mut self) {
-        apart(|| drop(self.0.take()));
+        alloc::sync::Arc::new(Self([Task::of(first), Task::of(second)])).into()
     }
 }
 impl Wake for Both {
@@ -348,12 +377,7 @@ impl Wake for Both {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
-        let Some([first, second]) = &self.0 else {
-            return;
-        };
-        // The second is somebody else's only wake, while the first can be that of a task
-        // that is long gone.
-        apart(|| run_both(|| first.wake_by_ref(), || second.wake_by_ref()));
+        self.0.iter().for_each(Task::notify);
     }
 }
 
@@ -576,7 +600,9 @@ impl<S> TlsStream<S> {
         let polled = catch_unwind(AssertUnwindSafe(|| {
             let mut port = Polled::new(cx);
             port.reader = matches!(side, Side::Reader);
-            port.other = waiters[side.other() as usize].as_ref().map(|w| &w.waker);
+            port.other = waiters[side.other() as usize]
+                .as_ref()
+                .map(|w| w.task.waker());
             let result = poll(self, &mut port);
             (result, port.moved)
         }));
@@ -589,14 +615,10 @@ impl<S> TlsStream<S> {
                     Side::Reader => (reader, writer),
                     Side::Writer => (writer, reader),
                 };
-                apart(|| {
-                    contain(|| {
-                        if let Some(other) = other {
-                            other.waker.wake();
-                        }
-                    });
-                    discard(own);
-                });
+                if let Some(other) = other {
+                    other.task.notify();
+                }
+                drop(own);
                 // panic: goes on.
                 resume_unwind(panic);
             }
@@ -611,22 +633,19 @@ impl<S> TlsStream<S> {
         let own = &mut self.waiters[side as usize];
         let register = || match own {
             _ if result.is_ready() => *own = None,
-            Some(waiter) if waiter.waker.will_wake(cx.waker()) => waiter.output = output,
+            Some(waiter) if waiter.task.waker().will_wake(cx.waker()) => waiter.output = output,
             _ => {
                 *own = Some(Waiter {
-                    waker: cx.waker().clone(),
+                    task: Task::of(cx.waker()),
                     output,
                 });
             }
         };
-        // That clones a waker, and drops the one before. Any of it can run code that has nothing
-        // to do with this read.
-        apart(|| {
-            run_both(register, || {
-                if let Some(other) = other {
-                    other.waker.wake();
-                }
-            });
+        // The clone of a waker can panic, and the other side hears all the same.
+        run_both(register, || {
+            if let Some(other) = other {
+                other.task.notify();
+            }
         });
         result
     }

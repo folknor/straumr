@@ -128,7 +128,7 @@ use std::{
 };
 use straumr_base::{
     RankedGuard, nothing_locked,
-    panics::{contain, discard, let_go, run_both, waker_of},
+    panics::{CallerWaker, contain, discard, wake_all},
 };
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -184,7 +184,7 @@ impl Side {
 }
 
 mod wakers;
-use wakers::{Wakers, wake};
+use wakers::Wakers;
 
 /// What one poll may use, and what it must tell.
 // Only the task that owns the core can make a turn.
@@ -862,7 +862,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             Ok(now) => Millis::from_duration(now),
             Err(panic) => {
                 let timer = self.core.abort();
-                contain(|| self.wakers.fire());
+                self.wakers.fire();
                 discard(timer);
                 // panic: goes on in the caller, whose clock it came from.
                 resume_unwind(panic);

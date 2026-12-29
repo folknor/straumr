@@ -25,7 +25,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
-use straumr_base::panics::{let_go, waker_of};
+use straumr_base::panics::CallerWaker;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
@@ -98,7 +98,7 @@ impl Process {
     ) -> Poll<()> {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
-        let waker = waker_of(cx);
+        let waker = CallerWaker::new(cx.waker());
         let mut state = crate::process::observe(&self.stderr, || self.child.try_wait());
         if enough(&state) {
             return Poll::Ready(());
@@ -106,7 +106,7 @@ impl Process {
         let runs = !state.has_ended();
         let old = state.waker.replace(waker);
         drop(state);
-        let_go(old);
+        drop(old);
         if runs {
             self.child.watch(&self.stderr);
         }

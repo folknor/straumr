@@ -304,7 +304,7 @@ impl Wake for Stir {
     }
     fn wake_by_ref(self: &Arc<Self>) {
         if let Some(poller) = self.0.upgrade() {
-            poller.wake();
+            poller.wake_watcher();
         }
     }
 }
@@ -350,7 +350,7 @@ impl Poller {
     }
 
     /// Have the poller look at the table again, after a change to it.
-    fn wake(&self) {
+    fn wake_watcher(&self) {
         self.rung.ring();
         self.sys.ring();
     }
@@ -423,7 +423,7 @@ impl Poller {
                     .is_some_and(|at| next.system.is_none_or(|next| at < next))
         };
         if table.next.is_some_and(sooner) {
-            self.wake();
+            self.wake_watcher();
         }
         let old = table.parked.insert(key, parked);
         // Somebody else may run the connection to its end once the table is free.
@@ -561,7 +561,7 @@ impl Poller {
     /// Wake the watcher for a change to the table, unless it is about to look.
     fn stir(&self, table: &Table) {
         if table.next.is_some() {
-            self.wake();
+            self.wake_watcher();
         }
     }
 
@@ -589,7 +589,7 @@ impl Poller {
     fn finish(&self) {
         let mut table = self.table();
         table.done = true;
-        self.wake();
+        self.wake_watcher();
     }
 
     /// Give a connection a thread of the server's. Only the watcher does it so.

@@ -3,7 +3,9 @@
 use std::io;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
-use straumr_base::RankedGuard;
+#[cfg(feature = "tokio")]
+use straumr_base::panics::{CallerWaker, wake_all};
+use straumr_base::{RankedGuard, panics::run_both};
 use straumr_diagnostics::ProcessOwner;
 use straumr_diagnostics::process::{Reaper, is_gone};
 
@@ -34,7 +36,7 @@ pub(crate) struct ProcessFailure {
     retired: bool,
     /// Whom to wake when the stream or the process ends.
     #[cfg(feature = "tokio")]
-    pub(crate) waker: Option<std::task::Waker>,
+    pub(crate) waker: Option<CallerWaker>,
 }
 
 /// The last of what was written.
@@ -93,20 +95,26 @@ pub(crate) fn record(
     #[cfg(feature = "tokio")]
     let waker = if ended { state.waker.take() } else { None };
     drop(state);
-    if let Some(failure) = failure {
-        failure.report(session);
-    }
-    if new_host_key {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted { session });
-    }
-    if weak_key_exchange {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpKeyExchangeWarned { session });
-    }
-    #[cfg(feature = "tokio")]
-    if let Some(waker) = waker {
-        straumr_base::nothing_locked();
-        waker.wake();
-    }
+    let report = || {
+        if let Some(failure) = failure {
+            failure.report(session);
+        }
+        if new_host_key {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted {
+                session
+            });
+        }
+        if weak_key_exchange {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpKeyExchangeWarned {
+                session
+            });
+        }
+    };
+    // Nobody else has the waker any more, so it is woken even if the observer panics.
+    run_both(report, || {
+        #[cfg(feature = "tokio")]
+        wake_all(waker);
+    });
     ended
 }
 
@@ -117,10 +125,7 @@ pub(crate) fn wake(state: &KnownLock<ProcessFailure>) {
     let waker = state.waker.take();
     // As in `record`.
     drop(state);
-    if let Some(waker) = waker {
-        straumr_base::nothing_locked();
-        waker.wake();
-    }
+    wake_all(waker);
 }
 
 /// Look at the process and at what is known of it.
@@ -496,6 +501,66 @@ mod tests {
             failed_ops(&told.take()),
             (vec![PipeOp::ReadStderr, PipeOp::Wait], vec![])
         );
+    }
+
+    /// It comes back for the state, and panics when it is woken and when it is dropped. The
+    /// observer has no part in that, and its own panic goes on.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn whoever_waits_is_woken_unlocked_and_whatever_panics() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+
+        struct Worst {
+            state: Arc<KnownLock<ProcessFailure>>,
+            counts: Arc<[AtomicUsize; 2]>,
+        }
+        impl Wake for Worst {
+            fn wake(self: Arc<Self>) {
+                if self.state.try_lock().is_some() {
+                    self.counts[0].fetch_add(1, Ordering::Relaxed);
+                }
+                panic_any("woken");
+            }
+        }
+        impl Drop for Worst {
+            fn drop(&mut self) {
+                self.counts[1].fetch_add(1, Ordering::Relaxed);
+                panic_any("dropped");
+            }
+        }
+        let waited_for = || {
+            let state = Arc::new(KnownLock::new(ProcessFailure::default()));
+            let counts = Arc::new([0, 0].map(AtomicUsize::new));
+            let waker = Waker::from(Arc::new(Worst {
+                state: Arc::clone(&state),
+                counts: Arc::clone(&counts),
+            }));
+            state.lock().waker = Some(waker.into());
+            (state, counts)
+        };
+        let seen = |counts: &[AtomicUsize; 2]| counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+
+        let (state, counts) = waited_for();
+        assert!(record(&state, &[], Ok(0)));
+        assert_eq!(seen(&counts), [1, 1]);
+
+        let (state, counts) = waited_for();
+        wake(&state);
+        assert_eq!(seen(&counts), [1, 1]);
+
+        let (state, counts) = waited_for();
+        let panic = straumr_test_support::observe(
+            |_| panic_any("the observer"),
+            || {
+                let read = || record(&state, &[], Err(io::ErrorKind::InvalidData.into()));
+                catch_unwind(AssertUnwindSafe(read)).unwrap_err()
+            },
+        );
+        assert_eq!(panic.downcast_ref(), Some(&"the observer"));
+        assert_eq!(seen(&counts), [1, 1]);
     }
 
     #[test]

@@ -107,10 +107,9 @@ impl<S> Shared<S> {
         parked.stats = core.driver.conn.stats();
         parked.state = core.driver.conn.state();
         parked.core = Some(core);
-        let (recv, send) = self.wakers.signal();
+        let waiting = self.wakers.signal();
         drop(parked);
-        contain(|| wake(recv));
-        contain(|| wake(send));
+        wake_all(waiting.into_iter().flatten());
         discard(timer);
     }
 
@@ -136,9 +135,9 @@ impl<S> Shared<S> {
             return;
         };
         core.driver.conn.set_keepalive(rules, now);
-        let (recv, send) = self.wakers.signal();
+        let waiting = self.wakers.signal();
         drop(parked);
-        run_both(|| wake(recv), || wake(send));
+        wake_all(waiting.into_iter().flatten());
     }
 
     fn reserve(&self, parked: &mut Parked<S>, message: Message) -> Result<(), Error> {
@@ -273,7 +272,7 @@ impl<S> Access<'_, S> {
         start: Option<Message>,
         run: impl FnOnce(&mut Core<S>, &mut Turn<'_, '_>, Option<Message>) -> Poll<R>,
     ) -> Result<Poll<R>, Error> {
-        let mine = waker_of(cx);
+        let mine = CallerWaker::new(cx.waker());
         let mut owned = None;
         let (core, shared, wakers, registration) = match self {
             Self::Whole(ws) => {
@@ -300,7 +299,7 @@ impl<S> Access<'_, S> {
                     } else {
                         let old = wakers.contend(side, mine);
                         drop(parked);
-                        let_go(old);
+                        drop(old);
                     }
                     return Ok(Poll::Pending);
                 };
@@ -406,22 +405,21 @@ impl<S> Access<'_, S> {
         }
         if let Err(panic) = caught {
             contain(|| reports.finish());
-            contain(|| wake(other));
-            discard(own);
-            discard(replaced);
+            wake_all(other);
+            drop(own);
+            drop(replaced);
             discard(result);
             // panic: goes on.
             resume_unwind(panic);
         }
-        let mine = || {
-            if result.is_pending() {
-                wake(own);
-            } else {
-                drop(own);
-            }
-        };
-        let notify = || run_both(|| drop(replaced), || run_both(mine, || wake(other)));
-        run_both(notify, || reports.finish());
+        drop(replaced);
+        if result.is_pending() {
+            wake_all(own);
+        } else {
+            drop(own);
+        }
+        wake_all(other);
+        reports.finish();
         Ok(result)
     }
 }
@@ -476,6 +474,65 @@ mod tests {
             send.send("next").await.unwrap();
             assert_eq!(recv.stats().messages_out, 1);
         }
+    }
+
+    /// The first is replaced, and the second woken in its own poll. Neither has a part in what
+    /// comes of that poll, nor keeps the sender asleep.
+    #[tokio::test]
+    async fn a_waker_that_panics_leaves_its_poll_and_the_other_half_alone() {
+        use std::sync::atomic::AtomicUsize;
+
+        /// It counts, and panics when it is woken and when it is dropped.
+        struct Worst(Arc<[AtomicUsize; 2]>);
+        impl Wake for Worst {
+            fn wake(self: Arc<Self>) {
+                self.0[0].fetch_add(1, Ordering::Relaxed);
+                panic!("woken");
+            }
+        }
+        impl Drop for Worst {
+            fn drop(&mut self) {
+                self.0[1].fetch_add(1, Ordering::Relaxed);
+                panic!("dropped");
+            }
+        }
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (stream, _peer) = ::tokio::io::duplex(64);
+        let (recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+        let [first, second] = [(); 2].map(|()| Arc::new([0, 0].map(AtomicUsize::new)));
+        let seen = |counts: &[AtomicUsize; 2]| counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let waker = Waker::from(Arc::new(Worst(Arc::clone(&first))));
+        let polled = recv
+            .access()
+            .receive(&mut Context::from_waker(&waker), |_, _| Poll::<()>::Pending);
+        assert!(polled.is_pending());
+        drop(waker);
+        assert_eq!(seen(&first), [0, 0]);
+
+        let sender = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::new(Worst(Arc::clone(&second))));
+        let polled = recv
+            .access()
+            .receive(&mut Context::from_waker(&waker), |_, _| {
+                // What the sender leaves here is seen to at the end, for which the receiver
+                // comes again.
+                send.start_send_unpin(Message::text("x")).unwrap();
+                let waits = Waker::from(Arc::clone(&sender));
+                let flushed = send.poll_flush_unpin(&mut Context::from_waker(&waits));
+                assert!(flushed.is_pending());
+                Poll::<()>::Pending
+            });
+        assert!(polled.is_pending());
+        assert_eq!(seen(&first), [0, 1]);
+        assert_eq!(seen(&second), [1, 0]);
+        assert_eq!(sender.0.load(Ordering::Relaxed), 1);
+        discard(waker);
     }
 
     struct Brittle(AtomicBool);

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// always polled with a waker that stands for both sides.
 ///
 /// No waker is called, cloned, or dropped with a lock held: that is the
-/// caller's code, and it may come straight back.
+/// caller's code, and it may come straight back. If one panics as it is woken
+/// or dropped, nobody else hears of it: the other half waits for the same
+/// wake, and the task can be long gone.
 #[derive(Default)]
 pub(super) struct Wakers {
     slots: SlotsLock<Slots>,
@@ -17,8 +19,8 @@ pub(super) struct Wakers {
 
 #[derive(Default)]
 struct Slots {
-    recv: Option<Waker>,
-    send: Option<Waker>,
+    recv: Option<CallerWaker>,
+    send: Option<CallerWaker>,
     /// A poll is running: a wake is recorded, and delivered when it ends.
     polling: bool,
     fired: bool,
@@ -28,7 +30,7 @@ struct Slots {
 }
 
 impl Slots {
-    fn slot(&mut self, side: Side) -> &mut Option<Waker> {
+    fn slot(&mut self, side: Side) -> &mut Option<CallerWaker> {
         match side {
             Side::Recv => &mut self.recv,
             Side::Send => &mut self.send,
@@ -43,14 +45,14 @@ impl Wakers {
 
     // No slots guard escapes this module. The split driver can enter here
     // while publishing a core, but no slots operation takes its lock.
-    pub(super) fn begin(&self, side: Side, mine: Waker) -> (Option<Waker>, bool) {
+    pub(super) fn begin(&self, side: Side, mine: CallerWaker) -> (Option<CallerWaker>, bool) {
         let mut slots = self.lock();
         slots.polling = true;
         let absent = slots.slot(side.other()).is_none();
         (slots.slot(side).replace(mine), absent)
     }
 
-    pub(super) fn contend(&self, side: Side, mine: Waker) -> Option<Waker> {
+    pub(super) fn contend(&self, side: Side, mine: CallerWaker) -> Option<CallerWaker> {
         let mut slots = self.lock();
         // This caller needs another turn even if the transport never fires.
         // It says nothing about whether the current read was put off.
@@ -90,7 +92,7 @@ impl Wakers {
         side: Side,
         own: bool,
         other: bool,
-    ) -> (Option<Waker>, Option<Waker>) {
+    ) -> (Option<CallerWaker>, Option<CallerWaker>) {
         let mut slots = self.lock();
         slots.polling = false;
         if self.interrupted() {
@@ -120,23 +122,20 @@ impl Wakers {
     /// half can be dropped from inside a poll.
     pub(super) fn forget(&self, side: Side) {
         let old = self.lock().slot(side).take();
-        let_go(old);
+        drop(old);
     }
 
-    pub(super) fn signal(&self) -> (Option<Waker>, Option<Waker>) {
+    pub(super) fn signal(&self) -> [Option<CallerWaker>; 2] {
         let mut slots = self.lock();
         if slots.polling {
             slots.fired = true;
-            return (None, None);
+            return [None, None];
         }
-        (slots.recv.take(), slots.send.take())
+        [slots.recv.take(), slots.send.take()]
     }
 
     pub(super) fn fire(&self) {
-        let (recv, send) = self.signal();
-        // The second is the other half's only wake, while the first can be that of a task that
-        // is long gone.
-        run_both(|| wake(recv), || wake(send));
+        wake_all(self.signal().into_iter().flatten());
     }
 }
 
@@ -147,12 +146,5 @@ impl Wake for Wakers {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.fire();
-    }
-}
-
-pub(super) fn wake(waker: Option<Waker>) {
-    if let Some(waker) = waker {
-        nothing_locked();
-        waker.wake();
     }
 }

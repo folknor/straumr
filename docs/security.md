@@ -406,7 +406,8 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`), and the owner and permissions of a key log
-  file on Windows (`src/tls/keylog/windows.rs`).
+  file on Windows (`src/tls/keylog/windows.rs`). In tests, a waker whose clone panics
+  (`src/stream/tests/sides.rs`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
   (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), macOS
   CFNetwork and System Configuration (`src/system/cfnetwork.rs`), and for PAC scripts
