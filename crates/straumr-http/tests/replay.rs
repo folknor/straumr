@@ -523,3 +523,60 @@ fn both_attempts_share_one_total() {
     drop(runtime);
     origin.done(BlockingClient::default(), 2);
 }
+
+#[test]
+fn a_probed_empty_reader_is_not_retried_on_a_stale_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let mut peer = Peer::accept_within(&listener, patience());
+        drop(listener);
+        read_head(&mut peer);
+        peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        assert!(read_head(&mut peer).starts_with("PUT / "));
+    });
+    let client = BlockingClient::try_new(Config {
+        replay: Replay::StaleConnection,
+        total_timeout: patience(),
+        ..Config::default()
+    })
+    .unwrap();
+    let warm = client.send(Request::get(&url).unwrap()).unwrap();
+    assert!(warm.bytes().unwrap().is_empty());
+    let request = Request::new(Method::PUT, &url)
+        .unwrap()
+        .body(Body::stream(futures_lite::io::empty(), Some(0)));
+    let error = client.send(request).err().unwrap();
+    peer.join().unwrap();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Truncated | ErrorKind::Transport
+    ));
+    assert_eq!(error.connection_reused(), Some(true));
+    assert!(error.lost_attempts().is_empty());
+}
+
+#[test]
+fn a_probed_empty_reader_is_not_replayed_for_a_preserved_method() {
+    let origin = Origin::new(vec![Box::new(|peer| {
+        assert!(read_head(peer).starts_with("PUT / "));
+        peer.write_all(b"HTTP/1.1 307 Redirect\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    })]);
+    let client = BlockingClient::try_new(Config {
+        redirects: Redirect::Follow(NonZeroUsize::MIN),
+        ..origin.config()
+    })
+    .unwrap();
+    let request = Request::new(Method::PUT, &origin.url)
+        .unwrap()
+        .body(Body::stream(futures_lite::io::empty(), Some(0)));
+    let response = client.send(request).unwrap();
+    assert_eq!(response.status, 307);
+    assert_eq!(
+        response.redirect_refused,
+        Some(RedirectRefusal::UnreplayableBody)
+    );
+    assert!(response.bytes().unwrap().is_empty());
+    origin.done(client, 1);
+}

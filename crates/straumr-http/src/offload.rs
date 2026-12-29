@@ -341,6 +341,40 @@ mod tests {
         assert!(places.try_take().is_some());
     }
 
+    #[test]
+    fn a_lost_producer_wakes_a_registered_waiter() {
+        let (send, receive) = channel::<()>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let done = ended.clone();
+        inside(async move {
+            assert_eq!(
+                receive.take().await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            done.store(true, SeqCst);
+        });
+        assert!(!ended.load(SeqCst));
+        drop(send);
+        assert!(ended.load(SeqCst));
+    }
+
+    #[test]
+    fn cancelling_after_handoff_passes_the_place_on() {
+        let places = Places::new(1);
+        let held = places.try_take().unwrap();
+        let mut first = Box::pin(places.take());
+        let mut second = Box::pin(places.take());
+        assert!(block_on(poll_once(&mut first)).is_none());
+        assert!(block_on(poll_once(&mut second)).is_none());
+        drop(held);
+        assert!(block_on(poll_once(&mut second)).is_none());
+        drop(first);
+        let next = block_on(poll_once(&mut second)).unwrap().unwrap();
+        assert!(places.try_take().is_none());
+        drop(next);
+        assert!(places.try_take().is_some());
+    }
+
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     /// An executor that polls the task inside of the wake.

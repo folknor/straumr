@@ -157,7 +157,10 @@ fn a_connection_that_lost_its_output_is_retired_before_its_answer_is_told() {
 fn a_loss_beside_an_interrupted_read_counts() {
     let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
     lose(&p);
-    p.interrupt([usize::MAX, 0, 0, 0]);
+    p.interrupt(Interruptions {
+        read: usize::MAX,
+        ..Default::default()
+    });
     for _ in 0..3 {
         assert!(p.turn());
     }
@@ -176,8 +179,9 @@ fn a_loss_beside_an_interrupted_read_counts() {
 /// One read ends an exchange whose upload is not over and another one, while a third waits.
 #[test]
 fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
-    let (mut p, mut first) =
-        pumped_with(h2, Duration::MAX, stuck(), |cfg| cfg.limits.h2_streams.0 = 3);
+    let (mut p, mut first) = pumped_with(h2, Duration::MAX, stuck(), |cfg| {
+        cfg.limits.h2_streams.0 = 3
+    });
     p.push(&SETTINGS);
     p.run();
     let [second, late] = [(); 2].map(|()| p.entry.reserve().unwrap());

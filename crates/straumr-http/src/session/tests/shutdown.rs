@@ -160,11 +160,14 @@ fn an_interrupted_close_is_not_retried_after_the_deadline() {
     p.script.0.lock().unwrap().at_close = Some(Box::new(move || {
         clock.0.lock().unwrap().now += FAREWELL_TIME;
     }));
-    p.interrupt([0, 0, 0, 1]);
+    p.interrupt(Interruptions {
+        close: 1,
+        ..Default::default()
+    });
     p.entry.capacity().drain(Retirement::PoolClosed);
     p.run();
     assert!(p.done);
-    assert_eq!(p.interrupted()[3], 1);
+    assert_eq!(p.interrupted().close, 1);
     assert_eq!(p.closes(), 0);
 }
 

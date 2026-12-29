@@ -11,6 +11,7 @@ use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
 mod deadlines;
 mod dispatch;
+mod evidence;
 mod exchanges;
 mod failures;
 mod losses;
@@ -232,6 +233,14 @@ impl<E: Engine> Wired<E> {
 /// A socket and a clock moved by hand, for a whole pump on this thread.
 #[derive(Clone)]
 struct Script(Arc<std::sync::Mutex<Scripted>>);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Interruptions {
+    read: usize,
+    write: usize,
+    flush: usize,
+    close: usize,
+}
+
 struct Scripted {
     now: Instant,
     /// Each is one read, or more if it is larger than that.
@@ -269,8 +278,8 @@ struct Scripted {
     fails: Option<io::ErrorKind>,
     /// How many of the next reads, writes, flushes and closes are interrupted, and how
     /// many were.
-    interrupts: [usize; 4],
-    interrupted: [usize; 4],
+    interrupts: Interruptions,
+    interrupted: Interruptions,
     /// Those errors panic when they are dropped.
     bombs: bool,
     /// How many of the next reads are put off, once none is interrupted any more.
@@ -283,13 +292,13 @@ struct Scripted {
     sleeps: Option<Instant>,
 }
 impl Scripted {
-    fn interrupt(&mut self, way: usize) -> io::Result<()> {
-        if self.interrupts[way] == 0 {
+    fn interrupt(&mut self, way: fn(&mut Interruptions) -> &mut usize) -> io::Result<()> {
+        if *way(&mut self.interrupts) == 0 {
             return Ok(());
         }
-        self.interrupts[way] -= 1;
-        self.interrupted[way] += 1;
-        assert!(self.interrupted[way] < 100_000, "one poll never ends");
+        *way(&mut self.interrupts) -= 1;
+        *way(&mut self.interrupted) += 1;
+        assert!(*way(&mut self.interrupted) < 100_000, "one poll never ends");
         Err(if self.bombs {
             io::Error::new(io::ErrorKind::Interrupted, Bomb::new())
         } else {
@@ -339,7 +348,7 @@ impl AsyncRead for Script {
             s.broke = true;
             straumr_time::say_loss(|| kind.into());
         }
-        s.interrupt(0)?;
+        s.interrupt(|calls| &mut calls.read)?;
         if s.excess == Some(false) {
             return Poll::Ready(Ok(out.len() + 1));
         }
@@ -390,7 +399,7 @@ impl AsyncWrite for Script {
         if !s.writes || s.room == 0 {
             return Poll::Pending;
         }
-        s.interrupt(1)?;
+        s.interrupt(|calls| &mut calls.write)?;
         s.broken()?;
         let n = bytes.len().min(s.room);
         s.room -= n;
@@ -402,7 +411,7 @@ impl AsyncWrite for Script {
         if !s.flushes {
             return Poll::Pending;
         }
-        s.interrupt(2)?;
+        s.interrupt(|calls| &mut calls.flush)?;
         s.broken()?;
         let behind = s.behind_flush.take();
         s.input.extend(behind);
@@ -416,7 +425,7 @@ impl AsyncWrite for Script {
             act();
             s = self.0.lock().unwrap();
         }
-        s.interrupt(3)?;
+        s.interrupt(|calls| &mut calls.close)?;
         s.closes += 1;
         if s.closes <= s.early {
             return Poll::Pending;
@@ -467,14 +476,14 @@ impl Pumped {
     fn closes(&self) -> usize {
         self.script.0.lock().unwrap().closes
     }
-    fn interrupt(&self, interrupts: [usize; 4]) {
+    fn interrupt(&self, interrupts: Interruptions) {
         self.script.0.lock().unwrap().interrupts = interrupts;
     }
     fn put_off(&self, reads: usize) {
         self.script.0.lock().unwrap().puts_off = reads;
     }
     /// How many calls were interrupted since the last time.
-    fn interrupted(&self) -> [usize; 4] {
+    fn interrupted(&self) -> Interruptions {
         std::mem::take(&mut self.script.0.lock().unwrap().interrupted)
     }
 }
@@ -524,8 +533,8 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         broke: false,
         ends: None,
         fails: None,
-        interrupts: [0; 4],
-        interrupted: [0; 4],
+        interrupts: Interruptions::default(),
+        interrupted: Interruptions::default(),
         bombs: false,
         puts_off: 0,
         put_off_after: None,

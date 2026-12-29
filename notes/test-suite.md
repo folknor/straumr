@@ -79,21 +79,9 @@ The client and server test roots each own a peer harness and cover much more tha
 
 Most useful additions would be a table of terminal transitions asserting code, event sequence, retained credit, slot ownership and response evidence together, paired trailer precedence cases, response preparation across different stream methods, and boundary tests distinguishing queued from consumed probe positions. Preserve the existing differential HTTP/1 response test, the HPACK long-name and oversize synchronization cases, and tests for reverse retirement, settings extrema and tunnel half-close. Agreement tests remain useful external checks after the duplicated production decisions are gone.
 
-## TST-083 - What tests of the session should tell apart
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-* Keep the scripted duplex and manual time in `session/tests.rs`. Replace the four-position interruption arrays and numeric selectors with named read, write, flush and close operations. Retain the deadline, loss and shutdown suites as tests of observed ordering. Move the white-box stage and offer tests alongside admission, and the departed-output tests alongside evidence.
-* Exercise preparation through both adapters with supplied empty bytes, verified empty streams, known positive and unknown streams. Check redirect and stale replay separately. Combine an overdue Expect with a pending read or zero H2 window, then a final response. Existing upload, exchange and driver body tests supply the relevant pieces.
-* Test the same opening stamp before, equal to and after a loss through checkout, offer and finished-dial handover. Test that two route tables with the same numeric waiter ID cannot spend each other's offers.
-
-Keep the reentrant wake and long handoff tests in `offload.rs`. Add producer disappearance with a live waiter and cancellation during permit handoff. The observable facts are completion, permit availability and wake order.
-
 ## TST-085 - Tests of the client are arranged by files
 
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Test domain transitions independently of file layout.** The 1,596-line pool test module covers path learning, scheduling, eviction, runtime isolation and hostile wake/drop behavior. Split by those contracts. The dial Scene manually constructs Connecting and Hop just to drive acquisition. Give it an acquisition harness independent of request history. Move the probed-reader replay case from body_tests alongside replay and pair it with a preserved-method redirect. Retain the end-to-end peers in `tests/replay.rs` and `tests/driver`, especially the tests of evidence after redirects and shared failures. `client/defaults.rs` exhaustively destructures fields, which is valuable, but parses source layout and manually renders the defaults. Keep the consumer-facing consistency check separate from a typed setting inventory. A field added to the inventory should require a unit, validation choice and public name.
+Split client/pool/tests by contract. Verify acquisition fixtures in client/dial/tests and separate the typed setting inventory from the rendering and source checks in client/defaults.rs.
 
 ## TST-089 - Transport tests are gated by drivers that they do not use
 

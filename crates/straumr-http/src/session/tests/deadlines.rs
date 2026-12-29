@@ -356,13 +356,19 @@ fn no_request_goes_out_on_the_word_of_an_interrupted_read() {
     let sent = p.output();
     let second = p.entry.reserve().unwrap();
     let mut call = queued(second, Deadline::NEVER, Body::empty());
-    p.interrupt([usize::MAX, 0, 0, 0]);
+    p.interrupt(Interruptions {
+        read: usize::MAX,
+        ..Default::default()
+    });
     for _ in 0..3 {
         assert!(p.turn());
-        assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL);
+        assert_eq!(p.interrupted().read, PUMP_STEPS_PER_POLL);
     }
     p.push(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    p.interrupt([3, 0, 0, 0]);
+    p.interrupt(Interruptions {
+        read: 3,
+        ..Default::default()
+    });
     p.run();
     assert_eq!(p.output(), sent);
     assert!(call.answer().is_err());
@@ -430,19 +436,25 @@ fn reads_that_are_put_off_come_before_the_verdict_and_do_not_put_it_off() {
     // Each time one read finds nothing while the flush is interrupted, and the next is
     // put off while the flush waits.
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
-    p.interrupt([0, 0, usize::MAX, 0]);
+    p.interrupt(Interruptions {
+        flush: usize::MAX,
+        ..Default::default()
+    });
     p.turn();
     p.interrupted();
     p.pass(HEAD);
     for left in (0..PUMP_STEPS_PER_POLL / 2).rev() {
         assert!(!call.pipe.finished());
-        p.interrupt([0, 0, 1, 0]);
+        p.interrupt(Interruptions {
+            flush: 1,
+            ..Default::default()
+        });
         {
             let mut script = p.script.0.lock().unwrap();
             (script.put_off_after, script.flushes) = (Some(1), true);
         }
         assert!(p.turn() || left == 0);
-        assert_eq!(p.interrupted()[2], 1);
+        assert_eq!(p.interrupted().flush, 1);
     }
     assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
 }
@@ -481,7 +493,10 @@ fn interrupted_reads_come_before_the_verdict_and_do_not_put_it_off() {
         p.run();
         p.pass(HEAD);
         p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
-        p.interrupt([if endless { usize::MAX } else { 3 }, 0, 0, 0]);
+        p.interrupt(Interruptions {
+            read: if endless { usize::MAX } else { 3 },
+            ..Default::default()
+        });
         p.turn();
         if endless {
             assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
@@ -496,24 +511,33 @@ fn interrupted_reads_come_before_the_verdict_and_do_not_put_it_off() {
 fn interrupted_writes_and_flushes_are_made_again() {
     for given_up in [true, false] {
         let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
-        p.interrupt([0, usize::MAX, 0, 0]);
+        p.interrupt(Interruptions {
+            write: usize::MAX,
+            ..Default::default()
+        });
         for _ in 0..3 {
             assert!(p.turn());
-            assert!((1..=PUMP_STEPS_PER_POLL).contains(&p.interrupted()[1]));
+            assert!((1..=PUMP_STEPS_PER_POLL).contains(&p.interrupted().write));
         }
         if given_up {
             p.pump = Box::pin(std::future::pending());
             assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
             continue;
         }
-        p.interrupt([0, 3, 3, 5]);
+        p.interrupt(Interruptions {
+            write: 3,
+            flush: 3,
+            close: 5,
+            ..Default::default()
+        });
         p.run();
-        assert_eq!(p.interrupted()[1..3], [3, 3]);
+        let calls = p.interrupted();
+        assert_eq!((calls.write, calls.flush), (3, 3));
         assert!(p.output().ends_with(b"\r\n\r\n"));
         p.push(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         p.run();
         assert_eq!(call.answer().unwrap().0.status.as_u16(), 204);
-        assert_eq!((p.done, p.closes(), p.interrupted()[3]), (true, 1, 5));
+        assert_eq!((p.done, p.closes(), p.interrupted().close), (true, 1, 5));
     }
 }
 
@@ -523,13 +547,26 @@ fn interrupted_writes_and_flushes_are_made_again() {
 fn the_error_of_an_interruption_can_panic_as_it_is_dropped() {
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
     p.script.0.lock().unwrap().bombs = true;
-    p.interrupt([1; 4]);
+    p.interrupt(Interruptions {
+        read: 1,
+        write: 1,
+        flush: 1,
+        close: 1,
+    });
     p.run();
     p.push(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\na");
     p.run();
     assert_eq!(call.answer().unwrap().0.status.as_u16(), 200);
     assert!(p.done);
-    assert_eq!(p.interrupted(), [1; 4]);
+    assert_eq!(
+        p.interrupted(),
+        Interruptions {
+            read: 1,
+            write: 1,
+            flush: 1,
+            close: 1
+        }
+    );
 }
 
 #[test]
@@ -537,10 +574,13 @@ fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
     let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
     p.push(&SETTINGS);
     p.run();
-    p.interrupt([0, usize::MAX, 0, 0]);
+    p.interrupt(Interruptions {
+        write: usize::MAX,
+        ..Default::default()
+    });
     p.pass(PING_INTERVAL);
     p.turn();
-    assert!(p.interrupted()[1] > 0);
+    assert!(p.interrupted().write > 0);
     p.pass(PING_TIMEOUT);
     p.turn();
     assert_eq!(call.refusal(), ErrorKind::PingTimeout);
@@ -553,22 +593,28 @@ fn interrupted_reads_after_a_failed_write_are_no_silence_and_have_an_end() {
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
     assert!(!p.turn() && !p.done);
-    p.interrupt([PUMP_STEPS_PER_POLL / 2, 0, 0, 0]);
+    p.interrupt(Interruptions {
+        read: PUMP_STEPS_PER_POLL / 2,
+        ..Default::default()
+    });
     p.push(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
     p.run();
     assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
 
     let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
-    p.interrupt([usize::MAX, 0, 0, 0]);
+    p.interrupt(Interruptions {
+        read: usize::MAX,
+        ..Default::default()
+    });
     for _ in 0..3 {
         assert!(p.turn());
-        assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL);
+        assert_eq!(p.interrupted().read, PUMP_STEPS_PER_POLL);
     }
     assert!(p.script.0.lock().unwrap().broke);
     p.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
     p.turn();
-    assert_eq!(p.interrupted()[0], PUMP_STEPS_PER_POLL);
+    assert_eq!(p.interrupted().read, PUMP_STEPS_PER_POLL);
     assert_eq!(call.refusal(), ErrorKind::Transport);
     p.run();
     assert!(p.done);

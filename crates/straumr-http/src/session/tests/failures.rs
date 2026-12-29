@@ -381,7 +381,10 @@ fn an_end_without_input_is_told_only_if_it_was_seen() {
                 script.input.extend(parts);
                 script.fails = fails;
             }
-            p.interrupt([interrupted, 0, 0, 0]);
+            p.interrupt(Interruptions {
+                read: interrupted,
+                ..Default::default()
+            });
             p.search();
             assert!(p.done, "{case}");
             assert!(call.answer().is_err(), "{case}");

@@ -16,7 +16,10 @@ fn an_interrupted_read_releases_no_body() {
         p.run();
         p.pass(CONTINUE);
         p.push(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
-        p.interrupt([if endless { usize::MAX } else { 1 }, 0, 0, 0]);
+        p.interrupt(Interruptions {
+            read: if endless { usize::MAX } else { 1 },
+            ..Default::default()
+        });
         p.turn();
         p.turn();
         assert_eq!(p.output().ends_with(b"~~~"), endless);
