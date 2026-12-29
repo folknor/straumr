@@ -882,10 +882,14 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
 /// explains a failed write, and is told in its place.
 /// It is asked without naming its type, since anybody may bring one, whatever features this
 /// crate has. The payload itself has to say so. A cause below it can be about another connection.
+pub(crate) fn peer_explained(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|payload| straumr_base::SaidByPeer::marks(payload))
+}
+
 pub(crate) fn explanation(error: Error) -> Option<Error> {
     if let Error::Io(e) = &error
-        && e.get_ref()
-            .is_some_and(|payload| straumr_base::SaidByPeer::marks(payload))
+        && peer_explained(e)
     {
         Some(error)
     } else {
