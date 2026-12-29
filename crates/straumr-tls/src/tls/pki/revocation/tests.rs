@@ -899,8 +899,8 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         let view = IssuerView {
             fingerprint: crate::CertSha256([0; 32]),
             position: None,
-            name: issuer.fields.subject,
-            spki: issuer.fields.spki,
+            name: issuer.fields.subject_der(),
+            spki: issuer.fields.spki_der(),
             key: &key,
             usage: issuer.fields.usage,
         };

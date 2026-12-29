@@ -90,7 +90,7 @@ where
 /// to be the same name, which a `RootCertStore` does not ask of a pin.
 fn parse_extra(input: RootInput<'_>) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
     input.anchor(Origin::Manual, |parsed| {
-        if !parsed.fields.self_issued {
+        if !parsed.fields.self_issued() {
             return Err(ExtraRootFault::NotSelfIssued);
         }
         Ok(parsed.fields.validity.clone())

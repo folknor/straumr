@@ -106,7 +106,7 @@ impl Platform {
         match answer {
             VerifierError::Refused(refusal)
                 if issuer_unknown(&refusal)
-                    && crate::x509::Certificate::parse_der(leaf)
+                    && crate::x509::StrictCertificate::read(leaf)
                         .is_ok_and(|c| super::pki::is_self_signed(&c, &self.policy)) =>
             {
                 VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))

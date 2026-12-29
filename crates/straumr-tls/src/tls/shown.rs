@@ -59,7 +59,10 @@ impl ShownChain {
             if let Ok(cert) = cert
                 && *first.entry(cert.fields.der).or_insert(at) == at
             {
-                subjects.entry(cert.fields.subject).or_default().push(at);
+                subjects
+                    .entry(cert.fields.subject_der())
+                    .or_default()
+                    .push(at);
             }
         }
         let mut links: Vec<Option<Link>> = Vec::with_capacity(certs.len());
@@ -78,7 +81,7 @@ impl ShownChain {
                 continue;
             }
             let mut signers = Vec::new();
-            for &by in subjects.get(fields.issuer).into_iter().flatten() {
+            for &by in subjects.get(fields.issuer_der()).into_iter().flatten() {
                 remaining = remaining
                     .checked_sub(1)
                     .ok_or(super::ConfigError::IdentityLinks { maximum })?;

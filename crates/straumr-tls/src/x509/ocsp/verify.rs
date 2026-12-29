@@ -290,7 +290,7 @@ impl<'a> Pair<'a> {
         Self {
             target: StatusTarget {
                 serial: Cow::Borrowed(&cert.serial),
-                issuer_name: cert.issuer,
+                issuer_name: cert.issuer_der(),
             },
             authority: Authority {
                 subject,
@@ -416,7 +416,7 @@ fn check_responder(
 ) -> Result<(), OcspCheckError> {
     // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
     let role = CaRole::OcspResponder;
-    if responder.issuer != issuer_name_der {
+    if responder.issuer_der() != issuer_name_der {
         return Err(OcspCheckError::ResponderIssuer);
     }
     let usage = responder.usage;

@@ -159,9 +159,9 @@ impl TrustAnchor {
             .check_critical_extensions(&cert)
             .map_err(StoreError::UnsupportedCritical)?;
         Ok(Self {
-            subject_der: cert.subject.to_vec(),
+            subject_der: cert.subject_der().to_vec(),
             key: IssuerKey::new(key),
-            spki_der: cert.spki.to_vec(),
+            spki_der: cert.spki_der().to_vec(),
             cert_sha256,
             key_usage: cert.usage,
             constraints: cert.constraints,
@@ -401,7 +401,7 @@ impl RootCertStore {
             return Ok(false);
         }
         Ok(self
-            .check_distrust(cert_der, cert.fields.spki, &IssuerKey::new(cert.key))
+            .check_distrust(cert_der, cert.fields.spki_der(), &IssuerKey::new(cert.key))
             .is_err())
     }
 

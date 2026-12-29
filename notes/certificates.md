@@ -37,18 +37,6 @@ place is said in the hygiene accounts.
 
 Give certificate extensions a closed set of known kinds plus an explicit unknown carrying the original OID. Generate the mapping both ways from one declaration and check uniqueness at compile time. Associate each codec with its OID and output type. Inspection should request a codec, never supply the pair. Have strict decoding match the known kinds exhaustively, including an explicit choice for inspection-only and opaque values. Return a typed interpretation together with any incomplete processing. Let a separate exhaustive role function in PKI decide eligibility for each processable kind. A new kind should force a choice even if every role refuses it. Keep the original extension bytes for emission and CT reconstruction. A CRL entry, a CRL, a request and the two OCSP extension positions share list framing, each with its own vocabulary and handling of critical values.
 
-## CERT-010 - A certificate that was read strictly is read again
-
-Strict parsing seeds structural success. It still discards the decoded key and fields. Consider a borrowed strict view with a private constructor for consumers that need both. Keep partial inspection lazy, keep trust separate and measure retained space before caching decoded fields.
-
-## CERT-012 - Issuer, subject and key are slices that can be swapped
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `build_tbs_raw` takes adjacent byte slices for issuer and subject, then SPKI and algorithm. `CertFields` exposes raw DER, TBS, signature, issuer, subject, SPKI and an independent `self_issued` bool. `Certificate::is_self_issued` recomputes the same byte equality.
-
-Proposed contract: A named TBS input record, typed borrowed Name and SPKI elements, and a name pair with one exact self-issuance predicate. Keep platform name equivalence separate. Distinguish a located TLV from a validated Name. `issuer_der` and `subject_der` only locate fields.
-
 ## CERT-013 - An extension is a bare identifier, a flag and bytes
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

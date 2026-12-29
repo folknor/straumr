@@ -770,16 +770,26 @@ fn issue_with_extensions_round_trip() {
     let parsed = Certificate::decode_checked(cert.to_der()).unwrap();
     let fields = parsed.fields;
     assert!(core::ptr::eq(fields.tbs, cert.tbs_der().unwrap()));
-    assert!(core::ptr::eq(fields.spki, cert.spki_der().unwrap()));
-    assert!(core::ptr::eq(fields.subject, cert.subject_der().unwrap()));
-    assert!(core::ptr::eq(fields.issuer, cert.issuer_der().unwrap()));
+    assert!(core::ptr::eq(fields.spki_der(), cert.spki_der().unwrap()));
+    assert!(core::ptr::eq(
+        fields.subject_der(),
+        cert.subject_der().unwrap()
+    ));
+    assert!(core::ptr::eq(
+        fields.issuer_der(),
+        cert.issuer_der().unwrap()
+    ));
     assert_eq!(fields.serial, cert.serial_number().unwrap());
     assert_eq!(fields.usage, ku);
     assert_eq!(fields.constraints.status, bc);
     assert_eq!(fields.constraints.eku, eku);
     let critical: Vec<_> = fields.critical.iter().map(|e| e.id).collect();
     assert_eq!(critical, cert.critical_extension_oids().unwrap());
-    assert!(fields.self_issued);
+    assert!(fields.self_issued());
+    let strict = crate::x509::StrictCertificate::read(cert.to_der()).unwrap();
+    assert_eq!(strict.issuer_der(), strict.subject_der());
+    assert!(strict.is_self_issued());
+    assert!(core::ptr::eq(strict.subject_der(), fields.subject_der()));
     crate::signature_registry::verify(&parsed.key, &fields.algorithm, fields.tbs, fields.signature)
         .unwrap();
     // Self-signature still verifies under the embedded key.

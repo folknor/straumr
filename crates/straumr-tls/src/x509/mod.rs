@@ -54,6 +54,38 @@ pub(crate) use signed::{AdmissionFailure, Admitted, Exhausted, SignatureBudget};
 mod signer;
 mod time;
 
+/// Strictly decoded fields and subject key borrowing the original bytes.
+/// This does not establish trust or verify the issuer signature.
+pub struct StrictCertificate<'a>(cert::ParsedCert<'a>);
+
+impl<'a> StrictCertificate<'a> {
+    pub fn read(der: &'a [u8]) -> Result<Self, Error> {
+        ParseBudget::STANDARD.admit(der.len(), 0)?;
+        Certificate::decode_checked(der).map(Self)
+    }
+    pub fn public_key(&self) -> &straumr_crypto::keys::AnyPublicKey {
+        &self.0.key
+    }
+    pub fn is_self_issued(&self) -> bool {
+        self.0.fields.self_issued()
+    }
+    pub fn issuer_der(&self) -> &'a [u8] {
+        self.0.fields.issuer_der()
+    }
+    pub fn subject_der(&self) -> &'a [u8] {
+        self.0.fields.subject_der()
+    }
+    pub fn validity(&self) -> &Validity {
+        &self.0.fields.validity
+    }
+    pub fn serial_number(&self) -> &SerialNumber {
+        &self.0.fields.serial
+    }
+    pub(crate) fn fields(&self) -> &cert::CertFields<'a> {
+        &self.0.fields
+    }
+}
+
 pub use cert::{CaStatus, Certificate, PreparedCertificate};
 pub use crl::{
     CertificateRevocationList, CrlBuilder, CrlError, CrlReason, PreparedCrl, RevokedCertificate,

@@ -142,7 +142,7 @@ fn an_installed_root_has_the_constraint_of_mozilla() {
     let mut limited = 0;
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         let cert = crate::x509::Certificate::decode_checked(der).unwrap();
-        let subject = cert.fields.subject;
+        let subject = cert.fields.subject_der();
         let names = |store: &RootCertStore| -> Vec<_> {
             let anchors = store.anchors_with_subject(subject);
             anchors.flat_map(|a| a.names().cloned()).collect()

@@ -24,19 +24,41 @@ pub(crate) struct CertFields<'a> {
     pub algorithm: SignatureAlgorithmIdentifier<'a>,
     pub signature: &'a [u8],
     pub serial: SerialNumber,
-    pub issuer: &'a [u8],
+    names: Names<'a>,
     pub validity: Validity,
-    pub subject: &'a [u8],
-    pub self_issued: bool,
+
     pub common_names: Vec<String>,
     pub subject_emails: Vec<String>,
-    pub spki: &'a [u8],
+    spki: SubjectKeyInfo<'a>,
     pub usage: KeyUsage,
     pub constraints: CaConstraints,
     pub policies: Policies,
     pub san: SubjectAltNames<'a>,
     pub critical: Vec<CriticalExtension<'a>>,
     pub ocsp_nocheck: bool,
+}
+
+/// Constructed only after the two Name elements have been validated.
+struct Names<'a> {
+    issuer: ValidatedName<'a>,
+    subject: ValidatedName<'a>,
+}
+struct ValidatedName<'a>(&'a [u8]);
+struct SubjectKeyInfo<'a>(&'a [u8]);
+
+impl<'a> CertFields<'a> {
+    pub(crate) fn issuer_der(&self) -> &'a [u8] {
+        self.names.issuer.0
+    }
+    pub(crate) fn subject_der(&self) -> &'a [u8] {
+        self.names.subject.0
+    }
+    pub(crate) fn spki_der(&self) -> &'a [u8] {
+        self.spki.0
+    }
+    pub(crate) fn self_issued(&self) -> bool {
+        super::same_name(self.issuer_der(), self.subject_der())
+    }
 }
 
 impl core::fmt::Debug for CertFields<'_> {
@@ -257,7 +279,7 @@ impl<'a> SubjectAltNames<'a> {
 impl<'a> CertFields<'a> {
     /// The caller applies its active key policy after structural decoding.
     pub(crate) fn subject_key(&self) -> Result<AnyPublicKey, Error> {
-        read_subject_key(self.spki)
+        read_subject_key(self.spki_der())
     }
 
     /// [`Certificate::verify_signature_with`] without reading the certificate again. That the
@@ -367,13 +389,14 @@ impl Certificate {
             algorithm: signed.algorithm()?,
             signature: signed.signature(),
             serial: frame.serial,
-            self_issued: frame.subject == frame.issuer,
-            issuer: frame.issuer,
+            names: Names {
+                issuer: ValidatedName(frame.issuer),
+                subject: ValidatedName(frame.subject),
+            },
             validity: frame.validity,
-            subject: frame.subject,
             common_names: frame.common_names,
             subject_emails: frame.subject_emails,
-            spki: frame.spki,
+            spki: SubjectKeyInfo(frame.spki),
             usage: contents.usage,
             constraints: CaConstraints {
                 status,

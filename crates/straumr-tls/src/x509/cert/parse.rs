@@ -83,6 +83,10 @@ impl<'a, V, A> Located<'a, V, A> {
     }
 }
 
+fn same_name(issuer: &[u8], subject: &[u8]) -> bool {
+    issuer == subject
+}
+
 impl Version {
     fn read(seq: &mut Reader<'_>) -> Result<Self, Error> {
         // `version [0] EXPLICIT Version DEFAULT v1`, so v1 (0) is never written.
@@ -209,8 +213,7 @@ impl Certificate {
     /// qualifier or an `otherName`. Path validation refuses both.
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
-        crate::x509::ParseBudget::STANDARD.admit(der.len(), 0)?;
-        Self::decode_checked(der)?;
+        crate::x509::StrictCertificate::read(der)?;
         let cert = Self::owned(der.to_vec());
         // The strict frame and SAN checks include every structural check.
         cert.document
@@ -294,8 +297,8 @@ impl Certificate {
     /// Uses the same exact Name comparison as chain building. A rollover
     /// can be self-issued without being signed by its new subject key.
     // Envelope-only certificates have no parsed frame to query.
-    pub(crate) fn is_self_issued(&self) -> Result<bool, Error> {
-        Ok(self.subject_der()? == self.issuer_der()?)
+    pub fn is_self_issued(&self) -> Result<bool, Error> {
+        Ok(same_name(self.issuer_der()?, self.subject_der()?))
     }
 
     /// The certificate subject.

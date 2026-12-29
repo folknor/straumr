@@ -153,7 +153,7 @@ pub(super) fn check_staple(
             .roots
             .check_distrust(
                 responder.der,
-                responder.spki,
+                responder.spki_der(),
                 &super::search::IssuerKey::new(parsed.key),
             )
             .map_err(refused)?;
@@ -198,7 +198,7 @@ pub(super) fn check_revocation(
 ) -> Result<(), Fault> {
     let Coverage::Lists(candidates) = rules
         .crls
-        .coverage(cert.issuer, issuer.usage)
+        .coverage(cert.issuer_der(), issuer.usage)
         .map_err(|reason| Fault::at(reason, issuer.position))?
     else {
         return Ok(());

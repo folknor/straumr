@@ -225,12 +225,13 @@ pub(super) fn verify_cert_against_issuer(
 }
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
-pub(crate) fn is_self_signed(cert: &Certificate, policy: &SignaturePolicy) -> bool {
-    cert.is_self_issued() == Ok(true)
-        && cert
-            .spki_der()
-            .and_then(|spki| policy.key_from_spki(Use::Chain, spki))
-            .is_ok_and(|key| cert.verify_signature_with_policy(&key, policy).is_ok())
+pub(crate) fn is_self_signed(
+    cert: &crate::x509::StrictCertificate<'_>,
+    policy: &SignaturePolicy,
+) -> bool {
+    cert.is_self_issued()
+        && policy.admit_key(Use::Chain, cert.public_key()).is_ok()
+        && verify_cert_against_issuer(cert.fields(), cert.public_key(), policy).is_ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

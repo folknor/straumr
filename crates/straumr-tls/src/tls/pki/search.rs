@@ -449,7 +449,7 @@ impl<'a> PathState<'a> {
         work: &mut Work,
     ) -> Result<Self, CertificateReason> {
         let mut next = self.clone();
-        if !child.cert.self_issued {
+        if !child.cert.self_issued() {
             next.remaining = next
                 .remaining
                 .checked_sub(1)
@@ -459,7 +459,7 @@ impl<'a> PathState<'a> {
         let ca = &child.cert.constraints;
         next.constrain(ca, &ca.names, CaRole::Intermediate)?;
         next.policies
-            .intermediate(&child.cert.policies, child.cert.self_issued)?;
+            .intermediate(&child.cert.policies, child.cert.self_issued())?;
         next.path.push(child);
         Ok(next)
     }
@@ -523,9 +523,9 @@ impl<'a> Discovery<'a> {
         while cursor < queue.len() {
             let mut reached = queue[cursor];
             cursor += 1;
-            let name = reached.child.cert.issuer;
+            let name = reached.child.cert.issuer_der();
             // Each of the bounded pool's names is expanded at most once for a kind.
-            for before in names.iter().filter(|n| n.child.cert.issuer == name) {
+            for before in names.iter().filter(|n| n.child.cert.issuer_der() == name) {
                 reached.exempt &= !before.exempt;
                 reached.ordinary &= !before.ordinary;
             }
@@ -533,7 +533,7 @@ impl<'a> Discovery<'a> {
                 continue;
             }
             names.push(reached);
-            for child in pool[1..].iter().filter(|c| c.cert.subject == name) {
+            for child in pool[1..].iter().filter(|c| c.cert.subject_der() == name) {
                 let next = Reached {
                     child,
                     exempt: reached.exempt,
@@ -567,10 +567,11 @@ impl<'a> Discovery<'a> {
         // The certificates can lead back to each other, so until nothing is new.
         loop {
             let found = self.all[1..].iter().find(|c| {
-                (picked(c) || names.contains(&c.cert.subject)) && !names.contains(&c.cert.issuer)
+                (picked(c) || names.contains(&c.cert.subject_der()))
+                    && !names.contains(&c.cert.issuer_der())
             });
             match found {
-                Some(c) => names.push(c.cert.issuer),
+                Some(c) => names.push(c.cert.issuer_der()),
                 None => return names,
             }
         }
@@ -650,8 +651,8 @@ impl<'a> Issuer<'a> {
             Self::Intermediate(c) => IssuerView {
                 fingerprint: c.fingerprint,
                 position: Some(c.index),
-                name: c.cert.subject,
-                spki: c.cert.spki,
+                name: c.cert.subject_der(),
+                spki: c.cert.spki_der(),
                 key: &c.key,
                 usage: c.cert.usage,
             },
@@ -672,7 +673,10 @@ impl Verifier<'_> {
             return Err(CertificateReason::InvalidSerial);
         }
         let key = IssuerKey::new(key);
-        let fingerprint = self.rules.roots.check_distrust(cert.der, cert.spki, &key)?;
+        let fingerprint = self
+            .rules
+            .roots
+            .check_distrust(cert.der, cert.spki_der(), &key)?;
         // The leaf signs the handshake, and may do so by other rules.
         let usage = if index == 0 {
             Use::Handshake
@@ -792,8 +796,9 @@ impl Verifier<'_> {
         for child in found.sources() {
             // A name match alone cannot attribute another certificate's
             // expiration or other refusal to this child.
-            if let Some((_, index, cause)) =
-                rejected.iter().find(|(n, _, _)| n == child.cert.issuer)
+            if let Some((_, index, cause)) = rejected
+                .iter()
+                .find(|(n, _, _)| n == child.cert.issuer_der())
             {
                 let cause = CertificateReason::RejectedIssuerCandidate(Box::new(cause.clone()));
                 work.failure.remember(Fault::at(cause, *index));
@@ -824,7 +829,7 @@ impl Verifier<'_> {
         // Prefer a direct issuer, then an exact pin that somebody else issued,
         // then longer paths.
         let direct = roots
-            .anchors_with_subject(leaf.cert.issuer)
+            .anchors_with_subject(leaf.cert.issuer_der())
             .filter_map(|a| {
                 // A pin is no issuer, whatever its key.
                 let route = if exact(leaf, a) {
@@ -842,12 +847,14 @@ impl Verifier<'_> {
         // `IssuerPolicy` can deny a key the first and never the second, and a server
         // that takes the authority of its clients would let that authority in as a client.
         let pins = roots
-            .anchors_with_subject(leaf.cert.subject)
-            .filter(|a| a.grant(exact(leaf, a), leaf.cert.self_issued) == Some(Grant::ExternalPin))
+            .anchors_with_subject(leaf.cert.subject_der())
+            .filter(|a| {
+                a.grant(exact(leaf, a), leaf.cert.self_issued()) == Some(Grant::ExternalPin)
+            })
             .map(|a| (leaf, a, anywhere));
         let longer = found.names[1..].iter().flat_map(|reached| {
             roots
-                .anchors_with_subject(reached.child.cert.issuer)
+                .anchors_with_subject(reached.child.cert.issuer_der())
                 .filter(|a| {
                     if exempt(a) {
                         reached.exempt
@@ -880,7 +887,7 @@ impl Verifier<'_> {
                 phase: Phase::Explain,
             };
             'left_out: for child in found.sources() {
-                for a in roots.anchors_with_subject(child.cert.issuer) {
+                for a in roots.anchors_with_subject(child.cert.issuer_der()) {
                     if !left_out(child, a) {
                         continue;
                     }
@@ -897,12 +904,12 @@ impl Verifier<'_> {
         // Only a missing issuer or a namesake with a different key
         // warrants testing an untrusted self signature. It cannot mask
         // distrust, policy, expiry or revocation.
-        if leaf.cert.self_issued
+        if leaf.cert.self_issued()
             && failure.reason.can_explain_as_self_signed()
             && !self
                 .rules
                 .roots
-                .anchors_with_subject(leaf.cert.subject)
+                .anchors_with_subject(leaf.cert.subject_der())
                 .any(|a| a.key.digest() == leaf.key.digest())
         {
             // This check can only refine the diagnosis. Keep the refusal
@@ -920,7 +927,7 @@ impl Verifier<'_> {
             && self
                 .rules
                 .roots
-                .anchors_with_subject(leaf.cert.issuer)
+                .anchors_with_subject(leaf.cert.issuer_der())
                 .next()
                 .is_none()
         {
@@ -967,7 +974,7 @@ impl Verifier<'_> {
         work: &mut Work,
     ) -> Result<PathState<'a>, Fault> {
         let grant = anchor
-            .grant(exact, leaf.cert.self_issued)
+            .grant(exact, leaf.cert.self_issued())
             .ok_or(CertificateReason::ExactAnchorRequired)?;
         if kind == LeafKind::ExactAnchor && grant == Grant::Issue {
             // Of the leaf, whichever certificate led to this anchor.
@@ -1073,7 +1080,7 @@ impl Verifier<'_> {
         if !exact {
             let mut issuer = Issuer::Anchor(anchor);
             for child in candidates.iter().rev() {
-                if child.cert.issuer != issuer.view().name {
+                if child.cert.issuer_der() != issuer.view().name {
                     return Err(Fault::at(CertificateReason::UnknownIssuer, child.index));
                 }
                 if let Some(next) = self.step(&state, issuer, child, &mut work)? {
@@ -1255,7 +1262,8 @@ impl Verifier<'_> {
         let name = issuer.view().name;
         for &child in route.order {
             let leaf = child.index == 0;
-            if child.cert.issuer != name || state.path.iter().any(|c| c.index == child.index) {
+            if child.cert.issuer_der() != name || state.path.iter().any(|c| c.index == child.index)
+            {
                 continue;
             }
             if leaf && matches!(route.phase, Phase::Explain) && self.refused_issuer(state).is_none()
