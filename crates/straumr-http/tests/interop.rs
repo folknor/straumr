@@ -380,7 +380,7 @@ lines.on("close",()=>process.exit(0))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":own.key.to_pkcs8_pem().as_str(),"cert":own.certificate.to_pem()})).unwrap();
+        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":own.key().to_pkcs8_pem().as_str(),"cert":own.certificate().to_pem()})).unwrap();
         let mut port = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)

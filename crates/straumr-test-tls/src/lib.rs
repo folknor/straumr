@@ -5,17 +5,17 @@
 
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
-    rng::OsRng,
+    rng::{CryptoRng, OsRng, RngCore},
 };
-use straumr_test_support::{VALID_FROM, VALID_UNTIL};
+use straumr_test_support::{FIXTURE, UnixValidity};
 use straumr_tls::{
     tls::{Identity, RootCertStore, SigningKey, Trust},
-    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    x509::{CertSigner, Certificate, DistinguishedName, Error, Time, Validity},
 };
 
 /// For a certificate whose dates are not what a test is about.
 pub fn validity() -> Validity {
-    between((VALID_FROM, VALID_UNTIL))
+    between(FIXTURE)
 }
 
 /// Around now, and short enough for whatever a system asks.
@@ -23,36 +23,63 @@ pub fn recent_validity() -> Validity {
     between(straumr_test_support::recent_validity())
 }
 
-fn between((from, until): (u64, u64)) -> Validity {
-    Validity::new(Time::from_unix(from), Time::from_unix(until))
+pub fn between(dates: UnixValidity) -> Validity {
+    Validity::new(
+        Time::from_unix(dates.from()),
+        Time::from_unix(dates.until()),
+    )
 }
 
 /// A certificate that signed itself, with its key. Each one is new.
 pub struct ServerCertificate {
-    pub certificate: Certificate,
-    pub key: EcdsaPrivateKey,
+    certificate: Certificate,
+    key: EcdsaPrivateKey,
 }
 
 impl ServerCertificate {
     /// On P-256, for the name `localhost` and no address.
     pub fn localhost() -> Self {
-        let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+        Self::localhost_with(&validity(), &mut OsRng).unwrap()
+    }
+
+    pub fn localhost_with(
+        dates: &Validity,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, Error> {
+        let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let certificate = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("localhost"),
-            &validity(),
+            dates,
             1,
             false,
             &["localhost"],
-        )
-        .unwrap();
-        Self { certificate, key }
+        )?;
+        Ok(Self { certificate, key })
     }
 
     /// On P-384, for 127.0.0.1 and these names: [`Certificate::loopback_server`].
     pub fn loopback(names: &[&str]) -> Self {
-        let (certificate, key) = Certificate::loopback_server(&validity(), names).unwrap();
-        Self { certificate, key }
+        Self::loopback_with(names, &validity(), &mut OsRng).unwrap()
+    }
+
+    pub fn loopback_with(
+        names: &[&str],
+        dates: &Validity,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, Error> {
+        let (certificate, key) = Certificate::loopback_server_with_rng(dates, names, rng)?;
+        Ok(Self { certificate, key })
+    }
+
+    pub fn certificate(&self) -> &Certificate {
+        &self.certificate
+    }
+    pub fn key(&self) -> &EcdsaPrivateKey {
+        &self.key
+    }
+    pub fn into_parts(self) -> (Certificate, EcdsaPrivateKey) {
+        (self.certificate, self.key)
     }
 
     pub fn identity(&self) -> Identity {
@@ -81,4 +108,22 @@ fn the_dates_are_what_they_are_called() {
         (validity().not_before, validity().not_after),
         (begins, ends)
     );
+}
+
+#[test]
+fn certificate_builders_propagate_entropy_failure() {
+    use straumr_crypto::rng::RngError;
+    struct NoneAvailable;
+    impl CryptoRng for NoneAvailable {}
+    impl RngCore for NoneAvailable {
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+            Err(RngError::Unavailable)
+        }
+    }
+    for result in [
+        ServerCertificate::localhost_with(&validity(), &mut NoneAvailable),
+        ServerCertificate::loopback_with(&[], &validity(), &mut NoneAvailable),
+    ] {
+        assert!(matches!(result, Err(Error::Entropy(RngError::Unavailable))));
+    }
 }

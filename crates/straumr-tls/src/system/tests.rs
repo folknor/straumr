@@ -41,8 +41,11 @@ fn long_past() -> Validity {
 /// Valid now, and for no longer than macOS lets a server certificate be: 825
 /// days below a root the caller supplied.
 fn current() -> Validity {
-    let (from, until) = straumr_test_support::recent_validity();
-    Validity::new(Time::from_unix(from), Time::from_unix(until))
+    let dates = straumr_test_support::recent_validity();
+    Validity::new(
+        Time::from_unix(dates.from()),
+        Time::from_unix(dates.until()),
+    )
 }
 /// A root that calls itself `name`.
 fn root(name: &str, key: &EcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {

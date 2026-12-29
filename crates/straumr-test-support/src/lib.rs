@@ -25,7 +25,9 @@ pub mod pem;
 pub mod random;
 mod server;
 pub use clock::{AskedClock, HandClock, SkewedClock};
-pub use dates::{EXPIRED, VALID_FROM, VALID_UNTIL, recent_validity};
+pub use dates::{
+    EXPIRED, FIXTURE, UnixValidity, VALID_FROM, VALID_UNTIL, recent_at, recent_validity,
+};
 pub use full::{Connection, arrived, fill};
 pub use head::{Head, head_so_far, next_head, read_head, read_head_async, receive_head};
 pub use hex::{from_hex, from_hex_vec};

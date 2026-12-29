@@ -277,18 +277,6 @@ Test Server::concurrent starts one scoped thread per connection. Stop is effecti
 
 HandClock::at still samples wall time, even for dated and undated construction that overwrites it. SkewedClock uses unchecked addition and a private 5 ms recheck. Paused time detection, in `straumr-test-wait`, spins up to 50 million system reads and assumes the host clock advances. Supply both initial times explicitly, check arithmetic and move runtime construction and paused-time proof into one owner. Test overflow, unavailable wall time and a stationary source. Real system measurements still need real clocks.
 
-## KIT-050 - Dates and keys of test certificates are plain values from the system
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Test TLS properly converts shared date seconds because support cannot depend on TLS. Its equality test pins the intended dates. Recent validity now spans exactly 90 days in the working file. It still reads SystemTime directly and subtracts a day unchecked. Localhost generates an OS-backed P-256 key and loopback invokes the generating constructor. Expose supplied-time and supplied-entropy fixture builders with convenience wrappers and test boundary dates and entropy failure. Keep system-verifier tests on actual recent dates. Extend test-validity-owner to fixture constructors beyond its current literal UTC spelling.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`straumr-test-support/src/dates.rs` hands out bare Unix seconds and a pair. `straumr-test-tls/src/lib.rs::between` assigns order and units. Put a named inclusive validity interval of Unix seconds below TLS, with checked construction and first-expired derived from its end. Keep the X.509 conversion above TLS. The calendar assertion and recent span test check different properties and should stay.
-
-`ServerCertificate` has independently writable public certificate and key fields. The constructors establish a matching pair but `identity` later assumes one and unwraps. Make the pair private with borrowing accessors and explicit consuming parts. Give tests needing mismatches a separate raw construction path. Keep the distinction between DNS-only localhost and loopback with an IP address.
-
 ## KIT-051 - The search for freed memory is one per process
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

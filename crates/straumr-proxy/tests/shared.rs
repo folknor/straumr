@@ -148,7 +148,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
         let home = scratch.path().to_str().unwrap();
         let (config, own) = certified(&[b"http/1.1"]);
         let roots = scratch.path().join("roots.pem");
-        files::install(&scratch, own.certificate.to_pem().as_bytes());
+        files::install(&scratch, own.certificate().to_pem().as_bytes());
         let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&fetches);
         let server = serve(move |s| {
@@ -234,7 +234,7 @@ fn the_trust_of_the_machine_or_none() {
                 ),
             ],
             &[
-                &|| files::install(&scratch, own.certificate.to_pem().as_bytes()),
+                &|| files::install(&scratch, own.certificate().to_pem().as_bytes()),
                 &|| files::remove(&scratch),
             ],
         );

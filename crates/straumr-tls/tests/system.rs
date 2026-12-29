@@ -30,8 +30,11 @@ fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
 fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     // Short-lived and marked for servers, or macOS finds more wrong with it
     // than the root and the name.
-    let (from, until) = straumr_test_support::recent_validity();
-    let valid = Validity::new(Time::from_unix(from), Time::from_unix(until));
+    let dates = straumr_test_support::recent_validity();
+    let valid = Validity::new(
+        Time::from_unix(dates.from()),
+        Time::from_unix(dates.until()),
+    );
     let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
     let key = SigningKey::Ecdsa(key);
     let der = cert.to_der().to_vec();
