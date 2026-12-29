@@ -5,7 +5,7 @@
 use super::ecdhe::{Curve, EcdheKey};
 use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
 use crate::tls::groups::Exchange;
-use crate::tls::{Error, HandshakeMessage, KeyShareRule, ProtocolFault};
+use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::mlkem::{
@@ -61,7 +61,7 @@ const P384: Curve = Curve::Nist(CurveId::P384);
 fn exchange(group: Group) -> Result<Exchange, Error> {
     crate::tls::NamedGroup::from_wire(group)
         .map(crate::tls::NamedGroup::exchange)
-        .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))
+        .ok_or(InternalFault::UnsupportedGroup.into())
 }
 
 /// Both shares and the input to HKDF use the same component order.
@@ -137,7 +137,7 @@ impl Shares {
         let mut shares = Vec::with_capacity(entries.len());
         let mut keys = Vec::with_capacity(entries.len());
         for reservation in entries {
-            let group = reservation.group().ok_or(Error::InappropriateState)?;
+            let group = reservation.group().ok_or(InternalFault::UnsupportedGroup)?;
             let (share, key) = reservation.share();
             shares.push((group, super::outgoing(share)));
             keys.push(key);
@@ -175,7 +175,7 @@ impl ClientExchange {
             .map(Material::group)
             .eq(first.iter().copied().map(Some))
         {
-            return Err(Error::InappropriateState);
+            return Err(InternalFault::FirstShares.into());
         }
         Ok(Self {
             reserved,
@@ -341,8 +341,19 @@ mod tests {
     fn the_engine_must_choose_a_supported_group() {
         let mut rng = crate::test_util::drbg(b"unsupported", b"nonce");
         let group = Group::numbered(0x0a0a);
-        let expected = Some(Error::Internal(crate::tls::InternalFault::UnsupportedGroup));
+        let expected = Some(InternalFault::UnsupportedGroup.into());
         assert_eq!(Reserved::new(group, &mut rng).err(), expected);
         assert_eq!(answer(group, &[], &mut rng).err(), expected);
+    }
+
+    #[test]
+    fn first_shares_follow_the_order_of_the_offer() {
+        let (x, p) = (Group::X25519, Group::SECP256R1);
+        let mut rng = crate::test_util::drbg(b"first shares", b"nonce");
+        let mut first = |shares: &[Group]| ClientExchange::new(&[x, p], shares, &mut rng).err();
+        assert_eq!(first(&[x, p]), None);
+        for shares in [&[p, x][..], &[Group::SECP384R1]] {
+            assert_eq!(first(shares), Some(InternalFault::FirstShares.into()));
+        }
     }
 }

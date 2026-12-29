@@ -23,7 +23,7 @@
 //! listed in, fails the run.
 
 use super::isolate;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Args, Failure, Markers, Outcome, Report};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -211,8 +211,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--reads must be positive"));
     }
 
-    let mut phases = Phases::start(markers);
-    let scratch = isolate::enter(args, Some(HELPERS))?;
+    let (scratch, mut phases) = isolate::start(args, Some(HELPERS), markers)?;
     let shell = args.string("helper-shell")?;
     let sleep = args.string("helper-sleep")?;
     args.finish()?;

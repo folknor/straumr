@@ -240,6 +240,13 @@ pub fn target_ok(method: &[u8], target: &[u8]) -> bool {
     }
 }
 
+fn connection_options(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+    value
+        .split(|&b| b == b',')
+        .map(trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn trim(mut s: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] = s {
         s = rest;
@@ -712,7 +719,7 @@ pub fn response_verdict(
         Some(n) => ResponseBody::Length(n),
     };
     let closes = |name: &[u8]| {
-        let mut options = named(fields, name).into_iter().flat_map(list);
+        let mut options = named(fields, name).into_iter().flat_map(connection_options);
         options.any(|option| option.eq_ignore_ascii_case(b"close"))
     };
     let close = closes(b"connection")
@@ -765,7 +772,10 @@ fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>, max_body: u64) 
 
     let elements =
         |name: &[u8]| -> Vec<&[u8]> { named(&fields, name).into_iter().flat_map(list).collect() };
-    let options = elements(b"connection");
+    let options: Vec<_> = named(&fields, b"connection")
+        .into_iter()
+        .flat_map(connection_options)
+        .collect();
     let option = |name: &[u8]| options.iter().any(|o| o.eq_ignore_ascii_case(name));
     // RFC 9112 section 9.3.
     let keep_alive = !option(b"close") && (http11 || option(b"keep-alive"));

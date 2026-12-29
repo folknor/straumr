@@ -27,7 +27,7 @@
 use super::isolate;
 use super::peer::{CLOSE, Peer, ZONE, dropped, is_silent};
 use super::support::{client, config, exchange, through};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Failure, Markers, Outcome, Report, millis};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -137,8 +137,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject(format!("--rounds {rounds}: 1 to {MAX_ROUNDS}")));
     }
 
-    isolate::enter(args, None)?;
-    let mut phases = Phases::start(markers);
+    let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(DNS_DELAY)?;
     let ports = peer.ports;
     let lanes = if setting == "dns" { LANES } else { 1 };

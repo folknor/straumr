@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use super::super::config::AlpnList;
 use super::super::conn::{ClientConnection, ServerConnection, ServerConnection12, ServerOpening};
-use super::super::error::{AlertDescription, Error};
+use super::super::error::{AlertDescription, Error, InternalFault};
 use super::super::limits::MAX_HS_PEEK;
 use super::super::version::{ProtocolVersion, Version};
 use super::ConfigRng;
@@ -132,7 +132,7 @@ impl SessionEngine for ServerSelector {
                     rng,
                 }) = self.pending.take()
                 else {
-                    return (self, Err(Error::InappropriateState));
+                    return (self, Err(InternalFault::HandshakeState.into()));
                 };
                 match version {
                     Version::Tls13 => {

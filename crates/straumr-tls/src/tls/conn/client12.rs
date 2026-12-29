@@ -27,6 +27,7 @@ use super::hello::{Advertisement, Mode, Proposal};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record12::Records12;
+use crate::tls::InternalFault;
 use crate::tls::Offer;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::handshake12::{CertificateRequest12, ClientKeyExchange, ServerHelloDone};
@@ -197,7 +198,7 @@ impl Ephemerals {
     /// The one for `group`.
     fn choose(self, group: NamedGroup) -> Result<EcdheKey, Error> {
         let key = self.0.into_iter().find(|(g, _)| *g == group);
-        let (_, key) = key.ok_or(Error::InappropriateState)?;
+        let (_, key) = key.ok_or(InternalFault::MissingEphemeral)?;
         Ok(key)
     }
 }
@@ -434,12 +435,20 @@ fn on_server_hello(
         return Err(VersionFault::ServerHello12Extension.into());
     }
 
-    // Only extensions legal in a TLS 1.2 ServerHello that this client
-    // offers (RFC 5246 §7.4.1.4). EMS and record limits are checked
-    // against the actual offer below, including after a version handoff.
+    // Check responses against what this client offered (RFC 5246 §7.4.1.4).
+    // EMS and record limits are checked below, including after a version handoff.
     let unasked = |ty| Err(Fault::Extension(THIS, ty, ExtensionRule::Unasked).into());
     for (ty, data) in &sh.extensions {
         match *ty {
+            // RFC 8422 §5.2 defines only point formats here, but some Big-IP
+            // servers echo supported_groups too. Check its framing and ignore
+            // the hint. Only our original offer constrains ServerKeyExchange.
+            ExtensionType::SUPPORTED_GROUPS => {
+                if !offer.offered(*ty) {
+                    return unasked(*ty);
+                }
+                ext::parse_supported_groups(data, THIS)?;
+            }
             ExtensionType::EC_POINT_FORMATS => {
                 ext::check_ec_point_formats(data, THIS)?;
             }
@@ -614,19 +623,18 @@ fn on_server_hello_done(
     // so the EMS session_hash includes it. Neither message is sent before
     // there is a signature, or a client that cannot sign would show its
     // certificate, in the clear, ahead of the alert.
-    let chain = match answer {
-        CertificateAnswer12::NotAsked => None,
-        CertificateAnswer12::Without => Some(&[][..]),
-        CertificateAnswer12::Under(_) => Some(
-            prepared_signer
-                .as_ref()
-                .ok_or(Error::InappropriateState)?
-                .identity
-                .chain(),
-        ),
+    let encode = |chain: &[Vec<u8>]| {
+        CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new())
     };
-    let certificate =
-        chain.map(|chain| CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new()));
+    let (certificate, signing) = match answer {
+        CertificateAnswer12::NotAsked => (None, None),
+        CertificateAnswer12::Without => (Some(encode(&[])), None),
+        CertificateAnswer12::Under(scheme) => {
+            let signer = prepared_signer.ok_or(InternalFault::MissingSigner)?;
+            let certificate = encode(signer.identity.chain());
+            (Some(certificate), Some((*scheme, signer)))
+        }
+    };
     if let Some(certificate) = &certificate {
         transcript.update(certificate);
     }
@@ -638,25 +646,23 @@ fn on_server_hello_done(
     // CertificateVerify (RFC 5246 §7.4.8) is signed over the raw concatenated handshake
     // messages from CH up to and including ClientKeyExchange - the signer hashes
     // them internally per its scheme.
-    let verify = match answer {
-        CertificateAnswer12::Under(scheme) => {
-            let signature = prepared_signer
-                .ok_or(Error::InappropriateState)?
-                .sign(
-                    ProtocolVersion::TLSv1_2,
-                    *scheme,
-                    transcript.buffered_bytes(),
-                )?
-                .ok_or(Error::InappropriateState)?;
-            let verify = CertificateVerify {
-                scheme: *scheme,
-                signature: &signature,
-            }
-            .encode();
-            transcript.update(&verify);
-            Some(verify)
+    let verify = if let Some((scheme, signer)) = signing {
+        let signature = signer
+            .sign(
+                ProtocolVersion::TLSv1_2,
+                scheme,
+                transcript.buffered_bytes(),
+            )?
+            .ok_or(InternalFault::ExternalSigner12)?;
+        let verify = CertificateVerify {
+            scheme,
+            signature: &signature,
         }
-        CertificateAnswer12::NotAsked | CertificateAnswer12::Without => None,
+        .encode();
+        transcript.update(&verify);
+        Some(verify)
+    } else {
+        None
     };
     for message in certificate.iter().chain([&cke]).chain(&verify) {
         cx.records.emit_handshake(message)?;

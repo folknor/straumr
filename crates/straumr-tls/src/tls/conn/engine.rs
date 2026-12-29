@@ -11,6 +11,7 @@ use super::completion::Established;
 use super::records::{HandshakeReassembly, RecordBuffers};
 use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertOutcome;
+use crate::tls::InternalFault;
 use crate::tls::codec::{AlertAction, NamedGroup, read_handshake};
 use crate::tls::crypto::Transcript;
 use crate::tls::{
@@ -187,7 +188,7 @@ impl<'a> Input<'a> {
         use HandshakeMessage as M;
         let m = message.name();
         let (due, accepted) = match self {
-            Self::ClientSignature(_) => return Err(Error::InappropriateState),
+            Self::ClientSignature(_) => return Err(Error::Internal(InternalFault::HandshakeState)),
             Self::ServerSignature(_) => return Err(ProtocolFault::BeforeServerFinished(m).into()),
             Self::CertificateOrRequest(_) => (
                 Due::CertificateOrRequest,
@@ -302,7 +303,7 @@ pub(crate) trait Side: Sized {
         false
     }
     fn on_signature(_cx: &mut Cx<'_, Self>, _state: Self::State, _signature: &[u8]) -> Step<Self> {
-        Err(Error::InappropriateState)
+        Err(Error::Internal(InternalFault::HandshakeState))
     }
 }
 
@@ -573,8 +574,11 @@ impl<S: Side> Engine<S> {
         &mut self,
         step: impl FnOnce(&mut Cx<'_, S>, S::State) -> Step<S>,
     ) -> Result<(), Error> {
-        let Phase::Handshaking(state) = core::mem::replace(&mut self.phase, Phase::Ended) else {
-            return Err(Error::InappropriateState);
+        let state = match core::mem::replace(&mut self.phase, Phase::Ended) {
+            Phase::Handshaking(state) => state,
+            // A caller can close mid-handshake while a peer flight is still in transit.
+            Phase::Cancelled(_) => return Err(Error::InappropriateState),
+            _ => return Err(Error::Internal(InternalFault::HandshakeState)),
         };
         let mut cx = Cx {
             side: &mut self.side,
@@ -588,8 +592,8 @@ impl<S: Side> Engine<S> {
                 let group = seen
                     .group
                     .and_then(crate::tls::NamedGroup::from_wire)
-                    .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
-                let suite = seen.suite.ok_or(Error::InappropriateState)?;
+                    .ok_or(Error::Internal(InternalFault::UnsupportedGroup))?;
+                let suite = seen.suite.ok_or(InternalFault::MissingSuite)?;
                 let info = crate::tls::HandshakeInfo::settled(
                     suite,
                     group,

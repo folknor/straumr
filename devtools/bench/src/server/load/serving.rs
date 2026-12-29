@@ -166,7 +166,12 @@ impl Generator {
             .next("load generator", straumr_test_support::patience() * 12)
     }
     fn hear(&mut self, word: &str) -> Outcome {
-        let line = self.line()?;
+        // Only the generator sees progress during the silent work interval.
+        let line = if word == "done" {
+            self.stdout.unbounded_next("load generator")?
+        } else {
+            self.line()?
+        };
         if line == word {
             Ok(())
         } else {

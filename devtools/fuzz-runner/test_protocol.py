@@ -1,5 +1,7 @@
 """Called by the engine's runner_protocol test with its own libtest binary."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -21,14 +23,22 @@ def check(binary):
         ("expired", "no result", "expired example_1: time expired"),
         ("seeds", "no result", "seeds a b c"),
         ("error", "no result", "error a b c"),
+        ("dead-input", "failed", "failed example_1: worker stopped"),
+        ("dead-seed", "no result", "seeds example_1: worker stopped"),
+        ("idle", "no result", "missing record"),
+        ("reported", "no result", "error checkpoint"),
         ("duplicate", "no result", "invalid or repeated record"),
         ("truncated", "no result", "invalid or repeated record"),
         ("disagree", "no result", "inconsistent passed record"),
     ]:
         os.environ["STRAUMR_REPORT_CASE"] = case
-        actual, notes = fuzz_runner.fuzz(command, name, Path.cwd())
+        with redirect_stdout(StringIO()) as diagnostics:
+            actual, notes = fuzz_runner.fuzz(command, name, Path.cwd())
+        if case in ("dead-input", "dead-seed", "idle", "reported"):
+            # A libtest assertion failure also exits nonzero.
+            assert "verified worker artifacts" in diagnostics.getvalue(), diagnostics.getvalue()
         assert actual == result and detail in notes, (case, actual, notes)
-        if case in ("passed", "failed", "expired", "seeds", "error"):
+        if case not in ("idle", "duplicate", "truncated", "disagree"):
             assert notes.startswith(f"seed={2**64 - 1} "), notes
 
 

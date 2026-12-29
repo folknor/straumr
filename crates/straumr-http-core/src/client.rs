@@ -1196,7 +1196,7 @@ impl ClientConn {
                 *phase = ResponsePhase::Complete(*info);
                 Ok(ClientEvent::ResponseEnd)
             }
-            Received::NeedMore => Ok(self.need_input()),
+            Received::NeedMore => Ok(ClientEvent::NeedInput),
         }
     }
 

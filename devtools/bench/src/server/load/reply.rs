@@ -62,11 +62,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let sync_body = matches!(kind, Kind::Reader | Kind::Writer);
     let sync_layers = layers > 0 && layer_kind == "sync";
     if (sync_body || sync_layers) && standing.callers() > MAX_WORKERS {
-        return Err(format!(
+        return Err(args.reject(format!(
             "each of {} requests at once needs a worker for its {}, and there may be {MAX_WORKERS}",
             standing.callers(),
             if sync_body { "body" } else { "layers" }
-        ));
+        )));
     }
 
     args.finish()?;

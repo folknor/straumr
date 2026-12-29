@@ -8,6 +8,10 @@ use crate::text::text;
 /// A proxy's replies, for each scheme, read as the driver would: never more
 /// than the handshake asks for.
 fn proxy_reply(data: &[u8], marks: &mut Marks) {
+    drive_reply(data, marks, 10_000);
+}
+
+fn drive_reply(data: &[u8], marks: &mut Marks, mut allowance: usize) {
     let Some((&which, mut reply)) = data.split_first() else {
         return;
     };
@@ -25,8 +29,16 @@ fn proxy_reply(data: &[u8], marks: &mut Marks) {
     let Ok(mut h) = Handshake::new(&proxy, &target) else {
         return;
     };
-    for _ in 0..10_000 {
-        match h.step() {
+    // CONNECT may ask for as little as one byte at a time. Each receive
+    // consumes input or returns. Bound the other steps independently.
+    loop {
+        let step = h.step();
+        if !matches!(step, Step::Receive(_)) {
+            allowance = allowance
+                .checked_sub(1)
+                .expect("proxy handshake exhausted its step budget");
+        }
+        match step {
             Step::Send(bytes) => {
                 let n = bytes.len();
                 h.sent(n).unwrap();
@@ -57,6 +69,13 @@ fn proxy_reply(data: &[u8], marks: &mut Marks) {
             Step::Failed => return,
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "proxy handshake exhausted its step budget")]
+fn unfinished_handshake_fails() {
+    // One send, with no budget left for the flush.
+    drive_reply(&[0], &mut Marks::default(), 1);
 }
 
 /// A proxy URL that parses prints as one that parses to the same proxy.

@@ -758,3 +758,14 @@ fn portable_runtime_inputs_survive_cache_replacement() {
         resolver.invalidate_network();
     }
 }
+
+#[test]
+fn standalone_script_rejects_discovery_callbacks_before_loading() {
+    let mut tuning = crate::PacScriptTuning::default();
+    tuning.inputs = tuning.inputs.hostname(|_| panic!("unexpected discovery"));
+    let result = PacScript::with_runtime("", SCRIPT_TIME, HandClock::new().handle(), tuning);
+    assert!(matches!(
+        result,
+        Err(Error::Script(ScriptFailure::DiscoveryInputs))
+    ));
+}

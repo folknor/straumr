@@ -648,10 +648,7 @@ impl ServerConn {
                 exchange.body = BodyRead::Complete;
                 Ok(ServerEvent::RequestEnd)
             }
-            Received::NeedMore => {
-                self.buf.await_body();
-                Ok(ServerEvent::NeedInput)
-            }
+            Received::NeedMore => Ok(ServerEvent::NeedInput),
         }
     }
 

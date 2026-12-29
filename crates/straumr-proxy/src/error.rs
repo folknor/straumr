@@ -296,6 +296,7 @@ impl ScriptFailure {
             Self::LoadTimeout => Says::Time,
             // A worker can panic during the initial load too.
             Self::Engine
+            | Self::DiscoveryInputs
             | Self::WorkerCapacity
             | Self::WorkerStart(_)
             | Self::Limit

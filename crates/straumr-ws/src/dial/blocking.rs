@@ -2,7 +2,7 @@ use super::*;
 use crate::blocking::{Punctual, Sealed, WebSocket};
 use std::{task::Wake, time::Instant};
 use straumr_base::wakers::{CallerWaker, wake_all};
-use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way, ask};
+use straumr_time::{Asked, BoundedIo, Budget, Deadline, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
 /// to use, with the subprotocol the server selected.
@@ -279,9 +279,8 @@ impl Stream {
         let io = &mut self.connected.io;
         let poll = |cx: &mut Context<'_>| poll(Pin::new(&mut *io), cx);
         let done = match until {
-            None => {
-                attempt(&self.wakes, || false, || None, poll).ok_or_else(|| self.waits.no_room())
-            }
+            None => attempt(&self.wakes, Budget::default(), || false, || None, poll)
+                .ok_or_else(|| self.waits.no_room()),
             Some(until) => {
                 let (end, bar) = (until.end(), until.bar());
                 let done = wait(&self.wakes, &self.clock, end, bar, || None, poll);
@@ -314,6 +313,7 @@ impl Stream {
 /// `news` is asked behind each poll that gave nothing, for an error that is to end the call.
 fn attempt<T>(
     wakes: &Arc<Wakes>,
+    mut budget: Budget,
     barred: impl Fn() -> bool,
     news: impl Fn() -> Option<io::Error>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
@@ -321,9 +321,9 @@ fn attempt<T>(
     let waker = Waker::from(Arc::clone(wakes));
     let mut cx = Context::from_waker(&waker);
     // This has to end even if more input remains behind those turns.
-    for _ in 0..crate::tuning::TURN {
-        if barred() {
-            return None;
+    while !barred() {
+        if !budget.spend() {
+            return Some(Err(straumr_time::deferred()));
         }
         let before = wakes.count();
         match ask(&mut cx, |cx| poll_stream(poll(cx), cx)) {
@@ -333,7 +333,7 @@ fn attempt<T>(
             Asked::Nothing | Asked::PutOff => {}
         }
     }
-    Some(Err(straumr_time::deferred()))
+    None
 }
 
 /// Only a poll is ever abandoned. One that was pending took none of the
@@ -364,22 +364,45 @@ fn wait<T>(
         }
         Opportunity::at(straumr_time::now(clock.as_ref()), end, bar, may_wait)
     };
+    let mut budget = Budget::default();
+    let counting = Waker::from(Arc::clone(wakes));
     let done = future::block_on(poll_fn(|cx| {
         if turn(true) != Opportunity::AttemptAndWait {
             return Poll::Ready(None);
         }
+        if !budget.spend() {
+            return Poll::Ready(Some(Err(straumr_time::deferred())));
+        }
+        // From here on a wake of the stream wakes this wait too, one during the poll included.
+        // Whether there was one before does not matter, since the poll comes now.
+        let _new = wakes.poll_new(cx);
+        let before = wakes.count();
+        let mut stream_cx = Context::from_waker(&counting);
         // The stream comes before the alarm. A ready write has taken
         // bytes the caller would send twice if Cutoff::race turned
         // that success into a timeout.
-        if let Poll::Ready(done) = poll_stream(poll(cx), cx) {
+        if let Poll::Ready(done) = poll_stream(poll(&mut stream_cx), &stream_cx) {
             return Poll::Ready(Some(done));
         }
         if let Some(news) = news() {
             return Poll::Ready(Some(Err(news)));
         }
+        // A stream that pends and has woken its own task takes turns without end. One that has
+        // not waits for its peer, and however often that sends a little, the row is over.
+        if wakes.count() == before {
+            budget = Budget::default();
+        }
         alarm.poll(cx).map(|()| None)
     }));
-    done.or_else(|| attempt(wakes, || turn(false) == Opportunity::Barred, news, poll))
+    done.or_else(|| {
+        attempt(
+            wakes,
+            budget,
+            || turn(false) == Opportunity::Barred,
+            news,
+            poll,
+        )
+    })
 }
 
 impl BoundedIo for Stream {
@@ -406,17 +429,16 @@ impl io::Read for Stream {
         let until = self.until(Way::Read, self.read_timeout);
         let io = &mut self.connected.io;
         let poll = |cx: &mut Context<'_>| {
-            checked_count(
-                straumr_base::Transfer::Read,
-                Pin::new(&mut *io).poll_read(cx, buf),
-                buf.len(),
-            )
+            // The stream is also usable on its own, outside the driver.
+            Pin::new(&mut *io)
+                .poll_read(cx, buf)
+                .map(|read| straumr_base::Transfer::Read.count(buf.len(), read))
         };
         let suspended = self.waits.suspended();
         // TLS below stays pending when it finds that its output is lost, and says so beside that.
         let news = || self.waits.news_of_loss(&until);
         let done = if suspended {
-            let done = attempt(&self.wakes, || false, news, poll);
+            let done = attempt(&self.wakes, Budget::default(), || false, news, poll);
             if done.is_none() {
                 self.waits.no_input(&until, || {
                     // budget: fixed: two handles in a box
@@ -445,11 +467,8 @@ impl io::Read for Stream {
 impl io::Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.output(|io, cx| {
-            checked_count(
-                straumr_base::Transfer::Write,
-                io.poll_write(cx, buf),
-                buf.len(),
-            )
+            io.poll_write(cx, buf)
+                .map(|written| straumr_base::Transfer::Write.count(buf.len(), written))
         })
     }
 
@@ -599,7 +618,7 @@ fn unlimited_waits_have_one_representation() {
 #[test]
 fn a_yield_is_no_silence_and_no_trap() {
     use io::{ErrorKind, Read, Write};
-    for (yields, found) in [(crate::tuning::TURN - 1, true), (usize::MAX, false)] {
+    for (yields, found) in [(Budget::LIMIT - 1, true), (usize::MAX, false)] {
         let mut stream = stream(Yields(yields, Off::Silent));
         let no_room = stream.write(b"x").unwrap_err();
         let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
@@ -837,4 +856,71 @@ fn ready_io_wins_even_with_zero_time_left() {
     stream.write_all(&byte).unwrap();
     stream.flush().unwrap();
     stream.shutdown().unwrap();
+}
+
+/// A record of TLS can come in any number of pieces, each of which wakes the reader for nothing.
+#[test]
+fn a_wait_outlasts_any_number_of_wakes_by_the_peer() {
+    use io::Read;
+    use std::sync::mpsc;
+    struct Trickle {
+        left: usize,
+        wakers: mpsc::Sender<Waker>,
+    }
+    impl AsyncRead for Trickle {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.left == 0 {
+                return Poll::Ready(Ok(1));
+            }
+            self.left -= 1;
+            self.wakers.send(cx.waker().clone()).unwrap();
+            Poll::Pending
+        }
+    }
+    impl AsyncWrite for Trickle {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            unreachable!()
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+    let (wakers, sent) = mpsc::channel::<Waker>();
+    let peer = std::thread::spawn(move || {
+        for waker in sent {
+            // A turn has room for the polls that have not returned by then.
+            // real-time: nothing tells when the poll that has given the waker away returns.
+            std::thread::sleep(Duration::from_micros(200));
+            waker.wake();
+        }
+    });
+    let mut line = stream(Trickle {
+        left: Budget::LIMIT * 3,
+        wakers,
+    });
+    assert_eq!(line.read(&mut [0]).unwrap(), 1);
+    drop(line);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_wait_without_a_deadline_yields_after_one_turn() {
+    use io::Read;
+    for off in [Off::Silent, Off::Said, Off::Cut] {
+        let mut line = stream(Yields(Budget::LIMIT, off));
+        let error = line.read(&mut [0]).unwrap_err();
+        assert!(straumr_time::is_deferred(&error));
+        assert_eq!(line.read(&mut [0]).unwrap(), 1);
+    }
 }

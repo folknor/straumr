@@ -61,9 +61,6 @@ impl Engine for H2Engine {
         self.conn.stream_limit() as usize
     }
     fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
-        if bytes.is_empty() {
-            return Err(Error::new(ErrorKind::Truncated));
-        }
         self.quiet = now;
         Ok(self.conn.feed(bytes))
     }

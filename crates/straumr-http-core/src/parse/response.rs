@@ -244,6 +244,8 @@ impl<'a> ResponseHead<'a> {
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
     /// assert_eq!(resp.header_list("vary").count(), 3);
     /// ```
+    ///
+    /// For `Connection` and `Proxy-Connection`, every comma starts another option, even after a stray quote.
     #[must_use]
     pub fn header_list<'n>(&self, name: &'n str) -> ListElements<'a, 'n> {
         self.header_all(name).elements()

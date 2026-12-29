@@ -462,6 +462,9 @@ shortens the time in which a core dump, swap or a bug that reads freed memory ca
   no other copy if the request ends before a connection has been made for it. Sending it copies the field
   into buffers that are not wiped. `header` copies its value into ordinary memory, and `headers` takes the
   values as they are.
+- **Basic logins at the server (`straumr-server`):** the user and the password that `headers::basic`
+  decodes, in the one allocation that it makes for them, also if it refuses the login. The head of the
+  request keeps the same login in Base64, and what you copy out of `Basic::expose` is yours.
 - **SFTP (`straumr-sftp`):** the text in a `Secret`.
 
 These stay as they are:
@@ -471,7 +474,6 @@ These stay as they are:
   and what an upgrade hands over as already read. A buffer that is used for another peer still has the old
   bytes behind the new ones, which the parser never reads. There is no switch, since messages are
   copied and shared between the engines, the drivers and the application, and end at different times;
-- the login that `headers::basic` of `straumr-server` decodes and returns. The request has it as well;
 - the challenges and tokens that a proxy sends;
 - what the application has: the text given to `Proxy::parse`, the credentials it copied, and what a
   `LoginProvider` of its own allocated before it made a `LoginToken`;

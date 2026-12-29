@@ -134,6 +134,21 @@ impl Drop for Ticket<'_> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum NotRun {
+    NoPlace,
+    Thread(io::Error),
+}
+
+impl NotRun {
+    pub(crate) fn into_error(self, thread: impl FnOnce(io::Error) -> crate::Error) -> crate::Error {
+        match self {
+            Self::NoPlace => crate::Error::LookupCapacity,
+            Self::Thread(error) => thread(error),
+        }
+    }
+}
+
 impl Allowance {
     // A reader can itself make an HTTP request through a proxy. At process
     // saturation there may be no independent worker that could release a place.
@@ -141,18 +156,18 @@ impl Allowance {
         &self,
         runner: &Runner,
         work: impl Future<Output = T>,
-    ) -> io::Result<T> {
+    ) -> Result<T, NotRun> {
         let mut work = std::pin::pin!(work);
         let mut alarm: Option<straumr_time::Alarm> = None;
         std::future::poll_fn(|cx| {
             if alarm.as_mut().is_some_and(|a| a.poll(cx).is_ready()) {
-                return Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()));
+                return Poll::Ready(Err(NotRun::NoPlace));
             }
             if let Poll::Ready(value) = work.as_mut().poll(cx) {
                 return Poll::Ready(Ok(value));
             }
             if matches!(runner, Runner::Apart(_)) && ADMISSION.with(|free| free.0 == 0) {
-                return Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()));
+                return Poll::Ready(Err(NotRun::NoPlace));
             }
             if alarm.is_some() {
                 return Poll::Pending;
@@ -160,9 +175,7 @@ impl Allowance {
             let timer = alarm.get_or_insert_with(|| {
                 Cutoff::after(Arc::clone(&self.clock), Duration::from_secs(120)).alarm()
             });
-            timer
-                .poll(cx)
-                .map(|_| Err(io::ErrorKind::QuotaExceeded.into()))
+            timer.poll(cx).map(|_| Err(NotRun::NoPlace))
         })
         .await
     }
@@ -490,7 +503,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         runner: &Runner,
         time: &mut Allowance,
         work: impl FnOnce(&Cutoff) -> T + Send + 'static,
-    ) -> io::Result<&T> {
+    ) -> Result<&T, NotRun> {
         let work = |budget: &Cutoff| (work(budget), ());
         self.join_then(runner, time, work, |_, ()| (), |()| ())
             .await
@@ -503,7 +516,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
     /// It gets what came with that, and `after` gets what it returns. Nothing of the
     /// application runs between it and the result, so it hears of no result that is lost.
     ///
-    /// The error is that of the thread for the work, of the one caller that would have had it
+    /// Admission or thread creation failed for the one caller that would have had it
     /// run. It says nothing about the others, of whom the next one tries.
     pub(crate) async fn join_then<M: 'static, A: Send + 'static>(
         self: &Arc<Self>,
@@ -512,7 +525,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         work: impl FnOnce(&Cutoff) -> (T, M) + Send + 'static,
         keep: impl FnOnce(&T, M) -> A + Send + 'static,
         after: impl FnOnce(A) + Send + 'static,
-    ) -> io::Result<&T> {
+    ) -> Result<&T, NotRun> {
         if let Some(done) = self.done.get() {
             return Ok(&done.value);
         }
@@ -545,7 +558,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
                 drop(this.done.set(Done { started, at, value }));
                 more
             };
-            claim.run_then(fill, after).await?;
+            claim.run_then(fill, after).await.map_err(NotRun::Thread)?;
         }
         let done = self
             .done
@@ -559,6 +572,20 @@ impl<T: Send + Sync + 'static> Flight<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_and_thread_refusal_have_distinct_causes() {
+        use crate::Error;
+        assert!(matches!(
+            NotRun::NoPlace.into_error(Error::SettingsThread),
+            Error::LookupCapacity
+        ));
+        let refused = NotRun::Thread(io::ErrorKind::QuotaExceeded.into());
+        assert!(matches!(
+            refused.into_error(Error::SettingsThread),
+            Error::SettingsThread(_)
+        ));
+    }
 
     use futures_lite::future::{block_on, poll_once};
     use std::sync::{
@@ -830,7 +857,9 @@ mod tests {
             assert!(poll_once(&mut second).await.is_none());
             drop(held);
             let (refused, events) = straumr_diagnostics::gather(|| block_on(first));
-            let error = refused.unwrap_err();
+            let NotRun::Thread(error) = refused.unwrap_err() else {
+                panic!("expected a refused thread")
+            };
             assert!(error.raw_os_error().is_some(), "{error:?}");
             let refusal = straumr_diagnostics::Event::ThreadStartFailed {
                 role: straumr_diagnostics::ThreadRole::Lookup,
@@ -989,10 +1018,7 @@ mod tests {
         let mut waiting = Box::pin(time.admit(&Runner::Caller, std::future::pending::<()>()));
         assert!(block_on(poll_once(&mut waiting)).is_none());
         clock.advance(Duration::from_secs(120));
-        assert_eq!(
-            block_on(waiting).unwrap_err().kind(),
-            io::ErrorKind::QuotaExceeded
-        );
+        assert!(matches!(block_on(waiting), Err(NotRun::NoPlace)));
         assert_eq!(time.available(), Budget::Whole);
     }
 

@@ -11,6 +11,7 @@ use alloc::sync::Arc;
 use straumr_crypto::rng::EntropySource;
 
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
+#[derive(Clone)]
 pub(crate) struct ClientEngines {
     pub(crate) common: Arc<ClientCommon>,
     pub(crate) plan: Arc<Offer>,

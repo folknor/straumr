@@ -73,8 +73,8 @@ reasons! {
         Runtime => "the client requires a current Tokio runtime",
         /// See `Client::send_within`.
         Clock => "the cutoff is not on the clock of the client",
-        /// A forward proxy where the request needs a tunnel, or HTTP/2 where it
-        /// needs HTTP/1.1.
+        /// The connector omitted origin authentication for HTTPS, returned a
+        /// forwarder where forbidden, or chose the wrong tunnel protocol.
         Route => "the connector gave a route that this request cannot take",
     }
 }

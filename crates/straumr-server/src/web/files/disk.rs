@@ -109,13 +109,23 @@ impl Read for Body {
             .map_err(|e| self.attempt.error(FileOperation::Read, e))
     }
 }
+
+/// Context carried by an I/O error while serving a file.
+///
+/// ```
+/// use straumr_server::web::files::FileError;
+///
+/// fn encoded_tail_length(error: &std::io::Error) -> Option<usize> {
+///     Some(error.get_ref()?.downcast_ref::<FileError>()?.tail_bytes)
+/// }
+/// ```
 pub struct FileError {
     pub operation: FileOperation,
     /// One-based, or zero for the root.
     pub component: usize,
     pub representation: ContentCoding,
-
-    tail_bytes: usize,
+    /// Length in bytes of the encoded path tail supplied to the directory.
+    pub tail_bytes: usize,
 
     source: io::Error,
 }
@@ -175,6 +185,7 @@ fn only_component_open_can_turn_failure_into_absence() {
             .unwrap()
             .downcast_ref::<FileError>()
             .unwrap();
+        assert_eq!(detail.tail_bytes, 17);
         assert_eq!(detail.source.raw_os_error(), Some(2));
         assert_eq!((detail.operation, detail.component), (op, 2));
     }

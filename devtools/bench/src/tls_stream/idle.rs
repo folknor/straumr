@@ -435,6 +435,14 @@ fn size_of_chain(chain: Option<&straumr_tls::tls::CertChain>) -> usize {
     chain.map_or(0, |chain| chain.as_slice().iter().map(Vec::len).sum())
 }
 
+fn peer_words(args: &Args) -> Vec<(&'static str, std::ffi::OsString)> {
+    SHARED
+        .into_iter()
+        .chain(["extra"])
+        .filter_map(|name| args.forwarded(name).map(|value| (name, value)))
+        .collect()
+}
+
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver_name = args.choice("driver", &["blocking", "tokio"])?;
     let driver = if driver_name == "tokio" {
@@ -443,20 +451,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         Driver::Blocking
     };
     let seconds = args.bounded("seconds", 1, 600)?;
-    let mut words = Vec::new();
-    for name in SHARED.into_iter().chain(["extra"]) {
-        if let Some(value) = args.raw(name) {
-            words.push((name, value));
-        }
-    }
-    args.finish()?;
+    let words = peer_words(args);
     let mut phases = Phases::start(markers);
-    let shared = Shared::take(&mut Args::parse(
-        &words
-            .iter()
-            .flat_map(|(name, value)| [format!("--{name}").into(), value.clone()])
-            .collect::<Vec<_>>(),
-    )?)?;
+    let shared = Shared::take(args)?;
+    args.finish()?;
     let (peer, link) = Peer::start(&words)?;
     let mut measured = Measured {
         driver,
@@ -561,4 +559,15 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     dropped.put(report, "dropped");
     phases.finish(report);
     Ok(())
+}
+
+#[test]
+fn invalid_forwarded_side_is_usage_before_peer_start() {
+    let mut args = Args::parse(&["--side".into(), "neither".into()]).unwrap();
+    assert_eq!(
+        peer_words(&args),
+        vec![("side", std::ffi::OsString::from("neither"))]
+    );
+    assert!(Shared::take(&mut args).is_err());
+    assert_eq!(args.failure_code(), 2.into());
 }

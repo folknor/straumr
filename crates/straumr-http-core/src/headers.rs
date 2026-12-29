@@ -266,6 +266,8 @@ pub struct HeaderValues<'a, 'n> {
 impl<'a, 'n> HeaderValues<'a, 'n> {
     pub(crate) fn elements(self) -> ListElements<'a, 'n> {
         ListElements {
+            connection: self.name.eq_ignore_ascii_case(b"connection")
+                || self.name.eq_ignore_ascii_case(b"proxy-connection"),
             values: self,
             current: list_elements(&[]),
             protocols_only: false,
@@ -325,6 +327,7 @@ pub struct ListElements<'a, 'n> {
     values: HeaderValues<'a, 'n>,
     current: ListSplit<'a>,
     protocols_only: bool,
+    connection: bool,
 }
 
 impl<'a> Iterator for ListElements<'a, '_> {
@@ -338,7 +341,12 @@ impl<'a> Iterator for ListElements<'a, '_> {
                 }
                 return Some(e);
             }
-            self.current = list_elements(self.values.next()?);
+            let value = self.values.next()?;
+            self.current = if self.connection {
+                crate::grammar::connection_options(value)
+            } else {
+                list_elements(value)
+            };
         }
     }
 }

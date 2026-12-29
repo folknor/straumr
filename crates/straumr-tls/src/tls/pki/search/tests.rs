@@ -308,7 +308,7 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
         .sign(&crate::x509::CertSigner::Ecdsa(&issuer.key))
         .unwrap();
         let mut crls = CrlStore::new();
-        crls.add(crl);
+        crls.add(crl).unwrap();
         let leaf = Party::new("mute leaf", P256, Some(issuer), false, None);
         let mut sent = alloc::vec![&leaf];
         // Behind a stranger, and twice: where it came first counts.

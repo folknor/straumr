@@ -1,6 +1,7 @@
 //! What a server reads before it knows which version is spoken: the plaintext records as
 //! far as the end of the first ClientHello.
 use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers, drop_read};
+use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, offer::DecodedHello, read_handshake, read_record_with,
 };
@@ -52,7 +53,7 @@ impl Opening {
                 let (_, body) = read_handshake(message)?;
                 return DecodedHello::decode(body).map(Some);
             }
-            let rest = wire.get(self.at..).ok_or(Error::InappropriateState)?;
+            let rest = wire.get(self.at..).ok_or(InternalFault::OpeningBuffer)?;
             let Some(record) = read_record_with(rest, Framing::Plaintext)? else {
                 return Ok(None);
             };

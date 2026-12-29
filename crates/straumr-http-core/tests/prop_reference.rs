@@ -120,7 +120,7 @@ fn test_what_follows_a_request_agrees() {
         // Empty lines between requests belong to neither.
         (head("") + "\r\n\r\n", 2, Stop::Closed),
         (head("Connection: close, keep-alive\r\n"), 1, Stop::Closed),
-        (head("Connection: \"a,close\r\n"), 2, Stop::Closed),
+        (head("Connection: \"a,close\r\n"), 1, Stop::Closed),
         (head("Connection: \"a\\\",\", close\r\n"), 1, Stop::Closed),
         (head("Proxy-Connection: close\r\n"), 2, Stop::Closed),
         ("GET / HTTP/1.0\r\n\r\n".into(), 1, Stop::Closed),

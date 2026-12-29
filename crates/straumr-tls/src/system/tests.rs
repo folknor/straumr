@@ -88,6 +88,7 @@ fn platform_backend_reports_blocking_without_skipped_files() {
     let trust = trusting(Platform, Vec::new());
     assert!(trust.blocks());
     assert!(trust.skipped().is_empty());
+    assert_eq!(trust.skipped_count(), 0);
 }
 
 #[test]
@@ -234,7 +235,7 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     let mut wrong = peer(&long, &name, false, &[], None);
     let mut evidence = wrong.server().unwrap();
     wrong.role = crate::tls::config::PeerRole::Client(&now);
-    says(&wrong, Error::InappropriateState);
+    says(&wrong, crate::tls::InternalFault::VerifierRole.into());
     evidence.name = None;
     wrong.role = crate::tls::config::PeerRole::Server(evidence);
     says(&wrong, Error::MissingServerName);
@@ -1126,4 +1127,25 @@ fn omitted_intermediates_record_the_response_route() {
             matches!(events.as_slice(),[Event::TlsSystemDetail{detail:straumr_diagnostics::TlsSystemDetail::IntermediateOmitted{index:1,response_forwarded:Some(route)},..}] if *route==separate)
         );
     }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn skipped_total_survives_sampling() {
+    let file = straumr_test_support::TEST_ROOT;
+    let trust = SystemTrust::built_in([], |store| {
+        let mut report = store.add_native_roots_from(Some(file.as_ref()), Some(&[]));
+        report.summary.unreadable = 65;
+        report.skipped = (0..64)
+            .map(|index| crate::Skipped {
+                path: file.into(),
+                index: Some(index),
+                reason: crate::SkipReason::NotAFile,
+            })
+            .collect();
+        report
+    })
+    .unwrap();
+    assert_eq!(trust.skipped().len(), 64);
+    assert_eq!(trust.skipped_count(), 65);
 }

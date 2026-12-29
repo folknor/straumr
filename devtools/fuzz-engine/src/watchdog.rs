@@ -16,7 +16,42 @@ use std::{
 
 use crate::{INPUT_LIMIT, corpus::save, target::Target};
 
-const WORKER: &str = "STRAUMR_FUZZ_CHECKPOINT";
+pub(crate) const WORKER: &str = "STRAUMR_FUZZ_CHECKPOINT";
+// A worker that reported an error can leave a live frame if retiring
+// the input itself failed. Do not issue a second verdict for that frame.
+pub(crate) const REPORTED_ERROR: i32 = 74;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Checkpoint {
+    Idle,
+    Running(u64),
+    Finished,
+}
+
+impl Checkpoint {
+    fn write(self, file: &mut File) -> io::Result<()> {
+        let word = match self {
+            Self::Idle => 0,
+            Self::Running(sequence) => sequence,
+            Self::Finished => u64::MAX,
+        };
+        file.rewind()?;
+        file.write_all(&word.to_le_bytes())
+    }
+
+    // Leave the cursor at the frame, which is stable only after reaping.
+    fn read(file: &mut File) -> io::Result<Self> {
+        let mut word = [0; 8];
+        file.rewind()?;
+        file.read_exact(&mut word)?;
+        Ok(match u64::from_le_bytes(word) {
+            0 => Self::Idle,
+            u64::MAX => Self::Finished,
+            sequence => Self::Running(sequence),
+        })
+    }
+}
+
 const TICK: Duration = Duration::from_millis(50);
 
 pub(crate) struct Watch {
@@ -61,11 +96,9 @@ impl Watch {
         // Clearing the previous sequence left the cursor just after it.
         // Publish last so a partial write can never masquerade as an input.
         file.write_all(frame)?;
-        file.rewind()?;
-        file.write_all(&self.sequence.to_le_bytes())?;
+        Checkpoint::Running(self.sequence).write(file)?;
         let result = run();
-        file.rewind()?;
-        file.write_all(&0u64.to_le_bytes())?;
+        Checkpoint::Idle.write(file)?;
         Ok(result)
     }
 }
@@ -91,8 +124,7 @@ pub(crate) fn supervise(
             .file
             .take()
             .ok_or_else(|| io::Error::other("missing worker checkpoint"))?;
-        file.rewind()?;
-        return file.write_all(&u64::MAX.to_le_bytes());
+        return Checkpoint::Finished.write(&mut file);
     }
     let mut command = Command::new(env::current_exe()?);
     command.args(args);
@@ -117,7 +149,7 @@ fn launch(
     ));
     let mut file = File::create_new(&path)?;
     let result = (|| {
-        file.write_all(&0u64.to_le_bytes())?;
+        Checkpoint::Idle.write(&mut file)?;
         let mut child = command.env(WORKER, &path).spawn()?;
         let result = monitor(&mut child, &mut file, &dir, timed, limit, Instant::now);
         if result.is_err() {
@@ -132,13 +164,6 @@ fn launch(
     result.and(cleanup)
 }
 
-fn sequence(file: &mut File) -> io::Result<u64> {
-    let mut word = [0; 8];
-    file.rewind()?;
-    file.read_exact(&mut word)?;
-    Ok(u64::from_le_bytes(word))
-}
-
 fn monitor(
     child: &mut Child,
     file: &mut File,
@@ -147,38 +172,44 @@ fn monitor(
     limit: Duration,
     now: impl Fn() -> Instant,
 ) -> io::Result<()> {
-    let mut last = 0;
+    let mut last = Checkpoint::Idle;
     let mut since = now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return if status.success() && sequence(file)? == u64::MAX {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!("worker stopped ({status})")))
+            let reason = format!("worker stopped ({status})");
+            return match Checkpoint::read(file)? {
+                Checkpoint::Finished if status.success() => Ok(()),
+                Checkpoint::Running(_)
+                    if timed.is_none() || status.code() != Some(REPORTED_ERROR) =>
+                {
+                    recover(file, dir, timed, &reason)
+                }
+                _ => Err(io::Error::other(reason)),
             };
         }
-        let current = sequence(file)?;
+        let current = Checkpoint::read(file)?;
         if current != last {
             last = current;
             since = now();
-        } else if current != 0 && current != u64::MAX && now().duration_since(since) > limit {
+        } else if matches!(current, Checkpoint::Running(_)) && now().duration_since(since) > limit {
             child.kill()?;
             child.wait()?;
             // Never attribute the timeout to a successor that raced the kill.
-            if sequence(file)? != current {
+            if Checkpoint::read(file)? != current {
                 return Err(io::Error::other("worker advanced during timeout"));
             }
-            return timeout(file, dir, timed, limit);
+            let reason = format!("watchdog stopped worker after {limit:?}");
+            return recover(file, dir, timed, &reason);
         }
         thread::sleep(TICK);
     }
 }
 
-fn timeout(
+fn recover(
     file: &mut File,
     dir: &Path,
     timed: Option<(&str, u64)>,
-    limit: Duration,
+    reason: &str,
 ) -> io::Result<()> {
     let mut seed_check = [0];
     file.read_exact(&mut seed_check)?;
@@ -200,8 +231,10 @@ fn timeout(
         Ok(path) => format!("input in {path}"),
         Err(error) => format!("could not save input: {error}"),
     };
-    let message = format!("{name}: watchdog stopped worker after {limit:?}, {saved}");
+    let message = format!("{name}: {reason}, {saved}");
     if let Some((target, seed)) = timed {
+        // The child's last diagnostic may have ended mid-line.
+        println!();
         crate::cli::terminal(
             target,
             seed,
@@ -220,6 +253,36 @@ fn timeout(
 mod tests {
     use super::*;
     use crate::{Seed, execution::check_seeds};
+
+    #[test]
+    fn seed_checkpoint_write_error_is_a_harness_error() {
+        use crate::{coverage::Counters, execution::RunError, run::fuzz};
+
+        let scratch = straumr_test_support::Scratch::new("read-only-checkpoint");
+        let path = scratch.path().join("checkpoint");
+        fs::write(&path, [0; 8]).unwrap();
+        let mut watch = Watch {
+            file: Some(File::open(path).unwrap()),
+            ..Watch::default()
+        };
+        let target = Target {
+            name: "unreachable",
+            run: |_, _| panic!("entered without a checkpoint"),
+            words: &[],
+            seeds: || vec![Seed::new("first", [42], &["read"])],
+            mutate: None,
+        };
+        let result = fuzz(
+            &mut watch,
+            scratch.path(),
+            &target,
+            Duration::ZERO,
+            1,
+            Counters::empty(),
+            |_| {},
+        );
+        assert!(matches!(result, Err(RunError::Harness(_))));
+    }
 
     #[test]
     fn wedged_seed_is_reaped_and_saved() {
@@ -244,7 +307,8 @@ mod tests {
                 mutate: None,
             };
             supervise(Path::new("."), &[], None, |watch| {
-                check_seeds(watch, &target, &(target.seeds)()).map(|_| ())
+                check_seeds(watch, &target, &(target.seeds)())?;
+                Ok(())
             })
             .unwrap();
             return;

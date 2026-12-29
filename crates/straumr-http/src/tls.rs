@@ -51,6 +51,8 @@ enum Source {
 pub struct TlsPolicy {
     source: Source,
     overrides: Option<Overrides>,
+    // Only our own sources have a stable configuration across destinations.
+    compiled: Arc<std::sync::OnceLock<Result<ClientConfig, straumr_tls::tls::ConfigError>>>,
 }
 impl Default for TlsPolicy {
     fn default() -> Self {
@@ -164,6 +166,7 @@ impl TlsPolicy {
         Self {
             source,
             overrides: None,
+            compiled: Arc::default(),
         }
     }
     /// Build the configuration for a server name and the ALPN protocols to
@@ -190,7 +193,10 @@ impl TlsPolicy {
     /// [`PolicyBesideFactory`], whatever the policy says.
     pub fn with_client_policy(mut self, policy: ClientPolicy) -> Self {
         match &mut self.source {
-            Source::Configured(_, client) | Source::Trust(_, client) => *client = policy,
+            Source::Configured(_, client) | Source::Trust(_, client) => {
+                *client = policy;
+                self.compiled = Arc::default();
+            }
             Source::Factory(_) => return Self::of(Source::Conflict),
             Source::Disabled | Source::Conflict => {}
         }
@@ -200,28 +206,24 @@ impl TlsPolicy {
     /// Such a session cannot export keying material. Applies over
     /// whatever the configuration says, for every constructor. The private profile does not
     /// permit it.
-    pub fn require_extended_master_secret(mut self, required: bool) -> Self {
-        if matches!(self.source, Source::Disabled | Source::Conflict) {
-            return self;
-        }
-        self.overrides.get_or_insert_default().ems = Some(required);
-        self
+    pub fn require_extended_master_secret(self, required: bool) -> Self {
+        self.override_settings(|settings| settings.ems = Some(required))
     }
     /// Overrides the TLS entropy source for any trust policy.
-    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
-        if matches!(self.source, Source::Disabled | Source::Conflict) {
-            return self;
-        }
-        self.overrides.get_or_insert_default().entropy = Some(entropy);
-        self
+    pub fn with_entropy(self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
+        self.override_settings(|settings| settings.entropy = Some(entropy))
     }
 
     /// The time by the calendar that certificates are judged by, for any trust policy.
-    pub fn with_clock(mut self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
-        if matches!(self.source, Source::Disabled | Source::Conflict) {
-            return self;
+    pub fn with_clock(self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
+        self.override_settings(|settings| settings.clock = Some(clock))
+    }
+
+    fn override_settings(mut self, change: impl FnOnce(&mut Overrides)) -> Self {
+        if !matches!(self.source, Source::Disabled | Source::Conflict) {
+            self.compiled = Arc::default();
+            change(self.overrides.get_or_insert_default());
         }
-        self.overrides.get_or_insert_default().clock = Some(clock);
         self
     }
 
@@ -263,43 +265,57 @@ impl TlsPolicy {
         self.client(name, offer).await?.open(io).await
     }
     async fn config(&self, name: &str, offer: &[&[u8]]) -> io::Result<ClientConfig> {
-        match self.source {
+        let parse = || {
+            straumr_tls::tls::ReferenceName::parse(name).map_err(|reason| {
+                unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason))
+            })
+        };
+        let compile = |policy: &ClientPolicy, trust| {
+            self.compiled.get_or_init(|| {
+                self.overridden(ClientConfig::builder(policy.clone(), trust))
+                    .build()
+            })
+        };
+        let (expected, base) = match &self.source {
             Source::Disabled => {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
             }
             Source::Conflict => return Err(conflict()),
-            _ => {}
-        }
-        let expected = straumr_tls::tls::ReferenceName::parse(name)
-            .map_err(|reason| unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason)))?;
-        let ours = |trust, policy: &ClientPolicy| {
-            let settings = ClientConfig::builder_without_trust(policy.clone())
-                .reference_name(expected.clone())
-                .alpn(alpn(offer));
-            settings.trust(trust)
-        };
-        let builder = match &self.source {
             Source::Factory(make) => {
+                let expected = parse()?;
                 let config = make(name, offer)?;
                 if config.server_name() != Some(&expected) {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
                 }
-                if self.overrides.is_none() {
+                let Some(settings) = &self.overrides else {
                     return Ok(config);
-                }
-                config.to_builder()
+                };
+                return config
+                    .with_runtime(
+                        settings.ems,
+                        settings.entropy.clone(),
+                        settings.clock.clone(),
+                    )
+                    .map_err(unusable);
             }
             Source::Configured(cache, policy) => {
-                let roots = cache.load().await?;
-                ours(Trust::roots(roots).map_err(unusable)?, policy)
+                let expected = parse()?;
+                // A failed load is retryable. Keep the wait outside initialization.
+                let base = match self.compiled.get() {
+                    Some(base) => base,
+                    None => {
+                        let roots = cache.load().await?;
+                        compile(policy, Trust::roots(roots).map_err(unusable)?)
+                    }
+                };
+                (expected, base)
             }
-            Source::Trust(trust, policy) => ours(trust.clone(), policy),
-            Source::Conflict => return Err(conflict()),
-            Source::Disabled => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
-            }
+            Source::Trust(trust, policy) => (parse()?, compile(policy, trust.clone())),
         };
-        self.overridden(builder).build().map_err(unusable)
+        let base = base.as_ref().map_err(|error| unusable(error.clone()))?;
+        base.with_alpn(alpn(offer))
+            .map(|config| config.with_server_name(expected))
+            .map_err(unusable)
     }
 
     fn overridden<T>(&self, mut builder: ClientConfigBuilder<T>) -> ClientConfigBuilder<T> {
@@ -426,12 +442,16 @@ mod tests {
     }
 
     /// One that nobody here has a certificate of.
-    fn a_root() -> Trust {
+    fn root_store() -> RootCertStore {
         let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32));
         let (root, _) = Certificate::loopback_server(&valid, &[]).unwrap();
         let mut roots = RootCertStore::new();
         roots.add_der(root.to_der()).unwrap();
-        Trust::roots(roots).unwrap()
+        roots
+    }
+
+    fn a_root() -> Trust {
+        Trust::roots(root_store()).unwrap()
     }
 
     /// Also with one that has got other settings since. A policy of its own loads for itself.
@@ -704,6 +724,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn factory_overrides_keep_one_key_log_announcement_per_build() {
+        use straumr_diagnostics::{Event, TlsRole};
+        let policy = TlsPolicy::custom(|name, _| {
+            ClientConfig::builder(ClientPolicy::public(), unchecked())
+                .server_name(name)
+                .key_log(Arc::new(straumr_tls::tls::WriterKeyLog::new(io::sink())))
+                .build()
+                .map_err(unusable)
+        })
+        .require_extended_master_secret(false);
+        let ((), events) = straumr_diagnostics::gather(|| {
+            for name in ["a.test", "b.test"] {
+                let config = futures_lite::future::block_on(policy.config(name, &[])).unwrap();
+                assert!(config.logs_keys());
+                assert!(!config.requires_extended_master_secret());
+            }
+        });
+        assert_eq!(
+            events,
+            [Event::TlsKeyLogEnabled {
+                role: TlsRole::Client
+            }; 2]
+        );
+    }
+
+    #[test]
+    fn configured_roots_compile_once_across_clones() {
+        futures_lite::future::block_on(async {
+            let policy = TlsPolicy::default();
+            let Source::Configured(cache, _) = &policy.source else {
+                panic!()
+            };
+            cache.get(|| Ok(root_store())).await.unwrap();
+            let clone = policy.clone();
+            let first = policy.config("a.test", &[]).await.unwrap();
+            let next = clone.config("b.test", &[b"h2"]).await.unwrap();
+            assert!(std::ptr::eq(first.offer(), next.offer()));
+            assert_ne!(first.server_name(), next.server_name());
+            assert!(first.alpn_protocols().is_empty());
+            assert_eq!(next.alpn_protocols(), [b"h2".as_slice()]);
+        });
+    }
+
+    #[test]
+    fn compiled_policy_survives_a_change_of_destination_but_not_of_settings() {
+        use futures_lite::future::block_on;
+        let policy = TlsPolicy::with_trust(a_root());
+        let clone = policy.clone();
+        let first = block_on(policy.config("a.test", &[b"h2"])).unwrap();
+        let next = block_on(clone.config("b.test", &[])).unwrap();
+        assert!(std::ptr::eq(first.offer(), next.offer()));
+        assert_ne!(first.server_name(), next.server_name());
+        assert_eq!(first.alpn_protocols(), [b"h2".as_slice()]);
+        assert!(next.alpn_protocols().is_empty());
+        let lax = clone.require_extended_master_secret(false);
+        let changed = block_on(lax.config("b.test", &[])).unwrap();
+        assert!(!changed.requires_extended_master_secret());
+        assert!(next.requires_extended_master_secret());
+        let narrow = policy.with_client_policy(ClientPolicy::public().no_256_bit_key_exchange());
+        assert!(block_on(narrow.config("a.test", &[b"h2"])).is_err());
+        assert!(block_on(narrow.config("a.test", &[])).is_ok());
     }
 
     #[test]

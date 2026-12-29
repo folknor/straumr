@@ -24,7 +24,7 @@ async fn shared_receiver_on_two_listeners() {
     app.layer(|req, next| async move {
         assert!(matches!(req.info().peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
         assert_ne!(req.info().id, 0);
-        assert_eq!(headers::bearer(&req.head.view()), Ok(Some("test")));
+        assert!(headers::require_bearer(&req.head.view(), b"test").is_ok());
         next.run(req).await
     });
     app.route(

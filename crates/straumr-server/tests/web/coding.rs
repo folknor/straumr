@@ -704,3 +704,35 @@ fn web_contract_compression_respects_representation_metadata() {
         assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
     }
 }
+
+#[cfg(feature = "compression")]
+#[test]
+fn only_a_single_valid_weak_tag_allows_compression() {
+    let h = head("Accept-Encoding: gzip\r\n");
+    let text = "original".repeat(100);
+    let tagged =
+        |tag: &str| Response::text(straumr_server::FinalStatus::OK, &text).header("etag", tag);
+    let weak = r#"W/"a,b""#;
+    let reply = Reply::from(tagged(weak)).compress(&h.view());
+    let response = reply.response();
+    assert_eq!(response.header_value("etag"), Some(weak.as_bytes()));
+    assert_eq!(
+        response.header_value("content-encoding"),
+        Some(&b"gzip"[..])
+    );
+    assert_eq!(response.header_value("vary"), Some(&b"Accept-Encoding"[..]));
+
+    for response in [
+        tagged(r#""strong""#),
+        tagged(r#"w/"lowercase""#),
+        tagged(r#"W/"bad tag""#),
+        tagged(r#"W/"one", W/"two""#),
+        tagged(weak).header("ETag", weak),
+        tagged(weak).header("ETag", r#""strong""#),
+        tagged(weak).header("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"),
+    ] {
+        let reply = Reply::from(response).compress(&h.view());
+        assert_eq!(reply.response().header_value("content-encoding"), None);
+        assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+    }
+}

@@ -162,7 +162,7 @@ fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldF
                 if proxy && !message.proxy() {
                     continue;
                 }
-                for token in list_elements(value) {
+                for token in crate::grammar::connection_options(value) {
                     if token.eq_ignore_ascii_case(b"close") {
                         facts.close |= !proxy;
                         facts.proxy_close |= proxy;

@@ -11,6 +11,14 @@ fn signing_rng() -> impl straumr_crypto::rng::RngCore + straumr_crypto::rng::Cry
     crate::test_util::drbg(b"crl", b"sign")
 }
 
+fn signer_ski(signer: &CertSigner<'_>) -> Vec<u8> {
+    let ski = crate::x509::extension::subject_key_identifier(&signer.public_key()).unwrap();
+    Reader::new(&ski.value)
+        .read_octet_string()
+        .unwrap()
+        .to_vec()
+}
+
 fn issuer_dn() -> DistinguishedName {
     DistinguishedName::common_name("straumr CRL test")
 }
@@ -173,7 +181,7 @@ fn pss_signed_crl_verifies_under_its_parameters() {
         );
         assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x01])));
         // Two-phase: the same identifier, an external PSS signature.
-        let prepared = build().prepare(alg_id).unwrap();
+        let prepared = build().prepare(alg_id, &signer_ski(&signer)).unwrap();
         let sig = signer
             .sign_with_rng(prepared.tbs(), &mut signing_rng())
             .unwrap();
@@ -187,6 +195,63 @@ fn pss_signed_crl_verifies_under_its_parameters() {
             assert!(bad.verify_signature_with(&rsa_form).is_err());
         }
     }
+}
+
+#[test]
+fn signing_includes_the_issuer_key_identifier() {
+    let key = rsa_test_key_a();
+    let signer = CertSigner::Rsa(&key);
+    let at = Time::utc(2026, 1, 1, 0, 0, 0);
+    let build = || CrlBuilder::new(&issuer_dn(), 1.into(), at, at).unwrap();
+    let check = |crl: CertificateRevocationList, ski: &[u8]| {
+        crl.verify_signature_with(&signer.public_key()).unwrap();
+        let signed = Envelope::from_der(crl.to_der()).unwrap().signed().unwrap();
+        let mut fields = Reader::only_sequence(signed.tbs()).unwrap();
+        // Version, algorithm, name, thisUpdate and nextUpdate. No entries.
+        for _ in 0..5 {
+            fields.read_element().unwrap();
+        }
+        let extensions = Extensions::read_last_field(ExtensionsField::Crl, fields, 0).unwrap();
+        let mut aki = extensions
+            .iter()
+            .filter(|e| e.id == oid::AUTHORITY_KEY_IDENTIFIER);
+        let extension = aki.next().unwrap();
+        assert!(aki.next().is_none());
+        assert!(!extension.critical);
+        assert_eq!(extension.value, encode_sequence(&encode_tlv(0x80, ski)));
+    };
+    let local = build().sign_with_rng(&signer, &mut signing_rng()).unwrap();
+    check(local, &signer_ski(&signer));
+    let custom = [0, 1, 2, 3];
+    let prepared = build().prepare(signer.algorithm(), &custom).unwrap();
+    let signature = signer
+        .sign_with_rng(prepared.tbs(), &mut signing_rng())
+        .unwrap();
+    check(prepared.finish(&signature).unwrap(), &custom);
+    assert!(build().prepare(signer.algorithm(), &[]).is_err());
+}
+
+/// Cross the standard entry limit with the smallest serials that do so.
+/// The signature has already been produced when finish reads the list back.
+#[test]
+fn local_issuance_is_independent_of_the_input_budget() {
+    use crate::x509::ParseBudget;
+    let at = Time::utc(2026, 1, 1, 0, 0, 0);
+    let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), at, at).unwrap();
+    let last = u64::try_from(ParseBudget::STANDARD.records).unwrap() + 1;
+    for serial in 1..=last {
+        list.revoke(serial.into(), at, None);
+    }
+    let key = rsa_test_key_a();
+    let signer = CertSigner::Rsa(&key);
+    let crl = list.sign_with_rng(&signer, &mut signing_rng()).unwrap();
+    crl.verify_signature_with(&signer.public_key()).unwrap();
+    assert!(crl.contains_serial(&last.into()));
+    assert!(crl.to_der().len() <= ParseBudget::STANDARD.bytes);
+    assert!(matches!(
+        CertificateRevocationList::from_der(crl.to_der().to_vec()),
+        Err(CrlError::Invalid(Error::DocumentLimit { .. }))
+    ));
 }
 
 #[test]
@@ -216,9 +281,7 @@ fn two_phase_external_signing_matches_one_shot() {
     // Two-phase: the "HSM" is the same in-process key, but invoked only on
     // the prepared TBS bytes - no key was handed to the builder.
     let prepared = build()
-        .prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256,
-        ))
+        .prepare(signer.algorithm(), &signer_ski(&signer))
         .unwrap();
     let sig = signer
         .sign_with_rng(prepared.tbs(), &mut signing_rng())
@@ -353,7 +416,7 @@ fn rejects_inner_outer_algid_mismatch() {
         &Time::utc(2026, 1, 1, 0, 0, 0),
         None,
         &[],
-        None,
+        &[],
         &inner_algid,
     )
     .unwrap();
@@ -403,9 +466,10 @@ fn builder_refuses_a_serial_listed_twice() {
     b.revoke(SerialNumber::from_magnitude(&[0x05]), at, None)
         .revoke(SerialNumber::from_magnitude(&[0x00, 0x05]), at, None);
     assert!(matches!(
-        b.prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256
-        ))
+        b.prepare(
+            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            &[1]
+        )
         .map(drop),
         Err(Error::Malformed(Fault::CrlDuplicateSerial))
     ));
@@ -600,9 +664,10 @@ fn serials_alike_in_their_first_octets_are_told_apart() {
         for serial in serials {
             list.revoke(SerialNumber::from_magnitude(serial), at, None);
         }
-        list.prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256,
-        ))
+        list.prepare(
+            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            &[1],
+        )
     };
 
     let read = CertificateRevocationList::from_der(wire_crl(&wire)).unwrap();
@@ -666,7 +731,7 @@ fn what_is_refused_before_a_serial_listed_twice() {
     list.revoke(SerialNumber::from_magnitude(&[5]), at, None)
         .revoke(SerialNumber::from_magnitude(&[5]), at, None);
     let algorithm = SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
-    assert_eq!(list.prepare(algorithm).err(), Some(twice));
+    assert_eq!(list.prepare(algorithm, &[1]).err(), Some(twice));
 }
 
 #[test]
@@ -1041,9 +1106,10 @@ fn a_broken_field_of_a_crl_is_named() {
     let write = |this_update, next_update, date| {
         let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), this_update, next_update).unwrap();
         list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
-        list.prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256,
-        ))
+        list.prepare(
+            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            &[1],
+        )
         .err()
     };
     assert_eq!(write(from, from, from), None);
@@ -1081,9 +1147,10 @@ fn removal_belongs_only_in_a_delta_crl() {
         CrlBuilder::new(&issuer_dn(), 1.into(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
     builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
     assert!(matches!(
-        builder.prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256
-        )),
+        builder.prepare(
+            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            &[1]
+        ),
         Err(Error::Malformed(Fault::RemoveFromCrl))
     ));
 }
@@ -1267,9 +1334,10 @@ fn builder_emits_crl_number() {
     )
     .unwrap();
     let prepared = b
-        .prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256,
-        ))
+        .prepare(
+            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            &[1],
+        )
         .unwrap();
     let sig = signer
         .sign_with_rng(prepared.tbs(), &mut signing_rng())
@@ -1348,9 +1416,10 @@ fn a_crl_is_signed() {
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
     let prepared = CrlBuilder::new(&issuer_dn(), 1.into(), from, from)
         .unwrap()
-        .prepare(SignatureAlgId::RsaPkcs1(
-            straumr_crypto::hash::HashId::Sha256,
-        ))
+        .prepare(
+            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            &[1],
+        )
         .unwrap();
     let (tbs, algorithm) = (
         prepared.tbs.clone(),

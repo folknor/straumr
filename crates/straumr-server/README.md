@@ -84,9 +84,9 @@ fn main() -> io::Result<()> {
     app.permissive_cors();
     app.sync_layer(|req, next| {
         if req.head.view().method_str() == "PUT"
-            && headers::bearer(&req.head.view()) != Ok(Some("secret"))
+            && let Err(reply) = headers::require_bearer(&req.head.view(), b"secret")
         {
-            return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
+            return reply;
         }
         next.run(req)
     });
@@ -161,8 +161,10 @@ fn main() -> io::Result<()> {
   zstd, `Reply::compress` a single one. `Compression` has a minimum length and
   the media types that are worth it, by default all but images other than SVG,
   audio, video and what is compressed already. A reply with
-  `cache-control: no-transform`, an `etag` or a `content-encoding` stays as it
-  is. Say `no-transform` on pages that have a secret beside
+  `cache-control: no-transform`, a `content-encoding`, a `last-modified` or a digest stays as it
+  is, and so does one with a strong `etag`, which stands for these very bytes. A single weak
+  one (`W/"..."`) is no obstacle: it says that the forms are equivalent, and the compressed form
+  keeps it. Say `no-transform` on pages that have a secret beside
   something reflected from the request. A small buffered reply is compressed ahead of
   its head and keeps a length, or is sent as it is if it would get no shorter. A
   live stream gives what it has when it flushes or pauses, compressed or not. It
@@ -190,11 +192,10 @@ struct Tenant(String);
 fn orders() -> Routes {
     let mut routes = Routes::default();
     routes.sync_layer(|mut req, next| {
-        let tenant = headers::bearer(&req.head.view()).ok().flatten().map(|t| Tenant(t.to_owned()));
-        let Some(tenant) = tenant else {
-            return Response::new(FinalStatus::UNAUTHORIZED).into();
-        };
-        req.values.insert(tenant);
+        if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+            return reply;
+        }
+        req.values.insert(Tenant("acme".into()));
         next.run(req)
     });
     // The root of the set is the prefix itself: /customers/7/orders.
@@ -220,6 +221,12 @@ assert_eq!(app.call_blocking(request.body("")?).response().status(), 401);
 # }
 ```
 
+- **Credentials:** `headers::require_bearer` answers everything but the one right token with 401
+  and a challenge, a malformed or repeated `Authorization` included. `headers::bearer` and
+  `headers::basic` are for tokens and accounts that you look up. They tell a field that is
+  missing from one that is refused, compare in constant time with `Bearer::matches` and
+  `Basic::password_matches`, and show no credential in `Debug`. Put what `expose` gives into no
+  reply and no log.
 - **Order:** the layers of the app run first, then those of the sets from the outermost
   to the innermost, then those of the route. In each of these the first registered
   runs first, and it covers routes registered before and after it. (In axum the last

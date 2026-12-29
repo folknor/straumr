@@ -117,8 +117,8 @@ impl Session {
     ) -> Result<T, Error> {
         self.advance(|mut engine, op| {
             let result = step(engine.as_mut(), op);
-            if result.is_err() {
-                engine.abort(AlertDescription::InternalError);
+            if let Err(error) = &result {
+                engine.abort(error.alert());
             }
             (engine, result)
         })

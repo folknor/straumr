@@ -120,7 +120,7 @@ fn application_core(secret: &TrafficSecret) -> ConnectionCore {
 fn our_application_key_is_installed_once() {
     let secret = Box::new(TrafficSecret::aes128([9; 32]));
     let mut core = handshake_reader(&secret);
-    let state = Err(Error::InappropriateState);
+    let state = Err(Error::Internal(InternalFault::RecordEpoch));
     assert_eq!(core.open_application_write(secret.clone()), state);
     core.set_write(crypter(&secret));
     core.install_application(&PeerFinished::for_test(()), secret.clone())

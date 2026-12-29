@@ -15,6 +15,10 @@ fn generates_only_offered_ephemerals() {
     let keys = Ephemerals::try_generate(&mut rng, &[NamedGroup::SECP384R1]).unwrap();
     let groups: Vec<_> = keys.0.iter().map(|(group, _)| *group).collect();
     assert_eq!(groups, [NamedGroup::SECP384R1]);
+    assert_eq!(
+        keys.choose(NamedGroup::X25519).err(),
+        Some(Error::Internal(InternalFault::MissingEphemeral))
+    );
 }
 
 impl ClientConnection12 {
@@ -307,6 +311,51 @@ fn client12_refuses_a_giant_message_at_its_header() {
     conn.read_tls(&rec);
     let over = Err(Error::Limit(crate::tls::TlsLimit::HandshakeMessage));
     assert_eq!(conn.process_new_packets(), over);
+}
+
+#[test]
+fn client12_checks_but_does_not_adopt_a_groups_echo() {
+    let ty = ExtensionType::SUPPORTED_GROUPS;
+    let place = Message::ServerHello.extension(ty);
+    let original = [NamedGroup::X25519];
+    let groups = ext::supported_groups_list(&original);
+    let different = ext::supported_groups_list(&[NamedGroup::SECP384R1]);
+    let suite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+    for (extra, expected) in [
+        (alloc::vec![groups.clone()], Ok(())),
+        (alloc::vec![different], Ok(())),
+        (
+            alloc::vec![(ty, alloc::vec![0, 0])],
+            Err(place.breaks(FormRule::Empty)),
+        ),
+        (
+            alloc::vec![groups.clone(), groups],
+            Err(extension(ty, ExtensionRule::Twice)),
+        ),
+    ] {
+        let mut rng = crate::test_util::drbg(b"groups-echo", b"nonce");
+        let mut client = ClientConnection12::new_with_offer(
+            ClientConfig12::trusting(RootCertStore::new()),
+            loopback(),
+            &mut rng,
+            &[suite],
+            &original,
+        );
+        let _ = client.write_tls();
+        let mut extensions = alloc::vec![
+            ext::renegotiation_info_empty(),
+            ext::extended_master_secret_empty(),
+        ];
+        extensions.extend(extra);
+        client.read_tls(&synth_sh_record(suite, extensions));
+        assert_eq!(client.process_new_packets(), expected);
+        if expected.is_ok() {
+            let ClientState12::Certificate(running, _) = client.state_now() else {
+                panic!("no Certificate is due");
+            };
+            assert_eq!(running.offer.groups, original);
+        }
+    }
 }
 
 /// A ServerHello picking an unsupported cipher suite is rejected with

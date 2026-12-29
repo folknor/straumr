@@ -21,6 +21,7 @@ macro_rules! numbers {
         )+
     }
 }
+numbers!(KEY_LOGS: KeyLogId);
 numbers!(SERVERS: ServerId);
 numbers!(CONNECTIONS: ConnectionId);
 impl ConnectionId {

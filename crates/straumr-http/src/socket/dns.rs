@@ -275,7 +275,7 @@ impl DialContext {
     }
 
     /// Untimed lookup for callers that manage their own cancellation.
-    /// The addresses of a host, at least one. `waits` hears nothing for a
+    /// The addresses of a host, at least one. `observer` hears nothing for a
     /// [known host](known_host).
     pub async fn resolve(
         &self,

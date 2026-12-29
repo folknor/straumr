@@ -9,7 +9,7 @@ use super::config::{CertificateMessageLimit, ConfigError};
 use super::pki::RootCertStore;
 use super::{
     AlertDescription, CertificateError, CertificateReason, CertificateVerification,
-    CertificateVerifier, Error, VerifierError,
+    CertificateVerifier, Error, InternalFault, VerifierError,
 };
 
 /// How a client decides whether a server is the one it asked for.
@@ -134,7 +134,9 @@ impl CertificateVerifier for Platform {
             PlatformVerifier::Opaque(verifier) => {
                 // Not reached without one: `Connection::client` refuses a configuration that
                 // needs a name and has none. It is never the fault of the certificate.
-                let server = peer.server().ok_or(Error::InappropriateState)?;
+                let server = peer
+                    .server()
+                    .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
                 let name = server.name.ok_or(Error::MissingServerName)?;
                 // Nobody tells what a verifier of the caller's trusts.
                 super::pki::platform_leaf(leaf, name, server.check, false)?;

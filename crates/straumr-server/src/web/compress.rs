@@ -1,7 +1,7 @@
 use super::{App, Reply, ReplyBody, coding::Preferences, filter::BodyFilter};
 use crate::RequestHead;
 use crate::tuning::web::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
-use straumr_http_core::ContentCoding;
+use straumr_http_core::{ContentCoding, EntityTag, grammar::trim_ows};
 mod deflate;
 #[cfg(test)]
 mod deflate_tests;
@@ -192,10 +192,11 @@ impl Reply {
     ///
     /// A reply stays as it is, whatever the client accepts, if it has a
     /// `content-encoding` or a `content-range`, is a `text/event-stream`, says
-    /// `cache-control: no-transform`, or has validators or digests, since those
-    /// describe the bytes there are. Pending [trailers](Self::trailers) may
-    /// carry those too, so the same applies to any reply with trailers already
-    /// attached. All others vary by `accept-encoding`, and a
+    /// `cache-control: no-transform`, or has a digest or `last-modified`.
+    /// An `etag` permits compression only when it is a single valid weak tag.
+    /// Pending [trailers](Self::trailers) may carry validators or digests,
+    /// so a reply with trailers already attached stays as it is.
+    /// All others vary by `accept-encoding`, and a
     /// client that accepts nothing on offer gets a 406.
     ///
     /// A body that is too short or not
@@ -225,10 +226,18 @@ impl Reply {
             let value = super::field::essence(value);
             Some(std::str::from_utf8(value).ok()?.trim().to_ascii_lowercase())
         });
+        // A weak tag can describe equivalent encodings. A date has no
+        // explicit strength and a recipient may use it to resume a download.
+        // Only a strong tag compares strongly equal to itself.
+        let mut tags = r.header_all("etag");
+        let allows_encoding = tags.next().is_none_or(|value| {
+            tags.next().is_none()
+                && EntityTag::parse(trim_ows(value)).is_some_and(|tag| !tag.strong_eq(tag))
+        });
         let allowed = !matches!(self.body, ReplyBody::Upgrade(_))
             && !self.has_trailers()
+            && allows_encoding
             && [
-                "etag",
                 "last-modified",
                 "content-range",
                 "digest",

@@ -1,5 +1,6 @@
 //! Scripted observations and elapsed-time traces, independent of socket pairs.
 use super::*;
+use crate::Budget;
 use ErrorKind::{Interrupted, TimedOut, WouldBlock};
 use std::{cell::Cell, collections::VecDeque};
 const MS: Duration = Duration::from_millis(1);
@@ -120,9 +121,9 @@ fn interruptions_do_not_start_the_time_over() {
     let cut = Attempt(1, Err(Interrupted));
     assert_eq!(run(0, true, &[cut, cut, NOT_NOW]).0, Err(WouldBlock));
     assert_eq!(run(0, true, &[cut, cut, Attempt(0, Ok(1))]).0, Ok(1));
-    let mut endless = [cut; ATTEMPTS];
+    let mut endless = [cut; Budget::LIMIT];
     assert_eq!(run(0, true, &endless).0, Err(ErrorKind::Other));
-    endless[ATTEMPTS - 1] = Attempt(0, Ok(1));
+    endless[Budget::LIMIT - 1] = Attempt(0, Ok(1));
     assert_eq!(run(0, true, &endless).0, Ok(1));
 }
 
@@ -173,14 +174,26 @@ fn without_waits_there_is_one_attempt() {
 }
 
 #[test]
-fn suspended_attempts_end_even_if_every_one_is_interrupted() {
-    let cuts = [Attempt(1, Err(Interrupted)); ATTEMPTS];
-    for look_again in [false, true] {
+fn attempts_end_even_if_every_one_is_interrupted() {
+    let cuts = [Attempt(1, Err(Interrupted)); Budget::LIMIT];
+    for (look_again, wait) in [(false, false), (true, false), (false, true), (true, true)] {
         assert_eq!(
-            run_as(1000, look_again, false, &cuts),
+            run_as(1000, look_again, wait, &cuts),
             (Err(ErrorKind::Other), vec![])
         );
     }
+}
+
+#[test]
+fn interrupted_waits_end_no_call_that_has_time_left() {
+    // As under a profiler, and with an attempt that is cut short now and then.
+    let turns = Budget::LIMIT * 3;
+    let cut = Attempt(0, Err(Interrupted));
+    let mut steps = [cut, NOT_NOW, Wait(10, Err(Interrupted))].repeat(turns);
+    steps.push(Attempt(0, Ok(7)));
+    let (result, waits) = run(1_000_000, true, &steps);
+    assert_eq!(result, Ok(7));
+    assert_eq!(waits.len(), turns);
 }
 
 #[test]

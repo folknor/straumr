@@ -436,15 +436,8 @@ impl Connection<Server> {
         if s.receive == Half::Ended {
             return Err(StreamError::StreamClosed);
         }
-        fields::finish_trailers(
-            list,
-            end_stream,
-            most,
-            Some(limits),
-            s.receive.remaining(),
-            0,
-        )
-        .map_err(StreamError::Fields)
+        fields::finish_trailers(list, end_stream, most, Some(limits), s.receive.remaining())
+            .map_err(StreamError::Fields)
     }
 
     pub(super) fn send_head(

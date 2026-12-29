@@ -5,6 +5,7 @@ use crate::Origin;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigOption {
     Settings,
+    Environment,
     Refresh,
     SettingsFailureTtl,
     PacFailure,
@@ -221,6 +222,12 @@ impl Resolver {
                 }
             }
             Kind::Pac(source) => {
+                if o.requested_source.is_some() {
+                    issues.push(Ignored(ConfigOption::Settings));
+                }
+                if o.custom_environment {
+                    issues.push(Ignored(ConfigOption::Environment));
+                }
                 match source {
                     Named::Location(None) => issues.push(InvalidPacLocation),
                     Named::Text(None) => issues.push(InlineScriptTooLong),

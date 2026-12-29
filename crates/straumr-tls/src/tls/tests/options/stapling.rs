@@ -57,6 +57,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         let limits = CrlLimits {
             lists: 2,
             bytes: 4096,
+            budget: crate::x509::ParseBudget::STANDARD,
         };
         assert_eq!(
             store.refresh([s.crl(7), der.clone()], limits, |_, _| true),

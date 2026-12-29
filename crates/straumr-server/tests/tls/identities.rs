@@ -336,7 +336,7 @@ fn new_crls_count_for_clients_that_come_later() {
             crl.revoke(serial.into(), from, None);
         }
         let mut store = CrlStore::new();
-        store.add(crl.sign(&ca_signer).unwrap());
+        store.add(crl.sign(&ca_signer).unwrap()).unwrap();
         store
     };
     for kind in ALL {

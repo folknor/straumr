@@ -216,6 +216,7 @@ impl ShutdownHandle {
 
     /// To watch for the stop, without the means to cause one. It can be taken at any time, and
     /// is also what the requests of a web server have in `web::ContextInfo::stop`.
+    /// Dropping the server or failing to start it also signals this token.
     pub fn token(&self) -> crate::StopToken {
         self.0.token()
     }
@@ -393,7 +394,30 @@ impl Default for Events {
     }
 }
 
+/// Only the server being started owns this. A handle, a worker or another
+/// copy of Events must neither trigger the stop nor postpone it.
+pub(crate) struct Startup(Option<ShutdownHandle>);
+
+impl Startup {
+    fn begin(mut self, sink: EventSink, listeners: Vec<crate::ListensOn>) -> Term<Blocking> {
+        let stop = self.0.take().expect("one start per server");
+        Term::begin(stop.0, sink, listeners)
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.0.never_started();
+        }
+    }
+}
+
 impl Events {
+    pub fn startup(&self) -> Startup {
+        Startup(Some(self.stop.clone()))
+    }
+
     /// The handle knows what is lost, and does not keep the channel open.
     pub fn with_channel(self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
         let sink = self.sink.with_channel(tx);
@@ -627,6 +651,7 @@ impl Drop for Slot {
 /// [`Config::cancel_on_disconnect`] a handler in [`Context::wait`] has another descriptor on Linux and
 /// Android, and two on other systems, and the server keeps those of up to 32 handlers for the next ones.
 pub struct Server {
+    startup: Startup,
     listener: TcpListener,
     config: Config,
     events: Events,
@@ -654,6 +679,7 @@ impl Server {
             config.admission,
         );
         Self {
+            startup: events.startup(),
             listener,
             config,
             events,
@@ -708,8 +734,11 @@ impl Server {
         H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
     {
-        self.config.validate_for(Mode::SimpleListener)?;
-        self.serve_with_context(move |head, _| simple(handler(head)))
+        // Drop the server before the handler on validation failure. The
+        // handler can own something that waits for the stop in its destructor.
+        let server = self;
+        server.config.validate_for(Mode::SimpleListener)?;
+        server.serve_with_context(move |head, _| simple(handler(head)))
     }
 
     /// Like [serve](Self::serve), with cancellation and connection identity.
@@ -744,6 +773,7 @@ impl Server {
         let config = self.config;
         let idle = config.worker_idle_timeout;
         let listen = Listen {
+            startup: self.startup,
             threads: Threads::of_server(idle, self.events.sink.weak()),
             sources: vec![Source::Tcp(self.listener, self.security)],
             first: self.number,
@@ -759,6 +789,7 @@ impl Server {
 /// The accept loop of both blocking servers. One registry covers all sources,
 /// so they share the admission limit, the IDs and the drain.
 pub(crate) struct Listen {
+    pub startup: Startup,
     pub sources: Vec<Source>,
     /// The number of the first of them.
     pub first: usize,
@@ -787,26 +818,17 @@ impl Listen {
         self.ready_with(Bell::new)
     }
     pub(crate) fn ready_with(self, open: impl FnOnce() -> io::Result<Bell>) -> io::Result<Ready> {
-        let prepared = || {
-            let numbers = crate::admission::ListenerNumbers::new(self.first, self.sources.len())?;
-            for (number, bound) in numbers.iter().zip(&self.sources) {
-                bound.prepare().map_err(|e| {
-                    ListenerError::wrap(number, crate::ListenerOperation::Prepare, e.into())
-                })?;
-            }
-            open().map(|bell| (numbers, bell))
-        };
-        match prepared() {
-            Ok((numbers, wake)) => Ok(Ready {
-                numbers,
-                listen: self,
-                wake: Arc::new(wake),
-            }),
-            Err(error) => {
-                self.events.stop.shutdown();
-                Err(error)
-            }
+        let numbers = crate::admission::ListenerNumbers::new(self.first, self.sources.len())?;
+        for (number, bound) in numbers.iter().zip(&self.sources) {
+            bound.prepare().map_err(|e| {
+                ListenerError::wrap(number, crate::ListenerOperation::Prepare, e.into())
+            })?;
         }
+        Ok(Ready {
+            numbers,
+            wake: Arc::new(open()?),
+            listen: self,
+        })
     }
 }
 
@@ -827,6 +849,7 @@ impl Ready {
         // A path is removed only if nobody listens there. So whatever unwinds, `behind` is dropped
         // after the sources, which the door has later: what is bound first goes last.
         let Listen {
+            startup,
             behind,
             sources,
             first: _,
@@ -849,7 +872,7 @@ impl Ready {
         let Events { stop, sink } = &events;
         let on = numbers.iter().zip(&sources);
         let on = on.map(|(source, bound)| bound.listens_on(source));
-        let term = Term::begin(Arc::clone(&stop.0), sink.clone(), on.collect());
+        let term = startup.begin(sink.clone(), on.collect());
         *stop.0.driver.accept_wake.lock() = Some(Arc::clone(&wake));
         let bells = Bells::open(&stop.0.driver);
         let mut door = Door::new(

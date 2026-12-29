@@ -602,7 +602,7 @@ impl ServerIdentity {
     /// for TLS 1.2 alone does not send it.
     ///
     /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`](super::CrlStore::add_der) refuses
-    /// or that fails [crate::x509::CertificateRevocationList::check_admission] or has no `nextUpdate`. Whether it fits together with an OCSP response is for the
+    /// or that has no `nextUpdate`. Whether it fits together with an OCSP response is for the
     /// `build` of the server to say. Whether clients can use it (its
     /// issuer, its dates, its signature) is not checked. A client that
     /// cannot, and has no other usable CRL of that issuer, refuses the
@@ -610,11 +610,7 @@ impl ServerIdentity {
     pub fn stapled_crl(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
         super::codec::extension::check_staples(None, Some(&der))?;
-        let staple = StapledCrl::from_der(&der).map_err(ConfigError::StapledCrl)?;
-        staple.check_admission().map_err(ConfigError::StapledCrl)?;
-        if !staple.is_dated() {
-            return Err(ConfigError::StapledCrlUndated);
-        }
+        StapledCrl::check_for_server(&der)?;
         self.crl = Some(der.into());
         Ok(self)
     }

@@ -11,6 +11,7 @@
 use super::engine::{Inbound, Incoming, RecordLayer};
 use super::records::RecordBuffers;
 use crate::tls::AlertOutcome;
+use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
     RECORD_HEADER_LEN, RecordHeader, fragments, is_legal_record_version, read_record_with,
@@ -139,7 +140,7 @@ impl Records12 {
     /// a `ChangeCipherSpec`. Before this one is out of turn.
     pub(super) fn expect_change(&mut self, key: Box<RecordCrypter12>) -> Result<(), Error> {
         if !matches!(self.read, ReadEpoch12::Plaintext) {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::RecordEpoch));
         }
         self.read = ReadEpoch12::ChangeDue(key);
         Ok(())
@@ -162,7 +163,7 @@ impl Records12 {
             }
             other => {
                 self.read = other;
-                Err(Error::InappropriateState)
+                Err(Error::Internal(InternalFault::RecordEpoch))
             }
         }
     }
@@ -204,10 +205,10 @@ impl Records12 {
     }
 
     /// Protects `payload` (one fragment) under the write key and frames it.
-    /// `InappropriateState` before our `ChangeCipherSpec`.
+    /// The engine must have sent our `ChangeCipherSpec` first.
     pub(super) fn emit_encrypted(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
         self.check_write_error()?;
-        let crypter = self.write.as_mut().ok_or(Error::InappropriateState)?;
+        let crypter = self.write.as_mut().ok_or(InternalFault::RecordEpoch)?;
         self.io
             .output
             .append(|out| crypter.encrypt_into(ct, payload, out))
@@ -356,7 +357,7 @@ impl RecordLayer for Records12 {
                 l.send_cap(crate::tls::version::Version::Tls12)
             });
         let chunks = fragments(data, cap);
-        let write = self.write.as_ref().ok_or(Error::InappropriateState)?;
+        let write = self.write.as_ref().ok_or(InternalFault::RecordEpoch)?;
         let overhead = RECORD_HEADER_LEN + write.expansion();
         let wire_len = data
             .len()
@@ -639,7 +640,7 @@ mod tests {
     /// The key that comes with the change is not left behind by one that is refused.
     #[test]
     fn epochs_are_entered_in_order() {
-        let state = Err(Error::InappropriateState);
+        let state = Err(Error::Internal(InternalFault::RecordEpoch));
         let mut records = Records12::of_client();
         assert_eq!(records.expect_change(key()), state);
         assert_eq!(records.open_application(), state);

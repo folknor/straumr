@@ -598,7 +598,7 @@ fn a_staple_spends_the_allowance_of_the_search() {
         ] {
             let mut crls = CrlStore::new();
             for number in 0..count {
-                crls.add(clean(u64::try_from(number).unwrap()));
+                crls.add(clean(u64::try_from(number).unwrap())).unwrap();
             }
             let chain = [der(&p.leaf)];
             let verdict =
@@ -639,7 +639,7 @@ fn a_response_without_a_status_costs_nothing() {
     ] {
         let mut crls = CrlStore::new();
         for number in 0..count {
-            crls.add(clean(u64::try_from(number).unwrap()));
+            crls.add(clean(u64::try_from(number).unwrap())).unwrap();
         }
         let policy = SignaturePolicy::modern();
         let chain = [der(&p.leaf)];

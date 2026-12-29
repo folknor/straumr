@@ -14,7 +14,13 @@ struct TransportError(Arc<io::Error>);
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A count that cannot be is no word of the connection. The stream broke its contract.
+        let impossible = self
+            .0
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<straumr_base::BadCount>);
         f.write_str(match straumr_time::terminal_timeout(self.0.kind()) {
+            _ if impossible => "the stream under TLS reported an impossible byte count",
             Some(_) => "the connection under TLS timed out",
             None => "the connection under TLS failed",
         })

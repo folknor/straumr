@@ -39,12 +39,14 @@ fn basic(data: &[u8], marks: &mut Marks) {
             let bearer = headers::bearer(head)
                 .ok()
                 .flatten()
-                .map(|token| token.as_bytes().to_vec());
+                .map(|token| token.expose().as_bytes().to_vec());
             (
-                headers::basic(head)
-                    .ok()
-                    .flatten()
-                    .map(|login| (login.user, login.password)),
+                headers::basic(head).ok().flatten().map(|login| {
+                    let (user, password) = login.expose();
+                    assert!(login.password_matches(password.as_bytes()));
+                    assert_eq!(login.user(), user);
+                    (user.to_owned(), password.to_owned())
+                }),
                 bearer,
             )
         });
@@ -64,13 +66,7 @@ fn basic(data: &[u8], marks: &mut Marks) {
     {
         let value = format!("Basic {}", STANDARD.encode(login));
         let read = fields::request("Authorization", &[value.as_bytes()], headers::basic);
-        assert_eq!(
-            read.unwrap(),
-            Some(headers::Basic {
-                user: user.to_owned(),
-                password: password.to_owned()
-            })
-        );
+        assert_eq!(read.unwrap().unwrap().expose(), (user, password));
         marks.reached("written");
     }
 }

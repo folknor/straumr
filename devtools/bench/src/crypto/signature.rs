@@ -15,7 +15,6 @@ use crate::common::{
     Args, Failure, Markers, Outcome, Phases, Report, needs_observer, observe, read_fixture,
 };
 use std::hint::black_box;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 #[path = "../../../../crates/straumr-crypto/src/fixture_drbg.rs"]
@@ -72,12 +71,15 @@ fn ecdsa_key(curve: CurveId, i: u64) -> Result<EcdsaPrivateKey, Failure> {
     EcdsaPrivateKey::from_bytes(curve, &scalar).map_err(|e| format!("ECDSA key: {e:?}"))
 }
 
-fn load(kind: Kind, pem: Option<&Path>) -> Result<SigningKey, Failure> {
+fn load(kind: Kind, args: &mut Args) -> Result<SigningKey, Failure> {
+    let pem = args.raw("pem");
+    args.finish()?;
     Ok(match kind {
         Kind::Ecdsa(curve) => SigningKey::Ecdsa(ecdsa_key(curve, 0)?),
         Kind::MlDsa(set) => SigningKey::MlDsa(MlDsaPrivateKey::from_seed(set, &seed(7, 0))),
         Kind::Rsa => {
-            let pem = pem.ok_or("--pem is required for an RSA key")?;
+            let pem = pem.ok_or_else(|| args.reject("--pem is required for an RSA key"))?;
+            let pem = std::path::Path::new(&pem);
             let text = String::from_utf8(read_fixture(pem)?).map_err(|e| e.to_string())?;
             let key = RsaPrivateKey::from_pkcs1_pem(&text)
                 .map_err(|e| format!("{}: {e:?}", pem.display()))?;
@@ -306,17 +308,18 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
         .find(|(n, _)| *n == name)
         .map(|(_, kind)| *kind)
         .ok_or("unknown key")?;
-    let pem = args.raw("pem");
+    if matches!(kind, Kind::Rsa) && op == "keygen" {
+        return Err(args.reject("RSA key generation has unpredictable work"));
+    }
     let threads = args.u64("threads")?;
     let count = args.u64("count")?;
-    args.finish()?;
     if threads == 0 || count == 0 || !count.is_multiple_of(threads) {
         return Err(args.reject(format!(
             "--count {count} is not a positive multiple of --threads {threads}"
         )));
     }
     let mut phases = Phases::start(markers);
-    let key = load(kind, pem.as_deref().map(Path::new))?;
+    let key = load(kind, args)?;
     let public = key.public_key().ok_or("the key has no public half")?;
     if key_name(&public) != name {
         return Err(format!("the key is {}, not {name}", key_name(&public)));
@@ -378,7 +381,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
                         let key = MlDsaPrivateKey::from_seed(set, &seed(7, i));
                         head(key.public_key().as_bytes())
                     }
-                    Kind::Rsa => return Err("how long an RSA key takes is luck".to_owned()),
+                    Kind::Rsa => unreachable!("RSA keygen rejected during parsing"),
                 })
             };
             let warm = |i| work(i).map(drop);
@@ -482,4 +485,11 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
     report.put("fold", fold);
     phases.finish(report);
     Ok(())
+}
+
+#[test]
+fn absent_rsa_fixture_argument_is_usage() {
+    let mut args = Args::parse(&[]).unwrap();
+    assert!(load(Kind::Rsa, &mut args).is_err());
+    assert_eq!(args.failure_code(), 2.into());
 }

@@ -54,6 +54,7 @@ struct By<'a, S> {
     /// That of the whole opening, where `end` was capped.
     whole: Deadline,
     mode: &'a Mode<S>,
+    interruptions: straumr_time::Budget,
     read: Operation,
     write: Operation,
 }
@@ -65,6 +66,7 @@ impl<'a, S> By<'a, S> {
             end,
             whole: end,
             mode,
+            interruptions: straumr_time::Budget::default(),
             read: Operation::default(),
             write: Operation::default(),
         }
@@ -91,10 +93,16 @@ impl<'a, S> By<'a, S> {
                 Way::Read => &mut self.read,
                 Way::Write => &mut self.write,
             };
-            match operation.within_io(Some(bound), || call(self.stream)) {
+            let result = operation.within_io(Some(bound), || call(self.stream));
+            match self.interruptions.observe(result) {
+                Err(error) if straumr_time::is_deferred(&error) => {
+                    // The last look can itself exhaust a turn after expiry.
+                    before(self.end, self.mode.clock().as_ref())?;
+                    return Poll::Ready(Err(error));
+                }
                 Err(error)
                     if operation.cut(&error) == Some(straumr_time::Cut::BoundElapsed)
-                        && operation.resume(&error) => {}
+                        && operation.resume_paced(&error) => {}
                 // A write is made again only after `WouldBlock`. This is the end of the stream, and
                 // not that of any time here.
                 Err(error) if way == Way::Write && error.kind() == io::ErrorKind::TimedOut => {
@@ -157,7 +165,7 @@ impl<S: Punctual> RefusingIo for By<'_, S> {
     fn poll_end_output(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         // The peer has the refusal without it, so its failure or a timeout is no reason to
         // leave out the end of the socket, which waits for nobody.
-        Poll::Ready(self.stream.shut_output())
+        Poll::Ready(self.interruptions.observe(self.stream.shut_output()))
     }
 
     fn poll_discard(&mut self, _: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -328,8 +336,9 @@ where
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over,
 /// [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
-/// [`Error::Protocol`] if the random source fails. If the request cannot be written, the server has
-/// up to a second to say why, and its refusal is the error then.
+/// [`Error::Protocol`] if the random source fails. After a transport write failure the server
+/// has up to a second to say why, and its refusal is the error then. A deferral or an
+/// impossible byte count ends the opening immediately.
 ///
 /// # Examples
 ///
@@ -503,6 +512,91 @@ mod tests {
     use super::*;
     use crate::error::is_timeout;
     use std::time::Instant;
+
+    #[test]
+    fn an_opening_deferral_never_looks_for_a_last_answer() {
+        use crate::IoOperation::{Flush, Read as Input, Write as Output};
+        struct Stops {
+            at: crate::IoOperation,
+            clock: Arc<straumr_test_support::HandClock>,
+            calls: usize,
+            interrupt: bool,
+        }
+        impl Stops {
+            fn stop(&mut self) -> io::Error {
+                self.calls += 1;
+                if self.interrupt {
+                    assert!(self.calls <= straumr_time::Budget::LIMIT);
+                    return io::ErrorKind::Interrupted.into();
+                }
+                self.clock.advance(Duration::from_secs(1));
+                straumr_time::deferred()
+            }
+        }
+        impl Read for Stops {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(self.at, Input, "no search after a deferral");
+                Err(self.stop())
+            }
+        }
+        impl Write for Stops {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.at == Output {
+                    Err(self.stop())
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.at == Flush {
+                    Err(self.stop())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for at in [Input, Output, Flush] {
+            for (expired, interrupt) in [(true, false), (false, false), (false, true)] {
+                let clock = straumr_test_support::HandClock::new();
+                let mut stream = Stops {
+                    at,
+                    clock: Arc::clone(&clock),
+                    calls: 0,
+                    interrupt,
+                };
+                let end = if expired {
+                    Deadline::after(clock.time(), Duration::from_secs(1))
+                } else {
+                    Deadline::NEVER
+                };
+                let error = connect_by(
+                    &mut stream,
+                    crate::Destination::new("a", "/").unwrap(),
+                    &sample_options(),
+                    end,
+                    Mode::Scripted(clock.handle(), true),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    stream.calls,
+                    if interrupt {
+                        straumr_time::Budget::LIMIT
+                    } else {
+                        1
+                    }
+                );
+                assert_eq!(error.is_timeout(), expired);
+                let expected = if expired {
+                    crate::Interruption::OpeningExpired
+                } else {
+                    crate::Interruption::OpeningDeferred
+                };
+                assert_eq!(error.interruption(), Some(expected));
+                assert!(matches!(error, Error::Io(e)
+                    if e.operation == at && straumr_time::is_deferred(&e) != expired));
+            }
+        }
+    }
 
     /// Fails to write, or to flush what it took, and then reads this.
     struct Broken<'a> {

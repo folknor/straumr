@@ -476,12 +476,10 @@ impl Poller {
             return None;
         }
         let later = interest.signals().deferred;
-        let mut recovered = None;
         let mut token = None;
-        let refused = if later || !interest.watches() {
-            None
-        } else {
-            let refused = table
+        let watching = !later && interest.watches();
+        let refused = if watching {
+            table
                 .watches
                 .reserve(key, usize::MAX as u64)
                 .and_then(|id| {
@@ -492,23 +490,9 @@ impl Poller {
                     token = Some(id);
                     Ok(())
                 })
-                .err();
-            match refused {
-                Some(error) => {
-                    let (streak, total) = table
-                        .refusing
-                        .entry(listener)
-                        .or_default()
-                        .entry(error.kind())
-                        .or_default();
-                    *total = total.saturating_add(1);
-                    Some((error, streak.failed()))
-                }
-                None => {
-                    recovered = table.refusing.remove(&listener);
-                    None
-                }
-            }
+                .err()
+        } else {
+            None
         };
         // An immediate retry could just park again. Keep the key so a
         // notification or stop can still find a refused registration.
@@ -554,26 +538,37 @@ impl Poller {
             self.wake_watcher();
         }
         table.parked.insert(key, parked);
-        // Somebody else may run the connection to its end once the table is free.
-        let report = refused.and_then(|(error, first)| first.then_some(error));
-        let _open = (report.is_some() || recovered.is_some()).then(|| self.events().hold());
-        drop(table);
-        for (kind, (mut streak, failures)) in recovered.into_iter().flatten() {
-            if let Some(event) = streak.succeeded(Streak::Registration {
-                listener,
-                kind,
-                failures,
-            }) {
-                self.events().emit(event);
-            }
-        }
-        if let Some(error) = report {
+        // A later park can end this streak or start the next as soon as
+        // the table is free. Queue all local events before that can happen.
+        let mut reports = Vec::new();
+        if let Some(error) = refused {
+            let (streak, total) = table
+                .refusing
+                .entry(listener)
+                .or_default()
+                .entry(error.kind())
+                .or_default();
+            *total = total.saturating_add(1);
             let event = ListenerEvent::PollRegistrationFailed {
                 id: key,
                 listener,
                 error,
             };
-            self.events().emit(event);
+            reports.extend(streak.defer(self.events(), Err(event)));
+        } else if watching && let Some(recovered) = table.refusing.remove(&listener) {
+            for (kind, (mut streak, failures)) in recovered {
+                let from = Streak::Registration {
+                    listener,
+                    kind,
+                    failures,
+                };
+                reports.extend(streak.defer(self.events(), Ok(from)));
+            }
+        }
+        let _open = (!reports.is_empty()).then(|| self.events().hold());
+        drop(table);
+        for report in reports {
+            report();
         }
         Some(Registration { key, serial })
     }

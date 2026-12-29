@@ -255,13 +255,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         nothing_locked();
         let n = std::task::ready!(Pin::new(&mut *self.0).poll_read(cx, buf))?;
         // Checked and the upload pump both account for exactly this many bytes.
-        if straumr_base::Transfer::Read.check(buf.len(), n).is_err() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                ImpossibleCount,
-            )));
-        }
-        Poll::Ready(Ok(n))
+        Poll::Ready(checked(buf.len(), n))
     }
 }
 
@@ -302,10 +296,7 @@ impl Pipe {
                 // panic: resume in the waiting task, or contain on cancellation.
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let n = reader.read(&mut bytes)?;
-                    straumr_base::Transfer::Read
-                        .check(bytes.len(), n)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, ImpossibleCount))?;
-                    Ok::<_, io::Error>(n)
+                    checked(bytes.len(), n)
                 }));
                 let more = match &outcome {
                     Ok(Ok(n)) => *n != 0,
@@ -412,14 +403,29 @@ impl AsyncRead for Blocking {
     }
 }
 
+/// The kind is that of an impossible count from any other stream, and the count is the source. The
+/// type is apart from it: the reader's own error can hold the count of a stream that it reads from,
+/// and that is no fault of the reader.
+fn checked(offered: usize, reported: usize) -> io::Result<usize> {
+    let count = straumr_base::Transfer::Read.check(offered, reported);
+    count.map_err(|bad| io::Error::new(io::Error::from(bad).kind(), ImpossibleCount(bad)))
+}
+
 #[derive(Debug)]
-pub(crate) struct ImpossibleCount;
+pub(crate) struct ImpossibleCount(straumr_base::BadCount);
 impl std::fmt::Display for ImpossibleCount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("request body reader returned more bytes than its buffer holds")
     }
 }
-impl std::error::Error for ImpossibleCount where Self: Send + Sync + 'static {}
+impl std::error::Error for ImpossibleCount
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 /// The source of the error of a request whose reader panicked while the connection read from it.
 #[derive(Debug)]
@@ -710,12 +716,22 @@ mod stream_tests {
         for length in [None, Some(2), Some(3)] {
             let mut body = Body::stream(TooMany, length).open();
             let error = block_on(body.read(&mut [0])).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let count = error.get_ref().and_then(std::error::Error::source).unwrap();
+            let count: &straumr_base::BadCount = count.downcast_ref().unwrap();
+            assert_eq!((count.offered, count.reported), (1, 2));
             assert!(matches!(
                 Error::request_body(error).body_failure(),
                 Some(RequestBodyFailure::ImpossibleCount)
             ));
         }
+        // The count of a stream that the reader reads from is the reader's own error.
+        let below = straumr_base::Transfer::Read.check(1, 2).unwrap_err();
+        let error = Error::request_body(below.into());
+        assert!(matches!(
+            error.body_failure(),
+            Some(RequestBodyFailure::Reader(_))
+        ));
     }
 }
 
@@ -803,7 +819,7 @@ mod tests {
         assert_eq!(block_on(reader.read(&mut [])).unwrap(), 0);
         assert_eq!(
             block_on(reader.read(&mut [0])).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+            io::ErrorKind::InvalidInput
         );
     }
 

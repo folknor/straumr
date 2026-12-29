@@ -305,7 +305,7 @@ impl SigningKey {
         }
         match self {
             Self::Rsa(key) => {
-                let rng = rng.ok_or(Error::InappropriateState)?;
+                let rng = rng.ok_or(InternalFault::SigningMode)?;
                 let operation =
                     named(version, scheme).ok_or(Error::UnsupportedSignatureScheme(scheme))?;
                 let signature = sign_rsa(key, operation, content, rng)?;
@@ -328,7 +328,7 @@ impl SigningKey {
             }
             // The TLS context string is already in content. FIPS 204 ctx is empty.
             Self::MlDsa(key) => key
-                .try_sign(rng.ok_or(Error::InappropriateState)?, content)
+                .try_sign(rng.ok_or(InternalFault::SigningMode)?, content)
                 .map(straumr_crypto::mldsa::Signature::into_bytes)
                 .map_err(|cause| match cause {
                     straumr_crypto::mldsa::Error::Entropy(e) => Error::Entropy(e),
@@ -355,7 +355,7 @@ fn sign_client_certificate_verify(
     version: crate::tls::ProtocolVersion,
 ) -> Result<Vec<u8>, Error> {
     let mut rng = match mode {
-        SigningMode::External => return Err(Error::InappropriateState),
+        SigningMode::External => return Err(InternalFault::SigningMode.into()),
         SigningMode::Deterministic => None,
         SigningMode::Seeded(seed) => {
             // Personalize the client signing DRBG (HMAC-SHA256) with the

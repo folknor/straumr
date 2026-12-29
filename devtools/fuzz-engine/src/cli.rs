@@ -5,7 +5,7 @@ use std::{collections::hash_map::RandomState, hash::BuildHasher, io, path::Path,
 
 use crate::{
     corpus::{guard, minimise, read},
-    execution::{check_seeds, replay_input},
+    execution::{RunError, check_seeds, replay_input},
     run::{End, Progress, Report, fuzz},
     target::{Target, check_targets},
     watchdog,
@@ -67,21 +67,18 @@ fn inventory(targets: &[Target]) {
     }
 }
 
-fn finish(name: &str, random: u64, report: io::Result<Report>) -> io::Result<()> {
+fn finish(name: &str, random: u64, report: Result<Report, RunError>) {
     let report = match report {
         Ok(report) => report,
         Err(error) => {
-            terminal(
-                name,
-                random,
-                if error.kind() == io::ErrorKind::InvalidData {
-                    "seeds"
-                } else {
-                    "error"
-                },
-                &error.to_string(),
-            );
-            return Err(error);
+            let tag = match &error {
+                RunError::Seeds(_) => "seeds",
+                RunError::Harness(_) => "error",
+            };
+            let error = io::Error::from(error);
+            terminal(name, random, tag, &error.to_string());
+            eprintln!("{error}");
+            std::process::exit(watchdog::REPORTED_ERROR);
         }
     };
     let description = verdict(name, &report);
@@ -95,7 +92,6 @@ fn finish(name: &str, random: u64, report: io::Result<Report>) -> io::Result<()>
     if !matches!(report.end, End::Passed) {
         std::process::exit(1);
     }
-    Ok(())
 }
 
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
@@ -162,7 +158,7 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                 Some((name, random)),
                 |watch| {
                     eprintln!("{name}: seed={random}");
-                    let report = guard(root).and_then(|_guard| {
+                    let report = guard(root).map_err(RunError::from).and_then(|_guard| {
                         fuzz(
                             watch,
                             root,
@@ -180,7 +176,8 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                             },
                         )
                     });
-                    finish(name, random, report)
+                    finish(name, random, report);
+                    Ok(())
                 },
             )
         }
@@ -236,6 +233,45 @@ mod tests {
                 }]);
                 return;
             }
+            "dead-input" | "dead-seed" | "idle" | "reported" => {
+                let parent = env::var_os(watchdog::WORKER).is_none();
+                let scratch = parent.then(|| straumr_test_support::Scratch::new("worker-exit"));
+                let root = scratch
+                    .as_ref()
+                    .map_or(Path::new("."), straumr_test_support::Scratch::path);
+                let args = ["--exact", "cli::tests::runner_protocol", "--nocapture"];
+                let result = watchdog::supervise(root, &args, Some((name, seed)), |watch| {
+                    let target = Target {
+                        name,
+                        run: |_, _| {},
+                        seeds: Vec::new,
+                        words: &[],
+                        mutate: None,
+                    };
+                    watch.input(&target, false, &[1; 512], || ())?;
+                    if case == "idle" {
+                        process::exit(17);
+                    }
+                    watch.input(&target, case == "dead-seed", &[0, 42], || {
+                        if case == "reported" {
+                            finish(name, seed, Err(io::Error::other("checkpoint").into()));
+                        }
+                        process::exit(17);
+                    })
+                });
+                assert!(result.is_err());
+                let dir = root.join("artifacts").join(name);
+                if matches!(case.as_str(), "idle" | "reported") {
+                    assert!(!dir.exists());
+                } else {
+                    let files = crate::corpus::inputs(&dir).unwrap();
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(read(&files[0].path()).unwrap(), [0, 42]);
+                }
+                drop(scratch);
+                println!("verified worker artifacts");
+                process::exit(1);
+            }
             "truncated" => {
                 print!("@fuzz-v1\t{name}\t{seed}\tpassed\tpartial");
                 process::exit(0);
@@ -249,13 +285,14 @@ mod tests {
                 process::exit(1);
             }
             "seeds" | "error" => {
-                let kind = if case == "seeds" {
-                    io::ErrorKind::InvalidData
+                let message = "a\nb\tc";
+                let error = if case == "seeds" {
+                    RunError::Seeds(message.into())
                 } else {
-                    io::ErrorKind::Other
+                    io::Error::new(io::ErrorKind::InvalidData, message).into()
                 };
-                assert!(finish(name, seed, Err(io::Error::new(kind, "a\nb\tc"))).is_err());
-                process::exit(1);
+                finish(name, seed, Err(error));
+                panic!("error returned as a pass");
             }
             "failed" => End::Failed {
                 failed: Failed {
@@ -285,8 +322,7 @@ mod tests {
                 took: Duration::from_secs(1),
                 made: BTreeMap::new(),
             }),
-        )
-        .unwrap();
+        );
     }
 
     /// The human description is retained in the log.

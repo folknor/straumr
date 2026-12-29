@@ -6,7 +6,7 @@ bypass | bypassed
 changed_head | bad field | bad path | fields | framing | path | refused
 chunk_line | size
 client_hello | hello
-crl | entries | number | read | stored | verified
+crl | entries | not admitted | number | read | stored | verified
 csr | issued | key | names | read | verified
 der | false | identifier | integer | true | whole
 field_section | section

@@ -21,11 +21,10 @@ use std::{
 ///     Ok::<_, NoValue>(Response::text(FinalStatus::OK, &user.0))
 /// })
 /// .layer(|mut req, next| async move {
-///     let user = headers::bearer(&req.head.view()).ok().flatten().map(|token| User(token.to_owned()));
-///     let Some(user) = user else {
-///         return Response::new(FinalStatus::UNAUTHORIZED).into();
-///     };
-///     req.values.insert(user);
+///     if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+///         return reply;
+///     }
+///     req.values.insert(User("eve".into()));
 ///     next.run(req).await
 /// });
 /// ```

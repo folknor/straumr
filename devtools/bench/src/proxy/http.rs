@@ -21,7 +21,7 @@
 use super::isolate;
 use super::peer::{CLOSE, KEEP, Peer, Reading};
 use super::support::{Counted, Dials, client, config, exchange, through};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Args, Failure, Markers, Outcome, Report, millis};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver, Route};
@@ -93,8 +93,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--requests has to be at least twice --paths"));
     }
 
-    isolate::enter(args, None)?;
-    let mut phases = Phases::start(markers);
+    let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(Duration::ZERO)?;
     let ports = peer.ports;
     let dials = Arc::new(Dials::default());

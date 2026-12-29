@@ -1,0 +1,7 @@
+async_losses/a-send-behind-a-shutdown-that-fails | shutdown failed
+blocking_losses/a-shutdown-that-is-put-off-for-a-turn
+http_pump/more-of-a-stream-behind-its-idle-timeout
+openings/a-loss-that-says-timeout | loss stays
+openings/a-turn-for-others-behind-a-call-that-was-put-off | not opened
+openings/a-turn-for-others-behind-a-look-at-nothing | not opened
+openings/the-end-of-the-input-with-the-loss | loss stays

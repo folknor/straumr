@@ -164,6 +164,29 @@ impl core::fmt::Display for OfferRefused {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InternalFault {
+    /// The handshake engine entered an invalid state.
+    HandshakeState,
+    /// The record layer used the wrong key epoch.
+    RecordEpoch,
+    /// The opening buffer lost previously received bytes.
+    OpeningBuffer,
+    /// The handshake completed without a cipher suite.
+    MissingSuite,
+    /// Our ClientHello has no key_share to replace on retry.
+    MissingKeyShare,
+    /// The client has no ephemeral key for the selected group.
+    MissingEphemeral,
+    /// The client selected a signature scheme without a prepared signer.
+    MissingSigner,
+    /// A TLS 1.2 signature requires an external signer.
+    ExternalSigner12,
+    /// A key was asked to sign in a way that its kind does not provide for: an external one in
+    /// this process, or an RSA or ML-DSA key without randomness.
+    SigningMode,
+    /// The first key shares are not groups of our offer, in its order.
+    FirstShares,
+    /// A verifier for servers was asked about a client.
+    VerifierRole,
     /// Our ClientHello session ID exceeds its wire length.
     SessionIdLength,
     /// Our ClientHello cipher suites exceed their wire length.
@@ -255,48 +278,28 @@ pub enum TlsLimit {
 }
 
 impl TlsLimit {
-    fn alert(self) -> AlertDescription {
+    fn failure(self) -> (TlsFailure, AlertDescription) {
         use AlertDescription as A;
-        match self {
-            Self::ClientHello
-            | Self::VersionSelection
-            | Self::Extensions
-            | Self::HandshakeMessage => A::DecodeError,
-            // Nothing is wrong with the message, and nothing is known of the certificates.
-            Self::CertificateMessage(_) => A::CertificateUnknown,
-            Self::RetryCookie
-            | Self::QuietMessages
-            | Self::EmptyApplicationRecords
-            | Self::ConsecutiveKeyUpdates => A::IllegalParameter,
-            Self::EarlyDataSkip => A::BadRecordMac,
-            Self::EarlyDataSkipAfterRetry => A::UnexpectedMessage,
-            Self::QuietBytes
-            | Self::UnreadPlaintext
-            | Self::WriteKeyRecords(_)
-            | Self::ReadKeyRecords
-            | Self::SentKeyUpdates => A::InternalError,
-        }
-    }
-
-    fn diagnostic(self) -> TlsFailureLimit {
-        match self {
-            Self::ClientHello => TlsFailureLimit::ClientHello,
-            Self::VersionSelection => TlsFailureLimit::VersionSelection,
-            Self::Extensions => TlsFailureLimit::Extensions,
-            Self::CertificateMessage(_) => TlsFailureLimit::CertificateMessage,
-            Self::HandshakeMessage => TlsFailureLimit::HandshakeMessage,
-            Self::RetryCookie => TlsFailureLimit::RetryCookie,
-            Self::EarlyDataSkip => TlsFailureLimit::EarlyDataSkip,
-            Self::EarlyDataSkipAfterRetry => TlsFailureLimit::EarlyDataSkipAfterRetry,
-            Self::QuietMessages => TlsFailureLimit::QuietMessages,
-            Self::EmptyApplicationRecords => TlsFailureLimit::EmptyApplicationRecords,
-            Self::ConsecutiveKeyUpdates => TlsFailureLimit::ConsecutiveKeyUpdates,
-            Self::QuietBytes => TlsFailureLimit::QuietBytes,
-            Self::UnreadPlaintext => TlsFailureLimit::UnreadPlaintext,
-            Self::WriteKeyRecords(_) => TlsFailureLimit::WriteKeyRecords,
-            Self::ReadKeyRecords => TlsFailureLimit::ReadKeyRecords,
-            Self::SentKeyUpdates => TlsFailureLimit::SentKeyUpdates,
-        }
+        use TlsFailureLimit as L;
+        let (limit, alert) = match self {
+            Self::ClientHello => (L::ClientHello, A::DecodeError),
+            Self::VersionSelection => (L::VersionSelection, A::DecodeError),
+            Self::Extensions => (L::Extensions, A::DecodeError),
+            Self::CertificateMessage(_) => (L::CertificateMessage, A::CertificateUnknown),
+            Self::HandshakeMessage => (L::HandshakeMessage, A::DecodeError),
+            Self::RetryCookie => (L::RetryCookie, A::IllegalParameter),
+            Self::EarlyDataSkip => (L::EarlyDataSkip, A::BadRecordMac),
+            Self::EarlyDataSkipAfterRetry => (L::EarlyDataSkipAfterRetry, A::UnexpectedMessage),
+            Self::QuietMessages => (L::QuietMessages, A::IllegalParameter),
+            Self::EmptyApplicationRecords => (L::EmptyApplicationRecords, A::IllegalParameter),
+            Self::ConsecutiveKeyUpdates => (L::ConsecutiveKeyUpdates, A::IllegalParameter),
+            Self::QuietBytes => (L::QuietBytes, A::InternalError),
+            Self::UnreadPlaintext => (L::UnreadPlaintext, A::InternalError),
+            Self::WriteKeyRecords(_) => (L::WriteKeyRecords, A::InternalError),
+            Self::ReadKeyRecords => (L::ReadKeyRecords, A::InternalError),
+            Self::SentKeyUpdates => (L::SentKeyUpdates, A::InternalError),
+        };
+        (TlsFailure::Limit(limit), alert)
     }
 }
 
@@ -408,9 +411,26 @@ pub enum ExporterFault {
     LabelLength,
 }
 
+impl From<InternalFault> for Error {
+    fn from(fault: InternalFault) -> Self {
+        Self::Internal(fault)
+    }
+}
+
 impl core::fmt::Display for InternalFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::HandshakeState => "the handshake engine entered an invalid state",
+            Self::RecordEpoch => "the record layer used the wrong key epoch",
+            Self::OpeningBuffer => "the opening buffer lost previously received bytes",
+            Self::MissingSuite => "the handshake completed without a cipher suite",
+            Self::MissingKeyShare => "our ClientHello has no key_share to replace on retry",
+            Self::MissingEphemeral => "the client has no ephemeral key for the selected group",
+            Self::MissingSigner => "the client has no signer for its selected signature scheme",
+            Self::ExternalSigner12 => "a TLS 1.2 signature requires an external signer",
+            Self::SigningMode => "a key was asked to sign in a way that it does not provide for",
+            Self::FirstShares => "the first key shares do not follow the groups of our offer",
+            Self::VerifierRole => "a verifier for servers was asked about a client",
             Self::SessionIdLength => "our ClientHello session ID exceeds its wire length",
             Self::CipherSuitesLength => "our ClientHello cipher suites exceed their wire length",
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
@@ -753,13 +773,31 @@ impl Error {
     /// The failure as the diagnostics have it. Nothing here tells of one: whoever runs the
     /// connection does, and says with it which connection that was.
     pub fn diagnostic(&self) -> TlsFailure {
-        use straumr_diagnostics::TlsMismatch as Mismatch;
+        self.failure().0
+    }
+
+    /// The fatal alert for a local failure, shared across roles and versions.
+    /// Drivers handle peer alerts and recoverable backpressure without sending a reply.
+    pub(crate) fn alert(&self) -> AlertDescription {
+        self.failure().1
+    }
+
+    /// Choose the diagnostic and the wire alert together. In particular a signing
+    /// failure is local whether the key signed directly or through a device.
+    ///
+    /// The class and the level of a [`TlsFailure`] are its own, in straumr-diagnostics. They have
+    /// to be there, since whoever reads an event has no error of this crate, and other crates
+    /// than this one make such failures. What the two crates decide goes together: a failure of
+    /// this side alone never blames the peer, so its alert is `internal_error`. A test asks that
+    /// of every failure.
+    fn failure(&self) -> (TlsFailure, AlertDescription) {
+        use AlertDescription as A;
+        use straumr_diagnostics::{TlsAlertCode, TlsFailure as F, TlsMismatch as M};
+        let internal_error = |failure| (failure, A::InternalError);
         match self {
-            Self::AlertReceived(alert) => {
-                TlsFailure::PeerAlert(straumr_diagnostics::TlsAlertCode(alert.as_u8()))
-            }
-            Self::OfferRefused(refusal) => TlsFailure::OfferRefused {
-                alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
+            Self::AlertReceived(alert) => internal_error(F::PeerAlert(TlsAlertCode(alert.as_u8()))),
+            Self::OfferRefused(refusal) => internal_error(F::OfferRefused {
+                alert: TlsAlertCode(refusal.alert().as_u8()),
                 retry: refusal.after_retry().map(|retry| match retry {
                     RetryRequest::Cookie => straumr_diagnostics::TlsRetry::Cookie,
                     RetryRequest::Group { group, cookie } => straumr_diagnostics::TlsRetry::Group {
@@ -767,107 +805,64 @@ impl Error {
                         cookie,
                     },
                 }),
-            },
-            Self::Certificate(refusal) => TlsFailure::Certificate {
-                judgement: refusal.judgement(),
-                index: refusal.position(),
-                ocsp_index: refusal.ocsp_position(),
-                cause: refusal.reason().diagnostic(),
-            },
-            Self::CertificateRequired => TlsFailure::CertificateRequired,
-            Self::NothingInCommon(what) => TlsFailure::NothingInCommon(match what {
-                Negotiated::Group => Mismatch::Group,
-                Negotiated::CipherSuite => Mismatch::CipherSuite,
-                Negotiated::SignatureScheme => Mismatch::SignatureScheme,
-                Negotiated::PskOnly => Mismatch::PskOnly,
             }),
-            Self::UnsupportedVersion(_) => TlsFailure::NothingInCommon(Mismatch::Version),
-            Self::NoApplicationProtocol => TlsFailure::NothingInCommon(Mismatch::Protocol),
-            Self::ExtendedMasterSecretRequired => {
-                TlsFailure::NothingInCommon(Mismatch::ExtendedMasterSecret)
+            Self::Certificate(refusal) => (
+                F::Certificate {
+                    judgement: refusal.judgement(),
+                    index: refusal.position(),
+                    ocsp_index: refusal.ocsp_position(),
+                    cause: refusal.reason().diagnostic(),
+                },
+                refusal.alert(),
+            ),
+            Self::CertificateRequired => (F::CertificateRequired, A::CertificateRequired),
+            Self::NothingInCommon(what) => (
+                F::NothingInCommon(match what {
+                    Negotiated::Group => M::Group,
+                    Negotiated::CipherSuite => M::CipherSuite,
+                    Negotiated::SignatureScheme => M::SignatureScheme,
+                    Negotiated::PskOnly => M::PskOnly,
+                }),
+                A::HandshakeFailure,
+            ),
+            Self::UnsupportedVersion(_) => (F::NothingInCommon(M::Version), A::ProtocolVersion),
+            Self::NoApplicationProtocol => {
+                (F::NothingInCommon(M::Protocol), A::NoApplicationProtocol)
             }
-            Self::InappropriateFallback => TlsFailure::InappropriateFallback,
-            Self::NotTls => TlsFailure::NotTls,
-            Self::Protocol(fault) => TlsFailure::Protocol {
-                alert: straumr_diagnostics::TlsAlertCode(fault.alert().as_u8()),
-            },
-            Self::BadRecordMac => TlsFailure::RecordAuthentication,
-            Self::PeerSignatureInvalid(_) => TlsFailure::PeerSignature,
-            Self::DisallowedSignature { .. } => TlsFailure::PeerSignatureDisallowed,
-            Self::FinishedInvalid => TlsFailure::Finished,
-            Self::Limit(limit) => TlsFailure::Limit(limit.diagnostic()),
-            Self::Truncated => TlsFailure::Truncated,
-            Self::Worker(failure) => TlsFailure::Worker(*failure),
-            Self::VerifierUnavailable(_) => TlsFailure::VerifierUnavailable,
-            Self::NoVerificationTime => TlsFailure::NoTime,
-            Self::Entropy(_) => TlsFailure::Entropy,
+            Self::ExtendedMasterSecretRequired => (
+                F::NothingInCommon(M::ExtendedMasterSecret),
+                A::HandshakeFailure,
+            ),
+            Self::InappropriateFallback => (F::InappropriateFallback, A::InappropriateFallback),
+            Self::NotTls => (F::NotTls, A::UnexpectedMessage),
+            Self::Protocol(fault) => {
+                let alert = fault.alert();
+                let code = TlsAlertCode(alert.as_u8());
+                (F::Protocol { alert: code }, alert)
+            }
+            Self::BadRecordMac => (F::RecordAuthentication, A::BadRecordMac),
+            Self::PeerSignatureInvalid(_) => (F::PeerSignature, A::DecryptError),
+            Self::DisallowedSignature { .. } => (F::PeerSignatureDisallowed, A::DecryptError),
+            Self::FinishedInvalid => (F::Finished, A::DecryptError),
+            Self::Limit(limit) => limit.failure(),
+            Self::Truncated => internal_error(F::Truncated),
+            Self::Worker(failure) => internal_error(F::Worker(*failure)),
+            Self::VerifierUnavailable(_) => internal_error(F::VerifierUnavailable),
+            Self::NoVerificationTime => internal_error(F::NoTime),
+            Self::Entropy(_) => internal_error(F::Entropy),
             Self::RsaSigning(_) | Self::MlDsaSigning(_) | Self::SignerFailed(_) => {
-                TlsFailure::Signer
+                internal_error(F::Signer)
             }
-            Self::OwnSignatureInvalid => TlsFailure::OwnSignature,
+            Self::OwnSignatureInvalid => internal_error(F::OwnSignature),
             Self::MissingServerName
             | Self::UnsupportedKeyType
-            | Self::UnsupportedSignatureScheme(_) => TlsFailure::Configuration,
+            | Self::UnsupportedSignatureScheme(_) => internal_error(F::Configuration),
             Self::Exporter(_)
             | Self::OutputQueued
             | Self::InappropriateState
             | Self::ManualSignatureRequired
-            | Self::OutputBufferFull => TlsFailure::Misuse,
-            Self::Internal(_) => TlsFailure::Internal,
-        }
-    }
-
-    /// The fatal alert for a local failure, shared across roles and versions.
-    /// Drivers handle peer alerts and recoverable backpressure without sending
-    /// a reply. Local API and configuration failures have no peer cause.
-    pub(crate) fn alert(&self) -> AlertDescription {
-        use AlertDescription as A;
-        match self {
-            Self::Internal(fault) => match fault {
-                InternalFault::SessionIdLength
-                | InternalFault::CipherSuitesLength
-                | InternalFault::ExtensionLength
-                | InternalFault::ExtensionsLength
-                | InternalFault::ServerNameLength
-                | InternalFault::UnsupportedGroup => A::HandshakeFailure,
-                InternalFault::MissingTrafficSecrets
-                | InternalFault::KeyExchangeCurve
-                | InternalFault::SchemeWithoutVerifier => A::IllegalParameter,
-                InternalFault::MissingApplicationEpoch => A::UnexpectedMessage,
-                InternalFault::MissingRecordSizeLimit => A::UnsupportedExtension,
-                InternalFault::RecordLength | InternalFault::RecordSeal(_) => A::RecordOverflow,
-            },
-            Self::Limit(limit) => limit.alert(),
-            Self::Exporter(_) => A::IllegalParameter,
-            Self::RsaSigning(_) | Self::MlDsaSigning(_) => A::HandshakeFailure,
-            Self::Protocol(fault) => fault.alert(),
-            Self::NotTls => A::UnexpectedMessage,
-            Self::BadRecordMac => A::BadRecordMac,
-            Self::NothingInCommon(_) | Self::ExtendedMasterSecretRequired => A::HandshakeFailure,
-            Self::UnsupportedVersion(_) => A::ProtocolVersion,
-            Self::Certificate(refusal) => refusal.alert(),
-            Self::InappropriateFallback => A::InappropriateFallback,
-            Self::NoApplicationProtocol => A::NoApplicationProtocol,
-            Self::FinishedInvalid
-            | Self::PeerSignatureInvalid(_)
-            | Self::DisallowedSignature { .. } => A::DecryptError,
-            Self::CertificateRequired => A::CertificateRequired,
-            Self::Truncated
-            | Self::OutputQueued
-            | Self::AlertReceived(_)
-            | Self::OfferRefused(_)
-            | Self::InappropriateState
-            | Self::NoVerificationTime
-            | Self::Worker(_)
-            | Self::VerifierUnavailable(_)
-            | Self::MissingServerName
-            | Self::Entropy(_)
-            | Self::SignerFailed(_)
-            | Self::OwnSignatureInvalid
-            | Self::ManualSignatureRequired
-            | Self::UnsupportedSignatureScheme(_)
-            | Self::UnsupportedKeyType
-            | Self::OutputBufferFull => A::InternalError,
+            | Self::OutputBufferFull => internal_error(F::Misuse),
+            Self::Internal(_) => internal_error(F::Internal),
         }
     }
 

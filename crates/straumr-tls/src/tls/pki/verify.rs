@@ -138,10 +138,13 @@ fn stapled_debug_shows_lengths_by_certificate() {
 /// refuses gives way to another that holds, as with a CRL. Responses on
 /// certificates off the path are not judged.
 ///
-/// A stapled CRL must be one [`CrlStore::add_der`] takes, whatever it covers
-/// and whether or not the path needs it: what the server offered as evidence is
-/// never dropped unread. Once read it counts like a configured one. A refusal
-/// is reported last, since any other fault says more about the certificate.
+/// A stapled CRL must be one that can be read, whatever it covers and whether
+/// or not the path needs it: what the server offered as evidence is never
+/// dropped unread. Once read it covers its issuer as a configured one does, also
+/// if it has no number or no readable signature parameters, for which
+/// [`CrlStore::add`] refuses a configured one. Such a list decides nothing, so
+/// without another the certificates of its issuer fail. A list that cannot be
+/// read is reported last, since any other fault says more about the certificate.
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
     chain: &[Vec<u8>],

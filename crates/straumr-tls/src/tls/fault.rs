@@ -385,7 +385,6 @@ impl ProtocolFault {
             | Self::BeforeServerFinished(_) => A::UnexpectedMessage,
             Self::NoSecureRenegotiation
             | Self::RenegotiatedConnection(_)
-            | Self::SuiteOfTls12(_)
             | Self::CertificateSuite
             | Self::CertificateCurve => A::HandshakeFailure,
             Self::LegacyVersion
@@ -412,6 +411,7 @@ impl ProtocolFault {
             | Self::SessionIdEcho(_)
             | Self::UnofferedSuite(_)
             | Self::UnofferedSuite12
+            | Self::SuiteOfTls12(_)
             | Self::SuiteAfterRetry
             | Self::UnsharedGroup
             | Self::EmptyRetry
@@ -528,7 +528,7 @@ mod tests {
             ),
             (
                 P::SuiteOfTls12(M::HelloRetryRequest).into(),
-                40,
+                47,
                 "the HelloRetryRequest selects a cipher suite of TLS 1.2 for TLS 1.3",
             ),
             (

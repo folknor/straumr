@@ -198,7 +198,10 @@ impl Decoder {
             }
             Step::Trailers(_) => Received::Trailers,
             Step::Done => Received::Done,
-            Step::NeedMore => Received::NeedMore,
+            Step::NeedMore => {
+                buf.await_body();
+                Received::NeedMore
+            }
         })
     }
 

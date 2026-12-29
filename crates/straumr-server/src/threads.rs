@@ -228,14 +228,11 @@ impl Threads {
         let started = self.spawn();
         let report = {
             let mut refusing = self.0.refusing.lock();
-            let event = match &started {
-                Err(error) if refusing.failed() => {
-                    Some(crate::ListenerEvent::NoThread { kind: error.kind() })
-                }
-                Err(_) => None,
-                Ok(_) => refusing.succeeded(crate::Streak::Worker),
+            let attempt = match &started {
+                Err(error) => Err(crate::ListenerEvent::NoThread { kind: error.kind() }),
+                Ok(_) => Ok(crate::Streak::Worker),
             };
-            event.map(|event| self.0.events.defer(event))
+            refusing.defer(&self.0.events, attempt)
         };
         if let Some(report) = report {
             report();

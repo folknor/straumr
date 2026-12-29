@@ -15,7 +15,7 @@
 //! Unprivileged user namespaces have to be allowed. Where they are not,
 //! `unshare` says so and the run fails.
 
-use crate::common::{Args, Failure, Outcome};
+use crate::common::{Args, Failure, Markers, Outcome, Phases};
 use crate::network;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -58,16 +58,23 @@ fn read(path: &str) -> Result<String, Failure> {
 /// The scratch directory, once inside. The first call does not return: the
 /// process starts over. `helpers` names a directory below the scratch one that
 /// is then the whole `PATH`.
-pub fn enter(args: &mut Args, helpers: Option<&str>) -> Result<PathBuf, Failure> {
+pub fn start<'a>(
+    args: &mut Args,
+    helpers: Option<&str>,
+    markers: &'a Markers,
+) -> Result<(PathBuf, Phases<'a>), Failure> {
     let scratch = args.scratch()?;
     let inside = args.optional("inside")?;
     if helpers.is_none() || inside.is_none() {
         args.finish()?;
     }
     match inside {
-        Some(outside) => check(&outside).map(|()| scratch.join("instrument")),
+        Some(outside) => {
+            check(&outside)?;
+            Ok((scratch.join("instrument"), Phases::start(markers)))
+        }
         None => {
-            let root = isolated_root(&scratch)?;
+            let root = isolated_root(args, &scratch)?;
             let iteration = crate::common::Iteration::create(root)?;
             // A successful exec transfers cleanup to the runner.
             Err(leave(&iteration.0, helpers)?)
@@ -75,15 +82,12 @@ pub fn enter(args: &mut Args, helpers: Option<&str>) -> Result<PathBuf, Failure>
     }
 }
 
-fn isolated_root(path: &Path) -> Result<PathBuf, Failure> {
-    if !path.is_absolute() {
-        return Err("--scratch must be absolute".into());
-    }
+fn isolated_root(args: &mut Args, path: &Path) -> Result<PathBuf, Failure> {
     let root = path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if root.starts_with("/run") || root.starts_with("/var/run") || root != path {
-        return Err("--scratch must be a resolved directory outside /run".into());
+        return Err(args.reject("--scratch must be a resolved directory outside /run"));
     }
     Ok(root)
 }
@@ -93,9 +97,15 @@ fn peer_isolation_rejects_redirected_scratch() {
     let root = straumr_test_support::Scratch::new("isolation");
     let link = root.path().join("link");
     std::os::unix::fs::symlink(root.path(), &link).unwrap();
-    assert!(isolated_root(&link).is_err());
-    assert!(isolated_root(root.path()).is_ok());
-    assert!(isolated_root(Path::new("/run")).is_err());
+    for path in [link.as_path(), Path::new("/run")] {
+        let mut args = Args::parse(&[]).unwrap();
+        assert!(isolated_root(&mut args, path).is_err());
+        assert_eq!(args.failure_code(), 2.into());
+    }
+    let mut args = Args::parse(&[]).unwrap();
+    assert!(isolated_root(&mut args, root.path()).is_ok());
+    assert!(isolated_root(&mut args, &root.path().join("missing")).is_err());
+    assert_eq!(args.failure_code(), std::process::ExitCode::FAILURE);
 }
 
 /// Becomes the isolated process. What it returns is why it could not.

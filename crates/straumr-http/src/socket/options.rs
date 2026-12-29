@@ -93,7 +93,7 @@ impl DialContext {
     /// The cutoff bounds completion, including the last pending address.
     /// A previous local failure takes precedence over expiration.
     ///
-    /// `waits` hears `Peer` at the first address and at the last one, and `Local`
+    /// `observer` hears `Peer` at the first address and at the last one, and `Local`
     /// for good at the first local failure: from then on a deadline cuts short a
     /// dial that this side had already spoiled.
     pub async fn dial(

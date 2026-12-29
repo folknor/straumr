@@ -40,6 +40,9 @@ Mozilla trusts some roots only for certain names, such as that of the Turkish go
 names below `.tr`. The certificate does not say so, and `straumr-tls` applies that limit when
 it loads the root from a bundle, whether compiled in or installed. A root that you add yourself
 with `add_der`, `add_pem` or `add_all_pem` is trusted as its certificate says, even if a bundle has it too.
+`add_der` and `add_pem` return an `Admission`: `Inserted` for a new anchor, `AlreadyGranted` if the store
+trusted it as much already, and `Relaxed` if this lifted the limit of a bundle. `add_all_pem` counts the
+last in `PemRoots::relaxed`.
 
 ### `native-roots`
 
@@ -127,7 +130,9 @@ fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
 
 On Windows and macOS, `SystemTrust` asks the OS. Elsewhere it loads the same files as
 `native()`, including environment overrides, and requires at least one usable root
-from those files even when you supply extra roots. To select files independently
+from those files even when you supply extra roots. `skipped()` gives a sample of what was left out,
+the first 64 sources and certificates, and `skipped_count()` the total. There are none where the OS is
+asked. To select files independently
 of the environment, load them into a
 `RootCertStore` with `add_native_roots_from` and pass that to `Trust::roots`.
 
@@ -206,12 +211,15 @@ A `key_log` on a configuration hands out the secrets of its connections, and who
 them can read the traffic. It weakens no check, so nothing else shows that one was
 left in. `logs_keys()` on `ClientConfig` and `ServerConfig` says whether there is one, and
 every `build()` with one reports `TlsKeyLogEnabled` to `straumr-diagnostics`, with the side
-(`TlsRole`) that the configuration is for.
+(`TlsRole`) that the configuration is for. A [variant](#variants-of-a-configuration) keeps the key log
+and is not reported again.
 
 Choose `KeyLogMode::CreateNew` or `KeyLogMode::Append` for an existing file and pass
 a byte allowance to `file_keylog`. Each attempt reserves a whole line, even if writing fails.
-When the next line cannot fit, logging stops. Check `WriterKeyLog::status` for dropped lines
-and errors. The application controls rotation and retention.
+When the next line cannot fit, logging stops. `WriterKeyLog::status` counts the lines that were
+written and dropped. Its `failure` is `None` before the first line and after one that succeeds. Otherwise
+it is a `KeyLogFailure`: the errors of the last line, or `Ended` with the reason why no other line is
+taken. The event `TlsKeyLogFailed` has the same, with the same `KeyLogId`. The application controls rotation and retention.
 
 Share the returned `Arc` for each file. A second writer through `file_keylog` is refused
 while the first holds the file. Unix locking is advisory, so use separate files for
@@ -221,13 +229,27 @@ A missing newline costs one byte of the new allowance before the first new recor
 The first caller writes and flushes synchronously. While it drains the batch, up to 64
 more records can join it. Further records count as dropped. Each line allows eight
 retries after interrupted writes, including any separator. A writer that unwinds stops
-the sink and discards pending lines.
+the sink and discards pending lines, which is an end like that of the allowance and is reported too.
 
 `file_keylog` makes one that writes to a file whose permissions are for the effective user
 alone. On Unix it sets the mode of a file that is there already, and refuses one of another
 user. On Windows such a file has to have permissions like that before. Neither takes the file away
-from somebody who has it open. On other systems it fails. A log through `WriterKeyLog::new` goes
+from somebody who has it open. On other systems it fails with `KeyLogRefusal::UnsupportedPlatform`. A log through `WriterKeyLog::new` goes
 wherever its writer does, and nothing is checked.
+
+### Variants of a configuration
+
+What `build()` works out from the policy, the identity and the trust does not depend on the server
+that is dialled. `ClientConfig::with_server_name` and `ClientConfig::with_alpn` give the same configuration
+for another name or with other ALPN protocols, and `ServerConfig::with_alpn` does so for a server. They
+share the rest, and the policy is not worked out again. `with_alpn` holds the list to the rules of `build()`.
+`ClientConfig::with_runtime` replaces the requirement of the extended master secret, the source of
+randomness and the clock, for a driver that imposes its own on a configuration made by
+somebody else. Everything else is changed with `to_builder()` and built anew.
+
+A `TlsPolicy` and its clones share one compiled configuration for all destinations. A setting that is
+changed on one of them gives that one a configuration of its own. The factory of `TlsPolicy::custom` is
+asked for each connection.
 
 ## Features across crates and builds without defaults
 
@@ -475,10 +497,20 @@ because an unchecked client always requests OCSP.
 ### CRLs and private CRL stapling
 
 CRLs are opt-in per issuer via `CrlStore`. Use `add_der` or `add_pem` for one
-list. For a bundle, `add_all_pem` reports readable lists, new lists and the
-zero-based block index and cause of every refusal. Check the skipped blocks
-even on success. If no list was readable, it returns `PemCrlsError` and
+list, or `add` for one that you have read. For a bundle, `add_all_pem` reports admitted lists, new
+lists and the zero-based block index and cause of every refusal. Check the skipped blocks
+even on success. If no list was admitted, it returns `PemCrlsError` and
 leaves the store unchanged.
+
+All of these, and `refresh`, admit a list only if it could decide something: it needs a valid
+`cRLNumber`, and signature parameters that can be read. Without them it would never count and still
+name its issuer, so every certificate of that issuer would fail. The signature is checked later, once
+a path gives the key of the issuer.
+
+A list can have up to 16 MiB and 262,144 entries (`ParseBudget::STANDARD`). `add_der_with_budget`,
+`add_pem_with_budget`, `add_all_pem_with_budget`, and `CrlLimits::budget` for `refresh`, take another
+limit, such as `ParseBudget::LARGE_CRL` with 256 MiB and 4,194,304 entries. It holds for each list.
+The size of a whole bundle is yours to bound.
 
 Unlike path
 building, CRL issuer lookup normalizes names (RFC 5280 §7.1) so string-type,
@@ -505,11 +537,20 @@ still share the signature budget with path validation.
   permits `cRLSign`) must decide, or the path fails closed. A CRL without
   `nextUpdate` still revokes listed serials (including lifted holds until
   replaced) but vouches for nothing else; add a dated CRL beside it.
+- **Issuing:** `CrlBuilder` writes the number and the `authorityKeyIdentifier` into every list. `sign`
+  derives the identifier from the signing key, as RFC 5280 section 4.2.1.2 describes first. If the CA
+  certificate has another one, give that to `prepare`. A list of your own making is not held to
+  the budget of a reader when it is finished.
+- **Beside unchecked trust:** `ConfigError::CrlsWithUncheckedTrust` refuses a nonempty `CrlStore` together
+  with `Trust::dangerously_accept_invalid_certificates()`, under which nobody would look at it.
 - **Private CRL stapling:** in TLS 1.3, two `straumr-tls` peers can staple a
   CRL to the leaf using a private extension. Enable `request_stapled_crl(true)`
   on `ClientConfigBuilder`, and give the server a `ServerIdentity` with
-  `stapled_crl(der)?`. That rejects a CRL that clients cannot read or that lacks a
-  `nextUpdate`. Absence of a stapled CRL is not an error, but an unreadable
+  `stapled_crl(der)?`. That rejects a CRL that a `CrlStore` does not admit or that lacks a
+  `nextUpdate`. A client cannot refuse a staple as a `CrlStore` refuses what you configure. One that
+  can be read names its issuer even without a valid number or with unreadable signature parameters. It
+  is then skipped as unusable, and without another usable list of that issuer the server is refused
+  (`CertificateReason::RevocationUndetermined`). Absence of a stapled CRL is not an error, but an unreadable
   stapled CRL refuses the server (`CertificateReason::StapledCrl`) even if the
   leaf is pinned or another CRL is usable.
 

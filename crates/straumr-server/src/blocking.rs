@@ -389,12 +389,13 @@ impl Driver {
         let mut body = Vec::new();
         loop {
             self.io.remaining()?;
-            let step = pump.poll(conn, self.io.now());
-            if deadline.passed(self.io.now()) {
-                return Ok(Err(BodyError::Timeout(UploadLimit::Total)));
-            }
-            match step {
+            match pump.poll(conn, self.io.now()) {
+                // Keep a parser failure even if decoding took the last of the
+                // budget. Reads and interim writes carry their own deadlines.
                 Err(error) => return Ok(Err(error)),
+                Ok(UploadStep::Data(_) | UploadStep::End) if deadline.passed(self.io.now()) => {
+                    return Ok(Err(BodyError::Timeout(UploadLimit::Total)));
+                }
                 Ok(UploadStep::Data(bytes)) => {
                     if budget.take(bytes.len()).is_err() {
                         return Ok(Err(BodyError::TooLarge));

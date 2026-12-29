@@ -173,7 +173,7 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
 
 /// The certificates of a TLS 1.2 client are signed as the server asks, or it has none
 /// for it. It keeps to itself who it is, and an optional request ends well. TLS 1.3
-/// encrypts them and leaves it to the server.
+/// permits a fallback chain (RFC 9846 §4.5.1.2).
 #[test]
 fn a_client_sends_no_chain_that_the_server_cannot_take() {
     let ends = Ends::new();
@@ -229,6 +229,27 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
             assert_eq!(seen, listed, "{listed} {required}");
         }
     }
+}
+
+/// The only chain is signed with SHA-256. The server advertises SHA-384
+/// alone but trusts the leaf directly, so its issuer signature is immaterial.
+#[test]
+fn tls13_sends_a_fallback_chain_when_the_leaf_can_sign() {
+    let v = ProtocolVersion::TLSv1_3;
+    let ends = Ends::new();
+    let key = crate::test_util::p384_key(b"fallback");
+    let public = AnyPublicKey::Ecdsa(key.public_key());
+    let leaf = ends.ca.certify(&public, "client.example", 9, &validity());
+    let identity = Identity::new(vec![leaf.clone()], SigningKey::Ecdsa(key.clone())).unwrap();
+    let client = unverifying_client(v, v).identity(identity);
+    let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
+    let server = server_builder(v, v, vec![own], SigningKey::Ecdsa(key))
+        .client_auth(ClientAuth::new(roots_of(&leaf), true).unwrap())
+        .verification_time(now())
+        .policy(|p| {
+            p.with_signatures(SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384))
+        });
+    assert_eq!(connect(client, server), (Ok(()), Ok(())));
 }
 
 #[test]

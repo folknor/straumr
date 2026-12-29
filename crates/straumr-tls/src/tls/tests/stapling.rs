@@ -700,7 +700,8 @@ fn a_response_is_judged_by_whoever_it_names() {
         now(),
         None,
     );
-    crls.add(list.sign(&CertSigner::Ecdsa(&ca.key)).unwrap());
+    crls.add(list.sign(&CertSigner::Ecdsa(&ca.key)).unwrap())
+        .unwrap();
     let roots = roots_of(&ca.der());
     let refused = |check| Err(unreliable(check, 0, 0));
     let revoked = || {
@@ -923,7 +924,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
     ] {
         let mut crls = crate::tls::CrlStore::new();
         for number in 0..lists {
-            crls.add(clean(u64::try_from(number).unwrap()));
+            crls.add(clean(u64::try_from(number).unwrap())).unwrap();
         }
         assert_eq!(connect(client(&roots).crls(crls), &server).0, expected);
     }

@@ -490,6 +490,8 @@ impl<'a> RequestHead<'a> {
     /// let accept: Vec<&[u8]> = req.header_list("accept").collect();
     /// assert_eq!(accept, [&b"text/html"[..], b"x/y;q=\"0.5,1\""]);
     /// ```
+    ///
+    /// For `Connection` and `Proxy-Connection`, every comma starts another option, even after a stray quote.
     #[must_use]
     pub fn header_list<'n>(&self, name: &'n str) -> ListElements<'a, 'n> {
         self.header_all(name).elements()

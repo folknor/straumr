@@ -309,6 +309,7 @@ fn a_cause_is_dropped_when_the_place_is_free() {
             h1(&cfg, slot.connection(), Instant::now()),
             cfg,
             entry.capacity(),
+            Security::Hop(Hop::Plain),
         );
         let cause = Cause(Arc::clone(&slots), Arc::clone(&free));
         let io = Box::new(Fails(Some(io::Error::other(cause))));

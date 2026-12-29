@@ -92,8 +92,8 @@ impl CollectionLimits {
 ///
 /// fn key(key: &'static str) -> impl Fn(Request, SyncNext) -> Reply {
 ///     move |req, next| {
-///         if headers::bearer(&req.head.view()) != Ok(Some(key)) {
-///             return Response::new(FinalStatus::UNAUTHORIZED).into();
+///         if let Err(reply) = headers::require_bearer(&req.head.view(), key.as_bytes()) {
+///             return reply;
 ///         }
 ///         next.run(req)
 ///     }
@@ -271,8 +271,8 @@ impl Route {
 /// fn attachments() -> Routes {
 ///     let mut routes = Routes::default();
 ///     routes.sync_layer(|req, next| {
-///         if headers::bearer(&req.head.view()) != Ok(Some("secret")) {
-///             return Response::new(FinalStatus::UNAUTHORIZED).into();
+///         if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+///             return reply;
 ///         }
 ///         next.run(req)
 ///     });

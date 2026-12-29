@@ -230,12 +230,22 @@ fn a_panic_replaces_no_failure_from_before() {
 
 #[test]
 fn impossible_transport_counts_do_not_advance_tls() {
+    let bad = |error: io::Error| {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("impossible byte count"));
+        let count = transport_error(&error).unwrap().get_ref().unwrap();
+        *count.downcast_ref::<straumr_base::BadCount>().unwrap()
+    };
     let mut reading = open(TLS13);
     reading.get_mut().excess = true;
-    assert!(reading.read(&mut [0]).is_err());
+    let count = bad(reading.read(&mut [0]).unwrap_err());
+    assert_eq!(count.transfer, straumr_base::Transfer::Read);
+    assert_eq!(count.reported, count.offered + 1);
 
     let mut writing = open(TLS13);
     writing.get_mut().excess = true;
     let sent = writing.write_all(b"one").and_then(|()| writing.flush());
-    assert!(sent.is_err());
+    let count = bad(sent.unwrap_err());
+    assert_eq!(count.transfer, straumr_base::Transfer::Write);
+    assert_eq!(count.reported, usize::MAX);
 }

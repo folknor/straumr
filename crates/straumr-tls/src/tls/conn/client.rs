@@ -358,7 +358,7 @@ impl Side for Client13 {
                 on_finished(cx, *keyed, answer, *server, message)
             }
             // The server is past its Finished then.
-            ClientState::Signature(_) => Err(Error::InappropriateState),
+            ClientState::Signature(_) => Err(Error::Internal(InternalFault::HandshakeState)),
         }
     }
 
@@ -390,7 +390,7 @@ impl Side for Client13 {
     /// certificate, the signature and the rest of the flight go out.
     fn on_signature(cx: &mut Cx<'_, Self>, state: ClientState, signature: &[u8]) -> Step<Self> {
         let ClientState::Signature(flight) = state else {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::HandshakeState));
         };
         let Unsigned { scheme, content } = &flight.unsigned;
         flight
@@ -749,7 +749,7 @@ fn on_finished(
         CertificateAnswer::Under(scheme) => scheme,
     };
     // Built and hashed, but not sent before there is a signature.
-    let signer = prepared_signer.ok_or(Error::InappropriateState)?;
+    let signer = prepared_signer.ok_or(InternalFault::MissingSigner)?;
     let identity = Arc::clone(&signer.identity);
     let certificate = certificate_message(identity.chain());
     let th = tail.transcript.hash_with(&certificate);

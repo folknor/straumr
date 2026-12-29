@@ -172,7 +172,7 @@ These intervals control how often the server checks or retries something.
 | `Admission::accept_retry` | 25 ms | Pause on the affected listener after a failed accept. Other listeners can progress. Zero is rejected. |
 | `Admission::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
 | `Admission::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
-| `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` and `HandlerRecovered` report transitions. Otherwise the end wakes it at once. |
+| `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
 | `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
@@ -499,10 +499,12 @@ Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
 - When a timeout passes, it returns `WouldBlock` and leaves the socket usable on
   every OS. On reads, it checks for input after the deadline passes before
   reporting `WouldBlock`.
-- If every attempt after the deadline or while waiting is suspended is interrupted,
+- If a full turn of attempts in a row is interrupted, also before the deadline,
   `straumr_time::is_deferred` identifies the resulting `Other` error. Return control
-  and retry on a later turn. The blocking WebSocket dial stream does the same for
-  repeated yields. Use `Error::interruption()` to resume a WebSocket operation.
+  and retry on a later turn. Signals that only interrupt the wait for the peer, such as those of
+  a profiler, do not count, however many there are. The blocking WebSocket dial stream does the same for
+  repeated yields. Use `Error::interruption()` to resume a WebSocket operation. The
+  opening of a WebSocket [cannot be resumed](#telling-whether-a-request-may-be-sent-again).
 - When the OS itself reports that the connection timed out and died,
   `TimedSocket` turns it into `ConnectionAborted` (via `straumr_time::over`), so
   callers do not mistake a dead socket for a recoverable timeout.
@@ -852,7 +854,10 @@ setting that asks.
   `ErrorKind::ConnectionClosed`.
 - **`straumr-ws`:** On the blocking driver, `Error::interruption()` tells the caller
   whether to retry a read, flush accepted output, resume teardown or start
-  a new opening. `Error::Io` carries the operation and the original shared
+  a new opening. An opening has consumed its stream, so a new one takes a fresh stream:
+  `OpeningExpired` says that its time was over, and `is_timeout()` holds for it. `OpeningDeferred`
+  says that the stream gave control back before that, as after a turn of interruptions, and then the
+  client does not look for a last answer of the server. `Error::Io` carries the operation and the original shared
   error. A recalled read has no bearing on peer silence.
   After `is_timeout()` on `read`,
   `read_into`, `flush`, `finish`, `shutdown`, or `shutdown_with`, call the same method again. After
@@ -1062,6 +1067,10 @@ whoever would ask:
   about and of a stapled OCSP response in the chain that the peer sent, as `CertificateError` does. `role` is that of this
   side. It is the end of that judgement and says nothing of the connection: a check that hung can
   refuse long after its handshake was given up. A verifier that could not check refuses nobody.
+  `NotYetValid` is apart from `Expired`, since a wrong clock on this side is a common cause of it.
+  `OutsideValidity` is for a verifier that does not say which of the two it was. For an issuer
+  certificate that the peer sent and that is unusable, `cause` is the fault of that certificate, at its
+  own `index`.
 - `TlsSystemVerdict` comes before that if `SystemTrust` had an answer of Windows or macOS, with the
   codes of its refusal. If the system trusted the server, or accepted it below an extra root, then one
   of the [checks after its verdict](tls-trust.md#windows-and-macos-verifiers-systemtrust-and-platform_verifier)
@@ -1181,9 +1190,11 @@ Some events say what no error does:
   event of a bad time are only counted in the next one, which can be days later.
 - `TlsSignerWaitLimitReached`, at `Warn`: the same for a handshake that got no thread to wait for the
   descriptor of its signer. The error of that handshake is `Error::Worker`.
-- `TlsKeyLogFailed` identifies a writer by an opaque number and gives both write and flush
-  error kinds or reports budget exhaustion. A change in errors or a successful line enables
-  reporting again.
+- `TlsKeyLogFailed`, at `Warn`: a [key log](tls-trust.md#key-logs) lost a line or takes no more of
+  them. `sink` is its `KeyLogId`, unique in the process, which `KeyLogStatus::sink` has too. The
+  `KeyLogFailure` is `Write`, `Flush` or `Both` with the error kinds, or `Ended`: `Exhausted` when
+  the allowance is spent, and `Unwound` when the writer or an observer panicked. Lines that fail
+  alike are told once, until the error changes or a line succeeds. The end is told once.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
 - `SftpKeyExchangeWarned`, at `Warn`: `ssh` has warned that the connection has no post-quantum key exchange, so
   that what is recorded of it now may be read one day. It comes at most once for a session, for its first key
@@ -1330,8 +1341,10 @@ per listener until the next successful registration there. A wait failure is rep
 a wait succeeds. A contained panic of the poller produces `PollPanicked` once until it makes progress.
 Each listener reports the first `AcceptRetry` until it accepts again.
 
-`Recovered` identifies the streak that ended, including a pool that can start workers again and
-the number of failed registrations for each listener and error kind. Diagnostics reports recovery
+`Recovered` identifies the streak that ended, including a pool that can start workers again,
+a handler wait that has its wake descriptor again (`Streak::HandlerWait`, after `HandlerSampling`) and
+the number of failed registrations for each listener and error kind. The channel never has it before
+the failure that it ends, whichever threads found the two. Diagnostics reports recovery
 at warning level. Elapsed time includes any interval without an attempt to use the resource.
 
 `ServerFailed.cause` preserves the failure category without payloads.

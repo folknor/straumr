@@ -393,3 +393,24 @@ fn portable_tuning_depends_on_platform_and_source() {
         cfg!(target_os = "macos")
     );
 }
+
+#[test]
+fn named_scripts_report_discarded_discovery_settings() {
+    use straumr_proxy::ConfigOption;
+    let builder = || {
+        Resolver::builder()
+            .environment([("NO_PROXY", "*")])
+            .settings(SettingsSource::Disabled)
+    };
+    for resolver in [builder().pac_script(""), builder().pac_url(" http://w/p ")] {
+        let issues = resolver.validate();
+        assert!(issues.contains(&Ignored(ConfigOption::Environment)));
+        assert!(issues.contains(&Ignored(ConfigOption::Settings)));
+    }
+    assert!(
+        builder()
+            .pac_url(" http://w/p ")
+            .validate()
+            .contains(&InvalidPacLocation)
+    );
+}

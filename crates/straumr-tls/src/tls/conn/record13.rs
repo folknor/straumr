@@ -8,6 +8,7 @@ use super::completion::PeerFinished;
 use super::engine::{Inbound, Incoming, KeyUpdates, RecordLayer, refuse_begun};
 use super::records::RecordBuffers;
 use crate::tls::AlertOutcome;
+use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, InboundAlertPolicy, KeyUpdate, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
     RECORD_HEADER_LEN, RecordHeader, fragments, read_record, write_record,
@@ -85,7 +86,9 @@ impl ReadEpoch {
                 *inbound_limit
             }
             Self::Application { inbound_limit, .. } => *inbound_limit,
-            Self::AwaitingHello | Self::Plaintext { .. } => return Err(Error::InappropriateState),
+            Self::AwaitingHello | Self::Plaintext { .. } => {
+                return Err(Error::Internal(InternalFault::RecordEpoch));
+            }
         };
         if limit
             .is_some_and(|limit| !limit.accepts_inbound(crate::tls::version::Version::Tls13, len))
@@ -190,7 +193,7 @@ impl WriteEpoch {
     fn installed(&self) -> Result<&TrafficSecret, Error> {
         match self {
             Self::Application { secret, .. } => Ok(secret),
-            _ => Err(Error::InappropriateState),
+            _ => Err(Error::Internal(InternalFault::RecordEpoch)),
         }
     }
     fn seq(&self) -> Option<u64> {
@@ -238,6 +241,12 @@ pub(crate) struct UpdateState {
 }
 
 impl UpdateState {
+    /// The engine admits application writes and updates only after this
+    /// state is installed. Borrow just the slot so the epochs stay accessible.
+    fn required(slot: &mut Option<Self>) -> Result<&mut Self, InternalFault> {
+        slot.as_mut().ok_or(InternalFault::MissingTrafficSecrets)
+    }
+
     /// Indices of the application fragments that need a KeyUpdate first.
     /// Use the same schedule to size the write and to emit it. A reply
     /// starts a fresh key immediately, otherwise the current one runs to
@@ -425,7 +434,7 @@ impl ConnectionCore {
                 };
                 Ok(())
             }
-            _ => Err(Error::InappropriateState),
+            _ => Err(Error::Internal(InternalFault::RecordEpoch)),
         }
     }
 
@@ -438,7 +447,7 @@ impl ConnectionCore {
             ..
         } = &mut self.read
         else {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::RecordEpoch));
         };
         if !limit.accepts_inbound(crate::tls::version::Version::Tls13, *largest) {
             return Err(RecordRule::NegotiatedLength.into());
@@ -460,14 +469,14 @@ impl ConnectionCore {
     ) -> Result<(), Error> {
         self.require_handshake_boundary(HandshakeMessage::Finished)?;
         let ReadEpoch::Handshake { inbound_limit, .. } = self.read else {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::RecordEpoch));
         };
         if !matches!(
             (self.role, &self.write),
             (Role::Client, WriteEpoch::Handshake(_))
                 | (Role::Server, WriteEpoch::Application { .. })
         ) {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::RecordEpoch));
         }
         self.read = ReadEpoch::Application {
             crypter: read.crypter(),
@@ -489,7 +498,7 @@ impl ConnectionCore {
         secret: Box<TrafficSecret>,
     ) -> Result<(), Error> {
         if self.traffic.is_none() {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::RecordEpoch));
         }
         self.finish_write(secret)?;
         self.discharge_key_update_reply()?;
@@ -582,7 +591,7 @@ impl ConnectionCore {
 
     pub(super) fn finish_write(&mut self, secret: Box<TrafficSecret>) -> Result<(), Error> {
         if !matches!(self.write, WriteEpoch::Handshake(_)) {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::RecordEpoch));
         }
         self.write = WriteEpoch::application(secret);
         Ok(())
@@ -656,7 +665,7 @@ impl ConnectionCore {
     /// SHALL send all its traffic using the next generation of keys"). The
     /// new key is installed only once the message is queued.
     fn emit_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
+        let traffic = UpdateState::required(&mut self.traffic)?;
         self.write.installed()?;
         MAX_SENT_KEY_UPDATES.check_next(traffic.sent)?;
         self.check_write_error()?;
@@ -665,7 +674,7 @@ impl ConnectionCore {
         };
         self.emit_record(ContentType::Handshake, &ku.encode());
         self.check_write_error()?;
-        let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
+        let traffic = UpdateState::required(&mut self.traffic)?;
         let next = Box::new(self.write.installed()?.next());
         self.write = WriteEpoch::application(next);
         traffic.sent += 1;
@@ -713,9 +722,7 @@ impl ConnectionCore {
         }
         let ku = decoded?;
         let under_retired_key = self.read.crypter().map_or(0, RecordCrypter::seq);
-        let traffic = self.traffic.as_mut().ok_or(Error::Internal(
-            crate::tls::InternalFault::MissingTrafficSecrets,
-        ))?;
+        let traffic = UpdateState::required(&mut self.traffic)?;
         if under_retired_key > 1 {
             traffic.consecutive = 0;
         }
@@ -735,9 +742,7 @@ impl ConnectionCore {
             ..
         } = &mut self.read
         else {
-            return Err(Error::Internal(
-                crate::tls::InternalFault::MissingApplicationEpoch,
-            ));
+            return Err(Error::Internal(InternalFault::MissingApplicationEpoch));
         };
         **secret = secret.next();
         *read = secret.crypter();
@@ -880,7 +885,7 @@ impl ConnectionCore {
                 let opened = self
                     .read
                     .crypter_mut()
-                    .ok_or(Error::InappropriateState)?
+                    .ok_or(InternalFault::RecordEpoch)?
                     .decrypt_in_place(header, fragment);
                 match opened {
                     Ok((inner_ct, end)) => {
@@ -1089,14 +1094,13 @@ impl RecordLayer for ConnectionCore {
     /// both the record budget and the output queue for the whole write,
     /// including all required key updates, before emitting its first byte.
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        let open = |_: &UpdateState| self.write.installed().is_ok();
-        if self.sent_close_notify || !self.traffic.as_ref().is_some_and(open) {
+        if self.sent_close_notify {
             return Err(Error::InappropriateState);
         }
         self.check_write_error()?;
         let chunks = fragments(data, self.outbound_fragment_cap());
-        let seq = self.write_seq().ok_or(Error::InappropriateState)?;
-        let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
+        let seq = self.write_seq().ok_or(InternalFault::RecordEpoch)?;
+        let traffic = UpdateState::required(&mut self.traffic)?;
         let mut updates = traffic
             .updates_for_write(&self.write, seq, chunks.len())?
             .peekable();
@@ -1117,22 +1121,21 @@ impl RecordLayer for ConnectionCore {
             self.emit_one_record(ContentType::ApplicationData, fragment);
             self.check_write_error()?;
         }
-        if let Some(traffic) = self.traffic.as_mut() {
-            traffic.replies_wait = false;
-            traffic.reply_pending = false;
-        }
+        let traffic = UpdateState::required(&mut self.traffic)?;
+        traffic.replies_wait = false;
+        traffic.reply_pending = false;
         Ok(())
     }
 
     /// Rolls our write key forward now, and asks the peer for the same unless an
-    /// earlier request is still unanswered. `InappropriateState` before the
-    /// application keys exist or once our `close_notify` is queued.
+    /// earlier request is still unanswered. The engine checks handshake completion.
+    /// Our own `close_notify` still forbids a write.
     fn request_key_update(&mut self) -> Result<(), Error> {
         if self.sent_close_notify {
             return Err(Error::InappropriateState);
         }
-        let traffic = self.traffic.as_ref().ok_or(Error::InappropriateState)?;
-        self.emit_key_update(!traffic.asked)
+        let asked = UpdateState::required(&mut self.traffic)?.asked;
+        self.emit_key_update(!asked)
     }
 
     #[cfg(test)]

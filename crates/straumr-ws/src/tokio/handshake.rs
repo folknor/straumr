@@ -5,10 +5,10 @@ use straumr_time::{Cutoff, over};
 
 /// A stream that is polled waits with `Pending`. What it calls a timeout itself
 /// is its end, and not that of the deadline of the opening.
-struct TokioIo<'a, S>(&'a mut S, Cutoff, usize);
+struct TokioIo<'a, S>(&'a mut S, Cutoff, straumr_time::Budget);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
-    fn allowance(&mut self) -> Option<&mut usize> {
+    fn allowance(&mut self) -> Option<&mut straumr_time::Budget> {
         Some(&mut self.2)
     }
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -149,7 +149,11 @@ where
     let connection = crate::conn::fresh_id();
     // Only this race decides what the caller hears. A refusal that came out of it stands,
     // whatever becomes of the time after that.
-    let mut io = TokioIo(&mut stream, deadline.clone(), crate::tuning::TURN);
+    let mut io = TokioIo(
+        &mut stream,
+        deadline.clone(),
+        straumr_time::Budget::default(),
+    );
     let opened = {
         let opening = pin!(opening::accept(&mut io, policy, connection));
         deadline.race(opening, Unopened::Failed(too_late())).await
@@ -222,7 +226,11 @@ async fn connect_on<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut io = TokioIo(&mut stream, deadline.clone(), crate::tuning::TURN);
+    let mut io = TokioIo(
+        &mut stream,
+        deadline.clone(),
+        straumr_time::Budget::default(),
+    );
     let (connection, protocol) = opening::connect(&mut io, destination, handshake).await?;
     let ws =
         WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
@@ -269,7 +277,7 @@ fn guide_opening_cap_respects_the_remaining_budget() {
     let end = Cutoff::after(clock.handle(), Duration::from_secs(5));
     clock.advance(Duration::from_secs(2));
     for limit in [1, 8] {
-        let mut opening = TokioIo(&mut stream, end.clone(), 1);
+        let mut opening = TokioIo(&mut stream, end.clone(), straumr_time::Budget::default());
         let capped = opening.cap(Duration::from_secs(limit)).unwrap();
         let expected = Duration::from_secs(limit.min(3));
         assert_eq!(capped.left(), expected);
@@ -319,5 +327,5 @@ async fn test_opening_shares_one_turn_across_write_flush_and_read() {
                 .is_pending()
         );
     }
-    assert_eq!(stream.0, crate::tuning::TURN);
+    assert_eq!(stream.0, straumr_time::Budget::LIMIT);
 }

@@ -76,14 +76,12 @@ fn a_write_behind_the_end_of_the_output_is_a_broken_pipe() {
     }
 }
 
-/// How often an attempt that was cut short is made again where only the caller sees to the time.
-pub(crate) const ATTEMPTS: usize = crate::tuning::ATTEMPTS;
-
 /// A call of a non-blocking socket, for whoever waits and keeps the time around it. One that a
 /// signal has cut short says nothing, so it is made again. But not even signals without end may hold
 /// the caller up, so a full turn of interruptions returns [`crate::deferred`].
 pub fn at_once<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for _ in 0..ATTEMPTS {
+    let mut budget = crate::Budget::default();
+    while budget.spend() {
         match attempt() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             done => return done,
@@ -107,7 +105,10 @@ fn an_attempt_that_is_always_cut_short_ends() {
         })
     };
     assert_eq!(after(0).unwrap(), 1);
-    assert_eq!(after(ATTEMPTS - 1).unwrap(), ATTEMPTS);
+    assert_eq!(
+        after(crate::Budget::LIMIT - 1).unwrap(),
+        crate::Budget::LIMIT
+    );
     assert!(crate::is_deferred(&after(usize::MAX).unwrap_err()));
 }
 

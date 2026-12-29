@@ -43,5 +43,6 @@ fn seeds_and_regressions() -> io::Result<()> {
         &targets(),
         Path::new(env!("CARGO_MANIFEST_DIR")),
         include_str!("../milestones.txt"),
+        include_str!("../regressions.txt"),
     )
 }

@@ -516,7 +516,7 @@ fn read_crl_extensions(
                 return Err(Error::Malformed(fault).into());
             }
             if id == oid::CRL_NUMBER {
-                // A bad number disqualifies the list at policy evaluation.
+                // A bad number disqualifies the list at admission.
                 // Keep checking all later extensions even in that case.
                 number = read_number(value).map(Some);
             }
@@ -686,13 +686,10 @@ impl CertificateRevocationList {
     pub fn check_admission(&self) -> Result<(), CrlError> {
         self.signature_algorithm()
             .map_err(CrlError::InvalidAlgorithm)?;
-        self.required_number().map(|_| ())
-    }
-
-    pub(crate) fn required_number(&self) -> Result<&CrlNumber, CrlError> {
         self.crl_number()
             .map_err(CrlError::InvalidNumber)?
             .ok_or(CrlError::MissingNumber)
+            .map(|_| ())
     }
 
     /// The unsigned list number, including values wider than this crate issues.

@@ -132,6 +132,8 @@ pub enum ScriptFailure {
     NoAnswer,
     LoadTimeout,
     WorkerCapacity,
+    /// A standalone inline script was given discovery or download callbacks.
+    DiscoveryInputs,
     /// The system refused a thread: that of the script, or one that would have loaded or
     /// asked it.
     WorkerStart(io::Error),
@@ -183,6 +185,7 @@ impl fmt::Debug for ScriptFailure {
             Self::Quarantined => "Quarantined",
             Self::NoAnswer => "NoAnswer",
             Self::LoadTimeout => "LoadTimeout",
+            Self::DiscoveryInputs => "DiscoveryInputs",
             Self::WorkerCapacity => "WorkerCapacity",
             Self::Limit => "Limit",
             Self::ExecutionLimit => "ExecutionLimit",
@@ -201,6 +204,10 @@ impl fmt::Display for ScriptFailure {
             Self::Quarantined => ("the script is set aside after hanging", None),
             Self::NoAnswer => ("the script takes too long", None),
             Self::LoadTimeout => ("the script takes too long to load", None),
+            Self::DiscoveryInputs => (
+                "hostname and fetch_resolver require resolver-managed PAC discovery or fetching",
+                None,
+            ),
             Self::WorkerCapacity => ("script worker capacity exhausted", None),
             Self::WorkerStart(_) => ("there was no thread for the script", None),
             Self::Limit => ("the script ran into a limit of this host", None),

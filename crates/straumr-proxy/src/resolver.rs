@@ -433,7 +433,8 @@ impl Resolver {
         table.bypass.report_skipped(ProxyBypassList::Config);
         Ok(Self::plain(Kind::Table(Box::new(table))))
     }
-    /// Ask the PAC script at an `http`, `https` or `file` URL.
+    /// Ask the PAC script at an `http`, `https` or `file` URL. One with a login, or with white
+    /// space or control characters in or around it, is no location of a script on any platform.
     pub fn pac_url(url: &str) -> Self {
         Self::builder().pac_url(url)
     }
@@ -800,6 +801,7 @@ impl Inner {
 #[derive(Default)]
 struct Options {
     desktop_issues: Vec<crate::DesktopIssue>,
+    custom_environment: bool,
     requested_source: Option<SourceKind>,
     refresh: Option<Duration>,
     failure_ttl: Option<Duration>,
@@ -961,6 +963,7 @@ impl ResolverBuilder {
         vars: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
         let vars = vars.into_iter().map(|(k, v)| (k.into(), v.into()));
+        self.options.custom_environment = true;
         self.environment = Some(hold_variables(vars));
         self
     }
@@ -1065,7 +1068,7 @@ impl ResolverBuilder {
     /// Use only this script, with the selected clock, login defaults and budgets.
     /// Environment bypass and system fallback do not apply.
     pub fn pac_url(self, url: &str) -> Resolver {
-        self.options.build(Kind::Pac(Named::location(url.trim())))
+        self.options.build(Kind::Pac(Named::location(url)))
     }
 
     /// Use only this inline script with the selected runtime options.

@@ -60,6 +60,8 @@ pub enum ServerStreak {
         kind: std::io::ErrorKind,
         failures: u64,
     },
+    /// The waits of handlers for which there was no wake descriptor.
+    HandlerWait,
 }
 
 /// Where a certificate is in its time.

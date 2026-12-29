@@ -126,6 +126,13 @@ pub(crate) fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>
 
 pub struct Lines(pub Receiver<Result<String, Failure>>);
 impl Lines {
+    /// For a peer that enforces its own progress deadline.
+    pub fn unbounded_next(&self, what: &str) -> Result<String, Failure> {
+        self.0
+            .recv()
+            .map_err(|_| format!("peer closed before {what}"))?
+    }
+
     pub fn next(&self, what: &str, limit: Duration) -> Result<String, Failure> {
         self.0.recv_timeout(limit).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => format!("timed out waiting for {what}"),
@@ -207,4 +214,16 @@ fn peer_exit_status_and_abandonment() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn progress_guarded_peer_still_reports_errors_and_eof() {
+    let (tx, rx) = mpsc::channel();
+    let lines = Lines(rx);
+    tx.send(Ok("done".to_owned())).unwrap();
+    tx.send(Err("bad record".to_owned())).unwrap();
+    drop(tx);
+    assert_eq!(lines.unbounded_next("work").unwrap(), "done");
+    assert_eq!(lines.unbounded_next("work").unwrap_err(), "bad record");
+    assert!(lines.unbounded_next("work").is_err());
 }

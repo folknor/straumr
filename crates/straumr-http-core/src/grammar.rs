@@ -349,6 +349,15 @@ pub fn list_elements(value: &[u8]) -> ListSplit<'_> {
     ListSplit(list_members(value))
 }
 
+/// Connection options are tokens (RFC 9110 section 7.6.1). A stray quote
+/// cannot hide a later close directive or a field a proxy must remove.
+pub(crate) fn connection_options(value: &[u8]) -> ListSplit<'_> {
+    ListSplit(ListMembers {
+        rest: Some(value),
+        quoted: false,
+    })
+}
+
 /// Split a comma list, retaining empty members for grammars that forbid them.
 /// Commas inside quoted strings are part of the member.
 pub fn list_members(value: &[u8]) -> ListMembers<'_> {

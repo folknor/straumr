@@ -82,6 +82,8 @@ pub enum ConfigError {
     /// [`IssuerPolicy`](crate::tls::IssuerPolicy) that refuses anything is
     /// one too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict(PlatformConflict),
+    /// Local CRLs cannot be enforced when server certificates go unchecked.
+    CrlsWithUncheckedTrust,
     /// A server configured a certificate verifier or CRLs without asking for certificates.
     ClientAuthRequired,
     /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
@@ -269,6 +271,9 @@ impl core::fmt::Display for ConfigError {
                     crate::tls::limits::MIN_CERTIFICATE_MESSAGE,
                     crate::tls::limits::MAX_CERTIFICATE_MESSAGE
                 );
+            }
+            ConfigError::CrlsWithUncheckedTrust => {
+                "local CRLs require verification of the server certificate chain"
             }
             ConfigError::ClientAuthRequired => {
                 "a server certificate verifier or CRLs require client authentication"

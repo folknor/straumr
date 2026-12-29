@@ -83,7 +83,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .parse()
             .map_err(|e| args.reject(format!("--bytes {text:?}: {e}")))?;
         if !(1..=data.len()).contains(&length) {
-            return Err(format!("--bytes {length}: the file has {}", data.len()));
+            return Err(args.reject(format!("--bytes {length}: the file has {}", data.len())));
         }
         data.truncate(length);
     }

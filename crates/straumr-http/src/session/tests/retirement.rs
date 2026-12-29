@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn idle_eof_retires_both_protocols_without_a_goaway() {
+    fn check<E: Engine>((mut w, first): (Wired<E>, Reservation), answer: &[u8]) {
+        let mut call = w.sent(first, Body::empty());
+        w.received(answer).unwrap();
+        drop(call.answer().unwrap());
+        assert!(w.entry.idle());
+        w.work.session.ended(w.now).unwrap();
+        assert!(w.entry.reserve().is_none());
+        let end = HttpConnectionEnd::Retired(Retirement::PeerClosed);
+        assert_eq!(w.entry.capacity().close(None).unwrap().end, Some(end));
+    }
+
+    check(wired(h1), b"HTTP/1.1 204 No Content\r\n\r\n");
+    let answer = [&SETTINGS[..], &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]].concat();
+    check(wired(h2), &answer);
+}
+
+#[test]
+fn active_http1_eof_completes_a_close_delimited_body() {
+    let (mut w, first) = wired(h1);
+    let mut call = w.sent(first, Body::empty());
+    w.received(b"HTTP/1.1 200 OK\r\n\r\nbody").unwrap();
+    let (_, reader) = call.answer().unwrap();
+    w.work.session.ended(w.now).unwrap();
+    let (body, end) = read(reader);
+    assert_eq!(end.unwrap(), 4);
+    assert_eq!(body, b"body");
+}
+
+#[test]
 fn a_failed_connection_is_retired_before_its_exchange_is_released() {
     // Refused before it was admitted: the connection itself is fine, and
     // the caller cannot harm it either by giving up just then.
@@ -503,7 +533,7 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let wire = http1::H1Engine::new(&cfg, None);
     let (entry, first, _line) =
         Entry::open(connection(), Protocol::Http1, wire.limit(), None, None);
-    let mut s = Session::new(wire, cfg, entry.capacity());
+    let mut s = Session::new(wire, cfg, entry.capacity(), Security::Hop(Hop::Plain));
     // Nothing to expire while the first caller holds the connection. Its
     // reservation is dropped unused, and only then does the time run.
     let until = |at: Instant| Some(Deadline::at(at));

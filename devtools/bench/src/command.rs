@@ -67,6 +67,11 @@ impl Args {
             .ok_or_else(|| self.invalid(Usage::Missing, format!("--{name} is required")))
     }
 
+    /// Copy a peer argument before the local parser consumes it.
+    pub fn forwarded(&self, name: &str) -> Option<OsString> {
+        self.values.get(name).cloned()
+    }
+
     pub fn raw(&mut self, name: &str) -> Option<OsString> {
         self.values.remove(name)
     }

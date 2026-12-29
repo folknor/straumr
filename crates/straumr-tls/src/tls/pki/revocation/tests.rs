@@ -114,12 +114,14 @@ fn crl_revokes_leaf_serial() {
     .unwrap();
 }
 
-/// A list without a number that can be read vouches for nothing, and says so. One with a
-/// number wider than anybody may issue counts in full.
+/// A numberless list is refused at configuration and skipped as a peer
+/// staple. A number wider than anybody may issue counts in full.
 #[test]
 fn a_crl_counts_by_its_number() {
-    use crate::tls::pki::CrlStore;
-    use crate::x509::{CertSigner, CertificateRevocationList, CrlNumber, Error, Extension};
+    use crate::tls::pki::{CrlStore, StapledCrl, StoreError};
+    use crate::x509::{
+        CertSigner, CertificateRevocationList, CrlError, CrlNumber, Error, Extension,
+    };
     use alloc::vec::Vec;
     use straumr_crypto::der::{
         self, encode_bit_string, encode_context, encode_integer, encode_sequence, encode_tlv, tag,
@@ -191,7 +193,7 @@ fn a_crl_counts_by_its_number() {
     };
     let verify = |crl: &CertificateRevocationList, chain: &[Vec<u8>]| {
         let mut crls = CrlStore::new();
-        crls.add(crl.clone());
+        crls.add(crl.clone()).unwrap();
         let (policy, time) = (policy(), &now);
         let search = Verifier::new(&store, &crls, time, &policy, ChainPurpose::Server);
         let (verdict, events) = observed(|| search.verify(chain).err().map(why_err));
@@ -222,6 +224,10 @@ fn a_crl_counts_by_its_number() {
         (Some(unknown_status(Skip::InvalidSignature, 1)), skipped)
     );
 
+    let clean = crate::x509::CrlBuilder::new(&ca_name, 2.into(), now, now)
+        .unwrap()
+        .sign(&signer)
+        .unwrap();
     let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);
     let octets = encode_tlv(tag::OCTET_STRING, &[1]);
     let malformed = der::Error::Malformed;
@@ -245,18 +251,48 @@ fn a_crl_counts_by_its_number() {
         let crl = list(number.as_deref(), false);
         let expected = error.map_or(Ok(None), |error| Err(Error::Der(error)));
         assert_eq!(crl.crl_number(), expected);
-        // Not even what it does list is taken from it.
+        let cause = error.map_or(CrlError::MissingNumber, |e| {
+            CrlError::InvalidNumber(Error::Der(e))
+        });
+        let refused = StoreError::Crl(cause);
+        let mut crls = CrlStore::new();
+        assert_eq!(crls.add(crl.clone()), Err(refused.clone()));
+        assert_eq!(crls.add_der(crl.to_der().to_vec()), Err(refused.clone()));
+        assert_eq!(crls.add_pem(&crl.to_pem()), Err(refused.clone()));
+        let bundle = crls.add_all_pem(&crl.to_pem()).unwrap_err();
+        assert_eq!(bundle.skipped, [(0, refused.clone())]);
+        assert!(crls.is_empty());
+
+        let staple = StapledCrl::from_der(crl.to_der()).unwrap();
         for chain in [&unlisted, &listed] {
-            let skipped = vec![CrlRejection::MissingOrInvalidNumber];
-            assert_eq!(
-                verify(&crl, chain),
-                (
-                    Some(unknown_status(Skip::MissingOrInvalidNumber, 1)),
-                    skipped
-                ),
-                "{number:02x?}"
-            );
+            let policy = policy();
+            let search = Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server)
+                .with_stapled_crl(Some(&staple));
+            let expected = Fault::at(Reason::RevocationUndetermined, 0).with_skips([(
+                straumr_diagnostics::TlsCrl::Stapled,
+                Skip::MissingOrInvalidNumber,
+            )]);
+            let (verdict, events) = observed(|| search.verify(chain).err().map(why_err));
+            assert_eq!(verdict, Some(expected));
+            let skipped = events.into_iter().filter_map(|event| match event {
+                Event::TlsCrlSkipped { cause, .. } => Some(cause),
+                _ => None,
+            });
+            assert!(skipped.eq([Skip::MissingOrInvalidNumber]));
         }
+
+        // An otherwise usable list must not mask a configuration error.
+        let pem = alloc::format!("{}\n{}", clean.to_pem(), crl.to_pem());
+        let report = crls.add_all_pem(&pem).unwrap();
+        assert_eq!((report.accepted, report.loaded), (1, 1));
+        assert_eq!(report.skipped, [(1, refused.clone())]);
+        assert_eq!(crls.add(crl), Err(refused));
+        assert!(crls.iter().eq([&clean]));
+        let policy = policy();
+        Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server)
+            .with_stapled_crl(Some(&staple))
+            .verify(&listed)
+            .unwrap();
     }
 }
 
@@ -315,7 +351,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
             None,
         );
         let mut crls = CrlStore::new();
-        crls.add(list.sign(signer).unwrap());
+        crls.add(list.sign(signer).unwrap()).unwrap();
         let verdict =
             Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server).verify(&chain);
         let refusal = verdict.err().map(why_err);
@@ -397,7 +433,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
     ] {
         let mut crls = CrlStore::new();
         for list in lists {
-            crls.add(list);
+            crls.add(list).unwrap();
         }
         let verdict =
             Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain);
@@ -964,7 +1000,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
                 None,
             );
             let mut crls = CrlStore::new();
-            crls.add(list.sign(&signer).unwrap());
+            crls.add(list.sign(&signer).unwrap()).unwrap();
             for (policy, counts) in [
                 (public(), by_public),
                 (without(), by_the_ban),

@@ -2,6 +2,7 @@
 use crate::RequestHead;
 use std::io;
 use straumr_base::base64;
+use straumr_crypto::{Zeroizing, ct::ConstantTimeEq};
 use straumr_http_core::grammar::is_token;
 
 use super::field::unique;
@@ -30,37 +31,95 @@ fn credential<'a>(h: &RequestHead<'a>, scheme: &str) -> Result<Option<&'a str>, 
     }
     Ok(Some(token))
 }
-pub fn bearer<'a>(h: &RequestHead<'a>) -> Result<Option<&'a str>, FieldError> {
-    credential(h, "bearer")
+
+/// A token borrowed from the request head, which retains its original bytes.
+pub struct Bearer<'a>(&'a str);
+
+impl std::fmt::Debug for Bearer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bearer").finish_non_exhaustive()
+    }
 }
 
-#[derive(PartialEq, Eq)]
-pub struct Basic {
-    pub user: String,
-    pub password: String,
+impl<'a> Bearer<'a> {
+    /// Compare the token in constant time for public lengths.
+    pub fn matches(&self, expected: &[u8]) -> bool {
+        self.0.as_bytes().ct_eq(expected).declassify()
+    }
+
+    /// Expose the token for a lookup. Use [Self::matches] for comparison.
+    pub fn expose(&self) -> &'a str {
+        self.0
+    }
 }
+
+/// Only a missing Authorization field gives Ok(None).
+pub fn bearer<'a>(h: &RequestHead<'a>) -> Result<Option<Bearer<'a>>, FieldError> {
+    Ok(credential(h, "bearer")?.map(Bearer))
+}
+
+/// Require one matching bearer token. Challenge absent, invalid, repeated
+/// and incorrect credentials alike.
+pub fn require_bearer(h: &RequestHead<'_>, expected: &[u8]) -> Result<(), super::Reply> {
+    match bearer(h) {
+        Ok(Some(token)) if token.matches(expected) => Ok(()),
+        _ => Err(super::Reply::from(crate::FinalStatus::UNAUTHORIZED)
+            .header("www-authenticate", "Bearer")),
+    }
+}
+
+/// One decoded login, wiped on drop. The request head retains the Base64 text.
+pub struct Basic {
+    decoded: Zeroizing<Vec<u8>>,
+    colon: usize,
+}
+
+impl Basic {
+    /// Compare the password alone in constant time for public lengths. The
+    /// account is for the caller to have chosen `expected` by.
+    pub fn password_matches(&self, expected: &[u8]) -> bool {
+        self.decoded[self.colon + 1..].ct_eq(expected).declassify()
+    }
+
+    /// The account to look up before checking the password.
+    pub fn user(&self) -> &str {
+        self.expose().0
+    }
+
+    /// Expose the user and password for an external verifier.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "basic validated the immutable login as UTF-8"
+    )]
+    pub fn expose(&self) -> (&str, &str) {
+        let login = std::str::from_utf8(&self.decoded).unwrap();
+        (&login[..self.colon], &login[self.colon + 1..])
+    }
+}
+
 impl std::fmt::Debug for Basic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Basic").finish_non_exhaustive()
     }
 }
+
+/// Only a missing Authorization field gives Ok(None).
 pub fn basic(h: &RequestHead<'_>) -> Result<Option<Basic>, FieldError> {
     let Some(token) = credential(h, "basic")? else {
         return Ok(None);
     };
-    // The head also retains the login in Base64.
-    let mut decoded = Vec::with_capacity(token.len().div_ceil(4) * 3);
+    // Reserve before decoding so even a malformed suffix leaves no earlier
+    // allocation with a partial login in it.
+    let mut decoded = Zeroizing::new(Vec::with_capacity(token.len().div_ceil(4) * 3));
     base64::decode(token.bytes(), |byte| decoded.push(byte)).map_err(|_| Malformed)?;
-    let decoded = String::from_utf8(decoded).map_err(|_| Malformed)?;
-    if decoded.chars().any(char::is_control) {
+    let login = std::str::from_utf8(&decoded).map_err(|_| Malformed)?;
+    if login.chars().any(char::is_control) {
         return Err(Malformed);
     }
-    let (user, password) = decoded.split_once(':').ok_or(Malformed)?;
-    Ok(Some(Basic {
-        user: user.into(),
-        password: password.into(),
-    }))
+    let colon = login.find(':').ok_or(Malformed)?;
+    Ok(Some(Basic { decoded, colon }))
 }
+
 fn cookie_value(s: &str) -> bool {
     s.bytes()
         .all(|b| b.is_ascii_graphic() && !b"\",;\\".contains(&b))
@@ -215,15 +274,15 @@ mod tests {
             };
             basic(&head)
         };
-        let pair = |user: &str, password: &str| {
-            Ok(Some(Basic {
-                user: user.into(),
-                password: password.into(),
-            }))
-        };
-        assert_eq!(basic_of("Basic dTpw"), pair("u", "p"));
-        assert_eq!(basic_of("bASIC  dTpwOng="), pair("u", "p:x"));
-        assert_eq!(basic_of("Basic Og=="), pair("", ""));
+        for (value, user, password) in [
+            ("Basic dTpw", "u", "p"),
+            ("bASIC  dTpwOng=", "u", "p:x"),
+            ("Basic Og==", "", ""),
+        ] {
+            let login = basic_of(value).unwrap().unwrap();
+            assert_eq!(login.expose(), (user, password));
+            assert!(login.password_matches(password.as_bytes()));
+        }
         for refused in [
             "Basic",
             "Basic dTpwOng",

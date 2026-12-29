@@ -252,12 +252,17 @@ impl PacScript {
     /// Like [`Self::new`], with a clock and with what holds for the script's name
     /// lookups and its quarantine. The clock has to wake a thread that is blocked by
     /// the call. How long a script is kept is up to whoever has this.
+    /// A standalone script rejects hostname and fetch resolver inputs because
+    /// its caller has already supplied the entire script.
     pub fn with_runtime(
         text: &str,
         timeout: Duration,
         clock: Arc<dyn straumr_time::Clock>,
         tuning: crate::PacScriptTuning,
     ) -> Result<Self> {
+        if tuning.inputs.host.is_some() || tuning.inputs.fetch.is_some() {
+            return Err(Error::Script(ScriptFailure::DiscoveryInputs));
+        }
         Self::load_inline(text, timeout, Runtime::configured(clock, tuning))
     }
 

@@ -519,6 +519,11 @@ pub(super) fn check_response(
         }
     }
     let (field, kind) = status.ok_or(Malformed::Status)?;
+    // RFC 9110 section 8.6 forbids a server to send a length with a 1xx or a 204. RFC 9113
+    // section 8.1.1 has a client refuse a malformed response, but says of one that is defined to
+    // have no content, with the 204 as an example, that it may have a length other than zero. So
+    // the length of a 204 is accepted and has no effect, as in HTTP/1.1. The same words can be
+    // read to cover a 1xx, which has no content either. Refusing that one is our choice.
     if field.status.is_informational() && content_length.is_some() {
         return Err(Malformed::ContentLength);
     }
@@ -531,8 +536,7 @@ pub(super) fn finish_trailers(
     end: bool,
     most: u32,
     request: Option<&Limits>,
-    expected: Option<u64>,
-    received: u64,
+    remaining: Option<u64>,
 ) -> Result<(), Rejection> {
     if !end {
         return Err(Rejection::Malformed(Malformed::TrailersWithoutEnd));
@@ -543,7 +547,7 @@ pub(super) fn finish_trailers(
     if let Some(limits) = request {
         check_trailer_limits(list, limits)?;
     }
-    if expected.is_some_and(|n| n != received) {
+    if remaining.is_some_and(|n| n != 0) {
         return Err(Rejection::Malformed(Malformed::ContentLength));
     }
     receive_trailers(
@@ -565,13 +569,25 @@ mod tests {
     use crate::h2::tests::initial_decoder;
 
     #[test]
+    fn a_length_is_refused_on_an_informational_response_and_not_on_a_204() {
+        for length in [b"0", b"7"] {
+            let checked = |status: &[u8]| {
+                let section = list(&[(b":status", status), (b"content-length", length)]);
+                check_response(section.complete().unwrap(), Kind::Get).err()
+            };
+            assert_eq!(checked(b"103"), Some(Malformed::ContentLength));
+            assert_eq!(checked(b"204"), None);
+        }
+    }
+
+    #[test]
     fn missing_end_precedes_size_and_length_on_both_sides() {
         let mut list = HeaderList::new(0);
         initial_decoder().decode(&[0x82], &mut list).unwrap();
         assert!(list.is_oversized());
         for request in [None, Some(&Limits::default())] {
             assert_eq!(
-                finish_trailers(&mut list, false, 0, request, Some(2), 1),
+                finish_trailers(&mut list, false, 0, request, Some(2)),
                 Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
             );
         }

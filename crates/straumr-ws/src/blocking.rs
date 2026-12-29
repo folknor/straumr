@@ -41,7 +41,9 @@
 //!
 //! If all attempts were interrupted or put off, [`straumr_time::is_deferred`]
 //! identifies the error. It carries no timeout. Give control back and use
-//! [`Error::interruption`] to resume on a later turn.
+//! [`Error::interruption`] to resume an open connection on a later turn.
+//! An opening consumes its stream. A deferral ends it, with a timeout
+//! if its deadline has passed.
 //!
 //! A read that gives `WouldBlock` or `TimedOut`, and a write or flush that
 //! gives `WouldBlock`, return that error ([`Error::is_timeout`]) and leave the
@@ -155,7 +157,6 @@ use std::{
     time::Duration,
 };
 
-use straumr_time::sockets::PACE;
 use straumr_time::{
     Bound, BoundedIo, Clock, Deadline, Exchanged, Operation, Step as Next, SystemClock, exchange,
     read_past_loss, read_until_loss, without_waiting,
@@ -240,39 +241,6 @@ mod sealed {
 }
 impl<S: Socket> Punctual for TimedSocket<S> {}
 
-fn paced(
-    at: Duration,
-    now: Duration,
-    policy: straumr_time::WritePolicy,
-    early: bool,
-    pause: impl FnOnce(Duration),
-) -> Duration {
-    if !early {
-        return at;
-    }
-    if policy == straumr_time::WritePolicy::HardStop {
-        pause(PACE);
-        at
-    } else {
-        at.max(now.saturating_add(PACE))
-    }
-}
-
-#[test]
-fn early_close_wakes_pay_one_pause_without_extending_the_deadline() {
-    use straumr_time::WritePolicy::{FinalAttempt, HardStop};
-    let now = Duration::from_secs(2);
-    let end = now + PACE / 2;
-    let mut delays = Vec::new();
-    for early in [false, true, true] {
-        assert_eq!(paced(end, now, HardStop, early, |d| delays.push(d)), end);
-    }
-    assert_eq!(delays, [PACE, PACE]);
-    assert_eq!(
-        paced(end, now, FinalAttempt, true, |_| panic!()),
-        now + PACE
-    );
-}
 #[cfg(feature = "tls")]
 impl<S: Punctual> Punctual for straumr_tls::TlsStream<S> {}
 
@@ -295,13 +263,9 @@ pub struct WebSocket<S> {
 #[derive(Default)]
 struct Operations {
     /// Consecutive interruptions from a caller-supplied blocking stream.
-    interruptions: usize,
+    interruptions: straumr_time::Budget,
     read: Operation,
     write: Operation,
-    /// What the last wait was bounded by.
-    timer: Option<Millis>,
-    /// It ended before that, by the clock of the connection.
-    early: bool,
 }
 
 impl<S> fmt::Debug for WebSocket<S> {
@@ -428,7 +392,7 @@ impl<S: Read + Write> WebSocket<S> {
                     self.driver.flushed(self.elapsed(), turn, result);
                 }
                 Step::Need(Request::Read(plan @ (ReadPlan::Frame | ReadPlan::Search(_)))) => {
-                    let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
+                    let bound = self.bound(turn, now, straumr_time::Way::Read);
                     let result = calls
                         .read
                         .within(bound, || self.take_in(turn, plan.max()))
@@ -437,7 +401,7 @@ impl<S: Read + Write> WebSocket<S> {
                     self.heard(turn, plan, result)?;
                 }
                 Step::Need(Request::Read(ReadPlan::Discard)) => {
-                    let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
+                    let bound = self.bound(turn, now, straumr_time::Way::Read);
                     let mut chunk = [0; crate::tuning::STACK_READ];
                     let read = calls.read.within_io(bound, || {
                         straumr_base::Transfer::Read
@@ -447,7 +411,7 @@ impl<S: Read + Write> WebSocket<S> {
                     self.heard(turn, ReadPlan::Discard, result)?;
                 }
                 Step::Need(Request::Shutdown) => {
-                    let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
+                    let bound = self.bound(turn, now, straumr_time::Way::Read);
                     let bound = bound.map(|bound| Bound {
                         write: straumr_time::WritePolicy::FinalAttempt,
                         ..bound
@@ -455,9 +419,9 @@ impl<S: Read + Write> WebSocket<S> {
                     let result = calls.write.within_io(bound, || {
                         end_output(&mut self.stream, self.driver.handshake_done())
                     });
+                    let result = calls.interruptions.observe(result);
                     let result = resume_output(turn, crate::IoOperation::Shutdown, result)?;
-                    turn.cut = result.as_ref().is_err_and(|e| calls.write.resume(e));
-                    calls.early = turn.cut && self.too_early(&calls);
+                    turn.cut = result.as_ref().is_err_and(|e| calls.write.resume_paced(e));
                     turn.shutdown = Some(Poll::Ready(result));
                 }
                 Step::Need(Request::Wait(_)) => self.exchange(&mut calls, turn, now)?,
@@ -484,26 +448,9 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     /// Until when the next call of the stream may wait, for the timers of the connection.
-    fn bound(
-        &self,
-        calls: &mut Operations,
-        turn: &Attempts,
-        now: Duration,
-        way: straumr_time::Way,
-    ) -> Option<Bound> {
-        let early = std::mem::take(&mut calls.early);
-        calls.timer = None;
+    fn bound(&self, turn: &Attempts, now: Duration, way: straumr_time::Way) -> Option<Bound> {
         let limit = self.driver.limit(now, turn, way)?;
-        let timer = limit.at;
-        calls.timer = Some(timer);
-        let at = paced(
-            Duration::from_millis(timer.as_u64()),
-            now,
-            limit.write,
-            early,
-            // real-time: the stream may wake while the connection clock stands still.
-            std::thread::sleep,
-        );
+        let at = Duration::from_millis(limit.at.as_u64());
         Some(Bound {
             cutoff: straumr_time::Cutoff::from_engine(
                 Arc::clone(&self.clock),
@@ -514,14 +461,6 @@ impl<S: Read + Write> WebSocket<S> {
         })
     }
 
-    /// Whether the clock of the stream has gone faster than this one, which can even stand
-    /// still. The next wait has to take a little time then.
-    fn too_early(&self, calls: &Operations) -> bool {
-        calls
-            .timer
-            .is_some_and(|timer| Millis::from_duration(self.elapsed()) < timer)
-    }
-
     /// One write or flush, begun at `now`.
     fn put_out<T>(
         &mut self,
@@ -530,32 +469,29 @@ impl<S: Read + Write> WebSocket<S> {
         now: Duration,
         call: impl FnOnce(&mut S, &mut Connection) -> io::Result<T>,
     ) -> io::Result<T> {
-        let bound = self.bound(calls, turn, now, straumr_time::Way::Write);
+        let bound = self.bound(turn, now, straumr_time::Way::Write);
         (turn.begun, turn.cut) = (now, false);
         let result = calls
             .write
             .within_io(bound, || call(&mut self.stream, &mut self.driver.conn));
         if let Err(error) = &result {
-            turn.cut = calls.write.resume(error);
-            calls.early = turn.cut && self.too_early(calls);
+            turn.cut = calls.write.resume_paced(error);
         }
-        result
+        calls.interruptions.observe(result)
     }
 
     /// Tells the time of a timer from a timeout of the stream, and has the next read go on with that
     /// if this one was not over.
     fn unless_due(&self, calls: &mut Operations, read: ReadFeedback) -> ReadFeedback {
         if matches!(&read, ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted) {
-            calls.interruptions += 1;
-            if calls.interruptions == crate::tuning::TURN {
-                return ReadFeedback::Failed(straumr_time::deferred());
+            if let Err(error) = calls.interruptions.retry() {
+                return ReadFeedback::Failed(error);
             }
         } else {
-            calls.interruptions = 0;
+            calls.interruptions = straumr_time::Budget::default();
         }
         match read {
-            ReadFeedback::Timeout(error) if calls.read.resume(&error) => {
-                calls.early = self.too_early(calls);
+            ReadFeedback::Timeout(error) if calls.read.resume_paced(&error) => {
                 ReadFeedback::Due(error)
             }
             ReadFeedback::News(error) => {
@@ -622,7 +558,7 @@ impl<S: Read + Write> WebSocket<S> {
         let Some(no_room) = turn.stuck.take().or_else(|| turn.latest.take_timeout()) else {
             unreachable!("an exchange follows a write that timed out")
         };
-        let bound = self.bound(calls, turn, now, straumr_time::Way::Read);
+        let bound = self.bound(turn, now, straumr_time::Way::Read);
         let ended = calls
             .read
             .within(bound, || {
@@ -639,7 +575,7 @@ impl<S: Read + Write> WebSocket<S> {
             Exchanged::Failed(error) => ReadFeedback::Failed(error),
             Exchanged::Unable => {
                 turn.latest = crate::driver::LatestWrite::Timeout(no_room);
-                let bound = self.bound(calls, turn, now, straumr_time::Way::Read);
+                let bound = self.bound(turn, now, straumr_time::Way::Read);
                 let read = calls
                     .read
                     .within(bound, || self.take_in(turn, None))
@@ -669,6 +605,7 @@ impl<S: Read + Write> WebSocket<S> {
             return Next::Done(Ok(None));
         };
         let mut moved = false;
+        let mut interrupted = false;
         if !last {
             turn.begun = now;
             let flush = match offer {
@@ -689,7 +626,9 @@ impl<S: Read + Write> WebSocket<S> {
                 Ok(result) => result,
                 Err(error) => return Next::Done(Err(error)),
             };
-            moved = !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+            interrupted = matches!(&result, Err(e) if e.kind() == io::ErrorKind::Interrupted);
+            moved =
+                !interrupted && !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
             if moved {
                 let now = self.elapsed();
                 if flush {
@@ -717,6 +656,7 @@ impl<S: Read + Write> WebSocket<S> {
             return Next::Done(Ok(None));
         }
         match read {
+            ReadFeedback::Timeout(_) if interrupted => Next::Interrupted,
             ReadFeedback::Timeout(_) if moved => Next::Again,
             ReadFeedback::Timeout(_) => Next::Blocked,
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -1036,7 +976,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// no unflushed bytes. The earlier failure takes precedence.
     ///
     /// After an [`Interrupted`](io::ErrorKind::Interrupted) `end_output` is called again while
-    /// there is time. A [`WouldBlock`](io::ErrorKind::WouldBlock) of the stream's own timeout is
+    /// there is time and a turn of attempts remains. On deferral, call this again.
+    /// A [`WouldBlock`](io::ErrorKind::WouldBlock) of the stream's own timeout is
     /// returned, and the next call of this goes on, perhaps with another closure. So the stream has
     /// to know how far it got, and not the closure. Any other error is final. The close timeout can
     /// end no wait of a stream that does not take part, see [Timers](self#timers).
@@ -1244,7 +1185,7 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
     impl Read for Cuts {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             self.0 += 1;
-            assert!(self.0 <= crate::tuning::TURN);
+            assert!(self.0 <= straumr_time::Budget::LIMIT);
             Err(io::ErrorKind::Interrupted.into())
         }
     }
@@ -1260,5 +1201,89 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
     let error = ws.read().unwrap_err();
     assert_eq!(error.interruption(), Some(crate::Interruption::RetryRead));
     assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
-    assert_eq!(ws.get_ref().0, crate::tuning::TURN);
+    assert_eq!(ws.get_ref().0, straumr_time::Budget::LIMIT);
+}
+
+#[test]
+fn interrupted_output_yields_without_losing_the_frame() {
+    use straumr_time::Budget;
+    struct Cuts {
+        flush: bool,
+        calls: usize,
+        resume: bool,
+        sent: Vec<u8>,
+    }
+    impl Cuts {
+        fn cut(&mut self) -> io::Result<()> {
+            if self.resume {
+                return Ok(());
+            }
+            self.calls += 1;
+            assert!(self.calls <= Budget::LIMIT);
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+    impl Read for Cuts {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Cuts {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.flush {
+                self.cut()?;
+            }
+            self.sent.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush { self.cut() } else { Ok(()) }
+        }
+    }
+    for flush in [false, true] {
+        let stream = Cuts {
+            flush,
+            calls: 0,
+            resume: false,
+            sent: Vec::new(),
+        };
+        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+        let error = ws.send_text("x").unwrap_err();
+        assert_eq!(
+            error.interruption(),
+            Some(crate::Interruption::FlushAccepted)
+        );
+        assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
+        assert_eq!(ws.get_ref().calls, Budget::LIMIT);
+        assert_eq!(ws.get_ref().sent.len(), if flush { 3 } else { 0 });
+        ws.get_mut().calls = 0;
+        assert!(matches!(
+            ws.both_ways(&mut Attempts::blocking(), false),
+            Next::Interrupted
+        ));
+        ws.get_mut().resume = true;
+        ws.flush().unwrap();
+        assert_eq!(ws.get_ref().sent, [0x81, 1, b'x']);
+    }
+}
+
+#[test]
+fn interrupted_end_of_output_can_be_resumed() {
+    let close = [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8];
+    let stream = io::Cursor::new(Vec::new());
+    let mut ws = WebSocket::from_upgraded(stream, &close, Connection::server());
+    let mut calls = 0;
+    let error = ws
+        .shutdown_with(|_| {
+            calls += 1;
+            assert!(calls <= straumr_time::Budget::LIMIT);
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .unwrap_err();
+    assert_eq!(calls, straumr_time::Budget::LIMIT);
+    assert_eq!(
+        error.interruption(),
+        Some(crate::Interruption::ResumeTeardown)
+    );
+    ws.shutdown_with(|_| Ok(())).unwrap();
 }

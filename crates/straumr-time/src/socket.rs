@@ -2,7 +2,7 @@
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
     Deadline, SystemClock, TransportWaits, Until, Watch, Way, over,
-    sockets::{ATTEMPTS, PACE, READABLE, STEP, Stage, Vain, first, no_linger, wait, write_failed},
+    sockets::{PACE, READABLE, STEP, Stage, Vain, first, no_linger, wait, write_failed},
 };
 use rustix::event::PollFlags;
 #[cfg(unix)]
@@ -121,8 +121,9 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 /// the time that it was stopped may not count. A connection that the system has given
 /// up is [`ConnectionAborted`](ErrorKind::ConnectionAborted), see [`over`].
 ///
-/// If every attempt after the deadline or while suspended is interrupted,
-/// the call returns [`crate::deferred`]. Retry on a later turn.
+/// If a full turn of attempts in a row is interrupted, even before expiry,
+/// the call returns [`crate::deferred`]. Retry on a later turn. A wait that is interrupted
+/// goes on, however often that happens: signals at an interval end no call that is waiting.
 ///
 /// A write that found no room says so in a way that lets a stream above look for input
 /// all the same. Whoever puts a stream of their own in between and passes that error on
@@ -429,9 +430,7 @@ fn complete<T>(
     let not_now = || Err(ErrorKind::WouldBlock.into());
     // An error queue that nobody empties says for ever that the socket is ready.
     let mut vain = Vain::new(PACE);
-    // An attempt that was cut short says nothing, but not even signals without end may hold up
-    // the caller once its time is over.
-    let mut cuts = 0;
+    let mut cuts = crate::Budget::default();
     loop {
         let turn = crate::Opportunity::at(steps.now(), end, bar, may_wait);
         if turn == crate::Opportunity::Barred {
@@ -439,15 +438,11 @@ fn complete<T>(
         }
         match steps.attempt() {
             Err(error) if error.kind() == ErrorKind::Interrupted => {
-                if turn == crate::Opportunity::AttemptOnly {
-                    cuts += 1;
-                    if cuts == ATTEMPTS {
-                        return Err(crate::deferred());
-                    }
-                }
+                cuts.retry()?;
                 continue;
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            // It has said something, so the row of interruptions is over.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => cuts = crate::Budget::default(),
             result => return result.map_err(over),
         }
         if turn == crate::Opportunity::AttemptOnly {
@@ -468,6 +463,8 @@ fn complete<T>(
         }
         let ready = match steps.wait(left) {
             Ok(ready) => ready,
+            // It has waited all the same, and `end` stays where it is. A profiler or a timer with
+            // a handler does this many times a second for as long as nothing comes.
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(crate::sockets::poll_failure(error)),
         };

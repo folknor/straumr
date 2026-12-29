@@ -152,10 +152,9 @@ impl Cache {
                 ..judged
             }
         };
-        let judged = entry
-            .join(runner, time, load)
-            .await
-            .map_err(|error| source.failure(Cause::Evaluate(ScriptFailure::WorkerStart(error))))?;
+        let judged = entry.join(runner, time, load).await.map_err(|error| {
+            error.into_error(|e| source.failure(Cause::Evaluate(ScriptFailure::WorkerStart(e))))
+        })?;
         match &judged.loaded {
             Loaded::Script(script) => script
                 .find_on(target, runner, time)

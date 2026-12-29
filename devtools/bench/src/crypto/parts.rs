@@ -26,8 +26,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let message_bytes = args.u64("message")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    let messages = whole_units(bytes, message_bytes, "--bytes")?;
-    let len = to_usize("message", message_bytes)?;
+    let messages = whole_units(args, bytes, message_bytes, "--bytes")?;
+    let len = to_usize(args, "message", message_bytes)?;
     let mut phases = Phases::start(markers);
     let nonce = |i: u64| {
         let mut nonce = [0; 12];

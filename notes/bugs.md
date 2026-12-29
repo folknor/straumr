@@ -111,35 +111,6 @@ handshakes, and `scheme.rs` notes that wolfSSL signs that way. The signing side 
 groups that offers `ecdsa` with SHA-256 only is refused with `NothingInCommon`, although both
 policies permit the signature. It is an interoperability gap, not a security one. `sign::<D>` exists already.
 
-## BUG-010 - Large CRLs can be read, but not issued or loaded into a store from bytes
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`x509/limits.rs` has `ParseBudget::STANDARD` (16 MiB, 262,144 records) and `ParseBudget::LARGE_CRL` (256 MiB,
-4,194,304 records). `LARGE_CRL` is used nowhere else in the workspace.
-
-- **Issuing.** `PreparedCrl::finish` (`x509/crl/build.rs`) reads its own output back with
-  `CertificateRevocationList::from_der`, which is `STANDARD`. A `CrlBuilder` with more than 262,144 entries passes
-  `revoke` and `prepare`, is signed, and only then fails with `Error::DocumentLimit`. With an HSM the signature has
-  been spent, and the CRL number with it. There is no `finish_with_budget`.
-- **Loading.** `CrlStore::refresh` (`tls/pki/crls.rs`) takes `CrlLimits { lists, bytes }` from the caller and then
-  also calls `from_der`. A caller who allows 100 MiB is refused at 16 MiB by a limit that the signature does not
-  mention. `add_der`, `add_pem` and `add_all_pem` have the same ceiling. Only `from_der_with_budget` followed by
-  `add` gets round it, and `refresh` has no such way.
-
-Fix: a document of our own making is re-read without a budget (or the budget is checked in `prepare`), and
-`CrlLimits` carries a `ParseBudget`.
-
-## BUG-013 - The CRL builder writes no `authorityKeyIdentifier`, and offers no way to add one
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-RFC 5280 section 5.2.1 requires it in every CRL of a conforming issuer. `encode_tbs_cert_list` writes `cRLNumber`
-and nothing else, and `CrlBuilder` has no extension argument. Likewise the default certificate profile
-(`default_extensions` in `x509/cert/build.rs`) writes `basicConstraints` and the SAN only: a CA issued through
-`issue_general` has no `keyUsage`, SKI or AKI, which the RFC asks of conforming CAs. The `Issuer` type of STR-060
-would have the data to do this by default.
-
 ## BUG-014 - Too many extensions is reported by a variant that the documentation does not name
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -173,203 +144,6 @@ OCSP differences of 1.6 of the `tls-x509` report disappear. The wire enum stays 
 
 **`parse_sct_list` says it handles SCTs "in an OCSP response"**, but `OcspSingleResponse` does not surface
 `singleExtensions`, so a caller cannot get at them.
-
-## BUG-022 - "Not yet valid" is told as `Expired`
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-`CertificateReason::diagnostic` maps `Expired`, `NotYetValid` and `OutsideValidity` to
-`CertificateRejection::Expired`, which has no other variant. A wrong clock on the client is the common cause of
-`NotYetValid`, and the event sends the operator to the server's certificate. `UnsupportedCritical` loses its OID and
-`RejectedIssuer` its nested reason in the same way.
-
-## BUG-023 - Which CRLs may enter a store depends on the method that adds them
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-- Through `add_der` or `add_all_pem` a list without a number is accepted without a word. It can never count
-  (`check_revocation` skips it), but it *names its issuer*, so from then on every certificate of that issuer is
-  `RevocationUndetermined`. `refresh` refuses the same list up front. An operator should learn it when adding the
-  list, not from failed handshakes.
-- A numberless list that is signed and current and names the certificate is passed over, and if another usable list
-  of the issuer does not name it, the certificate is accepted. For undated lists the opposite was chosen, with the
-  argument that refusing them "would forget what they do revoke". The test `a_crl_counts_by_its_number` shows that
-  the case of a single list is deliberate. The one with a second, usable list deserves the same thought. If
-  admission requires a number (this entry), the question disappears.
-
-`CrlStore::refresh` requires `check_admission` (a readable algorithm and a number). `add_der`, `add_pem`,
-`add_all_pem` and `add` do not. `StapledCrl::from_der` says that it is "what admits a staple", but its other caller,
-`ServerIdentity::stapled_crl`, adds `check_admission` and `is_dated` on top.
-
-So the answers disagree today. See this entry for the effect. *Owner:* an `AdmittedList` type that is the only thing a
-`CrlStore` holds, made by one function that states what is required. The undated case is then a property of the
-value and not a second check.
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `check_admission`: algorithm readable, number present.
-- `check_revocation` in `tls/pki/revocation.rs`: admission by key and policy, number, dates, signature, and that without
-  `nextUpdate` it only revokes.
-- `ServerIdentity::stapled_crl`: `check_admission` and `is_dated`.
-- `StapledCrl::from_der` when a client judges: readable only.
-- `CrlStore::add_der`, `add_pem`, `add`: readable only. `CrlStore::refresh`: `check_admission` as well.
-
-So `add_der` takes a list without a number that `refresh` refuses. In the store it requests coverage and can never
-satisfy it, so unless another list of that issuer is usable, all its certificates fail. That is closed, but the operator learns it from failing
-handshakes and not from the call that caused it. The documentation of `add` does not mention it. With `AdmissibleCrl` as
-what a store holds, the difference is gone. The stapled one from a peer needs the lenient reader, which can stay.
-
-**`CertificateRevocationList::check_admission`.** `Listed::number` is a `Result<Option<CrlNumber>, Error>`, and
-whether a list can count is asked by `check_admission`, `required_number`, `StapledCrl::check_admission` and
-`StapledCrl::is_dated`. An `AdmissibleCrl` with a `CrlNumber` and a readable algorithm, plus
-`Expiry::{Until(Time), RevokesOnly}` for `nextUpdate`, turns the questions into construction. See this entry.
-
-## BUG-024 - `SystemTrust::skipped` gives a sample and does not say so
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-`SystemTrust::skipped()` returns `report.skipped`, which is only a sample of at most 64, and the total count is
-dropped with the report. The accessor does not say so.
-
-## BUG-025 - A root whose limits were lifted is reported by one method alone
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-`RootCertStore::add_all_pem` lifts Mozilla's limits from a root that a bundle has added before. That is
-documented and reported (`relaxed`), but only here: `add_der` and `add_pem` discard the `Admission`.
-
-## BUG-030 - Broken invariants are reported as the caller's or the peer's fault
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Error::InappropriateState` means API misuse, and `Error::diagnostic` maps it to `TlsFailure::Misuse`. It is also what the engines return when their own invariants fail. For example:
-
-- `on_finished` in `conn/client.rs`, for a missing `PreparedSigner`
-- `Ephemerals::choose` and three places in `on_server_hello_done` (`conn/client12.rs`)
-- `Advertisement::retry` (`conn/hello.rs`), for a hello without `key_share`
-- `Shares::new` and `ClientExchange::new` (`crypto/kex/tls13.rs`)
-- `Engine::step`, for a complete handshake without a suite
-- many transitions in `conn/record13.rs` and `conn/record12.rs`
-
-An operator then reads "misuse" for an engine bug.
-
-`InternalFault` exists for this, but `Error::alert` in `error.rs` gives its cases alerts that blame the peer: `KeyExchangeCurve`, `SchemeWithoutVerifier` and `MissingTrafficSecrets` say `illegal_parameter`, `RecordSeal` and `RecordLength` say `record_overflow`, and `MissingRecordSizeLimit` says `unsupported_extension`. All of them are `internal_error`.
-
-STR-081, STR-090 and CON-051 make most of these states impossible. The rest should be `InternalFault`, and `InappropriateState` should be left to calls that a user makes.
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-Three tables answer "whose fault is this":
-
-- `Error::alert` and `TlsLimit::alert` (`error.rs`)
-- `TlsFailure::class`, `TlsFailure::level` and `TlsFailureLimit::class` in
-  `straumr-diagnostics/src/tls.rs`
-- `Session::signing` (`connection/session.rs`), which sends `internal_error` for every failure of a
-  signing step and does not ask the error
-
-They disagree today:
-
-- `InternalFault` is `Internal`/`Local` to the diagnostics ("a bug in straumr"), while `Error::alert`
-  tells the peer `illegal_parameter` for `MissingTrafficSecrets`, `KeyExchangeCurve` and
-  `SchemeWithoutVerifier`, `unexpected_message` for `MissingApplicationEpoch`, `unsupported_extension`
-  for `MissingRecordSizeLimit`, `record_overflow` for `RecordLength` and `RecordSeal`, and
-  `handshake_failure` for the rest. Those alerts blame the peer for our bug. `internal_error` is the
-  alert for all of them. The test `local_failures_keep_their_alerts` pins the present table, so it was
-  carried along, not chosen for each case.
-- The local signer pair in STR-094: `handshake_failure` or `internal_error` for one failure.
-
-The owner of class and alert should be the failure type in the TLS crate, with one table.
-
-**Internal faults are reported to the peer as its own.** See this entry.
-
-## BUG-031 - The same mistake in the choice of suite has two alerts
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-A server that selects a suite of the other version gets:
-
-- TLS 1.3 chosen with a 1.2 suite: `ProtocolFault::SuiteOfTls12`, `handshake_failure`
-- TLS 1.2 chosen with a 1.3 suite: `ProtocolFault::UnofferedSuite12`, `illegal_parameter`
-
-A spanning client offered both suites in one list, so the two cases mirror each other. I see no reason in the code for the difference. `illegal_parameter` fits both.
-
-## BUG-032 - A TLS 1.3 client ignores `signature_algorithms_cert` for its own chain
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`parse_certificate_request_13` parses `signature_algorithms_cert` and drops it. The TLS 1.2 client holds its chain to the server's list (`EngineIdentity::chain_is_listed`), and the 1.3 client sends whatever chain it has. A test comment in `tests/refusals.rs` says that this is on purpose ("leaves it to the server"). My recollection of RFC 8446 §4.4.2.3 is that a client's certificates must be signed with an acceptable algorithm. Check the text, then either enforce it or say in the parser why not.
-
-## BUG-033 - A TLS 1.2 ServerHello that echoes `supported_groups` is refused
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`on_server_hello` in `conn/client12.rs` refuses any extension outside its list as `NotOfTls12`, `supported_groups` included. From memory, some deployed servers echo that one in TLS 1.2 and other stacks tolerate it. I have no evidence from this repository. Worth an interop probe.
-
-## BUG-035 - Trust settings that the chosen kind of trust cannot use are refused, or ignored without a word
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Common` (`config.rs`) holds `crls`, `verification_time` and `certificate_verifier` for both roles and
-every kind of trust. Which of them mean anything depends on a value held elsewhere, so it is checked
-afterwards:
-
-- `PlatformConflict::{AdditionalVerifier, Crls, VerificationTime}` refuses them beside a platform
-  verifier.
-- `ConfigError::ClientAuthRequired` refuses verifier and CRLs on a server that asks for no
-  certificates. `without_client_auth` has to clear two fields of another struct to stay valid.
-- **`ServerAuth::Dangerous` is not asked at all.** `ClientSettings::check_trust` returns `Ok` for
-  everything but `Platform` once the private profile is dealt with. CRLs configured beside
-  `Trust::dangerously_accept_invalid_certificates` are never read: `server_verdict` takes the
-  `leaf_key` path. The same question, "is this setting inert under this trust", gets an error for one
-  kind of trust and silence for the other. The documentation of the dangerous constructor does say that
-  revocation is not checked, but a caller who sets both gets no sign of it.
-
-Proposal: `Trust::Builtin { roots, names, crls, time, extra }`, `Trust::Platform { verifier, names }`,
-`Trust::Unchecked { extra }`, and `ClientAuth { roots, demand, limit, crls, time, extra }`. The three
-conflicts, `ClientAuthRequired` and the special case in `without_client_auth` cannot be expressed then.
-`ServerAuth` and `VerificationPlan` already have almost this shape and become one type.
-
-`clock` and `verification_time: Option<Time>` are also one axis, "what time certificates are judged
-at". `ServerConfig::clock` says it returns "the clock that the certificates of clients are checked by",
-which is not true if a time is pinned. An `enum JudgedAt { Clock(Arc<dyn WallClock>), Pinned(Time) }`
-says it. The acceptor's certificate aging wants the wall clock and should ask for that by name.
-
-**CRLs beside unchecked trust are ignored without a word.** See this entry.
-
-`ServerConfig::builder`'s documentation says "asks for no client certificates", while the settings
-that need them can still be set and are refused at `build` (this entry).
-
-## BUG-036 - A key log whose writer panics stops for good without an event, and says "failed" in optional fields
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`KeyLogStatus` and `Event::TlsKeyLogFailed` describe one outcome as `write: Option<ErrorKind>`, `flush:
-Option<ErrorKind>` and `exhausted: bool`, with impossible combinations. `KeyLogStatus::stopped` does
-not say why: allowance spent, or the writer panicked. In the second case `Batch::drop` stops the sink
-and **no event is reported**, so a key log that stops for good after a panic is only visible to who
-polls `status()`. Use `enum KeyLogEnd { Exhausted, Unwound }` and an outcome for write and flush, and
-report both ends. The `sink: usize` number deserves a newtype like the other ids in
-`straumr-diagnostics`. On systems other than Unix and Windows, `open_private` fails with prose in place
-of a `KeyLogRefusal`.
-
-**A key log whose writer panics stops for good without an event.** See this entry.
-
-## BUG-037 - A key log is reported again for each variant of a configuration
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`with_alpn` on the server exists, in part, so that "a key log is not reported again". The client has no
-such path. `TlsConnector::new` rebuilds the configuration to set ALPN and reports `TlsKeyLogEnabled` a
-second time. `TlsPolicy::config` in straumr-http rebuilds a factory's configuration on every connection
-if any override is set, so each connection reports it twice: once in the factory and once in the
-rebuild. The question is "is this a new configuration or a variant", and only the server answers it.
-With ALPN and name out of the compiled part (STR-095, STR-100) a variant needs no `build`.
-
-The same rebuild has a cost: for its own sources `TlsPolicy::config` calls `build` on every dial and so
-compiles policy, offer and engines each time, though only name and ALPN differ.
-
-**`TlsKeyLogEnabled` is repeated** by `TlsConnector::new` and, on every connection, by a
-straumr-http factory with overrides. See this entry.
 
 ## BUG-038 - May HTTP/2 run over TLS 1.2? Client, server and documentation disagree
 
@@ -436,20 +210,6 @@ and `inbuf`, in which records are decrypted in place, are dropped the same way. 
 `conn/records.rs` or the drivers. If application data counts as secret, this is a gap: it can hold
 passwords and tokens. If it is deliberately outside the promise, the code should say so there.
 
-## BUG-045 - A quote in `Connection` hides the elements behind it
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`list_elements` respects quoted strings, for every field. `Connection` holds only tokens, so a quote there is malformed.
-The effect: `Connection: "a, close` has one element, and `close` is not seen. The reference parser has the same rule and
-`prop_reference.rs` asserts it (two requests on that connection). For `HopByHop::new` it means that
-`Connection: "x, X-Secret` names one odd field, and `X-Secret` is forwarded. A neighbour that splits at every comma closes
-the connection, or strips the field.
-
-The choice errs towards the permissive side in both cases. For `Connection` I would split at every comma, or treat a
-member that is no token as `close`. `straumr-ws` already fails closed. This is a question of its own ("list grammar per
-field") that nobody owns.
-
 ## BUG-046 - Whether a field is sensitive cannot be said on HTTP/1.1
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -459,16 +219,6 @@ field") that nobody owns.
 `Request::check_field` calls `trace_credential(name, false)`. The same request with a sensitive `x-ref` is refused as a
 `TRACE` by the h2 engine and sent by the h1 engine. In the family `straumr-http/src/client/policy.rs` asks first, with
 the mark, so nothing leaks there. Direct users of the core get two answers.
-
-## BUG-047 - The HTTP/1.1 client does not tell its buffer that a body is coming
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-**Only the server tells the buffer that a body is coming.** `Buffer`'s module comment says that a parser waiting for body
-bytes calls `await_body`, to get a window worth a read. `ServerConn::poll_body` does. `ClientConn::poll_body` calls
-`need_input`, which is `await_input`, so a driver of `ClientConn::read_buf` stays at the smallest buffer for a large
-download. `straumr-http` uses `feed`, which grows the buffer, so the family does not notice. `Decoder::receive` is shared
-by both and is the place to say it.
 
 ## BUG-048 - An idle HTTP/1.1 client connection keeps its grown input buffer
 
@@ -526,14 +276,6 @@ tests and a fuzz target. Neither the client session nor the server driver reads 
 timeout optional, so this is not a violation, but the API reads as if somebody did it. Decide: enforce
 it in the drivers, or say in the engine that nobody does.
 
-## BUG-055 - An HTTP/2 204 with `content-length` is taken, a 1xx with one is malformed
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-**A 204 with `content-length` is taken, a 1xx with one is malformed.** `check_response` in
-`conn/fields.rs` refuses only the informational case. RFC 9110 section 8.6 forbids both alike.
-HTTP/1.1 tolerates both, and says why in `parse/interpret.rs`. If HTTP/2 is to be strict, 204 belongs in.
-
 ## BUG-057 - The server drops `:scheme` and compares it with nothing
 
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
@@ -549,13 +291,6 @@ application cannot see it: `http` over TLS is served silently. See STR-118.
 **The adaptive ping's ACK proves nothing.** It shows that the peer has read everything ahead of it, but
 only `Probes::confirm` raises `acknowledged`, and the `BDP_PING` path does not go through it. A server
 can then send an extra ping to learn what it had been told.
-
-## BUG-060 - `finish_trailers` has a dead parameter
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-**`finish_trailers` has a dead parameter.** `received: u64` is `0` at both production call sites. Only a
-test passes something else.
 
 ## BUG-062 - The body pipeline carries typed errors through `io::Error`, and our refusal is blamed on the application
 
@@ -593,103 +328,6 @@ only at the public edge (`impl AsyncRead for Response`) and around the one codec
 (`async_compression` for Brotli). `Input`, `Failure::Input`, `from_body` and most of `recover`
 go away.
 
-## BUG-064 - Nobody checks that the transport of a connector fits the origin and the route that was asked for
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`transport/stream.rs` has the right private type: `Security::{Hop(Hop), Origin(Option<HandshakeInfo>)}`. `Transport::into_parts` splits it into three loosely related public fields: `tls_peer: Option<TlsPeer>`, `origin_handshake: Option<HandshakeInfo>`, `plain: bool`. `session::spawn` then rebuilds a fourth, `opaque = !plain && tls_peer.is_none()`, and `Session::input_ended` tests `opaque || tls_peer.is_some()`, which is just `!plain` again.
-
-Two consequences:
-
-- **Unchecked contract.** `Target::connect` (`transport.rs`) is the one place every connection passes, and it only reports the handshake. Nothing in it, in `DialTicket::connected`, `session::spawn`, `H1Engine::begin_prepared` or `straumr-ws`'s `Dialer::establish` compares `target.origin.scheme()` with the security of what came back. For an `https` origin, `Hop::Plain` and `Hop::ProxyTls` are both wrong: neither authenticates the origin. The only visible trace is `Response::handshake == None`. Connectors are the application's own trusted code, so this is a missing guard and not an attack by a peer. But it is the one place where a wrapper's slip silently turns `https` into clear text.
-- **Route rules are checked by whoever remembers.** `RouteRequirement::Tunnel` is honoured in `straumr-proxy/src/forward.rs` (`Mode::for_request`). `Target::connect` does not enforce it. `straumr-ws/src/dial.rs` checks the route itself after the fact. The HTTP client finds "forwarding route for an `https` origin" only in `H1Engine::begin_prepared`, once the connection is already pooled. All of them end in `InvalidRequest::Route`.
-
-Proposal: keep `Security` whole and public, for example `Plain | ProxyTls | OriginTls(Option<HandshakeInfo>) | Opaque`. Have `Target::connect` return a transport already checked against the target: the security suits the scheme, forwarding only where the requirement and scheme allow it, and the protocol allowed by the caller (WebSocket needs HTTP/1.1). `Opaque` stays the explicit way for a connector to say "I do my own TLS". The check in `H1Engine` and the one in `straumr-ws` then go.
-
-Of the test and fuzz connectors that I searched, I found none that gives a plain stream to an `https` origin. I did not check every one.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-Only `Dialer::establish` checks, by matching `TransportRoute::Origin(Protocol::Http1)`. `Target::connect` is where the caller's requirement and the connector's answer meet, and it does not compare them. Check there, and return a type without a forwarding variant when a tunnel was asked for.
-
-## BUG-065 - Is an end of input on an idle connection a clean close? (they disagree)
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-- `H1Engine::feed` with `idle` and no bytes returns `Ok(0)`. `Session::ended` then drains with `Retirement::PeerClosed` and the connection ends as `Retired`.
-- `H2Engine::feed` with no bytes always returns `Err(Truncated)`, whatever `idle` says (it ignores the argument). An idle HTTP/2 connection that a server closes without `GOAWAY` ends as `Failed { Truncated }`.
-
-So `PeerClosed` can never be reported for HTTP/2, and an ordinary idle close looks like a cut-off message in the diagnostics. The session knows that nothing is active, so it should decide this itself and ask the engine only about a message under way.
-
-## BUG-066 - Documentation of `DialContext` names a parameter that does not exist
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-**Stale parameter names in public documentation.** `DialContext::dial` and `DialContext::resolve` describe what "`waits`" hears. The parameter is called `observer`.
-
-## BUG-068 - The recovery of a handler wait can be told before its failure
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`EventSink::sampling` and `EventSink::handler_recovered` (`events.rs`) keep the streak in
-`Counts::sampling`, an `AtomicBool`, and emit after the swap:
-
-- Handler thread A: `sampling.swap(true)` returns false. It has not emitted yet.
-- Handler thread B, whose wait went well, drops its `Borrowed` bell: `sampling.swap(false)` returns
-  true, and it emits `HandlerRecovered`.
-- A emits `HandlerSampling`.
-
-The last word is then "sampling", for good if nothing else fails, while the state says recovered.
-Every blocked handler of a server shares this flag, so two threads there are the normal case.
-
-`Failing` (same file) says in its doc comment that "the end is never told before the beginning"
-because only the maker of the attempts has it. `Threads::start` has several makers and does it
-properly: the streak is behind `RefusingLock`, and `WeakSink::defer` sends to the local channel under
-that lock and runs the diagnostics afterwards. `sampling` uses neither. The unit test in
-`blocking/rest.rs` is single-threaded and cannot show it.
-
-`web/park.rs` has the same shape for `PollRegistrationFailed`: the streak changes under the table
-lock, both the failure and the `Recovered` are emitted after `drop(table)`, and `park` runs on many
-threads.
-
-Fix with the owner in this entry.
-
-| Site | State | Serialised? |
-|---|---|---|
-| `Door::accepted`, `Starter::accept` | `Failing`, one owner | yes, by ownership |
-| `Threads::start` | `Failing` in `RefusingLock`, `WeakSink::defer` | yes |
-| `EventSink::{sampling, handler_recovered}` | `AtomicBool` in `Counts` | no, see this entry |
-| `web/park.rs` registration | `Failing` in the table, emitted after unlock | no |
-
-They also disagree in vocabulary: four streaks end in `Recovered { from: Streak }`, and the handler
-streak has a `HandlerRecovered` of its own without `since_first_failure`.
-
-Owner: a `Streak` cell in `events.rs` that has the state, the lock and the deferred report, with
-`failed(event)` and `succeeded()`. Single-owner users pay an uncontended lock on a path that is rare.
-`HandlerSampling` becomes `Streak::HandlerWait`, and `HandlerRecovered` goes.
-
-## BUG-069 - A server that never starts leaves its stop unmarked on some paths
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Listen::ready_with` (`blocking/listener.rs`) calls `self.events.stop.shutdown()` when preparing the
-listeners or opening the bell fails, so whoever holds a token hears that there is no server. These
-paths return an error, or simply end, without it:
-
-- `web::blocking::Server::serve`: `Poller::start(..)?` comes after `.ready()?` has succeeded. The
-  `Ready` is dropped, and neither `Ready` nor `Listen` has a `Drop`.
-- `web::blocking::Server::serve`: `self.validate()?` at the top.
-- `blocking::Server::serve`: `validate_for(Mode::SimpleListener)?`.
-- Any `Server` that is dropped without being served.
-
-`StopSource` sits in the `Hall`, which a `ShutdownHandle` keeps alive. So a thread or task that waits
-on `handle.token().stopped()` waits for ever as long as somebody holds a handle. If all handles are
-gone the end is `Abandoned`, and `Stopped` stays pending then as well.
-
-The question "a server that will not serve has stopped" should have one owner: a guard made with the
-`Events` or `Hall`, which marks the stop when dropped before a `Term` takes over. `Term` already does
-the equivalent for everything after `Listening`.
-
 ## BUG-070 - One peer's accept error pauses the listener
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -715,17 +353,6 @@ listener failed, the caller gets the `ListenerError` and loses the `DrainReport`
 though the drain did take place. The channel has `Drained`, but it is best effort. The stub hit the
 same problem and has its own answer, `stub::Finished { listener, verification }`. Serving should
 return one outcome that holds both: how the listening ended and how the drain ended.
-
-## BUG-072 - Two clock samples decide what a malformed body is
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Exchange::poll` says "What is malformed is that however late it is found", and there is a test for
-heads. `Driver::collect` (`blocking.rs`) does the opposite for bodies: after `pump.poll(conn, now)` it
-samples the clock again, and if the total has passed it returns `Timeout(Total)` before it looks at
-the `Err` of the step. The upload loops in `web/drive.rs` and `web/blocking.rs` keep the parse error.
-The window is small, between two samples, but the same bytes give 408 on one driver and 400 on the
-others. Matching on `step` first and testing the time only for `Data` and `End` fixes it.
 
 ## BUG-073 - Stale or misleading text in the server's core
 
@@ -859,62 +486,6 @@ thread there, and `Borrowed` never blocks a poll. What is left is a synchronous 
 cannot interrupt either. I would move `request_timeout` to `app.rs` and see whether the blocking
 server can allow it. Not tried.
 
-## BUG-084 - Credentials are plain strings: compared in variable time in our examples, and not wiped
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`headers::bearer` returns `&str`, and `Basic` has `pub user: String` and `pub password: String` with a
-derived `PartialEq`. Consequences:
-
-- The examples in `routes.rs` (two), `reply.rs` and `sync.rs` check
-  `headers::bearer(..) != Ok(Some(key))`, or match on `Some("secret")`. That is a variable-time comparison
-  of a secret, and applications will copy it.
-- `basic()` decodes into a `Vec`, moves that into a `String` and copies out two more. None is wiped. The
-  comment notes that the head keeps the login in Base64, but that is no reason to leave three more copies.
-  `straumr_base::wipe::string` exists, and `straumr-proxy` keeps the same data in `Zeroizing`
-  (`crates/straumr-proxy/src/auth/credentials.rs`). So **the client side wipes a password that the server
-  side does not**.
-
-Proposal: `Bearer<'a>` and `Basic` with private contents, an opaque `Debug`, no `PartialEq`, and
-`matches(&self, expected: &[u8]) -> bool` in constant time. An explicit `expose()` serves lookups.
-Constant-time equality is in `straumr-crypto`, which this crate has only with `tls` or `files`. Either move
-the plain byte comparison to `straumr-base`, or make the dependency unconditional for `web`.
-
-Related: `FieldError` has no conversion into `Reply`, so each application decides what a malformed or
-repeated `Authorization` means. Our examples already differ. `reply.rs` answers 401, while the examples in
-`values.rs` and `extract.rs` use `.ok().flatten()`, and the latter goes on with the user `"nobody"`. An
-`authorization` outcome with the variants `Absent`, `Refused(FieldError)` and `Given(..)` would make that
-visible.
-
-The bearer examples compare secrets with `!=`, and two of them turn a malformed or repeated `Authorization` into "no credentials".
-
-## BUG-086 - Weak tags rule out compression
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`compress_for` leaves any reply with an `etag` alone, because the tag describes the bytes. That holds for a
-strong tag. A weak one says that two representations are equivalent, and nothing here ever accepts a weak tag
-for a range or `If-Match`. A JSON API that adds weak tags to save traffic therefore loses compression. Ask
-`EntityTag` for its strength. (`last-modified` deserves the same thought: `conditional::plan` never accepts
-a date in `If-Range`, though other servers and caches do.)
-
-Any reply with a weak `etag` is excluded from compression.
-
-## BUG-088 - `FileError::tail_bytes` is shown and is private
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`FileError::tail_bytes` is shown by `Debug` and `Display` but is private, while its siblings are public.
-
-## BUG-089 - An idle encoder keeps the last reply, and its comment says otherwise
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`EncoderPool` reuses `Deflater`s without clearing `buf` and `lits`, so up to about 160 KiB of the last reply
-stays in memory for as long as the encoder is idle. Nothing can read it out through the encoder (`valid`
-bounds every match), but the comment on `Idle` says that the next start removes what is left, and `reset`
-clears only the hash table. Correct the comment, or wipe if replies count as secrets.
-
 ## BUG-090 - Which HTTP status answers a bad opening? Already disagrees
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -1002,41 +573,6 @@ Input at 1.9 ms with an idle timeout of 10 ms is judged idle at 11.0 ms, after 9
 **A violation in the first byte is not always reported at once.** `FrameHeader::decode` refuses a reserved opcode from two bytes, but `CheckedHeader` can judge the reserved bits and the masking direction only once the whole header is there, up to 14 bytes. The message timeout bounds it.
 `Connection`'s documentation promises immediacy only for UTF-8, so this is a matter of consistency.
 
-## BUG-098 - A deferral during a blocking opening is taken for a dead stream
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`straumr_time::deferred()` ("all attempts were interrupted, resume later") has kind `Other`. The pump of an open connection knows it: `heard` and `resume_output` in `blocking.rs` test `is_deferred`. The opening does not:
-
-- `By::call` (`blocking/handshake.rs`) passes it through unchanged.
-- `receive` (`driver/opening.rs`) turns it into `Cut::Failed`.
-- In `drive_client`, a deferred *write* fails the `is_timeout` guard and so counts as a **lost** output. The client then spends up to `LAST_ANSWER_TIME` looking for the server's explanation.
-
-`TimedSocket` produces a deferral after 64 interruptions of the final look, which is made *after* the deadline (`socket.rs`, `complete`). So under a signal storm an expired `accept_until` or `connect_until` can return an `Error::Io` of kind `Other`, for which `is_timeout()` is false and `interruption()` is `None`. The documentation promises a timeout. `accept_by` and `by` do not correct this, because both return the error before they reach `in_time()`.
-
-## BUG-099 - How many interrupted attempts are made before control goes back, and where there is no limit
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`Operations::interruptions` in `blocking.rs` counts reads only. For a write or flush, `Driver::write_error` treats `Interrupted` as `no_room` and returns, and `pump_to_the_end` asks again at once. With no write timeout and no close deadline running, a stream that always says `Interrupted` holds the thread at full CPU. `send` and `receive` in `driver/opening.rs` do the same when `allowance()` is `None`, which is the blocking case, until the deadline, or for ever with `Deadline::NEVER` in `connect_over`.
-
-`both_ways` has a variant. It computes `moved` as "not `WouldBlock`", so an interrupted write counts as progress and yields `Next::Again`. That resets both safeguards of `exchange` (`interruptions = 0`, `vain.moved()`). `Next::Interrupted` exists for exactly this case.
-
-`TimedSocket` and `TlsStream` retry interruptions themselves, so this needs a caller's own stream. The same input is bounded for reads, for Tokio and for the dialled stream. See this entry.
-
-| Site | Limit |
-|---|---|
-| Blocking reads, `unless_due` | `tuning::TURN` |
-| Blocking writes, flushes, end of output | none (this entry) |
-| Blocking opening | none until the deadline (this entry) |
-| Tokio, `Turn::spend` | `TURN`, all operations |
-| Polled opening, `permit` | `TURN` |
-| Dialled blocking stream, `attempt` | `TURN` |
-| Same stream, `wait` | none until the deadline |
-| `TimedSocket`, `at_once`, `exchange` | `straumr_time::tuning::ATTEMPTS` |
-
-Both constants are 64 and nothing ties them. Owner: a `Budget` in `straumr-time` that yields `deferred()` for a blocking caller and `come_again` for a polled one.
-
 ## BUG-100 - Foreign code needs isolation that callers have to remember
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
@@ -1080,67 +616,11 @@ opaque "ambient" slot with `take` and `restore`, and have `discard`, `let_go`, `
 `waker_of` and `Contained::drop` go through one `foreign`. Then there is no way to run foreign code
 without isolation, and `straumr_time::{foreign, repoll, discard_foreign}` disappear.
 
-## BUG-101 - An impossible byte count is reported in several ways
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`straumr_base::Transfer::check` returns a typed `BadCount` that converts to `InvalidInput` with the payload.
-
-| Site | Result |
-|---|---|
-| `Driver::wrote`, `take_in`, the discard read | `InvalidInput` with `BadCount` |
-| `receive` and `send` in `driver/opening.rs` | bare `InvalidData`, `BadCount` thrown away |
-| `checked_count` in `dial.rs` (guard and both dialled streams) | bare `InvalidData`, `BadCount` thrown away |
-
-Delete `checked_count` and the two `map_err`s and use `Transfer::count`. Also check once: a dialled stream is checked at the adapter and again by the driver, with different answers. If `InvalidData` is the better kind, change it in `BadCount`.
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-**Counts.** `Transfer::check` guards every count from a transport, which is good. Its error kind is
-`InvalidInput`, and it reaches the caller as something the transport said, by way of `Failure::terminal`. A
-transport that breaks its contract is a fault of its own kind.
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-**Impossible byte counts.** `straumr_base::Transfer::count` gives `InvalidInput`. `straumr-ws/src/dial.rs::checked_count` uses the same `Transfer` and gives `InvalidData`.
-
-## BUG-102 - A bound that is over by the stream's clock alone is asked again without a pause
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-A bound can elapse on the stream's clock before it has on the driver's. The pump handles that with `too_early`, `Operations::early` and `paced`. `By::call` loops on the same condition (`Cut::BoundElapsed`) with no pause, so a stream whose clock runs ahead makes it spin until the system clock catches up. Low severity with real clocks. See this entry.
-
-Answered by `too_early`, `early` and `paced` in the pump, ignored in `By::call` (this entry), and treated as a generic readiness lie by `Vain`. `Operation` holds the `Bound`, which holds the `Cutoff` with the driver's clock. It can see this itself, pace, and go on. Then `Operations::timer`, `Operations::early`, `paced`, its unit test and the loop in `By::call` all disappear.
-
 ## BUG-104 - `flush` means something else on each WebSocket driver
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
 `blocking::WebSocket::flush` always flushes the stream (`Call::ExplicitFlush`). `flush` of the Tokio driver uses an ordinary drain and does not touch the stream if the driver thinks it is clean. Same name, different contract.
-
-## BUG-105 - Process saturation is mistyped where a PAC script is loaded
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Allowance::admit` in `work.rs` reports "no place" as
-`io::Error` with `ErrorKind::QuotaExceeded`. `Flight::join_then` returns that in the
-same `io::Result` as a refused thread. Callers then decide what it means:
-
-- `resolver/store.rs`, `settings_with`: checks for `QuotaExceeded`, gives
-  `Error::LookupCapacity`.
-- `pac/mod.rs`, `Engine::evaluate` (WinHTTP, CFNetwork), and `pac/script.rs`,
-  `Shared::find_on`: map every `admit` error to `LookupCapacity`.
-- `pac/script/cache.rs`, `Cache::evaluate`: maps every `join` error to
-  `PacFailureCause::Evaluate(ScriptFailure::WorkerStart(error))`.
-
-So the same saturation is `LookupCapacity` everywhere except while a script is being
-loaded. There the caller sees `PacLookup { WorkerStart }`, the text "there was no
-thread for the script", `ProxyLookupFailure::PacEvaluation` instead of `Capacity`, and
-io kind `Other` instead of `QuotaExceeded`. A caller that backs off on capacity does not.
-
-Fix: `admit` and `join_then` return an enum
-`NotRun { NoPlace, Thread(io::Error) }`, with one conversion. Then no caller looks at
-an `ErrorKind`.
 
 ## BUG-106 - Unreadable settings are announced as direct
 
@@ -1173,29 +653,6 @@ Fix: native evaluation should distinguish "no script on this network" from "a na
 script is unreachable" (it has the code), and the notice should belong to the settings
 snapshot and stage, not to the value returned by an engine.
 
-## BUG-111 - Native PAC locations with a login depend on a Cargo feature
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`pac/mod.rs`, `location`: for native backends a login in the URL is explicitly allowed
-(`!native && ..username..`). The next statement, compiled with `http-connector`, calls
-`straumr_http::OriginHost::from_url(url.clone()).ok()?`, and that refuses any URL with
-credentials (`crates/straumr-http/src/transport/endpoint.rs`, `sanitize`). With the
-default features `http://u:p@pac/x` is refused on Windows and macOS. Without
-`http-connector` it is accepted. The guard is dead in the default build, and the
-meaning of a setting changes with a feature another crate can turn on.
-
-## BUG-112 - The string that is checked is not the string that is used
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`location` parses a URL leniently (the parser drops surrounding blanks and inner tabs
-and newlines), then `Named::location` stores the raw text. WinHTTP and CFNetwork
-receive the raw text. The comment there knows the problem but handles NUL only.
-`pac/wpad.rs`, `fetchable`, knows it too and refuses whitespace and control characters.
-Same hazard, two answers. `ResolverBuilder::pac_url` trims, while
-`PacSource::Location` from an application does not.
-
 ## BUG-113 - `<-loopback>` in the system's own list has two meanings
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -1224,19 +681,6 @@ or `validate`, and the public method disagrees with the resolver.
 Differences between native engines are partly unavoidable. That a guess is judged like
 a named script on macOS alone looks unintended: `judge` receives the `Source` and could
 tell them apart.
-
-## BUG-115 - Settings given to the builder and then ignored without a word
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`ResolverBuilder::pac_url` and `pac_script` discard `environment` and `source`.
-`Resolver::validate` reports `Ignored(..)` for refresh, failure TTL and others, but in
-the `Kind::Pac` arm it does not report `Ignored(ConfigOption::Settings)`, as the
-`Kind::Table` arm does, and `ConfigOption` has no variant for the environment.
-
-Likewise `PacScript::with_runtime` accepts a `PacScriptTuning` whose `PacInputs` may
-have `hostname` and `fetch_resolver`. A `PacScript` neither searches nor fetches, so
-both do nothing.
 
 ## BUG-116 - The position of a skipped bypass or a bad setting has no single definition
 
@@ -1766,54 +1210,6 @@ run together too.
 its read limit is the same to the test as one whose client hung up. Callers that then assert on
 the prefix report the wrong thing. Return `Head`, or accept only an end or a disconnect.
 
-## BUG-152 - A worker that dies takes its reproducer with it
-
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-`fuzz-engine/src/watchdog.rs`. `Watch::input` writes each input to the checkpoint file before the
-target runs. `monitor` uses that only for a **timeout**. If the child ends by itself without success
-(`try_wait` gives a status), it returns `"worker stopped ({status})"`, and `launch` then deletes the
-checkpoint file unread.
-
-Ordinary panics are caught in the worker and saved there. What is lost is everything
-`catch_unwind` cannot stop:
-
-- a stack overflow in a recursive parser;
-- a panic in a `Drop` during unwinding, which aborts;
-- an allocation failure;
-- the OOM killer.
-
-These are among the most valuable things a fuzzer finds. The sequence word already tells whether the
-worker was inside an input: nonzero, and not `u64::MAX`.
-
-The runner makes it worse. No terminal record was printed, so `fuzz_runner.fuzz` logs `no result`,
-`missing record`, **without the seed**. A crash of the code under test is filed as an infrastructure
-problem. The seed appears only on the console.
-
-Fix: on an unsuccessful exit with a live sequence number, take the path of `timeout`: save the input
-and emit `failed` (or `seeds`) with the seed. This falls out if the checkpoint gets a type (STR-346).
-
-## BUG-153 - Regressions are raw bytes whose meaning can move, and their marks are ignored
-
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-`run.rs::replay` replays `regressions/TARGET/*` and discards what they reached
-(`let _ran = replay_input(...)`). For most targets a regression is not a wire capture but a program in
-a private byte format:
-
-- `tls_handshake`: a scenario **index**, a cut, a seed, then 8-byte changes that name items by index;
-- `losses`, `openings`, `pump`: a plan byte, ten fault bytes, then parts;
-- `bodies`: nine setting bytes.
-
-Insert a scenario in `scenarios.rs`, reorder `Conduct::of`, or change a modulus, and
-`regressions/tls13_client/two-requests-for-new-keys-before-its-own-data` still replays and still
-passes, but as another conversation. Seeds are protected from this, since their marks have to match
-exactly. Regressions, the inputs with proven value, are not.
-
-Fix: a regression states its marks as a seed does, in a sidecar or a manifest per target, and `replay`
-compares them. Better still, author regressions through the typed scripts of STR-343, so a change of format
-either rewrites them or fails to compile.
-
 ## BUG-154 - The seed of `h2_client` for a growing window can never be mutated
 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
@@ -1826,23 +1222,6 @@ nothing fails on that.
 
 `Seed::new` and `check_targets` should refuse a seed longer than the limit of its target (CON-198). This one
 should become a script with a repeat count, as `gzip.rs` does for the same reason.
-
-## BUG-155 - A proxy handshake without an end passes
-
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-`proxy.rs::proxy_reply` runs `for _ in 0..10_000` and falls out of the loop without a word. A handshake
-that alternates forever between two steps is a pass. Every comparable loop in the scope panics there.
-One line fixes it. CON-197 has the general form.
-
-## BUG-156 - A checkpoint I/O error is reported as a bad seed
-
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-`run.rs::fuzz` maps **every** error of `check_seeds` to `io::ErrorKind::InvalidData`, and `cli::finish`
-turns that kind into the tag `seeds`. But `check_seeds` also passes on errors of writing the checkpoint
-(`watch.input(...)?`), so a full disk is logged as `seeds`. The comment on `measured` says that a
-checkpoint error is distinct from a target failure. It is, until here. See STR-345.
 
 ## BUG-157 - Possible false alarm in the check for other threads
 
@@ -1883,48 +1262,6 @@ or a pipe that closes, would do.
 `artifacts/` locally holds inputs for `hpack` and `server_connection` with no regression directory for
 either. They may well be resolved, but nothing records that. An artifact has no state between "found"
 and "somebody copied it".
-
-## BUG-162 - `proxy-settings` starts its phases before it re-executes itself
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-**`proxy-settings` starts its phases before it re-executes itself.** `proxy/settings.rs::run` calls
-`Phases::start(markers)` and then `isolate::enter(..)`, which `exec`s. So `SETUP_START` goes to the marker FIFO from the
-process that is about to be replaced, and a second one comes from the new process, whose marker clock starts over. All other
-isolated workloads (`down`, `http`, `open`, `pac`, `tunnel`, and everything using `network::own`) do it the other way round, and
-`proxy/isolate.rs` states that no phase includes the namespace start. It also opens the FIFO before the exec, which
-`Markers::open` ("delay opening until the first marker, after any namespace re-exec") is written to avoid. Fix: swap the two
-lines. Real fix: STR-370.
-
-## BUG-163 - A server load window longer than 12 patiences fails
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-**A server load window longer than 12 patiences (120 s by default) fails.** `server/load/serving.rs`:
-`Generator::hear("done")` goes through `Generator::line`, which waits `patience() * 12`. The generator says nothing between `go`
-and `done`, so the hang guard for one control message is also a cap on the measured window of `server-reply`,
-`server-upload` and `server-connect`. The defaults (5 to 30 s) stay below it. A larger `--requests` ends in "timed out waiting for
-load generator" after the work was done. The generator's own watchdog (`client.rs::watch_dog`) already detects a stall
-properly, by progress. The wait for `done` should have no fixed limit, or one derived from the work.
-
-## BUG-164 - `tls-idle` reports usage errors as runtime failures
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-**`tls-idle` reports usage errors as runtime failures.** `tls_stream/idle.rs::run` moves the raw words into a second, nested
-`Args` and calls `Shared::take(&mut Args::parse(..)?)`. A bad `--side`, `--connections`, `--history` and so on sets
-`usage` on the temporary `Args`, which is dropped, so `main` asks the outer one and exits 1 instead of 2.
-
-## BUG-165 - More usage errors of the benches exit with 1
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-**More usage errors that exit 1.** Exit status 2 depends on whoever wrote the check remembering `args.reject`. Plain `Err` for a
-refused command line: `crypto.rs::whole_units` and `to_usize` (`tls-bulk`, `digest`, `chacha20poly1305`),
-`crypto/negotiation.rs` ("a refusal needs the default groups", next to a check that does use `reject`), `crypto/signature.rs`
-(`--pem is required`), `ws/handshake.rs::Plan::parse` (more than 1024 entries or 64 offers), `server/load/reply.rs` (more callers
-than workers), `http/compress.rs` (`--bytes` beyond the file), `proxy/tunnel.rs` (no work or too much; blocking in memory),
-`proxy/isolate.rs::isolated_root`, `common.rs::Iteration::create`. See STR-362 for the cause.
 
 ## BUG-166 - The `ws-idle` script does not notice an allocations build that counted nothing
 
@@ -2021,3 +1358,38 @@ multipart content type, is about 50 bytes.
 
 `offload.rs` lets at most 1,024 callers wait for one shared attempt to load TLS roots. A caller refused there
 gets an error, and no `HttpRootJoined` event is sent. A full queue for a new load is reported.
+
+## BUG-013 - The default certificate profile gives a CA no key usage and no key identifiers
+
+*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+
+`default_extensions` in `x509/cert/build.rs` writes `basicConstraints` and the SAN only. A CA issued through
+`issue_general` has no `keyUsage`, SKI or AKI, which RFC 5280 asks of conforming CAs. The identifier of the issuer has to
+come from somewhere: the `Issuer` type of STR-060 would have it.
+
+## BUG-035 - Trust settings that the chosen kind of trust cannot use are ignored without a word
+
+*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
+
+`verification_time` in `config.rs` means nothing under unchecked trust without a verifier of the caller's own, nor on a
+server that asks for no client certificates, and neither says so. `ServerConfig::clock` says it returns "the clock that
+the certificates of clients are checked by", which is not true if a time is pinned. `ServerConfig::builder`'s
+documentation says "asks for no client certificates", while the settings that need them can still be set and are refused
+at `build`.
+
+Too deep for a wave: `Common` holds `crls`, `verification_time` and `certificate_verifier` for both roles and every kind of
+trust, and which of them mean anything is checked afterwards, by `PlatformConflict`, `ConfigError::ClientAuthRequired`
+and `ConfigError::CrlsWithUncheckedTrust`. Proposal: `Trust::Builtin { roots, names, crls, time, extra }`,
+`Trust::Platform { verifier, names }`, `Trust::Unchecked { extra }` and
+`ClientAuth { roots, demand, limit, crls, time, extra }`, so that the conflicts cannot be expressed. `clock` and
+`verification_time` are one axis as well: `enum JudgedAt { Clock(Arc<dyn WallClock>), Pinned(Time) }`. The acceptor's
+certificate aging wants the wall clock and should ask for that by name.
+
+## BUG-153 - Two fuzz regressions reach no mark, so nothing shows whether they still reach their case
+
+*Hunter `fuzzers`; paths relative to `devtools/`.*
+
+The replay compares the marks of every regression with `regressions.txt`. In `fuzz-ws`,
+`blocking_losses/a-shutdown-that-is-put-off-for-a-turn` and `http_pump/more-of-a-stream-behind-its-idle-timeout` reach
+none. If the byte format of their plans changes, they go on passing as another conversation. The targets need a mark for
+each of the two cases.

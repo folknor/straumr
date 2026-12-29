@@ -900,7 +900,7 @@ fn what_a_ca_issues_has_its_exact_name() {
         let list = list.sign(&ca).unwrap();
         assert_eq!(*list.issuer(), name);
         let mut lists = CrlStore::new();
-        lists.add(list);
+        lists.add(list).unwrap();
         let refused = policy
             .clone()
             .with_crls(lists)

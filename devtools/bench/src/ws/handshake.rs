@@ -67,9 +67,9 @@ impl Plan {
             handshakes: args.u64("handshakes")?,
         };
         if plan.entries > MAX_ENTRIES || plan.offers > MAX_OFFERS {
-            return Err(format!(
+            return Err(args.reject(format!(
                 "at most {MAX_ENTRIES} --entries and {MAX_OFFERS} --offers"
-            ));
+            )));
         }
         if plan.side == Side::Client && plan.entries > 0 {
             return Err(args.reject("--entries is for a server: a client has no such lists"));
@@ -609,5 +609,24 @@ mod tests {
                 runtime.block_on(work.tokio(memory, &mut phases)).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn excessive_lists_are_usage() {
+    for (entries, offers) in [(MAX_ENTRIES + 1, 0), (0, MAX_OFFERS + 1)] {
+        let mut args = Args::parse(&[
+            "--side".into(),
+            "server".into(),
+            "--entries".into(),
+            entries.to_string().into(),
+            "--offers".into(),
+            offers.to_string().into(),
+            "--handshakes".into(),
+            "1".into(),
+        ])
+        .unwrap();
+        assert!(Plan::parse(&mut args).is_err());
+        assert_eq!(args.failure_code(), 2.into());
     }
 }

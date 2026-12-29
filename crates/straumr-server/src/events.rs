@@ -94,8 +94,8 @@ pub enum ListenerEvent {
     /// follow at once. Do not wait for this without a limit: it gets lost if the channel has no
     /// room, as any event does, and there is none if the server cannot start.
     Listening { listeners: Vec<ListensOn> },
-    /// What was told as [`AcceptRetry`](Self::AcceptRetry) or
-    /// [`PollWaitFailed`](Self::PollWaitFailed) has succeeded again.
+    /// The first success after a streak of failures. For [`HandlerSampling`](Self::HandlerSampling)
+    /// this means a handler wait successfully used its wake descriptor.
     Recovered {
         from: Streak,
         /// From the first failure to this success, by the time of the system. That need not
@@ -131,8 +131,6 @@ pub enum ListenerEvent {
         reason: straumr_diagnostics::HandlerWaitFailure,
         total: u64,
     },
-    /// Another handler wait successfully used its wake descriptor.
-    HandlerRecovered,
     /// The system could not wait for these, and the server tries again after a pause.
     /// Once per streak, until a wait has succeeded, which is told as
     /// [`Recovered`](Self::Recovered).
@@ -330,7 +328,6 @@ impl fmt::Debug for ListenerEvent {
                 .field("reason", reason)
                 .field("total", total)
                 .finish(),
-            Self::HandlerRecovered => f.write_str("HandlerRecovered"),
             Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
             Self::PollPanicked => f.write_str("PollPanicked"),
             Self::PollWaitFailed { waits_for, error } => f
@@ -421,7 +418,6 @@ impl ListenerEvent {
                 reason: *reason,
                 total: *total,
             },
-            Self::HandlerRecovered => Event::ServerHandlerRecovered { server },
             Self::Rejected {
                 reason,
                 id,
@@ -536,11 +532,27 @@ impl ListenerEvent {
     }
 }
 
-/// Tries that fail one after the other. Only whoever makes them has this, so that the end is
-/// never told before the beginning.
+/// Tries that fail one after the other. A single caller can emit directly.
+/// Concurrent callers must serialize the transition and the local send together.
 #[derive(Default)]
 pub(crate) struct Failing(Option<Instant>);
 impl Failing {
+    /// Keep the caller's exclusive access through the send. Registration needs
+    /// the whole table locked, since one success ends several streaks. Only the
+    /// diagnostic callbacks may run after unlocking.
+    pub fn defer(
+        &mut self,
+        sink: &WeakSink,
+        attempt: Result<Streak, ListenerEvent>,
+    ) -> Option<impl FnOnce() + use<>> {
+        let event = match attempt {
+            Ok(from) => self.succeeded(from)?,
+            Err(event) if self.failed() => event,
+            Err(_) => return None,
+        };
+        Some(sink.defer(event))
+    }
+
     /// Whether this is the first one.
     pub fn failed(&mut self) -> bool {
         self.failed_at(crate::clock::HostTime::default().host_time())
@@ -571,7 +583,7 @@ pub(crate) struct Counts {
     server: Option<straumr_diagnostics::ServerId>,
     pub rejected: AtomicU64,
     sampled: AtomicU64,
-    sampling: std::sync::atomic::AtomicBool,
+    sampling: crate::locks::RefusingLock<Failing>,
     #[cfg(feature = "web")]
     pub refused: AtomicU64,
     /// Events that got nowhere, for whatever reason.
@@ -757,15 +769,23 @@ impl EventSink {
     pub fn refused(&self) -> u64 {
         self.counts.refused.load(Ordering::Relaxed)
     }
-    pub(crate) fn sampling(&self, reason: straumr_diagnostics::HandlerWaitFailure) {
-        let total = count(&self.counts.sampled);
-        if !self.counts.sampling.swap(true, Ordering::AcqRel) {
-            self.emit(ListenerEvent::HandlerSampling { reason, total });
-        }
-    }
-    pub(crate) fn handler_recovered(&self) {
-        if self.counts.sampling.swap(false, Ordering::AcqRel) {
-            self.emit(ListenerEvent::HandlerRecovered);
+    pub(crate) fn handler_wait(
+        &self,
+        outcome: Result<(), straumr_diagnostics::HandlerWaitFailure>,
+    ) {
+        let report = {
+            let mut sampling = self.counts.sampling.lock();
+            let attempt = match outcome {
+                Ok(()) => Ok(Streak::HandlerWait),
+                Err(reason) => Err(ListenerEvent::HandlerSampling {
+                    reason,
+                    total: count(&self.counts.sampled),
+                }),
+            };
+            sampling.defer(&self.weak(), attempt)
+        };
+        if let Some(report) = report {
+            report();
         }
     }
     pub(crate) fn emit(&self, event: ListenerEvent) {

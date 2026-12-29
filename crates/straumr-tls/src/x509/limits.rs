@@ -91,7 +91,7 @@ impl ParseBudget {
         records: 4_194_304,
     };
 
-    pub(super) fn admit(self, bytes: usize, records: usize) -> Result<(), super::Error> {
+    pub(crate) fn admit(self, bytes: usize, records: usize) -> Result<(), super::Error> {
         if bytes > self.bytes || records > self.records {
             return Err(super::Error::DocumentLimit {
                 bytes: self.bytes,

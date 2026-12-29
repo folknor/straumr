@@ -24,7 +24,7 @@
 //! `evaluate`.
 
 use super::isolate;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
+use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -125,8 +125,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--count must be positive"));
     }
 
-    isolate::enter(args, None)?;
-    let mut phases = Phases::start(markers);
+    let (_, mut phases) = isolate::start(args, None, markers)?;
     let text = String::from_utf8(read_fixture(&file)?).map_err(|e| e.to_string())?;
     let questions = questions(&text)?;
     // First of all, before any other script has left memory behind.

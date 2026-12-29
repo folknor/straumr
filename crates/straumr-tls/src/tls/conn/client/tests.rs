@@ -185,11 +185,43 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![3, 4])],
         }
         .encode();
-        assert_eq!(
-            client.receive_hello(&raw),
-            Err(Fault::SuiteOfTls12(message).into())
-        );
+        let error = client.receive_hello(&raw).unwrap_err();
+        assert_eq!(error, Fault::SuiteOfTls12(message).into());
+        assert_eq!(error.alert(), AlertDescription::IllegalParameter);
     }
+}
+
+/// The same spanning offer in the other direction. The first engine
+/// hands the hello to TLS 1.2, which must check the suite for that version.
+#[test]
+fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
+    use crate::tls::conn::{ClientConfig12, ClientConnection12};
+    let mut rng = crate::test_util::drbg(b"mixed12", b"nonce");
+    let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+    let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
+    let cipher_suite = CipherSuite::AES_128_GCM_SHA256;
+    assert!(client.offered().offer.suites().contains(&cipher_suite));
+    let raw = ServerHello {
+        random: [0x11; 32],
+        session_id: Default::default(),
+        cipher_suite,
+        extensions: alloc::vec![
+            ext::renegotiation_info_empty(),
+            ext::extended_master_secret_empty(),
+        ],
+    }
+    .encode();
+    client.receive_hello(&raw).unwrap();
+    let mut adopted = ClientConnection12::adopt_sent_client_hello(
+        ClientConfig12::trusting(RootCertStore::new()),
+        host("example.com"),
+        client.take_handoff().unwrap(),
+        &mut rng,
+    )
+    .unwrap();
+    let error = adopted.handle_handshake_for_test(&raw).unwrap_err();
+    assert_eq!(error, Fault::UnofferedSuite12.into());
+    assert_eq!(error.alert(), AlertDescription::IllegalParameter);
 }
 
 /// Of two things that are wrong with a hello of the server, and which one is told. A
@@ -219,14 +251,14 @@ fn the_first_fault_of_a_server_hello_is_told() {
             old,
             alloc::vec![cut()],
             Fault::SuiteOfTls12(HRR).into(),
-            40,
+            47,
         ),
         (
             HRR_RANDOM,
             old,
             Vec::new(),
             Fault::SuiteOfTls12(HRR).into(),
-            40,
+            47,
         ),
         (
             HRR_RANDOM,
@@ -807,6 +839,13 @@ fn requests_and_tickets_refuse_only_misplaced_extensions() {
     ] {
         assert_eq!(requested(&[(ty, body)]), Ok(()), "{ty:?}");
     }
+    let cert = ExtensionType::SIGNATURE_ALGORITHMS_CERT;
+    assert_eq!(
+        requested(&[(cert, &[0, 0])]),
+        Err(Message::CertificateRequest
+            .extension(cert)
+            .breaks(FormRule::Empty))
+    );
     let early = (ExtensionType::EARLY_DATA, &[0, 0, 1, 0][..]);
     assert_eq!(ticket(&[early]), Ok(()));
     assert_eq!(

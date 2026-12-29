@@ -133,7 +133,7 @@ impl<'a> Borrowed<'a> {
             None => match create() {
                 Ok(bell) => Arc::new(bell),
                 Err(error) => {
-                    home.sink.sampling(Failure::Open(error.kind()));
+                    home.sink.handler_wait(Err(Failure::Open(error.kind())));
                     return None;
                 }
             },
@@ -154,7 +154,7 @@ impl<'a> Borrowed<'a> {
     }
     fn broken(&mut self, reason: Failure) -> Rested {
         self.sound = false;
-        self.home.sink.sampling(reason);
+        self.home.sink.handler_wait(Err(reason));
         Rested::Broken
     }
 }
@@ -164,7 +164,7 @@ impl Drop for Borrowed<'_> {
         // finds that.
         if self.sound && self.bell.drain() {
             self.home.stop.keep_bell(Arc::clone(&self.bell));
-            self.home.sink.handler_recovered();
+            self.home.sink.handler_wait(Ok(()));
         }
     }
 }
@@ -183,7 +183,13 @@ fn handler_sampling_counts_fallbacks_until_a_sound_wait_recovers() {
     );
     assert!(rx.try_recv().is_err());
     drop(Borrowed::open(&events, Bell::new).unwrap());
-    assert!(matches!(rx.try_recv(), Ok(ListenerEvent::HandlerRecovered)));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ListenerEvent::Recovered {
+            from: crate::Streak::HandlerWait,
+            ..
+        })
+    ));
     let mut bell = Borrowed::open(&events, Bell::new).unwrap();
     assert_eq!(bell.broken(Failure::Descriptor), Rested::Broken);
     drop(bell);

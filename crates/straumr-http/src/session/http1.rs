@@ -217,17 +217,14 @@ impl Engine for H1Engine {
         Some(((), self.read_ahead))
     }
 
+    fn feed_eof(&mut self) -> Result<()> {
+        self.conn.feed_eof();
+        Ok(())
+    }
+
     fn feed(&mut self, bytes: &[u8], idle: bool, _: Instant) -> Result<usize> {
-        // A keep-alive peer may close between requests, but it cannot send
-        // unsolicited responses.
-        if idle && !bytes.is_empty() {
+        if idle {
             return Err(unsolicited());
-        }
-        if bytes.is_empty() {
-            if !idle {
-                self.conn.feed_eof();
-            }
-            return Ok(0);
         }
         // On a fresh connection this can be a notice, such as a 503 of a server
         // that is full. On another it is left over from before, or a notice that
@@ -339,9 +336,6 @@ impl Engine for H1Engine {
     fn begin_prepared(&mut self, job: JobId, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
         let host = &r.host;
         let forward = !matches!(self.forward, Forward::Direct);
-        if forward && host.scheme() != straumr_http_core::Scheme::Http {
-            return Err(Error::invalid(InvalidRequest::Route));
-        }
         let target = if forward {
             host.url().as_str()
         } else {
@@ -793,13 +787,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_http1_accepts_eof_but_rejects_unsolicited_bytes() {
+    fn idle_http1_rejects_unsolicited_bytes() {
         let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
         let now = Instant::now();
         assert_eq!(
             wire.feed(b"x", true, now).unwrap_err().kind(),
             ErrorKind::Protocol
         );
-        assert_eq!(wire.feed(b"", true, now).unwrap(), 0);
     }
 }

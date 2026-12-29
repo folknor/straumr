@@ -10,7 +10,7 @@ use straumr_base::panics::{contain, discard};
 /// where the server's refusal was found behind that. What TLS itself still owes, such as the
 /// answer to a key update, may go out.
 pub(super) struct DialIo {
-    remaining: usize,
+    remaining: straumr_time::Budget,
     connection: crate::conn::Id,
     stream: State,
     deadline: Cutoff,
@@ -26,7 +26,7 @@ impl DialIo {
     pub(super) fn new(io: Box<dyn Duplex>, deadline: Cutoff, connection: crate::conn::Id) -> Self {
         Self {
             connection,
-            remaining: crate::tuning::TURN,
+            remaining: straumr_time::Budget::default(),
             stream: State::Clean(io),
             deadline,
         }
@@ -92,17 +92,11 @@ impl Drop for DialIo {
 }
 
 impl OpeningIo for DialIo {
-    fn allowance(&mut self) -> Option<&mut usize> {
+    fn allowance(&mut self) -> Option<&mut straumr_time::Budget> {
         Some(&mut self.remaining)
     }
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.call(|io| {
-            checked_count(
-                straumr_base::Transfer::Read,
-                io.poll_read(cx, chunk),
-                chunk.len(),
-            )
-        })
+        self.call(|io| io.poll_read(cx, chunk))
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
@@ -110,13 +104,7 @@ impl OpeningIo for DialIo {
             State::Clean(io) => State::Outstanding(io),
             other => other,
         };
-        self.call(|io| {
-            checked_count(
-                straumr_base::Transfer::Write,
-                io.poll_write(cx, bytes),
-                bytes.len(),
-            )
-        })
+        self.call(|io| io.poll_write(cx, bytes))
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

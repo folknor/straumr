@@ -15,7 +15,8 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-/// Without anything of the body it had last but what the next [start](EncoderPool::gzip) removes.
+/// Reusable storage may retain reply bytes even after the next start.
+/// Gzip resets match history on checkout without erasing its buffers.
 pub(super) enum Idle {
     Gzip(Box<Deflater>),
     Zstd(mzstd::Level, Box<mzstd::Compressor>),
@@ -58,6 +59,8 @@ struct Pool {
 
 /// Clone to share encoders and their budget. The default pool is shared across
 /// the process with a fixed 2 MiB idle allowance and no live limit.
+/// Encoder buffers may retain body bytes while idle. A zero idle budget
+/// disables pooling. Neither dropping nor reusing an encoder promises erasure.
 #[derive(Clone)]
 pub struct EncoderPool(Arc<Pool>);
 impl Default for EncoderPool {
@@ -182,6 +185,27 @@ impl EncoderPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gzip_checkout_starts_with_empty_history() {
+        let pool = EncoderPool::new(SPARE_ENCODERS, None);
+        let mut previous = pool.gzip();
+        let mut discarded = Vec::new();
+        previous.push(&[42; 4096], &mut discarded);
+        previous.flush(&mut discarded);
+        previous.push(b"unfinished", &mut discarded);
+        pool.keep(Idle::Gzip(previous));
+        assert!(pool.idle_bytes() > 0);
+
+        let encode = |mut encoder: Box<Deflater>| {
+            let mut out = Vec::new();
+            encoder.push(&[42; 1024], &mut out);
+            encoder.finish(&mut out);
+            out
+        };
+        assert_eq!(encode(pool.gzip()), encode(Box::new(Deflater::new())));
+        assert_eq!(pool.idle_bytes(), 0);
+    }
 
     #[test]
     fn pools_share_only_by_choice() {

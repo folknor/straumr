@@ -42,6 +42,7 @@
 
 use super::limits::{KEY_LOG_BATCH_EXTRA, KEY_LOG_RETRIES};
 use alloc::sync::Arc;
+use straumr_diagnostics::{KeyLogEnd, KeyLogFailure, KeyLogId};
 
 #[cfg(windows)]
 mod windows;
@@ -140,21 +141,25 @@ impl dyn KeyLog {
 /// on every line. An unwinding writer stops the sink and discards the batch.
 /// There is no background worker. The draining call holds the sink alive.
 /// I/O failures produce a `TlsKeyLogFailed` diagnostic when the errors change.
+/// Exhaustion and unwinding each produce one final diagnostic.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
     // unranked: only bookkeeping is locked, never the writer's code.
     writer: straumr_base::Lock<Output<W>>,
 }
 
 /// Snapshot of one writer, with no destination or secret material.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyLogStatus {
-    pub sink: usize,
+    pub sink: KeyLogId,
     pub remaining: Option<u64>,
-    pub stopped: bool,
     pub written: u64,
     pub dropped: u64,
-    pub write_error: Option<std::io::ErrorKind>,
-    pub flush_error: Option<std::io::ErrorKind>,
+    /// Absent before the first attempt or after success. An end is permanent.
+    pub failure: Option<KeyLogFailure>,
+}
+
+fn report_failure(sink: KeyLogId, failure: KeyLogFailure) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogFailed { sink, failure });
 }
 
 type Line = straumr_crypto::Zeroizing<alloc::string::String>;
@@ -168,13 +173,15 @@ pub(crate) struct Output<W> {
 }
 
 impl<W> Output<W> {
-    fn stop(&mut self) {
-        self.status.stopped = true;
+    fn stop(&mut self, end: KeyLogEnd, in_flight: bool) -> (KeyLogId, KeyLogFailure) {
+        let failure = KeyLogFailure::Ended(end);
+        self.status.failure = Some(failure);
         self.status.dropped = self
             .status
             .dropped
-            .saturating_add(self.pending.len() as u64 + 1);
+            .saturating_add(self.pending.len() as u64 + u64::from(in_flight));
         self.pending.clear();
+        (self.status.sink, failure)
     }
 }
 
@@ -183,13 +190,23 @@ impl<W> Output<W> {
 struct Batch<'a, W> {
     // unranked: borrows the same bookkeeping lock as WriterKeyLog.
     shared: &'a straumr_base::Lock<Output<W>>,
-    active: bool,
+    phase: Phase,
+}
+
+enum Phase {
+    Writing,
+    // The failed line already counts as dropped if the observer unwinds.
+    Reporting,
+    Done,
 }
 
 impl<W> Drop for Batch<'_, W> {
     fn drop(&mut self) {
-        if self.active {
-            self.shared.lock().stop();
+        if !matches!(self.phase, Phase::Done) {
+            let in_flight = matches!(self.phase, Phase::Writing);
+            let (sink, failure) = self.shared.lock().stop(KeyLogEnd::Unwound, in_flight);
+            // An observer may itself panic. Preserve the original unwind.
+            straumr_base::panics::contain(|| report_failure(sink, failure));
         }
     }
 }
@@ -249,8 +266,6 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     }
 
     fn with_allowance(w: W, remaining: Option<u64>) -> Self {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(1);
         Self {
             // unranked: as above.
             writer: straumr_base::Lock::new(Output {
@@ -258,9 +273,11 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
                 admitted: 0,
                 pending: alloc::collections::VecDeque::new(),
                 status: KeyLogStatus {
-                    sink: NEXT.fetch_add(1, Ordering::Relaxed),
+                    sink: KeyLogId::next(),
                     remaining,
-                    ..KeyLogStatus::default()
+                    written: 0,
+                    dropped: 0,
+                    failure: None,
                 },
                 partial: false,
             }),
@@ -279,7 +296,9 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
     fn log(&self, record: KeyLogRecord<'_>) {
         let mut line = keylog_line(record.label(), record.client_random(), record.secret());
         let mut out = self.writer.lock();
-        if out.status.stopped || out.admitted == KEY_LOG_BATCH_EXTRA {
+        if matches!(out.status.failure, Some(KeyLogFailure::Ended(_)))
+            || out.admitted == KEY_LOG_BATCH_EXTRA
+        {
             out.status.dropped = out.status.dropped.saturating_add(1);
             return;
         }
@@ -290,26 +309,18 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
         };
         let mut batch = Batch {
             shared: &self.writer,
-            active: true,
+            phase: Phase::Writing,
         };
         loop {
             let mut partial = out.partial;
             let required = line.len() as u64 + u64::from(partial);
             if let Some(left) = out.status.remaining {
                 let Some(remaining) = left.checked_sub(required) else {
-                    out.status.write_error = None;
-                    out.status.flush_error = None;
-                    let id = out.status.sink;
                     out.sink = Some(sink);
-                    out.stop();
-                    batch.active = false;
+                    let (id, failure) = out.stop(KeyLogEnd::Exhausted, true);
+                    batch.phase = Phase::Done;
                     drop(out);
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogFailed {
-                        sink: id,
-                        write: None,
-                        flush: None,
-                        exhausted: true
-                    });
+                    report_failure(id, failure);
                     return;
                 };
                 out.status.remaining = Some(remaining);
@@ -323,29 +334,31 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
             out = self.writer.lock();
             out.partial = partial;
             let status = &mut out.status;
-            let changed = (write, flush) != (status.write_error, status.flush_error);
-            status.write_error = write;
-            status.flush_error = flush;
-            if write.is_none() && flush.is_none() {
-                status.written = status.written.saturating_add(1);
-            } else {
+            let failure = match (write, flush) {
+                (None, None) => None,
+                (Some(error), None) => Some(KeyLogFailure::Write(error)),
+                (None, Some(error)) => Some(KeyLogFailure::Flush(error)),
+                (Some(write), Some(flush)) => Some(KeyLogFailure::Both { write, flush }),
+            };
+            let changed = status.failure != failure;
+            status.failure = failure;
+            if let Some(failure) = failure {
                 status.dropped = status.dropped.saturating_add(1);
                 if changed {
                     let id = status.sink;
+                    batch.phase = Phase::Reporting;
                     drop(out);
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogFailed {
-                        sink: id,
-                        write,
-                        flush,
-                        exhausted: false
-                    });
+                    report_failure(id, failure);
                     out = self.writer.lock();
+                    batch.phase = Phase::Writing;
                 }
+            } else {
+                status.written = status.written.saturating_add(1);
             }
             let Some(next) = out.pending.pop_front() else {
                 out.sink = Some(sink);
                 out.admitted = 0;
-                batch.active = false;
+                batch.phase = Phase::Done;
                 return;
             };
             line = next;
@@ -372,6 +385,7 @@ pub enum KeyLogRefusal {
     Owner,
     LinkCount,
     Mode,
+    UnsupportedPlatform,
     PermissionsUnsupported,
     AccessList,
     Stream,
@@ -388,6 +402,7 @@ impl core::fmt::Display for KeyLogRefusal {
             Self::Owner => "key log belongs to another user",
             Self::LinkCount => "key log requires exactly one hard link",
             Self::Mode => "key log did not take owner-only read and write permissions",
+            Self::UnsupportedPlatform => "this system cannot enforce a private key log file",
             Self::PermissionsUnsupported => "key log volume lacks persistent permissions",
             Self::AccessList => "key log access is not limited to its owner",
             Self::Stream => "key log path does not name a plain file",
@@ -462,8 +477,7 @@ use windows::open_private;
 fn open_private(_: &std::path::Path, _: KeyLogMode) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "nothing here can keep a keylog file private on this system; \
-         WriterKeyLog::new takes a file that you have opened",
+        KeyLogRefusal::UnsupportedPlatform,
     ))
 }
 
@@ -570,6 +584,11 @@ mod tests {
 
         let sink = WriterKeyLog::new(Sink(true));
         let id = sink.status().sink;
+        let error = std::io::ErrorKind::Other;
+        let both = KeyLogFailure::Both {
+            write: error,
+            flush: error,
+        };
         let limited = WriterKeyLog::bounded(Vec::<u8>::new(), 177);
         let ((), events) = straumr_test_support::observed(|| {
             let log = |target: &dyn KeyLog| {
@@ -581,8 +600,7 @@ mod tests {
             for failed in [true, true, false, true] {
                 sink.writer_lock_for_test().sink.as_mut().unwrap().0 = failed;
                 log(&sink);
-                assert_eq!(sink.status().write_error.is_some(), failed);
-                assert_eq!(sink.status().flush_error.is_some(), failed);
+                assert_eq!(sink.status().failure, failed.then_some(both));
             }
             for _ in 0..3 {
                 log(&limited);
@@ -590,14 +608,12 @@ mod tests {
         });
         assert_eq!(limited.status().written, 1);
         assert_eq!(limited.status().dropped, 2);
-        assert!(limited.status().stopped);
+        let exhausted = KeyLogFailure::Ended(KeyLogEnd::Exhausted);
+        assert_eq!(limited.status().failure, Some(exhausted));
         assert_eq!(sink.status().dropped, 3);
-        let error = Some(std::io::ErrorKind::Other);
         let failed = straumr_diagnostics::Event::TlsKeyLogFailed {
             sink: id,
-            write: error,
-            flush: error,
-            exhausted: false,
+            failure: both,
         };
         assert_eq!(
             events,
@@ -606,9 +622,7 @@ mod tests {
                 failed,
                 straumr_diagnostics::Event::TlsKeyLogFailed {
                     sink: limited.status().sink,
-                    write: None,
-                    flush: None,
-                    exhausted: true
+                    failure: exhausted,
                 }
             ]
         );
@@ -643,7 +657,10 @@ mod tests {
                 random: &[1; 32],
                 value: crate::tls::keylog::Logged::Master(&[2; 48]),
             });
-            assert!(sink.status().write_error.is_some());
+            assert_eq!(
+                sink.status().failure,
+                Some(KeyLogFailure::Write(std::io::ErrorKind::WriteZero))
+            );
         }
         sink.writer_lock_for_test().sink.as_mut().unwrap().remaining = usize::MAX;
         sink.log(crate::tls::KeyLogRecord {
@@ -656,7 +673,7 @@ mod tests {
             output.bytes.strip_prefix(b"CLIENT\n"),
             Some(line.as_bytes())
         );
-        assert!(output.status.write_error.is_none());
+        assert!(output.status.failure.is_none());
     }
 
     /// An error is a value of the writer's own, and what its drop does is not
@@ -750,8 +767,8 @@ mod tests {
         let log = WriterKeyLog::new(Interrupted(0));
         log_one(&log);
         assert_eq!(
-            log.status().write_error,
-            Some(std::io::ErrorKind::Interrupted)
+            log.status().failure,
+            Some(KeyLogFailure::Write(std::io::ErrorKind::Interrupted))
         );
         assert_eq!(log.writer_lock_for_test().0, 9);
     }
@@ -789,11 +806,65 @@ mod tests {
             }
         }
         let log = Arc::new_cyclic(|own| WriterKeyLog::new(Panics(alloc::sync::Weak::clone(own))));
-        assert!(std::panic::catch_unwind(|| log_one(&*log)).is_err());
-        assert!(log.status().stopped);
-        log_one(&*log);
+        let ((), events) = straumr_test_support::observed(|| {
+            assert!(std::panic::catch_unwind(|| log_one(&*log)).is_err());
+            log_one(&*log);
+        });
+        let failure = KeyLogFailure::Ended(KeyLogEnd::Unwound);
+        assert_eq!(log.status().failure, Some(failure));
+        assert_eq!(
+            events,
+            [straumr_diagnostics::Event::TlsKeyLogFailed {
+                sink: log.status().sink,
+                failure,
+            }]
+        );
         assert_eq!(log.status().dropped, 3);
         assert!(log.writer_lock_for_test().pending.is_empty());
+    }
+
+    #[test]
+    fn an_unwinding_observer_does_not_drop_the_same_line_twice() {
+        struct FlushFails;
+        impl std::io::Write for FlushFails {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let log = Arc::new(WriterKeyLog::new(FlushFails));
+        let observed = Arc::clone(&log);
+        let result = straumr_test_support::observe(
+            move |event| {
+                if let straumr_diagnostics::Event::TlsKeyLogFailed { sink, failure } = event
+                    && sink == observed.status().sink
+                    && failure == KeyLogFailure::Flush(std::io::ErrorKind::BrokenPipe)
+                {
+                    panic!("observer failed");
+                }
+            },
+            || std::panic::catch_unwind(|| log_one(&*log)),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            log.status().failure,
+            Some(KeyLogFailure::Ended(KeyLogEnd::Unwound))
+        );
+        assert_eq!(log.status().dropped, 1);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    #[test]
+    fn private_files_require_platform_support() {
+        let error = open_private(std::path::Path::new("keys"), KeyLogMode::CreateNew).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<KeyLogRefusal>(),
+            Some(&KeyLogRefusal::UnsupportedPlatform)
+        );
     }
 
     #[test]
@@ -849,7 +920,10 @@ mod tests {
         let line = keylog_line("CLIENT_RANDOM", &[0; 32], &[0; 48]);
         let log = file_keylog(&path, KeyLogMode::Append, line.len() as u64).unwrap();
         log_one(&*log);
-        assert!(log.status().stopped);
+        assert_eq!(
+            log.status().failure,
+            Some(KeyLogFailure::Ended(KeyLogEnd::Exhausted))
+        );
         drop(log);
         let log = file_keylog(&path, KeyLogMode::Append, line.len() as u64 + 1).unwrap();
         log_one(&*log);

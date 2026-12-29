@@ -152,7 +152,10 @@ pub enum Interruption {
     FlushAccepted,
     /// Continue the same finish or shutdown call.
     ResumeTeardown,
-    /// The opening ended without a socket. A new connection is required.
+    /// The stream yielded before the opening could finish. Start a new
+    /// opening on a fresh stream on a later turn.
+    OpeningDeferred,
+    /// The opening timed out. A new connection is required.
     OpeningExpired,
 }
 
@@ -191,7 +194,11 @@ impl IoFailure {
 }
 impl Error {
     pub(crate) fn opening(operation: IoOperation, e: io::Error) -> Self {
-        let resume = is_timeout(&e).then_some(Interruption::OpeningExpired);
+        let resume = if is_timeout(&e) {
+            Some(Interruption::OpeningExpired)
+        } else {
+            straumr_time::is_deferred(&e).then_some(Interruption::OpeningDeferred)
+        };
         let mut failure = IoFailure::new(operation, e);
         failure.resume = resume;
         Self::Io(failure)

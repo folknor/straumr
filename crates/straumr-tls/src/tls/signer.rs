@@ -387,8 +387,8 @@ impl SignOp for ReadySignOp {
     fn resume(&mut self) -> Result<SignProgress, SignerFailure> {
         match self.sig.take() {
             Some(sig) => Ok(SignProgress::Done(sig)),
-            // resume() after Done: the driver clears the op on Done, so this is
-            // only reachable on misuse.
+            // A connection drops the operation once it is done. But `LocalSigner` is public, so
+            // whoever starts one of these can ask it again, and that is misuse by the caller.
             None => Err(SignerFailure::new(Error::InappropriateState)),
         }
     }

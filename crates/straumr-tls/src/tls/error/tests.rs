@@ -2,24 +2,134 @@ use super::{AlertDescription as A, Error};
 use crate::signature_registry::SignatureScheme;
 use crate::tls::pki::{CertificateReason as Reason, OcspRefusal, PathLimit};
 
+fn refused() -> Error {
+    use crate::tls::{Offer, OfferRefused};
+    let offer = alloc::sync::Arc::new(Offer {
+        versions: crate::tls::Versions::Tls13,
+        groups: alloc::vec::Vec::new(),
+        first_shares: alloc::vec::Vec::new(),
+        cipher_suites: alloc::vec::Vec::new(),
+        signature_schemes: alloc::vec::Vec::new(),
+        advice: crate::tls::plan::Advice::new(alloc::vec::Vec::new()),
+    });
+    Error::OfferRefused(OfferRefused::new(A::CloseNotify, offer, None))
+}
+
+/// The alert is chosen in this crate, and the class of the same failure in that of the
+/// diagnostics. An alert must not blame the peer for what the class lays to this side.
+#[test]
+fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
+    use super::{ExporterFault, InternalFault, Negotiated, TlsLimit};
+    use crate::signature_registry::AlgorithmId;
+    use crate::tls::{ProtocolFault, SignerFailure, VerifierUnavailable, VersionFault};
+    use straumr_crypto::{mldsa, rng::RngError, rsa};
+    use straumr_diagnostics::{TlsFailureClass as Class, TlsWorkerFailure};
+
+    let scheme = SignatureScheme::RSA_PSS_RSAE_SHA256;
+    let all = [
+        Error::Internal(InternalFault::HandshakeState),
+        Error::Exporter(ExporterFault::Ended),
+        Error::RsaSigning(rsa::Error::Verification),
+        Error::MlDsaSigning(mldsa::Error::UnexpectedAlgorithm),
+        Error::Limit(TlsLimit::RetryCookie),
+        Error::Limit(TlsLimit::QuietBytes),
+        Error::Limit(TlsLimit::UnreadPlaintext),
+        Error::Limit(TlsLimit::WriteKeyRecords(27)),
+        Error::Limit(TlsLimit::ReadKeyRecords),
+        Error::Limit(TlsLimit::SentKeyUpdates),
+        Error::Protocol(ProtocolFault::PaddingContent),
+        Error::BadRecordMac,
+        Error::NothingInCommon(Negotiated::Group),
+        refused(),
+        Error::UnsupportedVersion(VersionFault::NoTls13Offered),
+        Error::Certificate(Reason::Expired.into()),
+        Error::VerifierUnavailable(VerifierUnavailable::new("busy")),
+        Error::Worker(TlsWorkerFailure::Lost),
+        Error::DisallowedSignature {
+            scheme,
+            algorithm: AlgorithmId::Pkcs1Sha256,
+        },
+        Error::Truncated,
+        Error::OutputQueued,
+        Error::AlertReceived(A::UnknownCa),
+        Error::InappropriateState,
+        Error::InappropriateFallback,
+        Error::NoApplicationProtocol,
+        Error::FinishedInvalid,
+        Error::PeerSignatureInvalid(crate::x509::Error::Rsa(rsa::Error::Verification)),
+        Error::CertificateRequired,
+        Error::NoVerificationTime,
+        Error::MissingServerName,
+        Error::Entropy(RngError::Unavailable),
+        Error::SignerFailed(SignerFailure::new("no token")),
+        Error::OwnSignatureInvalid,
+        Error::ManualSignatureRequired,
+        Error::UnsupportedKeyType,
+        Error::UnsupportedSignatureScheme(scheme),
+        Error::ExtendedMasterSecretRequired,
+        Error::OutputBufferFull,
+        Error::NotTls,
+    ];
+    // Without a wildcard, so that a new variant is missed here. It belongs in the list above too.
+    let place = |error: &Error| match error {
+        Error::Internal(_) => 0,
+        Error::Exporter(_) => 1,
+        Error::RsaSigning(_) => 2,
+        Error::MlDsaSigning(_) => 3,
+        Error::Limit(_) => 4,
+        Error::Protocol(_) => 5,
+        Error::BadRecordMac => 6,
+        Error::NothingInCommon(_) => 7,
+        Error::OfferRefused(_) => 8,
+        Error::UnsupportedVersion(_) => 9,
+        Error::Certificate(_) => 10,
+        Error::VerifierUnavailable(_) => 11,
+        Error::Worker(_) => 12,
+        Error::DisallowedSignature { .. } => 13,
+        Error::Truncated => 14,
+        Error::OutputQueued => 15,
+        Error::AlertReceived(_) => 16,
+        Error::InappropriateState => 17,
+        Error::InappropriateFallback => 18,
+        Error::NoApplicationProtocol => 19,
+        Error::FinishedInvalid => 20,
+        Error::PeerSignatureInvalid(_) => 21,
+        Error::CertificateRequired => 22,
+        Error::NoVerificationTime => 23,
+        Error::MissingServerName => 24,
+        Error::Entropy(_) => 25,
+        Error::SignerFailed(_) => 26,
+        Error::OwnSignatureInvalid => 27,
+        Error::ManualSignatureRequired => 28,
+        Error::UnsupportedKeyType => 29,
+        Error::UnsupportedSignatureScheme(_) => 30,
+        Error::ExtendedMasterSecretRequired => 31,
+        Error::OutputBufferFull => 32,
+        Error::NotTls => 33,
+    };
+    let mut seen = [false; 34];
+    for error in all {
+        seen[place(&error)] = true;
+        let expected = match error.diagnostic().class() {
+            Class::Local | Class::Truncated => true,
+            // An alert is not answered with another, and so much that says nothing breaks no rule.
+            Class::Peer => {
+                error.peer_alert().is_some() || error == Error::Limit(TlsLimit::QuietBytes)
+            }
+        };
+        let internal = error.alert() == A::InternalError;
+        assert_eq!(internal, expected, "{error:?}");
+    }
+    assert!(seen.iter().all(|&seen| seen), "{seen:?}");
+}
+
 /// The mark for those who do not know this type says what `peer_alert` does, whatever
 /// a signer or a verifier gives as its cause.
 #[test]
 fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
-    use crate::tls::{Offer, OfferRefused, SignerFailure, VerifierUnavailable};
+    use crate::tls::{SignerFailure, VerifierUnavailable};
     use straumr_base::SaidByPeer;
 
-    let refused = || {
-        let offer = alloc::sync::Arc::new(Offer {
-            versions: crate::tls::Versions::Tls13,
-            groups: alloc::vec::Vec::new(),
-            first_shares: alloc::vec::Vec::new(),
-            cipher_suites: alloc::vec::Vec::new(),
-            signature_schemes: alloc::vec::Vec::new(),
-            advice: crate::tls::plan::Advice::new(alloc::vec::Vec::new()),
-        });
-        Error::OfferRefused(OfferRefused::new(A::CloseNotify, offer, None))
-    };
     let alert = || Error::AlertReceived(A::BadCertificate);
     for error in [alert(), refused()] {
         assert!(error.peer_alert().is_some());
@@ -156,38 +266,69 @@ fn unsupported_scheme_names_known_codes() {
 #[test]
 fn local_failures_keep_their_alerts() {
     use super::{ExporterFault as E, InternalFault as I};
+    use straumr_diagnostics::{TlsFailure, TlsFailureClass};
     for (error, code) in [
-        (Error::Internal(I::SessionIdLength), 40),
-        (Error::Internal(I::CipherSuitesLength), 40),
-        (Error::Internal(I::ExtensionLength), 40),
-        (Error::Internal(I::ExtensionsLength), 40),
-        (Error::Internal(I::ServerNameLength), 40),
-        (Error::Internal(I::UnsupportedGroup), 40),
-        (Error::Internal(I::MissingTrafficSecrets), 47),
-        (Error::Internal(I::MissingApplicationEpoch), 10),
-        (Error::Internal(I::KeyExchangeCurve), 47),
-        (Error::Internal(I::SchemeWithoutVerifier), 47),
-        (Error::Internal(I::MissingRecordSizeLimit), 110),
-        (Error::Internal(I::RecordLength), 22),
+        (Error::Internal(I::HandshakeState), 80),
+        (Error::Internal(I::RecordEpoch), 80),
+        (Error::Internal(I::OpeningBuffer), 80),
+        (Error::Internal(I::MissingSuite), 80),
+        (Error::Internal(I::MissingKeyShare), 80),
+        (Error::Internal(I::MissingEphemeral), 80),
+        (Error::Internal(I::MissingSigner), 80),
+        (Error::Internal(I::ExternalSigner12), 80),
+        (Error::Internal(I::SigningMode), 80),
+        (Error::Internal(I::FirstShares), 80),
+        (Error::Internal(I::VerifierRole), 80),
+        (Error::Internal(I::SessionIdLength), 80),
+        (Error::Internal(I::CipherSuitesLength), 80),
+        (Error::Internal(I::ExtensionLength), 80),
+        (Error::Internal(I::ExtensionsLength), 80),
+        (Error::Internal(I::ServerNameLength), 80),
+        (Error::Internal(I::UnsupportedGroup), 80),
+        (Error::Internal(I::MissingTrafficSecrets), 80),
+        (Error::Internal(I::MissingApplicationEpoch), 80),
+        (Error::Internal(I::KeyExchangeCurve), 80),
+        (Error::Internal(I::SchemeWithoutVerifier), 80),
+        (Error::Internal(I::MissingRecordSizeLimit), 80),
+        (Error::Internal(I::RecordLength), 80),
         (
             Error::Internal(I::RecordSeal(
                 straumr_crypto::cipher::AeadLengthError::Payload(0),
             )),
-            22,
+            80,
         ),
-        (Error::Exporter(E::ReservedLabel), 47),
-        (Error::Exporter(E::ContextLength), 47),
-        (Error::Exporter(E::OutputLength), 47),
-        (Error::Exporter(E::LabelLength), 47),
+        (
+            Error::MlDsaSigning(straumr_crypto::mldsa::Error::UnexpectedAlgorithm),
+            80,
+        ),
+        (
+            Error::SignerFailed(crate::tls::SignerFailure::new(std::io::Error::other(
+                "device",
+            ))),
+            80,
+        ),
+        (Error::Exporter(E::ReservedLabel), 80),
+        (Error::Exporter(E::ContextLength), 80),
+        (Error::Exporter(E::OutputLength), 80),
+        (Error::Exporter(E::LabelLength), 80),
         (
             Error::RsaSigning(straumr_crypto::rsa::Error::PssCapacity {
                 available: 64,
                 digest: 32,
                 salt: 32,
             }),
-            40,
+            80,
         ),
     ] {
+        let diagnostic = error.diagnostic();
+        assert_eq!(diagnostic.class(), TlsFailureClass::Local);
+        match &error {
+            Error::Internal(_) => assert_eq!(diagnostic, TlsFailure::Internal),
+            Error::MlDsaSigning(_) | Error::RsaSigning(_) | Error::SignerFailed(_) => {
+                assert_eq!(diagnostic, TlsFailure::Signer);
+            }
+            _ => assert_eq!(diagnostic, TlsFailure::Misuse),
+        }
         assert_eq!(error.alert().as_u8(), code);
         assert_eq!(error.alert_tls12(), error.alert());
         assert_eq!(error.peer_alert(), None);

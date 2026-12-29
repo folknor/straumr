@@ -497,9 +497,7 @@ events! {
         connection: ServerConnection,
         phase: ServerPhase,
     },
-    /// What had failed has succeeded again, after a
-    /// [`ServerAcceptRetry`](Self::ServerAcceptRetry) or a
-    /// [`ServerPollWaitFailed`](Self::ServerPollWaitFailed).
+    /// What had failed has succeeded again. `from` says which streak of failures this ends.
     ServerRecovered {
         server: Option<ServerId>,
         from: ServerStreak,
@@ -538,13 +536,13 @@ events! {
         server: Option<ServerId>,
         forced: bool,
     },
+    /// A waiting handler has no wake descriptor and looks for the end of its client at an interval.
+    /// Once per streak, whose end is [`ServerRecovered`](Self::ServerRecovered). The total counts
+    /// every such wait.
     ServerHandlerSampling {
         server: Option<ServerId>,
         reason: HandlerWaitFailure,
         total: u64,
-    },
-    ServerHandlerRecovered {
-        server: Option<ServerId>,
     },
     ServerStubWaiting {
         server: Option<ServerId>,
@@ -722,11 +720,11 @@ events! {
     TlsKeyLogEnabled {
         role: TlsRole,
     },
+    /// A line of a key log was lost, or the log takes no more of them. Told when the failure is
+    /// not that of the line before.
     TlsKeyLogFailed {
-        sink: usize,
-        write: Option<std::io::ErrorKind>,
-        flush: Option<std::io::ErrorKind>,
-        exhausted: bool,
+        sink: KeyLogId,
+        failure: KeyLogFailure,
     },
     /// A candidate path was given up at the certificate at `child_index` in the peer's
     /// chain, which would have come below a trust anchor (`anchor`) or below another

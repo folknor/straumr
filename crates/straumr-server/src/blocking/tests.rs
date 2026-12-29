@@ -860,3 +860,48 @@ fn listener_configuration_precedes_address_resolution() {
         }
     }
 }
+
+#[test]
+fn expiry_during_decoding_only_overrides_success() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (chunk, malformed) in [
+        (&b"z\r\n"[..], true),
+        (b"1\r\na\r\n", false),
+        (b"0\r\n\r\n", false),
+    ] {
+        let mut conn = ServerConn::new();
+        let head = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(conn.feed(head), head.len());
+        assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
+        assert_eq!(conn.feed(chunk), chunk.len());
+
+        // The connection check and the start of the poll are in time.
+        // The first sample after the poll is late.
+        let calls = AtomicUsize::new(0);
+        let clock = straumr_test_support::SkewedClock::new(move || {
+            if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(7200)
+            }
+        });
+        let mut config = Config::default();
+        config.transport.clocks.monotonic = Some(clock);
+        config.transport.connection_timeout = Duration::MAX;
+        let start = Instant::now();
+        let body = driver(config, start)
+            .collect(
+                &mut Script::new(&[]),
+                &mut conn,
+                Deadline::after(start, Duration::from_secs(3600)),
+                BodyBudget::collection(BodyLimit(10)),
+                false,
+            )
+            .unwrap();
+        if malformed {
+            assert!(matches!(body, Err(BodyError::Peer(_))));
+        } else {
+            assert!(matches!(body, Err(BodyError::Timeout(UploadLimit::Total))));
+        }
+    }
+}

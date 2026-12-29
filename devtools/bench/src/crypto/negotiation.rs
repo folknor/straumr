@@ -317,6 +317,9 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     if count == 0 {
         return Err(args.reject("--count must be positive"));
     }
+    if ending != Ending::Completed && (client_auth || group.is_some()) {
+        return Err(args.reject("a refusal needs the default groups and no client authentication"));
+    }
     let mut phases = Phases::start(markers);
     let (client_root, client_leaf) = (args.path("client-root")?, args.path("client-leaf")?);
     let key = args.path("key")?;
@@ -325,9 +328,6 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     // The same key, read again: an RSA key caches what its signatures need, and
     // the two ends share no such cache.
     let client = Identity::load(&client_root, &client_leaf, &key)?;
-    if ending != Ending::Completed && (client_auth || group.is_some()) {
-        return Err("a refusal needs the default groups and no client authentication".to_owned());
-    }
     // In TLS 1.2 the list of groups is about certificates too, so any other ECDSA
     // identity would be a second reason to refuse.
     if ending == Ending::NoGroup && !server.has_curve(CurveId::P256) {

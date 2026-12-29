@@ -134,13 +134,36 @@ impl TransportRoute {
 pub enum Hop {
     Plain,
     ProxyTls,
+    /// The connector owns stream security and error handling. For an HTTPS
+    /// target it promises to have authenticated the origin itself.
     Opaque,
 }
 
-#[derive(Clone, Copy)]
-enum Security {
+/// What the connector declares about the stream, including whose TLS
+/// failures a driver can attribute and which handshake a response carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Security {
     Hop(Hop),
     Origin(Option<HandshakeInfo>),
+}
+
+impl Security {
+    pub fn tls_peer(self) -> Option<TlsPeer> {
+        match self {
+            Security::Origin(_) => Some(TlsPeer::Origin),
+            Security::Hop(Hop::ProxyTls) => Some(TlsPeer::Proxy),
+            Security::Hop(Hop::Plain | Hop::Opaque) => None,
+        }
+    }
+    pub fn origin_handshake(self) -> Option<HandshakeInfo> {
+        match self {
+            Security::Origin(info) => info,
+            Security::Hop(_) => None,
+        }
+    }
+    pub fn is_plain(self) -> bool {
+        matches!(self, Self::Hop(Hop::Plain))
+    }
 }
 
 /// The stream drops before the forwarder releases its authorization turn.
@@ -155,11 +178,62 @@ pub struct Transport {
 pub struct TransportParts {
     pub io: Box<dyn Duplex>,
     pub route: TransportRoute,
-    pub tls_peer: Option<TlsPeer>,
-    pub origin_handshake: Option<HandshakeInfo>,
-    pub plain: bool,
+    pub security: Security,
+}
+
+/// An origin stream speaking exactly the protocol requested by
+/// [Target::connect_tunnel]. No forwarding exchange is needed.
+pub struct TunnelParts {
+    pub io: Box<dyn Duplex>,
+    pub security: Security,
 }
 impl Transport {
+    pub(super) fn check(
+        &self,
+        scheme: straumr_http_core::Scheme,
+        requirement: RouteRequirement,
+        preferred: Protocol,
+    ) -> Result<()> {
+        let http = scheme == straumr_http_core::Scheme::Http;
+        // HTTP needs no origin authentication. A connector can still supply
+        // it. For HTTPS, TLS to a proxy alone cannot vouch for the origin.
+        let valid = match &self.route {
+            TransportRoute::Forward(_) => http && requirement == RouteRequirement::Any,
+            TransportRoute::Origin(protocol) => {
+                // ProtocolPolicy permits custom connectors to settle on either
+                // version. An upgrade needs the exact protocol it asked for.
+                let protocol_ok = requirement == RouteRequirement::Any || *protocol == preferred;
+                let secure = matches!(
+                    self.security,
+                    Security::Origin(_) | Security::Hop(Hop::Opaque)
+                );
+                protocol_ok && (http || secure)
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::invalid(InvalidRequest::Route))
+        }
+    }
+
+    /// For a stream that nobody is going to use. Nothing was sent on it, so one attempt to close
+    /// it can leave nothing half said, and by that a TLS peer knows that the end is meant (RFC
+    /// 8446 section 6.1). The stream can be the caller's, and its panic must not take the place
+    /// of the error that is being returned. It goes before the route, which can hold the turn to
+    /// try a password at a proxy: nothing may go out once another has that.
+    pub(super) fn abandon(self) {
+        let TransportParts { route, mut io, .. } = self.into_parts();
+        contain(|| {
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Poll::Ready(Err(error)) = Pin::new(&mut io).poll_close(&mut cx) {
+                straumr_time::discard_foreign(error);
+            }
+        });
+        discard(io);
+        discard(route);
+    }
+
     /// A plain origin stream. Custom streams must follow the [Duplex] contract.
     pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
         Self::tunnel(io, protocol, Hop::Plain)
@@ -203,23 +277,14 @@ impl Transport {
         self.route.protocol()
     }
     pub fn tls_peer(&self) -> Option<TlsPeer> {
-        match self.security {
-            Security::Origin(_) => Some(TlsPeer::Origin),
-            Security::Hop(Hop::ProxyTls) => Some(TlsPeer::Proxy),
-            Security::Hop(Hop::Plain | Hop::Opaque) => None,
-        }
+        self.security.tls_peer()
     }
     pub fn origin_handshake(&self) -> Option<HandshakeInfo> {
-        match self.security {
-            Security::Origin(info) => info,
-            Security::Hop(_) => None,
-        }
+        self.security.origin_handshake()
     }
     pub fn into_parts(self) -> TransportParts {
         TransportParts {
-            tls_peer: self.tls_peer(),
-            origin_handshake: self.origin_handshake(),
-            plain: matches!(self.security, Security::Hop(Hop::Plain)),
+            security: self.security,
             io: self.io,
             route: self.route,
         }

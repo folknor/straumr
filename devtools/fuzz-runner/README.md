@@ -30,9 +30,12 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
   files from `corpus/TARGET`. Keep other writers out. Back up local corpora and
   `artifacts/TARGET` before cleaning ignored files.
 - The supervisor watches each input, including seed checks and gate replay. A worker
-  stuck on an input for over five seconds is killed and reaped. The supervisor saves
-  the bytes under `artifacts/TARGET`. A timeout during seed checks gives no result,
-  just like any other seed failure. The timed budget starts after these checks.
+  stuck on an input for over five seconds is killed and reaped. On a timeout or
+  unexpected exit during an input, the supervisor saves the bytes under
+  `artifacts/TARGET`. Timed runs report the random seed and count the input as
+  failed. During seed checks they report `seeds` instead, which gives no result.
+  Checkpoint write errors during seed checks report `error`. The timed budget
+  starts after seed checks.
 
 ## Add a target
 
@@ -49,5 +52,10 @@ devtools/fuzz-runner/fuzz_runner.py general run --all
    declared and witnessed marks. Edit the package's `milestones.txt` deliberately,
    keeping targets and marks sorted. The gate never rewrites expectations.
 4. Save a reproducer as raw bytes under `regressions/TARGET/NAME` and check it
-   with `replay`. Put assertions about a specific decoded value in the crate's tests.
+   with `replay`. Give it one sorted line in the package's `regressions.txt`,
+   such as `bodies/zstd-reserved-bits-in-the-modes | corrupt`. Use just
+   `TARGET/NAME` for no marks. Separate sorted marks with ` | `. The gate
+   compares every path and its full set of marks, including unexpected additions.
+   Review changes against the original failure before editing the list. Put
+   assertions about a specific decoded value in the crate's tests.
    Run `brokkr check` for the full gate.

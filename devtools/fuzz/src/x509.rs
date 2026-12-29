@@ -13,7 +13,7 @@ use straumr_crypto::{
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
 use straumr_tls::{
     signature_registry::SignaturePolicy,
-    tls::{CrlStore, RootCertStore},
+    tls::{Admission, CrlStore, RootCertStore, StoreError},
     x509::{
         CertSigner, Certificate, CertificateRevocationList, CertificationRequest, Extension,
         ListedSct, Name, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, OcspSigner,
@@ -226,7 +226,14 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
 
     let mut roots = RootCertStore::new();
     let added = roots.add_der(data);
-    assert_eq!(added, roots.add_pem(&cert.to_pem()));
+    let again = roots.add_pem(&cert.to_pem());
+    match &added {
+        Ok(admission) => {
+            assert_eq!(*admission, Admission::Inserted);
+            assert_eq!(again, Ok(Admission::AlreadyGranted));
+        }
+        Err(_) => assert_eq!(again, added),
+    }
     assert_eq!(added.is_ok(), roots.add_all_pem(&cert.to_pem()).is_ok());
     assert_eq!(roots.len(), usize::from(added.is_ok()));
     if added.is_ok() {
@@ -425,6 +432,13 @@ fn request(data: &[u8], marks: &mut Marks) {
 
 fn crls() -> Vec<Seed> {
     let [empty, several] = fixtures::crls();
+    // The extension with the number becomes one that nobody knows and nobody has to.
+    let mut numberless = empty.to_der().to_vec();
+    let number = numberless
+        .windows(5)
+        .position(|window| window == [6, 3, 0x55, 0x1d, 20])
+        .unwrap();
+    numberless[number + 4] = 99;
     vec![
         Seed::new(
             "empty",
@@ -436,15 +450,17 @@ fn crls() -> Vec<Seed> {
             several.to_der(),
             &["read", "entries", "number", "verified", "stored"],
         ),
+        Seed::new("no number", numberless, &["read", "not admitted"]),
     ]
 }
 
 /// A CRL that was made has entries that can be read, and the lookup answers for exactly them.
+/// A store takes those of them that could decide something, however they are handed to it.
 fn crl(data: &[u8], marks: &mut Marks) {
     let mut store = CrlStore::new();
-    let stored = store.add_der(data.to_vec()).is_ok();
+    let stored = store.add_der(data.to_vec());
     let Ok(list) = CertificateRevocationList::from_der(data.to_vec()) else {
-        assert!(!stored);
+        assert!(stored.is_err());
         return;
     };
     let pem = list.to_pem();
@@ -452,14 +468,22 @@ fn crl(data: &[u8], marks: &mut Marks) {
         CertificateRevocationList::from_pem(&pem).as_ref(),
         Ok(&list)
     );
-    // The same list counts once.
-    assert!(stored && store.add_pem(&pem).is_ok());
-    assert_eq!(store.len(), 1);
-    let bundle = store.add_all_pem(&pem).unwrap();
-    assert_eq!((bundle.accepted, bundle.loaded), (1, 0));
-    assert!(bundle.skipped.is_empty());
-    assert_eq!(store.len(), 1);
-    marks.reached("stored");
+    assert_eq!(stored, list.check_admission().map_err(StoreError::Crl));
+    assert_eq!(store.add_pem(&pem), stored);
+    assert_eq!(store.add(list.clone()), stored);
+    let bundle = store.add_all_pem(&pem);
+    if stored.is_ok() {
+        // The same list counts once.
+        let bundle = bundle.unwrap();
+        assert_eq!((bundle.accepted, bundle.loaded), (1, 0));
+        assert!(bundle.skipped.is_empty());
+        assert_eq!(store.len(), 1);
+        marks.reached("stored");
+    } else {
+        assert_eq!(bundle.unwrap_err().skipped.len(), 1);
+        assert!(store.is_empty());
+        marks.reached("not admitted");
+    }
 
     assert_eq!(
         Name::from_der(list.issuer().to_der()).as_ref(),

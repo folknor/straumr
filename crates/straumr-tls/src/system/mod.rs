@@ -110,6 +110,7 @@ enum Backend {
         /// With at least one anchor, or loading them has failed.
         roots: RootCertStore,
         skipped: Vec<crate::Skipped>,
+        skipped_count: usize,
     },
 }
 
@@ -167,8 +168,11 @@ impl SystemTrust {
         }
         let report = installed(&mut roots);
         report.outcome()?;
-        let skipped = report.skipped;
-        Ok(Self(Backend::BuiltIn { roots, skipped }))
+        Ok(Self(Backend::BuiltIn {
+            roots,
+            skipped_count: report.skipped_count(),
+            skipped: report.skipped,
+        }))
     }
 
     /// Whether feeding a connection during its handshake can block on disk or
@@ -182,8 +186,19 @@ impl SystemTrust {
         }
     }
 
-    /// Installed root files and certificates that were left out because
-    /// they could not be read or used. Empty when using a platform verifier.
+    /// Total failures reading or using installed root sources and certificates,
+    /// including failures beyond the sample. Zero with a platform verifier.
+    pub fn skipped_count(&self) -> usize {
+        match &self.0 {
+            #[cfg(any(windows, target_os = "macos", test))]
+            Backend::Platform(_) => 0,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            Backend::BuiltIn { skipped_count, .. } => *skipped_count,
+        }
+    }
+
+    /// The first 64 failures in encounter order. See [`Self::skipped_count`]
+    /// for the total. Empty when using a platform verifier.
     pub fn skipped(&self) -> &[crate::Skipped] {
         match &self.0 {
             #[cfg(any(windows, target_os = "macos", test))]

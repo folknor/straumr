@@ -99,7 +99,7 @@ impl ::tokio::io::AsyncRead for Stream {
     ) -> Poll<io::Result<()>> {
         let read = Pin::new(&mut self.connected.io).poll_read(cx, buf.initialize_unfilled());
         let n = ready!(poll_stream(
-            checked_count(straumr_base::Transfer::Read, read, buf.remaining()),
+            read.map(|r| straumr_base::Transfer::Read.count(buf.remaining(), r)),
             cx
         ))?;
         buf.advance(n);
@@ -115,7 +115,7 @@ impl ::tokio::io::AsyncWrite for Stream {
     ) -> Poll<io::Result<usize>> {
         let written = Pin::new(&mut self.connected.io).poll_write(cx, buf);
         poll_stream(
-            checked_count(straumr_base::Transfer::Write, written, buf.len()),
+            written.map(|r| straumr_base::Transfer::Write.count(buf.len(), r)),
             cx,
         )
     }

@@ -1,6 +1,8 @@
 //! Issue complete CRLs.
 use super::*;
+use crate::x509::extension::{authority_key_identifier, subject_key_identifier};
 use crate::x509::serial::IssuableNumber;
+
 /// Builder for a [`CertificateRevocationList`].
 pub struct CrlBuilder {
     issuer: Name,
@@ -72,19 +74,23 @@ impl CrlBuilder {
     }
 
     /// Signs the accumulated CRL with `signer`, producing a
-    /// [`CertificateRevocationList`].
+    /// [`CertificateRevocationList`]. Uses the method 1 identifier of the
+    /// signing key (RFC 5280 §4.2.1.2). If the CA certificate uses another
+    /// identifier, pass it to [`Self::prepare`] and use [`PreparedCrl::sign_with_rng`].
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
         // system source: `sign_with_rng` takes another
         self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
     }
 
-    /// Signs the list with a caller-supplied source for signing and blinding.
+    /// Like [`Self::sign`] with a caller-supplied source for signing and blinding.
     pub fn sign_with_rng(
         self,
         signer: &CertSigner<'_>,
         rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
     ) -> Result<CertificateRevocationList, CrlError> {
-        let prepared = self.prepare(signer.algorithm())?;
+        let ski = subject_key_identifier(&signer.public_key())?;
+        let identifier = Reader::new(&ski.value).read_octet_string()?;
+        let prepared = self.prepare(signer.algorithm(), identifier)?;
         prepared.sign_with_rng(signer, rng)
     }
 
@@ -97,19 +103,29 @@ impl CrlBuilder {
     /// No key material is required here - `sig_alg` must match the algorithm
     /// the external signer will use, since it is written into both the inner
     /// `signature` field and the outer `signatureAlgorithm`.
-    pub fn prepare(self, sig_alg: SignatureAlgId) -> Result<PreparedCrl, Error> {
+    ///
+    /// Supply the issuer certificate's subject key identifier as raw octets
+    /// for the mandatory authority key identifier (RFC 5280 §5.2.1).
+    pub fn prepare(self, sig_alg: SignatureAlgId, issuer_ski: &[u8]) -> Result<PreparedCrl, Error> {
+        if issuer_ski.is_empty() {
+            return Err(straumr_crypto::der::Error::Malformed.into());
+        }
         let algid = sig_alg.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
             self.issuer.to_der(),
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
-            Some(&self.crl_number),
+            &[
+                crl_number_extension(self.crl_number.magnitude()),
+                authority_key_identifier(issuer_ski),
+            ],
             &algid,
         )?;
         Ok(PreparedCrl {
             tbs,
             algorithm: sig_alg,
+            entries: self.entries.len(),
         })
     }
 }
@@ -122,6 +138,7 @@ impl CrlBuilder {
 pub struct PreparedCrl {
     pub(super) tbs: Vec<u8>,
     pub(super) algorithm: SignatureAlgId,
+    entries: usize,
 }
 
 impl PreparedCrl {
@@ -146,15 +163,19 @@ impl PreparedCrl {
     /// Assembles the final `CertificateList` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoding as documented on
     /// the [`SignatureAlgId`] variant).
-    /// The assembled DER goes through [`CertificateRevocationList::from_der`],
-    /// which checks structure. It does not verify the signature.
+    /// Checks structure without verifying the signature. The list was already
+    /// built locally, so no input budget can refuse it after signing.
     pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
         let der = encode_sequence(&crate::x509::signed::signed_fields(
             self.tbs,
             &self.algorithm.algorithm_identifier(),
             signature,
         ));
-        CertificateRevocationList::from_der(der)
+        let budget = crate::x509::ParseBudget {
+            bytes: der.len(),
+            records: self.entries,
+        };
+        CertificateRevocationList::from_der_with_budget(der, budget)
     }
 }
 
@@ -201,14 +222,13 @@ fn crl_number_extension(number: &[u8]) -> crate::x509::Extension {
 }
 
 /// Encodes a `TBSCertList`, with the inner `signature` algid set to `algid`
-/// (DER bytes - the outer `signatureAlgorithm` must equal this) and, when
-/// `crl_number` is given, a `crlExtensions` block holding the `cRLNumber`.
+/// (DER bytes - the outer `signatureAlgorithm` must equal this).
 pub(super) fn encode_tbs_cert_list(
     issuer_der: &[u8],
     this_update: &Time,
     next_update: Option<&Time>,
     entries: &[RevokedCertificate],
-    crl_number: Option<&IssuableNumber>,
+    extensions: &[crate::x509::Extension],
     algid: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // A serial listed twice makes a CRL no parser here accepts: refused
@@ -232,9 +252,8 @@ pub(super) fn encode_tbs_cert_list(
         body.extend_from_slice(&encode_sequence(&list));
     }
     // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
-    if let Some(number) = crl_number {
-        let exts =
-            crate::x509::extension::encode_extensions(&[crl_number_extension(number.magnitude())]);
+    if !extensions.is_empty() {
+        let exts = crate::x509::extension::encode_extensions(extensions);
         body.extend_from_slice(&encode_context::<0>(&exts));
     }
     Ok(encode_sequence(&body))

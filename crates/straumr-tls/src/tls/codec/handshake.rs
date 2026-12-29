@@ -228,6 +228,13 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
                 sig_algs = Some(ext::parse_signature_algorithms(&body, THIS.extension(ty))?);
             }
             ext::Request::CertificateSignatures => {
+                // RFC 9846 §4.5.1.2 clarifies RFC 8446 §4.4.2.3. A client
+                // without a matching chain may send a fallback. We have one
+                // identity, so the choice is the same whether this list (or
+                // signature_algorithms in its absence) matches or not.
+                // Identity construction rejects SHA-1 except on self-signed
+                // certificates, which are exempt. CertificateVerify still
+                // has to match signature_algorithms. Validate both lists.
                 ext::parse_signature_algorithms(&body, THIS.extension(ty))?;
             }
             ext::Request::Ignore | ext::Request::EarlyData => {}

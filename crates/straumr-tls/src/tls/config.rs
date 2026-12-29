@@ -160,19 +160,23 @@ impl ClientSettings {
         if let Some(trust) = trust {
             self.check_trust(trust.auth(), private, &resolved)?;
         }
-        let plan = &resolved.plan;
+        Self::check_alpn(&resolved.plan, &alpn)?;
+        Ok((resolved, alpn))
+    }
+
+    fn check_alpn(plan: &Offer, alpn: &AlpnOffer) -> Result<(), ConfigError> {
         let old = plan.versions != Versions::Tls13;
         let missing_p256 = !plan.groups.contains(&NamedGroup::Secp256r1);
         let missing_suite = !plan
             .cipher_suites
             .contains(&SupportedCipherSuite::EcdheRsaAes128GcmSha256);
-        if old && (missing_p256 || missing_suite) && self.alpn_protocols.iter().any(|p| p == H2) {
+        if old && (missing_p256 || missing_suite) && alpn.names().iter().any(|p| p == H2) {
             return Err(ConfigError::Http2Baseline {
                 missing_p256,
                 missing_suite,
             });
         }
-        Ok((resolved, alpn))
+        Ok(())
     }
 
     /// Trust is chosen apart from the algorithms, and not every choice can enforce them.
@@ -192,6 +196,9 @@ impl ClientSettings {
             if let Some(setting) = unchecked {
                 return Err(ConfigError::NotInProfile(setting));
             }
+        }
+        if matches!(auth, ServerAuth::Dangerous) && !self.common.crls.is_empty() {
+            return Err(ConfigError::CrlsWithUncheckedTrust);
         }
         let ServerAuth::Platform { verifier, .. } = auth else {
             return Ok(());
@@ -448,6 +455,55 @@ impl ClientConfig {
         named
     }
 
+    /// Offer another ALPN list with the same compiled policy and identity.
+    /// The list must fit the hello and meet the same HTTP/2 rules as at build time.
+    /// A variant keeps the existing key log without announcing it again.
+    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+        if self.alpn_protocols() == protocols.as_slice() {
+            return Ok(self.clone());
+        }
+        let names: Arc<[Vec<u8>]> = protocols.into();
+        let alpn = AlpnOffer::new(Arc::clone(&names))?;
+        ClientSettings::check_alpn(self.offer(), &alpn)?;
+        let mut variant = self.clone();
+        Arc::make_mut(&mut variant.settings).alpn_protocols = names;
+        let engines = Arc::make_mut(&mut variant.engines);
+        Arc::make_mut(&mut engines.common).alpn_protocols = alpn;
+        Ok(variant)
+    }
+
+    /// Apply driver overrides to a factory's configuration. Each absent override
+    /// keeps the factory's setting. These settings leave the offer, identity,
+    /// trust and key log intact. The private profile still requires EMS.
+    pub fn with_runtime(
+        mut self,
+        require_extended_master_secret: Option<bool>,
+        entropy: Option<Arc<dyn EntropySource>>,
+        clock: Option<Arc<dyn WallClock>>,
+    ) -> Result<Self, ConfigError> {
+        let settings = Arc::make_mut(&mut self.settings);
+        let common = &mut settings.common;
+        if let Some(required) = require_extended_master_secret {
+            common.require_extended_master_secret = required;
+        }
+        if let Some(source) = entropy {
+            common.rng = source;
+        }
+        if let Some(clock) = clock {
+            common.clock = clock;
+        }
+        common.check(settings.policy.is_private())?;
+        let engines = Arc::make_mut(&mut self.engines);
+        engines.rng = Arc::clone(&common.rng);
+        let core = &mut Arc::make_mut(&mut engines.common).core;
+        *core = super::opts::EngineCommon::new(
+            common,
+            core.signature_policy.clone(),
+            core.issuer_policy.clone(),
+        );
+        Ok(self)
+    }
+
     /// What the first hello of a connection offers. An identity can make this less than what
     /// [`ClientPolicy::offer`] says: with a [`SigningKey::External`](super::SigningKey::External)
     /// or any [`HandshakeSigner`](super::HandshakeSigner) TLS 1.2 is off.
@@ -652,6 +708,8 @@ macro_rules! common_settings {
             }
 
             /// Installs CRLs, consulted when the peer's chain is validated.
+            /// A nonempty store requires built-in chain verification, even when
+            /// an additional verifier is installed.
             pub fn crls(mut self, store: CrlStore) -> Self {
                 self.settings.common.crls = store;
                 self
@@ -889,4 +947,70 @@ impl ServerConfigBuilder {
             engines: Arc::new(engines),
         })
     }
+}
+
+#[test]
+fn unchecked_trust_refuses_local_revocation_lists() {
+    use crate::x509::{CertSigner, CrlBuilder, DistinguishedName};
+
+    let builder = || {
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::dangerously_accept_invalid_certificates(),
+        )
+    };
+    assert!(builder().crls(CrlStore::new()).build().is_ok());
+    let key = crate::test_util::rsa_test_key_a();
+    let issuer = DistinguishedName::common_name("unchecked");
+    let list = CrlBuilder::new(
+        &issuer,
+        1.into(),
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    )
+    .unwrap()
+    .sign(&CertSigner::Rsa(&key))
+    .unwrap();
+    let mut lists = CrlStore::new();
+    lists.add(list).unwrap();
+    let settings = builder().crls(lists);
+    assert_eq!(settings.check(), Err(ConfigError::CrlsWithUncheckedTrust));
+    assert_eq!(
+        settings.build().err(),
+        Some(ConfigError::CrlsWithUncheckedTrust)
+    );
+}
+
+#[test]
+fn runtime_variants_keep_builder_and_engine_in_agreement() {
+    let build = |policy| {
+        ClientConfig::builder(policy, Trust::in_a_stranger())
+            .build()
+            .unwrap()
+    };
+    let private = build(ClientPolicy::private());
+    assert_eq!(
+        private.with_runtime(Some(false), None, None).err(),
+        Some(ConfigError::NotInProfile(
+            PolicySetting::ExtendedMasterSecret
+        ))
+    );
+    let base = build(ClientPolicy::public());
+    let clock: Arc<dyn WallClock> = Arc::new(SystemClock);
+    let rng: Arc<dyn EntropySource> = Arc::new(OsRng);
+    let variant = base
+        .clone()
+        .with_runtime(
+            Some(false),
+            Some(Arc::clone(&rng)),
+            Some(Arc::clone(&clock)),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&base.engines.plan, &variant.engines.plan));
+    for config in [variant.clone(), variant.to_builder().build().unwrap()] {
+        assert!(!config.engines.common.core.require_extended_master_secret);
+        assert!(Arc::ptr_eq(&clock, &config.engines.common.core.clock));
+        assert!(Arc::ptr_eq(&rng, config.entropy_source()));
+    }
+    assert!(base.engines.common.core.require_extended_master_secret);
 }

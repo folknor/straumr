@@ -332,14 +332,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let total = chunk
         .checked_mul(chunks)
         .filter(|total| *total > 0)
-        .ok_or("--chunks: no work, or too much")?;
+        .ok_or_else(|| args.reject("--chunks: no work, or too much"))?;
     let in_memory = path.starts_with("memory");
     if in_memory && api == "blocking" {
-        return Err("a blocking tunnel takes sockets only".to_owned());
+        return Err(args.reject("a blocking tunnel takes sockets only"));
     }
 
-    isolate::enter(args, None)?;
-    let mut phases = Phases::start(markers);
+    let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(Duration::ZERO)?;
     let before = peer.counts()?;
     let routes = match &*path {

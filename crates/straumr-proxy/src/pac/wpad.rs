@@ -74,7 +74,7 @@ pub(super) fn fetchable(location: &str) -> bool {
     let place = location
         .split_once(':')
         .and_then(|(_, rest)| rest.strip_prefix("//"));
-    let clean = !location.contains(|c: char| c.is_whitespace() || c.is_control());
+    let clean = super::clean_location(location);
     web && clean
         && place.is_some_and(|p| !p.starts_with(['/', '\\']))
         && url::Url::parse(location).is_ok()

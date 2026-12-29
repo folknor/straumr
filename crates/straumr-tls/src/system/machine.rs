@@ -6,7 +6,8 @@ use super::{Extra, PlatformError, PlatformOperation};
 use crate::tls::pki::Stapled;
 use crate::tls::pki::{Judgement, Presentation, TrustAnchor};
 use crate::tls::{
-    CertChain, CertificateError, Error, PeerCertificates, ReferenceName, VerifierError,
+    CertChain, CertificateError, Error, InternalFault, PeerCertificates, ReferenceName,
+    VerifierError,
 };
 use crate::x509::Time;
 use alloc::{boxed::Box, vec::Vec};
@@ -26,7 +27,9 @@ pub(crate) struct Server<'a> {
 impl<'a> Server<'a> {
     /// The faults of the configuration and the clock come first, and are none of the server.
     pub(crate) fn of(peer: &PeerCertificates<'a>) -> Result<Self, VerifierError> {
-        let server = peer.server().ok_or(Error::InappropriateState)?;
+        let server = peer
+            .server()
+            .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
         let name = server.name.ok_or(Error::MissingServerName)?;
         let time = CheckedTime::new(server.time.ok_or(Error::NoVerificationTime)?)?;
         let sent = Presentation::new(peer.chain.as_slice(), server.stapled.ocsp)

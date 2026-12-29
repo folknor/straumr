@@ -260,3 +260,58 @@ fn graceful_wake_follows_head_idle_resume_and_claim() {
         assert_eq!(seat.reading(Entry::direct), (false, false));
     }
 }
+
+#[test]
+fn every_exit_before_listening_wakes_the_stop_waiter() {
+    for exit in ["server", "validation", "listen", "bell", "ready"] {
+        let mut config = Config {
+            cancel_on_disconnect: true,
+            ..Config::default()
+        };
+        config.exchange.keep_alive = false;
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let server = Server::bind("127.0.0.1:0", config).unwrap().with_events(tx);
+        let handle = server.shutdown_handle();
+        let mut stopped = handle.token().stopped();
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        assert!(std::pin::Pin::new(&mut stopped).poll(&mut cx).is_pending());
+        match exit {
+            "server" => drop(server),
+            "validation" => {
+                struct Waiting(crate::StopToken);
+                impl Drop for Waiting {
+                    fn drop(&mut self) {
+                        assert!(self.0.stopping());
+                    }
+                }
+                let waiting = Waiting(handle.token());
+                let result = server.serve(move |_| -> Decision {
+                    let _held = &waiting;
+                    panic!("invalid configuration")
+                });
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            }
+            "listen" => drop(server.into_listener()),
+            "bell" => {
+                let listen = server.into_listener().0;
+                assert!(
+                    listen
+                        .ready_with(|| Err(io::ErrorKind::Other.into()))
+                        .is_err()
+                );
+            }
+            "ready" => {
+                let ready = server.into_listener().0.ready().unwrap();
+                assert!(!handle.token().stopping());
+                drop(ready);
+            }
+            _ => unreachable!(),
+        }
+        assert!(handle.token().stopping(), "{exit}");
+        assert!(std::pin::Pin::new(&mut stopped).poll(&mut cx).is_ready());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+}

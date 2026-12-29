@@ -5,7 +5,8 @@ oldest first. Each run adds a line and none is taken out or overwritten.
 
 **When.** Before a release, as [releasing](releasing.md#checks-selected-by-hand) asks, or when the
 user asks for a run. Agents start none on their own. Between releases the gate replays the seeds
-and the saved inputs of every target.
+and the saved inputs of every target. Each package's `regressions.txt` lists the
+saved paths and the exact marks each must reach.
 
 **Who writes it.** The [shared runner](../devtools/fuzz-runner/README.md) does, when a run ends, and it reads the lines back. It skips a target that
 has passed for at least the seconds asked for if nothing the target is built from has changed
@@ -27,6 +28,9 @@ new lines. Whoever finds out what a failure was adds that to its notes.
   while it waits for the lock. Only a run with `no` is a reason to skip a later one.
 - **Result** is `passed`, `failed` if an input broke the target, or `no result` if it was not
   built, was stopped, expired during replay, failed its seed checks or lacked a valid terminal record.
+  An unexpected worker exit during an input counts as a failure of that input.
+  During seed checks it counts as a failed seed check. Both records include the
+  random seed and say where the supervisor saved the input or why it could not.
 
 The lines up to 2026-12-26 20:38:15 were added afterwards, from brokkr's history, git's reflog and the
 output of the runs. Their commit is the one that was checked out when brokkr began to build. `yes` and `no`

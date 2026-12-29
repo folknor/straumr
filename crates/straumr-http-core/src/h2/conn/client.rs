@@ -66,7 +66,6 @@ impl Connection<Client> {
                 most,
                 None,
                 s.receive.remaining(),
-                0,
             ) {
                 return reject(self, reason);
             }

@@ -259,7 +259,7 @@ fn mixed_issuance_and_revocation() {
             let crl = builder.sign(issuer).unwrap();
             crl.verify_signature_with(&issuer.public_key()).unwrap();
             let mut lists = CrlStore::new();
-            lists.add(crl);
+            lists.add(crl).unwrap();
             let error = verifier
                 .with_crls(lists)
                 .verify_server_path(&chain, &now)
@@ -513,7 +513,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
 
         let list = CrlBuilder::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
             .unwrap()
-            .prepare(alg)
+            .prepare(alg, &[1])
             .unwrap();
         let sig = sign(list.tbs(), change);
         let crl = list.finish(&sig).unwrap();

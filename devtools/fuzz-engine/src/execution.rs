@@ -118,13 +118,36 @@ pub(crate) fn replay_input(
     })
 }
 
+/// Keep failed expectations distinct from failures of the harness, even
+/// when the operating system reports invalid data.
+#[derive(Debug)]
+pub(crate) enum RunError {
+    Seeds(String),
+    Harness(io::Error),
+}
+
+impl From<io::Error> for RunError {
+    fn from(error: io::Error) -> Self {
+        Self::Harness(error)
+    }
+}
+
+impl From<RunError> for io::Error {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::Seeds(message) => Self::other(message),
+            RunError::Harness(error) => error,
+        }
+    }
+}
+
 /// Runs every seed of `target`, which has to reach what it states, and returns all the marks
 /// that they state together. Each is named before it runs, for one that ends the process.
 pub(crate) fn check_seeds(
     watch: &mut Watch,
     target: &Target,
     seeds: &[Seed],
-) -> io::Result<BTreeSet<&'static str>> {
+) -> Result<BTreeSet<&'static str>, RunError> {
     let now = watch.now;
     let mut stated = BTreeSet::new();
     for seed in seeds {
@@ -135,11 +158,11 @@ pub(crate) fn check_seeds(
                 execute(target, &seed.input, now)
             })?
             .map_err(|failed| {
-                io::Error::other(format!("{}: seed {} {failed}", target.name, seed.name))
+                RunError::Seeds(format!("{}: seed {} {failed}", target.name, seed.name))
             })?
             .marks;
         if reached != expected {
-            return Err(io::Error::other(format!(
+            return Err(RunError::Seeds(format!(
                 "{}: seed {} misses {:?} and reaches {:?} unexpectedly",
                 target.name,
                 seed.name,
@@ -150,7 +173,7 @@ pub(crate) fn check_seeds(
         stated.extend(expected);
     }
     if stated.is_empty() {
-        return Err(io::Error::other(format!(
+        return Err(RunError::Seeds(format!(
             "{}: no seed reaches anything",
             target.name
         )));
@@ -197,9 +220,8 @@ mod tests {
         assert_eq!(why(2).unwrap_err(), Failure::Unstated("other"));
         assert_eq!(why(3).unwrap().marks, stated);
         let seeds = [Seed::new("bad", [0], &["read"])];
-        let error = check_seeds(&mut Watch::default(), &TARGET, &seeds)
-            .unwrap_err()
-            .to_string();
+        let error = check_seeds(&mut Watch::default(), &TARGET, &seeds).unwrap_err();
+        let error = io::Error::from(error).to_string();
         assert!(error.starts_with("t: seed bad panicked ("), "{error}");
     }
 
@@ -225,7 +247,8 @@ mod tests {
         }
         let check = |seeds| {
             let target = target(seeds);
-            check_seeds(&mut Watch::default(), &target, &seeds()).map_err(|error| error.to_string())
+            check_seeds(&mut Watch::default(), &target, &seeds())
+                .map_err(|error| io::Error::from(error).to_string())
         };
         let good = check(|| {
             vec![

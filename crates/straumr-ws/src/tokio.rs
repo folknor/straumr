@@ -156,7 +156,7 @@ use crate::{
 #[cfg(feature = "dial")]
 pub use crate::dial::tokio::{Stream, dial};
 
-use crate::tuning::{STACK_READ, TURN};
+use crate::tuning::STACK_READ;
 
 // ---------------------------------------------------------------------------
 // Wakers
@@ -194,7 +194,7 @@ struct Turn<'a, 'b> {
     wakers: &'a Wakers,
     split: bool,
     side: Side,
-    budget: usize,
+    budget: straumr_time::Budget,
     /// This side used its budget or has newly queued output to drive.
     again: bool,
     /// The other side may have something to do now.
@@ -216,11 +216,10 @@ impl Turn<'_, '_> {
     /// on in another poll.
     fn spend(&mut self) -> Poll<()> {
         ready!(self.active());
-        if self.budget == 0 {
+        if !self.budget.spend() {
             self.again = true;
             return Poll::Pending;
         }
-        self.budget -= 1;
         Poll::Ready(())
     }
 

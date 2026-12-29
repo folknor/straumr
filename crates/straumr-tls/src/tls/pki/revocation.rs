@@ -16,7 +16,7 @@
 
 #[cfg(test)]
 use super::CrlStore;
-use super::crls::{Coverage, Lists};
+use super::crls::{Coverage, Expiry, Lists};
 use super::error::{CertificateReason, Fault, OcspRefusal};
 use super::store::RootCertStore;
 #[cfg(test)]
@@ -210,7 +210,7 @@ pub(super) fn check_revocation(
     let mut skips = super::CrlSkips::default();
     let mut usable = false;
     use straumr_diagnostics::CrlRejection;
-    for (id, crl) in candidates {
+    for (id, crl, admission) in candidates {
         let mut skipped = |work: &mut super::search::SignatureWork, cause| {
             skips.record(id, cause);
             work.skipped(position, issuer.fingerprint, id, cause);
@@ -229,11 +229,16 @@ pub(super) fn check_revocation(
                 continue;
             }
         };
-        if crl.required_number().is_err() {
-            skipped(work, CrlRejection::MissingOrInvalidNumber);
-            continue;
-        }
-        let next_update = crl.next_update();
+        // Only a peer staple can have failed static admission. Keep the
+        // policy diagnostic first when both checks refuse it.
+        let next_update = match admission {
+            Ok(Expiry::Until(end)) => Some(end),
+            Ok(Expiry::RevokesOnly) => None,
+            Err(reason) => {
+                skipped(work, reason);
+                continue;
+            }
+        };
         let this_update = crl.this_update();
         if !this_update.current_through(next_update.as_ref(), rules.time) {
             skipped(work, CrlRejection::OutsideValidity);

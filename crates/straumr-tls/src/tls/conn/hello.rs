@@ -1,5 +1,6 @@
 //! The exact advertisement survives until the choice of version. A retry
 //! changes the shares and appends a cookie, leaving all other bytes alone.
+use crate::tls::InternalFault;
 use crate::tls::codec::{
     CipherSuite, ClientHello, ExtensionType, NamedGroup, Random, RawExtension, SignatureScheme,
     extension as ext,
@@ -146,7 +147,7 @@ impl Advertisement {
             .extensions
             .iter_mut()
             .find(|e| e.0 == ExtensionType::KEY_SHARE)
-            .ok_or(Error::InappropriateState)?;
+            .ok_or(InternalFault::MissingKeyShare)?;
         *slot = shares;
         self.wire.extensions.extend(cookie);
         Ok((self.wire.try_encode()?, self))

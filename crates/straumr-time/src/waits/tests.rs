@@ -210,6 +210,28 @@ fn an_exchange_needs_a_transport_that_takes_part() {
 }
 
 #[test]
+fn interrupted_exchange_waits_go_on_until_the_end() {
+    let waits = TransportWaits::default();
+    let start = Instant::now();
+    let fake = Fake {
+        fails: Some(ErrorKind::Interrupted),
+        ..Fake::default()
+    };
+    let mut calls = 0;
+    let ended = exchange(&waits.no_room(), |last| {
+        calls += 1;
+        fake.silent(&waits, start, 1000);
+        if last || calls % 2 == 1 {
+            Step::<()>::Blocked
+        } else {
+            Step::Interrupted
+        }
+    });
+    assert!(matches!(ended, Exchanged::NotNow(_)));
+    assert_eq!(fake.seconds.get(), 1000);
+}
+
+#[test]
 fn only_readiness_that_leads_nowhere_twice_costs_a_pause() {
     let (soon, late) = (PACE / 2, PACE);
     let mut vain = Vain::new(PACE);
@@ -802,10 +824,10 @@ fn an_interrupted_exchange_without_a_clock_returns_control() {
     let mut calls = 0;
     let result = exchange(&waits.no_room(), |_| {
         calls += 1;
-        assert!(calls <= crate::tuning::ATTEMPTS);
+        assert!(calls <= Budget::LIMIT);
         Step::<()>::Interrupted
     });
-    assert_eq!(calls, crate::tuning::ATTEMPTS);
+    assert_eq!(calls, Budget::LIMIT);
     assert!(matches!(result, Exchanged::Deferred));
 }
 
@@ -908,4 +930,28 @@ fn a_teardown_call_is_bounded_or_refused_before_work() {
     .join()
     .unwrap();
     assert!(rx.recv().unwrap());
+}
+
+#[test]
+fn early_bounds_pause_once_on_the_drivers_clock() {
+    let start = Instant::now();
+    let waits = TransportWaits::default();
+    for last in [false, true] {
+        for left in [Duration::ZERO, PACE / 2, PACE * 2] {
+            let (time, clock) = hand(start);
+            let end = start + PACE * 2;
+            let mut operation = Operation::default();
+            let error = operation
+                .within(Some(bounded(end, &clock, last, false)), || {
+                    let until = waits.until(Way::Read, Deadline::NEVER, &clock);
+                    waits.nothing_by(&until)
+                })
+                .unwrap();
+            *time.lock().unwrap() = end - left;
+            let mut delay = None;
+            assert!(operation.resume_with(&error, |d| delay = Some(d)));
+            assert_eq!(delay, (!left.is_zero()).then_some(left.min(PACE)));
+            assert!(!operation.resume_with(&error, |_| panic!("already resumed")));
+        }
+    }
 }

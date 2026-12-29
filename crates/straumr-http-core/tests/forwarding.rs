@@ -635,3 +635,37 @@ fn test_end_to_end_headers_of_requests_and_responses() {
     assert_eq!(kept, ["X-C", "X-D"]);
     assert!(response.hop_by_hop().contains("zed"));
 }
+
+#[test]
+fn stray_quote_cannot_hide_a_hop_field() {
+    let mut conn = ServerConn::new();
+    let wire = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: \"x, X-Secret\r\nX-Secret: 1\r\n\r\n";
+    assert_eq!(conn.feed(wire), wire.len());
+    let ServerEvent::Request(head) = conn.poll().unwrap() else {
+        panic!()
+    };
+    assert!(head.hop_by_hop().contains("x-secret"));
+}
+
+#[test]
+fn client_body_reads_grow_beyond_the_initial_window() {
+    let mut conn = ClientConn::new();
+    conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
+        .unwrap();
+    let initial = conn.read_buf().len();
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n";
+    assert_eq!(conn.feed(head), head.len());
+    assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(_)));
+    for _ in 0..8 {
+        assert!(matches!(conn.poll().unwrap(), ClientEvent::NeedInput));
+        let window = conn.read_buf();
+        if window.len() > initial {
+            return;
+        }
+        window.fill(1);
+        let count = window.len();
+        conn.commit(count).unwrap();
+        assert!(matches!(conn.poll().unwrap(), ClientEvent::Body(_)));
+    }
+    panic!("body reads stayed within the initial {initial} bytes");
+}

@@ -358,10 +358,7 @@ impl AsyncRead for Closing {
 /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply, Request, headers}};
 ///
 /// fn authorized(req: &Request) -> Result<(), Reply> {
-///     match headers::bearer(&req.head.view()) {
-///         Ok(Some("secret")) => Ok(()),
-///         _ => Err(Reply::from(FinalStatus::UNAUTHORIZED).header("www-authenticate", "Bearer")),
-///     }
+///     headers::require_bearer(&req.head.view(), b"secret")
 /// }
 /// let mut app = App::default();
 /// app.route(Method::GET, "/", BodyLimit(0), |req| async move {

@@ -1,4 +1,5 @@
 //! The server configuration lifetime, SNI and ALPN in both versions.
+use crate::tls::InternalFault;
 use crate::tls::codec::extension as ext;
 use crate::tls::{Error, HandshakeMessage, ProtocolFault, ProtocolVersion};
 use alloc::{sync::Arc, vec::Vec};
@@ -69,7 +70,7 @@ impl<C> ServerSetup<C> {
     pub(super) fn active(&self) -> Result<&Arc<C>, Error> {
         match self {
             Self::Handshake(config) => Ok(config),
-            Self::Established { .. } => Err(Error::InappropriateState),
+            Self::Established { .. } => Err(Error::Internal(InternalFault::HandshakeState)),
         }
     }
     pub(super) fn finish(

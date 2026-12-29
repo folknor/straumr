@@ -17,6 +17,55 @@ use std::{
 /// took at least this long is one that waited.
 pub const PACE: Duration = crate::tuning::PACE;
 
+/// One turn of immediate attempts. Polling drivers charge every call.
+/// Blocking drivers charge consecutive interruptions and reset on progress
+/// or on an answer such as "not now". A wait is no attempt and costs nothing.
+#[derive(Debug)]
+pub struct Budget(usize);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self(Self::LIMIT)
+    }
+}
+
+impl Budget {
+    /// Attempts permitted in a fresh turn.
+    pub const LIMIT: usize = crate::tuning::ATTEMPTS;
+
+    /// Reserve one attempt before polling.
+    #[must_use]
+    pub fn spend(&mut self) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        self.0 -= 1;
+        true
+    }
+
+    /// Charge a completed inconclusive attempt before retrying.
+    pub fn retry(&mut self) -> io::Result<()> {
+        if self.spend() && self.0 > 0 {
+            Ok(())
+        } else {
+            Err(deferred())
+        }
+    }
+
+    /// Pass interruptions to the driver until it must give control back.
+    pub fn observe<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::Interrupted)
+        {
+            self.retry()?;
+        } else {
+            *self = Self::default();
+        }
+        result
+    }
+}
+
 /// Tells a transport that says it is ready and is not. One wait proves nothing, since another
 /// reader can be faster. But the second in a row that ended at once and led nowhere has whoever
 /// waits leave the transport alone for a while, or the thread would spin.
@@ -230,6 +279,7 @@ struct Active {
 /// ```
 #[derive(Default)]
 pub struct Operation {
+    cutoff: Option<Cutoff>,
     call: Option<std::num::NonZeroU64>,
     saved: Option<(Arc<()>, Way, Own)>,
 }
@@ -265,6 +315,7 @@ impl Operation {
             }
         }
         self.call = None;
+        self.cutoff = bound.as_ref().map(|b| b.cutoff.clone());
         // Distinguish calls even across nested scopes and threads without
         // allocating a fresh reference count for every successful read.
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -300,15 +351,43 @@ impl Operation {
         })
     }
 
+    /// Resume a blocking operation. A projected deadline can pass on the
+    /// stream clock while the caller's clock still has time left. Pause
+    /// before retrying, without changing either deadline or delaying loss.
+    pub fn resume_paced(&mut self, error: &io::Error) -> bool {
+        // real-time: the clock that supplied the bound may stand still.
+        self.resume_with(error, thread::sleep)
+    }
+
+    fn resume_with(&mut self, error: &io::Error, pause: impl FnOnce(Duration)) -> bool {
+        let Some(cut) = self.cut(error) else {
+            return false;
+        };
+        self.select(error);
+        if cut == Cut::BoundElapsed
+            && let Some(end) = &self.cutoff
+        {
+            let left = end.left();
+            if !left.is_zero() {
+                pause(PACE.min(left));
+            }
+        }
+        true
+    }
+
     /// Select the continuation in this error once. A failed selection leaves
     /// any previously selected continuation intact.
     pub fn resume(&mut self, error: &io::Error) -> bool {
         if self.cut(error).is_none() {
             return false;
         }
+        self.select(error);
+        true
+    }
+
+    fn select(&mut self, error: &io::Error) {
         self.saved = marked(error).and_then(|mark| mark.saved.clone());
         self.call = None;
-        true
     }
 }
 

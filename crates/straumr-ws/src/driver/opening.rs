@@ -26,7 +26,7 @@ pub const OPENING_TIMEOUT: std::time::Duration = crate::tuning::OPENING_TIMEOUT;
 pub(crate) trait OpeningIo {
     /// Pollable adapters keep the same allowance across all opening phases.
     /// A blocking adapter must complete in its first poll.
-    fn allowance(&mut self) -> Option<&mut usize> {
+    fn allowance(&mut self) -> Option<&mut straumr_time::Budget> {
         None
     }
 
@@ -50,7 +50,7 @@ pub(crate) trait OpeningIo {
         false
     }
 
-    /// The stream has said beside a read that it can send nothing any more.
+    /// Output was lost or the stream broke its byte count contract.
     fn lost(&mut self) {}
 
     /// Whether a read ends when the time does. If not, none is made that the opening could do
@@ -106,13 +106,11 @@ fn permit(io: &mut impl OpeningIo, cx: &Context<'_>) -> Poll<()> {
         cx.waker().wake_by_ref();
         return Poll::Pending;
     }
-    if let Some(remaining) = io.allowance() {
-        if *remaining == 0 {
-            *remaining = crate::tuning::TURN;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        *remaining -= 1;
+    if let Some(remaining) = io.allowance()
+        && !remaining.spend()
+    {
+        *remaining = straumr_time::Budget::default();
+        return straumr_time::come_again(cx);
     }
     Poll::Ready(())
 }
@@ -171,9 +169,10 @@ async fn receive<T>(
             }
             let failed = match read {
                 Asked::Ready(Ok(n)) if n > 0 => {
-                    if straumr_base::Transfer::Read.check(chunk.len(), n).is_err() {
-                        return Poll::Ready(Err(Cut::Failed(io::ErrorKind::InvalidData.into())));
-                    };
+                    if let Err(error) = straumr_base::Transfer::Read.check(chunk.len(), n) {
+                        io.lost();
+                        return Poll::Ready(Err(Cut::Failed(error.into())));
+                    }
                     if let Some(result) = parse(&chunk[..n]) {
                         return Poll::Ready(Ok((result, loss)));
                     }
@@ -328,7 +327,8 @@ async fn goodbye(
         while left > 0 {
             ready!(permit(io, cx));
             let room = left.min(chunk.len());
-            match ready!(io.poll_discard(cx, &mut chunk[..room])) {
+            let read = ready!(io.poll_discard(cx, &mut chunk[..room]));
+            match straumr_base::Transfer::Read.count(room, read) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Ok(0) => return Poll::Ready(None),
                 Err(e) => return Poll::Ready(Some(WsCleanup::Discard(e.kind()))),
@@ -360,7 +360,7 @@ pub(crate) async fn connect(
 /// Sends the request and reads the answer.
 ///
 /// The server may have answered and closed before the request was out, or refuse it and read no
-/// more of it. So a failed write, whatever the failure, is not the end: the answer has
+/// more of it. After a transport write failure, the answer has
 /// [`LAST_ANSWER_TIME`] to be complete, and never more than the opening has. That time is
 /// fixed, or a server could put off the word of the failure with interim responses. It takes a
 /// stream that ends a read in time.
@@ -395,6 +395,16 @@ pub(crate) async fn drive_client(
                 Err(Cut::Failed(error)) => return Err(error.into()),
                 Err(Cut::Lost(lost)) => (IoOperation::Write, lost),
             }
+        }
+        // Neither a yield nor a broken local count contract is a failure
+        // the peer could explain. Do not ask that stream for more bytes.
+        Err((op, e))
+            if straumr_time::is_deferred(&e)
+                || e.get_ref().is_some_and(
+                    <dyn std::error::Error + Send + Sync>::is::<straumr_base::BadCount>,
+                ) =>
+        {
+            return Err(AnswerError::Io(op, e));
         }
         // To a blocking stream that is the end of the time, and no failure.
         Err((op, e)) if io.cutoff().is_none() && is_timeout(&e) => {
@@ -454,9 +464,10 @@ pub(crate) async fn send(
             match ready!(io.poll_write(cx, bytes)) {
                 Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
                 Ok(n) => {
-                    straumr_base::Transfer::Write
-                        .check(bytes.len(), n)
-                        .map_err(|_| ErrorKind::InvalidData)?;
+                    if let Err(error) = straumr_base::Transfer::Write.check(bytes.len(), n) {
+                        io.lost();
+                        return Poll::Ready(Err(error.into()));
+                    }
                     bytes = &bytes[n..];
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}

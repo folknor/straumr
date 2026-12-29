@@ -368,7 +368,7 @@ mod tests {
             assert_eq!(
                 CrlBuilder::new(&name, 1.into(), validity.not_before, validity.not_after)
                     .unwrap()
-                    .prepare(algorithm)
+                    .prepare(algorithm, &[1])
                     .unwrap()
                     .sign_with_rng(key, &mut dry)
                     .err(),

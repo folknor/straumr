@@ -48,23 +48,27 @@ impl Write for Scripted {
 
 #[test]
 fn protocol_contract_opening_retries_flush_without_replaying_request() {
+    use straumr_base::{BadCount, Transfer};
     #[derive(Debug)]
     struct Stream {
         input: Cursor<&'static [u8]>,
         output: Vec<u8>,
         flushes: usize,
-        overreport: bool,
+        overreport: Option<Transfer>,
     }
 
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.overreport == Some(Transfer::Read) {
+                return Ok(buf.len() + 1);
+            }
             self.input.read(buf)
         }
     }
 
     impl Write for Stream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if self.overreport {
+            if self.overreport == Some(Transfer::Write) {
                 return Ok(buf.len() + 1);
             }
             let n = buf.len().min(7);
@@ -91,16 +95,25 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
         };
         blocking::connect_over(stream, "example.com", "/", &client, Deadline::NEVER)
     };
-    let (mut ws, _) = connect(false).unwrap();
+    let (mut ws, _) = connect(None).unwrap();
     let mut request = Vec::new();
     ClientHandshake::with_nonce(*b"the sample nonce")
         .write_request("example.com", "/", &mut request)
         .unwrap();
     assert_eq!(ws.get_mut().flushes, 2);
     assert_eq!(ws.get_mut().output, request);
-    assert!(
-        matches!(connect(true), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData)
-    );
+    for transfer in [Transfer::Write, Transfer::Read] {
+        let Error::Io(error) = connect(Some(transfer)).unwrap_err() else {
+            panic!("expected a transport count error");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let count = error.get_ref().unwrap().downcast_ref::<BadCount>().unwrap();
+        assert_eq!(count.transfer, transfer);
+        assert_eq!(count.reported, count.offered + 1);
+        if transfer == Transfer::Write {
+            assert_eq!(count.offered, request.len());
+        }
+    }
 }
 
 #[test]

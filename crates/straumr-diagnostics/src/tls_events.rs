@@ -42,17 +42,23 @@ pub enum TlsVerifierLimit {
     AtOnce,
 }
 
-/// Why a peer certificate could not be used as a path candidate.
+/// Why a peer certificate was refused, or could not be used as a path candidate.
+///
+/// This is all that a log line can show, so it leaves out what only the error has. An unsupported
+/// critical extension has an identifier that the peer chose, which nothing here prints: ask
+/// `UnsupportedExtension::oid` in the TLS crate. A certificate that has the name of an issuer and
+/// is unusable is told by its own fault, at its own index in the chain. That the search only tried it as an
+/// issuer is said by `CertificateReason::RejectedIssuerCandidate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CertificateRejection {
-    RejectedIssuer,
     /// It cannot be read, for this rule.
     Malformed(CertificateFault),
     InvalidSerial,
     DisallowedKey,
     /// An issuer has a P-256 key, and the issuer policy does not accept that.
     P256Issuer,
+    /// Without the identifier, which the peer chose.
     UnsupportedCritical,
     NotCa,
     /// The rejected keyUsage BIT STRING position (RFC 5280 section 4.2.1.3).
@@ -76,7 +82,12 @@ pub enum CertificateRejection {
     UnsupportedAlgorithm,
     DisallowedAlgorithm,
     InvalidSignature,
+    /// The time that it was judged by is after its validity period.
     Expired,
+    /// The time that it was judged by is before its validity period. A wrong clock on this side is a common cause.
+    NotYetValid,
+    /// Out of its validity period, and whoever judged it did not say on which side.
+    OutsideValidity,
     /// An OCSP response stapled on the certificate does not vouch for it.
     OcspResponse,
     OcspCheck,
@@ -179,4 +190,25 @@ pub enum TlsSystemDetail {
     AdditionalFault,
     ExceptionRejected,
     RefinementUnavailable,
+}
+
+/// Why a key log will accept no more lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLogEnd {
+    /// Its allowance of bytes is spent.
+    Exhausted,
+    /// The writer, or whoever was told of its failure, panicked.
+    Unwound,
+}
+
+/// A failed line, or the permanent end of logging for this writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLogFailure {
+    Write(std::io::ErrorKind),
+    Flush(std::io::ErrorKind),
+    Both {
+        write: std::io::ErrorKind,
+        flush: std::io::ErrorKind,
+    },
+    Ended(KeyLogEnd),
 }

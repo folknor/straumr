@@ -70,10 +70,14 @@ impl Origin {
     }
 }
 
+/// How adding one root changed trust.
 #[derive(PartialEq, Eq, Debug)]
-pub(crate) enum Admission {
+pub enum Admission {
+    /// A new trust anchor was installed.
     Inserted,
+    /// The store already granted this trust.
     AlreadyGranted,
+    /// The manual grant lifted a bundle's additional name constraints.
     Relaxed,
 }
 
@@ -273,16 +277,17 @@ impl RootCertStore {
     ///
     /// Mozilla trusts a few roots only for some names, without a word of it in the
     /// certificate. What is loaded from a bundle keeps to that. A root added here is trusted as
-    /// the certificate says, also if a bundle has it too.
+    /// the certificate says, also if a bundle has it too. Lifting those limits
+    /// returns [`Admission::Relaxed`].
     ///
     /// [`StoreError`] distinguishes invalid certificates, unsupported critical
     /// extensions and key usages that the kind of key rules out.
-    pub fn add_der(&mut self, der: impl AsRef<[u8]>) -> Result<(), StoreError> {
-        self.admit(der.as_ref(), Origin::MANUAL).map(drop)
+    pub fn add_der(&mut self, der: impl AsRef<[u8]>) -> Result<Admission, StoreError> {
+        self.admit(der.as_ref(), Origin::MANUAL)
     }
 
-    /// Adds a trust anchor from a PEM-encoded root certificate.
-    pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
+    /// Adds a PEM root with the same trust and outcome as [`Self::add_der`].
+    pub fn add_pem(&mut self, pem: &str) -> Result<Admission, StoreError> {
         let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
         self.add_der(cert.to_der())
     }
@@ -581,9 +586,12 @@ mod tests {
                 Admission::AlreadyGranted
             );
             let mut last = limited.clone();
-            assert_eq!(last.admit(der, Origin::MANUAL).unwrap(), Admission::Relaxed);
+            assert_eq!(last.add_der(der).unwrap(), Admission::Relaxed);
+            assert_eq!(last.add_der(der).unwrap(), Admission::AlreadyGranted);
+            let mut pem = limited.clone();
+            assert_eq!(pem.add_pem(&root.to_pem()).unwrap(), Admission::Relaxed);
             let mut first = RootCertStore::new();
-            first.add_der(der).unwrap();
+            assert_eq!(first.add_der(der).unwrap(), Admission::Inserted);
             assert_eq!(
                 first.admit(der, imposed()).unwrap(),
                 Admission::AlreadyGranted
@@ -641,7 +649,12 @@ mod tests {
         let shared = store.clone();
         assert_eq!(reads(&mut || add(&mut store, &first)), 0);
         let pem = first.to_pem();
-        assert_eq!(reads(&mut || store.add_pem(&pem).unwrap()), 0);
+        assert_eq!(
+            reads(&mut || {
+                assert_eq!(store.add_pem(&pem).unwrap(), Admission::AlreadyGranted);
+            }),
+            0
+        );
         assert!(Arc::ptr_eq(&shared.anchors, &store.anchors));
         // The same name and key are another root.
         assert_eq!(reads(&mut || add(&mut store, &renewed)), 1);

@@ -5,8 +5,9 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
+use straumr_base::panics::{contain, discard};
 use straumr_tls::tls::HandshakeInfo;
 
 /// A local failure at the transport boundary.
@@ -34,10 +35,12 @@ pub use endpoint::*;
 pub use negotiation::*;
 pub use stream::*;
 
-/// Whether a connector may use absolute-form HTTP forwarding.
+/// Which routes and protocols the caller can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteRequirement {
+    /// Either HTTP version, including absolute-form forwarding for HTTP.
     Any,
+    /// Require an origin stream speaking exactly [Target::preferred_protocol].
     Tunnel,
 }
 
@@ -58,9 +61,8 @@ pub struct Target {
     /// The time for resolution, every route and both TLS layers together,
     /// with the clock that all of them are judged by.
     pub deadline: Cutoff,
-    /// The stream will carry more than HTTP, such as a WebSocket after its
-    /// upgrade. A proxy has to tunnel it, so the answer is no
-    /// [`TransportRoute::Forward`].
+    /// Use [RouteRequirement::Tunnel] for a protocol upgrade such as a
+    /// WebSocket. A proxy must tunnel it and the HTTP version must match.
     pub requirement: RouteRequirement,
 }
 pub type Connect<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
@@ -217,13 +219,24 @@ impl Target {
     /// Has `connector` open a connection, and gives up at the deadline whatever the
     /// connector does about that. A stream that comes too late is a timeout as well.
     ///
+    /// Rejects an incompatible route with [InvalidRequest::Route] before
+    /// reporting a handshake, after one attempt to close the stream. HTTPS requires [Transport::origin_tls] or
+    /// [Hop::Opaque] and never permits forwarding.
+    ///
     /// The diagnostics hear of a connection with an
     /// [`origin_handshake`](Transport::origin_handshake) here, so a connector around another one
     /// does not call this: see [`Connector`].
     pub async fn connect(self, connector: &dyn Connector) -> Result<Transport> {
         let deadline = self.deadline.clone();
         let connection = self.context.connection();
+        let scheme = self.origin.scheme();
+        let requirement = self.requirement;
+        let preferred = self.preferred_protocol;
         let transport = held_to(&deadline, connector.connect(self)).await?;
+        if let Err(error) = transport.check(scheme, requirement, preferred) {
+            transport.abandon();
+            return Err(error);
+        }
         if let Some(info) = transport.origin_handshake() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsEstablished {
                 connection,
@@ -231,6 +244,17 @@ impl Target {
             });
         }
         Ok(transport)
+    }
+
+    /// Set [RouteRequirement::Tunnel] and return only the origin stream and
+    /// its security. The caller can start speaking the requested protocol.
+    pub async fn connect_tunnel(mut self, connector: &dyn Connector) -> Result<TunnelParts> {
+        self.requirement = RouteRequirement::Tunnel;
+        let parts = self.connect(connector).await?.into_parts();
+        Ok(TunnelParts {
+            io: parts.io,
+            security: parts.security,
+        })
     }
 
     async fn dial(&self) -> Result<socket::Socket> {
@@ -545,8 +569,63 @@ mod tests {
                 (hop == Hop::ProxyTls).then_some(TlsPeer::Proxy)
             );
             assert!(transport.origin_handshake().is_none());
-            assert_eq!(transport.into_parts().plain, hop == Hop::Plain);
+            assert_eq!(
+                transport.into_parts().security.is_plain(),
+                hop == Hop::Plain
+            );
         }
+    }
+
+    #[test]
+    fn connector_answers_are_checked_against_the_original_target() {
+        struct Answer(fn() -> Transport);
+        impl Connector for Answer {
+            fn connect(&self, _: Target) -> Connect<'_> {
+                Box::pin(async move { Ok((self.0)()) })
+            }
+        }
+        struct Proxy;
+        impl ForwardProxy for Proxy {
+            fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
+                panic!("no request before route validation")
+            }
+        }
+        fn io() -> impl Duplex {
+            futures_lite::io::Cursor::new(Vec::<u8>::new())
+        }
+        fn rejected<T>(result: Result<T>) {
+            let error = result.err().expect("incompatible transport accepted");
+            assert_eq!(error.kind(), ErrorKind::Invalid);
+            let source = std::error::Error::source(&error).unwrap();
+            assert_eq!(source.downcast_ref(), Some(&InvalidRequest::Route));
+        }
+
+        let http = target("http://example.test/");
+        let https = target("https://example.test/");
+        let plain = Answer(|| Transport::origin(io(), Protocol::Http1));
+        let proxy = Answer(|| Transport::tunnel(io(), Protocol::Http1, Hop::ProxyTls));
+        let opaque = Answer(|| Transport::tunnel(io(), Protocol::Http1, Hop::Opaque));
+        let tls = Answer(|| Transport::origin_tls(io(), Protocol::Http1, None));
+        let forward = Answer(|| Transport::forward(io(), Box::new(Proxy), Hop::Opaque));
+        let h2 = Answer(|| Transport::origin_tls(io(), Protocol::Http2, None));
+
+        for answer in [&plain, &proxy, &opaque, &tls, &forward, &h2] {
+            run(answer, http.clone()).unwrap();
+        }
+        for answer in [&plain, &proxy, &forward] {
+            rejected(run(answer, https.clone()));
+        }
+        for answer in [&opaque, &tls, &h2] {
+            run(answer, https.clone()).unwrap();
+        }
+        let mut upgrade = http.clone();
+        upgrade.requirement = RouteRequirement::Tunnel;
+        rejected(run(&h2, upgrade.clone()));
+        rejected(run(&forward, upgrade));
+        rejected(future::block_on(http.connect_tunnel(&forward)));
+        rejected(future::block_on(https.clone().connect_tunnel(&h2)));
+        let tunnel = future::block_on(https.connect_tunnel(&tls)).unwrap();
+        assert_eq!(tunnel.security, Security::Origin(None));
     }
 
     #[test]

@@ -814,12 +814,12 @@ impl App {
     /// the reply of the remaining chain, or return early without it.
     ///
     /// ```
-    /// use straumr_server::{Response, web::{App, headers}};
+    /// use straumr_server::web::{App, headers};
     ///
     /// let mut app = App::default();
     /// app.sync_layer(|req, next| {
-    ///     if headers::bearer(&req.head.view()) != Ok(Some("secret")) {
-    ///         return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
+    ///     if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+    ///         return reply;
     ///     }
     ///     next.run(req)
     /// });

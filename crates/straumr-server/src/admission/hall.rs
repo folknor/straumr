@@ -80,8 +80,8 @@ struct News {
 #[derive(Clone, Copy)]
 pub(crate) enum Stop {
     No,
-    /// Stopped before configuration. No connection could have registered,
-    /// and none can register now, so there is no drain deadline.
+    /// Stopped before configuration or while abandoning startup. No connection
+    /// could have registered, and none can register now, so there is no drain deadline.
     BeforeStart,
     /// Since then.
     Draining(Instant),
@@ -224,7 +224,17 @@ impl<D: Driver> Hall<D> {
 
     /// Take nobody any more, and give those that are there the drain time from now on.
     pub fn shutdown(&self) {
-        let (mut state, now) = self.stopping_at();
+        let (state, now) = self.stopping_at();
+        self.stop_at(state, now);
+    }
+
+    /// No admission and no drain. In particular a server dropped during setup
+    /// need not call the application's clock from its destructor.
+    pub fn never_started(&self) {
+        self.stop_at(self.lock(), None);
+    }
+
+    fn stop_at(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, now: Option<Instant>) {
         if state.stopped() {
             return;
         }

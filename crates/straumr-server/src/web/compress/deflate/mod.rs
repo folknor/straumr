@@ -258,8 +258,9 @@ impl Deflater {
     pub fn len(&self) -> u32 {
         self.taken
     }
-    /// Forget everything but the allocations. The output is then that of a new
-    /// encoder, byte for byte.
+    /// Restart with the output of a fresh encoder. Old bytes remain in
+    /// `buf` and `lits`. The history starts at `valid`, and each block
+    /// builds its own sequences and literal prefix before emitting them.
     pub fn reset(&mut self) {
         self.taken = 0;
         self.start = HISTORY;

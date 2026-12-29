@@ -13,13 +13,18 @@ fn variants<'a>(source: &'a str, name: &str) -> BTreeSet<&'a str> {
         .collect()
 }
 
-fn check(driver: &str, source: &str, model: &str, target: &str) {
+/// `mapping` begins the match of the driver, and `answer` turns the name of a variant into the
+/// start of its arm.
+fn check(
+    (driver, source): (&str, &str),
+    (model, target): (&str, &str),
+    mapping: &str,
+    answer: impl Fn(&str) -> String,
+) {
     let names = variants(driver, source);
     assert_eq!(names, variants(model, target));
-    let (_, mapping) = driver
-        .split_once(&format!("fn diagnostic(self) -> {target} {{"))
-        .unwrap();
-    let (arms, _) = mapping.split_once("\n        }").unwrap();
+    let (_, arms) = driver.split_once(mapping).unwrap();
+    let (arms, _) = arms.split_once("\n        }").unwrap();
     let mapped: BTreeSet<_> = arms
         .lines()
         .map(str::trim)
@@ -27,7 +32,7 @@ fn check(driver: &str, source: &str, model: &str, target: &str) {
         .map(|line| {
             let (from, to) = line.split_once(" => ").unwrap();
             let from = from.strip_suffix("(_)").unwrap_or(from);
-            assert_eq!(to, format!("{target}::{from},"));
+            assert!(to.starts_with(&answer(from)), "{line}");
             from
         })
         .collect();
@@ -42,12 +47,28 @@ fn diagnostic_names_agree_in_both_directions() {
         include_str!("../../straumr-http/src/error/client.rs"),
     );
     let model = include_str!("../../straumr-diagnostics/src/http.rs");
-    check(http, "ConnectStage", model, "HttpDialStage");
-    check(http, "LimitKind", model, "HttpLimit");
+    for (source, target) in [
+        ("ConnectStage", "HttpDialStage"),
+        ("LimitKind", "HttpLimit"),
+    ] {
+        check(
+            (http, source),
+            (model, target),
+            &format!("fn diagnostic(self) -> {target} {{"),
+            |name| format!("{target}::{name},"),
+        );
+    }
+    // The alert stands beside the name there.
     check(
-        include_str!("../../straumr-tls/src/tls/error.rs"),
-        "TlsLimit",
-        include_str!("../../straumr-diagnostics/src/tls.rs"),
-        "TlsFailureLimit",
+        (
+            include_str!("../../straumr-tls/src/tls/error.rs"),
+            "TlsLimit",
+        ),
+        (
+            include_str!("../../straumr-diagnostics/src/tls.rs"),
+            "TlsFailureLimit",
+        ),
+        "let (limit, alert) = match self {",
+        |name| format!("(L::{name}, A::"),
     );
 }

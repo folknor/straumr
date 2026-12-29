@@ -258,10 +258,18 @@ impl ScriptKind {
     }
 }
 
-// Admission uses the original spelling too. URL parsing can silently remove
-// a trailing NUL before the native API receives the original string.
+/// Whether a URL parser reads the text as it stands. It drops blanks and controls at the ends,
+/// and tabs and line breaks anywhere, while WinHTTP and CFNetwork receive the original string.
+fn clean_location(raw: &str) -> bool {
+    !raw.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// The URL of a script, by one rule for every platform and any set of features. A login in it is
+/// refused everywhere, though WinHTTP and CFNetwork are not known to refuse one: the portable
+/// engine sends none, and a setting must not come to mean something else with a feature that
+/// another crate turns on.
 pub(crate) fn location(raw: &str, backend: Backend) -> Option<url::Url> {
-    if raw.contains(char::from(0)) {
+    if !clean_location(raw) {
         return None;
     }
     let url = url::Url::parse(raw).ok()?;
@@ -269,11 +277,13 @@ pub(crate) fn location(raw: &str, backend: Backend) -> Option<url::Url> {
     match url.scheme() {
         "file" if native || url.to_file_path().is_ok() => Some(url),
         "http" | "https" if url.has_host() => {
-            if !native && (!url.username().is_empty() || url.password().is_some()) {
+            if !url.username().is_empty() || url.password().is_some() {
                 return None;
             }
             #[cfg(feature = "http-connector")]
-            straumr_http::OriginHost::from_url(url.clone()).ok()?;
+            if !native {
+                straumr_http::OriginHost::from_url(url.clone()).ok()?;
+            }
             Some(url)
         }
         _ => None,
@@ -495,6 +505,21 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configured_locations_use_the_original_spelling_on_every_backend() {
+        for backend in [Backend::WinHttp, Backend::CfNetwork, Backend::Portable] {
+            assert!(location("https://w.test/p%20x", backend).is_some());
+            for raw in [
+                "http://u:p@w.test/x",
+                "http://w.test/p\nac",
+                " http://w.test/p",
+                "http://w.test/p\0",
+            ] {
+                assert!(location(raw, backend).is_none(), "{raw:?}");
+            }
+        }
+    }
+
     #[test]
     fn discovery_pac_proxy_names_fit_dns() {
         let label = "a".repeat(63);

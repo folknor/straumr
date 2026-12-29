@@ -79,10 +79,16 @@ on.
 
 ## Streams
 
-When every attempt while suspended or after the deadline is cut short, blocking sockets
-return `straumr_time::deferred()`. The blocking WebSocket dial stream does the same for
-repeated yields. This is an `Other` error recognized by `is_deferred`. Blocking TLS passes it
-through. Return control and resume on a later turn, since retrying in place could run forever.
+When a full turn of attempts is cut short, one after the other, blocking sockets
+return `straumr_time::deferred()`, also with time left. A wait that is cut short goes on until its
+end, however often. The blocking WebSocket dial stream does
+the same for repeated yields, and the blocking WebSocket for a stream of the caller's that is
+always interrupted, whether it reads, writes, flushes or ends its output. How many make a turn is
+one number for all of them, `straumr_time::Budget::LIMIT`. This is an `Other` error recognized by
+`is_deferred`. Blocking TLS passes it through. Return control and resume on a later turn, since
+retrying in place could run forever. The opening of a WebSocket owns its stream and has nothing to
+resume. A deferral ends it at once, with no look for a last answer of the server: as a timeout if its
+deadline has passed by then, and else as `Interruption::OpeningDeferred`.
 No empty read or lack of room was observed. An exchange whose last look and retry are both
 inconclusive returns `Exchanged::Deferred`. Neither carries a timeout mark.
 
@@ -97,7 +103,7 @@ close, and there `transport_error` finds it. A read that can be made again gives
 ends nothing: the rustdoc of `TlsStream` names the two it has.
 
 `Interrupted` says nothing: not that anything moved, nor that there is no input or no room. It
-is dealt with inside, by making the call again. Blocking code does that at once. So whoever has the
+is dealt with inside, by making the call again. Blocking code does that at once, for a turn at most. So whoever has the
 timeout has to keep it across interruptions, and a driver over somebody else's stream
 cannot. A `TcpStream` does not either. `straumr_time::TimedSocket` does, for sockets under
 blocking code: one call has its timeout once. A read says `WouldBlock` only after a look at
@@ -247,7 +253,15 @@ again through `read_past_loss`, with what was left of the timeout of the stream.
 its output is lost, or the known failure could be followed by a wait without end. A parked session of the server does not make it
 either, though its reads never wait: nobody would call it again when the time is over.
 
+A count that cannot be, of more bytes than the buffer had room for, is a broken promise of the stream
+that said it and no word of its peer. Every layer refuses it before going by it, with one kind and one
+payload: `InvalidInput` with a `straumr_base::BadCount`. `TlsStream` keeps it as the error of its
+transport, and its text says that the stream was at fault.
+
 This holds for the transport. A body that the application reads from, or a local file, is no stream in this sense.
+If the reader of a request body reports such a count, that is `RequestBodyFailure::ImpossibleCount`. It has the
+kind and the `BadCount` of any other, behind a type of its own: the reader can also fail with the count of a
+stream that it reads from itself, and that is an error of the reader's.
 
 A stream that is polled waits with `Pending`, so a timeout that it returns itself, as the
 system does of a connection that is dead, has ended it, for a read too. The sockets of
@@ -279,7 +293,9 @@ errors, for a stream and for whoever drives a `Connection`. There is no `From` f
 unnoticed.
 
 The kind of such an `io::Error` is chosen nowhere else, and goes by `TlsFailure::class` in straumr-diagnostics, which
-the ureq connector goes by too. `Truncated` is an end that nobody had announced (`UnexpectedEof`). `Peer` is what
+the ureq connector goes by too. The alert is chosen beside the `TlsFailure`, in one table in straumr-tls, and
+goes together with the class: a `Local` failure always has `internal_error`, whether an invariant broke, a signer
+failed or the application misused the API, so no alert blames the peer for this side. `Truncated` is an end that nobody had announced (`UnexpectedEof`). `Peer` is what
 did not work out with this peer (`InvalidData`), and `Local` what this side could not do (`Other`), so
 "could not check" is not "refused" here either. The class says what the failure is evidence of and not who has
 to change something: a refusal that a server hears of is `Peer` to it, though its own certificate may be at fault.
@@ -667,7 +683,8 @@ bodies, only names or lengths of them. An authority of straumr-http-core shows n
 Certificates, requests for one, CRLs and OCSP responses of straumr-tls show the length of
 their DER and none of it, and a name shows which attributes it has and not their values.
 The identifier of an unsupported extension is not printed either:
-`UnsupportedExtension` gives it to whoever asks.
+`UnsupportedExtension` gives it to whoever asks. Any event can end up in a log line, so
+`CertificateRejection` of straumr-diagnostics leaves it out as well.
 
 ## Decided against
 

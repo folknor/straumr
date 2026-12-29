@@ -118,17 +118,17 @@ fn peer_public_arithmetic_agrees() {
     assert!(straumr_crypto::bench::P256Work::checked().is_some());
 }
 
-fn to_usize(name: &str, value: u64) -> Result<usize, Failure> {
-    usize::try_from(value).map_err(|e| format!("--{name} {value}: {e}"))
+fn to_usize(args: &mut Args, name: &str, value: u64) -> Result<usize, Failure> {
+    usize::try_from(value).map_err(|e| args.reject(format!("--{name} {value}: {e}")))
 }
 
 /// `total / unit`, refusing a zero unit or a total that is not a whole
 /// number of units, so the work done is exactly what was asked for.
-fn whole_units(total: u64, unit: u64, what: &str) -> Result<u64, Failure> {
+fn whole_units(args: &mut Args, total: u64, unit: u64, what: &str) -> Result<u64, Failure> {
     if unit == 0 || total == 0 || !total.is_multiple_of(unit) {
-        return Err(format!(
+        return Err(args.reject(format!(
             "{what}: {total} is not a positive multiple of {unit}"
-        ));
+        )));
     }
     Ok(total / unit)
 }
@@ -281,8 +281,8 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     let suite_name = args.choice("suite", &names)?;
     let record_bytes = args.u64("record-bytes")?;
     let bytes = args.u64("bytes")?;
-    let sends = whole_units(bytes, record_bytes, "--bytes")?;
-    let record_len = to_usize("record-bytes", record_bytes)?;
+    let sends = whole_units(args, bytes, record_bytes, "--bytes")?;
+    let record_len = to_usize(args, "record-bytes", record_bytes)?;
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     args.finish()?;
@@ -543,9 +543,11 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let chunk_bytes = args.u64("chunk")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    let updates = whole_units(bytes, chunk_bytes, "--bytes")?;
+    let updates = whole_units(args, bytes, chunk_bytes, "--bytes")?;
     let mut phases = Phases::start(markers);
-    let chunk: Vec<u8> = (0..to_usize("chunk", chunk_bytes)?).map(filler).collect();
+    let chunk: Vec<u8> = (0..to_usize(args, "chunk", chunk_bytes)?)
+        .map(filler)
+        .collect();
     report.put("algo", algo.as_str());
     report.put("chunk", chunk_bytes);
     put_kernels(report);
@@ -683,7 +685,7 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if len_arg == 0 || count == 0 {
         return Err(args.reject("--len and --count must be positive"));
     }
-    let len = to_usize("len", len_arg)?;
+    let len = to_usize(args, "len", len_arg)?;
     let mut phases = Phases::start(markers);
     let mut a = Vec::with_capacity(CT_PAIRS);
     let mut b = Vec::with_capacity(CT_PAIRS);
@@ -724,4 +726,13 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("matched", matched);
     phases.finish(report);
     Ok(())
+}
+
+#[test]
+fn incomplete_work_is_usage() {
+    for (bytes, unit) in [(0, 1), (1, 0), (7, 4)] {
+        let mut args = Args::parse(&[]).unwrap();
+        assert!(whole_units(&mut args, bytes, unit, "--bytes").is_err());
+        assert_eq!(args.failure_code(), 2.into());
+    }
 }

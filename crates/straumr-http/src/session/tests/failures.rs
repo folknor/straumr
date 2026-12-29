@@ -328,42 +328,57 @@ fn an_end_without_input_is_told_only_if_it_was_seen() {
     const HALF: &[u8] = b"HTTP/1.1 20";
     const NOTICE: &[u8] = b"SSH-2.0-x\r\n";
     const END: &[u8] = b"";
-    const TLS: Option<TlsPeer> = Some(TlsPeer::Origin);
-    for (peer, write, input, fails, expected) in [
-        (None, Works, &[END][..], None, true),
-        (None, Works, &[], Some(ConnectionReset), true),
-        (None, Works, &[], Some(BrokenPipe), true),
-        (None, Works, &[], Some(ConnectionAborted), false),
-        (None, Works, &[], Some(OutOfMemory), false),
-        (None, Works, &[HALF, END], None, false),
-        (None, Works, &[HALF], Some(ConnectionReset), false),
-        (None, Works, &[NOTICE, END], None, false),
+    const PLAIN: Security = Security::Hop(Hop::Plain);
+    const TLS: Security = Security::Origin(None);
+    for (security, write, input, fails, expected) in [
+        (PLAIN, Works, &[END][..], None, true),
+        (PLAIN, Works, &[], Some(ConnectionReset), true),
+        (PLAIN, Works, &[], Some(BrokenPipe), true),
+        (PLAIN, Works, &[], Some(ConnectionAborted), false),
+        (PLAIN, Works, &[], Some(OutOfMemory), false),
+        (PLAIN, Works, &[HALF, END], None, false),
+        (PLAIN, Works, &[HALF], Some(ConnectionReset), false),
+        (PLAIN, Works, &[NOTICE, END], None, false),
         // What is found after a failed write. Nothing is no end.
-        (None, Fails(BrokenPipe), &[], None, false),
-        (None, Fails(BrokenPipe), &[END], None, true),
+        (PLAIN, Fails(BrokenPipe), &[], None, false),
+        (PLAIN, Fails(BrokenPipe), &[END], None, true),
         (
-            None,
+            PLAIN,
             Fails(ConnectionReset),
             &[],
             Some(ConnectionReset),
             true,
         ),
-        (None, Fails(BrokenPipe), &[], Some(OutOfMemory), false),
-        (None, Fails(BrokenPipe), &[HALF], None, false),
-        (None, Fails(BrokenPipe), &[NOTICE, END], None, false),
+        (PLAIN, Fails(BrokenPipe), &[], Some(OutOfMemory), false),
+        (PLAIN, Fails(BrokenPipe), &[HALF], None, false),
+        (PLAIN, Fails(BrokenPipe), &[NOTICE, END], None, false),
         // The peer may only be out of reach, and then a socket gives an end as well.
-        (None, Fails(TimedOut), &[END], None, false),
-        (None, TakesNothing, &[END], None, false),
+        (PLAIN, Fails(TimedOut), &[END], None, false),
+        (PLAIN, TakesNothing, &[END], None, false),
         // The goodbye of TLS is an end. A failure can be that of a write, told again.
+        (
+            Security::Hop(Hop::Opaque),
+            Works,
+            &[],
+            Some(ConnectionReset),
+            false,
+        ),
+        (
+            Security::Hop(Hop::ProxyTls),
+            Works,
+            &[],
+            Some(ConnectionReset),
+            false,
+        ),
         (TLS, Works, &[END], None, true),
         (TLS, Works, &[], Some(ConnectionReset), false),
         (TLS, Fails(BrokenPipe), &[], Some(BrokenPipe), false),
         (TLS, Fails(BrokenPipe), &[END], None, true),
     ] {
         for interrupted in [0, 1] {
-            let case = format!("{peer:?} {write:?} {input:?} {fails:?} {interrupted}");
+            let case = format!("{security:?} {write:?} {input:?} {fails:?} {interrupted}");
             let (mut w, first) = wired(h1);
-            w.work.session.tls_peer = peer;
+            w.work.session.security = security;
             let mut call = queued(first, Deadline::NEVER, Body::empty());
             let mut p = pump_of(w);
             let parts: Vec<Vec<u8>> = input.iter().map(|part| part.to_vec()).collect();
@@ -482,7 +497,7 @@ fn what_came_for_others_is_input() {
         p.run();
         p.push(b"");
         p.run();
-        assert!(call.answer().is_err());
+        assert_eq!(call.refusal(), ErrorKind::Truncated);
         assert_eq!(evidence(&call).ended_without_input, !settings);
     }
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());

@@ -432,8 +432,11 @@ impl CertificateReason {
             Self::InvalidSerial => Cause::InvalidSerial,
             Self::DisallowedKey => Cause::DisallowedKey,
             Self::P256Issuer => Cause::P256Issuer,
+            // Events are printed, and nothing prints an identifier that the peer chose.
             Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
-            Self::RejectedIssuerCandidate(_) => Cause::RejectedIssuer,
+            // The position of the refusal is that of the candidate, so its own fault
+            // says more there than that it was tried as an issuer.
+            Self::RejectedIssuerCandidate(reason) => reason.diagnostic(),
             Self::NotCa => Cause::NotCa,
             Self::MissingKeyUsage(bit) => Cause::MissingKeyUsage(*bit as u8),
             Self::ForbiddenKeyUsage(bit) => Cause::ForbiddenKeyUsage(*bit as u8),
@@ -457,7 +460,9 @@ impl CertificateReason {
             Self::UnsupportedAlgorithm => Cause::UnsupportedAlgorithm,
             Self::DisallowedAlgorithm => Cause::DisallowedAlgorithm,
             Self::InvalidSignature(_) => Cause::InvalidSignature,
-            Self::Expired | Self::NotYetValid | Self::OutsideValidity => Cause::Expired,
+            Self::Expired => Cause::Expired,
+            Self::NotYetValid => Cause::NotYetValid,
+            Self::OutsideValidity => Cause::OutsideValidity,
             Self::OcspResponse(why) => match why {
                 OcspRefusal::Response(_) => Cause::OcspResponse,
                 OcspRefusal::Check(_) => Cause::OcspCheck,
@@ -651,6 +656,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validity_diagnostics_distinguish_direction_even_for_candidates() {
+        for (reason, cause) in [
+            (CertificateReason::Expired, CertificateRejection::Expired),
+            (
+                CertificateReason::NotYetValid,
+                CertificateRejection::NotYetValid,
+            ),
+            (
+                CertificateReason::OutsideValidity,
+                CertificateRejection::OutsideValidity,
+            ),
+        ] {
+            assert_eq!(reason.diagnostic(), cause);
+            let candidate = CertificateReason::RejectedIssuerCandidate(reason.into());
+            assert_eq!(candidate.diagnostic(), cause);
+        }
+    }
 
     #[test]
     fn failure_priority_is_independent_of_branch_order() {

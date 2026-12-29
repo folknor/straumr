@@ -1,0 +1,3 @@
+bodies/zstd-reserved-bits-in-the-modes | corrupt
+tls13_client/two-requests-for-new-keys-before-its-own-data | broken rule | complete | data | key update | own data
+tls13_server/two-requests-for-new-keys-that-are-answered-apart | broken rule | complete | data | key update | mutual | own data | own keys

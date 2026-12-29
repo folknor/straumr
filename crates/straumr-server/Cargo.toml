@@ -28,14 +28,14 @@ socket2.workspace = true
 
 [features]
 default = []
-web = ["dep:futures-lite", "dep:async-channel"]
+web = ["dep:futures-lite", "dep:async-channel", "dep:straumr-crypto"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-time/tokio-socket"]
 tls = ["dep:straumr-crypto", "dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
 extract = ["web", "dep:serde"]
-files = ["web", "dep:straumr-crypto"]
+files = ["web"]
 compression = ["web", "dep:mzstd", "dep:crc32fast"]
 stub = []
 

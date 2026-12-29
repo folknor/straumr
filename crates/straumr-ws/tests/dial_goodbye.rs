@@ -262,6 +262,7 @@ enum Then {
     LosesAndRefuses,
     BreaksInRead,
     Overreports,
+    OverreportsRead,
     OverreportsAfterUpgrade,
     /// The peer was first.
     Ends,
@@ -336,7 +337,9 @@ impl AsyncRead for Line {
             }
             Then::BreaksInRead => return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
             Then::Ends => return Poll::Ready(Ok(0)),
-            Then::Overreports => return Poll::Ready(Ok(buf.len() + 1)),
+            Then::Overreports | Then::OverreportsRead => {
+                return Poll::Ready(Ok(buf.len() + 1));
+            }
             Then::Opens | Then::OpensLate | Then::OverreportsAfterUpgrade => {
                 if self.then == Then::OverreportsAfterUpgrade {
                     self.then = Then::Overreports;
@@ -596,6 +599,7 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
         (Then::LosesAndRefuses, Closing::Done, refused, &[StreamGone]),
         (Then::BreaksInRead, Closing::Done, broken, &[StreamGone]),
         (Then::Overreports, Closing::Done, broken, &[StreamGone]),
+        (Then::OverreportsRead, Closing::Done, broken, &[StreamGone]),
     ] {
         for on_tokio in [false, true] {
             let case = format!("{then:?} {closing:?} {on_tokio}");
@@ -621,7 +625,15 @@ fn a_dialled_stream_rejects_impossible_byte_counts() {
     let request = ClientHandshake::template();
     let given = given(Then::OverreportsAfterUpgrade, Closing::Done, false);
     let invalid = |result: io::Result<usize>| {
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let count = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<straumr_base::BadCount>()
+            .unwrap();
+        assert_eq!(count.offered, 1);
+        assert!(count.reported > count.offered);
     };
     let (socket, _) = blocking::dial(URL, &request, &given.dialer).unwrap();
     let mut stream = socket.into_inner();

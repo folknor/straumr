@@ -553,6 +553,13 @@ The event identifies the search stage, candidate position if available, and the
 fallback action. Cached results share one report. An empty search is debug-level,
 and a missing engine or an unreachable script produces a warning.
 
+What is a location of a script does not depend on the platform or on the features. A URL with a user
+or a password is none, and neither is text with white space or control characters, also around the
+URL. `Resolver::validate` reports it as `ConfigIssue::InvalidPacLocation`, and lookups fail instead of
+going on without the script. The portable engine never sends such a login, and Windows and macOS get
+the text as it was written, where a URL parser would drop some of these characters. Write a space
+as `%20`.
+
 A script given as text (`Resolver::pac_script`, `PacSource::Text`) is run by
 CFNetwork on macOS, also with the `pac` feature on. On every other platform,
 Windows included, it requires `pac`. Without it the lookup fails with

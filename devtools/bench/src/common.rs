@@ -478,9 +478,7 @@ pub struct Iteration(pub PathBuf);
 impl Iteration {
     pub fn create(root: impl AsRef<std::path::Path>) -> Result<Self, Failure> {
         let root = root.as_ref();
-        if !root.is_absolute() {
-            return Err("--scratch must be absolute".into());
-        }
+        debug_assert!(root.is_absolute());
         let root = root
             .canonicalize()
             .map_err(|e| format!("{}: {e}", root.display()))?;

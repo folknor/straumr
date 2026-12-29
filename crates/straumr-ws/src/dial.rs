@@ -16,8 +16,7 @@ use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
     ConnectStage, Connector, DialContext, DialOptions, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TransportParts,
-    TransportRoute,
+    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TunnelParts,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -457,22 +456,9 @@ impl Dialer {
         let Opening { target, client } = opening;
         let connection = target.context.connection().id;
         let deadline = target.deadline.clone();
-        let TransportParts {
-            // Declared before the stream, so that it is dropped after it. The route can hold the
-            // turn to try a password at a proxy, and nothing may go out once another has that.
-            route,
-            io,
-            tls_peer,
-            origin_handshake: handshake,
-            ..
-        } = target.connect(self.route.connector()).await?.into_parts();
+        let TunnelParts { io, security } = target.connect_tunnel(self.route.connector()).await?;
         let mut io = DialIo::new(io, deadline.clone(), connection);
-        if !matches!(route, TransportRoute::Origin(Protocol::Http1)) {
-            return Err(DialError::Connector(HttpError::with_source(
-                ErrorKind::Invalid,
-                InvalidRequest::Route,
-            )));
-        }
+        let tls_peer = security.tls_peer();
         let upgrade = async {
             opening::drive_client(&mut io, client)
                 .await
@@ -484,7 +470,7 @@ impl Dialer {
             stream: Connected {
                 io: io.into_inner(),
                 tls_peer,
-                handshake,
+                handshake: security.origin_handshake(),
             },
             clock: Arc::clone(deadline.clock()),
             connection,
@@ -518,21 +504,6 @@ use guard::DialIo;
 #[cfg(feature = "tokio")]
 use tokio::Relay;
 
-/// Reject impossible counts before recording a successful poll or advancing
-/// a caller's buffer. The connector supplies the stream in all three adapters.
-fn checked_count(
-    transfer: straumr_base::Transfer,
-    result: Poll<io::Result<usize>>,
-    offered: usize,
-) -> Poll<io::Result<usize>> {
-    match result {
-        Poll::Ready(Ok(n)) if transfer.check(offered, n).is_err() => {
-            Poll::Ready(Err(io::ErrorKind::InvalidData.into()))
-        }
-        other => other,
-    }
-}
-
 /// A server checks our side of a TLS 1.3 handshake only after we are done with it.
 /// So what it says then is a failure of TLS too, unlike an end of the stream.
 fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> DialError {
@@ -551,6 +522,10 @@ fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> Di
     }
 }
 
+// During the opening, the shared driver validates counts and tells DialIo
+// about a violation before drop. After upgrade both public Stream types
+// must check their own results: into_inner exposes them directly, and the
+// generic WebSocket driver can receive any implementation of the I/O traits.
 struct Connected {
     io: Box<dyn Duplex>,
     tls_peer: Option<TlsPeer>,

@@ -871,17 +871,29 @@ fn web_diagnostics_reach_the_observer() {
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<Event>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        static RECOVER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
     }
-    set_observer(|event| match event {
-        Event::ServerPollRegistrationFailed { .. }
-        | Event::ServerPollWaitFailed { .. }
-        | Event::ServerPathLockUnavailable { .. }
-        | Event::ServerSocketCleanupFailed { .. }
-        | Event::ServerEvicted { .. }
-        | Event::ServerRequestTimeout { .. } => {
-            EVENTS.with(|events| events.borrow_mut().push(event));
+    set_observer(|event| {
+        if matches!(
+            event,
+            Event::ServerHandlerSampling { .. } | Event::ServerPollRegistrationFailed { .. }
+        ) && let Some(recover) = RECOVER.take()
+        {
+            recover();
+            return;
         }
-        _ => {}
+        match event {
+            Event::ServerPollRegistrationFailed { .. }
+            | Event::ServerPollWaitFailed { .. }
+            | Event::ServerPathLockUnavailable { .. }
+            | Event::ServerSocketCleanupFailed { .. }
+            | Event::ServerEvicted { .. }
+            | Event::ServerRequestTimeout { .. } => {
+                EVENTS.with(|events| events.borrow_mut().push(event));
+            }
+            _ => {}
+        }
     })
     .expect("only observer in the unit test binary");
     let kind = io::ErrorKind::WouldBlock;
@@ -976,4 +988,54 @@ fn web_diagnostics_reach_the_observer() {
         events
     };
     EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
+
+    // Let the observer end each streak before the failing call returns.
+    // It must find the lock free and the failure already on the channel.
+    let (tx, rx) = mpsc::sync_channel(4);
+    let sink = crate::EventSink::new(tx);
+    let next = sink.clone();
+    RECOVER.set(Some(Box::new(move || next.handler_wait(Ok(())))));
+    sink.handler_wait(Err(straumr_diagnostics::HandlerWaitFailure::Descriptor));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ListenerEvent::HandlerSampling { .. })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ListenerEvent::Recovered {
+            from: Streak::HandlerWait,
+            ..
+        })
+    ));
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let threads = Threads::of_server(Duration::ZERO, sink.weak());
+        let poller = Poller::idle(threads, Duration::ZERO).unwrap();
+        let (_peer, refused) = pair();
+        poller.sys.add(&refused, 99, Interest::Input).unwrap();
+        let (_other, good) = pair();
+        let next = Arc::clone(&poller);
+        RECOVER.set(Some(Box::new(move || {
+            next.park(2, good, Interest::Input, Times::default(), Box::new(drop));
+        })));
+        poller.park(
+            1,
+            refused,
+            Interest::Input,
+            Times::default(),
+            Box::new(drop),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ListenerEvent::PollRegistrationFailed { id: 1, .. })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ListenerEvent::Recovered {
+                from: Streak::Registration { failures: 1, .. },
+                ..
+            })
+        ));
+    }
 }

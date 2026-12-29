@@ -23,11 +23,12 @@
 //!   * If none of them is usable, the status is undetermined and the path
 //!     fails closed. Only the party that configured or stapled the CRLs can
 //!     cause that, and it already decides whom it trusts.
-//!   * A CRL the store refuses is not in it and requests nothing. Whoever
-//!     adds one must act on the refusal, as the check of a server does for
-//!     a stapled CRL (`tls::pki::verify_server`).
+//!   * A CRL the store refuses requests nothing. Whoever adds one must
+//!     act on the refusal. A peer staple is separate. If unreadable it
+//!     fails verification, and if readable it requests coverage even
+//!     when its number or signature parameters make it unusable.
 //!
-//! The checks run at chain-validation time, where the issuer key is known
+//! Signature and policy checks run at chain-validation time, where the issuer key is known
 //! (`tls::pki::revocation::check_revocation`).
 
 use super::error::{CertificateReason, StoreError};
@@ -35,9 +36,9 @@ use super::name_constraints::name_key;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_diagnostics::TlsCrl;
+use straumr_diagnostics::{CrlRejection, TlsCrl};
 
-use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
+use crate::x509::{CertificateRevocationList, CrlError, KeyUsage, KeyUsageBit, ParseBudget, Time};
 
 /// A set of CRLs against which peer certificate chains may be checked.
 ///
@@ -57,44 +58,72 @@ pub struct CrlStore {
 
 #[derive(Clone, Default)]
 struct Entries {
-    crls: Vec<StoredCrl>,
+    crls: Vec<AdmittedList>,
     /// Indices into `crls` by the [`name_key`] of the issuer, in insertion order.
     by_issuer: BTreeMap<Vec<u8>, Vec<usize>>,
 }
 
-#[derive(Clone)]
-struct StoredCrl {
-    crl: CertificateRevocationList,
-    /// The [`name_key`] of its issuer.
-    issuer: Vec<u8>,
+/// Only a numbered list with readable signature parameters gets an expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Expiry {
+    Until(Time),
+    RevokesOnly,
 }
 
-impl StoredCrl {
-    fn new(crl: CertificateRevocationList) -> Self {
-        let issuer = name_key(crl.issuer().to_der());
-        Self { crl, issuer }
+impl Expiry {
+    fn admit(crl: &CertificateRevocationList) -> Result<Self, CrlError> {
+        crl.check_admission()?;
+        Ok(crl.next_update().map_or(Self::RevokesOnly, Self::Until))
     }
 }
 
-/// The one CRL that a server stapled. This is what admits a staple: every
-/// judgement of one goes through here, and so does a server's configuration
-/// before it sends one.
-pub(crate) struct StapledCrl(StoredCrl);
+#[derive(Clone)]
+struct IndexedList<A> {
+    crl: CertificateRevocationList,
+    issuer: Vec<u8>,
+    admission: A,
+}
+
+impl IndexedList<Result<Expiry, CrlError>> {
+    fn inspect(crl: CertificateRevocationList) -> Self {
+        let admission = Expiry::admit(&crl);
+        let issuer = name_key(crl.issuer().to_der());
+        Self {
+            crl,
+            issuer,
+            admission,
+        }
+    }
+
+    fn admitted(self) -> Result<AdmittedList, CrlError> {
+        Ok(AdmittedList {
+            crl: self.crl,
+            issuer: self.issuer,
+            admission: self.admission?,
+        })
+    }
+}
+
+type AdmittedList = IndexedList<Expiry>;
+
+/// A peer can send a structurally readable list that requests coverage
+/// but cannot decide it. Keep its refusal for the matching issuer's diagnostics.
+pub(crate) struct StapledCrl(IndexedList<Result<Expiry, CrlError>>);
 
 impl StapledCrl {
-    /// It has to be a CRL that [`CrlStore::add_der`] takes.
-    pub(crate) fn from_der(der: &[u8]) -> Result<Self, crate::x509::CrlError> {
+    pub(crate) fn from_der(der: &[u8]) -> Result<Self, CrlError> {
         let crl = CertificateRevocationList::from_der(der.to_vec())?;
-        Ok(Self(StoredCrl::new(crl)))
+        Ok(Self(IndexedList::inspect(crl)))
     }
 
-    pub(crate) fn check_admission(&self) -> Result<(), crate::x509::CrlError> {
-        self.0.crl.check_admission()
-    }
-
-    /// Whether it has a `nextUpdate`, without which it vouches for nothing.
-    pub(crate) fn is_dated(&self) -> bool {
-        self.0.crl.next_update().is_some()
+    /// A server must be able to vouch for unlisted serials as well.
+    pub(crate) fn check_for_server(der: &[u8]) -> Result<(), crate::tls::ConfigError> {
+        use crate::tls::ConfigError;
+        let Self(list) = Self::from_der(der).map_err(ConfigError::StapledCrl)?;
+        match list.admission.map_err(ConfigError::StapledCrl)? {
+            Expiry::Until(_) => Ok(()),
+            Expiry::RevokesOnly => Err(ConfigError::StapledCrlUndated),
+        }
     }
 }
 
@@ -105,11 +134,15 @@ impl StapledCrl {
 pub(super) struct Lists<'a> {
     configured: &'a CrlStore,
     /// Never one that is configured too.
-    stapled: Option<&'a StoredCrl>,
+    stapled: Option<&'a StapledCrl>,
 }
 
 /// With each list, how the diagnostics name it, which is also what tells it from the others.
-type NamedCrl<'a> = (TlsCrl, &'a CertificateRevocationList);
+type NamedCrl<'a> = (
+    TlsCrl,
+    &'a CertificateRevocationList,
+    Result<Expiry, CrlRejection>,
+);
 
 pub(super) enum Coverage<I> {
     NotRequested,
@@ -126,9 +159,8 @@ impl<'a> Lists<'a> {
 
     /// The same with what the server stapled. Identical DER counts once, as a configured list.
     pub(super) fn with_stapled(self, stapled: Option<&'a StapledCrl>) -> Self {
-        let stapled = stapled.map(|StapledCrl(stored)| stored);
         Self {
-            stapled: stapled.filter(|stored| !self.configured.has(stored)),
+            stapled: stapled.filter(|stored| !self.configured.has(&stored.0)),
             ..self
         }
     }
@@ -155,7 +187,9 @@ impl<'a> Lists<'a> {
         }
         let issuer = name_key(name_der);
         let own = configured.entries.by_issuer.get(&issuer);
-        let stapled = stapled.filter(|stored| stored.issuer == issuer);
+        let stapled = stapled
+            .map(|s| &s.0)
+            .filter(|stored| stored.issuer == issuer);
         if own.is_none() && stapled.is_none() {
             return Ok(Coverage::NotRequested);
         }
@@ -163,12 +197,26 @@ impl<'a> Lists<'a> {
             return Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign));
         }
         let own = own.into_iter().flatten().map(|&index| {
+            let stored = &configured.entries.crls[index];
             (
                 TlsCrl::Configured(straumr_diagnostics::CrlIndex(index)),
-                &configured.entries.crls[index].crl,
+                &stored.crl,
+                Ok(stored.admission),
             )
         });
-        let stapled = stapled.map(|stored| (TlsCrl::Stapled, &stored.crl));
+        let stapled = stapled.map(|stored| {
+            let admission = stored
+                .admission
+                .as_ref()
+                .copied()
+                .map_err(|cause| match cause {
+                    CrlError::MissingNumber | CrlError::InvalidNumber(_) => {
+                        CrlRejection::MissingOrInvalidNumber
+                    }
+                    _ => CrlRejection::InvalidAlgorithm,
+                });
+            (TlsCrl::Stapled, &stored.crl, admission)
+        });
         Ok(Coverage::Lists(own.chain(stapled)))
     }
 }
@@ -177,7 +225,7 @@ impl<'a> Lists<'a> {
 #[derive(Debug)]
 #[must_use]
 pub struct PemCrls {
-    /// Readable CRLs including duplicates.
+    /// Admitted CRLs including duplicates.
     pub accepted: usize,
     /// Distinct new CRLs.
     pub loaded: usize,
@@ -185,7 +233,7 @@ pub struct PemCrls {
     pub skipped: Vec<(usize, StoreError)>,
 }
 
-/// A bundle without a readable CRL leaves the store unchanged.
+/// A bundle without an admissible CRL leaves the store unchanged.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PemCrlsError {
@@ -197,7 +245,7 @@ impl core::fmt::Display for PemCrlsError {
         if self.skipped.is_empty() {
             f.write_str("no CRL in the PEM text")
         } else {
-            f.write_str("no readable CRL in the PEM text")
+            f.write_str("no admissible CRL in the PEM text")
         }
     }
 }
@@ -217,6 +265,8 @@ pub struct CrlLimits {
     pub lists: usize,
     /// Maximum total DER bytes.
     pub bytes: usize,
+    /// DER bytes and revoked entries allowed per list.
+    pub budget: ParseBudget,
 }
 
 /// Why the old store remains in place. Input indices start at zero.
@@ -279,9 +329,9 @@ impl CrlStore {
                 .checked_sub(der.len())
                 .ok_or(CrlRefreshError::Bytes { index })?;
             let refused = |cause| CrlRefreshError::List { index, cause };
-            let crl = CertificateRevocationList::from_der(der).map_err(refused)?;
-            crl.check_admission().map_err(refused)?;
-            next.add(crl);
+            let crl = CertificateRevocationList::from_der_with_budget(der, limits.budget)
+                .map_err(refused)?;
+            next.insert(crl).map_err(refused)?;
         }
         if !approve(self, &next) {
             return Err(CrlRefreshError::Coverage);
@@ -295,27 +345,36 @@ impl CrlStore {
         CrlStore::default()
     }
 
-    /// Adds a CRL from its DER encoding. The CRL's signature is **not**
-    /// verified at this point - verification happens during chain
-    /// validation, where the issuer key is known. Here it has to be one that
-    /// [`CertificateRevocationList::from_der`] reads, and [`StoreError::Crl`] says why it
-    /// is not.
-    ///
-    /// A list without a `nextUpdate` is taken for what it revokes. By itself
-    /// it makes every other certificate of its issuer fail, so add a dated
-    /// one as well. [`CertificateRevocationList::next_update`] tells which it is.
+    /// Parses with [`ParseBudget::STANDARD`] and applies [`Self::add`].
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
-        self.add(CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?);
-        Ok(())
+        self.add_der_with_budget(der, ParseBudget::STANDARD)
     }
 
-    /// Adds a CRL already parsed, which has been through all the checks of
-    /// [`add_der`](Self::add_der).
-    pub fn add(&mut self, crl: CertificateRevocationList) {
-        let stored = StoredCrl::new(crl);
+    /// Like [`Self::add_der`] with explicit document limits, e.g. [`ParseBudget::LARGE_CRL`].
+    pub fn add_der_with_budget(
+        &mut self,
+        der: Vec<u8>,
+        budget: ParseBudget,
+    ) -> Result<(), StoreError> {
+        let crl = CertificateRevocationList::from_der_with_budget(der, budget)
+            .map_err(StoreError::Crl)?;
+        self.add(crl)
+    }
+
+    /// Requires readable signature parameters and a valid list number.
+    /// Verification checks the signature when the issuer key is known.
+    /// A list without a `nextUpdate` only revokes. By itself it makes every
+    /// other certificate of its issuer fail, so add a dated one as well.
+    pub fn add(&mut self, crl: CertificateRevocationList) -> Result<(), StoreError> {
+        self.insert(crl).map_err(StoreError::Crl)
+    }
+
+    fn insert(&mut self, crl: CertificateRevocationList) -> Result<(), CrlError> {
+        let stored = IndexedList::inspect(crl).admitted()?;
         if !self.has(&stored) {
             self.push(stored);
         }
+        Ok(())
     }
 
     /// The CRLs in the order in which they were added, without those that were there before.
@@ -347,7 +406,7 @@ impl CrlStore {
     /// comparison mostly ends at the length or at the first bytes that differ. An index
     /// would only pay with very many lists of one issuer, and those are a burden to every
     /// verification, which goes through them for each certificate of that issuer.
-    fn has(&self, stored: &StoredCrl) -> bool {
+    fn has<A>(&self, stored: &IndexedList<A>) -> bool {
         let same_issuer = self
             .entries
             .by_issuer
@@ -360,7 +419,7 @@ impl CrlStore {
     }
 
     /// Adds one that is not there.
-    fn push(&mut self, stored: StoredCrl) {
+    fn push(&mut self, stored: AdmittedList) {
         let Entries { crls, by_issuer } = Arc::make_mut(&mut self.entries);
         by_issuer
             .entry(stored.issuer.clone())
@@ -369,16 +428,37 @@ impl CrlStore {
         crls.push(stored);
     }
 
-    /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
+    /// Parses one `X509 CRL` with [`ParseBudget::STANDARD`] and applies [`Self::add`].
     pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
-        self.add(CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?);
-        Ok(())
+        self.add_pem_with_budget(pem, ParseBudget::STANDARD)
     }
 
-    /// Adds each readable `X509 CRL` block. Other identified labels are ignored.
+    /// Like [`Self::add_pem`] with explicit document limits.
+    pub fn add_pem_with_budget(
+        &mut self,
+        pem: &str,
+        budget: ParseBudget,
+    ) -> Result<(), StoreError> {
+        let crl = CertificateRevocationList::from_pem_with_budget(pem, budget)
+            .map_err(StoreError::Crl)?;
+        self.add(crl)
+    }
+
+    /// Adds each admissible `X509 CRL` block with [`ParseBudget::STANDARD`].
+    /// Other identified labels are ignored.
     /// Damaged boundaries are reported even if the label cannot be determined.
-    /// Returns [`PemCrlsError`] if no CRL was readable, leaving the store unchanged.
+    /// Returns [`PemCrlsError`] if no CRL was admitted, leaving the store unchanged.
     pub fn add_all_pem(&mut self, pem: &str) -> Result<PemCrls, PemCrlsError> {
+        self.add_all_pem_with_budget(pem, ParseBudget::STANDARD)
+    }
+
+    /// Like [`Self::add_all_pem`] with limits per decoded list. Bound the
+    /// bundle text separately, including whitespace and unrelated blocks.
+    pub fn add_all_pem_with_budget(
+        &mut self,
+        pem: &str,
+        budget: ParseBudget,
+    ) -> Result<PemCrls, PemCrlsError> {
         use straumr_crypto::der::{self, PemLabel, pem_blocks};
         let before = self.len();
         let mut report = PemCrls {
@@ -390,10 +470,14 @@ impl CrlStore {
             if block.label().is_some() && block.known() != Some(PemLabel::X509Crl) {
                 continue;
             }
-            let added = block
-                .decode_as(PemLabel::X509Crl)
-                .map_err(|cause| StoreError::Crl(der::Error::from(cause).into()))
-                .and_then(|der| self.add_der(der));
+            let invalid = |cause| StoreError::Crl(der::Error::from(cause).into());
+            let added = block.decoded_len().map_err(invalid).and_then(|len| {
+                budget
+                    .admit(len, 0)
+                    .map_err(|e| StoreError::Crl(e.into()))?;
+                let der = block.decode_as(PemLabel::X509Crl).map_err(invalid)?;
+                self.add_der_with_budget(der, budget)
+            });
             match added {
                 Ok(()) => report.accepted += 1,
                 Err(error) => report.skipped.push((index, error)),
@@ -446,13 +530,14 @@ mod tests {
         let mut store = CrlStore::new();
         assert!(store.is_empty());
         store.add_der(crl.to_der().to_vec()).unwrap();
-        store.add(crl.clone());
+        store.add(crl.clone()).unwrap();
         assert_eq!(store.len(), 1);
         let old = store.clone();
         let der = crl.to_der().to_vec();
         let limits = CrlLimits {
             lists: 1,
             bytes: der.len(),
+            budget: ParseBudget::STANDARD,
         };
         assert_eq!(
             store.refresh([der.clone(), der.clone()], limits, |_, _| true),
@@ -555,7 +640,7 @@ mod tests {
         let configured = |lists: &[&CertificateRevocationList]| {
             let mut store = CrlStore::new();
             for &list in lists {
-                store.add(list.clone());
+                store.add(list.clone()).unwrap();
             }
             store
         };
@@ -599,7 +684,7 @@ mod tests {
             let lists = Lists::of(&store).with_stapled(Some(&staple));
             let found = match lists.coverage(&ours.to_der(), KeyUsage::Absent).unwrap() {
                 Coverage::NotRequested => Vec::new(),
-                Coverage::Lists(found) => found.collect(),
+                Coverage::Lists(found) => found.map(|(id, list, _)| (id, list)).collect(),
             };
             assert!(found == expected, "{found:?}");
             // Whoever may not sign lists is at fault only if there is one.
@@ -626,7 +711,7 @@ mod tests {
         .sign(&CertSigner::Rsa(&key))
         .unwrap();
         let mut store = CrlStore::new();
-        store.add(crl);
+        store.add(crl).unwrap();
         for (string, cn, known) in [
             (tag::UTF8_STRING, "crl-store-test", true),
             (tag::PRINTABLE_STRING, "crl-store-test", true),
@@ -641,6 +726,99 @@ mod tests {
             let name = encode_sequence(&rdn);
             let found = Lists::of(&store).coverage(&name, KeyUsage::Absent).unwrap();
             assert_eq!(matches!(found, Coverage::Lists(_)), known, "{cn:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_parameters_are_refused_before_the_store_changes() {
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let name = DistinguishedName::common_name("parameters");
+        let key = crate::test_util::rsa_test_key_a();
+        let signer = CertSigner::Rsa(&key);
+        let list = CrlBuilder::new(&name, 1.into(), at, at)
+            .unwrap()
+            .sign(&signer)
+            .unwrap();
+        // Replace the NULL in both PKCS#1 identifiers by an empty OCTET STRING.
+        let algorithm = signer.algorithm().algorithm_identifier();
+        let mut der = list.to_der().to_vec();
+        let positions: Vec<_> = der
+            .windows(algorithm.len())
+            .enumerate()
+            .filter_map(|(i, window)| (window == algorithm.as_slice()).then_some(i))
+            .collect();
+        assert_eq!(positions.len(), 2);
+        for i in positions {
+            der[i + algorithm.len() - 2] = straumr_crypto::der::tag::OCTET_STRING;
+        }
+        let inspected = CertificateRevocationList::from_der(der.clone()).unwrap();
+        let cause = inspected.check_admission().unwrap_err();
+        assert!(matches!(cause, CrlError::InvalidAlgorithm(_)));
+        let mut store = CrlStore::new();
+        store.add(list.clone()).unwrap();
+        assert_eq!(store.add(inspected), Err(StoreError::Crl(cause.clone())));
+        assert_eq!(store.add_der(der), Err(StoreError::Crl(cause)));
+        assert!(store.iter().eq([&list]));
+    }
+
+    #[test]
+    fn each_load_checks_the_selected_document_budget() {
+        let at = Time::utc(2026, 1, 1, 0, 0, 0);
+        let name = DistinguishedName::common_name("budget");
+        let mut list = CrlBuilder::new(&name, 1.into(), at, at).unwrap();
+        list.revoke(1u64.into(), at, None);
+        let key = crate::test_util::rsa_test_key_a();
+        let crl = list.sign(&CertSigner::Rsa(&key)).unwrap();
+        let der = crl.to_der();
+        let pem = crl.to_pem();
+        let bytes = der.len();
+        let mut store = CrlStore::new();
+        let exact = ParseBudget { bytes, records: 1 };
+        for budget in [
+            ParseBudget { bytes, records: 0 },
+            ParseBudget {
+                bytes: bytes - 1,
+                ..exact
+            },
+        ] {
+            let cause = CrlError::Invalid(crate::x509::Error::DocumentLimit {
+                bytes: budget.bytes,
+                records: budget.records,
+            });
+            let refused = StoreError::Crl(cause.clone());
+            assert_eq!(
+                store.add_der_with_budget(der.to_vec(), budget),
+                Err(refused.clone())
+            );
+            assert_eq!(
+                store.add_pem_with_budget(&pem, budget),
+                Err(refused.clone())
+            );
+            let error = store.add_all_pem_with_budget(&pem, budget).unwrap_err();
+            assert_eq!(error.skipped, [(0, refused)]);
+            let limits = CrlLimits {
+                lists: 1,
+                bytes,
+                budget,
+            };
+            assert_eq!(
+                store.refresh([der.to_vec()], limits, |_, _| panic!("not admitted")),
+                Err(CrlRefreshError::List { index: 0, cause })
+            );
+            assert!(store.is_empty());
+        }
+        for budget in [exact, ParseBudget::LARGE_CRL] {
+            store.add_der_with_budget(der.to_vec(), budget).unwrap();
+            store.add_pem_with_budget(&pem, budget).unwrap();
+            let report = store.add_all_pem_with_budget(&pem, budget).unwrap();
+            assert_eq!((report.accepted, report.loaded), (1, 0));
+            let limits = CrlLimits {
+                lists: 1,
+                bytes,
+                budget,
+            };
+            store.refresh([der.to_vec()], limits, |_, _| true).unwrap();
+            assert!(store.iter().eq([&crl]));
         }
     }
 

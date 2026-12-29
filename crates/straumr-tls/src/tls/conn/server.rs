@@ -13,6 +13,7 @@ use super::engine::{Cx, Engine, Progress, Received, Retry, Side, Step, Unsigned,
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record13::ConnectionCore;
 use super::records::RecordBuffers;
+use crate::tls::InternalFault;
 #[cfg(test)]
 use crate::tls::codec::CipherSuite;
 use crate::tls::codec::extension as ext;
@@ -439,7 +440,7 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
 
     fn on_signature(cx: &mut Cx<'_, Self>, state: ServerState, signature: &[u8]) -> Step<Self> {
         let ServerState::Signature(flight) = state else {
-            return Err(Error::InappropriateState);
+            return Err(Error::Internal(InternalFault::HandshakeState));
         };
         let Unsigned { scheme, content } = &flight.unsigned;
         let identity = &cx.side.config.active()?.identity;

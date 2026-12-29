@@ -27,6 +27,7 @@ impl std::task::Wake for Flag {
 #[test]
 fn every_setting_of_the_server_is_known() {
     let Server {
+        startup: _,
         app: _,
         config: _,
         admission: _,
@@ -660,4 +661,26 @@ fn a_look_waits_for_nobody() {
     assert!(lent.upload.is_poisoned());
     assert!(lent.look(&cx, 0).is_ok());
     assert!(!lent.upload.is_poisoned());
+}
+
+#[test]
+fn an_unserved_web_server_stops_even_with_a_handle_left() {
+    for serve in [false, true] {
+        let server = Server::new(App::default());
+        let handle = server.shutdown_handle();
+        let mut stopped = handle.token().stopped();
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stopped).poll(&mut cx).is_pending());
+        if serve {
+            assert_eq!(server.validate(), Err(InvalidSetting::NoListener));
+            assert!(server.serve().is_err());
+        } else {
+            drop(server);
+        }
+        assert!(flag.take());
+        assert!(Pin::new(&mut stopped).poll(&mut cx).is_ready());
+        assert!(handle.token().stopping());
+    }
 }

@@ -126,7 +126,7 @@ impl TlsConnector {
         if config.alpn_protocols().iter().any(|name| name != http) {
             return Err(ConfigError::ConnectorAlpn);
         }
-        let config = config.to_builder().alpn(vec![http.to_vec()]).build()?;
+        let config = config.with_alpn(vec![http.to_vec()])?;
         Ok(Self {
             config,
             observer: None,
@@ -355,6 +355,25 @@ mod tests {
 
     fn trusting_a_stranger() -> crate::tls::ClientConfigBuilder {
         ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
+    }
+
+    #[test]
+    fn connector_reuses_the_offer_without_announcing_the_key_log_again() {
+        let sink = Arc::new(crate::tls::WriterKeyLog::new(std::io::sink()));
+        let config = trusting_a_stranger().key_log(sink).build().unwrap();
+        let (connector, events) =
+            straumr_test_support::observed(|| TlsConnector::new(&config).unwrap());
+        assert!(events.is_empty());
+        assert!(connector.config.logs_keys());
+        assert!(config.alpn_protocols().is_empty());
+        assert!(Arc::ptr_eq(
+            &config.engines.plan,
+            &connector.config.engines.plan
+        ));
+        assert_eq!(
+            connector.config.engines.common.alpn_protocols.names(),
+            [crate::ALPN_HTTP_11]
+        );
     }
 
     /// Nothing that was decided about trust is added to or lost.

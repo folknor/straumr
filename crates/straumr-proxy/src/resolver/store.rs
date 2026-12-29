@@ -81,13 +81,7 @@ impl Resolver {
         let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
         match &read
             .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::QuotaExceeded {
-                    Error::LookupCapacity
-                } else {
-                    Error::SettingsThread(e)
-                }
-            })?
+            .map_err(|e| e.into_error(Error::SettingsThread))?
             .result
         {
             Ok(settings) => Ok(settings.clone()),

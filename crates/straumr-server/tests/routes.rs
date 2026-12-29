@@ -33,8 +33,8 @@ impl Log {
         let log = self.clone();
         move |req, next| {
             log.add(key);
-            if headers::bearer(&req.head.view()) != Ok(Some(key)) {
-                return Response::new(FinalStatus::UNAUTHORIZED).into();
+            if let Err(reply) = headers::require_bearer(&req.head.view(), key.as_bytes()) {
+                return reply;
             }
             next.run(req)
         }

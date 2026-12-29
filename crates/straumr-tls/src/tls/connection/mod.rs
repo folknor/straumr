@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use straumr_crypto::rng::{CryptoRng, EntropySource, RngCore};
 
 use super::config::{ClientConfig, ServerConfig, Versions};
-use super::error::{AlertDescription, Error, OfferRefused};
+use super::error::{AlertDescription, Error, InternalFault, OfferRefused};
 use super::groups::NamedGroup;
 use super::version::ProtocolVersion;
 use alloc::sync::Arc;
@@ -444,10 +444,10 @@ impl Connection {
                 if let Some(signer) = start {
                     let (scheme, message) = engine
                         .pending_signature()
-                        .ok_or(Error::InappropriateState)?;
+                        .ok_or(InternalFault::HandshakeState)?;
                     *op = Some(signer.start_sign(scheme, message, &self.signer_entropy)?);
                 }
-                let device = op.as_mut().ok_or(Error::InappropriateState)?;
+                let device = op.as_mut().ok_or(InternalFault::HandshakeState)?;
                 match device.resume()? {
                     super::signer::SignProgress::Pending => {
                         Ok(Some(Step::WantSigner(device.readiness())))

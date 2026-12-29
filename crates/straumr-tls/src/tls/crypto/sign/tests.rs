@@ -342,7 +342,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
                 SigningMode::Deterministic,
                 crate::tls::ProtocolVersion::TLSv1_3
             ),
-            Err(Error::InappropriateState)
+            Err(Error::Internal(InternalFault::SigningMode))
         );
         verify_signature(TLS13, SIGNED, pss, &pss_any, &content, &d1, &policy).unwrap();
         verify_signature(TLS13, SIGNED, rsae, &rsae_key, &content, &d1, &policy).unwrap();

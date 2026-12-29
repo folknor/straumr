@@ -181,8 +181,20 @@ const READERS: &[(&str, Evidence)] = &[
         Through("CertificateRevocationList::from_pem"),
     ),
     ("CertificateRevocationList::from_pem", Mark("crl", "read")),
+    (
+        "CrlStore::add_der_with_budget",
+        Through("CrlStore::add_der"),
+    ),
     ("CrlStore::add_der", Mark("crl", "stored")),
+    (
+        "CrlStore::add_all_pem_with_budget",
+        Through("CrlStore::add_all_pem"),
+    ),
     ("CrlStore::add_all_pem", Mark("crl", "stored")),
+    (
+        "CrlStore::add_pem_with_budget",
+        Through("CrlStore::add_pem"),
+    ),
     ("CrlStore::add_pem", Mark("crl", "stored")),
     (
         "OcspResponse::from_der_with_budget",

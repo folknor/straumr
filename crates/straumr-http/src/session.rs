@@ -489,7 +489,13 @@ trait Engine: Send + 'static {
     }
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
+    /// Nonempty input, including control frames between requests.
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
+    /// EOF with exchanges still active. Only a close-delimited response
+    /// can complete this way.
+    fn feed_eof(&mut self) -> Result<()> {
+        Err(Error::new(ErrorKind::Truncated))
+    }
     /// The last `GOAWAY` of the peer, if the engine still has it.
     fn goaway(&self) -> Option<PeerGoAway> {
         None
@@ -577,11 +583,7 @@ struct Session<E: Engine> {
     /// An end that comes after this is not one without a word: see
     /// [`Error::connection_ended_without_input`].
     silence_ruled_out: bool,
-    /// Whose TLS the errors are that come directly from the transport.
-    tls_peer: Option<TlsPeer>,
-    opaque: bool,
-    /// That of the origin, which every response here came over.
-    handshake: Option<straumr_tls::tls::HandshakeInfo>,
+    security: Security,
     bin: Arc<Bin>,
 }
 
@@ -611,7 +613,7 @@ impl ReadTurn {
 }
 
 impl<E: Engine> Session<E> {
-    fn new(wire: E, cfg: Arc<Settings>, cap: Arc<Capacity>) -> Self {
+    fn new(wire: E, cfg: Arc<Settings>, cap: Arc<Capacity>, security: Security) -> Self {
         Self {
             wire: Box::new(wire),
             active: BTreeMap::new(),
@@ -628,9 +630,7 @@ impl<E: Engine> Session<E> {
             },
             broken: false,
             silence_ruled_out: false,
-            tls_peer: None,
-            opaque: false,
-            handshake: None,
+            security,
             bin: Arc::default(),
         }
     }
@@ -862,7 +862,7 @@ impl<E: Engine> Session<E> {
                     let waits = self.wire.head_waits();
                     let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
                     x.heard(now, self.cfg.idle_timeout, self.recovery.dead.is_some());
-                    head.handshake = self.handshake;
+                    head.handshake = self.security.origin_handshake();
                     if x.stop.stopped() {
                         self.wire.stop_upload();
                     }
@@ -1191,7 +1191,7 @@ impl<E: Engine> Session<E> {
     /// so does a search for an answer that ends because nothing came in time. TLS gives a failed write
     /// as the error of a read that has reached the end, so over TLS a failure is no end either. That leaves the goodbye of the peer.
     fn input_ended(&self, reset: bool) {
-        if !self.silence_ruled_out && !(reset && (self.opaque || self.tls_peer.is_some())) {
+        if !self.silence_ruled_out && (!reset || self.security.is_plain()) {
             self.cap.ended_without_input();
         }
     }
@@ -1211,7 +1211,7 @@ impl<E: Engine> Session<E> {
         self.recovery.search_end = Deadline::after(now, LAST_ANSWER_TIME);
         // Before anybody is told.
         self.settle();
-        let error = Error::broken(self.tls_peer, false, error);
+        let error = Error::broken(self.security.tls_peer(), false, error);
         self.bin.keep(error.clone());
         self.cap
             .fail(None, self.refusal(&error), !self.cap.served());
@@ -1221,7 +1221,12 @@ impl<E: Engine> Session<E> {
     /// The peer sends no more: an idle close, the end of a body that goes on
     /// until then, or something is missing.
     fn ended(&mut self, now: Instant) -> Result<()> {
-        let fed = self.received(&[], now);
+        let fed = if self.active.is_empty() {
+            Ok(())
+        } else {
+            self.io_progress(now);
+            self.wire.feed_eof().and_then(|()| self.drain(now, false))
+        };
         if fed.is_ok() {
             self.cap.drain(Retirement::PeerClosed);
         }
@@ -1315,10 +1320,8 @@ pub(super) fn spawn(
     let single = cfg.idle_pool.is_none().then_some(Retirement::ReuseDisabled);
     let transport = transport.into_parts();
     let laid = Laid {
-        opaque: !transport.plain && transport.tls_peer.is_none(),
         io: transport.io,
-        tls_peer: transport.tls_peer,
-        handshake: transport.origin_handshake,
+        security: transport.security,
         preferred,
     };
     let forward = match transport.route {
@@ -1343,9 +1346,7 @@ fn connection() -> ClientConnection {
 /// The stream of a new connection and what its connector said of it.
 struct Laid {
     io: Box<dyn Duplex>,
-    tls_peer: Option<TlsPeer>,
-    opaque: bool,
-    handshake: Option<straumr_tls::tls::HandshakeInfo>,
+    security: Security,
     /// What it was asked for.
     preferred: Protocol,
 }
@@ -1367,10 +1368,7 @@ fn launch<E: Engine>(
         E::RESET,
     );
     let slot = slot.serve(entry.capacity());
-    let mut session = Session::new(wire, cfg, entry.capacity());
-    session.tls_peer = laid.tls_peer;
-    session.opaque = laid.opaque;
-    session.handshake = laid.handshake;
+    let session = Session::new(wire, cfg, entry.capacity(), laid.security);
     #[cfg(feature = "blocking")]
     let id = slot.connection().id;
     // The line tells the end from here on, whatever becomes of the task, and that can be
@@ -1550,7 +1548,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                     if is_reset(&e) {
                         s.input_ended(true);
                     }
-                    let error = Error::broken(s.tls_peer, true, e);
+                    let error = Error::broken(s.security.tls_peer(), true, e);
                     bin.keep(error.clone());
                     // A failed write came of the end that the alert explains.
                     let first = s

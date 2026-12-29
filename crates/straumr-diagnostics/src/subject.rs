@@ -20,7 +20,7 @@ pub enum EventSubject {
     Server(crate::ServerId),
     Identity(std::num::NonZeroU64),
     SocketBinding(std::num::NonZeroU64),
-    KeyLog(usize),
+    KeyLog(crate::KeyLogId),
     /// A single invocation, also on late process reports after PID reuse.
     ProxyHelper(std::num::NonZeroU64),
 }
@@ -319,8 +319,7 @@ impl Event {
             | Self::ServerEventsDropped { server, .. }
             | Self::ServerPollWaitFailed { server, .. }
             | Self::ServerRecovered { server, .. } => parts(server_subject(server), (Warn, None)),
-            Self::ServerHandlerRecovered { server }
-            | Self::ServerDrained { server, .. }
+            Self::ServerDrained { server, .. }
             | Self::ServerListening { server, .. }
             | Self::ServerStopping { server, .. } => parts(server_subject(server), (Debug, None)),
             Self::SftpCloseRefused { session, .. }

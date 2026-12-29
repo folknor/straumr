@@ -80,7 +80,7 @@ use crate::{
     blocking::{
         ShutdownHandle, Stream as _,
         endpoint::{self, Security},
-        listener::{Events, Listen, Origin, Slot},
+        listener::{Events, Listen, Origin, Slot, Startup},
         taken::{Attempt, Taken, input},
         transport::{Conn, Life, Socket, Transport},
     },
@@ -116,6 +116,7 @@ use asks::{Ask, ParkCell};
 /// Serves an [`App`] on any number of listeners, which share its limits and
 /// its shutdown.
 pub struct Server {
+    startup: Startup,
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
@@ -146,7 +147,9 @@ pub struct Server {
 
 impl Server {
     pub fn new(app: App) -> Self {
+        let events = Events::default();
         Self {
+            startup: events.startup(),
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
@@ -159,7 +162,7 @@ impl Server {
             places: Vec::new(),
             #[cfg(unix)]
             files: Vec::new(),
-            events: Events::default(),
+            events,
         }
     }
 
@@ -266,6 +269,7 @@ impl Server {
         let threads = Threads::of_server(self.worker_idle_timeout, events);
         // Before the poller, which can have something to report.
         let listen = Listen {
+            startup: self.startup,
             behind,
             threads: threads.clone(),
             sources: self.places,

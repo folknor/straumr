@@ -1,11 +1,16 @@
 //! Inputs one after the other: the timed run, and the replay in the tests.
 
-use std::{collections::BTreeMap, io, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+    time::Duration,
+};
 
 use crate::{
     corpus::{BYTE_LIMIT, charge, inputs, read, save},
     coverage::{Counters, hits},
-    execution::{Failed, check_seeds, measured, replay_input},
+    execution::{Failed, RunError, check_seeds, measured, replay_input},
     mutation::{Rng, mutated, pick},
     target::{Target, check_targets},
     watchdog::{self, Watch},
@@ -57,12 +62,11 @@ pub(crate) fn fuzz(
     seed: u64,
     mut counters: Counters,
     mut progress: impl FnMut(Progress),
-) -> io::Result<Report> {
+) -> Result<Report, RunError> {
     let now = watch.now;
     let edges = counters.edges();
     let seeds = (target.seeds)();
-    let stated = check_seeds(watch, target, &seeds)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let stated = check_seeds(watch, target, &seeds)?;
     let corpus_dir = root.join("corpus").join(target.name);
     // Preserve the original stack order without loading every file up front.
     let mut disk = inputs(&corpus_dir)?.into_iter().rev();
@@ -167,19 +171,32 @@ fn end(initial: usize, left: usize, runs: u64) -> End {
 }
 
 /// Run the seeds of every target and replay each committed regression, without coverage or
-/// mutation. Save a reproducer as raw bytes in the package's `regressions/TARGET/`. It states
-/// no marks: what an object has to give is for a test of the crate that reads it.
+/// mutation. Each raw input under `regressions/TARGET/NAME` has one line in
+/// `regressions.txt` with that TARGET/NAME and its exact marks (possibly none).
 /// `milestones` lists each target followed by its required marks, sorted and
 /// separated by ` | `. Change the list only when the coverage goal changes.
 /// The caller supplies the exact libtest name so the worker runs this test alone.
-pub fn smoke(test: &str, targets: &[Target], root: &Path, milestones: &str) -> io::Result<()> {
+pub fn smoke(
+    test: &str,
+    targets: &[Target],
+    root: &Path,
+    milestones: &str,
+    regressions: &str,
+) -> io::Result<()> {
     watchdog::supervise(root, &["--exact", test, "--nocapture"], None, |watch| {
         // Libtest uses Debug for a returned error, escaping the diff's newlines.
-        replay(watch, targets, root, milestones).inspect_err(|error| eprintln!("{error}"))
+        replay(watch, targets, root, milestones, regressions)
+            .inspect_err(|error| eprintln!("{error}"))
     })
 }
 
-fn replay(watch: &mut Watch, targets: &[Target], root: &Path, milestones: &str) -> io::Result<()> {
+fn replay(
+    watch: &mut Watch,
+    targets: &[Target],
+    root: &Path,
+    milestones: &str,
+    regressions: &str,
+) -> io::Result<()> {
     check_targets(targets)?;
     let mut stated = BTreeMap::new();
     for target in targets {
@@ -189,29 +206,10 @@ fn replay(watch: &mut Watch, targets: &[Target], root: &Path, milestones: &str) 
     // seed expectations. Deleting a witness and its mark together must fail.
     let witnessed = stated
         .iter()
-        .map(|(name, marks)| {
-            format!(
-                "{name} | {}",
-                marks.iter().copied().collect::<Vec<_>>().join(" | ")
-            )
-        })
+        .map(|(name, marks)| mark_line((*name).to_owned(), marks))
         .collect::<Vec<_>>();
-    if !milestones.lines().eq(witnessed.iter().map(String::as_str)) {
-        let mut diff = String::from("milestones.txt (- declared, + witnessed)");
-        let mut actual = witnessed.iter().map(String::as_str).peekable();
-        for line in milestones.lines() {
-            while let Some(added) = actual.next_if(|next| *next < line) {
-                diff.push_str(&format!("\n+ {added}"));
-            }
-            if actual.next_if_eq(&line).is_none() {
-                diff.push_str(&format!("\n- {line}"));
-            }
-        }
-        for line in actual {
-            diff.push_str(&format!("\n+ {line}"));
-        }
-        return Err(io::Error::other(diff));
-    }
+    compare_marks("milestones.txt", milestones, &witnessed)?;
+    let mut observed = Vec::new();
     for directory in inputs(&root.join("regressions"))? {
         if !directory.file_type()?.is_dir() {
             return Err(io::Error::other(format!(
@@ -229,9 +227,44 @@ fn replay(watch: &mut Watch, targets: &[Target], root: &Path, milestones: &str) 
             eprintln!("replaying {}", path.display());
             let input = read(&path)?;
             charge(&mut remaining, input.len(), &path)?;
-            let _ran = replay_input(watch, target, &stated[target.name], &input)?
+            let name = file.file_name();
+            let name = name
+                .to_str()
+                .filter(|name| !name.contains(['|', '\r', '\n']))
+                .ok_or_else(|| io::Error::other(format!("invalid regression name {name:?}")))?;
+            let ran = replay_input(watch, target, &stated[target.name], &input)?
                 .map_err(|failed| io::Error::other(format!("{} {failed}", path.display())))?;
+            observed.push(mark_line(format!("{}/{name}", target.name), &ran.marks));
         }
+    }
+    observed.sort_unstable();
+    compare_marks("regressions.txt", regressions, &observed)
+}
+
+fn mark_line(mut name: String, marks: &BTreeSet<&str>) -> String {
+    for mark in marks {
+        name.push_str(" | ");
+        name.push_str(mark);
+    }
+    name
+}
+
+fn compare_marks(file: &str, declared: &str, witnessed: &[String]) -> io::Result<()> {
+    if !declared.lines().eq(witnessed.iter().map(String::as_str)) {
+        let mut diff = format!("{file} (- declared, + witnessed)");
+        let mut actual = witnessed.iter().map(String::as_str).peekable();
+        for line in declared.lines() {
+            while let Some(added) = actual.next_if(|next| *next < line) {
+                diff.push_str(&format!("\n+ {added}"));
+            }
+            if actual.next_if_eq(&line).is_none() {
+                diff.push_str(&format!("\n- {line}"));
+            }
+        }
+        for line in actual {
+            diff.push_str(&format!("\n+ {line}"));
+        }
+        return Err(io::Error::other(diff));
     }
     Ok(())
 }
@@ -271,8 +304,7 @@ mod tests {
             )
         };
         let error = run(&mut watch, &target).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("seed slow was too slow"));
+        assert!(matches!(error, RunError::Seeds(s) if s.contains("seed slow was too slow")));
         let target = Target {
             seeds: || vec![Seed::new("valid", [2], &["read"])],
             ..target
@@ -300,9 +332,54 @@ mod tests {
     }
 
     #[test]
+    fn regression_marks_and_inventory_are_exact() {
+        let scratch = straumr_test_support::Scratch::new("regression-marks");
+        let root = scratch.path();
+        let directory = root.join("regressions/one");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("a"), [1]).unwrap();
+        std::fs::write(directory.join("b"), []).unwrap();
+        let target = Target {
+            name: "one",
+            run: |bytes, marks| {
+                if !bytes.is_empty() {
+                    marks.reached("read");
+                }
+            },
+            words: &[],
+            seeds: || vec![Seed::new("read", [1], &["read"])],
+            mutate: None,
+        };
+        let check = |manifest| {
+            replay(
+                &mut Watch::default(),
+                &[target],
+                root,
+                "one | read",
+                manifest,
+            )
+        };
+        let declared = "one/a | read\none/b";
+        check(declared).unwrap();
+        for wrong in [
+            "one/a | read",
+            "one/a | read\none/b\none/b",
+            "one/a\none/b | read",
+        ] {
+            assert!(check(wrong).is_err());
+        }
+        std::fs::write(directory.join("a"), []).unwrap();
+        let diff = check(declared).unwrap_err().to_string();
+        assert!(diff.contains("- one/a | read"), "{diff}");
+        assert!(diff.lines().any(|line| line == "+ one/a"), "{diff}");
+        std::fs::remove_file(directory.join("b")).unwrap();
+        assert!(check("one/a\none/b").is_err());
+    }
+
+    #[test]
     fn smoke_requires_a_target_and_unambiguous_names() {
         let smoke = |targets: &[Target], root: &Path, milestones: &str| {
-            replay(&mut Watch::default(), targets, root, milestones)
+            replay(&mut Watch::default(), targets, root, milestones, "")
         };
         let target = Target {
             name: "one",
