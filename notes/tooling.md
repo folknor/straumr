@@ -67,16 +67,6 @@ Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP
 
 Errors lose causes through `common::Failure = String`, SFTP `open::say`, WS idle's conversion and many bare I/O conversions. Proxy settings already uses WithCauses. HTTP peer logs errors from detached workers, while HTTP client peer has a fatal give_up path. A line saying error does not reliably invalidate a sample. Preserve typed causes until a single rendering boundary with the operation and safe subject. Classify expected disconnects explicitly and return peer failures to the measured parent. Test nested errors and the exit result, and lint direct diagnostic writes outside the boundary. Whether an individual message is helpful still needs review.
 
-## KIT-017 - Benches find threads by names written by hand
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-HTTP idle and SFTP open match `straumr-http-`, `straumr-read` and `straumr-stderr` independently of diagnostics' NamedThread prefix and 15-byte visibility rule. Family dialling expects `straumr-offload`. A rename can look like a retired thread. Keep independent assertions of externally promised names, derive measurement selectors from the thread definitions or check them against actual live threads before measuring disappearance.
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Worker names cross crate boundaries.** Blocking owns read/write/stderr/intr, diagnostics adds the straumr- prefix, and devtools/bench/src/sftp/open.rs reconstructs full names for counters. `process::reaper` independently calls the diagnostics worker "reaper" in WorkerSpawn. A rename can break measurements or misidentify a refusal. Share named worker descriptors and formatting in diagnostics or check the external names in a workspace test. The instrument's observed counts help detect drift only when it runs.
-
 ## KIT-019 - Isolation depends on tools of Linux, and elsewhere it is none
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

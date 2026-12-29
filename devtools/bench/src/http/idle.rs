@@ -132,7 +132,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         None
     };
     std::thread::sleep(SETTLE);
+    // Prove the external name still selects every pump before using a
+    // falling count as evidence of retirement, even on a direct invocation.
     let live = threads_with_prefix(PUMP)?;
+    if live != opened {
+        return Err(format!("expected {opened} live {PUMP} threads, found {live}"));
+    }
     let timers_before = timers.snapshot();
 
     phases.open_window();

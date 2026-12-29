@@ -43,7 +43,9 @@ const PRODUCTION: Policy = Policy {
 };
 const _: () = assert!(PRODUCTION.capacity > 0);
 
-const REAPER: NamedThread = NamedThread::new("reaper");
+/// Role reported on failure to start the process reaper.
+pub const REAPER_ROLE: &str = "reaper";
+const REAPER: NamedThread = NamedThread::new(REAPER_ROLE);
 const REPORTER: NamedThread = NamedThread::new("report");
 
 static DESK: Desk<Child> = Desk::new(PRODUCTION);

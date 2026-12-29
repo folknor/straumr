@@ -394,7 +394,7 @@ impl StderrPoll {
 /// started, so that ending a session needs no thread.
 pub(crate) fn reaper() -> crate::Result<Reaper> {
     straumr_diagnostics::process::reaper().map_err(|source| crate::Error::WorkerSpawn {
-        name: "reaper",
+        name: straumr_diagnostics::process::REAPER_ROLE,
         source: source.into(),
     })
 }

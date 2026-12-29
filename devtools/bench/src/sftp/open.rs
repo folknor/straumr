@@ -22,6 +22,8 @@ use super::server::{Plan, Server};
 use crate::common::{Args, Failure, Report, threads_named};
 
 /// The blocking driver's name for the thread that reads the replies.
+/// Keep these independent observations of the visible names. Both this
+/// module and the idle workload check live counts before shutdown.
 const READER: &str = "straumr-read";
 /// And for the one that reads what the process says.
 pub(super) const WORKER: &str = "straumr-stderr";
