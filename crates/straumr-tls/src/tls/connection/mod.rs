@@ -183,9 +183,6 @@ pub struct Connection {
     signer_entropy: ConfigRng,
     /// What a client offered in its first hello.
     offer: Option<Arc<super::Offer>>,
-    /// The in-flight external signing operation, while [`Connection::drive`] is
-    /// waiting on the signer's device.
-    active_sign: Option<Box<dyn super::signer::SignOp>>,
     /// How many wire bytes it was fed.
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
@@ -221,7 +218,6 @@ impl Connection {
             signer: engines.signer.clone(),
             signer_entropy: ConfigRng::new(&engines.rng),
             offer: Some(Arc::clone(&engines.offer)),
-            active_sign: None,
             received: 0,
             blocks: blocks.is_some_and(|v| v.blocks()),
         })
@@ -273,7 +269,6 @@ impl Connection {
             signer: engines.signer.clone(),
             signer_entropy: ConfigRng::new(&engines.rng),
             offer: None,
-            active_sign: None,
             received: 0,
             blocks: verifier.is_some_and(|v| v.blocks()),
         }
@@ -389,14 +384,11 @@ impl Connection {
     /// and is dropped last. Neither a panic of the caller's code in the engine nor one of
     /// the operation's own destructor then leaves the other behind.
     fn abort(&mut self, description: AlertDescription) {
-        let op = self.active_sign.take();
         self.session.abort(description);
-        drop(op);
     }
 
     fn drive_signer(&mut self) -> Result<Option<Step>, Error> {
-        let mut op = self.active_sign.take();
-        let start = if op.is_none() {
+        let start = if !self.session.signing_active() {
             if self.session.live()?.pending_signature().is_none() {
                 return Ok(None);
             };
@@ -407,12 +399,12 @@ impl Connection {
         } else {
             None
         };
-        let pending = self.session.signing(|engine| {
+        self.session.signing(|engine, op| {
             if let Some(signer) = start {
                 let (scheme, message) = engine
                     .pending_signature()
                     .ok_or(Error::InappropriateState)?;
-                op = Some(
+                *op = Some(
                     signer
                         .start_sign(scheme, message, &self.signer_entropy)
                         .map_err(super::SignerFailure::of)?,
@@ -428,11 +420,7 @@ impl Connection {
                     Ok(None)
                 }
             }
-        })?;
-        if pending.is_some() {
-            self.active_sign = op;
-        }
-        Ok(pending)
+        })
     }
 
     /// Returns the [`SignatureRequest`] while the handshake is suspended for
@@ -480,12 +468,8 @@ impl Connection {
         }
         // A brokered signing operation for this flight has nothing left to
         // deliver.
-        let op = self.active_sign.take();
-        let r = self
-            .session
-            .signing(|engine| engine.provide_signature(&signature));
-        drop(op);
-        r
+        self.session
+            .signing(|engine, _| engine.provide_signature(&signature))
     }
 
     /// Wire bytes from the peer into the engine. Returns the number of
@@ -507,12 +491,12 @@ impl Connection {
             }
         }
         self.received = self.received.saturating_add(wire_in.len());
-        let op = self.active_sign.take();
-        if let Err(error) = self.session.advance(|engine| feed_engine(engine, wire_in)) {
-            drop(op);
+        if let Err(error) = self
+            .session
+            .advance(|engine, _| feed_engine(engine, wire_in))
+        {
             return Err(self.explained(error));
         }
-        self.active_sign = op;
         Ok(wire_in.len())
     }
 
@@ -644,13 +628,10 @@ impl Connection {
         if !self.session.is_live() {
             return Ok(());
         }
-        let op = self.active_sign.take();
-        let r = self.session.advance(|mut engine| {
+        self.session.advance(|mut engine, _| {
             let result = engine.close_notify();
             (engine, result)
-        });
-        drop(op);
-        r
+        })
     }
 
     /// Whether [`close`](Self::close) has queued a close_notify, by whatever driver it was called.
@@ -662,9 +643,7 @@ impl Connection {
     /// nothing in here failed: there is no transport any more, say. No alert is queued. What
     /// was queued, received and negotiated stays, as after [`abort`](Self::abort).
     pub(crate) fn forget(&mut self) {
-        let op = self.active_sign.take();
         self.session.forget();
-        drop(op);
     }
 
     /// The outcome of the first local fatal alert, retained after draining output.

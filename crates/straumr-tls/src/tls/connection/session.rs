@@ -14,10 +14,17 @@ use super::super::conn::drain_into;
 use super::super::error::{AlertDescription, Error};
 use super::engine::{EngineReport, Observed, SessionEngine};
 
+type Operation = Option<Box<dyn crate::tls::signer::SignOp>>;
+
+struct Live {
+    engine: Box<dyn SessionEngine>,
+    op: Operation,
+}
+
 pub(super) struct Session {
     /// The engine, or the version selector standing in for one. Taken away for good once
     /// the connection has failed, was aborted or was given up.
-    engine: Option<Box<dyn SessionEngine>>,
+    state: Option<Live>,
     /// Empty as long as there is an engine.
     remains: Remains,
 }
@@ -25,35 +32,50 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn new(engine: Box<dyn SessionEngine>) -> Self {
         Self {
-            engine: Some(engine),
+            state: Some(Live { engine, op: None }),
             remains: Remains::default(),
         }
     }
 
     pub(super) fn is_live(&self) -> bool {
-        self.engine.is_some()
+        self.state.is_some()
     }
 
     /// The engine, for what only a connection that has not failed does.
     pub(super) fn live(&self) -> Result<&dyn SessionEngine, Error> {
-        self.engine.as_deref().ok_or(Error::InappropriateState)
+        self.state
+            .as_ref()
+            .map(|live| live.engine.as_ref())
+            .ok_or(Error::InappropriateState)
     }
 
     pub(super) fn live_mut(&mut self) -> Result<&mut Box<dyn SessionEngine>, Error> {
-        self.engine.as_mut().ok_or(Error::InappropriateState)
+        self.state
+            .as_mut()
+            .map(|live| &mut live.engine)
+            .ok_or(Error::InappropriateState)
+    }
+
+    pub(super) fn signing_active(&self) -> bool {
+        self.state.as_ref().is_some_and(|live| live.op.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_operation(&mut self, op: Operation) {
+        self.state.as_mut().unwrap().op = op;
     }
 
     /// What can be asked in every state.
     pub(super) fn seen(&self) -> &dyn Observed {
-        match &self.engine {
-            Some(engine) => engine.as_ref(),
+        match &self.state {
+            Some(live) => live.engine.as_ref(),
             None => &self.remains,
         }
     }
 
     pub(super) fn seen_mut(&mut self) -> &mut dyn Observed {
-        match &mut self.engine {
-            Some(engine) => engine.as_mut(),
+        match &mut self.state {
+            Some(live) => live.engine.as_mut(),
             None => &mut self.remains,
         }
     }
@@ -65,12 +87,21 @@ impl Session {
     /// and not left half way for whoever catches that. Nothing remains to be asked then.
     pub(super) fn advance<T>(
         &mut self,
-        step: impl FnOnce(Box<dyn SessionEngine>) -> (Box<dyn SessionEngine>, Result<T, Error>),
+        step: impl FnOnce(
+            Box<dyn SessionEngine>,
+            &mut Operation,
+        ) -> (Box<dyn SessionEngine>, Result<T, Error>),
     ) -> Result<T, Error> {
-        let engine = self.engine.take().ok_or(Error::InappropriateState)?;
-        let (engine, done) = step(engine);
+        let Live { engine, mut op } = self.state.take().ok_or(Error::InappropriateState)?;
+        let (engine, done) = step(engine, &mut op);
         if done.is_ok() {
-            self.engine = Some(engine);
+            // Restore the engine before dropping a completed or cancelled
+            // operation. Its destructor can panic.
+            let pending = engine.pending_signature().is_some();
+            self.state = Some(Live {
+                engine,
+                op: if pending { op.take() } else { None },
+            });
         } else {
             self.end(engine);
         }
@@ -82,10 +113,10 @@ impl Session {
     /// resume. On an ordinary error the peer gets one alert before the engine goes.
     pub(super) fn signing<T>(
         &mut self,
-        step: impl FnOnce(&mut dyn SessionEngine) -> Result<T, Error>,
+        step: impl FnOnce(&mut dyn SessionEngine, &mut Operation) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.advance(|mut engine| {
-            let result = step(engine.as_mut());
+        self.advance(|mut engine, op| {
+            let result = step(engine.as_mut(), op);
             if result.is_err() {
                 engine.abort(AlertDescription::InternalError);
             }
@@ -95,7 +126,11 @@ impl Session {
 
     /// Ends the session with a fatal alert. Nothing happens if it has ended.
     pub(super) fn abort(&mut self, description: AlertDescription) {
-        if let Some(mut engine) = self.engine.take() {
+        if let Some(Live {
+            mut engine,
+            op: _op,
+        }) = self.state.take()
+        {
             engine.abort(description);
             self.end(engine);
         }
@@ -103,7 +138,7 @@ impl Session {
 
     /// Ends the session and tells nobody. What was queued stays. Nothing happens if it has ended.
     pub(super) fn forget(&mut self) {
-        if let Some(engine) = self.engine.take() {
+        if let Some(Live { engine, op: _op }) = self.state.take() {
             self.end(engine);
         }
     }

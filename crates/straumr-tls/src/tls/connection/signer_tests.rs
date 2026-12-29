@@ -409,7 +409,7 @@ fn a_panicking_signer_cannot_be_resumed_or_restarted() {
             }
             let result = catch_unwind(AssertUnwindSafe(|| conn.drive()));
             assert!(result.is_err());
-            assert!(conn.active_sign.is_none() && conn.signature_request().is_none());
+            assert!(!conn.session.signing_active() && conn.signature_request().is_none());
             assert!(matches!(conn.drive(), Err(Error::InappropriateState)));
             assert_eq!(asked.load(Ordering::Relaxed), 1);
         }
@@ -441,7 +441,7 @@ fn an_engine_that_panics_on_drop_leaves_no_operation() {
         let (identity, _) = device(Does::Waits);
         let (_, mut server) = greeted_logged(identity, true, Some(Arc::new(Brittle)));
         assert!(matches!(server.drive(), Ok(Step::WantSigner(None))));
-        assert!(server.active_sign.is_some());
+        assert!(server.session.signing_active());
         let end = AssertUnwindSafe(|| {
             if forgets {
                 server.forget();
@@ -450,7 +450,7 @@ fn an_engine_that_panics_on_drop_leaves_no_operation() {
             }
         });
         catch_unwind(end).unwrap_err();
-        assert!(server.active_sign.is_none() && !server.session.is_live());
+        assert!(!server.session.signing_active() && !server.session.is_live());
     }
 }
 
@@ -471,9 +471,9 @@ fn an_operation_that_panics_on_drop_revives_nothing() {
             let (closes, forgets) = (way == 0, way == 2);
             let (mut conn, _) = suspended(manual(), at_server);
             let queued = conn.pending_output();
-            conn.active_sign = Some(Box::new(Brittle));
+            conn.session.set_operation(Some(Box::new(Brittle)));
             catch_unwind(AssertUnwindSafe(|| end(&mut conn))).unwrap_err();
-            assert!(conn.active_sign.is_none() && conn.signature_request().is_none());
+            assert!(!conn.session.signing_active() && conn.signature_request().is_none());
             assert_eq!(conn.session.is_live(), closes);
             assert_eq!(conn.said_goodbye(), closes);
             assert_eq!(conn.pending_output() == queued, forgets);

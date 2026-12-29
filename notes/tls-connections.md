@@ -146,14 +146,6 @@ I would keep `Error::diagnostic`, `Error::alert` and `Error::alert_tls12` separa
 
 Within TLS 1.3, `on_server_hello` and `on_hello_retry_request` each decide that the session ID must be empty, test suite membership and resolve a first selection as TLS 1.3. They agree. Move those decisions to the offer's server-selection operation. Keep the different error ordering for version selection, repeated retry, record boundary and a changed pinned suite. The existing `selects_tls13` is already one answer.
 
-## HND-034 - The choice of a version is kept in flags and options, and so is a signature under way
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Connection` holds `active_sign` outside `Session`. `abort`, `forget`, `feed`, `close`, `provide_signature` and `drive_signer` each implement part of the take, restore or drop protocol. In particular a failed or unwinding transition must leave no resumable operation, even if dropping the engine or the operation panics. The existing `connection/signer_tests.rs` panic and goodbye cases are valuable evidence of the intended ordering. I found no failing case in those paths.
-
-Move the operation into the live session state and take that state as a unit for transitions. Return an operation only in a live pending state. Keep terminal observations in `Remains`. Make cancellation and restoration consequences of the transition type and retain the panic tests in both roles.
-
 ## HND-035 - What a connection was observed to do is kept in two shapes
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
