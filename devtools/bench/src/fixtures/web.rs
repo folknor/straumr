@@ -464,7 +464,7 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
 fn revoked_at(i: usize) -> Time {
     // Bounded by the remainders.
     let part = |modulus: usize| u8::try_from(i % modulus).unwrap_or(0);
-    Time::utc(
+    Time::utc_checked(
         2025,
         1 + part(12),
         1 + part(28),
@@ -472,6 +472,7 @@ fn revoked_at(i: usize) -> Time {
         part(60),
         part(59),
     )
+    .expect("valid fixture date")
 }
 
 fn roots_fixture(dir: &Path) -> Result<u64, Failure> {

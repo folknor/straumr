@@ -4,25 +4,30 @@ use core::cmp::Ordering;
 use super::{Error, Fault};
 use straumr_crypto::der::Reader;
 
+use super::limits::{INTEGER_OCTETS, MAGNITUDE_OCTETS};
+
 // Certificates bound the magnitude. External CRLs, OCSP and platform paths
 // can carry wider values, so the common representation must not truncate them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Magnitude {
-    Inline { bytes: [u8; 20], len: u8 },
+    Inline {
+        bytes: [u8; MAGNITUDE_OCTETS],
+        len: u8,
+    },
     Wide(Box<[u8]>),
 }
 
 impl Magnitude {
     fn new(input: &[u8]) -> Self {
         let value = straumr_crypto::der::integer_magnitude(input);
-        let mut bytes = [0; 20];
+        let mut bytes = [0; MAGNITUDE_OCTETS];
         let Some(dest) = bytes.get_mut(..value.len()) else {
             return Self::Wide(value.into());
         };
         dest.copy_from_slice(value);
         Self::Inline {
             bytes,
-            len: u8::try_from(value.len()).expect("at most 20 bytes"),
+            len: u8::try_from(value.len()).expect("inline serial length fits u8"),
         }
     }
 
@@ -37,7 +42,7 @@ impl Magnitude {
     // and Appendix B). Reading and listing an existing serial are separate.
     fn fits_integer(&self) -> bool {
         let bytes = self.bytes();
-        bytes.len() < 20 || (bytes.len() == 20 && bytes[0] < 128)
+        bytes.len() < INTEGER_OCTETS || (bytes.len() == INTEGER_OCTETS && bytes[0] < 128)
     }
 }
 
@@ -151,6 +156,23 @@ impl PartialOrd for CrlNumber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_diagnostics_match_the_wire_limits() {
+        use alloc::string::ToString;
+        assert!(
+            Fault::SerialTooLong
+                .to_string()
+                .ends_with(&format!("{MAGNITUDE_OCTETS} octets"))
+        );
+        for fault in [Fault::SerialTooWide, Fault::CrlNumberTooWide] {
+            assert!(
+                fault
+                    .to_string()
+                    .ends_with(&format!("{} bits", INTEGER_OCTETS * 8 - 1))
+            );
+        }
+    }
 
     #[test]
     fn der_serials_use_unsigned_magnitude() {

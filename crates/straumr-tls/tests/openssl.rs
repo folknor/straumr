@@ -748,7 +748,7 @@ fn openssl_staples_for_the_whole_chain() {
         ],
     );
     let response = |cert: &Certificate, issuer: &Certificate, signer: &CertSigner<'_>, revoked| {
-        let from = Time::utc(2025, 1, 1, 0, 0, 0);
+        let from = Time::utc_checked(2025, 1, 1, 0, 0, 0).expect("valid fixture date");
         let until = Some(until);
         let builder = if revoked {
             OcspResponseBuilder::revoked(cert, issuer, from, until, from, None)

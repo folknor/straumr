@@ -20,7 +20,7 @@ pub const HOST: &str = "tls.example";
 
 /// Within the validity of every certificate here.
 pub fn now() -> Time {
-    Time::utc(2030, 6, 1, 0, 0, 0)
+    Time::utc_checked(2030, 6, 1, 0, 0, 0).expect("valid fixture date")
 }
 
 pub struct Party {

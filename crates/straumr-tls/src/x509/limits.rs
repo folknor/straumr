@@ -72,3 +72,9 @@ pub(crate) const DETAILS: usize = 32;
 /// Reserve a small batch for multi-extension certificates to avoid growing
 /// the list repeatedly. The first entry lives inline.
 pub(super) const EXTENSION_RESERVE: usize = 16;
+
+// RFC 5280 wire widths, independent of the path search budget. Issuance
+// counts the INTEGER sign pad. On input allow the same number of magnitude
+// octets even if the INTEGER has an additional sign pad.
+pub(super) const INTEGER_OCTETS: usize = 20;
+pub(super) const MAGNITUDE_OCTETS: usize = INTEGER_OCTETS;

@@ -83,24 +83,6 @@ The same `PolicyLimits` means presence flags at a trust anchor and numeric skip 
 
 Certificate clones share one immutable owner including both caches. The offset producer in `x509/signed.rs` still assumes a subslice by pointer subtraction and the projection methods accept independent DER. Bind projections to their owner and derive offsets from a reader. Share the issuer, validity and subject progression across TBS, inspection and OCSP field reading while preserving partial inspection and refusal order.
 
-## CERT-016 - The widths of a serial number are written several times
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Serial widths.** `cert/parse.rs::Tbs::serial` checks 20 magnitude bytes. `serial.rs` repeats 20 in storage, initialization and fits_integer. `fault.rs` spells out 20 octets and 159 bits. The sign pad makes the issuance rule deliberately different. Use a format constant for the INTEGER width, name the magnitude bound separately and derive the inline capacity. Check the two diagnostic strings against the values and preserve boundary fixtures with and without a sign pad, zero and wide external numbers. Keep protocol constants distinct from trust tuning.
-
-## CERT-017 - Ranges of nonces and dates are stated in several places
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Nonce lengths and time boundaries.** OCSP has one set of direction-specific nonce constants and derives RANDOM_NONCE_LEN from the request minimum. `fault.rs` and API prose repeat the ranges. `ocsp/tests/nonce.rs` provides independent boundary examples. Check the messages against the constants and keep external-format examples independent. In `time.rs` the 1950-2049 encoding window and the two-digit pivot in from_repr express inverse rules, while year 9999 appears in construction, encoding and LAST_UTC_SECOND. Keep the calendar conversion in straumr-base, derive the pivot from the window, and test first and last seconds on each side and agreement with LAST_UTC_SECOND. These are format constraints. The different inclusive certificate and CRL ends and exclusive OCSP nextUpdate are intentional and already use Window.
-
-## CERT-018 - Time::utc panics on a date that is none
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Panicking date convenience.** `Time::utc` is public and calls expect on `utc_checked`. Its panic is documented. A runtime date from configuration can therefore panic through a normal-looking constructor. I saw no DER path using that shortcut. Use one fallible public calendar constructor and keep an asserting helper for known fixture dates. A visibility rule and invalid-date tests enforce the boundary. The expects for already validated entries and names have different preconditions.
-
 ## CERT-019 - A certificate, a CRL or a response has no budget for its size
 
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

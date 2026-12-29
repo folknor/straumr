@@ -270,7 +270,7 @@ fn a_staple_is_renewed_under_the_same_device() {
             let now = acceptor.snapshot();
             let own = now.config().identity().clone();
             let leaf = Certificate::from_der(own.identity().chain().leaf().to_vec()).unwrap();
-            let from = Time::utc(year, 1, 1, 0, 0, 0);
+            let from = Time::utc_checked(year, 1, 1, 0, 0, 0).expect("valid fixture date");
             let response = OcspResponseBuilder::good(&leaf, &leaf, from, None).unwrap();
             let response = response.sign(&CertSigner::Ecdsa(&key)).unwrap();
             let response = response.to_der().to_vec();

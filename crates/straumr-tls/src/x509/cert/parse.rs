@@ -103,7 +103,7 @@ impl<'a> Tbs<'a> {
     fn serial(&self) -> Result<SerialNumber, Error> {
         let body = straumr_crypto::der::unsigned_integer(self.serial)?;
         let magnitude = SerialNumber::without_sign_pad(body);
-        if magnitude.len() > 20 {
+        if magnitude.len() > crate::x509::limits::MAGNITUDE_OCTETS {
             return Err(Error::Malformed(Fault::SerialTooLong));
         }
         Ok(SerialNumber::from_magnitude(magnitude))

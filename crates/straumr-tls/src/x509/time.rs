@@ -21,11 +21,15 @@ impl Time {
     #[cfg(any(test, feature = "system-trust"))]
     pub(crate) const LAST_UTC_SECOND: u64 = calendar::LAST_FOUR_DIGIT_SECOND;
 
+    const UTC_YEARS: core::ops::RangeInclusive<i64> = 1950..=2049;
+    const LAST_YEAR: i64 = 9999;
+
     /// A known UTC calendar date.
     ///
     /// # Panics
     /// Panics for an invalid date. Use [Self::utc_checked] for input data.
-    pub fn utc(year: u64, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Self {
+    #[cfg(test)]
+    pub(crate) fn utc(year: u64, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Self {
         Self::utc_checked(year, month, day, hour, minute, second).expect("valid UTC date")
     }
 
@@ -48,7 +52,7 @@ impl Time {
         [month, day, hour, minute, second]: [u8; 5],
     ) -> Result<Self, TimeRule> {
         let year = u16::try_from(year).map_err(|_| TimeRule::Year)?;
-        if !(1..=9999).contains(&year) {
+        if !(1..=Self::LAST_YEAR).contains(&i64::from(year)) {
             return Err(TimeRule::Year);
         }
         if !(1..=12).contains(&month) {
@@ -102,7 +106,8 @@ impl Time {
         let (year, off) = match b.len() {
             13 => {
                 let yy = u64::from(pair(0)?);
-                (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2)
+                let first = Self::UTC_YEARS.start().unsigned_abs();
+                (first + (yy + 100 - first % 100) % 100, 2)
             }
             15 => (u64::from(pair(0)?) * 100 + u64::from(pair(2)?), 4),
             _ => return Err(TimeRule::Length),
@@ -130,7 +135,7 @@ impl Time {
 
     fn encode(self, field: TimeField, allow_short: bool) -> Result<Vec<u8>, Error> {
         let (year, month, day, tod) = self.calendar();
-        if year > 9999 {
+        if year > Self::LAST_YEAR {
             return Err(field.breaks(TimeRule::Year));
         }
         let mut text = [b'0'; 15];
@@ -146,7 +151,7 @@ impl Time {
         ]) {
             *pair = two_digits(n);
         }
-        let (kind, start) = if allow_short && (1950..=2049).contains(&year) {
+        let (kind, start) = if allow_short && Self::UTC_YEARS.contains(&year) {
             (tag::UTC_TIME, 2)
         } else {
             (tag::GENERALIZED_TIME, 0)
@@ -336,6 +341,13 @@ mod tests {
             (2050, tag::GENERALIZED_TIME),
             (9999, tag::GENERALIZED_TIME),
         ] {
+            let start = Time::utc(year, 1, 1, 0, 0, 0);
+            let encoded = start.to_der_choice(TimeField::Time).unwrap();
+            assert_eq!(encoded[0], kind);
+            assert_eq!(
+                read_time(TimeField::Time, &mut Reader::new(&encoded)),
+                Ok(start)
+            );
             let time = Time::utc(year, 12, 31, 23, 59, 59);
             let encoded = time.to_der_choice(TimeField::Time).unwrap();
             assert_eq!(encoded[0], kind);

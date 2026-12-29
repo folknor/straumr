@@ -513,7 +513,7 @@ fn what_the_comparison_cannot_ask_is_refused_by_id() {
 
 #[test]
 fn the_times_of_the_corpus_are_read_in_full() {
-    let time = Time::utc(2024, 3, 1, 23, 59, 58);
+    let time = Time::utc_checked(2024, 3, 1, 23, 59, 58).expect("valid fixture date");
     for text in [
         "2024-03-01T23:59:58+00:00",
         "2024-03-01T23:59:58.000+00:00",

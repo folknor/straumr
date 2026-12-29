@@ -110,8 +110,8 @@ struct Fixture {
 
 fn validity() -> Validity {
     Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
+        Time::utc_checked(2024, 1, 1, 0, 0, 0).expect("valid fixture date"),
+        Time::utc_checked(2044, 1, 1, 0, 0, 0).expect("valid fixture date"),
     )
 }
 
@@ -248,7 +248,7 @@ static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
         Trust::roots(roots).unwrap(),
     )
     .server_name("localhost")
-    .verification_time(Time::utc(2030, 1, 1, 0, 0, 0))
+    .verification_time(Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date"))
     .rng(Arc::new(Fixed))
     .build()
     .unwrap();
@@ -256,7 +256,7 @@ static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
         ServerPolicy::private_with(exchange, auth).cipher_suites(&suites),
         id,
     )
-    .verification_time(Time::utc(2030, 1, 1, 0, 0, 0))
+    .verification_time(Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date"))
     .rng(Arc::new(Fixed))
     .build()
     .unwrap();

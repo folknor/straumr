@@ -55,13 +55,13 @@ const SMALL_CERTIFICATE: &str =
     include_str!("../../../crates/straumr-tls/testdata/rsa512_selfsigned_cert.pem");
 
 pub fn now() -> Time {
-    Time::utc(2030, 1, 1, 0, 0, 0)
+    Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date")
 }
 
 pub fn validity() -> Validity {
     Validity::new(
-        Time::utc(2024, 1, 1, 0, 0, 0),
-        Time::utc(2044, 1, 1, 0, 0, 0),
+        Time::utc_checked(2024, 1, 1, 0, 0, 0).expect("valid fixture date"),
+        Time::utc_checked(2044, 1, 1, 0, 0, 0).expect("valid fixture date"),
     )
 }
 
@@ -322,12 +322,12 @@ pub fn crls() -> [CertificateRevocationList; 2] {
     let builder = || {
         CrlBuilder::new(
             &issuer,
-            Time::utc(2029, 12, 1, 0, 0, 0),
-            Time::utc(2030, 2, 1, 0, 0, 0),
+            Time::utc_checked(2029, 12, 1, 0, 0, 0).expect("valid fixture date"),
+            Time::utc_checked(2030, 2, 1, 0, 0, 0).expect("valid fixture date"),
         )
         .unwrap()
     };
-    let then = || Time::utc(2028, 1, 1, 0, 0, 0);
+    let then = || Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date");
     let signer = CertSigner::Ecdsa(&KEYS.ca);
     let mut full = builder();
     full.crl_number(300.into())
@@ -360,15 +360,15 @@ pub fn staples() -> [(&'static str, Vec<u8>); 4] {
         responder,
         ..
     } = &*CERTIFICATES;
-    let from = Time::utc(2029, 12, 31, 0, 0, 0);
-    let until = Some(Time::utc(2030, 1, 7, 0, 0, 0));
+    let from = Time::utc_checked(2029, 12, 31, 0, 0, 0).expect("valid fixture date");
+    let until = Some(Time::utc_checked(2030, 1, 7, 0, 0, 0).expect("valid fixture date"));
     let good = || OcspResponseBuilder::good(leaf, ca, from, until).unwrap();
     let revoked = OcspResponseBuilder::revoked(
         leaf,
         ca,
         from,
         None,
-        Time::utc(2028, 1, 1, 0, 0, 0),
+        Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date"),
         Some(CrlReason::Superseded),
     )
     .unwrap()

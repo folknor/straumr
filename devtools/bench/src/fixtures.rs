@@ -282,7 +282,7 @@ fn failed<E: Debug>(what: &'static str) -> impl Fn(E) -> Failure {
 }
 
 fn time(year: u64, month: u8, day: u8) -> Time {
-    Time::utc(year, month, day, 0, 0, 0)
+    Time::utc_checked(year, month, day, 0, 0, 0).expect("valid fixture date")
 }
 
 /// The validity of every PKI fixture certificate, around [`VERIFY_AT`].

@@ -75,8 +75,8 @@ impl ServerCertificate {
 
 #[test]
 fn the_dates_are_what_they_are_called() {
-    let begins = Time::utc(2024, 1, 1, 0, 0, 0);
-    let ends = Time::utc(2049, 12, 31, 0, 0, 0);
+    let begins = Time::utc_checked(2024, 1, 1, 0, 0, 0).expect("valid fixture date");
+    let ends = Time::utc_checked(2049, 12, 31, 0, 0, 0).expect("valid fixture date");
     assert_eq!(
         (validity().not_before, validity().not_after),
         (begins, ends)

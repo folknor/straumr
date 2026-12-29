@@ -29,7 +29,7 @@ use straumr_tls::{
 use dates::validity;
 
 fn now() -> Time {
-    Time::utc(2027, 1, 1, 0, 0, 0)
+    Time::utc_checked(2027, 1, 1, 0, 0, 0).expect("valid fixture date")
 }
 fn key() -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
@@ -304,7 +304,7 @@ fn differential_rows(g: &Graph) -> Vec<Row> {
         },
         // OpenSSL looks at the dates of the root too.
         Row {
-            time: Time::utc(2050, 1, 1, 0, 0, 0),
+            time: Time::utc_checked(2050, 1, 1, 0, 0, 0).expect("valid fixture date"),
             ..refused("expired", Expired, 0, (10, 0), &[(10, 1), (10, 2)])
         },
         Row {
