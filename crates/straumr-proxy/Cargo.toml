@@ -38,7 +38,6 @@ straumr-tls.workspace = true
 straumr-http = { workspace = true, features = ["blocking"] }
 async-channel.workspace = true
 async-lock.workspace = true
-blocking.workspace = true
 futures-lite.workspace = true
 url.workspace = true
 bytes.workspace = true

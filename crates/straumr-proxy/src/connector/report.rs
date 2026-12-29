@@ -18,6 +18,7 @@ pub(super) fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>)
             Error::InvalidEnvironment(_) => Cause::InvalidEnvironment,
             Error::InvalidSystemSettings(_) => Cause::InvalidSettings,
             Error::SystemRead(_)
+            | Error::SettingsThread(_)
             | Error::SettingsProgram { .. }
             | Error::KdeSettings(_)
             | Error::MacOsSettings(_)
@@ -103,6 +104,7 @@ pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyR
         | Error::KdeSettings(_)
         | Error::MacOsSettings(_)
         | Error::SystemRead(_)
+        | Error::SettingsThread(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)
         | Error::PacLookup { .. }

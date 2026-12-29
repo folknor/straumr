@@ -579,6 +579,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::KdeSettings(_)
         | Error::MacOsSettings(_)
         | Error::SystemRead(_)
+        | Error::SettingsThread(_)
         | Error::WinHttpSettings(_)
         | Error::Script(_)
         | Error::PacLookup { .. }

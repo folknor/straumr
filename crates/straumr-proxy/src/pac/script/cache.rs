@@ -219,7 +219,7 @@ impl Cache {
             candidate: None,
             loaded: failure.map_or(Loaded::Absent, Loaded::failed),
         };
-        futures_lite::future::block_on(entry.join(&Runner::Caller, &mut time, loaded));
+        futures_lite::future::block_on(entry.join(&Runner::Caller, &mut time, loaded)).unwrap();
     }
 
     pub async fn evaluate(
@@ -254,7 +254,10 @@ impl Cache {
                 ..judged
             }
         };
-        let judged = entry.join(runner, time, load).await;
+        let judged = entry
+            .join(runner, time, load)
+            .await
+            .map_err(|error| source.failure(Cause::Evaluate(ScriptFailure::WorkerStart(error))))?;
         match &judged.loaded {
             Loaded::Script(script) => script
                 .find_on(target, runner, time)

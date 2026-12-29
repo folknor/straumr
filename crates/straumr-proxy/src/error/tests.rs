@@ -111,6 +111,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
             cause: SettingsProgramFailure::Spawn(foreign()),
         })),
         Error::KdeSettings(FileFailure::Read(foreign())),
+        Error::SettingsThread(foreign()),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
             SettingsProgramFailure::Wait(foreign()),
         ))),
@@ -159,6 +160,7 @@ fn a_refused_thread_keeps_its_cause() {
     let native = || NativePacFailure::Worker(worker());
     for error in [
         Error::KdeSettings(FileFailure::Worker(worker())),
+        Error::SettingsThread(refused()),
         Error::MacOsSettings(MacOsSettingsFailure::Worker(worker())),
         Error::SettingsProgram {
             program: SettingsHelper::Gsettings,
@@ -211,7 +213,7 @@ fn a_failure_of_a_worker_reads_well_wherever_it_is() {
     )));
     assert_eq!(
         chain(&native),
-        "the CFNetwork evaluation got no turn, as there was no thread for it"
+        "the evaluation by the system got no turn, as there was no thread for it"
     );
 }
 
@@ -243,6 +245,7 @@ fn a_message_does_not_repeat_its_source() {
             ),
         ))),
         Error::Io(io::ErrorKind::BrokenPipe.into()),
+        Error::SettingsThread(io::ErrorKind::WouldBlock.into()),
         Error::Script(ScriptFailure::WorkerStart(io::ErrorKind::WouldBlock.into())),
         lookup(PacFailureCause::Native(NativePacFailure::Worker(
             WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),

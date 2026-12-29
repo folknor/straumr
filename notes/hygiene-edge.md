@@ -40,19 +40,6 @@ the tests in `scripts/ci_required_tests.py`.
 
 Bench: N/A
 
-## EDGE-085 - A logger on a thread of the blocking pool can wait for that pool for ever
-
-*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
-
-The work of a proxy lookup runs on a thread of the blocking pool, and what it gathered is reported on that thread
-(`told_after` within `Claim::run_then` in `work.rs`). A logger that does a synchronous lookup from such an event waits
-for work that is queued on the same pool. If every thread of the pool does, none of the queued work starts.
-`docs/proxy-discovery.md` says so under "Events of a lookup".
-
-Move: report outside of the pool, and still report when the caller has dropped its future.
-
-Bench: N/A
-
 ## EDGE-092 - `PacUnreachable` takes a native failure that says nothing of a server
 
 *Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*

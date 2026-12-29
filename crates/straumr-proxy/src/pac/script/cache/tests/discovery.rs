@@ -215,7 +215,7 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let load = move |budget: &Cutoff| search([Ok(Candidate { at, url })], budget, &runtime);
     let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
     let entry = cache.entry(&Source::Detect).unwrap();
-    block_on(entry.join(&Runner::Caller, &mut time, load));
+    block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
     for _ in 0..2 {
         let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);
         let ask = cache.evaluate(&Source::Detect, &target, &Runner::Caller, &mut time);

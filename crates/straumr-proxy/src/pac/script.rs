@@ -364,6 +364,7 @@ impl PacScript {
         claim
             .run(time, move |worker, budget| worker.ask(&target, budget))
             .await
+            .unwrap_or_else(|error| Err(Error::Script(ScriptFailure::WorkerStart(error))))
     }
 }
 

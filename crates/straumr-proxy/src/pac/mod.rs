@@ -141,6 +141,13 @@ impl Source {
         Pac::Unreachable(Arc::new(PacFailureCause::Unreachable(why)))
     }
 
+    /// The engine of the system was not asked, for want of a thread.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn no_thread(&self, error: std::io::Error) -> Error {
+        let why = crate::WorkerFailure::Start(error);
+        self.native_failure(crate::NativePacFailure::Worker(why))
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     fn native_error(&self, error: Error) -> Error {
         match error {
@@ -232,6 +239,7 @@ impl Engine {
                 .await
                 .run(time, ask)
                 .await
+                .unwrap_or_else(|error| Err(source.no_thread(error)))
                 .map_err(|error| source.native_error(error));
         }
         // Every script, and with the `pac` feature too: that some other crate
@@ -246,6 +254,7 @@ impl Engine {
                     crate::system::cfnetwork::evaluate(&asked, &target, budget)
                 })
                 .await
+                .unwrap_or_else(|error| Err(source.no_thread(error)))
                 .map_err(|error| source.native_error(error))
         }
         #[cfg(all(feature = "pac", not(target_os = "macos")))]

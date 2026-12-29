@@ -2,20 +2,23 @@
 //! have, and how callers share one result.
 use crate::{
     board::Board,
-    locks::{Admission, OwnedLock},
+    locks::{Admission, Outcome, OwnedLock},
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
 };
 use std::{
+    io,
     ops::{
         ControlFlow::{Break, Continue},
         Deref, DerefMut,
     },
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, OnceLock},
     task::Poll,
+    thread,
     time::{Duration, Instant},
 };
-use straumr_base::RankedGuard;
-use straumr_diagnostics::Event;
+use straumr_base::{RankedGuard, panics::Contained};
+use straumr_diagnostics::{Event, NamedThread};
 use straumr_http::{Clock, Cutoff};
 
 /// Runs `work` and lets go of all that it has, and only then reports what happened. A logger
@@ -38,10 +41,10 @@ pub(crate) fn tell(events: Vec<Event>) {
 /// the others.
 static ADMISSION: Board<Free, Admission> = Board::new(Free(LOOKUP_CAPACITY));
 
-/// Places on the blocking pool, which is shared with the rest of the application. That also
-/// chooses its size. A place is held until the work returns, also when nobody waits for it any
-/// more.
-struct Free(usize);
+/// How many more pieces of work can have a thread of their own. A place is held until the work
+/// returns, also when nobody waits for it any more. The thread can last longer, for as long as a
+/// logger takes to hear of the work.
+pub(crate) struct Free(usize);
 
 /// What belongs to one resolver or one script, and is given out by [`ADMISSION`] alone.
 struct Owned<T>(OwnedLock<T>);
@@ -95,9 +98,9 @@ impl Allowance {
 pub(crate) enum Runner {
     /// On the thread that asked, for the synchronous interface.
     Caller,
-    /// On the blocking pool, with one of this resolver's own places and one
+    /// On a thread of its own, with one of this resolver's own places and one
     /// of the process. A resolver whose work hangs keeps its own places only.
-    Pool(Places),
+    Apart(Places),
 }
 
 /// Those of one resolver.
@@ -112,21 +115,43 @@ impl Places {
         let mut own = self.0.get(free);
         let left = (own.checked_sub(1)?, free.0.checked_sub(1)?);
         (*own, free.0) = left;
-        Some(Place(self.clone()))
+        Some(Place {
+            of: self.clone(),
+            taken: true,
+        })
     }
     #[cfg(test)]
     pub(crate) fn try_take(&self) -> Option<Place> {
         ADMISSION.with(|free| self.take(free))
     }
 }
+/// What [`ADMISSION`] gave out.
+pub(crate) trait Taken {
+    /// Gives it back, once. What it belongs to is not dropped here, where the board is locked.
+    fn give_back(&mut self, free: &mut Free);
+}
+impl Taken for () {
+    fn give_back(&mut self, _: &mut Free) {}
+}
+
 /// Given back when it is dropped.
-pub(crate) struct Place(Places);
+pub(crate) struct Place {
+    of: Places,
+    taken: bool,
+}
+impl Taken for Place {
+    fn give_back(&mut self, free: &mut Free) {
+        if std::mem::take(&mut self.taken) {
+            *self.of.0.get(free) += 1;
+            free.0 += 1;
+        }
+    }
+}
 impl Drop for Place {
     fn drop(&mut self) {
-        ADMISSION.change(|free| {
-            *self.0.0.get(free) += 1;
-            free.0 += 1;
-        });
+        if self.taken {
+            ADMISSION.change(|free| self.give_back(free));
+        }
     }
 }
 
@@ -155,9 +180,18 @@ impl<W> DerefMut for Held<W> {
         self.own.as_mut().expect("taken only by the drop")
     }
 }
+impl<W> Taken for Held<W> {
+    fn give_back(&mut self, free: &mut Free) {
+        if let Some(own) = self.own.take() {
+            *self.of.get(free) = Some(own);
+        }
+    }
+}
 impl<W> Drop for Held<W> {
     fn drop(&mut self) {
-        ADMISSION.change(|free| *self.of.get(free) = self.own.take());
+        if self.own.is_some() {
+            ADMISSION.change(|free| self.give_back(free));
+        }
     }
 }
 
@@ -200,25 +234,37 @@ async fn admitted<T>(mut take: impl FnMut(&mut Free) -> Option<T>) -> T {
 
 /// The right to run a piece of blocking work, given back when it ends. `T` is
 /// the turn, or nothing for work that needs none.
-pub(crate) struct Claim<T> {
+pub(crate) struct Claim<T: Taken> {
     place: Option<Place>,
     turn: T,
 }
+/// All of it before anybody is woken. A task that is polled inside of the wake can want the
+/// rest, and would wait for the thread that it runs on.
+impl<T: Taken> Drop for Claim<T> {
+    fn drop(&mut self) {
+        ADMISSION.change(|free| {
+            if let Some(place) = &mut self.place {
+                place.give_back(free);
+            }
+            self.turn.give_back(free);
+        });
+    }
+}
 
 impl Runner {
-    pub(crate) fn pool() -> Self {
-        Self::Pool(Places::new(LOOKUP_PLACES))
+    pub(crate) fn apart() -> Self {
+        Self::Apart(Places::new(LOOKUP_PLACES))
     }
     #[cfg(test)]
     pub(crate) fn with_places(count: usize) -> Self {
-        Self::Pool(Places::new(count))
+        Self::Apart(Places::new(count))
     }
 
     /// A place if one is needed, or `None` if that is not free.
     fn place(&self, free: &mut Free) -> Option<Option<Place>> {
         match self {
             Self::Caller => Some(None),
-            Self::Pool(own) => own.take(free).map(Some),
+            Self::Apart(own) => own.take(free).map(Some),
         }
     }
 
@@ -246,53 +292,87 @@ impl Runner {
     }
 }
 
-impl<T: Send + 'static> Claim<T> {
+impl<T: Taken + Send + 'static> Claim<T> {
     /// Once this has been polled the work runs to its end, and the claim is
-    /// held till then, also when this is dropped. Work still queued on the
-    /// pool by then is dropped instead, when a thread gets to it.
+    /// held till then, also when this is dropped. The error is that of the thread for it, which
+    /// did not start: then nothing was done, and the claim is back.
     #[cfg(any(windows, target_os = "macos", feature = "pac"))]
     pub(crate) async fn run<R: Send + 'static>(
         self,
         time: &mut Allowance,
         work: impl FnOnce(&mut T, &Cutoff) -> R + Send + 'static,
-    ) -> R {
-        self.run_then(time, work, |result| result).await
+    ) -> io::Result<R> {
+        let own = time.clone();
+        let timed = move |turn: &mut T| {
+            let start = straumr_time::now(own.clock.as_ref());
+            let result = work(turn, &own.budget());
+            let spent = straumr_time::now(own.clock.as_ref()).saturating_duration_since(start);
+            (result, spent)
+        };
+        let (result, spent) = self.run_then(timed, |done| done).await?;
+        time.charge(spent);
+        Ok(result)
     }
 
-    /// As `run`, with `after` for what follows on the work and has to be done as
-    /// surely, such as to report it to the application. By then neither a place nor
+    /// As `run`, without a look at the time, and with `after` for what follows on the work and has
+    /// to be done as surely, such as to report it to the application. By then neither a place nor
     /// the turn is held any more, so whoever is told can start a lookup of its own.
     /// The same holds for the events of the work itself, which come right before that.
-    /// None of it is charged for.
-    pub(crate) async fn run_then<R: Send + 'static, A: Send + 'static>(
+    ///
+    /// Nothing is queued between the claim and the thread. Others wait for whoever has the
+    /// claim, and a queue of the application's can be stuck behind just those others: a logger
+    /// that looks up a proxy, or a blocking client, on every thread that would get to it.
+    pub(crate) async fn run_then<R: 'static, A: Send + 'static>(
         self,
-        time: &mut Allowance,
-        work: impl FnOnce(&mut T, &Cutoff) -> R + Send + 'static,
+        work: impl FnOnce(&mut T) -> R + Send + 'static,
         after: impl FnOnce(R) -> A + Send + 'static,
-    ) -> A {
-        let own = time.clone();
-        let pooled = self.place.is_some();
-        let timed = move || {
+    ) -> io::Result<A> {
+        let apart = self.place.is_some();
+        let all = move || {
             // The claim is of this closure, so that it is gone by the end of it also if
             // the work panics.
-            let (result, spent) = told_after(move || {
+            let result = told_after(move || {
                 let mut claim = self;
-                let start = straumr_time::now(own.clock.as_ref());
-                let result = work(&mut claim.turn, &own.budget());
-                let spent = straumr_time::now(own.clock.as_ref()).saturating_duration_since(start);
-                (result, spent)
+                work(&mut claim.turn)
             });
-            (after(result), spent)
+            after(result)
         };
-        let (result, spent) = if pooled {
-            // A reader of the application can wait for this with a lookup of its own.
-            blocking::unblock(straumr_diagnostics::carry(timed)).await
+        if apart {
+            on_a_thread(all).await
         } else {
-            timed()
-        };
-        time.charge(spent);
-        result
+            Ok(all())
+        }
     }
+}
+
+/// Runs `work` on a thread of its own, and a panic of it goes on here. If this is dropped the
+/// work goes on, and what came of it is dropped there.
+///
+/// If there is no thread, `work` is dropped before that is reported.
+async fn on_a_thread<A: Send + 'static>(
+    work: impl FnOnce() -> A + Send + 'static,
+) -> io::Result<A> {
+    type Slot<A> = Contained<Option<thread::Result<A>>>;
+    // An executor can poll the task inside of the wake, for which a board holds no lock.
+    let done = Arc::new(Board::<Slot<A>, Outcome>::new(Contained::new(None)));
+    let promise = Arc::clone(&done);
+    // Somebody waits for it, so its events go where that one's go.
+    let body = straumr_diagnostics::carry(move || {
+        // panic: goes to whoever waits. If nobody does, `Contained` drops it.
+        let outcome = catch_unwind(AssertUnwindSafe(work));
+        promise.change(|slot| **slot = Some(outcome));
+    });
+    NamedThread::new("lookup").spawn(body)?;
+    let mut watch = done.watch();
+    let outcome = std::future::poll_fn(|cx| {
+        match watch.look(cx, |slot| slot.take().map_or(Continue(()), Break)) {
+            Break(outcome) => Poll::Ready(outcome),
+            Continue(()) => Poll::Pending,
+        }
+    })
+    .await;
+    // panic: goes on in the task that asked.
+    Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
 }
 
 struct Done<T> {
@@ -336,7 +416,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         runner: &Runner,
         time: &mut Allowance,
         work: impl FnOnce(&Cutoff) -> T + Send + 'static,
-    ) -> &T {
+    ) -> io::Result<&T> {
         let work = |budget: &Cutoff| (work(budget), ());
         self.join_then(runner, time, work, |_, ()| (), |()| ())
             .await
@@ -348,6 +428,9 @@ impl<T: Send + Sync + 'static> Flight<T> {
     /// `keep` is for what has to be known of the result before anybody can do the work again.
     /// It gets what came with that, and `after` gets what it returns. Nothing of the
     /// application runs between it and the result, so it hears of no result that is lost.
+    ///
+    /// The error is that of the thread for the work, of the one caller that would have had it
+    /// run. It says nothing about the others, of whom the next one tries.
     pub(crate) async fn join_then<M: 'static, A: Send + 'static>(
         self: &Arc<Self>,
         runner: &Runner,
@@ -355,9 +438,9 @@ impl<T: Send + Sync + 'static> Flight<T> {
         work: impl FnOnce(&Cutoff) -> (T, M) + Send + 'static,
         keep: impl FnOnce(&T, M) -> A + Send + 'static,
         after: impl FnOnce(A) + Send + 'static,
-    ) -> &T {
+    ) -> io::Result<&T> {
         if let Some(done) = self.done.get() {
-            return &done.value;
+            return Ok(&done.value);
         }
         let joined = straumr_time::now(time.clock.as_ref());
         // One watch for both the result and the claim. Publishing while holding the
@@ -371,27 +454,27 @@ impl<T: Send + Sync + 'static> Flight<T> {
         })
         .await;
         if let Some(claim) = claim {
-            let (this, clock) = (Arc::clone(self), Arc::clone(&time.clock));
-            let fill = move |_: &mut Held<()>, budget: &Cutoff| {
-                let started = straumr_time::now(clock.as_ref());
-                let (value, more) = work(budget);
-                let at = straumr_time::now(clock.as_ref());
+            let (this, own) = (Arc::clone(self), time.clone());
+            let fill = move |_: &mut Held<()>| {
+                let started = straumr_time::now(own.clock.as_ref());
+                let (value, more) = work(&own.budget());
+                let at = straumr_time::now(own.clock.as_ref());
+                // From here to `after` no clock is asked, which can panic: what is kept would
+                // not be told.
                 let more = keep(&value, more);
-                // Only the holder of the claim gets here, and only once.
+                // Only the holder of the claim gets here, and only once. The end of the claim
+                // wakes everybody.
                 drop(this.done.set(Done { started, at, value }));
-                // Also for callers still waiting for a place, before the next clock call.
-                ADMISSION.call();
                 more
             };
-            // Charged below, as for everyone.
-            claim.run_then(&mut time.clone(), fill, after).await;
+            claim.run_then(fill, after).await?;
         }
         let done = self
             .done
             .get()
             .expect("published before giving up the turn");
         time.charge(done.at.saturating_duration_since(done.started.max(joined)));
-        &done.value
+        Ok(&done.value)
     }
 }
 
@@ -405,11 +488,11 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc,
     };
-    use straumr_test_support::HandClock;
+    use straumr_test_support::{HandClock, patience};
 
     fn places(runner: &Runner) -> Places {
-        let Runner::Pool(places) = runner else {
-            panic!("no pool");
+        let Runner::Apart(places) = runner else {
+            panic!("no places");
         };
         places.clone()
     }
@@ -418,7 +501,7 @@ mod tests {
     /// of them gave up on is there for the next.
     #[test]
     fn callers_share_one_run_that_outlives_them() {
-        let runner = Runner::pool();
+        let runner = Runner::apart();
         let free = places(&runner);
         let flight = Arc::new(Flight::default());
         let runs = Arc::new(AtomicUsize::new(0));
@@ -450,7 +533,13 @@ mod tests {
             assert_eq!(left.len(), LOOKUP_PLACES - 1);
             drop((left, callers));
             release.send(()).unwrap();
-            assert_eq!(*flight.join(&runner, &mut time.clone(), work()).await, 7);
+            assert_eq!(
+                *flight
+                    .join(&runner, &mut time.clone(), work())
+                    .await
+                    .unwrap(),
+                7
+            );
         });
         assert_eq!(runs.load(SeqCst), 1);
     }
@@ -459,7 +548,7 @@ mod tests {
     /// leaves it to the next.
     #[test]
     fn work_without_a_result_is_run_for_the_next() {
-        let runner = Runner::pool();
+        let runner = Runner::apart();
         let free = places(&runner);
         let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
         let time = Allowance::new(clock, Duration::MAX);
@@ -478,19 +567,28 @@ mod tests {
             let mut waiting = Box::pin(other.join(&runner, &mut c, |_| 3));
             assert!(poll_once(&mut waiting).await.is_none());
             let caller = &Runner::Caller;
-            assert_eq!(*other.join(caller, &mut time.clone(), |_| 4).await, 4);
+            assert_eq!(
+                *other.join(caller, &mut time.clone(), |_| 4).await.unwrap(),
+                4
+            );
             // And its result is enough for one that still waits for a place.
-            assert_eq!(poll_once(waiting).await, Some(&4));
+            assert_eq!(poll_once(waiting).await.unwrap().unwrap(), &4);
             assert!(poll_once(&mut second).await.is_none());
             drop(held);
-            assert_eq!(*second.await, 2);
+            assert_eq!(*second.await.unwrap(), 2);
         });
         let flight = Arc::new(Flight::default());
         let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            block_on(flight.join(&runner, &mut time.clone(), |_| -> u8 { panic!("a reader") }));
+            block_on(flight.join(&runner, &mut time.clone(), |_| -> u8 { panic!("a reader") }))
+                .unwrap();
         }));
         assert!(broken.is_err());
-        let next = async { *flight.join(&runner, &mut time.clone(), |_| 5).await };
+        let next = async {
+            *flight
+                .join(&runner, &mut time.clone(), |_| 5)
+                .await
+                .unwrap()
+        };
         assert_eq!(block_on(next), 5);
     }
 
@@ -522,9 +620,153 @@ mod tests {
             |_, ()| (),
             move |()| after.store(true, SeqCst),
         ));
-        assert_eq!(*result, 2);
+        assert_eq!(*result.unwrap(), 2);
         assert!(told.load(SeqCst));
-        assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(&2));
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(2))));
+    }
+
+    /// No pool of others has a part in it, whose threads can all wait for this very work.
+    #[test]
+    fn work_that_was_admitted_has_a_thread_of_its_own() {
+        let runner = Runner::apart();
+        let turn = Turn::<()>::default();
+        let name = || std::thread::current().name().map(str::to_owned);
+        let (of_after, after) = mpsc::channel();
+        let told = move |of_work| of_after.send((of_work, name())).unwrap();
+        block_on(async {
+            let claim = runner.claim_turn(&turn).await;
+            claim.run_then(move |_| name(), told).await.unwrap();
+        });
+        let own = Some("straumr-lookup".to_owned());
+        assert_eq!(after.try_recv(), Ok((own.clone(), own)));
+    }
+
+    /// Whoever is woken for a place finds the turn as well. It is polled inside of the wake, on
+    /// the thread that gives both back.
+    #[test]
+    fn a_claim_is_given_back_in_one_step() {
+        struct Looks(Arc<Turn>, Places, Mutex<Vec<[bool; 2]>>);
+        impl std::task::Wake for Looks {
+            fn wake(self: Arc<Self>) {
+                // One after the other: both are of one class of locks.
+                let free = ADMISSION.with(|free| {
+                    let turn = self.0.0.get(free).is_some();
+                    [turn, *self.1.0.get(free) == 1]
+                });
+                self.2.lock().unwrap().push(free);
+            }
+        }
+        for panics in [false, true] {
+            let runner = Runner::with_places(1);
+            let turn = Arc::new(Turn::default());
+            let looks = Looks(Arc::clone(&turn), places(&runner), Mutex::default());
+            let looks = Arc::new(looks);
+            let waker = std::task::Waker::from(Arc::clone(&looks));
+            let mut cx = std::task::Context::from_waker(&waker);
+            let claim = block_on(runner.claim_turn(&turn));
+            let mut waiting = std::pin::pin!(runner.claim_turn(&turn));
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            let work = move |_: &mut Held<()>| assert!(!panics, "the work");
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(claim.run_then(work, |()| ())).unwrap();
+            }));
+            assert_eq!(done.is_err(), panics);
+            assert!(waiting.as_mut().poll(&mut cx).is_ready());
+            // Others of this process share the board, and can have woken it before the end.
+            let seen = looks.2.lock().unwrap();
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|[turn, place]| turn == place), "{seen:?}");
+        }
+    }
+
+    /// Whoever has gone does not get the panic, and neither does the process.
+    #[test]
+    fn work_goes_on_without_its_caller() {
+        struct Bomb(mpsc::Sender<()>);
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                panic!("dropped");
+            }
+        }
+        for panics in [false, true] {
+            let runner = Runner::with_places(1);
+            let turn = Turn::<()>::default();
+            let (release, hold) = mpsc::channel::<()>();
+            let (dropped, drops) = mpsc::channel();
+            let bomb = Bomb(dropped);
+            block_on(async {
+                let claim = runner.claim_turn(&turn).await;
+                let work = move |_: &mut Held<()>| {
+                    hold.recv().unwrap();
+                    if panics {
+                        std::panic::panic_any(bomb);
+                    }
+                    bomb
+                };
+                let mut wait = Box::pin(claim.run_then(work, |bomb| bomb));
+                assert!(poll_once(&mut wait).await.is_none());
+                drop(wait);
+                release.send(()).unwrap();
+                // Everything is given back.
+                drop(runner.claim_turn(&turn).await);
+            });
+            assert_eq!(drops.recv_timeout(patience()), Ok(()));
+        }
+    }
+
+    /// The system refuses every thread that has no size of its own, so this has a process to
+    /// itself.
+    // The standard library may not take such a size elsewhere for the system to refuse.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_refused_thread_is_the_error_of_one_caller() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "work::tests::the_child_gets_no_thread"])
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
+            .env("RUST_MIN_STACK", (1_u64 << 62).to_string())
+            .output()
+            .unwrap();
+        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+        // A name that no test has is a success too.
+        let ran = out.contains("test result: ok. 1 passed;");
+        assert!(run.status.success() && ran, "{out}{err}");
+    }
+
+    #[test]
+    #[ignore = "run in a process of its own by the test that wants it to have no thread"]
+    fn the_child_gets_no_thread() {
+        let runner = Runner::with_places(1);
+        let free = places(&runner);
+        let clock = HandClock::new();
+        let time = Allowance::new(clock.handle(), Duration::from_secs(10));
+        let flight = Arc::new(Flight::default());
+        let refuse = |_: &Cutoff| -> u8 { panic!("there is a thread") };
+        block_on(async {
+            let held = free.try_take().unwrap();
+            let (mut a, mut b) = (time.clone(), time.clone());
+            let mut first = Box::pin(flight.join(&runner, &mut a, refuse));
+            let mut second = Box::pin(flight.join(&runner, &mut b, refuse));
+            assert!(poll_once(&mut first).await.is_none());
+            assert!(poll_once(&mut second).await.is_none());
+            drop(held);
+            let (refused, events) = straumr_diagnostics::gather(|| block_on(first));
+            let error = refused.unwrap_err();
+            assert!(error.raw_os_error().is_some(), "{error:?}");
+            let refusal = Event::ThreadStartFailed {
+                name: "lookup",
+                kind: error.kind(),
+            };
+            assert_eq!(events, [refusal]);
+            // The place and the turn are there for the next one, who tries for itself.
+            drop(free.try_take().unwrap());
+            assert!(flight.done().is_none());
+            let mut c = time.clone();
+            let own = flight.join(&Runner::Caller, &mut c, |_| 2);
+            assert_eq!(*own.await.unwrap(), 2);
+            assert_eq!(*second.await.unwrap(), 2);
+            assert!(a.is_whole() && b.is_whole());
+        });
     }
 
     /// The clock is the application's.
@@ -546,7 +788,7 @@ mod tests {
             };
             let keep = move |value: &u8, ()| kept.lock().unwrap().push(*value);
             let mut time = time.clone();
-            *block_on(flight.join_then(&Runner::Caller, &mut time, work, keep, |()| ()))
+            *block_on(flight.join_then(&Runner::Caller, &mut time, work, keep, |()| ())).unwrap()
         };
         let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(1, true)));
         assert!(lost.is_err());
@@ -628,7 +870,7 @@ mod tests {
     /// wakes those that wait for it.
     #[test]
     fn work_on_a_callers_thread_takes_no_place() {
-        let runner = Runner::pool();
+        let runner = Runner::apart();
         let free = places(&runner);
         let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
         let time = Allowance::new(clock, Duration::MAX);
@@ -641,7 +883,8 @@ mod tests {
                     started_tx.send(()).unwrap();
                     hold.recv().unwrap();
                     1
-                }));
+                }))
+                .unwrap();
             });
             started.recv().unwrap();
             let mut own = time.clone();
@@ -650,7 +893,7 @@ mod tests {
             let left: Vec<_> = std::iter::from_fn(|| free.try_take()).collect();
             assert_eq!(left.len(), LOOKUP_PLACES);
             release.send(()).unwrap();
-            assert_eq!(*block_on(waiting), 1);
+            assert_eq!(*block_on(waiting).unwrap(), 1);
         });
     }
 
@@ -660,7 +903,7 @@ mod tests {
     fn only_work_is_charged() {
         let clock = HandClock::new();
         let seconds = Duration::from_secs;
-        let runner = Runner::pool();
+        let runner = Runner::apart();
         let free = places(&runner);
         let time = Allowance::new(clock.handle(), seconds(10));
         let mut times = [time.clone(), time.clone()];
@@ -690,9 +933,9 @@ mod tests {
             assert!(poll_once(&mut third).await.is_none());
             clock.advance(seconds(1));
             release.send(()).unwrap();
-            first.await;
-            second.await;
-            third.await;
+            first.await.unwrap();
+            second.await.unwrap();
+            third.await.unwrap();
         });
         assert_eq!(*asked.lock().unwrap(), Some(seconds(10)));
         assert_eq!(times.map(|t| t.left), [seconds(6), seconds(6)]);

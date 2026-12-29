@@ -120,8 +120,8 @@ on invalid settings.
   nothing can interrupt it, and if all 16 loads hang, no other policy can load. Tokio's
   paused test clock does not stand still for these calls. Set `Config::resolver` in such a test.
 - `Body::reader`, with the `blocking` feature, reads on the thread pool of the `blocking` crate
-  under either driver. A read that blocks keeps its thread, and an asynchronous route lookup of
-  `straumr-proxy` has one of the same pool while it reads settings or a PAC script is at work. The environment variable
+  under either driver. A read that blocks keeps its thread. The route lookups of
+  `straumr-proxy` do not use that pool. The environment variable
   `BLOCKING_MAX_THREADS` sets its size, from 1 to 10000. It is 500 without that.
 - Each blocking connection runs on a system thread with the default stack,
   including idle pooled connections, and those that stay for a second beyond

@@ -89,7 +89,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
             candidate: None,
             loaded,
         };
-        block_on(entry.join(&Runner::Caller, &mut time, load));
+        block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
     };
     // By its age.
     fill(&Source::Detect, failure());
@@ -154,7 +154,7 @@ fn abandoned_loads_do_not_fill_the_cache() {
             assert!(poll_once(ask).await.is_none());
         }
         let source = text(limits::CACHED_SCRIPTS + 1);
-        let pool = Runner::pool();
+        let pool = Runner::apart();
         let answer = cache.evaluate(&source, &target, &pool, &mut time()).await;
         assert!(matches!(answer.unwrap(), Pac::Routes(_)));
     });
@@ -169,7 +169,7 @@ fn an_abandoned_caller_leaves_the_queue() {
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
     let target = Target::parse("https://example.test/").unwrap();
-    let pool = Runner::pool();
+    let pool = Runner::apart();
     block_on(async {
         let turn = Runner::Caller.claim_turn(&script.worker).await;
         for _ in 0..3 {
@@ -196,7 +196,7 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
     let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), limit);
     let target = Target::parse("https://example.test/").unwrap();
-    let pool = Runner::pool();
+    let pool = Runner::apart();
     let (entered_tx, entered) = mpsc::channel();
     let (release, hold) = mpsc::channel();
     let once = Mutex::new(Some((entered_tx, hold)));
@@ -451,7 +451,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
             candidate: None,
             loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)).on(whole),
         };
-        block_on(entry.join(&Runner::Caller, &mut time, load));
+        block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
         drop(entry);
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         assert!(time.is_whole());
@@ -553,7 +553,7 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
             let other = Arc::new(Flight::default());
             let pass = Arc::clone(&clock);
             let work = move |_: &Cutoff| pass.advance(Duration::from_secs(1));
-            block_on(other.join(&Runner::Caller, time, work));
+            block_on(other.join(&Runner::Caller, time, work)).unwrap();
         };
         let ask = |whole: bool| {
             let (cache, source, target) = (Arc::clone(&cache), source.clone(), target.clone());
@@ -562,7 +562,7 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
                 spent(&mut time);
             }
             thread::spawn(move || {
-                let pool = Runner::pool();
+                let pool = Runner::apart();
                 let asked = cache.evaluate(&source, &target, &pool, &mut time);
                 block_on(asked).map(|_| ()).unwrap_err()
             })
@@ -604,18 +604,17 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     block_on(script.worker.enter()).state = State::Running(hung);
     let target = Target::parse("http://a.x/").unwrap();
     let pool = Runner::with_places(1);
-    let Runner::Pool(places) = &pool else {
-        panic!("no pool");
+    let Runner::Apart(places) = &pool else {
+        panic!("no places");
     };
-    let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
+    let budget = Cutoff::after(clock.handle(), SCRIPT_TIME);
     let (told_tx, told) = mpsc::channel();
     let _question = block_on(async {
         let claim = pool.claim_turn(&script.worker).await;
         let (again, free) = (Arc::clone(&script), places.clone());
         let asked = target.clone();
         let mut lookup = Box::pin(claim.run_then(
-            &mut time,
-            move |worker, budget| worker.ask(&asked, budget),
+            move |worker| worker.ask(&asked, &budget),
             move |asked| {
                 assert!(matches!(asked, Err(Error::Script(ScriptFailure::NoAnswer))));
                 let place = free.try_take().is_some();

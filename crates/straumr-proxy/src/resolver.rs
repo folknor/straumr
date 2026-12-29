@@ -215,12 +215,12 @@ impl std::ops::Deref for Inner {
 /// All that does not depend on how a script is fetched. Resolvers that differ in nothing else
 /// have it in common, the settings that were read and the places for lookups included.
 struct Selection {
-    /// Of the caches, which outlive every lookup and are filled on the
-    /// blocking pool.
+    /// Of the caches, which outlive every lookup and are filled on threads
+    /// of their own.
     clock: Arc<dyn straumr_http::Clock>,
     options: Options,
     kind: Kind,
-    pool: Runner,
+    apart: Runner,
 }
 
 /// Chooses routes. Clones share caches.
@@ -356,17 +356,17 @@ impl Resolver {
     /// an async executor. `ProxyConnector` does.
     ///
     /// This thread shares settings reads and script loads with connectors.
-    /// If a connector has already queued that work on the application's
-    /// blocking pool, this thread waits for it even when every worker is busy.
+    /// If a connector has begun one, this thread waits for it. That work has a
+    /// thread of its own and is never queued in a pool of the application.
     pub fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
         block_on(self.lookup_with(target, &Runner::Caller))
     }
 
-    /// The same with what blocks on the blocking pool. Only that needs a
-    /// place there: a route known without it is given at once. Dropped, this
+    /// The same with what blocks on threads of its own. Only that needs a
+    /// place: a route known without it is given at once. Dropped, this
     /// starts nothing more; what it began for others too is finished.
     pub(crate) async fn lookup_async(&self, target: &Target) -> Result<Vec<Route>> {
-        self.lookup_with(target, &self.0.pool).await
+        self.lookup_with(target, &self.0.apart).await
     }
 
     async fn lookup_with(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
@@ -542,7 +542,7 @@ impl Resolver {
             seen.read(events, result.map(Option::as_ref).map_err(|e| &**e))
         };
         let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
-        match &read.await.result {
+        match &read.await.map_err(Error::SettingsThread)?.result {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),
         }
@@ -683,7 +683,7 @@ impl Options {
             pac_tls: false,
             selection: Arc::new(Selection {
                 kind,
-                pool: Runner::pool(),
+                apart: Runner::apart(),
                 clock,
                 options: self,
             }),

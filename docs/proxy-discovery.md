@@ -121,7 +121,10 @@ What else is told of the settings:
 ### Events of a lookup
 
 What happens while the settings are read, or a script is searched for, fetched, loaded or asked, is
-reported once the part of it that others share is done, or can end without whoever reports. That goes
+reported once the part of it that others share is done, or can end without whoever reports. Work of an
+asynchronous lookup is never queued in a pool of the application. It has a thread of its own, `straumr-lookup`,
+which reports it also if the lookup was given up. If the system refuses that thread, whoever polls the
+lookup reports the refusal. All this goes
 for every event that comes of it: also the redirect of a script or TLS with its server, a
 refused certificate of its server and a thread that the system did not give. The thread that reports them need not be the one that did the work or that
 asked, and reporting can delay the caller but does
@@ -145,8 +148,6 @@ lookup can still wait for:
   end. A guard against recursion does not help, since the events come one after the other.
 - A lookup of the logger's tells its own events, most of them before it returns and on its thread. The logger must
   not hold a lock then that it takes for each event.
-- A synchronous lookup waits for work that is queued on the application's blocking pool. A logger that does
-  one there can wait for ever if every thread of the pool does.
 - On the thread of an async runtime a lookup keeps other tasks waiting, and can itself need
   one of them. A script that comes over TLS needs the roots of its policy, and a single task that cannot run
   can hold up their load. Name lookups run out of places if tasks that cannot run have been given all of them. The
@@ -300,10 +301,14 @@ Credentials in a proxy URL are percent-decoded. In a username or password:
 These limits apply across resolvers in a process. A worker can still hold
 its place after the caller gives up.
 
-- Asynchronous lookups wait for admission to pooled work, with 16 places per
+- Asynchronous lookups wait for admission to work on threads of their own, with 16 places per
   process and 4 per resolver. Waiting uses the connection deadline but leaves
   the lookup allowance intact. Synchronous work on the calling thread takes
-  no such place.
+  no such place. The places bound the work and not the threads: one that is done gives its
+  place back and then tells its [events](#events-of-a-lookup), so a logger that is slow or hangs keeps
+  a thread for each. A thread that the system refuses fails that lookup alone and is not
+  remembered: with `Error::SettingsThread` for a read of settings, and for a script with
+  `ScriptFailure::WorkerStart` or `NativePacFailure::Worker`.
 - Helper programs, KDE settings, WPAD host files, local PAC files and macOS
   settings have separate pools of 64 readers each where supported. A full
   pool fails that operation with `Worker(WorkerFailure::Capacity)`, which `FileFailure`,

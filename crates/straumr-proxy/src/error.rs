@@ -50,6 +50,9 @@ pub enum Error {
     MacOsSettings(MacOsSettingsFailure),
     /// A shared system settings read failure.
     SystemRead(std::sync::Arc<Error>),
+    /// The system refused the thread that would have read its settings. Nothing was read, and
+    /// the next lookup tries again.
+    SettingsThread(io::Error),
     /// WinHTTP could not return the current user's proxy configuration.
     WinHttpSettings(u32),
     /// The connection broke after it was made. Whatever kind of error that is, it
@@ -192,6 +195,7 @@ impl Error {
             | Self::KdeSettings(_)
             | Self::MacOsSettings(_)
             | Self::SystemRead(_)
+            | Self::SettingsThread(_)
             | Self::WinHttpSettings(_)
             | Self::OriginTls(_)
             | Self::OriginTlsSetup(_)
@@ -595,7 +599,8 @@ pub enum ScriptFailure {
     NoAnswer,
     LoadTimeout,
     WorkerCapacity,
-    /// The system refused the thread for the script.
+    /// The system refused a thread: that of the script, or one that would have loaded or
+    /// asked it.
     WorkerStart(io::Error),
     /// The script went over a host function limit, or this host could not do what a
     /// function was asked for, such as looking up a name. While it is loaded any
@@ -664,7 +669,7 @@ impl fmt::Display for ScriptFailure {
             Self::NoAnswer => ("the script takes too long", None),
             Self::LoadTimeout => ("the script takes too long to load", None),
             Self::WorkerCapacity => ("script worker capacity exhausted", None),
-            Self::WorkerStart(_) => ("the thread for the script could not be started", None),
+            Self::WorkerStart(_) => ("there was no thread for the script", None),
             Self::Limit => ("the script ran into a limit of this host", None),
             Self::ExecutionLimit => ("the script exceeded an engine execution limit", None),
             Self::Engine => ("the script engine failed", None),
@@ -875,7 +880,7 @@ pub enum NativePacFailure {
     /// The wait for CFNetwork's answer ran out of time.
     CfNetworkWait,
     ScriptLocation,
-    /// That of the thread that asks CFNetwork.
+    /// That of a thread that asks the engine.
     Worker(WorkerFailure),
 }
 impl NativePacFailure {
@@ -933,7 +938,7 @@ impl fmt::Display for NativePacFailure {
             ),
             Self::CfNetworkWait => f.write_str("CFNetwork evaluation timed out"),
             Self::ScriptLocation => f.write_str("script location"),
-            Self::Worker(why) => write!(f, "the CFNetwork evaluation {why}"),
+            Self::Worker(why) => write!(f, "the evaluation by the system {why}"),
         }
     }
 }
@@ -1200,6 +1205,7 @@ impl fmt::Debug for Error {
             Self::KdeSettings(e) => one(f, "KdeSettings", e),
             Self::MacOsSettings(why) => one(f, "MacOsSettings", why),
             Self::SystemRead(e) => one(f, "SystemRead", e),
+            Self::SettingsThread(e) => one(f, "SettingsThread", &SafeDebug(e)),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
             Self::Io(e) => one(f, "Io", &SafeDebug(e)),
             Self::NotReady(e) => one(f, "NotReady", &SafeDebug(e)),
@@ -1254,6 +1260,9 @@ impl fmt::Display for Error {
             Self::SettingsProgram { program, cause } => write!(f, "{program}: {cause}"),
             Self::SystemRead(_) => {
                 f.write_str("the proxy settings of the system could not be read")
+            }
+            Self::SettingsThread(_) => {
+                f.write_str("there was no thread to read the proxy settings of the system")
             }
             Self::KdeSettings(cause) => write!(f, "kioslaverc: {cause}"),
             Self::MacOsSettings(cause) => write!(f, "the proxy settings of macOS: {cause}"),
@@ -1357,6 +1366,7 @@ where
             Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
+            | Self::SettingsThread(e)
             | Self::NotReady(e)
             | Self::OriginTls(e)
             | Self::OriginTlsSetup(e)
@@ -1409,6 +1419,7 @@ impl Error {
             | Self::KdeSettings(_)
             | Self::MacOsSettings(_)
             | Self::SystemRead(_)
+            | Self::SettingsThread(_)
             | Self::WinHttpSettings(_)
             | Self::ProxyTls { .. }
             | Self::ProxyTlsSetup(_)

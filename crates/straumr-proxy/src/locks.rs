@@ -8,6 +8,8 @@ straumr_base::lock_classes! {
     Admission: AdmissionLock under [];
     /// What one resolver or script has for that work.
     Owned: OwnedLock under [Admission];
+    /// What came of work on a thread of its own.
+    Outcome: OutcomeLock under [];
     /// All logins.
     Logins: LoginsLock under [];
     /// One of them.
