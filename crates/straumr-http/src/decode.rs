@@ -61,7 +61,7 @@ pub(super) enum Plan {
     Automatic,
     PassThrough,
     Range { inserted_identity: bool },
-    Resume(resume::Download),
+    Resume(std::sync::Arc<resume::Download>),
 }
 
 impl Plan {
@@ -71,7 +71,7 @@ impl Plan {
     ) -> std::result::Result<Self, AdmissionFailure> {
         if let Some(pin) = req.resume.take() {
             pin.validate(req).map_err(AdmissionFailure::Request)?;
-            return Ok(Self::Resume(pin));
+            return Ok(Self::Resume(std::sync::Arc::new(pin)));
         }
         let headers = &mut req.headers;
         let missing = !headers.contains_key(ACCEPT_ENCODING);

@@ -121,7 +121,7 @@ impl RequestPolicy {
         // RFC 9110 section 9.3.8. The engines refuse both too, but only once
         // there is a connection, and HTTP/2 a body of unknown length only after
         // its head.
-        if request.method == Method::TRACE && request.body.length != Some(0) {
+        if request.method == Method::TRACE && request.body.length() != Some(0) {
             return Err(AdmissionFailure::Request(InvalidRequest::TraceBody));
         }
         if request.url.as_str().len() > cfg.limits.url_bytes {
@@ -180,16 +180,18 @@ impl RequestPolicy {
     }
 }
 
-// Only the fields the policy needs after the session takes the request.
-// Capture after the driver's EOF probe turns a zero-length stream into bytes.
+pub(super) struct Hop {
+    pub head: Arc<session::Prepared>,
+    content: crate::body::Content,
+    pub route: Route,
+    decoded_limit: DecodedBytes,
+    decode: decode::Plan,
+}
+
 pub(super) struct Sent {
-    pub url: Url,
+    pub head: Arc<session::Prepared>,
     pub decoded_limit: DecodedBytes,
-    method: Method,
     retry: Option<Body>,
-    expect_continue: bool,
-    head_timeout: Option<Duration>,
-    never_index_target: bool,
     decode: decode::Plan,
 }
 
@@ -211,29 +213,59 @@ pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> 
 }
 
 impl Admitted {
-    /// The same request once more, if its body can be read again.
+    pub async fn prepare_in_time(self, total: &Cutoff) -> Result<Hop> {
+        // A zero declaration requires a caller-side EOF probe. Never start
+        // that read after expiry, including on a redirect.
+        if total.expired() {
+            return Err(Error::new(ErrorKind::TotalTimeout));
+        }
+        self.prepare().await
+    }
+    async fn prepare(self) -> Result<Hop> {
+        let (head, content) = session::Prepared::prepare(self.request, self.host).await?;
+        Ok(Hop {
+            head,
+            content,
+            route: self.route,
+            decoded_limit: self.decoded_limit,
+            decode: self.decode,
+        })
+    }
+
+    #[cfg(test)]
+    fn sent(self) -> Sent {
+        futures_lite::future::block_on(self.prepare())
+            .unwrap()
+            .submit(true)
+            .1
+    }
+}
+impl Hop {
     pub fn again(&self) -> Option<Self> {
         Some(Self {
-            request: self.request.again()?,
+            content: self.content.again()?,
+            head: Arc::clone(&self.head),
             route: self.route,
-            host: self.host.clone(),
             decoded_limit: self.decoded_limit,
             decode: self.decode.clone(),
         })
     }
-
-    pub fn sent(&self) -> Sent {
-        let req = &self.request;
-        Sent {
-            url: req.url.clone(),
-            decoded_limit: self.decoded_limit,
-            method: req.method.clone(),
-            retry: req.body.replay(),
-            expect_continue: req.expect_continue,
-            head_timeout: req.head_timeout,
-            never_index_target: req.never_index_target,
-            decode: self.decode.clone(),
-        }
+    pub fn submit(self, redirects: bool) -> (session::Submission, Sent) {
+        let retry = if redirects {
+            self.content.redirect()
+        } else {
+            None
+        };
+        let submission = session::Submission::new(Arc::clone(&self.head), self.content);
+        (
+            submission,
+            Sent {
+                head: self.head,
+                retry,
+                decoded_limit: self.decoded_limit,
+                decode: self.decode,
+            },
+        )
     }
 }
 
@@ -276,11 +308,15 @@ impl RedirectPolicy {
         }
     }
 
+    pub fn enabled(&self) -> bool {
+        !matches!(self.mode, Redirect::Manual)
+    }
+
     /// What cannot be followed is found here, while the caller can still be given
     /// the response as it is.
     pub fn next(
         &mut self,
-        sent: &Sent,
+        sent: &mut Sent,
         from: &url::Origin,
         head: &mut session::Head,
         cfg: &Config,
@@ -301,7 +337,7 @@ impl RedirectPolicy {
         let url = location
             .to_str()
             .ok()
-            .and_then(|text| sent.url.join(text).ok())
+            .and_then(|text| sent.head.host.url().join(text).ok())
             .filter(|url| well_formed(url, http_scheme(url)));
         let Some(url) = url else {
             return RedirectStep::Refused(RedirectRefusal::InvalidLocation);
@@ -309,8 +345,8 @@ impl RedirectPolicy {
         let origin = url.origin();
         let cross_origin = origin != *from;
         let rewrite = match kind {
-            RedirectKind::MayRewritePost => sent.method == Method::POST,
-            RedirectKind::SeeOther => sent.method != Method::HEAD,
+            RedirectKind::MayRewritePost => sent.head.method == Method::POST,
+            RedirectKind::SeeOther => sent.head.method != Method::HEAD,
             RedirectKind::Preserve => false,
         };
         if cross_origin && matches!(self.mode, Redirect::SameOrigin(_)) {
@@ -325,7 +361,7 @@ impl RedirectPolicy {
         }
         let transition = if rewrite {
             Transition::Get
-        } else if let Some(body) = sent.retry.as_ref().and_then(Body::replay) {
+        } else if let Some(body) = sent.retry.take() {
             Transition::Preserve(body)
         } else {
             return RedirectStep::Refused(RedirectRefusal::UnreplayableBody);
@@ -333,18 +369,23 @@ impl RedirectPolicy {
         if self.followed >= cap {
             return RedirectStep::Refused(RedirectRefusal::TooManyRedirects);
         }
-        if http_scheme(&sent.url) == Some(Scheme::Https) && http_scheme(&url) != Some(Scheme::Https)
+        if http_scheme(sent.head.host.url()) == Some(Scheme::Https)
+            && http_scheme(&url) != Some(Scheme::Https)
         {
             return RedirectStep::Refused(RedirectRefusal::Downgrade);
         }
-        let mut headers = std::mem::take(&mut head.request_headers);
+        let mut headers = sent.head.headers.clone();
         if cross_origin {
             // A list such as Accept can be split over several field lines.
             // Keep their order and apply the policy to each value.
             headers.retain(|name, value| can_forward_cross_origin(name, value));
         }
         let (method, body, expect_continue) = match transition {
-            Transition::Preserve(body) => (sent.method.clone(), body, sent.expect_continue),
+            Transition::Preserve(body) => (
+                sent.head.method.clone(),
+                body,
+                sent.head.upload.is_some_and(|plan| plan.expect_continue),
+            ),
             Transition::Get => {
                 // The GET has no upload. Its fields must not describe or
                 // authenticate the bytes of the original request.
@@ -373,7 +414,7 @@ impl RedirectPolicy {
             body,
             expect_continue,
             timeout: None,
-            head_timeout: sent.head_timeout,
+            head_timeout: sent.head.head_timeout,
             upload: None,
             resume: None,
             // Both were settled for the whole call.
@@ -382,7 +423,7 @@ impl RedirectPolicy {
             decoded_limit: Some(sent.decoded_limit),
             // The new URL can hold what was protected in the old one, or in
             // the field it came in.
-            never_index_target: sent.never_index_target || location.is_sensitive(),
+            never_index_target: sent.head.never_index_target || location.is_sensitive(),
         };
         let left_origin = self.left_origin || cross_origin;
         let next = match RequestPolicy::check(request, cfg, left_origin) {
@@ -405,6 +446,29 @@ mod tests {
     use std::error::Error as _;
 
     const URL: &str = "https://example.test/a";
+
+    #[test]
+    fn a_replacement_shares_the_head_and_only_supplied_bytes_replay() {
+        let prepare = |body| {
+            let mut request = get().body(body);
+            request.expect_continue = true;
+            let admitted = RequestPolicy::admit(request, &Config::default(), false).unwrap();
+            futures_lite::future::block_on(admitted.prepare()).unwrap()
+        };
+        for data in [&b""[..], b"123"] {
+            let hop = prepare(Body::bytes(data));
+            let retry = hop.again().unwrap();
+            assert!(Arc::ptr_eq(&hop.head, &retry.head));
+            assert_eq!(
+                hop.head.upload.is_some_and(|plan| plan.expect_continue),
+                !data.is_empty()
+            );
+            assert!(hop.submit(false).1.retry.is_none());
+        }
+        let verified = prepare(Body::stream(futures_lite::io::empty(), Some(0)));
+        assert!(verified.again().is_none() && verified.head.upload.is_none());
+        assert!(verified.submit(true).1.retry.unwrap().is_empty());
+    }
 
     fn get() -> Request {
         Request::get(URL).unwrap()
@@ -704,11 +768,11 @@ mod tests {
         locations: &[&str],
     ) -> Result<RedirectStep> {
         let admitted = RequestPolicy::admit(request, &Config::default(), policy.left_origin)?;
-        let sent = admitted.sent();
+        let mut sent = admitted.sent();
+        let origin = sent.head.host.url().origin();
         let mut head = session::Head {
             status: Status::new(status).ok_or_else(|| Error::new(ErrorKind::Invalid))?,
             headers: HeaderMap::new(),
-            request_headers: admitted.request.headers,
             protocol: Protocol::Http1,
             handshake: None,
         };
@@ -718,7 +782,7 @@ mod tests {
                 HeaderValue::from_str(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
             );
         }
-        Ok(policy.next(&sent, &sent.url.origin(), &mut head, &Config::default()))
+        Ok(policy.next(&mut sent, &origin, &mut head, &Config::default()))
     }
 
     /// The next hop as the client makes it: admitted once, and with what its own
@@ -729,15 +793,15 @@ mod tests {
         location: &str,
         cfg: &Config,
     ) -> Admitted {
-        let sent = admitted.sent();
+        let mut sent = admitted.sent();
+        let origin = sent.head.host.url().origin();
         let mut head = session::Head {
             status: straumr_http_core::status::FOUND,
             headers: HeaderMap::from_iter([(LOCATION, HeaderValue::from_str(location).unwrap())]),
-            request_headers: admitted.request.headers,
             protocol: Protocol::Http1,
             handshake: None,
         };
-        match policy.next(&sent, &sent.url.origin(), &mut head, cfg) {
+        match policy.next(&mut sent, &origin, &mut head, cfg) {
             RedirectStep::Follow { next, .. } => next,
             _ => panic!("{location} is not followed"),
         }
@@ -926,17 +990,17 @@ mod tests {
         let cfg = Config::default();
         let mut admitted = RequestPolicy::admit(get(), &cfg, false).unwrap();
         for (sensitive, expected) in [(false, false), (true, true), (true, true), (false, true)] {
-            let sent = admitted.sent();
+            let mut sent = admitted.sent();
+            let origin = sent.head.host.url().origin();
             let mut location = HeaderValue::from_static("https://other.test/?signature=c");
             location.set_sensitive(sensitive);
             let mut head = session::Head {
                 status: straumr_http_core::status::FOUND,
                 headers: HeaderMap::from_iter([(LOCATION, location)]),
-                request_headers: admitted.request.headers,
                 protocol: Protocol::Http2,
                 handshake: None,
             };
-            let next = policy.next(&sent, &sent.url.origin(), &mut head, &cfg);
+            let next = policy.next(&mut sent, &origin, &mut head, &cfg);
             let RedirectStep::Follow { next, .. } = next else {
                 panic!()
             };

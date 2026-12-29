@@ -471,7 +471,7 @@ impl Engine for Last {
     fn limit(&self) -> usize {
         2
     }
-    fn begin(&mut self, _: &Request, _: &crate::OriginHost) -> Result<((), Option<()>)> {
+    fn begin_prepared(&mut self, _: &Prepared) -> Result<((), Option<()>)> {
         self.0 = true;
         Ok(((), None))
     }

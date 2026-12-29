@@ -301,20 +301,16 @@ impl Engine for H1Engine {
         self.reused = reused;
     }
 
-    fn begin(
-        &mut self,
-        r: &Request,
-        host: &crate::OriginHost,
-    ) -> Result<((), Option<h1::BodyToken>)> {
+    fn begin_prepared(&mut self, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
+        let host = &r.host;
         let forward = !matches!(self.forward, Forward::Direct);
         if forward && host.scheme() != straumr_http_core::h2::conn::Scheme::Http {
             return Err(Error::invalid(InvalidRequest::Route));
         }
-        let empty = r.body.is_empty();
         let target = if forward {
-            r.url.as_str()
+            host.url().as_str()
         } else {
-            request_path(&r.url)
+            request_path(host.url())
         };
         // Whatever fails from here on lets go of what the proxy had for this request, and the
         // connection is there for the next.
@@ -337,13 +333,13 @@ impl Engine for H1Engine {
         for (k, v) in &r.headers {
             head = head.header(k.as_str(), v.as_bytes());
         }
-        if !empty {
+        if let Some(plan) = r.upload {
             // HTTP/1 can omit framing for an empty request body.
-            head = match r.body.length {
+            head = match plan.length {
                 Some(n) => head.content_length(n),
                 None => head.chunked(),
             };
-            if r.expect_continue {
+            if plan.expect_continue {
                 head = head.expect_continue();
             }
         }

@@ -790,35 +790,23 @@ impl Client {
         let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
         let replay = req.replay.unwrap_or(cfg.replay);
         let mut attempt = Attempt::Initial;
-        let mut admitted = RequestPolicy::admit(req, cfg, false)?;
+        let mut prepared = RequestPolicy::admit(req, cfg, false)?
+            .prepare_in_time(total)
+            .await?;
         loop {
-            let request = &mut admitted.request;
-            // A declared zero is already a complete body on the wire. Prove
-            // EOF before acquiring a connection, even with Expect enabled.
-            let probe = request.body.length == Some(0) && !request.body.is_empty();
-            if probe {
-                // The reader is the caller's, and is not begun too late.
-                if total.expired() {
-                    return Err(Error::new(ErrorKind::TotalTimeout));
-                }
-                let mut reader = std::mem::replace(&mut request.body, Body::empty()).open();
-                reader.read(&mut [0]).await.map_err(Error::request_body)?;
-                request.expect_continue = false;
-            }
             if total.expired() {
                 return Err(Error::new(ErrorKind::TotalTimeout));
             }
-            let sent = admitted.sent();
             let Acquisition {
                 place: reserve,
                 source,
                 connect_end,
             } = self
                 .acquire(
-                    &admitted.host,
+                    &prepared.head.host,
                     total,
                     home,
-                    admitted.route,
+                    prepared.route,
                     attempt.floor(),
                     call,
                 )
@@ -829,16 +817,15 @@ impl Client {
             // A redirect can use the verified empty body, but stale retries
             // require bytes supplied by the caller, even at length zero.
             let again = (source == ReservationSource::Inventory
-                && !probe
                 && matches!(attempt, Attempt::Initial)
                 && replay == Replay::StaleConnection)
-                .then(|| admitted.again())
+                .then(|| prepared.again())
                 .flatten();
             // The pool gave out a connection on the same time as `total`.
+            let (submission, mut sent) = prepared.submit(redirects.enabled());
             let started = reserve
-                .start(
-                    admitted.request,
-                    admitted.host,
+                .submit(
+                    submission,
                     session::Deadlines {
                         connect: connect_end,
                         total: total.end(),
@@ -849,8 +836,8 @@ impl Client {
                 Ok(answer) => answer,
                 Err(error) => {
                     let loss = progress.loss();
-                    let repeats = |next: &policy::Admitted| {
-                        repeats(error.kind(), loss, &next.request.method) && !total.expired()
+                    let repeats = |next: &policy::Hop| {
+                        repeats(error.kind(), loss, &next.head.method) && !total.expired()
                     };
                     let Some(next) = again.filter(repeats) else {
                         return Err(error);
@@ -863,12 +850,12 @@ impl Client {
                     attempt = Attempt::Replacement {
                         newer_than: loss.retired.unwrap_or_else(|| self.pool.lost()),
                     };
-                    admitted = next;
+                    prepared = next;
                     continue;
                 }
             };
             let expected = sent.expected(&head)?;
-            let redirect_refused = match redirects.next(&sent, &hop.origin, &mut head, cfg) {
+            let redirect_refused = match redirects.next(&mut sent, &hop.origin, &mut head, cfg) {
                 RedirectStep::Final => None,
                 // The response says so to its caller, which is why no event does. Of one
                 // that is followed the caller hears nothing.
@@ -883,9 +870,9 @@ impl Client {
                         cross_origin
                     });
                     drop(reader);
-                    admitted = next;
                     hop.origin = Arc::new(origin);
                     hop.redirect();
+                    prepared = next.prepare_in_time(total).await?;
                     attempt = Attempt::Initial;
                     continue;
                 }
@@ -907,7 +894,7 @@ impl Client {
             return Ok(move |hop| Response {
                 hop,
                 status: head.status.into(),
-                url: sent.url,
+                url: sent.head.host.url().clone(),
                 protocol: head.protocol,
                 handshake: head.handshake,
                 headers: head.headers,

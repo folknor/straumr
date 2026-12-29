@@ -27,14 +27,6 @@ place is said in the hygiene accounts.
 
 # Calls, replay and redirects
 
-## CLI-001 - Prepared hops and upload intent
-
-Admission still hands a full Request to the session alongside OriginHost. Represent upload intent once for both engines and the Continue timer, distinguishing verified empty readers from replayable bytes. Share the prepared endpoint, headers and live decode pin.
-
-## CLI-002 - Avoid copying potential replay state
-
-Admitted::sent still takes replay bytes even for manual redirects, and eligible pooled requests clone the URL and headers before a loss. Share prepared metadata and retain body state only when a redirect or replay may need it.
-
 ## CLI-004 - Encode the phase of exchange evidence
 
 The session now snapshots an attempt, and history folds redirects and losses separately. Evidence still stores independent optional connection, reuse and stream values. Combine them into states for unsent, dial-only and begun exchanges without losing unknown evidence.
@@ -90,27 +82,6 @@ Expose an explicit startup mode that prepares required trust before returning a 
 **Separate route memory from pool scheduling.** Extract the bounded cache with its lookup and forgetting protocol, keeping origin eviction and cache changes atomic under the pool lock. Group gate and waiting references with the route they coordinate. Preserve shared per-origin capacity and global slots. Make route selection produce one typed demand consumed by recall, checkout and admission. Leave transport polling outside the pool.
 
 # Sessions
-
-## CLI-038 - A prepared upload is not a value, and its facts are found again
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`body.rs` stores a crate-writable `Option<u64>` beside private `Source`. Byte strings have their own exact length. Streams may have a declaration, including zero, or no declaration. `is_empty` means empty bytes. A stream declaring zero still owes a read. These distinctions control TRACE admission, resume eligibility, whether to acquire a connection, redirect replay, stale replay, framing, Expect and when to mark the upload complete.
-
-`Client::follow` currently remembers the origin of an empty body in a local `probe` bool while replacing that body with `Body::empty()`. The result may be replayed on redirect but cannot qualify the original attempt for stale replay. `Admitted::sent` must be called after the replacement. The type accepted by `Reservation::start` still permits an unprobed stream. `Exchange::new` then replaces the body a second time to move its reader out of the request.
-
-* Put the declaration inside the stream variant. Derive byte length directly. Make preparation consume the body and return empty with provenance (supplied or verified), nonempty shared bytes, a stream with positive declared length, or an indefinite stream. Keep the zero probe under the total deadline before acquisition. Preserve the documented difference in panic handling between that caller-side read and a pump-side read.
-* Let the prepared value supply the replay choices and a borrowed framing description to both engines. Move the reader into the exchange with a successful admission. Split request metadata from the consumed source so no dummy body can be replayed. Keep the original stricter resume check on the supplied request.
-
-## CLI-039 - The rest of an upload is counted in several places
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Upload length.** `Checked` tracks bytes read and withholds the last byte for the EOF probe. `Exchange::poll_upload` tracks bytes accepted by the wire and infers finality again. The protocol cores check their own framing. Partial writes and independent core callers require distinct counts. Make the checked reader produce a final-chunk indication retained across partial sends, with the core still checking its contract. Exercise every split around the last byte, unknown lengths, multipart parts and zero-length preflight. Keep the separate preflight because an empty request can be complete before any upload poll.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Checked` uses `left` plus `last` and substitutes an empty reader after its final probe. `Exchange` uses a second `left`, a vector, `pos`, `read` and an optional token-reader pair. The counters measure different things. One counts bytes obtained, the other bytes accepted by the engine. Have the checked producer return a block with an explicit finality and retain the unsent suffix with that finality through partial sends. A declared final byte stays withheld until EOF is proven. An indefinite source can finish with an empty final block. Preserve the core's independent framing checks and multipart's checks of each constituent.
 
 ## CLI-040 - Three different ends of an exchange have similar names
 

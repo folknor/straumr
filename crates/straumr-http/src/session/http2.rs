@@ -103,17 +103,14 @@ impl Engine for H2Engine {
         Some(key)
     }
 
-    fn begin(
-        &mut self,
-        r: &Request,
-        host: &crate::OriginHost,
-    ) -> Result<(StreamId, Option<StreamId>)> {
-        let path = request_path(&r.url);
-        let empty = r.body.is_empty();
-        let length = r
-            .body
-            .length
-            .filter(|_| !empty || straumr_http_core::announce_empty(&r.method));
+    fn begin_prepared(&mut self, r: &Prepared) -> Result<(StreamId, Option<StreamId>)> {
+        let host = &r.host;
+        let path = request_path(host.url());
+        let empty = r.upload.is_none();
+        let length = match r.upload {
+            Some(plan) => plan.length,
+            None => straumr_http_core::announce_empty(&r.method).then_some(0),
+        };
 
         // The core reads the fields twice, to check them all before the HPACK
         // table changes and then to encode them, so it takes a slice. The Vec
@@ -127,7 +124,7 @@ impl Engine for H2Engine {
             len = n.to_string();
             fields.push(HeaderField::new(b"content-length", len.as_bytes()));
         }
-        if !empty && r.expect_continue {
+        if r.upload.is_some_and(|plan| plan.expect_continue) {
             fields.push(HeaderField::new(
                 b"expect",
                 straumr_http_core::fields::CONTINUE_EXPECTATION,

@@ -44,6 +44,8 @@ use waiting::Calls;
 pub(crate) use waiting::{Claim, Waiter, Waiting};
 
 mod pipe;
+mod submission;
+pub(crate) use submission::{Prepared, Submission};
 
 /// How much of one request the transport took, and the record that hears of it.
 ///
@@ -89,8 +91,7 @@ enum Expectation {
 struct Exchange<Upload> {
     span: WriteSpan,
     job: Job,
-    upload: Option<(Upload, Reader)>,
-    left: Option<u64>,
+    upload: Option<(Upload, crate::body::Producer)>,
     // Distance through the shared queue to the last pending byte of an
     // upload, including its head while the reader or window holds up DATA.
     tail: usize,
@@ -98,7 +99,7 @@ struct Exchange<Upload> {
     chunk: Vec<u8>,
     pos: usize,
     /// The reader has given its end, and is not asked again.
-    read: bool,
+    final_block: bool,
     expect: Expectation,
     head_end: Deadline,
     idle_end: Deadline,
@@ -132,29 +133,23 @@ impl<Upload: Copy> Exchange<Upload> {
         if upload.is_none() {
             job.pipe().progress.no_body();
         }
-        let left = job.req.body.length;
-        let upload = upload.map(|id| {
-            (
-                id,
-                std::mem::replace(&mut job.req.body, Body::empty()).open(),
-            )
-        });
-        let expect = if upload.is_some() && job.req.expect_continue {
+        let plan = job.req.head.upload;
+        let upload = upload.zip(job.req.body.take());
+        let expect = if plan.is_some_and(|plan| plan.expect_continue) {
             Expectation::Waiting(Deadline::after(now, cfg.continue_timeout))
         } else {
             Expectation::Released
         };
-        let head_end = Deadline::after(now, job.req.head_timeout.unwrap_or(cfg.head_timeout));
+        let head_end = Deadline::after(now, job.req.head.head_timeout.unwrap_or(cfg.head_timeout));
         Self {
             job,
             span,
-            left,
             tail: if upload.is_some() { head.end } else { 0 },
             success: false,
             upload,
             chunk: Vec::new(),
             pos: 0,
-            read: false,
+            final_block: false,
             expect,
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
@@ -202,22 +197,22 @@ impl<Upload: Copy> Exchange<Upload> {
         if too_late(wire) {
             return Poll::Pending;
         }
-        if self.pos == self.chunk.len() && !self.read {
+        if self.pos == self.chunk.len() && !self.final_block {
             self.chunk.resize(UPLOAD_BLOCK, 0);
             self.pos = 0;
             // The reader is one caller's, and all others would go down with this task. After an
             // error it is not asked again.
             let chunk = &mut self.chunk;
-            let poll = AssertUnwindSafe(|| Pin::new(reader).poll_read(cx, chunk));
+            let poll = AssertUnwindSafe(|| reader.poll_block(cx, chunk));
             // panic: is dropped here, and its request fails.
             let read = catch_unwind(poll).unwrap_or_else(|panic| {
                 discard(panic);
                 Poll::Ready(Err(io::Error::other(crate::body::Panicked)))
             });
             match read {
-                Poll::Ready(Ok(n)) => {
-                    self.chunk.truncate(n);
-                    self.read = n == 0;
+                Poll::Ready(Ok(block)) => {
+                    self.chunk.truncate(block.size);
+                    self.final_block = block.last;
                 }
                 Poll::Pending => {
                     self.chunk.clear();
@@ -237,16 +232,13 @@ impl<Upload: Copy> Exchange<Upload> {
         // which would cost the connection.
         let rest = &self.chunk[self.pos..];
         let len = rest.len();
-        let last = len == 0 || self.left == Some(len as u64);
+        let last = self.final_block;
         let n = wire.send(*upload, rest, last)?;
         if n == 0 && len != 0 {
             return Poll::Pending;
         }
         self.expect = Expectation::Released;
         self.pos += n;
-        if let Some(left) = &mut self.left {
-            *left -= n as u64;
-        }
         self.tail = wire.output().len();
         if last && n == len {
             self.upload = None;
@@ -293,7 +285,6 @@ impl<Upload: Copy> Exchange<Upload> {
             status,
             headers,
             protocol,
-            request_headers: std::mem::take(&mut self.job.req.headers),
             // The session knows it.
             handshake: None,
         })
@@ -420,11 +411,15 @@ trait Engine: Send + 'static {
     fn stream(_key: Self::Key) -> Option<StreamId> {
         None
     }
+    fn begin_prepared(&mut self, request: &Prepared) -> Result<(Self::Key, Option<Self::Upload>)>;
+    #[cfg(test)]
     fn begin(
         &mut self,
         request: &Request,
-        authority: &crate::OriginHost,
-    ) -> Result<(Self::Key, Option<Self::Upload>)>;
+        host: &OriginHost,
+    ) -> Result<(Self::Key, Option<Self::Upload>)> {
+        self.begin_prepared(&Prepared::for_engine(request, host))
+    }
     /// Notification of a successful start before input can be processed.
     /// The capacity owns the count, so rejected requests do not consume it.
     fn committed(&mut self, _reused: bool) {}
@@ -660,7 +655,7 @@ impl<E: Engine> Session<E> {
     }
     fn admit(&mut self, job: Job, now: Instant) {
         let ahead = self.wire.output().len();
-        let begun = self.wire.begin(&job.req, &job.host);
+        let begun = self.wire.begin_prepared(&job.req.head);
         // Also after a success, which can be the last one.
         if !self.wire.can_begin() {
             self.cap.drain(Retirement::StreamsExhausted);

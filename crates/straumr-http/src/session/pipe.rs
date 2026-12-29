@@ -422,7 +422,7 @@ impl Capacity {
         let job = shared.queue.front().filter(|_| admits)?;
         Some(Queued {
             number: job.number,
-            host: job.host.clone(),
+            host: job.req.head.host.clone(),
             connect_end: job.connect_end,
             end: job.end,
         })
@@ -922,7 +922,6 @@ pub(crate) struct Reservation {
 pub(crate) struct Head {
     pub status: straumr_http_core::Status,
     pub headers: HeaderMap,
-    pub request_headers: HeaderMap,
     pub protocol: Protocol,
     pub handshake: Option<straumr_tls::tls::HandshakeInfo>,
 }
@@ -951,10 +950,9 @@ impl Reservation {
     }
     /// `connect_end` is for what the connection may still have to wait for before the request can
     /// go out, and `end` for all of the request.
-    pub async fn start(
+    pub async fn submit(
         self,
-        req: Request,
-        host: OriginHost,
+        req: Submission,
         Deadlines {
             connect: connect_end,
             total: end,
@@ -969,7 +967,6 @@ impl Reservation {
             },
             number: 0,
             req,
-            host,
             connect_end,
             end,
         };
@@ -1015,8 +1012,7 @@ pub(super) struct Job {
     /// Its own on this connection. A place can be given up and taken again between two looks at
     /// the queue. Set as it is queued.
     pub(super) number: u64,
-    pub(super) req: Request,
-    pub(super) host: OriginHost,
+    pub(super) req: Submission,
     pub(super) connect_end: Deadline,
     pub(super) end: Deadline,
 }
@@ -1027,7 +1023,7 @@ impl Job {
     pub(super) fn pipe(&self) -> &Arc<Pipe> {
         &self.delivery.reply.0
     }
-    pub(super) fn reject(self, error: Error) -> Request {
+    pub(super) fn reject(self, error: Error) -> Submission {
         self.pipe().progress.finish(Dispatch::NotSent);
         self.delivery.finish(None, Err(error));
         self.req

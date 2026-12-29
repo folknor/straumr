@@ -21,13 +21,93 @@ pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 /// against EOF including a final read for excess bytes.
 pub struct Body {
     pub(crate) upload_pin: Option<Arc<()>>,
-    pub(crate) length: Option<u64>,
     source: Source,
 }
 enum Source {
     Bytes(Arc<[u8]>),
-    Stream(Reader),
+    Stream(Reader, Option<u64>),
 }
+/// A checked zero-length reader may be redirected but cannot justify a stale retry.
+pub(crate) enum Content {
+    Bytes(Arc<[u8]>),
+    VerifiedEmpty,
+    Stream(Reader, Option<std::num::NonZeroU64>),
+}
+impl Content {
+    pub(crate) fn length(&self) -> Option<u64> {
+        match self {
+            Self::Bytes(b) => Some(b.len() as u64),
+            Self::VerifiedEmpty => Some(0),
+            Self::Stream(_, n) => n.map(std::num::NonZeroU64::get),
+        }
+    }
+    pub(crate) fn again(&self) -> Option<Self> {
+        if let Self::Bytes(b) = self {
+            Some(Self::Bytes(Arc::clone(b)))
+        } else {
+            None
+        }
+    }
+    pub(crate) fn redirect(&self) -> Option<Body> {
+        match self {
+            Self::Bytes(bytes) => Some(Body {
+                upload_pin: None,
+                source: Source::Bytes(Arc::clone(bytes)),
+            }),
+            Self::VerifiedEmpty => Some(Body::empty()),
+            Self::Stream(..) => None,
+        }
+    }
+    pub(crate) fn open(self) -> Option<Producer> {
+        Some(Producer(match self {
+            Self::Bytes(b) if !b.is_empty() => Producing::Bytes(Cursor::new(b)),
+            Self::Stream(source, n) => Producing::Stream(Checked {
+                source,
+                left: n.map(std::num::NonZeroU64::get),
+                last: None,
+            }),
+            _ => return None,
+        }))
+    }
+}
+
+/// Only the source can certify that a nonempty block is the last one.
+pub(crate) struct Producer(Producing);
+enum Producing {
+    Bytes(Cursor<Arc<[u8]>>),
+    Stream(Checked),
+}
+pub(crate) struct Block {
+    pub size: usize,
+    pub last: bool,
+}
+impl Producer {
+    pub(crate) fn poll_block(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<Block>> {
+        debug_assert!(!buf.is_empty());
+        let block = match &mut self.0 {
+            Producing::Bytes(bytes) => {
+                let size = std::task::ready!(Pin::new(&mut *bytes).poll_read(cx, buf))?;
+                Block {
+                    size,
+                    last: bytes.position() == bytes.get_ref().len() as u64,
+                }
+            }
+            Producing::Stream(reader) => {
+                let size = std::task::ready!(Pin::new(&mut *reader).poll_read(cx, buf))?;
+                Block {
+                    size,
+                    last: size == 0 || (reader.left == Some(0) && reader.last.is_none()),
+                }
+            }
+        };
+        Poll::Ready(Ok(block))
+    }
+}
+
 impl Body {
     pub fn empty() -> Self {
         Self::bytes(Vec::new())
@@ -36,7 +116,6 @@ impl Body {
         let bytes = data.into();
         Self {
             upload_pin: None,
-            length: Some(bytes.len() as u64),
             source: Source::Bytes(bytes.into()),
         }
     }
@@ -52,8 +131,7 @@ impl Body {
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
             upload_pin: None,
-            source: Source::Stream(Box::new(Guarded(Contained::new(reader)))),
-            length,
+            source: Source::Stream(Box::new(Guarded(Contained::new(reader))), length),
         }
     }
     #[cfg(feature = "blocking")]
@@ -76,22 +154,36 @@ impl Body {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         Self::stream(reader.compat(), length)
     }
-    pub(crate) fn replay(&self) -> Option<Self> {
+    pub(crate) fn length(&self) -> Option<u64> {
         match &self.source {
-            Source::Bytes(bytes) => Some(Self {
-                upload_pin: self.upload_pin.clone(),
-                length: self.length,
-                source: Source::Bytes(std::sync::Arc::<_>::clone(bytes)),
-            }),
-            Source::Stream(_) => None,
+            Source::Bytes(b) => Some(b.len() as u64),
+            Source::Stream(_, length) => *length,
+        }
+    }
+    pub(crate) async fn prepare(self) -> Result<Content> {
+        match self.source {
+            Source::Bytes(bytes) => Ok(Content::Bytes(bytes)),
+            Source::Stream(source, Some(0)) => {
+                let mut reader = Checked {
+                    source,
+                    left: Some(0),
+                    last: None,
+                };
+                reader.read(&mut [0]).await.map_err(Error::request_body)?;
+                Ok(Content::VerifiedEmpty)
+            }
+            Source::Stream(source, length) => Ok(Content::Stream(
+                source,
+                length.and_then(std::num::NonZeroU64::new),
+            )),
         }
     }
     pub(crate) fn open(self) -> Reader {
         match self.source {
             Source::Bytes(b) => Box::new(Cursor::new(b)),
-            Source::Stream(source) => Box::new(Checked {
+            Source::Stream(source, length) => Box::new(Checked {
                 source,
-                left: self.length,
+                left: length,
                 last: None,
             }),
         }
@@ -380,7 +472,7 @@ impl Multipart {
         for (head, body) in given {
             let prefix = format!("--{boundary}\r\n{head}").into_bytes();
             len = len
-                .zip(body.length)
+                .zip(body.length())
                 .and_then(|(n, m)| n.checked_add(m)?.checked_add(prefix.len() as u64 + 2));
             parts.push_back(Box::new(
                 Cursor::new(prefix)
@@ -448,6 +540,40 @@ impl Body {
 mod stream_tests {
     use super::*;
     use futures_lite::future::{block_on, poll_once};
+
+    #[test]
+    fn only_verified_final_blocks_end_with_the_last_byte() {
+        block_on(async {
+            for width in 1..=9 {
+                for declared in [None, Some(8)] {
+                    let bytes = b"12345678";
+                    let mut producer = Body::stream(Cursor::new(bytes), declared)
+                        .prepare()
+                        .await
+                        .unwrap()
+                        .open()
+                        .unwrap();
+                    let mut out = Vec::new();
+                    let mut buf = vec![0; width];
+                    loop {
+                        let block = std::future::poll_fn(|cx| producer.poll_block(cx, &mut buf))
+                            .await
+                            .unwrap();
+                        out.extend_from_slice(&buf[..block.size]);
+                        if block.last {
+                            assert_eq!(block.size == 0, declared.is_none());
+                            break;
+                        }
+                        assert!(block.size > 0);
+                        if declared.is_some() {
+                            assert!(out.len() < bytes.len());
+                        }
+                    }
+                    assert_eq!(out, bytes);
+                }
+            }
+        });
+    }
 
     #[test]
     fn empty_upload_chunks_yield_without_ending_the_body() {

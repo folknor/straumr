@@ -150,25 +150,6 @@ impl Request {
             never_index_target: false,
         })
     }
-    /// A copy to send once more, if the body can be read again.
-    pub(crate) fn again(&self) -> Option<Self> {
-        let body = self.body.replay()?;
-        Some(Self {
-            method: self.method.clone(),
-            url: self.url.clone(),
-            headers: self.headers.clone(),
-            body,
-            timeout: None,
-            head_timeout: self.head_timeout,
-            upload: None,
-            resume: None,
-            expect_continue: self.expect_continue,
-            redirects: None,
-            replay: None,
-            decoded_limit: self.decoded_limit,
-            never_index_target: self.never_index_target,
-        })
-    }
     pub fn get(url: &str) -> Result<Self> {
         Self::new(Method::GET, url)
     }

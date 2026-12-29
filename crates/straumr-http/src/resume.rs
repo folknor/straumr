@@ -204,7 +204,7 @@ fn put(url: &str, range: String, mut body: Body) -> Result<Request> {
 /// Redirects must stay manual so a 308 can be interpreted by the caller.
 pub fn upload(url: &str, offset: u64, total: u64, chunk: Body) -> Result<Request> {
     let span = chunk
-        .length
+        .length()
         .and_then(|size| Span::new(offset, size, total))
         .ok_or(Unbuilt::Invalid(InvalidRequest::UploadChunk))?;
     put(
@@ -299,7 +299,7 @@ mod tests {
                 let pin = req.upload.take().unwrap();
                 pin.validate(&req).unwrap();
                 match edit {
-                    0 => req.body = Body::bytes(vec![0; req.body.length.unwrap() as usize]),
+                    0 => req.body = Body::bytes(vec![0; req.body.length().unwrap() as usize]),
                     1 => req.url.set_path("/other"),
                     2 => req.method = Method::POST,
                     3 => req.redirects = None,
