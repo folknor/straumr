@@ -40,7 +40,7 @@ fn a_read_during_a_step_starts_the_idle_time_again() {
     w.received(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
         .unwrap();
     let (_, mut reader) = call.answer().unwrap();
-    let idle = Duration::from_secs(IDLE);
+    let idle = IDLE;
     let late = w.now + idle * 2;
     let s = &mut w.work.session;
     s.tick(late).unwrap();
@@ -61,10 +61,10 @@ fn a_read_during_a_step_starts_the_idle_time_again() {
 #[test]
 fn a_total_that_has_passed_is_the_reason_whatever_lies_ready() {
     for ready in [true, false] {
-        let total = Duration::from_secs(HEAD * 2);
+        let total = HEAD * 2;
         let (mut p, mut call) = pumped(h1, total, Body::empty());
         p.run();
-        p.pass(HEAD * 2);
+        p.pass(total);
         if ready {
             p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
         }
@@ -82,6 +82,7 @@ fn a_frame_that_takes_two_reads_is_ready_too() {
     p.push(&H2_HEAD);
     p.run();
     let (_, mut reader) = call.answer().unwrap();
+    // Keep the wire length and expected payload independent of the codec.
     let mut frame = vec![0, 0x40, 0, 0, 0, 0, 0, 0, 1];
     frame.resize(9 + 16_384, b'x');
     assert!(frame.len() > READ_BLOCK);
@@ -141,13 +142,21 @@ fn an_answer_to_a_ping_that_lies_ready_counts() {
         let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
         p.push(&SETTINGS);
         p.run();
+        let before = p.output();
         p.pass(IDLE);
+        p.run();
+        assert_eq!(
+            p.output(),
+            before,
+            "the idle timeout is too soon for a probe"
+        );
+        p.pass(PING_INTERVAL - IDLE);
         p.run();
         let output = p.output();
         let mut ping = output[output.len() - 17..].to_vec();
         assert_eq!(ping[..5], [0, 0, 8, 6, 0]);
         ping[4] = 1;
-        p.pass(PING);
+        p.pass(PING_TIMEOUT);
         if ready {
             p.push(&ping[..5]);
             p.push(&ping[5..]);
@@ -170,7 +179,7 @@ fn an_upload_does_not_go_on_past_the_total() {
     p.run();
     assert!(p.output().ends_with(b"abc"));
     p.push(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9]);
-    p.script.0.lock().unwrap().stall = 6;
+    p.script.0.lock().unwrap().stall = Duration::from_secs(6);
     p.run();
     assert!(!p.output().windows(4).any(|w| w == b"defg"));
     assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
@@ -209,25 +218,26 @@ fn what_a_reader_gives_after_the_total_is_not_sent() {
 /// when it is written, also if the step that does it was held up.
 #[test]
 fn a_new_ping_has_all_of_its_time() {
+    let tick = Duration::from_millis(1);
     for written in [false, true] {
         let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
         p.push(&SETTINGS);
         p.run();
-        p.pass(IDLE);
+        p.pass(PING_INTERVAL);
         {
             let mut script = p.script.0.lock().unwrap();
             script.writes = written;
             if written {
-                script.stall_write = PING + 1;
+                script.stall_write = PING_TIMEOUT + tick;
             } else {
-                script.stall = PING + 1;
+                script.stall = PING_TIMEOUT + tick;
             }
         }
         p.run();
-        p.pass(PING - 1);
+        p.pass(PING_TIMEOUT - tick);
         p.run();
         assert!(!call.pipe.finished());
-        p.pass(1);
+        p.pass(tick);
         p.run();
         assert_eq!(call.refusal(), ErrorKind::PingTimeout);
     }
@@ -238,7 +248,12 @@ fn a_new_ping_has_all_of_its_time() {
 /// the step that finds the request.
 #[test]
 fn no_request_goes_out_behind_an_overdue_ping() {
-    for (ready, stall) in [(true, 0), (false, 0), (true, 2), (false, 2)] {
+    for (ready, stall) in [
+        (true, Duration::ZERO),
+        (false, Duration::ZERO),
+        (true, PING_TIMEOUT),
+        (false, PING_TIMEOUT),
+    ] {
         let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
         p.push(&SETTINGS);
         p.run();
@@ -246,13 +261,13 @@ fn no_request_goes_out_behind_an_overdue_ping() {
         p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
         p.run();
         drop(call.answer().unwrap());
-        p.pass(IDLE);
+        p.pass(PING_INTERVAL);
         p.run();
         let output = p.output();
         let mut ping = output[output.len() - 17..].to_vec();
         assert_eq!(ping[..5], [0, 0, 8, 6, 0]);
         ping[4] = 1;
-        p.pass(PING - stall / 2);
+        p.pass(PING_TIMEOUT - stall / 2);
         p.script.0.lock().unwrap().stall = stall;
         let second = p.entry.reserve().unwrap();
         let mut call = queued(second, Deadline::NEVER, Body::empty());
@@ -517,10 +532,10 @@ fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
     p.push(&SETTINGS);
     p.run();
     p.interrupt([0, usize::MAX, 0, 0]);
-    p.pass(IDLE);
+    p.pass(PING_INTERVAL);
     p.turn();
     assert!(p.interrupted()[1] > 0);
-    p.pass(PING);
+    p.pass(PING_TIMEOUT);
     p.turn();
     assert_eq!(call.refusal(), ErrorKind::PingTimeout);
 }

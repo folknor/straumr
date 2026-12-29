@@ -44,6 +44,9 @@ impl H2Engine {
     pub(super) fn use_up(&mut self) {
         self.conn.shutdown();
     }
+    pub(super) fn goaway_connection(&self) -> ClientConnection {
+        self.connection
+    }
     fn tick_at(&mut self, now: Instant) -> Result<Deadline> {
         self.tick(now, now)
     }
@@ -347,11 +350,15 @@ impl Engine for H2Engine {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{PING, SETTINGS};
     use super::*;
     use straumr_http_core::h2::{
-        frame::{self, Decoded, Frame},
+        frame::{self, DEFAULT_MAX_FRAME_SIZE, Decoded, Frame, INITIAL_HEADER_TABLE_SIZE},
         hpack::{Decoder, Encoder, HeaderList},
     };
+
+    // Room for the decoded request fields, independent of the HPACK dynamic table.
+    const REQUEST_LIST_BUDGET: usize = 4096;
 
     #[test]
     fn client_window_limits_drive_the_initial_frames() {
@@ -367,7 +374,7 @@ mod tests {
         let Decoded::Frame {
             frame: Frame::Settings(settings),
             len,
-        } = frame::decode(output, 16384).unwrap()
+        } = frame::decode(output, DEFAULT_MAX_FRAME_SIZE).unwrap()
         else {
             panic!("missing initial settings")
         };
@@ -376,9 +383,11 @@ mod tests {
                 .iter()
                 .any(|pair| pair == (frame::SettingId::INITIAL_WINDOW_SIZE, 123_456))
         );
-        assert!(matches!(frame::decode(&output[len..], 16384).unwrap(),
+        assert!(
+            matches!(frame::decode(&output[len..], DEFAULT_MAX_FRAME_SIZE).unwrap(),
             Decoded::Frame {frame: Frame::WindowUpdate { stream: StreamId::ZERO, increment }, ..}
-                if increment == 654_321 - 65_535));
+                if increment == 654_321 - frame::INITIAL_WINDOW_SIZE)
+        );
     }
 
     /// A deadline already past would make the pump spin on a ready timer.
@@ -416,9 +425,9 @@ mod tests {
         assert_eq!(engine.tick_at(due + interval).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output().len(), quiet + probe.len());
         // Its answer, after the peer's SETTINGS, lets the next one go.
-        let mut answer = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
+        let mut answer = SETTINGS.to_vec();
         answer.extend_from_slice(&probe);
-        answer[9 + 4] = 1;
+        answer[SETTINGS.len() + 4] = 1;
         let answered = due + interval;
         assert_eq!(engine.feed(&answer, false, answered).unwrap(), answer.len());
         while !matches!(
@@ -472,12 +481,14 @@ mod tests {
         let Decoded::Frame {
             frame: Frame::Headers { fragment, .. },
             ..
-        } = frame::decode(engine.output(), 16384).unwrap()
+        } = frame::decode(engine.output(), DEFAULT_MAX_FRAME_SIZE).unwrap()
         else {
             panic!("expected HEADERS");
         };
-        let mut list = HeaderList::new(4096);
-        Decoder::new(4096).decode(fragment, &mut list).unwrap();
+        let mut list = HeaderList::new(REQUEST_LIST_BUDGET);
+        Decoder::new(INITIAL_HEADER_TABLE_SIZE as usize)
+            .decode(fragment, &mut list)
+            .unwrap();
         let fields: Vec<_> = list.iter().filter(|f| !f.name.starts_with(b":")).collect();
         assert_eq!(
             fields,
@@ -548,8 +559,8 @@ mod tests {
                 engine.begin(&request, &host).unwrap();
             }
             let mut wire = Vec::new();
-            frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-            let mut encoder = Encoder::new(4096);
+            frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+            let mut encoder = Encoder::new(INITIAL_HEADER_TABLE_SIZE as usize);
             let kept = HeaderField::new(b"a", b"kept");
             let status = HeaderField::new(b":status", b"200");
             let mut sizes = Vec::new();
@@ -557,7 +568,7 @@ mod tests {
                 let mut block = Vec::new();
                 encoder.encode([status, kept].into_iter().chain(last), &mut block);
                 sizes.push(block.len());
-                let parts: Vec<_> = block.chunks(16_384).collect();
+                let parts: Vec<_> = block.chunks(DEFAULT_MAX_FRAME_SIZE as usize).collect();
                 for (at, fragment) in parts.iter().enumerate() {
                     let end_headers = at + 1 == parts.len();
                     let stream = StreamId::new(stream).unwrap();
@@ -577,7 +588,7 @@ mod tests {
                             fragment,
                         }
                     };
-                    frame::encode(&frame, 16_384, &mut wire).unwrap();
+                    frame::encode(&frame, DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
                 }
             }
             assert_eq!(sizes[1], 2, "an index for each field");
@@ -612,14 +623,12 @@ mod tests {
     #[test]
     fn too_many_bad_responses_retire_the_connection() {
         let now = Instant::now();
-        let mut engine = H2Engine::new(
-            &Settings::new(Config::default()).unwrap(),
-            connection(),
-            now,
-        );
+        let cfg = Settings::new(Config::default()).unwrap();
+        let (burst, _) = cfg.h2.get_reset_budget();
+        let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut wire = Vec::new();
-        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-        let mut encoder = Encoder::new(4096);
+        frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+        let mut encoder = Encoder::new(INITIAL_HEADER_TABLE_SIZE as usize);
         let mut respond = |stream: StreamId, status: &[u8], wire: &mut Vec<u8>| {
             let mut fragment = Vec::new();
             encoder.encode([HeaderField::new(b":status", status)], &mut fragment);
@@ -631,7 +640,7 @@ mod tests {
                 fragment: &fragment,
                 padding: None,
             };
-            frame::encode(&frame, 16_384, wire).unwrap();
+            frame::encode(&frame, DEFAULT_MAX_FRAME_SIZE, wire).unwrap();
         };
         let begin = |engine: &mut H2Engine| {
             let request = Request::get("https://example.com/").unwrap();
@@ -639,9 +648,8 @@ mod tests {
             engine.begin(&request, &host).unwrap().0
         };
         let other = begin(&mut engine);
-        let mut bad = 0;
-        let mut retired = false;
-        while !retired {
+        for prior in 0..=burst {
+            let mut retired = false;
             let key = begin(&mut engine);
             respond(key, b"20", &mut wire);
             assert_eq!(engine.feed(&wire, false, now).unwrap(), wire.len());
@@ -663,9 +671,8 @@ mod tests {
                 }
             }
             assert!(failed);
-            bad += 1;
+            assert_eq!(retired, prior == burst, "after {prior} earlier resets");
         }
-        assert_eq!(bad, 201);
         respond(other, b"204", &mut wire);
         assert_eq!(engine.feed(&wire, false, now).unwrap(), wire.len());
         let step = engine.poll(false, now, &mut |_| {}).unwrap();
@@ -679,31 +686,21 @@ mod tests {
     #[test]
     fn answers_that_nobody_takes_are_over_a_limit() {
         let now = Instant::now();
-        let mut engine = H2Engine::new(
-            &Settings::new(Config::default()).unwrap(),
-            connection(),
-            now,
-        );
-        let mut wire = Vec::new();
-        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-        // The answer to that one waits too.
-        for _ in 0..1000 {
-            wire.extend([0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        }
-        let mut rest = &wire[..];
-        let error = loop {
-            match engine.poll(false, now, &mut |_| {}) {
-                Err(error) => break error,
-                Ok(Step::NeedInput) => {
-                    assert!(!rest.is_empty(), "all of it was answered");
-                    let n = engine.feed(rest, false, now).unwrap();
-                    rest = &rest[n..];
-                }
-                Ok(_) => {}
-            }
+        let cfg = Settings::new(Config::default()).unwrap();
+        let limit = cfg.h2.get_max_unread_answers();
+        let mut engine = H2Engine::new(&cfg, connection(), now);
+        let mut answer = |frame: &[u8]| -> Result<()> {
+            assert_eq!(engine.feed(frame, false, now)?, frame.len());
+            while !matches!(engine.poll(false, now, &mut |_| {})?, Step::NeedInput) {}
+            Ok(())
         };
-        let limit = ErrorKind::Limit(LimitKind::H2UnreadAnswers);
-        assert_eq!(error.kind(), limit);
+        // The SETTINGS acknowledgement occupies the first place.
+        answer(&SETTINGS).unwrap();
+        for _ in 1..limit {
+            answer(&PING).unwrap();
+        }
+        let error = answer(&PING).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::H2UnreadAnswers));
     }
 
     /// What the list size allows arrives, however many frames it takes.
@@ -720,7 +717,7 @@ mod tests {
         // Huffman coding would make this longer, so it goes out as it is.
         let value = vec![b'~'; 900_000];
         let mut block = Vec::new();
-        Encoder::new(4096).encode(
+        Encoder::new(INITIAL_HEADER_TABLE_SIZE as usize).encode(
             [
                 HeaderField::new(b":status", b"200"),
                 HeaderField::new(b"a", &value),
@@ -728,9 +725,9 @@ mod tests {
             &mut block,
         );
         let mut wire = Vec::new();
-        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+        frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
         let stream = StreamId::new(1).unwrap();
-        let parts: Vec<_> = block.chunks(16_384).collect();
+        let parts: Vec<_> = block.chunks(DEFAULT_MAX_FRAME_SIZE as usize).collect();
         assert!(parts.len() > 50);
         for (at, fragment) in parts.iter().enumerate() {
             let end_headers = at + 1 == parts.len();
@@ -750,7 +747,7 @@ mod tests {
                     fragment,
                 }
             };
-            frame::encode(&frame, 16_384, &mut wire).unwrap();
+            frame::encode(&frame, DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
         }
         let mut length = None;
         let mut rest = &wire[..];
@@ -788,12 +785,14 @@ mod tests {
             let Decoded::Frame {
                 frame: Frame::Headers { fragment, .. },
                 ..
-            } = frame::decode(engine.output(), 16384).unwrap()
+            } = frame::decode(engine.output(), DEFAULT_MAX_FRAME_SIZE).unwrap()
             else {
                 panic!("expected HEADERS");
             };
-            let mut list = HeaderList::new(4096);
-            Decoder::new(4096).decode(fragment, &mut list).unwrap();
+            let mut list = HeaderList::new(REQUEST_LIST_BUDGET);
+            Decoder::new(INITIAL_HEADER_TABLE_SIZE as usize)
+                .decode(fragment, &mut list)
+                .unwrap();
             let target = |name, value| HeaderField {
                 name,
                 value,

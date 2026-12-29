@@ -1,7 +1,7 @@
 use super::*;
 
 fn expecting<E: Engine>(
-    engine: impl FnOnce(&Settings, Instant) -> E,
+    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
     body: Body,
 ) -> (Pumped, Call) {
     let (w, first) = wired(engine);
@@ -14,7 +14,7 @@ fn an_interrupted_read_releases_no_body() {
     for endless in [false, true] {
         let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
         p.run();
-        p.pass(1);
+        p.pass(CONTINUE);
         p.push(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
         p.interrupt([if endless { usize::MAX } else { 1 }, 0, 0, 0]);
         p.turn();
@@ -31,7 +31,7 @@ fn a_read_that_is_put_off_releases_no_body() {
     for endless in [false, true] {
         let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
         p.run();
-        p.pass(1);
+        p.pass(CONTINUE);
         p.push(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
         p.put_off(if endless { usize::MAX } else { 3 });
         for _ in 0..PUMP_STEPS_PER_POLL * 2 {
@@ -69,7 +69,9 @@ fn an_answer_instead_of_a_100_is_not_lost_to_a_late_reader() {
                 p.push(&SETTINGS);
             }
             p.run();
-            p.pass(u64::from(overdue));
+            if overdue {
+                p.pass(CONTINUE);
+            }
             p.run();
             p.push(parts[0]);
             p.push(parts[1]);
@@ -99,7 +101,7 @@ fn an_upload_that_began_without_a_100_goes_on_beside_the_answer() {
     let (mut p, mut call) = expecting(h2, body);
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1]);
     p.run();
-    p.pass(1);
+    p.pass(CONTINUE);
     gate.store(true, SeqCst);
     p.run();
     let sent = |p: &Pumped| p.output().iter().filter(|b| **b == b'~').count();
@@ -185,7 +187,6 @@ fn an_upload_cut_short_by_a_dead_writer_says_so() {
 /// is taken down. What the exchanges are told is the first failure there was.
 #[test]
 fn readers_that_panic_cost_nobody_an_answer() {
-    const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
     let bombs = || {
         let form = Multipart::new()
             .part("a", None, "text/plain", body_bomb())
@@ -299,10 +300,14 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         let slot = slots.claim().unwrap();
         let free = Arc::new(AtomicBool::new(false));
         let cfg = Arc::new(Settings::new(Config::default()).unwrap());
-        let (entry, first, line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+        let (entry, first, line) = Entry::open(slot.connection(), Protocol::Http1, 1, None, None);
         slot.serve(entry.capacity());
         let call = (!idle).then(|| queued(first, Deadline::NEVER, Body::empty()));
-        let session = Session::new(h1(&cfg, Instant::now()), cfg, entry.capacity());
+        let session = Session::new(
+            h1(&cfg, slot.connection(), Instant::now()),
+            cfg,
+            entry.capacity(),
+        );
         let cause = Cause(Arc::clone(&slots), Arc::clone(&free));
         let io = Box::new(Fails(Some(io::Error::other(cause))));
         let work = Pump::new(line, session, io, slot);

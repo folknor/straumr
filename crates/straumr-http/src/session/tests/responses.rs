@@ -42,9 +42,6 @@ fn an_answer_that_came_before_the_connection_broke_is_read() {
 const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\n";
 /// Just within the time that an answer is waited for.
 const ALMOST: Duration = LAST_ANSWER_TIME.saturating_sub(Duration::from_nanos(1));
-fn later(p: &Pumped, by: Duration) {
-    p.script.0.lock().unwrap().now += by;
-}
 /// The write has failed, and the pump sleeps with nothing to read.
 fn broken(p: &mut Pumped) {
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
@@ -58,12 +55,12 @@ fn an_answer_that_comes_after_a_failed_write_is_waited_for() {
     let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]));
     broken(&mut p);
     assert!(!call.pipe.finished());
-    later(&p, ALMOST);
+    p.pass(ALMOST);
     p.push(REFUSAL);
     p.run();
     // It has begun, and each part of it has as long.
     for part in [b"n", b"o"] {
-        later(&p, ALMOST);
+        p.pass(ALMOST);
         p.push(part);
         p.run();
     }
@@ -78,7 +75,7 @@ fn an_answer_that_comes_after_a_failed_write_is_waited_for() {
     broken(&mut p);
     p.push(&[REFUSAL, b"n"].concat());
     p.run();
-    later(&p, ALMOST);
+    p.pass(ALMOST);
     p.run();
     assert!(!p.done);
     let (_, mut reader) = call.answer().unwrap();
@@ -86,7 +83,7 @@ fn an_answer_that_comes_after_a_failed_write_is_waited_for() {
     assert_eq!(take(&mut reader, 1).unwrap(), b"n");
     p.run();
     assert!(!p.done);
-    later(&p, Duration::from_nanos(1));
+    p.pass(Duration::from_nanos(1));
     p.run();
     assert!(p.done);
     let error = take(&mut reader, 1).unwrap_err();
@@ -101,23 +98,22 @@ fn the_wait_for_an_answer_after_a_failed_write_has_an_end() {
         &[&b"HTTP/1.1 4"[..], b"13 No\r\n"],
         &[b"HTTP/1.1 103 Early\r\n\r\n", b"HTTP/1.1 103 Early\r\n\r\n"],
     ] {
-        let (mut w, first) = wired(h1);
-        let mut cfg = Config::clone(&w.work.session.cfg);
-        (cfg.head_timeout, cfg.idle_timeout) = (Duration::MAX, Duration::MAX);
-        w.work.session.cfg = Arc::new(Settings::new(cfg).unwrap());
+        let (w, first) = wired_with(h1, |cfg| {
+            (cfg.head_timeout, cfg.idle_timeout) = (Duration::MAX, Duration::MAX);
+        });
         let mut call = queued(first, Deadline::NEVER, Body::empty());
         let mut p = pump_of(w);
         broken(&mut p);
         for part in parts {
-            later(&p, LAST_ANSWER_TIME / 4);
+            p.pass(LAST_ANSWER_TIME / 4);
             p.push(part);
             p.run();
         }
         let asked = u32::try_from(parts.len()).unwrap();
-        later(&p, ALMOST - LAST_ANSWER_TIME / 4 * asked);
+        p.pass(ALMOST - LAST_ANSWER_TIME / 4 * asked);
         p.run();
         assert!(!p.done);
-        later(&p, Duration::from_nanos(1));
+        p.pass(Duration::from_nanos(1));
         p.run();
         assert!(p.done);
         let error = call.answer().err().unwrap();
@@ -136,10 +132,10 @@ fn a_failed_write_gives_a_request_no_more_time() {
     p.script.0.lock().unwrap().flushes = false;
     p.run();
     let half = LAST_ANSWER_TIME / 2;
-    later(&p, Duration::from_secs(HEAD) - half);
+    p.pass(HEAD - half);
     p.script.0.lock().unwrap().flushes = true;
     broken(&mut p);
-    later(&p, half);
+    p.pass(half);
     p.run();
     assert!(p.done);
     assert_eq!(call.refusal(), ErrorKind::Transport);
@@ -157,12 +153,12 @@ fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
     p.push(&H2_HEAD);
     p.run();
     let half = LAST_ANSWER_TIME / 2;
-    later(&p, half);
+    p.pass(half);
     p.push(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'a']);
     p.push(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     p.run();
     assert!(!second.pipe.finished());
-    later(&p, half);
+    p.pass(half);
     p.run();
     assert_eq!(second.refusal(), ErrorKind::Transport);
     assert!(!p.done && !first.pipe.finished());
@@ -182,7 +178,7 @@ fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
     p.script.0.lock().unwrap().breaks = Some(vec![answer]);
     p.run();
     let (_, mut reader) = call.answer().unwrap();
-    later(&p, LAST_ANSWER_TIME * 5);
+    p.pass(LAST_ANSWER_TIME * 5);
     p.run();
     assert!(!p.done);
     for _ in 0..n {
@@ -190,10 +186,10 @@ fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
         p.run();
     }
     // There is room now, and all of the time.
-    later(&p, ALMOST);
+    p.pass(ALMOST);
     p.run();
     assert!(!p.done);
-    later(&p, Duration::from_nanos(1));
+    p.pass(Duration::from_nanos(1));
     p.run();
     assert!(p.done);
     assert_eq!(
@@ -205,12 +201,9 @@ fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
 #[test]
 fn small_http1_body_reads_refill_in_blocks() {
     for limit in [2000, READ_BLOCK * 3] {
-        let small = |cfg: &Settings, now| {
-            let mut cfg = Config::clone(cfg);
+        let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
             cfg.limits.h1_read_ahead = limit;
-            h1(&Settings::new(cfg).unwrap(), now)
-        };
-        let (mut p, mut call) = pumped(small, Duration::MAX, Body::empty());
+        });
         p.run();
         let n = 2 * limit;
         p.push(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").as_bytes());
@@ -237,12 +230,9 @@ fn http1_read_ahead_never_exceeds_the_room_in_the_pipe() {
         "Content-Length: 6\r\n\r\nabcdef",
         "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n",
     ] {
-        let small = |cfg: &Settings, now| {
-            let mut cfg = Config::clone(cfg);
+        let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
             cfg.limits.h1_read_ahead = 3;
-            h1(&Settings::new(cfg).unwrap(), now)
-        };
-        let (mut p, mut call) = pumped(small, Duration::MAX, Body::empty());
+        });
         p.run();
         p.push(format!("HTTP/1.1 200 OK\r\n{body}").as_bytes());
         p.run();
@@ -275,12 +265,9 @@ fn what_lies_behind_an_answer_is_never_that_to_the_next_request() {
         }
     }
     for excess in [false, true] {
-        let exact = |cfg: &Settings, now| {
-            let mut cfg = Config::clone(cfg);
+        let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
             cfg.limits.h1_read_ahead = ANSWER.len();
-            h1(&Settings::new(cfg).unwrap(), now)
-        };
-        let (mut p, mut call) = pumped(exact, Duration::MAX, Body::empty());
+        });
         p.run();
         let sent = p.output().len();
         p.entry.capacity().set_max(2);

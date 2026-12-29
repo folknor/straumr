@@ -40,12 +40,6 @@ fn endless() -> Body {
 /// before the transport has taken them or the connection is over.
 #[test]
 fn a_request_given_up_before_it_began_learns_what_became_of_it() {
-    /// The same is so of a request that waits behind it, which is still under way.
-    fn wide(cfg: &Settings, now: Instant) -> http2::H2Engine {
-        let mut cfg = Config::clone(cfg);
-        cfg.limits.h2_streams = 2;
-        h2(&Settings::new(cfg).unwrap(), now)
-    }
     fn write(p: &Pumped) {
         p.script.0.lock().unwrap().writes = true;
     }
@@ -70,7 +64,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
         }),
         // Here `farewell` clears it.
         ("no answer to a ping", Dispatch::NotSent, |p, _| {
-            for wait in [IDLE, PING] {
+            for wait in [PING_INTERVAL, PING_TIMEOUT] {
                 p.pass(wait);
                 p.run();
             }
@@ -100,13 +94,17 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
             (endless(), false),
             (endless(), true),
         ] {
-            let (mut p, mut call) = pumped(wide, Duration::from_secs(5), body);
+            let total = Duration::from_secs(5);
+            let (mut p, mut call) = pumped_with(h2, total, body, |cfg| {
+                // A second request can wait behind the first.
+                cfg.limits.h2_streams = 2;
+            });
             p.script.0.lock().unwrap().writes = false;
             p.push(&SETTINGS);
             p.run();
             assert_eq!(evidence(&call).reused, Some(false), "it has begun");
             if timeout {
-                p.pass(5);
+                p.pass(total);
                 p.run();
                 assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
             } else {
@@ -275,12 +273,13 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
     for (status, interim) in [(200, 9), (103, 0), (103, 9), (101, 9)] {
         let pipe = Arc::default();
         let hook = Box::new(Hook(Arc::clone(&pipe)));
-        let (mut w, first) = wired(|_, _| {
-            let mut cfg = Config::default();
-            cfg.limits.interim = interim;
-            cfg.limits.h1_response_head_bytes = 16;
-            http1::H1Engine::new(&Settings::new(cfg).unwrap(), Some(forwards_one(hook)))
-        });
+        let (mut w, first) = wired_with(
+            |cfg, _, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))),
+            |cfg| {
+                cfg.limits.interim = interim;
+                cfg.limits.h1_response_head_bytes = 16;
+            },
+        );
         let mut call = w.queue(first, Deadline::NEVER, Body::empty());
         assert!(pipe.set(Arc::clone(&call.pipe)).is_ok());
         assert!(w.work.session.take(w.now));
@@ -342,15 +341,11 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
 
 #[test]
 fn multiplexed_uploads_track_each_request_past_the_preface() {
-    let now = Instant::now();
-    let mut cfg = Config::default();
-    cfg.limits.h2_streams = 40;
-    let cfg = Settings::new(cfg).unwrap();
-    let wire = http2::H2Engine::new(&cfg, connection(), now);
-    let prefix = wire.output().len();
-    let (entry, first, _line) =
-        Entry::open(connection(), Protocol::Http1, wire.limit(), None, None);
-    let mut pump = Session::new(wire, Arc::new(cfg), entry.capacity());
+    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 40);
+    let now = w.now;
+    let entry = &w.entry;
+    let pump = &mut w.work.session;
+    let prefix = pump.wire.output().len();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut readers = Vec::new();
     let reservations = std::iter::once(first).chain((1..40).map(|_| entry.reserve().unwrap()));

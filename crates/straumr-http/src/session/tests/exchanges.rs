@@ -88,7 +88,7 @@ fn excess() -> (Entry, Line, Arc<std::sync::atomic::AtomicUsize>) {
 #[test]
 fn an_excess_connection_stays_for_a_moment_after_each_use() {
     let (entry, _line, _room) = excess();
-    let (cap, idle) = (entry.capacity(), Duration::from_secs(IDLE));
+    let (cap, idle) = (entry.capacity(), IDLE);
     let mut now = Instant::now();
     for _ in 0..3 {
         assert_eq!(
@@ -114,7 +114,7 @@ fn an_excess_connection_stays_for_a_moment_after_each_use() {
 fn a_permit_that_came_back_keeps_an_excess_connection() {
     for asked in [false, true] {
         let (entry, _line, room) = excess();
-        let (cap, idle) = (entry.capacity(), Duration::from_secs(IDLE));
+        let (cap, idle) = (entry.capacity(), IDLE);
         let now = Instant::now();
         cap.expire(now, idle);
         room.store(1, SeqCst);
@@ -135,7 +135,7 @@ fn a_permit_that_came_back_keeps_an_excess_connection() {
 /// the last reader is gone.
 #[test]
 fn the_time_of_an_excess_connection_begins_with_the_last_reader_and_ends_with_its_idle_time() {
-    let idle = Duration::from_secs(IDLE);
+    let idle = IDLE;
     for (held, end) in [
         (Duration::from_secs(5), Duration::from_secs(5) + EXCESS_TIME),
         (idle - EXCESS_TIME / 2, idle),
@@ -187,7 +187,10 @@ fn the_connection_is_free_before_its_reader_sees_the_end() {
 /// the client itself does when it follows a redirect.
 #[test]
 fn the_connection_is_free_before_a_head_without_content_is_told() {
-    fn check<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E, responses: &[&[u8]]) {
+    fn check<E: Engine>(
+        engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+        responses: &[&[u8]],
+    ) {
         let (mut w, mut reservation) = wired(engine);
         for response in responses {
             let mut call = w.sent(reservation, Body::empty());
@@ -224,7 +227,7 @@ fn an_h2_head_without_content_can_still_leave_the_stream_open() {
     let (mut w, first) = wired(h2);
     let mut call = w.sent(first, Body::empty());
     // SETTINGS, then HEADERS with END_HEADERS and `:status: 204`.
-    w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+    w.received(&SETTINGS).unwrap();
     w.received(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x89]).unwrap();
     let (_, reader) = call.answer().unwrap();
     assert_eq!(call.place.stage(), Stage::Admitted);
@@ -310,7 +313,7 @@ fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
     w.entry.capacity().set_max(2);
     let second = w.entry.reserve().unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
-    w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+    w.received(&SETTINGS).unwrap();
     for stream in [1, 3] {
         w.received(&[0, 0, 1, 1, 4, 0, 0, 0, stream, 0x88]).unwrap();
     }
@@ -334,7 +337,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
     w.entry.capacity().set_max(2);
     let second = w.entry.reserve().unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
-    w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+    w.received(&SETTINGS).unwrap();
     let (waker, worst) = Worst::new();
     let polled = calls[0]
         .sending
@@ -447,7 +450,7 @@ fn h2_partial_data_keeps_only_its_own_exchange_alive() {
     let second = w.entry.reserve().unwrap();
     let mut one = w.sent(first, Body::empty());
     let mut two = w.sent(second, Body::empty());
-    w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+    w.received(&SETTINGS).unwrap();
     for stream in [1, 3] {
         w.received(&[0, 0, 1, 1, 4, 0, 0, 0, stream, 0x88]).unwrap();
     }
@@ -493,8 +496,7 @@ fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
     }
     // The next write, of a PING acknowledgement, buys no more time.
     now += idle;
-    s.received(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8], now)
-        .unwrap();
+    s.received(&PING, now).unwrap();
     s.written(s.wire.output().len(), now);
     assert!(s.judge(now, now).unwrap().acted);
     assert_eq!(call.refusal(), ErrorKind::IdleTimeout);

@@ -70,7 +70,6 @@ fn a_pooled_connection_that_fails_is_closed_to_the_next_request() {
 /// than the failure.
 #[test]
 fn a_failed_preface_waits_for_what_the_peer_said() {
-    const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
     let mac = TlsError::BadRecordMac;
     for (input, ours, end) in [
         (&[][..], None, Some(REFUSED)),
@@ -128,7 +127,6 @@ fn a_failed_preface_waits_for_what_the_peer_said() {
 /// The first reason that they cannot begin is the reason of them all.
 #[test]
 fn a_failure_behind_a_goaway_is_nobodys_reason() {
-    const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let (w, first) = wired(h2);
     w.entry.capacity().set_max(3);
     let others = [(); 2].map(|()| w.entry.reserve().unwrap());
@@ -163,7 +161,7 @@ fn every_end_has_the_last_goaway_before_it() {
         (
             vec![],
             Some(one(&[&SETTINGS, &goaway(1, 11)])),
-            1,
+            LAST_ANSWER_TIME,
             ErrorKind::Transport,
             11,
         ),
@@ -183,7 +181,7 @@ fn every_end_has_the_last_goaway_before_it() {
                 &[0, 0, 1, 6, 0, 0, 0, 0, 0, 0],
             ]),
             None,
-            0,
+            Duration::ZERO,
             ErrorKind::Protocol,
             2,
         ),
@@ -191,19 +189,19 @@ fn every_end_has_the_last_goaway_before_it() {
         (
             one(&[&SETTINGS, &goaway(1, 11), &goaway(3, 0)]),
             None,
-            0,
+            Duration::ZERO,
             ErrorKind::Protocol,
             11,
         ),
         (
             one(&[&SETTINGS, &goaway(0, 11)]),
             None,
-            0,
+            Duration::ZERO,
             ErrorKind::GoAway(straumr_http_core::h2::ErrorCode::ENHANCE_YOUR_CALM),
             11,
         ),
     ]
-        as [(Parts, Option<Parts>, u64, ErrorKind, u32); 5]
+        as [(Parts, Option<Parts>, Duration, ErrorKind, u32); 5]
     {
         let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
         p.script.0.lock().unwrap().breaks = breaks;
@@ -273,10 +271,7 @@ fn requests_are_told_that_the_task_is_gone() {
     let (w, first) = wired(h2);
     let mut p = pump_of(w);
     let mut parts = vec![SETTINGS.to_vec()];
-    parts.resize(
-        PUMP_STEPS_PER_POLL + 2,
-        vec![0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
-    );
+    parts.resize(PUMP_STEPS_PER_POLL + 2, PING.to_vec());
     p.script.0.lock().unwrap().breaks = Some(parts);
     assert!(p.turn());
     drop(p.pump);

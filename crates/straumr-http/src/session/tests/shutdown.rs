@@ -111,7 +111,7 @@ fn farewell_stops_when_its_time_is_up_even_with_ready_io() {
             let mut script = p.script.0.lock().unwrap();
             script.writes = true;
             if stalled {
-                script.stall_write = FAREWELL_TIME.as_secs();
+                script.stall_write = FAREWELL_TIME;
             } else {
                 script.now += FAREWELL_TIME;
             }
@@ -130,7 +130,7 @@ fn a_ping_timeout_is_told_to_the_peer() {
     let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
     p.push(&SETTINGS);
     p.run();
-    for wait in [IDLE, PING] {
+    for wait in [PING_INTERVAL, PING_TIMEOUT] {
         p.pass(wait);
         p.run();
     }
@@ -168,8 +168,8 @@ fn an_interrupted_close_is_not_retried_after_the_deadline() {
     assert_eq!(p.closes(), 0);
 }
 
-fn idle_time() -> u64 {
-    Config::default().idle_pool.unwrap().timeout.get().as_secs()
+fn idle_time() -> Duration {
+    Config::default().idle_pool.unwrap().timeout.get()
 }
 
 /// Over TLS that is what tells the peer that nothing is missing. It asks for no
@@ -338,7 +338,7 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
 #[test]
 fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
     let asked = Arc::<Asked>::default();
-    let (mut w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let mut cx = Context::from_waker(Waker::noop());
     let now = w.now;
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
@@ -361,7 +361,7 @@ fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
 fn what_is_ready_for_one_request_is_never_used_for_another() {
     let asked = Arc::<Asked>::default();
     asked.ready.store(true, SeqCst);
-    let (mut w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
     let mut cx = Context::from_waker(Waker::noop());
     let gone = w.queue(first, Deadline::NEVER, Body::empty());
@@ -403,8 +403,9 @@ fn nobody_hears_of_a_refusal_before_the_proxy_has_let_go() {
     }
     for ends in [Ends::Late, Ends::Closed, Ends::TakenDown] {
         let asked = Arc::<Asked>::default();
-        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
-        let end = w.now + Duration::from_secs(5);
+        let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+        let total = Duration::from_secs(5);
+        let end = w.now + total;
         let mut p = pump_of(w);
         let mut call = queued(first, end.into(), Body::empty());
         p.run();
@@ -414,7 +415,7 @@ fn nobody_hears_of_a_refusal_before_the_proxy_has_let_go() {
         let polled = call.sending.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(polled.is_pending());
         match ends {
-            Ends::Late => p.pass(5),
+            Ends::Late => p.pass(total),
             Ends::Closed => p.entry.capacity().drain(Retirement::PeerClosed),
             Ends::TakenDown => p.pump = Box::pin(std::future::pending()),
         }
@@ -435,7 +436,7 @@ fn a_refusal_in_the_place_of_another_request_finds_the_turn_free() {
     }
     let asked = Arc::<Asked>::default();
     asked.ready.store(true, SeqCst);
-    let (mut w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
     let gone = w.queue(first, Deadline::NEVER, Body::empty());
     let mut cx = Context::from_waker(Waker::noop());
@@ -456,7 +457,7 @@ fn a_refusal_in_the_place_of_another_request_finds_the_turn_free() {
 fn a_forwarding_connection_takes_one_request_after_the_other() {
     let asked = Arc::<Asked>::default();
     asked.ready.store(true, SeqCst);
-    let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+    let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let mut p = pump_of(w);
     let mut place = Some(first);
     for number in 1..=3 {
@@ -487,8 +488,9 @@ fn a_request_waits_for_a_proxy_to_be_ready() {
     }
     for ends in [Ends::Ready, Ends::Late, Ends::GivenUp, Ends::Closed] {
         let asked = Arc::<Asked>::default();
-        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
-        let end = w.now + Duration::from_secs(5);
+        let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
+        let total = Duration::from_secs(5);
+        let end = w.now + total;
         let mut p = pump_of(w);
         p.run();
         assert_eq!(asked.count.load(SeqCst), 0, "there is no request yet");
@@ -507,7 +509,7 @@ fn a_request_waits_for_a_proxy_to_be_ready() {
                 continue;
             }
             Ends::Late => {
-                p.pass(5);
+                p.pass(total);
                 p.run();
                 assert_eq!(call.refusal(), ErrorKind::TotalTimeout);
                 assert!(evidence(&call).unprocessed);
@@ -584,7 +586,7 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
             socket: Arc::clone(&socket),
             dropped: Arc::clone(&dropped),
         });
-        let (w, first) = wired(|cfg, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))));
+        let (w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))));
         let mut p = pump_of(w);
         assert!(socket.set(Arc::downgrade(&p.script.0)).is_ok());
         {

@@ -302,7 +302,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         );
         let start = w.now;
         let s = &mut w.work.session;
-        s.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0], start).unwrap();
+        s.received(&SETTINGS, start).unwrap();
         assert!(s.take(start));
         s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
             start
@@ -320,7 +320,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         while now < start + limit {
             assert!(!s.judge(now, now).unwrap().acted);
             assert!(!s.take(now));
-            now += step;
+            now = (now + step).min(start + limit);
             s.received(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0], now)
                 .unwrap();
             if drips {
@@ -357,7 +357,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
     s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
         start
     });
-    s.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0], start).unwrap();
+    s.received(&SETTINGS, start).unwrap();
     s.received(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88], start)
         .unwrap();
     let _response = call.answer().unwrap();
@@ -388,21 +388,44 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
     assert!(!s.cap.drained());
 }
 
+#[test]
+fn goaway_and_retirement_belong_to_the_connection_that_sent_the_request() {
+    let (mut w, first) = wired(h2);
+    let connection = w.work.slot.connection();
+    let mut call = w.sent(first, Body::empty());
+    w.received(&SETTINGS).unwrap();
+    // Last stream zero, NO_ERROR. The peer did not process our request.
+    w.received(&GOAWAY).unwrap();
+    assert_eq!(
+        call.refusal(),
+        ErrorKind::GoAway(straumr_http_core::h2::ErrorCode::NO_ERROR)
+    );
+    // The roots tests own the process observer. Check the sources of both
+    // diagnostics here. The retiring capacity also supplies the pipe's ID.
+    assert_eq!(w.work.session.wire.goaway_connection(), connection);
+    assert_eq!(evidence(&call).connection, Some(connection));
+    let cap = w.entry.capacity();
+    assert!(Arc::ptr_eq(&cap, &w.work.session.cap));
+    let end = HttpConnectionEnd::Retired(Retirement::GoAway);
+    assert_eq!(cap.close(None).unwrap().end, Some(end));
+}
+
 /// Whoever hears that the response was bad can send again at once, and is not to
 /// get this connection.
 #[test]
 fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears() {
     let (mut w, first) = wired(h2);
-    w.received(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+    w.received(&SETTINGS).unwrap();
     let mut next = Some(first);
-    for n in 0..=200u16 {
+    let (burst, _) = w.work.session.cfg.h2.get_reset_budget();
+    for n in 0..=burst {
         let place = next.take().expect("the connection takes one more");
         let mut call = w.sent(place, Body::empty());
-        let [high, low] = (2 * n + 1).to_be_bytes();
+        let [a, b, c, d] = (2 * n + 1).to_be_bytes();
         // A `:status` of two digits.
-        let bad = [0, 0, 4, 1, 5, 0, 0, high, low, 8, 2, b'2', b'0'];
+        let bad = [0, 0, 4, 1, 5, a, b, c, d, 8, 2, b'2', b'0'];
         let retired = w.released_first(&mut call, |w| w.received(&bad).unwrap());
-        assert_eq!(retired, n == 200, "{n}");
+        assert_eq!(retired, n == burst, "{n}");
         assert_eq!(call.refusal(), ErrorKind::Protocol);
         drop(call);
         next = w.entry.reserve();
@@ -424,7 +447,7 @@ fn a_connection_that_can_open_no_more_streams_is_retired() {
     assert_eq!((closed.end, closed.requests), (Some(end), 0));
 
     // The last request that can go out does, and is the last.
-    let (mut w, first) = wired(|_, _| Last(false));
+    let (mut w, first) = wired(|_, _, _| Last(false));
     let call = w.sent(first, Body::empty());
     assert_eq!(call.place.stage(), Stage::Admitted);
     assert!(w.entry.reserve().is_none() && w.entry.busy());

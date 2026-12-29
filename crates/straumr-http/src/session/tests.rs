@@ -36,17 +36,34 @@ struct Wired<E: Engine> {
     slots: Arc<Slots>,
     now: Instant,
 }
-fn wired<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E) -> (Wired<E>, Reservation) {
+fn wired<E: Engine>(
+    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+) -> (Wired<E>, Reservation) {
+    wired_with(engine, |_| {})
+}
+fn wired_with<E: Engine>(
+    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+    configure: impl FnOnce(&mut Config),
+) -> (Wired<E>, Reservation) {
     let now = Instant::now();
-    let mut cfg = Config::default();
-    cfg.limits.h2_streams = 1;
-    let cfg = Settings::new(cfg).unwrap();
-    let wire = engine(&cfg, now);
-    let (entry, first, line) = Entry::open(connection(), E::PROTOCOL, wire.limit(), None, E::RESET);
-    let mut session = Session::new(wire, Arc::new(cfg), entry.capacity());
-    session.tls_peer = Some(TlsPeer::Origin);
     let slots = Slots::new(1, ClientPurpose::Application);
     let slot = slots.claim().unwrap();
+    let connection = slot.connection();
+    let mut cfg = Config {
+        head_timeout: HEAD,
+        idle_timeout: IDLE,
+        continue_timeout: CONTINUE,
+        ping_interval: NonZeroDuration::new(PING_INTERVAL).unwrap(),
+        ping_timeout: NonZeroDuration::new(PING_TIMEOUT).unwrap(),
+        ..Config::default()
+    };
+    cfg.limits.h2_streams = 1;
+    configure(&mut cfg);
+    let cfg = Settings::new(cfg).unwrap();
+    let wire = engine(&cfg, connection, now);
+    let (entry, first, line) = Entry::open(connection, E::PROTOCOL, wire.limit(), None, E::RESET);
+    let mut session = Session::new(wire, Arc::new(cfg), entry.capacity());
+    session.tls_peer = Some(TlsPeer::Origin);
     slot.serve(entry.capacity());
     let io = Box::new(futures_lite::io::Cursor::new(Vec::new()));
     let work = Pump::new(line, session, io, slot);
@@ -58,11 +75,11 @@ fn wired<E: Engine>(engine: impl FnOnce(&Settings, Instant) -> E) -> (Wired<E>, 
     };
     (wired, first)
 }
-fn h1(cfg: &Settings, _: Instant) -> http1::H1Engine {
+fn h1(cfg: &Settings, _: ClientConnection, _: Instant) -> http1::H1Engine {
     http1::H1Engine::new(cfg, None)
 }
-fn h2(cfg: &Settings, now: Instant) -> http2::H2Engine {
-    http2::H2Engine::new(cfg, connection(), now)
+fn h2(cfg: &Settings, connection: ClientConnection, now: Instant) -> http2::H2Engine {
+    http2::H2Engine::new(cfg, connection, now)
 }
 fn poll(sending: &mut Sending) -> Poll<Result<(Head, Reader)>> {
     sending
@@ -213,10 +230,10 @@ struct Scripted {
     /// Each is one read, or more if it is larger than that.
     input: std::collections::VecDeque<Vec<u8>>,
     output: Vec<u8>,
-    /// How long the next read holds the pump up, in seconds.
-    stall: u64,
+    /// How long the next read holds the pump up.
+    stall: Duration,
     /// The same for the next write.
-    stall_write: u64,
+    stall_write: Duration,
     writes: bool,
     /// How many bytes the writes take in all.
     room: usize,
@@ -308,7 +325,7 @@ impl AsyncRead for Script {
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let mut s = self.0.lock().unwrap();
-        let stall = Duration::from_secs(std::mem::take(&mut s.stall));
+        let stall = std::mem::take(&mut s.stall);
         s.now += stall;
         if let Some(kind) = s.loses {
             s.broke = true;
@@ -351,7 +368,7 @@ impl AsyncWrite for Script {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut s = self.0.lock().unwrap();
-        let stall = Duration::from_secs(std::mem::take(&mut s.stall_write));
+        let stall = std::mem::take(&mut s.stall_write);
         s.now += stall;
         if s.refuses {
             return Poll::Ready(Ok(0));
@@ -420,14 +437,14 @@ impl Pumped {
     fn push(&self, part: &[u8]) {
         self.script.0.lock().unwrap().input.push_back(part.to_vec());
     }
-    fn pass(&self, seconds: u64) {
-        self.script.0.lock().unwrap().now += Duration::from_secs(seconds);
+    fn pass(&self, by: Duration) {
+        self.script.0.lock().unwrap().now += by;
     }
     /// Runs, and once more when nothing has come for as long as an answer is waited for
     /// after a failed write.
     fn search(&mut self) {
         self.run();
-        self.script.0.lock().unwrap().now += LAST_ANSWER_TIME;
+        self.pass(LAST_ANSWER_TIME);
         self.run();
     }
     fn output(&self) -> Vec<u8> {
@@ -447,14 +464,21 @@ impl Pumped {
         std::mem::take(&mut self.script.0.lock().unwrap().interrupted)
     }
 }
-/// A pump that has not run yet, with one request in its queue. The times
-/// are those of the default configuration, in seconds.
+/// A pump that has not run yet, with one request in its queue.
 fn pumped<E: Engine>(
-    engine: impl FnOnce(&Settings, Instant) -> E,
+    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
     total: Duration,
     body: Body,
 ) -> (Pumped, Call) {
-    let (w, first) = wired(engine);
+    pumped_with(engine, total, body, |_| {})
+}
+fn pumped_with<E: Engine>(
+    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+    total: Duration,
+    body: Body,
+    configure: impl FnOnce(&mut Config),
+) -> (Pumped, Call) {
+    let (w, first) = wired_with(engine, configure);
     let call = w.queue(first, Deadline::after(w.now, total), body);
     (pump_of(w), call)
 }
@@ -469,8 +493,8 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         now,
         input: std::collections::VecDeque::new(),
         output: Vec::new(),
-        stall: 0,
-        stall_write: 0,
+        stall: Duration::ZERO,
+        stall_write: Duration::ZERO,
         writes: true,
         room: usize::MAX,
         flushes: true,
@@ -504,10 +528,15 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         woken: Arc::default(),
     }
 }
-const HEAD: u64 = 120;
-const IDLE: u64 = 30;
-const PING: u64 = 10;
-const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+// Give each deadline its own instant, including on clocks with subsecond precision.
+const HEAD: Duration = Duration::from_secs(121);
+const IDLE: Duration = Duration::from_millis(30_250);
+const PING_INTERVAL: Duration = Duration::from_millis(31_500);
+const PING_TIMEOUT: Duration = Duration::from_millis(750);
+const CONTINUE: Duration = Duration::from_millis(375);
+pub(super) const PING: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+pub(super) const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const H2_HEAD: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
 fn take(reader: &mut Reader, n: usize) -> Result<Vec<u8>> {
     use futures_lite::AsyncReadExt;
