@@ -645,7 +645,7 @@ impl Pipes {
         &mut self,
         session: &mut Session,
         deadline: Deadline,
-    ) -> std::result::Result<bool, TransportEnd> {
+    ) -> std::result::Result<crate::transport::Close, TransportEnd> {
         loop {
             self.sleeper.begin();
             let late = deadline.passed(self.now());
@@ -655,7 +655,7 @@ impl Pipes {
                 return Err(TransportEnd::Ended);
             }
             if late {
-                return Ok(false);
+                return Ok(crate::transport::Close::Expired);
             }
             self.shared.hand_over(&mut state, session);
             state.finish |= session.output().is_empty();
@@ -667,7 +667,13 @@ impl Pipes {
             }
             self.wait(deadline, None);
         }
-        Ok(self.wait_for_process(deadline, ProcessFailure::has_ended))
+        Ok(
+            if self.wait_for_process(deadline, ProcessFailure::has_ended) {
+                crate::transport::Close::Finished
+            } else {
+                crate::transport::Close::Expired
+            },
+        )
     }
 
     /// Wait until `enough` is known of the process or `deadline` has passed, and look at it once
@@ -837,7 +843,7 @@ impl Transport for Pipes {
         _: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<std::result::Result<bool, TransportEnd>> {
+    ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
         Poll::Ready(self.close(session, deadline))
     }
 

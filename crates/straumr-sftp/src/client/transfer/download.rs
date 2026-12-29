@@ -57,12 +57,14 @@ struct Reads {
 
 impl Reads {
     /// The next part of the file to ask for, while there is room for it.
-    fn next_part(&self) -> Option<(u64, u32)> {
+    fn next_part(&self, limit: u64) -> Option<(u64, u32)> {
         if self.slots.len() >= self.window || self.next >= self.last {
             return None;
         }
         let left = u32::try_from(self.last - self.next).unwrap_or(u32::MAX);
-        Some((u64::try_from(self.next).ok()?, self.chunk.min(left)))
+        let offset = u64::try_from(self.next).ok()?;
+        let range = ReadRange::new(offset, self.chunk.min(left), limit);
+        Some((offset, range.len))
     }
 }
 
@@ -125,7 +127,7 @@ impl<T: Transport> Client<T> {
             // What was asked for and has arrived is delivered even if the
             // session has ended.
             while self.is_usable()
-                && let Some((offset, len)) = reads.next_part()
+                && let Some((offset, len)) = reads.next_part(limit)
             {
                 let id = self.admit(calls::read(&handle, offset, len)).await?;
                 reads.slots.push_back(Slot { offset, len, id });
@@ -157,8 +159,8 @@ impl<T: Transport> Client<T> {
                 let id = self.admit(calls::read(&handle, offset, len)).await?;
                 reads.slots.push_front(Slot { offset, len, id });
             }
-            let room = limit.saturating_sub(slot.offset);
-            let deliver = data.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+            let range = ReadRange::new(slot.offset, slot.len, limit);
+            let deliver = data.len().min(range.deliverable as usize);
             self.deliver_to(sink, &data[..deliver], &mut checkpoint.offset)
                 .await?;
             if deliver < data.len() {

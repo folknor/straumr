@@ -71,6 +71,40 @@ enum End {
     Finished(Error),
 }
 
+enum LocalWait {
+    BeforeSettlement,
+    Source,
+    Sink,
+}
+
+enum LocalResult<R> {
+    Ready(R),
+    WriteRefused,
+}
+
+struct Bound {
+    until: Deadline,
+    winner: Timeout,
+}
+
+/// A probe is a separate request. This keeps a valid final prefix deliverable
+/// even if the server returns a byte where only EOF can fit.
+struct ReadRange {
+    len: u32,
+    deliverable: u32,
+}
+
+impl ReadRange {
+    fn new(offset: u64, wanted: u32, limit: u64) -> Self {
+        let room = u32::try_from(limit.saturating_sub(offset)).unwrap_or(u32::MAX);
+        let deliverable = wanted.min(room);
+        Self {
+            len: deliverable.max(1),
+            deliverable,
+        }
+    }
+}
+
 enum Reason {
     Transport(TransportEnd),
     Timeout(Timeout),
@@ -345,12 +379,18 @@ impl<T: Transport> Client<T> {
 
     /// Return the phase deadline and whether the hard deadline expires first.
     /// If both end at once it is the phase that ends.
-    fn bounded_deadline(&self, start: Instant, timeout: Duration) -> (Deadline, bool) {
+    fn bounded_deadline(&self, start: Instant, timeout: Duration) -> Bound {
         let phase = Deadline::after(start, timeout);
         if self.deadline < phase {
-            (self.deadline, true)
+            Bound {
+                until: self.deadline,
+                winner: Timeout::Deadline,
+            }
         } else {
-            (phase, false)
+            Bound {
+                until: phase,
+                winner: Timeout::Idle,
+            }
         }
     }
 
@@ -385,9 +425,15 @@ impl<T: Transport> Client<T> {
         // What arrived while a local reader or writer was waited for.
         self.account(Duration::ZERO);
         let started = self.transport.now();
-        let (deadline, hard_expires_first) = match self.idle_left {
+        let Bound {
+            until: deadline,
+            winner,
+        } = match self.idle_left {
             Some(left) => self.bounded_deadline(started, left),
-            None => (self.deadline, true),
+            None => Bound {
+                until: self.deadline,
+                winner: Timeout::Deadline,
+            },
         };
         let result = {
             let mut wait = Wait {
@@ -408,8 +454,7 @@ impl<T: Transport> Client<T> {
         watch(&mut self.session);
         let error = match result {
             Ok(()) => return Ok(()),
-            Err(StepError::Deadline) if hard_expires_first => Reason::Timeout(Timeout::Deadline),
-            Err(StepError::Deadline) => Reason::Timeout(Timeout::Idle),
+            Err(StepError::Deadline) => Reason::Timeout(winner),
             Err(StepError::End(end)) => Reason::Transport(end),
         };
         Err(self.fail(error).await)
@@ -441,7 +486,7 @@ impl<T: Transport> Client<T> {
         self.end = Some(match error {
             Reason::Transport(TransportEnd::Ended) => {
                 let patience = self.options.last_words_timeout.get();
-                let (until, _) = self.bounded_deadline(self.transport.now(), patience);
+                let Bound { until, .. } = self.bounded_deadline(self.transport.now(), patience);
                 End::Waiting(until)
             }
             Reason::Timeout(limit) => End::Finished(Error::TimedOut {
@@ -684,8 +729,17 @@ impl<T: Transport> Client<T> {
         watch: impl FnMut(&mut Session) -> bool,
         poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Res<Option<R>> {
-        let result = self.guarded(Some(operation), watch, poll).await?;
-        result.transpose().map_err(|source| {
+        let mode = match operation {
+            LocalOp::ReadSource => LocalWait::Source,
+            LocalOp::WriteSink | LocalOp::FlushSink => LocalWait::Sink,
+            LocalOp::OpenTarget | LocalOp::Resize | LocalOp::Seek | LocalOp::OpenSource => {
+                LocalWait::BeforeSettlement
+            }
+        };
+        let LocalResult::Ready(result) = self.guarded(mode, watch, poll).await? else {
+            return Ok(None);
+        };
+        result.map(Some).map_err(|source| {
             Error::Local {
                 operation,
                 source: source.into(),
@@ -705,14 +759,19 @@ impl<T: Transport> Client<T> {
             return Err(self.ended().await);
         }
         let operation = LocalOp::OpenSource;
-        match self.guarded(None, |_| false, poll).await? {
-            Some(Ok(value)) => Ok(value),
-            Some(Err(source)) => Err(Error::Local {
+        match self
+            .guarded(LocalWait::BeforeSettlement, |_| false, poll)
+            .await?
+        {
+            LocalResult::Ready(Ok(value)) => Ok(value),
+            LocalResult::Ready(Err(source)) => Err(Error::Local {
                 operation,
                 source: source.into(),
             }
             .into()),
-            None => Err(Error::Internal(crate::InternalFault::UnexpectedStop).into()),
+            LocalResult::WriteRefused => {
+                Err(Error::Internal(crate::InternalFault::UnexpectedStop).into())
+            }
         }
     }
 
@@ -724,10 +783,10 @@ impl<T: Transport> Client<T> {
     /// meanwhile. Nothing more is read for a session that has.
     async fn guarded<R>(
         &mut self,
-        pumped: Option<LocalOp>,
+        mode: LocalWait,
         mut watch: impl FnMut(&mut Session) -> bool,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Res<Option<std::io::Result<R>>> {
+    ) -> Res<LocalResult<std::io::Result<R>>> {
         enum Over {
             Late,
             Ended,
@@ -747,24 +806,24 @@ impl<T: Transport> Client<T> {
                 if limited && hard.passed(client.transport.now()) {
                     return Poll::Ready(Err(Over::Late));
                 }
-                if pumped.is_some() && client.is_usable() {
+                if !matches!(mode, LocalWait::BeforeSettlement) && client.is_usable() {
                     let result = client.transport.pump(cx, &mut client.session);
                     let stop = watch(&mut client.session);
                     if let Err(error) = result {
                         client.end_with(Reason::Transport(error));
-                        if pumped == Some(LocalOp::ReadSource) {
+                        if matches!(mode, LocalWait::Source) {
                             return Poll::Ready(Err(Over::Ended));
                         }
                     }
                     if stop {
-                        return Poll::Ready(Ok(None));
+                        return Poll::Ready(Ok(LocalResult::WriteRefused));
                     }
-                    if pumped == Some(LocalOp::ReadSource) && client.transport.is_broken() {
+                    if matches!(mode, LocalWait::Source) && client.transport.is_broken() {
                         return Poll::Ready(Err(Over::Mute));
                     }
                 }
                 if let Poll::Ready(local) = poll(cx) {
-                    return Poll::Ready(Ok(Some(local)));
+                    return Poll::Ready(Ok(LocalResult::Ready(local)));
                 }
                 // Last, so that what is ready at once needs no timer. The process
                 // of a session that has ended is not left to itself, however long
@@ -1022,15 +1081,11 @@ impl<T: Transport> Client<T> {
         while filled < buf.len() {
             // At the largest file size we can still ask for EOF, but no
             // returned byte could fit. Check even the reply that fills buf.
-            let room = u32::try_from(u64::MAX - next).unwrap_or(u32::MAX);
-            let request = calls::read(
-                &file.handle,
-                next,
-                u32::try_from(buf.len() - filled)
-                    .unwrap_or(u32::MAX)
-                    .min(room.max(1))
-                    .min(self.read_chunk()),
-            );
+            let wanted = u32::try_from(buf.len() - filled)
+                .unwrap_or(u32::MAX)
+                .min(self.read_chunk());
+            let range = ReadRange::new(next, wanted, u64::MAX);
+            let request = calls::read(&file.handle, next, range.len);
             match self.call(request).await? {
                 (_, Ok(Some(data))) => {
                     next = advance(next, data.len() as u64)?;
@@ -1257,10 +1312,11 @@ impl<T: Transport> Client<T> {
         let mut result = self.settle_before(u64::MAX).await;
         if self.is_usable() {
             let start = self.transport.now();
-            let (until, _) = self.bounded_deadline(start, self.options.shutdown_timeout.get());
+            let Bound { until, .. } =
+                self.bounded_deadline(start, self.options.shutdown_timeout.get());
             let (transport, session) = (&mut self.transport, &mut self.session);
             let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
-            let late = matches!(closed, Ok(false));
+            let late = matches!(closed, Ok(crate::transport::Close::Expired));
             if let Err(error) = closed {
                 result = Err(self.fail(Reason::Transport(error)).await);
             }

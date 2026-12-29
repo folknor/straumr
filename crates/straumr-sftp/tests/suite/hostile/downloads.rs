@@ -274,3 +274,36 @@ fn until_eof_respects_the_last_representable_offset() {
         assert_eq!(checkpoint.offset(), u64::MAX);
     }
 }
+
+#[test]
+fn the_last_deliverable_byte_is_separate_from_the_eof_probe() {
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => attrs(r.id, 0, 1),
+            READ => {
+                let (offset, len) = r.range();
+                assert_eq!(len, 1);
+                if offset == u64::MAX {
+                    status(r.id, 1)
+                } else {
+                    assert_eq!(offset, u64::MAX - 1);
+                    data(r.id, b"x")
+                }
+            }
+            CLOSE => status(r.id, 0),
+            kind => panic!("request {kind}"),
+        })
+    });
+    let path = remote("/a");
+    let mut checkpoint = DownloadCheckpoint::resume(path.clone(), u64::MAX - 1, None, None);
+    let options = DownloadOptions {
+        length: Length::UntilEof,
+        ..DownloadOptions::default()
+    };
+    let mut got = Vec::new();
+    sftp.download_with(&path, &mut got, &options, &mut checkpoint)
+        .unwrap();
+    assert_eq!(got, b"x");
+    assert_eq!(checkpoint.offset(), u64::MAX);
+}

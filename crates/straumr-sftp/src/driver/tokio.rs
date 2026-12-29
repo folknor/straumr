@@ -326,9 +326,9 @@ impl Transport for Pipes {
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<std::result::Result<bool, TransportEnd>> {
+    ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
         if self.poll_deadline(cx, deadline).is_ready() {
-            return Poll::Ready(Ok(false));
+            return Poll::Ready(Ok(crate::transport::Close::Expired));
         }
         ready!(self.poll_output(cx, session));
         if self.write.is_none() && !self.finished {
@@ -350,7 +350,7 @@ impl Transport for Pipes {
         if let Some(process) = &mut self.process {
             ready!(process.poll_end(cx, ProcessFailure::has_ended));
         }
-        Poll::Ready(Ok(true))
+        Poll::Ready(Ok(crate::transport::Close::Finished))
     }
 
     fn abort(&mut self) {

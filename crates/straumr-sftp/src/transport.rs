@@ -13,6 +13,11 @@ use straumr_time::Deadline;
 use crate::error::Failure;
 use crate::session::{ReceiveError, Session};
 
+pub(crate) enum Close {
+    Finished,
+    Expired,
+}
+
 pub(crate) enum TransportEnd {
     Ended,
     Session(ReceiveError),
@@ -96,14 +101,14 @@ pub(crate) trait Transport {
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure>;
 
     /// Send the rest of the output, close it, and let the other side finish.
-    /// Returns once that is done, or `false` if `deadline` passes first, or an
+    /// Returns once that is done, or `Close::Expired` if `deadline` passes first, or an
     /// error if some of the output could not be sent.
     fn poll_close(
         &mut self,
         cx: &mut Context<'_>,
         session: &mut Session,
         deadline: Deadline,
-    ) -> Poll<Result<bool, TransportEnd>>;
+    ) -> Poll<Result<crate::transport::Close, TransportEnd>>;
 
     /// End the connection at once, without waiting.
     fn abort(&mut self);

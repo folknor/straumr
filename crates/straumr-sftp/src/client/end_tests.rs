@@ -91,7 +91,7 @@ impl Transport for Script {
         _: &mut Context<'_>,
         _: &mut Session,
         _: Deadline,
-    ) -> Poll<std::result::Result<bool, TransportEnd>> {
+    ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
         unreachable!()
     }
 

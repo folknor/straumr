@@ -89,12 +89,6 @@ Where: `Owner`, `Times`, `Limits`, `StatVfs`
 
 Representation and proposed invariant: Distinguish user and group IDs, epoch seconds and byte lengths. Named access and modification fields should survive conversion to checkpoint evidence. Decode optional peer ceilings to nonzero values with packet, payload and handle-count units. Separate block counts, fragment bytes and file counts in StatVfs. Keep saturating available-byte multiplication in that owner.
 
-## SFT-012 - Reads near the last offset ask for different ranges
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`read_at` uses remaining u64 space and a one-byte EOF probe, `Reads::next_part/download_inner` use an exclusive u128 bound with an extra probe and limit delivery separately. They agree that the last offset can be probed, but request different ranges near it. Use a common checked range with explicit probe and deliverable portions. Preserve the distinction between MaxSize and Offset and between partial sink delivery and a failed positional read.
-
 ## SFT-013 - Failures are hidden in text or dropped
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
@@ -122,14 +116,6 @@ A single slot table keyed by RequestId can express Awaiting with disposition or 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
 **Cleanup deliberately defers some failures but drops the details of others.** `Client::finish` discards settlement results to preserve the primary result. A session-ending fault is kept for the next call. `release` and `Session::discard` also dispose of CLOSE status for transient handles. That includes a direct upload interrupted before `send_file` submits its tracked CLOSE. A refusal then has only a session-level warning, even for a writable file. A dropped writable RemoteFile has a much richer account. Atomic REMOVE refusal becomes a leftover classification in `move_on`, losing code and text from the public record. Keep primary-result precedence, but carry handle purpose and path through transient cleanup and retain consequential secondary failures with the checkpoint or cleanup account. Test a failed source followed by a refused CLOSE, a cancelled upload before CLOSE, and a failed REMOVE after a refused rename. Ensure ordinary read-only closes still do not crowd out changes.
-
-## SFT-026 - What to wait for is an option, an enum and a callback
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `Client::guarded`, `Wait`, `Transport::poll_close`
-
-Representation and proposed invariant: Option<LocalOp> controls pumping, ReadSource controls whether a transport end interrupts local work, and a callback bool can stop the wait. Use explicit wait modes for pre-settlement open, source and sink. Return a named stop reason. Replace the close bool with Finished or Expired and the deadline pair with a deadline carrying its winning timeout. Keep the existing tie rule explicit.
 
 ## SFT-028 - Atomic publication and cancellation are kept in two states
 
