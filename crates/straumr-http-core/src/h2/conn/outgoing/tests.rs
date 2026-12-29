@@ -525,6 +525,6 @@ fn the_first_fault_is_the_one_reported() {
     );
     assert_eq!(
         conn.send_trailers(sid(1), &[plain(b"vary", b"x")]),
-        Err(SendError::Body)
+        Err(SendError::PrematureEnd)
     );
 }

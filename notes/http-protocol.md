@@ -31,12 +31,6 @@ place is said in the hygiene accounts.
 
 # Heads of HTTP/1.1
 
-## MSG-016 - The scanner of upgrades relies on the length of a buffer that it does not own
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`parse/scanner.rs::UpgradeHeadScan::follow` uses length as its only observation of buffer continuity. The append-only contract is on the caller. Equal or longer replacement storage can reuse completed spans and the cached length. A scanner owning its prefix, or an append interface over caller-supplied storage with exclusive access, would express the invariant. Keep the ability to interpret a completed scan for several methods, which the scanner tests explicitly exercise.
-
 # Writing and state of HTTP/1.1
 
 ## MSG-033 - A response head can say things that do not go together

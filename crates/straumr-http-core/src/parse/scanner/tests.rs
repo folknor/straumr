@@ -724,3 +724,21 @@ fn test_scanner_enforces_limits_at_boundaries() {
         Some(limits.over_header_bytes())
     );
 }
+
+#[test]
+fn replaced_upgrade_storage_never_lends_stale_spans() {
+    let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    for end in [wire.len() - 2, wire.len()] {
+        for suffix in [b"".as_slice(), b"extra"] {
+            let mut state = UpgradeHeadScan::default();
+            let _ = state.request(&wire[..end], 99).unwrap();
+            let mut changed = wire.to_vec();
+            changed[20] = b' ';
+            changed.extend_from_slice(suffix);
+            assert_eq!(
+                state.request(&changed, 99).unwrap_err(),
+                PeerError::InvalidHeaderName
+            );
+        }
+    }
+}

@@ -580,7 +580,7 @@ impl LineScan {
 /// are skipped, as every server here does (RFC 9112 section 2.2); before a
 /// response they are an error.
 ///
-/// Scanning ends once. A head refused for its lines or their size stays refused,
+/// A head refused for its lines or their size stays refused,
 /// also if the next buffer is a shorter one. A complete head stays complete: calling
 /// again reads the same head, as the message and for the request method that call
 /// names, and never what follows it. So what a complete head says can refuse one call
@@ -726,10 +726,22 @@ impl UpgradeHeadScan {
         if max_bytes < self.lines.skipped + self.lines.scan {
             return Err(limits.over_head());
         }
-        if let Some(Ok(len)) = self.outcome {
-            return Ok(Some((len, limits)));
+        // Offsets carried between calls are hints for finding the end.
+        // Before lending a single span, validate the complete snapshot in
+        // this call. Prefix comparison on every fragment would cost quadratic
+        // work for a byte-at-a-time sender. The final pass is linear and reuses
+        // the inline fields and spill allocation.
+        let resumed = self.lines.scan != 0 || self.lines.skipped != 0;
+        let mut result = match self.outcome {
+            Some(Ok(len)) => Ok(Some(len)),
+            _ => self.scan_lines(bytes, &limits),
+        };
+        if resumed && matches!(result, Ok(Some(_))) {
+            self.lines = LineScan::new();
+            self.fields.len = 0;
+            self.fields.spill.clear();
+            result = self.scan_lines(bytes, &limits);
         }
-        let result = self.scan_lines(bytes, &limits);
         self.outcome = result.transpose();
         Ok(result?.map(|len| (len, limits)))
     }
