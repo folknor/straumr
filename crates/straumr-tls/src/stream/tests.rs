@@ -35,6 +35,7 @@ const TLS13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 /// A transport with the peer's session at its other end. The peer gets what
 /// was written only once that is flushed, and its answers are there at once.
 struct Pipe {
+    excess: bool,
     peer: Connection,
     unflushed: Vec<u8>,
     inbox: Vec<u8>,
@@ -154,6 +155,7 @@ impl Pipe {
     fn new(peer: Connection) -> Self {
         Self {
             peer,
+            excess: false,
             unflushed: Vec::new(),
             inbox: Vec::new(),
             room: usize::MAX,
@@ -271,6 +273,9 @@ impl Pipe {
 impl Read for Pipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.cue(READ)?;
+        if self.excess {
+            return Ok(out.len() + 1);
+        }
         self.reads += 1;
         let until = self.until(Way::Read);
         if self.inbox.is_empty() {
@@ -307,6 +312,9 @@ impl Read for Pipe {
 impl Write for Pipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.cue(WRITE)?;
+        if self.excess {
+            return Ok(usize::MAX);
+        }
         if self.void {
             return Ok(0);
         }
@@ -1851,3 +1859,15 @@ mod loss;
 mod room;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod sides;
+
+#[test]
+fn impossible_transport_counts_do_not_advance_tls() {
+    let mut reading = open(TLS13);
+    reading.get_mut().excess = true;
+    assert!(reading.read(&mut [0]).is_err());
+
+    let mut writing = open(TLS13);
+    writing.get_mut().excess = true;
+    let sent = writing.write_all(b"one").and_then(|()| writing.flush());
+    assert!(sent.is_err());
+}
