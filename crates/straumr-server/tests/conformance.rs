@@ -159,6 +159,8 @@ struct Row {
     want: Want,
     /// Requests that reached the application.
     calls: usize,
+    /// Invocations and drops of tracked producers.
+    producers: (usize, usize),
     /// Failures the driver answered.
     failures: &'static [Failure],
     /// Why a request found no room.
@@ -198,6 +200,7 @@ const fn row(
         max_workers: 8,
         want: Want::Wire(want),
         calls,
+        producers: (0, 0),
         failures: &[],
         refused: &[],
         over: false,
@@ -411,13 +414,13 @@ const ROWS: &[Row] = &[
         "HTTP/1.1 200 OK\ncontent-length: 0\nDATE\n\nHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
     Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a writer declared empty that is not",
         &["GET /zero-writer HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
-    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a reader declared empty that is not, asked once",
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], producers: (1,1), ..row("a reader declared empty that is not, asked once",
         &["GET /zero-reader HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
-    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], ..row("a 205 says that it is empty, and is",
+    Row { needs: Needs::WebBody, failures: &[(Phase::Response, ErrorKind::Other)], producers: (2,3), ..row("a 205 says that it is empty, and is",
         &["GET /reset HTTP/1.1\nHost: a\n\nHEAD /reset-lie HTTP/1.1\nHost: a\n\nGET /reset-lie HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 205 Reset Content\ncontent-length: 0\nDATE\n\nHTTP/1.1 205 Reset Content\ncontent-length: 0\nDATE\n\nHTTP/1.1 500 Internal Server Error\ncontent-length: 16\nconnection: close\nDATE\ncontent-type: text/plain; charset=utf-8\n\nInvalid response", 3) },
     Row { needs: Needs::WebBody, max_workers: 0, failures: &[(Phase::Response, ErrorKind::InvalidInput)],
-        ..row("a 205 of unknown length is a 500 before its body runs",
+        producers: (0,1), ..row("a 205 of unknown length is a 500 before its body runs",
         &["GET /reset-stream HTTP/1.1\nHost: a\n\n"], INVALID, 1) },
     Row { needs: Needs::WebBody, ends: Some((Phase::Response, ErrorKind::Other)),
         want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 6\nDATE\n\nabcdef"),
@@ -695,6 +698,22 @@ fn transport(row: &Row) -> TransportConfig {
 
 type Calls = Arc<AtomicUsize>;
 
+// The matrix runs one case at a time, joining the driver before observing
+// counts. Suppressing a body releases its producer without invoking it.
+static STARTED: AtomicUsize = AtomicUsize::new(0);
+static RELEASED: AtomicUsize = AtomicUsize::new(0);
+struct Producer;
+impl Producer {
+    fn start(&self) {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl Drop for Producer {
+    fn drop(&mut self) {
+        RELEASED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Gives capitals, and `last` at the end.
 struct Upper(io::Result<&'static [u8]>, fn(u64) -> Option<u64>);
 impl web::BodyFilter for Upper {
@@ -904,28 +923,47 @@ fn app(row: &Row, calls: &Calls) -> App {
         })
     });
     get("/zero-reader", |_| {
-        struct Once(bool);
+        struct Once(bool, Producer);
         impl Read for Once {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 assert!(!std::mem::replace(&mut self.0, true), "asked again");
+                self.1.start();
                 buf[0] = b'x';
                 Ok(1)
             }
         }
-        Reply::reader(Response::new(FinalStatus::OK), Some(0), Once(false))
+        Reply::reader(
+            Response::new(FinalStatus::OK),
+            Some(0),
+            Once(false, Producer),
+        )
     });
     get("/reset", |_| {
-        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), Some(0), |_| {
-            Ok(())
-        })
+        let producer = Producer;
+        Reply::writer(
+            Response::new(FinalStatus::RESET_CONTENT),
+            Some(0),
+            move |_| {
+                producer.start();
+                Ok(())
+            },
+        )
     });
     get("/reset-lie", |_| {
-        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), Some(0), |out| {
-            out.write_all(b"x")
-        })
+        let producer = Producer;
+        Reply::writer(
+            Response::new(FinalStatus::RESET_CONTENT),
+            Some(0),
+            move |out| {
+                producer.start();
+                out.write_all(b"x")
+            },
+        )
     });
     get("/reset-stream", |_| {
-        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), None, |_| {
+        let producer = Producer;
+        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), None, move |_| {
+            producer.start();
             panic!("nobody gets this")
         })
     });
@@ -1612,6 +1650,14 @@ fn every_driver_serves_the_same_exchange() {
             let calls = Calls::default();
             let listens = matches!(driver, CallbackServer | WebServer | TokioServer | Stub);
             let ran = catch_unwind(AssertUnwindSafe(|| run(row, driver, delivery, &calls)));
+            assert_eq!(
+                (
+                    STARTED.swap(0, Ordering::SeqCst),
+                    RELEASED.swap(0, Ordering::SeqCst)
+                ),
+                row.producers,
+                "{at}"
+            );
             let panics = std::mem::take(&mut *PANICS.lock().unwrap());
             if row.panics.is_some() && !listens {
                 // A caller of its own driver gets the panic.

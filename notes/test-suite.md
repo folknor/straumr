@@ -61,10 +61,6 @@ Split client/pool/tests.rs by path learning, scheduling, eviction, runtime isola
 
 # Server
 
-## TST-102 - Tests of the web drivers by contract
-
-The server HTTP/1 conformance matrix already compares dispatch, refusal, phase and failure identity for streams, listeners and memory. Check producer poll counts and cancellation in the same cases. Compare with the HTTP/2 expectations for body suppression, reset and trailers. Check owner-thread versus off-thread session teardown when an outbox pump fails.
-
 # WebSocket
 
 # SFTP

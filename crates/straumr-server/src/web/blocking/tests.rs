@@ -490,59 +490,74 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
 #[test]
 fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
     use crate::{FailureCause, blocking::listener::Fate};
-    let (slot, _events, _peer) = admitted();
-    let (poller, watcher) = Poller::start(
-        system(),
-        crate::web::Threads::default(),
-        crate::tuning::web::DEFAULT_POLL_RETRY,
-    )
-    .unwrap();
-    let outbox = Outbox::new(
-        (slot.socket().clone(), 1.into()),
-        &poller,
-        slot.handle(),
-        Deadline::NEVER,
-        system(),
-        (usize::MAX, Duration::MAX),
-    );
-    let output = Arc::clone(&outbox);
-    let open = move || {
-        // More than the system keeps for a peer.
-        output.push(&vec![1; 16 << 20], Deadline::NEVER)?;
-        Err(io::Error::other("the session's own"))
-    };
-    let cell = ParkCell::default();
-    let clock = system();
-    let times = (Deadline::NEVER, &*clock);
-    let session = parked(
-        &slot,
-        open,
-        Arc::default(),
-        &cell,
-        Owner(Arc::clone(&outbox)),
-        times,
-    );
-    let mut session = std::pin::pin!(session);
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(session.as_mut().poll(&mut cx).is_pending());
-    assert!(matches!(cell.take(), Some(Ask::Sent(..))));
-    slot.meet(Fate::Forced);
-    drop(watcher);
-    // The pump has its last run on another thread.
-    let start = Instant::now();
-    let failed = loop {
-        if let Poll::Ready(ended) = session.as_mut().poll(&mut cx) {
-            break ended.unwrap_err();
-        }
-        assert!(
-            start.elapsed() < straumr_test_support::patience(),
-            "it waits on"
+    for off_thread in [None, Some(false), Some(true)] {
+        let (slot, _events, _peer) = admitted();
+        let (poller, watcher) = Poller::start(
+            system(),
+            crate::web::Threads::default(),
+            crate::tuning::web::DEFAULT_POLL_RETRY,
+        )
+        .unwrap();
+        let outbox = Outbox::new(
+            (slot.socket().clone(), 1.into()),
+            &poller,
+            slot.handle(),
+            Deadline::NEVER,
+            system(),
+            (usize::MAX, Duration::MAX),
         );
-        thread::yield_now();
-    };
-    assert_eq!(failed.cause, FailureCause::Application);
-    let cut = outbox.check().unwrap_err();
-    assert_eq!(crate::time::cancelled(&cut), Some(Cancelled::Forced));
+        let output = Arc::clone(&outbox);
+        let open = move || {
+            // More than the system keeps for a peer.
+            output.push(&vec![1; 16 << 20], Deadline::NEVER)?;
+            Err(io::Error::other("the session's own"))
+        };
+        let cell = ParkCell::default();
+        let clock = system();
+        let times = (Deadline::NEVER, &*clock);
+        let session = parked(
+            &slot,
+            open,
+            Arc::default(),
+            &cell,
+            Owner(Arc::clone(&outbox)),
+            times,
+        );
+        let mut session = std::pin::pin!(session);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(session.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(cell.take(), Some(Ask::Sent(..))));
+        if let Some(off_thread) = off_thread {
+            let fail = || drop(outbox.fail(io::ErrorKind::BrokenPipe.into()));
+            if off_thread {
+                thread::scope(|scope| scope.spawn(fail).join().unwrap());
+            } else {
+                fail();
+            }
+        } else {
+            slot.meet(Fate::Forced);
+        }
+        drop(watcher);
+
+        let start = Instant::now();
+        let failed = loop {
+            if let Poll::Ready(ended) = session.as_mut().poll(&mut cx) {
+                break ended.unwrap_err();
+            }
+            assert!(
+                start.elapsed() < straumr_test_support::patience(),
+                "it waits on"
+            );
+            thread::yield_now();
+        };
+        assert_eq!(failed.cause, FailureCause::Application);
+        let cut = outbox.check().unwrap_err();
+        if off_thread.is_some() {
+            assert_eq!(cut.kind(), io::ErrorKind::BrokenPipe);
+        } else {
+            assert_eq!(crate::time::cancelled(&cut), Some(Cancelled::Forced));
+        }
+    }
 }
 
 /// The server is aborted, and ends before the connection could hear of it.
