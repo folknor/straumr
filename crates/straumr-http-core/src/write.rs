@@ -248,13 +248,12 @@ impl fmt::Debug for ResponseHeadRef<'_> {
         struct Fields<'a>(&'a [(&'a str, &'a [u8])]);
         impl fmt::Debug for Fields<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_list()
-                    .entries(
-                        self.0
-                            .iter()
-                            .map(|&(name, value)| (Name(name.as_bytes()), Hidden(value))),
-                    )
-                    .finish()
+                crate::redact::preview(
+                    f,
+                    self.0
+                        .iter()
+                        .map(|&(name, value)| (Name(name.as_bytes()), Hidden(value))),
+                )
             }
         }
         f.debug_struct("ResponseHeadRef")

@@ -196,7 +196,19 @@ impl fmt::Debug for Settings<'_> {
         if self.ack {
             return f.write_str("Settings(ACK)");
         }
-        f.debug_map().entries(self.iter()).finish()
+        let mut map = f.debug_map();
+        let mut omitted = self.len().saturating_sub(8);
+        for (id, value) in self.iter().take(8) {
+            if id.name().is_some() {
+                map.entry(&id, &value);
+            } else {
+                omitted += 1;
+            }
+        }
+        if omitted != 0 {
+            map.entry(&"omitted", &omitted);
+        }
+        map.finish()
     }
 }
 

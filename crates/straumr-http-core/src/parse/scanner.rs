@@ -566,7 +566,7 @@ impl LineScan {
 /// A bare CR is refused as soon as the byte after it arrives, so a line that
 /// breaks more than one rule can be refused as [`PeerError::BareCr`] when it
 /// comes in pieces and by the first rule it broke when it comes whole.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct UpgradeHeadScan {
     lines: LineScan,
     fields: UpgradeFields,
@@ -577,9 +577,19 @@ pub struct UpgradeHeadScan {
     outcome: Option<Result<usize, PeerError>>,
 }
 
+impl std::fmt::Debug for UpgradeHeadScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradeHeadScan")
+            .field("seen", &self.seen)
+            .field("fields", &self.fields.len)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
 // Keep a typical browser opening allocation-free. Larger heads still get
 // the entire byte budget, even when split one byte at a time.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 struct UpgradeFields {
     inline: [Field; crate::tuning::INLINE_FIELDS],
     len: usize,

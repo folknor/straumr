@@ -203,13 +203,12 @@ impl ExactSizeIterator for Headers<'_> {}
 impl fmt::Debug for Headers<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let head = self.head;
-        f.debug_list()
-            .entries(
-                self.fields
-                    .clone()
-                    .map(|field| (Name(field.name.get(head)), Hidden(field.value.get(head)))),
-            )
-            .finish()
+        crate::redact::preview(
+            f,
+            self.fields
+                .clone()
+                .map(|field| (Name(field.name.get(head)), Hidden(field.value.get(head)))),
+        )
     }
 }
 
@@ -273,7 +272,7 @@ impl<'a> Iterator for HeaderValues<'a, '_> {
 /// Shows the length of each value.
 impl fmt::Debug for HeaderValues<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone().map(Hidden)).finish()
+        crate::redact::preview(f, self.clone().map(Hidden))
     }
 }
 
@@ -320,7 +319,7 @@ impl<'a> Iterator for ListElements<'a, '_> {
 /// Shows the length of each element.
 impl fmt::Debug for ListElements<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone().map(Hidden)).finish()
+        crate::redact::preview(f, self.clone().map(Hidden))
     }
 }
 

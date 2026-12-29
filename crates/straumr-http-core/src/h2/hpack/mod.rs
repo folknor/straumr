@@ -181,7 +181,7 @@ impl<'a> HeaderField<'a> {
 
 impl fmt::Debug for HeaderField<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match Name(self.name).text() {
+        match Name(self.name).text().filter(|_| !self.sensitive) {
             Some(name) => f.write_str(name)?,
             None => Hidden(self.name).fmt(f)?,
         }
@@ -477,7 +477,7 @@ struct DebugFields<'a>(&'a HeaderList);
 
 impl fmt::Debug for DebugFields<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.iter()).finish()
+        crate::redact::preview(f, self.0.iter())
     }
 }
 

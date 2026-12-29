@@ -371,20 +371,6 @@ Use bounded Debug with known names and lengths, and keep full encodings availabl
 
 Use bounded default formatting, explicit path access and an escaped opt-in detailed renderer. Give `SkippedRoot` the same fingerprint in both forms. Add marker tests for a username, newline, long path, large skip list and DER. A lint can reject derived Debug on these report types.
 
-## DIAG-055 - Heads and lists of HTTP/1.1 print without a bound
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`headers.rs` formats every remaining field, header value length and list element length. `write.rs::ResponseHeadRef` implements another complete field list. `parse/scanner.rs` derives Debug for UpgradeHeadScan and UpgradeFields, including all inline slots even when unused and the spill vector on larger heads. A caller logging one parser can get many thousands of spans. Request heads also show the complete method token. These are formatter costs when requested by a caller. I found no direct log emission or demonstrated credential disclosure in the reviewed formatters.
-
-Use a common bounded list formatter and show scan progress, field count and outcome for the upgrade scanner. Bound individual displayed tokens too. Test formatted size with long names, many fields and a fresh scanner alongside the existing sentinel checks in `tests/redaction.rs`. A lint can forbid derived Debug on the storage types. It cannot prove arbitrary custom formatting safe.
-
-## DIAG-056 - Sections and settings of HTTP/2 print without a bound
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Debug output scales with complete sections.** `Settings::fmt` prints every parameter, including unknown numeric values. `HeaderList::fmt` and `RequestParts::fmt` print every field, and `Event` delegates to them. At the default frame maximum a SETTINGS map can already print 2,730 pairs. `../redact.rs` allows token-shaped names, with no length bound for display. Values, targets, opaque data and table contents are generally hidden. A name containing a personal identifier remains visible even for a sensitive field. No direct logger of such a name was established. Bound the default preview by count and name length, hide marked names and summarize unknown settings. Extend `crates/straumr-http-core/tests/redaction.rs` for compact and pretty output, long names and large lists. Its raw text marker cannot detect a setting value printed as a decimal number. Use an explicit numeric sentinel too.
-
 ## DIAG-057 - Requests and errors of the client print every field name
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*

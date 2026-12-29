@@ -241,11 +241,14 @@ impl std::fmt::Debug for RequestParts<'_> {
             marks,
         } = self;
         f.debug_struct("RequestParts")
-            .field("method", method)
+            .field("method", &crate::redact::Method(method))
             .field("scheme", scheme)
             .field("authority", &Hidden(authority.as_str().as_bytes()))
             .field("path", path)
-            .field("fields", fields)
+            .field(
+                "fields",
+                &std::fmt::from_fn(|f| crate::redact::preview(f, fields.iter())),
+            )
             .field("marks", marks)
             .finish()
     }

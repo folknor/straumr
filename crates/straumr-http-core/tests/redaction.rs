@@ -377,7 +377,7 @@ fn structure_names_and_lengths_are_shown() {
     );
     assert_eq!(
         format!("{:?}", HeaderField::sensitive(b":path", b"/q")),
-        ":path: <2 bytes> (never indexed)"
+        "<5 bytes>: <2 bytes> (never indexed)"
     );
     assert_eq!(
         format!("{:?}", HeaderField::new(b"a\nb", b"/q")),
@@ -424,4 +424,22 @@ fn authority_and_its_parts_hide_the_host() {
         ]
         .concat()
     });
+}
+
+#[test]
+fn debug_bounds_lists_and_tokens() {
+    let name = "x".repeat(4096);
+    let fields = vec![(name.as_str(), &b"secret"[..]); 4096];
+    let head = ResponseHeadRef::new(FinalStatus::OK, &fields, OutgoingBody::Empty);
+    let payload = [255, 255, 0xde, 0xad, 0xbe, 0xef].repeat(2000);
+    let settings = frame::Settings::from_payload(&payload).unwrap();
+    for text in both(&head)
+        .into_iter()
+        .chain(both(&settings))
+        .chain(both(&straumr_http_core::UpgradeHeadScan::default()))
+        .chain(both(&HeaderField::sensitive(b"private-name", b"value")))
+    {
+        assert!(text.len() < 1024);
+        assert!(!text.contains("3735928559") && !text.contains("private-name"));
+    }
 }

@@ -511,7 +511,7 @@ impl<'a> RequestHead<'a> {
 impl fmt::Debug for RequestHead<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestHead")
-            .field("method", &self.method_str())
+            .field("method", &crate::redact::Name(self.method_str().as_bytes()))
             .field("target", &Hidden(self.target().as_bytes()))
             .field("version", &self.version())
             .field("headers", &self.headers())

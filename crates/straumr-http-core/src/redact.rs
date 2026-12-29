@@ -12,6 +12,30 @@ use std::fmt;
 
 use crate::grammar::is_token;
 
+pub(crate) fn preview<T: fmt::Debug>(
+    f: &mut fmt::Formatter<'_>,
+    mut items: impl Iterator<Item = T>,
+) -> fmt::Result {
+    let mut list = f.debug_list();
+    list.entries(items.by_ref().take(8));
+    if items.next().is_some() {
+        list.finish_non_exhaustive()
+    } else {
+        list.finish()
+    }
+}
+
+pub(crate) struct Method<'a>(pub(crate) &'a crate::Method);
+impl fmt::Debug for Method<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.as_str().len() > 64 {
+            Hidden(self.0.as_str().as_bytes()).fmt(f)
+        } else {
+            self.0.fmt(f)
+        }
+    }
+}
+
 /// Text or bytes of a message, shown as their length.
 pub struct Hidden<'a>(pub &'a [u8]);
 
@@ -27,6 +51,9 @@ pub(crate) struct Name<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Name<'a> {
     pub(crate) fn text(&self) -> Option<&'a str> {
+        if self.0.len() > 64 {
+            return None;
+        }
         is_token(self.0.strip_prefix(b":").unwrap_or(self.0))
             .then(|| std::str::from_utf8(self.0).ok())
             .flatten()

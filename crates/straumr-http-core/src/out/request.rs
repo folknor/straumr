@@ -565,7 +565,7 @@ impl Request {
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request")
-            .field("method", &self.method)
+            .field("method", &crate::redact::Method(&self.method))
             .field("target", &Hidden(self.target.as_bytes()))
             .field("fields", &self.fields)
             .field("body", &self.body)
