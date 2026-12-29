@@ -1519,10 +1519,7 @@ async fn the_answer_to_the_last_question_counts() {
 #[tokio::test]
 async fn an_answer_counts_without_a_connection_for_it() {
     let checkout = async |ways: &Ways, asked, way: &RouteId| {
-        let way = Way {
-            partition: Chosen(way.clone()),
-            asked: Some(asked),
-        };
+        let way = Way::Answer(asked, way.clone());
         let (key, home, end) = (&ways.key, &ways.home, &ways.end);
         let checkout = ways
             .pool
@@ -1549,10 +1546,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     assert!(ways.known_way("/a") == Some(two.clone()));
     // Nor has the request any time for one.
     let last = ways.ask("/a");
-    let way = Way {
-        partition: Chosen(one.clone()),
-        asked: Some(last),
-    };
+    let way = Way::Answer(last, one.clone());
     let late = ways.end.within(Duration::ZERO);
     let late = ways
         .pool
@@ -1660,10 +1654,7 @@ async fn no_route_is_remembered_that_is_of_no_use() {
 
 impl From<RoutePartition> for Way {
     fn from(partition: RoutePartition) -> Self {
-        Self {
-            partition,
-            asked: None,
-        }
+        Self::Recorded(partition)
     }
 }
 
