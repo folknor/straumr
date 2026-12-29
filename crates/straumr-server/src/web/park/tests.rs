@@ -133,7 +133,7 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
             poller.park(1, socket.clone(), interest, times, Box::new(drop));
             let parked = poller.take_if(1, |_| true).unwrap();
             assert_eq!((parked.times.wake, parked.times.end), (wake, end));
-            let sample = |at| at - before < later;
+            let sample = |at: SystemInstant| at.0 - before < later;
             assert_eq!(parked.times.look.is_some_and(sample), steps, "{interest:?}");
             let table = poller.table();
             assert!(table.timers.is_empty() && table.looks.is_empty());
@@ -180,7 +180,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
         );
         poller.ready(keys[0], Now::by(&*system()));
         assert_eq!(poller.parked(), 1, "{interest:?}");
-        poller.recall(1, serial);
+        poller.recall(serial.unwrap());
     }
     poller.finish();
 }
@@ -367,7 +367,10 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     }
     assert_eq!(poller.table().roused, [1]);
     let now = Instant::now();
-    assert_eq!(poller.table().due(now, None).system, Some(now));
+    assert_eq!(
+        poller.table().due(SystemInstant(now), None).system,
+        Some(SystemInstant(now))
+    );
     poller.finish();
 }
 
@@ -470,17 +473,20 @@ fn a_registration_is_claimed_only_by_whoever_means_it() {
         let task = Box::new(move |why| tx.send(why).unwrap());
         poller.park(1, socket, interest, Times::default(), task)
     };
-    let old = park(Interest::Later);
+    let old = park(Interest::Later).unwrap();
+    let duplicate =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| park(Interest::Later)));
+    assert!(duplicate.is_err());
     assert!(!poller.notify(1));
-    poller.recall(1, old + 1);
+    poller.recall(old.stale());
     assert!(is_left_alone(&poller, 1));
-    assert_eq!(poller.table().parked[&1].serial, old);
+    assert_eq!(poller.table().parked[&1].serial, old.serial);
     assert!(rx.try_recv().is_err());
-    poller.recall(1, old);
+    poller.recall(Registration { ..old });
     assert_eq!(rx.recv_timeout(patience()).unwrap(), Reason::Notified);
     let new = park(Interest::Later);
-    poller.recall(1, old);
-    assert!(poller.table().parked[&1].serial == new);
+    poller.recall(old);
+    assert!(poller.table().parked[&1].serial == new.unwrap().serial);
     poller.forget(1);
     assert!(poller.table().parked.is_empty());
     let (_peer, socket) = pair();

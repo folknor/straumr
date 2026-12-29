@@ -366,42 +366,6 @@ Pass the full execution context through the handler path and make Offload the on
 
 **Two implementations decide when readiness was in vain.** `blocking::Crowd` counts short waits against `VAIN_WAITS` (32) and suppresses room interest for PACE. `outbox::room` uses `straumr_time::Vain`, which pauses after the second consecutive fruitless immediate wait. The clocks and threshold differ in what they measure. Partial TLS progress is the stated reason for tolerance in Crowd. Make that an explicit policy of a shared tracker taking elapsed time, observed progress and the permitted streak. Keep transport-specific waiting outside. Test both thresholds, reset after progress and a full-length wait. Equalizing the numbers blindly would discard the TLS rationale.
 
-## SRV-086 - Parking relies on one registration at a time
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Park registration depends on call order.** `blocking/asks.rs::ParkCell::wait` overwrites its Option. `Exec::advance` consumes the last reason and debug-checks a missing one unless woken. `Poller::park` lists times and inserts by key before its debug-only check for a displaced registration. A second writer would discard the earlier ask or task and can leave old timer entries. I found no demonstrated double registration. Encode a single pending reason per turn or explicitly merge simultaneous interests. Use an occupied-entry check before changing the timer indexes and a generation-bearing registration guard. Extend the existing stale-event and one-timer tests with a deliberately duplicated entry and crossed wakeups. Avoid dropping a displaced payload under a lock.
-
-## SRV-087 - Keys and serials of a parked connection are plain numbers
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`park::Key` bundles a connection number and listener only at registration. The connection number, registration serial, deferred job serial and backend event key travel as u64. `recall(key, serial)` takes two interchangeable integers and `park` returns zero after running a final task synchronously. Return a registration token containing connection and generation, or a distinct already-finished outcome. Let recall consume that token. Keep key-only notification and readiness where a hint can legitimately reach a later registration. Preserve the kqueue narrowing and reserved bell value at the backend boundary.
-
-## SRV-088 - Timers of two clocks have one type
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Times` holds three optional Instants. Wake and end belong to the application clock, look to the system clock. `Now`, `Until`, the two ordered indices and `Times::after` rely on the distinction. Use separate types for system retry instants and application deadlines. Keep wake and end separate even on the same clock, since a failed dispatch can spend the former and still owe the latter. Make a single timer-index abstraction insert, remove and claim both entries under the table lock. The application clock must still be sampled outside it.
-
-## SRV-089 - What wakes a parked connection is read off its kind in many places
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Ask::Any` allows `Called` with an outstanding stop notification, although `Poller::notify` cannot find it. `blocking::Ashore::poll_wait` deliberately constructs a duplex wait with both directions false for that reason. Encode wake sources independently of socket directions. `Ask::Input`'s optional pair of flag and outbox is a session wake source. `Ask::Sent` transfers continuation ownership to the pump. Make those capabilities explicit. Preserve the post-registration observations that close the race with a call, stop, eviction or pump failure.
-
-`Interest::{input,room,watches,hears_calls}`, `Poller::{park,notify,rouse,forget}`, `Parked::watched` and `Exec::{pace,advance}` independently interpret the wait kind. `Pump::arm` selects Later for a delayed room wait. The backends already consume input and room centrally. The intended matrix today is as follows.
-
-| Wait | Socket | Notification | Future waker | May forget as output pump |
-|---|---|---|---|---|
-| Input | read | yes | no | no |
-| Room | write | no | no | yes |
-| Later | deferred | no | no | yes |
-| Called | none | no | yes | no |
-| Duplex | named directions, possibly neither | yes | yes | no |
-
-The matrix agrees today, including the surprising last row. Failed OS registration can further suppress a socket watch without suppressing signals. Define one exhaustive projection from the wait purpose to these capabilities, then apply registration status separately. Avoid negative wildcard tests for newly added purposes. Keep the stronger restrictions on the waker path, which may run under an arbitrary lock and may take a spare thread but cannot create one.
-
 ## SRV-090 - Removing a watch can fail without a word
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

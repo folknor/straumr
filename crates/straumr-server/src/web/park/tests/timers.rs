@@ -22,7 +22,7 @@ fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
         let system = if second == 10 { passed * 2 } else { passed };
         poller.run_due(Now {
             clock: start.clock + passed,
-            system: start.system + system,
+            system: SystemInstant(start.system.0 + system),
         });
         match second {
             4 => assert_eq!(rx.recv_timeout(patience()).unwrap(), 2),
@@ -62,7 +62,7 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     // The look is the usual retry by now.
     let times = left(&poller);
     assert_eq!((times.wake, times.end), (None, end));
-    assert!(times.look.unwrap() > now.system + HOUR);
+    assert!(times.look.unwrap() > SystemInstant(now.system.0 + HOUR));
     let due = poller.table().due(now.system, None);
     assert_eq!(due.clock, Deadline::at(now.clock + HOUR));
     assert_eq!(due.system, times.look);
@@ -77,7 +77,7 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     poller.plan(false);
     let times = left(&poller);
     assert_eq!((times.wake, times.end), (None, None));
-    assert!(times.look.unwrap() > now.system + HOUR);
+    assert!(times.look.unwrap() > SystemInstant(now.system.0 + HOUR));
     assert_eq!(poller.table().due(now.system, None).clock, Deadline::NEVER);
 }
 

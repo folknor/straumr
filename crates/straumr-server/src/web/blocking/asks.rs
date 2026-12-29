@@ -28,10 +28,12 @@ pub(super) enum Ask {
     },
     /// To run again when the peer has taken all there is, or will not.
     Sent(Times, Arc<Outbox>),
-    /// To run again for whatever comes first of what `interest` names, a call, a
-    /// stop or an eviction, unless it has been `told` of that.
-    Any {
-        interest: Interest,
+    /// The application has no outstanding stop notification.
+    Application(Interest),
+    /// Both calls and notifications, independently of socket interest.
+    Duplex {
+        input: bool,
+        room: bool,
         wake: Option<Instant>,
         told: bool,
         /// Something went either way since the last time it asked.
@@ -42,12 +44,7 @@ impl Ask {
     /// To run again when somebody calls, which is for the application to see to. A stop
     /// alone is no news to it, and the end that comes of it wakes everybody.
     pub fn called() -> Self {
-        Self::Any {
-            interest: Interest::Called,
-            wake: None,
-            told: true,
-            moved: false,
-        }
+        Self::Application(Interest::Called)
     }
 }
 
@@ -57,7 +54,12 @@ impl ParkCell {
     /// Nothing else on a connection may be pending, but for one that has called its own
     /// waker already.
     pub fn wait<T>(&self, ask: Ask) -> Poll<T> {
-        *self.0.lock() = Some(ask);
+        let mut slot = self.0.lock();
+        if slot.is_some() {
+            drop(slot);
+            panic!("two waits in one poll");
+        }
+        *slot = Some(ask);
         Poll::Pending
     }
     /// Pending once, while the connection waits on the poller, which then hands
@@ -69,4 +71,18 @@ impl ParkCell {
     pub fn take(&self) -> Option<Ask> {
         self.0.lock().take()
     }
+}
+
+#[test]
+fn duplicate_wait_preserves_the_original() {
+    let cell = ParkCell::default();
+    assert!(cell.wait::<()>(Ask::called()).is_pending());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || cell.wait::<()>(Ask::called())
+        ))
+        .is_err()
+    );
+    assert!(cell.take().is_some());
+    assert!(cell.take().is_none());
 }

@@ -729,13 +729,15 @@ impl Pump {
             ..Times::default()
         };
         let socket = outbox.socket.clone();
-        let serial = poller.park(
+        let Some(registration) = poller.park(
             outbox.key,
             socket,
             interest,
             times,
             Box::new(move |reason| self.run(reason == Reason::Finished)),
-        );
+        ) else {
+            return;
+        };
         // Whoever stops, fails or gives up in between has found nobody to wake.
         let (over, failed) = {
             let state = outbox.lock();
@@ -746,7 +748,7 @@ impl Pump {
         } else if failed {
             poller.hurry(outbox.key.id);
         } else if outbox.stop.deadline() != stop {
-            poller.recall(outbox.key.id, serial);
+            poller.recall(registration);
         }
     }
 

@@ -770,7 +770,7 @@ impl Exec {
         if self.crowd.waits(now) {
             return interest;
         }
-        times.look_at(Some(now + endpoint::PACE));
+        times.look_at(Some(super::park::SystemInstant(now + endpoint::PACE)));
         Interest::Duplex { input, room: false }
     }
     fn advance(mut self, last: bool) {
@@ -789,7 +789,7 @@ impl Exec {
                 ask.is_some() || self.call.made.load(Ordering::Acquire),
                 "a wait that nobody has asked for"
             );
-            if matches!(ask, Some(Ask::Any { moved: true, .. })) {
+            if matches!(ask, Some(Ask::Duplex { moved: true, .. })) {
                 self.crowd = Crowd::default();
             }
             if let Some(Ask::Sent(times, outbox)) = ask {
@@ -850,19 +850,23 @@ impl Exec {
                 end: self.end.instant(),
                 look: None,
             };
-            let (interest, told) = if let Some(Ask::Any {
-                interest,
-                wake,
-                told,
-                ..
-            }) = ask
-            {
-                times.wake = wake;
-                (interest, told)
-            } else {
-                // A fault, see above. It is not to sleep for ever over that.
-                times.look_at(self.poller.retry_at());
-                (Interest::Called, true)
+            let (interest, told) = match ask {
+                Some(Ask::Application(interest)) => (interest, true),
+                Some(Ask::Duplex {
+                    input,
+                    room,
+                    wake,
+                    told,
+                    ..
+                }) => {
+                    times.wake = wake;
+                    (Interest::Duplex { input, room }, told)
+                }
+                None => {
+                    times.look_at(self.poller.retry_at());
+                    (Interest::Called, true)
+                }
+                Some(Ask::Input { .. } | Ask::Sent(..)) => unreachable!("already parked"),
             };
             let interest = self.pace(interest, &mut times);
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
@@ -954,12 +958,7 @@ async fn attend<T>(
                 cell.wait(Ask::called())
             }
             // As there: a stop is no news to the application.
-            Some(interest) => cell.wait(Ask::Any {
-                interest,
-                wake: None,
-                told: true,
-                moved: false,
-            }),
+            Some(interest) => cell.wait(Ask::Application(interest)),
         }
     })
     .await
@@ -1190,11 +1189,10 @@ impl h2::Stay for Line<'_> {
         if end.passed(self.wire.link.now()) {
             return Poll::Ready(());
         }
-        self.wire.cell.wait(Ask::Any {
-            interest: Interest::Duplex {
-                input: self.input,
-                room: self.room,
-            },
+        self.wire.cell.wait(Ask::Duplex {
+            input: self.input,
+            room: self.room,
+
             wake: end.instant(),
             told: self.told,
             moved: std::mem::take(&mut self.moved),
@@ -1284,12 +1282,10 @@ impl h2::Stay for Ashore<'_> {
         if end.passed(self.io.now()) {
             return Poll::Ready(());
         }
-        self.cell.wait(Ask::Any {
-            // Not `Called`, or whoever tells of a stop or an eviction would not find it.
-            interest: Interest::Duplex {
-                input: false,
-                room: false,
-            },
+        self.cell.wait(Ask::Duplex {
+            input: false,
+            room: false,
+
             wake: end.instant(),
             told: self.told,
             moved: false,

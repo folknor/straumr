@@ -54,21 +54,81 @@ pub(crate) enum Interest {
         room: bool,
     },
 }
+struct Signals {
+    input: bool,
+    room: bool,
+    notification: bool,
+    calls: bool,
+    pump: bool,
+    deferred: bool,
+}
 impl Interest {
+    fn signals(self) -> Signals {
+        match self {
+            Self::Input => Signals {
+                input: true,
+                room: false,
+                notification: true,
+                calls: false,
+                pump: false,
+                deferred: false,
+            },
+            Self::Room | Self::Later => Signals {
+                input: false,
+                room: true,
+                notification: false,
+                calls: false,
+                pump: true,
+                deferred: self == Self::Later,
+            },
+            Self::Called => Signals {
+                input: false,
+                room: false,
+                notification: false,
+                calls: true,
+                pump: false,
+                deferred: false,
+            },
+            Self::Duplex { input, room } => Signals {
+                input,
+                room,
+                notification: true,
+                calls: true,
+                pump: false,
+                deferred: false,
+            },
+        }
+    }
     fn input(self) -> bool {
-        matches!(self, Self::Input | Self::Duplex { input: true, .. })
+        self.signals().input
     }
     fn room(self) -> bool {
-        matches!(
-            self,
-            Self::Room | Self::Later | Self::Duplex { room: true, .. }
-        )
+        self.signals().room
     }
     fn watches(self) -> bool {
         self.input() || self.room()
     }
     fn hears_calls(self) -> bool {
-        matches!(self, Self::Called | Self::Duplex { .. })
+        self.signals().calls
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Generation(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Debt(u64);
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Registration {
+    key: u64,
+    serial: Generation,
+}
+#[cfg(test)]
+impl Registration {
+    fn stale(&self) -> Self {
+        Self {
+            key: self.key,
+            serial: Generation(self.serial.0.wrapping_add(1)),
+        }
     }
 }
 
@@ -89,6 +149,9 @@ impl From<u64> for Key {
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SystemInstant(pub Instant);
+
 /// When a parked connection runs again by itself. The first two are of the server's clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Times {
@@ -99,7 +162,7 @@ pub(crate) struct Times {
     pub end: Option<Instant>,
     /// By the time of the system: when to look again at what that may not tell of. A clock
     /// that stands still must not keep anybody from it.
-    pub look: Option<Instant>,
+    pub look: Option<SystemInstant>,
 }
 impl Times {
     fn next(self) -> Option<Instant> {
@@ -113,7 +176,7 @@ impl Times {
         }
     }
     /// Look at `at` at the latest.
-    pub(super) fn look_at(&mut self, at: Option<Instant>) {
+    pub(super) fn look_at(&mut self, at: Option<SystemInstant>) {
         self.look = self.look.into_iter().chain(at).min();
     }
 }
@@ -122,7 +185,7 @@ impl Times {
 #[derive(Clone, Copy, Debug)]
 struct Now {
     clock: Instant,
-    system: Instant,
+    system: SystemInstant,
 }
 impl Now {
     /// Do not ask the clock with the table locked: it is the application's, and may stop
@@ -131,7 +194,7 @@ impl Now {
         Self {
             clock: straumr_time::now(clock),
             // real-time: for what the system does not tell of.
-            system: Instant::now(),
+            system: SystemInstant(Instant::now()),
         }
     }
 }
@@ -140,7 +203,7 @@ impl Now {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Until {
     clock: Deadline,
-    system: Option<Instant>,
+    system: Option<SystemInstant>,
 }
 
 /// Whose time it is. Simultaneous retries keep their order.
@@ -148,13 +211,13 @@ struct Until {
 enum Due {
     Parked(u64),
     /// The serial number of a job that found no thread.
-    Deferred(u64),
+    Deferred(Debt),
 }
 
 struct Parked {
     socket: Endpoint,
     interest: Interest,
-    serial: u64,
+    serial: Generation,
     times: Times,
     /// The system did not take the socket for watching, or was not given it. There is no
     /// word of it but by the look in its times.
@@ -186,7 +249,7 @@ struct Table {
     /// others: a session parks again for every message, always with the same one.
     timers: BTreeSet<(Instant, Due)>,
     /// The same for the system's time.
-    looks: BTreeSet<(Instant, Due)>,
+    looks: BTreeSet<(SystemInstant, Due)>,
     /// Those the watcher is to run, on somebody's word. Each is there once for
     /// a registration, which may be gone by now. All words are the same, so
     /// whoever has the mark under that key is meant.
@@ -198,7 +261,7 @@ struct Table {
     /// When the poller wakes up next, if it is waiting.
     next: Option<Until>,
     /// By serial number.
-    backlog: BTreeMap<u64, Deferred>,
+    backlog: BTreeMap<Debt, Deferred>,
     /// The same, not in there yet: the watcher says when they are tried again.
     refused: Vec<Deferred>,
     /// The watcher is to leave.
@@ -214,7 +277,7 @@ impl Table {
         self.unlist(Due::Parked(key), parked.times);
         Some(parked)
     }
-    fn undefer(&mut self, serial: u64) -> Option<Deferred> {
+    fn undefer(&mut self, serial: Debt) -> Option<Deferred> {
         let deferred = self.backlog.remove(&serial)?;
         self.unlist(Due::Deferred(serial), deferred.times);
         Some(deferred)
@@ -232,7 +295,7 @@ impl Table {
         }
     }
     /// The next moment something is due, `cap` at the latest. `system` is the time now.
-    fn due(&self, system: Instant, cap: Option<Instant>) -> Until {
+    fn due(&self, system: SystemInstant, cap: Option<SystemInstant>) -> Until {
         if self.stopping || !self.roused.is_empty() {
             return Until {
                 clock: Deadline::NEVER,
@@ -357,13 +420,15 @@ impl Poller {
     }
 
     /// When the system may have what it has just refused.
-    pub fn retry_at(&self) -> Option<Instant> {
+    pub fn retry_at(&self) -> Option<SystemInstant> {
         // real-time: it is the system's own.
-        Deadline::after(Instant::now(), self.retry).instant()
+        Deadline::after(Instant::now(), self.retry)
+            .instant()
+            .map(SystemInstant)
     }
 
     /// Wait for what `interest` says of `socket`, for one of `times` or for
-    /// a notification. This reads no clock of the application's. Returns the number of this registration.
+    /// a notification. This reads no clock of the application's. Returns a token for this registration, or None after the final run.
     /// Once the poller has [ended](Reason::Finished), the task runs right here
     /// instead. So only a thread of the server's may call this.
     pub fn park(
@@ -373,15 +438,19 @@ impl Poller {
         interest: Interest,
         mut times: Times,
         task: Task,
-    ) -> u64 {
+    ) -> Option<Registration> {
         let Key { id: key, listener } = key.into();
         let mut table = self.table();
         if table.closed {
             drop(table);
             task(Reason::Finished);
-            return 0;
+            return None;
         }
-        let later = interest == Interest::Later;
+        if table.parked.contains_key(&key) {
+            drop(table);
+            panic!("parked twice");
+        }
+        let later = interest.signals().deferred;
         let mut recovered = None;
         let refused = if later || !interest.watches() {
             None
@@ -418,10 +487,14 @@ impl Poller {
             && let Some(step) = socket.room_look()
         {
             // real-time: it samples the socket.
-            times.look_at(Deadline::after(Instant::now(), step).instant());
+            times.look_at(
+                Deadline::after(Instant::now(), step)
+                    .instant()
+                    .map(SystemInstant),
+            );
         }
         table.serial += 1;
-        let serial = table.serial;
+        let serial = Generation(table.serial);
         let parked = Parked {
             socket,
             interest,
@@ -441,12 +514,11 @@ impl Poller {
         if table.next.is_some_and(sooner) {
             self.wake_watcher();
         }
-        let old = table.parked.insert(key, parked);
+        table.parked.insert(key, parked);
         // Somebody else may run the connection to its end once the table is free.
         let report = refused.and_then(|(error, first)| first.then_some(error));
         let _open = (report.is_some() || recovered.is_some()).then(|| self.events().hold());
         drop(table);
-        debug_assert!(old.is_none(), "parked twice");
         for (kind, (mut streak, failures)) in recovered.into_iter().flatten() {
             if let Some(event) = streak.succeeded(Streak::Registration {
                 listener,
@@ -464,7 +536,7 @@ impl Poller {
             };
             self.events().emit(event);
         }
-        serial
+        Some(Registration { key, serial })
     }
 
     /// Before the task runs, which can park the socket again.
@@ -494,13 +566,11 @@ impl Poller {
     /// Run a connection now that waits for input. False if there is none: one
     /// whose peer has output to take first is not to be bothered.
     pub fn notify(&self, key: u64) -> bool {
-        self.call(key, |parked| {
-            matches!(parked.interest, Interest::Input | Interest::Duplex { .. })
-        })
+        self.call(key, |parked| parked.interest.signals().notification)
     }
 
     /// Run this very registration now, if it is still there.
-    pub fn recall(&self, key: u64, serial: u64) {
+    pub fn recall(&self, Registration { key, serial }: Registration) {
         self.call(key, |parked| parked.serial == serial);
     }
 
@@ -597,7 +667,7 @@ impl Poller {
 
     /// Drop what waits for room under this key.
     pub fn forget(&self, key: u64) {
-        let room = |parked: &Parked| matches!(parked.interest, Interest::Room | Interest::Later);
+        let room = |parked: &Parked| parked.interest.signals().pump;
         drop(self.take_if(key, room));
     }
 
@@ -666,13 +736,13 @@ impl Poller {
             // A time that has passed since is worth a try at once.
             deferred.times.look_at(self.retry_at());
             table.serial += 1;
-            let serial = table.serial;
+            let serial = Debt(table.serial);
             table.list(Due::Deferred(serial), deferred.times);
             table.backlog.insert(serial, deferred);
         }
         let cap = if failed { self.retry_at() } else { None };
         // real-time: for whoever is called for right now.
-        let next = table.due(Instant::now(), cap);
+        let next = table.due(SystemInstant(Instant::now()), cap);
         table.next = Some(next);
         Some(next)
     }
@@ -770,7 +840,7 @@ impl Poller {
         let mut left = |next: Until| {
             timer
                 .wait(next.clock)
-                .left(next.system.map(straumr_time::SystemWake::at))
+                .left(next.system.map(|at| straumr_time::SystemWake::at(at.0)))
                 .unwrap_or_default()
         };
         while let Some(next) = self.plan(false) {
@@ -867,11 +937,11 @@ impl Poller {
             let mut backlog = Vec::new();
             loop {
                 // Off the list here, so that this ends whatever is found for it.
-                let first = |list: &mut BTreeSet<(Instant, Due)>, now| {
+                fn first<T: Copy + Ord>(list: &mut BTreeSet<(T, Due)>, now: T) -> Option<Due> {
                     let entry = list.first().copied().filter(|(at, _)| *at <= now)?;
                     list.remove(&entry);
                     Some(entry.1)
-                };
+                }
                 let (due, reason) = if let Some(due) = first(&mut table.timers, now.clock) {
                     (due, Reason::Expired)
                 } else if let Some(due) = first(&mut table.looks, now.system) {

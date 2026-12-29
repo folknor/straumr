@@ -56,7 +56,7 @@ fn each_wait_accepts_only_its_signals() {
                 Times::default(),
                 Box::new(drop),
             );
-            poller.recall(1, serial.wrapping_add(1));
+            poller.recall(serial.unwrap().stale());
             assert_eq!(poller.parked(), 1);
             match signal {
                 0 => {
