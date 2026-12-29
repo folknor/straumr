@@ -1121,13 +1121,34 @@ impl fmt::Display for Error {
 }
 
 /// Where an invariant was found broken.
-#[derive(Debug)]
 pub(crate) struct InvariantSite(&'static std::panic::Location<'static>);
+
+fn source_name(path: &'static str) -> &'static str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
+#[test]
+fn invariant_site_omits_build_directories() {
+    for path in [
+        "src/file.rs",
+        "/home/person/src/file.rs",
+        r"C:\person\src\file.rs",
+        "file.rs",
+    ] {
+        assert_eq!(source_name(path), "file.rs");
+    }
+}
+
+impl fmt::Debug for InvariantSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
 
 impl InvariantSite {
     fn report(&self) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::HttpInvariant {
-            file: self.0.file(),
+            file: source_name(self.0.file()),
             line: self.0.line(),
         });
     }
@@ -1135,7 +1156,13 @@ impl InvariantSite {
 
 impl fmt::Display for InvariantSite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invariant failed at {}", self.0)
+        write!(
+            f,
+            "invariant failed at {}:{}:{}",
+            source_name(self.0.file()),
+            self.0.line(),
+            self.0.column()
+        )
     }
 }
 

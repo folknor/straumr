@@ -80,6 +80,7 @@ pub enum ServerCause {
     Tls(TlsFailure),
     Application,
     Internal,
+    Invariant,
 }
 
 /// What a server had too little of for a request.

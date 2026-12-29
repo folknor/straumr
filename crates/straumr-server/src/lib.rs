@@ -465,10 +465,30 @@ fn invalid_response() -> Response {
 }
 
 /// The transport peer of a server request.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub enum Peer {
     Tcp(std::net::SocketAddr),
     Unix,
     #[default]
     InProcess,
+}
+
+impl std::fmt::Debug for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp(_) => "Tcp(..)",
+            Self::Unix => "Unix",
+            Self::InProcess => "InProcess",
+        })
+    }
+}
+
+#[test]
+fn peer_debug_omits_addresses() {
+    for address in ["192.0.2.34:51723", "[2001:db8::ad]:51723"] {
+        let socket = address.parse().unwrap();
+        let peer = Peer::Tcp(socket);
+        assert_eq!(format!("{peer:?} {peer:#?}"), "Tcp(..) Tcp(..)");
+        assert!(matches!(peer,Peer::Tcp(actual) if actual==socket));
+    }
 }

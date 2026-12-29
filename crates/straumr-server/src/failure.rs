@@ -254,7 +254,8 @@ impl BodyError {
             }
             Self::Io(error) => FailureCause::wire(error),
             Self::Unavailable => FailureCause::Application,
-            Self::NoThread(_) | Self::Invariant => FailureCause::Internal,
+            Self::NoThread(_) => FailureCause::Internal,
+            Self::Invariant => FailureCause::Invariant,
         }
     }
 
@@ -461,6 +462,8 @@ pub enum FailureCause {
     Application,
     /// This server or its host, such as a thread that could not be started.
     Internal,
+    /// A broken invariant in the server.
+    Invariant,
 }
 impl From<PeerError> for FailureCause {
     fn from(error: PeerError) -> Self {
@@ -485,6 +488,7 @@ impl FailureCause {
             Self::Tls(failure) => ServerCause::Tls(*failure),
             Self::Application => ServerCause::Application,
             Self::Internal => ServerCause::Internal,
+            Self::Invariant => ServerCause::Invariant,
         }
     }
 

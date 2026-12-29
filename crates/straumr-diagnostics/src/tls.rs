@@ -72,6 +72,10 @@ impl TlsFailure {
     pub const fn level(self) -> Level {
         match self {
             Self::OwnSignature | Self::Internal => Level::Error,
+            Self::Limit(limit) => match limit.class() {
+                TlsFailureClass::Local => Level::Warn,
+                TlsFailureClass::Peer | TlsFailureClass::Truncated => Level::Debug,
+            },
             Self::VerifierUnavailable
             | Self::NoTime
             | Self::Entropy
@@ -90,7 +94,6 @@ impl TlsFailure {
             | Self::PeerSignature
             | Self::PeerSignatureDisallowed
             | Self::Finished
-            | Self::Limit(_)
             | Self::Truncated => Level::Debug,
         }
     }
@@ -127,7 +130,10 @@ impl TlsFailure {
     /// The number of the judgement that refused the certificate.
     pub const fn judgement(self) -> Option<u64> {
         match self {
-            Self::Certificate { judgement, .. } => judgement,
+            Self::Certificate {
+                judgement: Some(id @ 1..),
+                ..
+            } => Some(id),
             _ => None,
         }
     }
@@ -246,17 +252,18 @@ pub enum TlsCause {
 impl TlsCause {
     /// As [`TlsFailure::level`].
     pub const fn level(self) -> Level {
-        match self {
-            Self::Tls(failure) => failure.level(),
-            Self::Transport(_) | Self::Unknown => Level::Debug,
-        }
+        self.diagnostic().0
     }
 
     /// As [`TlsFailure::judgement`].
     pub const fn judgement(self) -> Option<u64> {
+        self.diagnostic().1
+    }
+
+    pub(crate) const fn diagnostic(self) -> (Level, Option<u64>) {
         match self {
-            Self::Tls(failure) => failure.judgement(),
-            Self::Transport(_) | Self::Unknown => None,
+            Self::Tls(failure) => (failure.level(), failure.judgement()),
+            Self::Transport(_) | Self::Unknown => (Level::Debug, None),
         }
     }
 }

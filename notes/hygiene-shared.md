@@ -29,22 +29,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## SHR-049 - An interrupted read of an upload source is retried by SFTP and fails an HTTP request
-
-*Paths relative to `crates/`. From reading, not reproduced.*
-
-A source of an upload that says `ErrorKind::Interrupted` is treated in two ways. In straumr-http (`Session::uploads` and
-`poll_upload` in `straumr-http/src/session.rs`) it fails the request as `ErrorKind::RequestBody`, for a `Body::reader` as
-for the items of `Body::chunks`. In straumr-sftp the asynchronous upload reads its local source again. The convention of
-`std::io::Read` is that an interrupted read can be made again, so a caller who wraps such a source in an `AsyncRead`
-loses the request. It takes a reader of the caller's that passes `Interrupted` on, which the files and sockets of Tokio
-and async-io do not do.
-
-Move: only `Body::reader` could be made to repeat. A stream of chunks must not be asked again: many have ended after
-their first error, and the body would then be cut short and pass for whole.
-
-Bench: N/A
-
 ## SHR-051 - Nobody hears that a certificate ages unless a server's Acceptor serves it
 
 *Paths relative to `crates/`.*

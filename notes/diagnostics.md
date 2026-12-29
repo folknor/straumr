@@ -27,56 +27,6 @@ place is said in the hygiene accounts.
 
 # Levels
 
-## DIAG-001 - Local limits of TLS vanish from the warnings
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Local TLS limits disappear at warning level.** D/tls.rs gives `UnreadPlaintext`, `WriteKeyRecords`, `ReadKeyRecords` and `SentKeyUpdates` class `Local`. The independent `TlsFailure::level` sends every `Limit(_)` to Debug. The TLS crate maps all four in tls/error.rs, and D/lib.rs delegates server TLS failures to that level. The guide in docs/timeouts-and-errors.md says a local failure makes the event a warning or error. Decide explicitly whether normal capacity exhaustion is an exception and record that decision in one exhaustive mapping returning both class and level. Check every limit through server, HTTP and proxy envelopes against the documented table. The replay and log tests sample other failures.
-
-## DIAG-002 - A broken invariant has another level in each subsystem
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Invariant failures change severity with subsystem.** D/lib.rs promises Error for bugs. HTTP has `HttpInvariant` at Error. Server failure.rs merges `Invariant` and `NoThread` into `Internal` at Warn. Proxy connector/search.rs passes `Invariant::EmptyPlan` to connector/report.rs, where the fallback makes it `ProxyLookupFailure::Internal` at Debug. Route reporting merges `Internal` with `Misuse`, also Debug. Separate bugs from expected host refusals and bad API use before conversion. Replace the lookup catch-all with an exhaustive conversion. Test each producer through `Event::level`, including a new ordinary error that should never be called internal.
-
-## DIAG-003 - Which event warns of a failure of the host is not settled
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Host failures also lack a common decision.** D/http.rs defaults every non-TLS-cause failure to Debug, including `Local` and `TlsSetup`. D/lib.rs does likewise for proxy local socket failures, login capacity and entropy, while standalone entropy, thread refusal and WebSocket allocation failure warn. A separate warning sometimes exists, e.g. a failed HTTP thread start. It carries different context. Define which event owns the warning for each local failure and whether a second envelope should stay quiet. Enforce with producer tests counting warnings and checking their subject. A blanket promotion of all transport errors would lose the distinction from peer failures.
-
-## DIAG-004 - Which failure explains an event is routed in three places
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Three dispatch tables know the same nested failures.** Compare D/lib.rs `level`, D/subject.rs `judgement`, D/http.rs `level` and `judgement`. For example `ProxyMarkedDown` forwards a TLS judgement but always warns, while `ProxyRouteFailed` delegates both. A mark can deserve its own warning. The drift risk is that the judgement wildcard silently handles a new failure envelope as having no judgement. Have one exhaustive decomposition give subject, handshake and nested cause, with explicit level overrides for the envelope. Check all carriers of one synthetic judgement and one internal error. The existing exhaustive `parts` is a good place to enforce this.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-There are three levels of duplicated routing.
-
-1. diagnostics/src/http.rs HttpFailure::level and judgement each select OriginTls, ProxyTls and PacTls and default every other variant. They agree. A fourth TLS carrier can compile as Debug with no judgement. Give HttpFailure one exhaustive projection to an optional TLS endpoint and cause, or a single Tls { endpoint, cause } variant.
-2. diagnostics/src/lib.rs Event::level and subject.rs Event::judgement separately descend into ServerFailed/Tls, failed HttpConnectionRetired, HttpDialFailed, HttpReplay, ProxyRouteFailed/ProxyTls and ProxyOriginTlsFailed/Failed. The latter also descends into ProxyMarkedDown/ProxyTls. That event always warns even if its cause has another level. Preserve that explicit operational override. The wildcard in judgement silently handles a new failure event as if it had no nested cause. Event::parts is already exhaustive for primary subject, client and handshake. Extend that single classification to include the underlying failure and a severity policy, with a distinct case for a direct judgement. Derive all accessors from it. A server failure about a connection can still lead to a judgement without changing its subject.
-3. diagnostics/src/tls.rs TlsCause::level and judgement each unwrap Tls and discard Transport/Unknown for this purpose. Both matches are exhaustive and agree. Project once to Option<TlsFailure>. Keep TlsFailure::class and level separate decisions. Local limits can be Debug, while some local failures are Error. tls/src/tls/error.rs and tls/src/connector/failure.rs already consume class for different outputs.
-
-The subject.rs tests for failed connections, established TLS and client ownership and lib.rs replay test cover examples. Make adding an event require an explicit subject, cause and level policy even for a case with none. Prefer domain enums with exhaustive matches or declarations generating those matches. A catch-all row defeats the point.
-
-## DIAG-005 - The level that is asked for before an event is made is a copy
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-server/src/tls/aging.rs Aging::look asks for Warn and diagnostics/src/lib.rs Event::level assigns Warn to ServerIdentityAges. tls/src/tls/pki/judgement.rs Judgement::begin asks for Debug and Event::level assigns Debug to TlsCertificateRejected, TlsCrlSkipped, TlsDetailOmitted, TlsPathRejected, TlsPeerRefused, TlsStapleSkipped and TlsSystemVerdict. They agree now. Changing only the final severity could suppress the event before it exists. Put the fixed levels and the judgement family membership in the event declarations. Provide interest queries for identity and judgement collection derived from those declarations. For a mixed family ask about every distinct relevant level, since a logger can select levels independently. Keep gather's special handling of the logger. diagnostics/tests/log.rs tests actual filters and the absence of a logger query inside gather, while producers need coverage with only their destination level enabled.
-
-## DIAG-006 - The logger is asked although an observer is installed
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**An installed observer does not short-circuit logger probing.** D/lib.rs `enabled_for` computes logging even when the observer already guarantees true. With both features, this needlessly calls external code on paths such as TLS judgement creation. Return early after the lock check. Extend the isolated logger test with a counting logger and observer. Also derive `enabled`'s list of three levels from the same declaration as `Level` so a new level cannot silently fail to enable reporting.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-diagnostics/src/lib.rs enabled_for calculates logger interest even with an installed observer, although the result must be true. Short-circuiting after nothing_locked would avoid an unnecessary call into application code. Keep the log path in emit so both sinks continue to receive events.
-
 # What an event is about
 
 ## DIAG-007 - The numbers of connections, servers, sessions and judgements can be swapped
@@ -88,19 +38,12 @@ diagnostics/src/lib.rs enabled_for calculates logger interest even with an insta
 * Give diagnostics opaque ConnectionId, ServerId, SessionId, JudgementId and SearchId over NonZeroU64, with allocation and read-only access to the number. Keep one connection namespace across clients, servers, proxy routes and WebSocket upgrades. Keep purpose on the client context. Use Option at the boundaries where identity really can be absent. For instance server/src/web/runtime.rs request_timeout can know the connection and listener without having a server. Give it a smaller connection reference. ws/src/conn.rs numbered can take an optional inherited ID. A transferred ID and a request for a fresh one should be distinguishable.
 * Give Trail a SearchContext containing the two IDs. Have tell take a SearchDetail enum without either number and attach its own context. Keep deduplication and the omission limit there. Give chain position, OCSP entry and configured CRL index separate types. In particular TlsPeerRefused currently accepts two Option<usize> from different collections. Keep both when both are known.
 
-## DIAG-008 - Four counters treat their end in four ways
+## DIAG-008 - Ownership of TLS verdicts and process identity
 
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Number allocation has four end-of-range policies in practice.** D/client.rs saturates the addition to a wrapping atomic, producing MAX twice and then 1. Server events.rs `count` wraps through zero. SFTP session.rs `next_id` and TLS pki/judgement.rs `next_number` use ordinary addition, which overflows under checked arithmetic and wraps otherwise. The number spaces are deliberately separate. The nonzero rule is shared. Use one typed allocator with separate instances and explicit exhaustion behavior, tested with a seeded counter near MAX. This is a theoretical lifetime issue. Using a local allocator in tests also avoids depending on global allocation order. Process-wide uniqueness and observer installation additionally assume one linked instance of diagnostics. A dependency check can enforce that for this workspace only.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-diagnostics/src/client.rs next_number, server/src/events.rs Counts construction via count, sftp/src/session.rs next_id and tls/src/tls/pki/judgement.rs next_number each implement counting from one. Their exhaustion semantics already differ. An atomic fetch_add wraps the stored value. The client saturating addition returns MAX twice then restarts at one. The server wraps to zero. The other two use ordinary addition, which can panic with overflow checks or yield zero without them. This is a theoretical boundary, not a likely operational incident. Use one checked allocator implementation with separate statics per namespace and an explicit exhaustion policy that never aliases live subjects. Keep wrapping statistics separate. The reaper's thread spelling is another smaller instance of duplicated identity, in diagnostics/src/process.rs REAPER and sftp/src/process.rs reaper's WorkerSpawn literal. They currently agree.
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Diagnostic numbering is ambient.** `judgement::next_number` uses one relaxed atomic for judgement and search numbers, as their event contract requires. Other counters live in `straumr-diagnostics/src/client.rs`, `straumr-server/src/events.rs` and `straumr-sftp/src/session.rs`. The TLS spelling adds one directly, while the client helper uses saturating nonzero arithmetic. The difference at exhaustion is theoretical. Use a common counter type with explicit overflow behavior and separate instances for independent namespaces. Test near exhaustion with a local counter. No need to hand an application control over event IDs. `Judgement` is Copy and "settle once" is a caller convention. Split a consuming finalization handle from the copyable correlation token and test that rechecks can emit details but only the outer handshake concludes the judgement.
+Judgement remains Copy. Split the consuming finalization handle from the correlation token and
+test that rechecks can emit details but only the outer handshake concludes the judgement.
+Process-wide uniqueness and observer installation assume one linked instance of diagnostics.
+The reaper's name is repeated in diagnostics/src/process.rs and sftp/src/process.rs.
 
 ## DIAG-009 - Events of logins and failed lookups do not name the connection
 
@@ -241,12 +184,6 @@ Use a shared inventory in the lower crate or a build check comparing both varian
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
 
 **Make the event model a dependency leaf.** diagnostics/src/lib.rs mixes the family vocabulary, severity, global installation, feature selection and log adapter. Component files define payload fragments while subject.rs must know most of the event shapes again. Move events and their classification into component modules under a small model crate with no observer, logging, threads or child processes. Use a closed internal declaration per component and an open public boundary. Keep one outer Event for transport. Group TLS failure and judgement projections together. This also gives shared protocol values a home independent of the direction of logging dependencies. Today TLS derives an I/O error kind from a diagnostics type, and server reuses diagnostics types for its own listener API. Preserve those single decisions while removing the dependency on delivery machinery for pure classification.
-
-## DIAG-027 - An event can hold a path of the build
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**A source path is still a path.** HTTP error.rs `InvariantSite::report` uses the compiler location. D/lib.rs explicitly allows it and logs the derived Debug verbatim. An absolute build path can contain a user or checkout name. B/lock.rs also prints location and a forced backtrace on debug abort. Use a crate-relative site or a stable site code for ordinary events, test Unix and Windows path forms, and check path remapping in release builds. Keep the exceptional local crash output documented separately. I found no ordinary producer passing credentials or peer text into the event stream.
 
 ## DIAG-028 - Lost tasks, refused threads and bugs look alike
 
@@ -491,22 +428,6 @@ Use a bounded structural debug view for both wrappers. Test connected named sock
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
 
 **Debug exposure differs by entry point.** Resolver, builder, Bypass and PAC sources redact values. `Target::Debug` prints the destination and port, and derived Debug on SystemSettings traverses ManualProxies, ProxySlot and Proxy to show internal addresses. Route and ProxyAddress do too. This can disclose private hostnames in application debug logs. Proxy Display deliberately renders an address. No credential value or raw script was found in the structured discovery events, and no direct production stdout or stderr writes were found. Use redacted Debug across these containers and an explicit opt-in address view. Extend the sentinel checks in `tests/config.rs` to nested settings, routes and target formatting. Keep skipped entries available only through the explicit accessor.
-
-## DIAG-061 - Events of the server print the address of the client
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Local event formatting prints client addresses.** `events.rs` formats the full `Peer` on rejected, failed, panicked, lingering and refused connections, including task panics. `lib.rs::Peer::Tcp` derives Debug over a socket address. `blocking::ConnectionInfo` derives it too. Logging a local event with Debug thus prints client IP and port. The process-wide projection already uses numeric connection identity and limits listening addresses to ports. Keep deliberate access to the local address fields and give ordinary Debug a shared redacted peer representation. Test formatting with a distinctive IPv4 and IPv6 address across variants while checking that the structured recipient still sees the original. `tls::Info` already demonstrates this distinction for server names and certificates.
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Peer addresses are present in a diagnostic surface.** The Tokio task map supplies Peer to TaskPanicked, and failures travel through Whose. `../events.rs::ListenerEvent` explicitly includes peer addresses in Debug, including rejected connections. This is documented personal data available to the application channel. The process diagnostics omit it. Prefer redacted Debug by default with peer available through explicit structured access. Test formatted listener events and corresponding observer events with a distinctive peer, path and foreign error. I found no direct production stdout/stderr writer or credential-bearing log in the scoped drivers. The direct path and request-timeout reports are marked diagnostics-only, consistent with server-event-owner. The stdin use in the blocking example is not a driver output path.
-
-## DIAG-062 - Extractors print the values that their parts hide
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Typed wrappers undo local Debug redaction.** `Params` and `RawPath` hide capture values and `Values` prints only types. `extract/path.rs::Path<T>` and `extract.rs` State, Extension, Query, Json and Form derive Debug, which delegates directly to T. Formatting a Path of String prints the decoded capture, and an Extension of String prints the attached value. This requires somebody to format the wrapper. I found no automatic listener log of these values. Omit Debug or implement a type-only view, with sentinel tests covering every feature and a lint against deriving Debug on these wrappers.
 
 ## DIAG-063 - Addresses, policies and keys of WebSocket print by different rules
 

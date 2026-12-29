@@ -621,7 +621,10 @@ impl Driver {
 /// that ends the connection.
 fn cut_off(failed: Failed, limit: UploadLimit) -> Result<BodyError, Failed> {
     // This server's own fault is nothing that the client did to its upload.
-    if failed.cause == crate::FailureCause::Internal {
+    if matches!(
+        failed.cause,
+        crate::FailureCause::Internal | crate::FailureCause::Invariant
+    ) {
         return Err(failed);
     }
     // A phase deadline can still get a final response. A system timeout may have

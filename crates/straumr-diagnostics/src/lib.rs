@@ -47,9 +47,9 @@ mod thread;
 mod tls;
 mod tls_events;
 mod ws;
-#[doc(hidden)]
-pub use client::next_connection_id;
 pub use client::{ClientConnection, ClientPurpose};
+#[doc(hidden)]
+pub use client::{allocate, next_connection_id};
 #[doc(hidden)]
 pub use gather::{carry, gather, pass_on};
 pub use http::{
@@ -182,7 +182,7 @@ pub enum Event {
         code: u32,
     },
     /// The HTTP client broke an invariant of its own, at this place in its source.
-    /// The file is as the compiler was given it, as in the message of a panic.
+    /// Only the source file name is retained, without any build directories.
     /// This is a bug in straumr. Please report it.
     HttpInvariant {
         file: &'static str,
@@ -758,173 +758,23 @@ pub enum Event {
 /// component, and an observer can select by the event itself.
 pub const LOG_TARGET: &str = "straumr";
 
-/// Severity of a diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Debug,
-    Warn,
-    Error,
-}
+macro_rules! levels {
+    ($($level:ident),+) => {
+        /// Severity of a diagnostic.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Level { $($level),+ }
 
-impl Event {
-    /// Severity used by the log adapter and available to observers.
-    /// Errors indicate bugs, panics, fatal listener failures, or a private key
-    /// or processor that gives wrong results. Warnings call for operator attention
-    /// to host resources, configuration or data loss, and one of them says that a server has
-    /// recovered from what another had warned of, so that whoever hears of the one hears of the
-    /// other. Routine activity and
-    /// peer-triggered failures stay at debug, including transport timeouts.
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub const fn level(self) -> Level {
-        match self {
-            Self::ServerFailed {
-                cause: ServerCause::Tls(failure),
-                ..
-            } => failure.level(),
-            Self::HttpConnectionRetired {
-                end: HttpConnectionEnd::Failed { failure, .. },
-                ..
+        impl Level {
+            const ALL: &'static [Self] = &[$(Self::$level),+];
+
+            #[cfg(feature = "log")]
+            const fn of_log(self) -> log::Level {
+                match self { $(Self::$level => log::Level::$level),+ }
             }
-            | Self::HttpDialFailed { cause: failure, .. }
-            | Self::HttpReplay { failure, .. } => failure.level(),
-            Self::ProxyRouteFailed {
-                cause: ProxyRouteFailure::ProxyTls(cause),
-                ..
-            }
-            | Self::ProxyOriginTlsFailed {
-                cause: ProxyOriginTlsFailure::Failed(cause),
-                ..
-            } => cause.level(),
-            // The service is not in use, or the lookup that is still under way was told
-            // of when it began to be late.
-            Self::ProxyHelperFailed {
-                query:
-                    ProxyHelperQuery::NetworkManagerSettings | ProxyHelperQuery::NetworkManagerLease,
-                code: 8,
-            }
-            | Self::ProxyPacShortage {
-                cause: ProxyPacShortage::NamePending,
-                ..
-            }
-            // This is how it shows that the peer has gone. The rest is about a process of
-            // this host.
-            | Self::SftpPipeFailed {
-                op:
-                    SftpPipeOp::ReadOutput
-                    | SftpPipeOp::WriteInput
-                    | SftpPipeOp::FlushInput
-                    | SftpPipeOp::ShutdownInput,
-                ..
-            } => Level::Debug,
-            Self::RsaFault { .. }
-            | Self::ServerAcceptFailed { .. }
-            | Self::ServerPollWaitFatal { .. }
-            | Self::HttpInvariant { .. }
-            | Self::ServerPanicked { .. }
-            | Self::ServerTaskPanicked { .. } => Level::Error,
-            Self::ProxySettingsReadFailed { .. }
-            | Self::ServerDrained {
-                survivors: 1.., ..
-            }
-            | Self::ServerEventsDropped { .. }
-            | Self::ServerIdentityAges { .. }
-            | Self::ServerRecovered { .. }
-            | Self::ServerStopping { forced: true, .. }
-            | Self::ServerFailed {
-                cause: ServerCause::Internal | ServerCause::Application,
-                ..
-            }
-            | Self::WsFailed {
-                cause: WsFailure::AllocationFailed,
-                ..
-            }
-            | Self::EntropyUnavailable
-            | Self::ProcessOutlivesKill { .. }
-            | Self::ProcessStopFailed { .. }
-            | Self::ProxyBypassEntrySkipped { .. }
-            | Self::ProxyDiscoveryUnavailable
-            | Self::ProxyHelperFailed { .. }
-            | Self::ProxyHelperMissing { .. }
-            | Self::ProxyMarkedDown { .. }
-            | Self::ProxyPacFallback
-            | Self::ProxyPacShortage { .. }
-            | Self::ProxyPacWorkerQuarantined { .. }
-            | Self::ProxyPasswordRefused
-            | Self::ServerAcceptRetry { .. }
-            | Self::ServerPathLockUnavailable { .. }
-            | Self::ServerPollRegistrationFailed { .. }
-            | Self::ServerPollWaitFailed { .. }
-            | Self::ServerSocketCleanupFailed { .. }
-            | Self::SftpCloseRefused { .. }
-            | Self::SftpHostKeyAccepted { .. }
-            | Self::SftpKeyExchangeWarned { .. }
-            | Self::SftpPipeFailed { .. }
-            | Self::SftpUploadTemporaryRetained { .. }
-            | Self::ThreadStartFailed { .. }
-            | Self::TlsBundledRootsSkipped { .. }
-            | Self::TlsInstalledRootsSkipped { .. }
-            | Self::TlsKeyLogEnabled { .. }
-            | Self::TlsKeyLogFailed { .. }
-            | Self::TlsVerifierLimitReached { .. } => Level::Warn,
-            Self::HttpAlternateAddress { .. }
-            | Self::HttpConnectionOpened { .. }
-            | Self::HttpConnectionRetired { .. }
-            | Self::HttpDecodeRejected { .. }
-            | Self::HttpDialFailureReused { .. }
-            | Self::HttpGoAway { .. }
-            | Self::HttpLookupQueued { .. }
-            | Self::HttpOriginEvicted { .. }
-            | Self::HttpRedirect { .. }
-            | Self::HttpTlsEstablished { .. }
-            | Self::ProxyAnsweredAgain { .. }
-            | Self::ProxyDiscoveryEngineMissing
-            | Self::ProxyFailedOver { .. }
-            | Self::ProxyLoginExhausted
-            | Self::ProxyPasswordBackoff { .. }
-            | Self::ProxyLookupFailed { .. }
-            | Self::ProxyOriginTlsFailed { .. }
-            | Self::ProxyForward407 { .. }
-            | Self::ProxyRouteFailed { .. }
-            | Self::ProxySettingsRead { .. }
-            | Self::ProxySilentForTarget { .. }
-            | Self::ProxyTlsEstablished { .. }
-            | Self::ProxyWpadCandidateFailed
-            | Self::RsaBlindingCacheBusy
-            | Self::ServerAccepted { .. }
-            | Self::ServerDrained { .. }
-            | Self::ServerFailed { .. }
-            | Self::ServerEvicted { .. }
-            | Self::ServerLingerLimit { .. }
-            | Self::ServerListening { .. }
-            | Self::ServerRefused { .. }
-            | Self::ServerRejected { .. }
-            | Self::ServerRequestTimeout { .. }
-            | Self::ServerStopping { .. }
-            | Self::ServerStubFailed { .. }
-            | Self::ServerStubUnmatched { .. }
-            | Self::ServerTlsEstablished { .. }
-            | Self::SftpStarted { .. }
-            | Self::SftpEnded { .. }
-            | Self::SftpProcessStopRequested { .. }
-            // The peer or the way to it was slow, and nothing is lost. A process that does not end has events
-            // of its own.
-            | Self::SftpShutdownTimedOut { .. }
-            | Self::TlsCertificateRejected { .. }
-            | Self::TlsCrlSkipped { .. }
-            | Self::TlsDetailOmitted { .. }
-            | Self::TlsPathRejected { .. }
-            | Self::TlsPeerRefused { .. }
-            | Self::TlsStapleSkipped { .. }
-            | Self::TlsSystemVerdict { .. }
-            | Self::WsCloseTimeout { .. }
-            | Self::WsFailed { .. }
-            | Self::WsRefused { .. }
-            | Self::WsPongSuppressed { .. }
-            | Self::WsRefusalWriteFailed { .. }
-            | Self::WsWriteTimeout { .. } => Level::Debug,
         }
-    }
+    };
 }
+levels!(Debug, Warn, Error);
 
 /// Reports an event without evaluating its payload in builds without diagnostics.
 #[cfg(feature = "observer")]
@@ -993,9 +843,7 @@ impl std::error::Error for SetObserverError where Self: Send + Sync + 'static {}
 /// Whether an observer is installed or the logger accepts at least one
 /// diagnostic level for the `straumr` target.
 pub fn enabled() -> bool {
-    [Level::Debug, Level::Warn, Level::Error]
-        .into_iter()
-        .any(enabled_for)
+    Level::ALL.iter().copied().any(enabled_for)
 }
 
 /// Whether somebody hears of events of this level: an observer hears of all.
@@ -1005,9 +853,9 @@ pub fn enabled() -> bool {
 pub fn enabled_for(level: Level) -> bool {
     nothing_locked();
     #[cfg(feature = "observer")]
-    let observer = OBSERVER.get().is_some();
-    #[cfg(not(feature = "observer"))]
-    let observer = false;
+    if OBSERVER.get().is_some() {
+        return true;
+    }
 
     #[cfg(feature = "log")]
     let logging = if gather::is_open() {
@@ -1021,18 +869,7 @@ pub fn enabled_for(level: Level) -> bool {
         false
     };
 
-    observer || logging
-}
-
-#[cfg(feature = "log")]
-impl Level {
-    const fn of_log(self) -> log::Level {
-        match self {
-            Self::Debug => log::Level::Debug,
-            Self::Warn => log::Level::Warn,
-            Self::Error => log::Level::Error,
-        }
-    }
+    logging
 }
 
 /// Implementation entry point for the reporting macro.

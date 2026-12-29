@@ -145,6 +145,7 @@ pub enum ProxyLookupFailure {
     PacNative,
     EmptyRoutes,
     InvalidTarget,
+    Other,
     Internal,
     Timeout {
         caller: bool,
@@ -183,9 +184,9 @@ pub enum ProxyRouteFailure {
     Unsupported,
     LoginCapacity,
     Entropy,
-    /// A handshake driven against its contract, or one of its invariants
-    /// broken.
+    /// A handshake driven against its contract.
     Misuse,
+    Internal,
 }
 
 /// Why there is no TLS with an origin over a route.

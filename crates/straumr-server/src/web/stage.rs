@@ -127,7 +127,9 @@ pub(super) async fn furnish<W: Runs>(
         let whole = Owed::of(response).is_done();
         let checked = check_empty(w, ready, &mut body.chain, whole, stage).await;
         checked.map_err(|failed| match failed.cause {
-            FailureCause::Application | FailureCause::Internal => Unsent::Refused(failed),
+            FailureCause::Application | FailureCause::Internal | FailureCause::Invariant => {
+                Unsent::Refused(failed)
+            }
             _ => Unsent::Gone(failed),
         })?;
         if let Some(checked) = stage.running.take() {

@@ -165,21 +165,35 @@ pub enum HttpFailure {
 }
 
 impl HttpFailure {
-    /// As [`TlsFailure::level`](crate::TlsFailure::level), and debug for all that is not TLS.
+    /// Local resource and setup failures warn. TLS retains its own severity.
     pub const fn level(self) -> Level {
-        match self {
-            Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => cause.level(),
-            _ => Level::Debug,
-        }
+        self.diagnostic().0
     }
 
     /// As [`TlsFailure::judgement`](crate::TlsFailure::judgement).
     pub const fn judgement(self) -> Option<u64> {
+        self.diagnostic().1
+    }
+
+    pub(crate) const fn diagnostic(self) -> (Level, Option<u64>) {
         match self {
             Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => {
-                cause.judgement()
+                cause.diagnostic()
             }
-            _ => None,
+            Self::Local(_) | Self::TlsSetup => (Level::Warn, None),
+            Self::Limit(_)
+            | Self::Proxy
+            | Self::Unreachable(_)
+            | Self::NoRoute(_)
+            | Self::Silent(_)
+            | Self::Timeout
+            | Self::PingTimeout
+            | Self::Transport(_)
+            | Self::Protocol
+            | Self::Truncated
+            | Self::Reset
+            | Self::GoAway
+            | Self::Request => (Level::Debug, None),
         }
     }
 }

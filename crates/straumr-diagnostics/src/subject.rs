@@ -1,7 +1,8 @@
 //! What an event is about, so that those about the same thing can be put together.
 use crate::{
-    ClientConnection, Event, HttpConnectionEnd, ProcessOwner, ProxyOriginTlsFailure,
-    ProxyRouteFailure, ServerCause, ServerConnection, TlsHandshake,
+    ClientConnection, Event, HttpConnectionEnd, Level, ProcessOwner, ProxyHelperQuery,
+    ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRouteFailure, ServerCause,
+    SftpPipeOp, TlsHandshake, WsFailure,
 };
 
 /// What an [`Event`] is about, by its number. Each kind counts for itself, and a number says
@@ -26,13 +27,42 @@ enum About {
     Other(EventSubject),
 }
 
+struct Parts {
+    about: Option<About>,
+    handshake: Option<TlsHandshake>,
+    level: Level,
+    judgement: Option<u64>,
+}
+
+const fn parts(about: Option<About>, (level, judgement): (Level, Option<u64>)) -> Parts {
+    Parts {
+        about,
+        handshake: None,
+        level,
+        judgement,
+    }
+}
+
+const IDENTITY: Level = Level::Warn;
+const JUDGEMENT: Level = Level::Debug;
+
 impl Event {
+    #[doc(hidden)]
+    pub fn identity_enabled() -> bool {
+        crate::enabled_for(IDENTITY)
+    }
+
+    #[doc(hidden)]
+    pub fn judgement_enabled() -> bool {
+        crate::enabled_for(JUDGEMENT)
+    }
+
     /// What this is about, if it is about one thing that has a number: the narrowest, so a
     /// connection and not its server. `None` too if that is not known, for which some fields
     /// have a zero.
     pub const fn subject(self) -> Option<EventSubject> {
         use EventSubject::{Connection, Judgement, Server, SftpSession};
-        let (about, _) = self.parts();
+        let about = self.parts().about;
         match about {
             None
             | Some(About::Other(Connection(0) | SftpSession(0) | Judgement(0) | Server(0))) => None,
@@ -48,94 +78,199 @@ impl Event {
     /// The events of a WebSocket have only a number, since theirs can be a connection of a server
     /// too. This is `None` for them, also if a client has dialled it.
     pub const fn client_connection(self) -> Option<ClientConnection> {
-        match self.parts() {
-            (Some(About::Client(connection)), _) => Some(connection),
+        match self.parts().about {
+            Some(About::Client(connection)) => Some(connection),
             _ => None,
         }
     }
 
     /// What the TLS handshake settled that this tells of, whoever ran it.
     pub const fn handshake(self) -> Option<TlsHandshake> {
-        let (_, handshake) = self.parts();
-        handshake
+        self.parts().handshake
     }
 
-    /// The subject, also with a zero for its number, and the handshake. Both are in the one match that
-    /// has to name every event, so that a new one with a handshake is not forgotten.
+    /// Severity used by the log adapter and available to observers.
+    /// Errors indicate bugs, panics, fatal listener failures, or a private key
+    /// or processor that gives wrong results. Warnings call for operator attention
+    /// to host resources, configuration or data loss, and one of them says that a server has
+    /// recovered from what another had warned of, so that whoever hears of the one hears of the
+    /// other. Routine activity and
+    /// peer-triggered failures stay at debug, including transport timeouts.
+    pub const fn level(self) -> Level {
+        self.parts().level
+    }
+
+    /// The certificate judgement reported directly or through a connection failure.
+    pub const fn judgement(self) -> Option<u64> {
+        self.parts().judgement
+    }
+
     #[deny(clippy::wildcard_enum_match_arm)]
-    const fn parts(self) -> (Option<About>, Option<TlsHandshake>) {
+    const fn parts(self) -> Parts {
         use About::{Client, Other};
         use EventSubject::{Connection, Judgement, Server, SftpSession};
-        let subject = match self {
-            // Each with all of its fields, and no other event has a handshake.
+        use Level::{Debug, Error, Warn};
+        match self {
             Self::HttpTlsEstablished {
                 connection,
                 handshake,
-            } => return (Some(Client(connection)), Some(handshake)),
-            Self::ProxyTlsEstablished { route, handshake } => {
-                return (Some(Client(route.connection)), Some(handshake));
             }
+            | Self::ProxyTlsEstablished {
+                route: crate::ProxyRoute { connection, .. },
+                handshake,
+            } => Parts {
+                handshake: Some(handshake),
+                ..parts(Some(Client(connection)), (Debug, None))
+            },
             Self::ServerTlsEstablished {
                 connection,
                 handshake,
-            } => return (Some(Other(Connection(connection.id))), Some(handshake)),
+            } => Parts {
+                handshake: Some(handshake),
+                ..parts(Some(Other(Connection(connection.id))), (Debug, None))
+            },
+            Self::HttpConnectionRetired {
+                connection,
+                end: HttpConnectionEnd::Failed { failure, .. },
+                ..
+            }
+            | Self::HttpDialFailed {
+                connection,
+                cause: failure,
+                ..
+            }
+            | Self::HttpReplay {
+                connection,
+                failure,
+                ..
+            } => parts(Some(Client(connection)), failure.diagnostic()),
+            Self::ServerFailed {
+                connection, cause, ..
+            } => parts(
+                Some(Other(Connection(connection.id))),
+                match cause {
+                    ServerCause::Tls(failure) => (failure.level(), failure.judgement()),
+                    ServerCause::Invariant => (Error, None),
+                    ServerCause::Internal | ServerCause::Application => (Warn, None),
+                    ServerCause::Timeout
+                    | ServerCause::Malformed
+                    | ServerCause::Http2
+                    | ServerCause::Content
+                    | ServerCause::Limit
+                    | ServerCause::Cancelled
+                    | ServerCause::Transport => (Debug, None),
+                },
+            ),
+            Self::ProxyRouteFailed { route, cause } => {
+                parts(Some(Client(route.connection)), cause.diagnostic())
+            }
+            Self::ProxyMarkedDown { route, cause, .. } => {
+                parts(Some(Client(route.connection)), (Warn, cause.diagnostic().1))
+            }
+            Self::ProxyOriginTlsFailed { route, cause, .. } => parts(
+                Some(Client(route.connection)),
+                match cause {
+                    ProxyOriginTlsFailure::Failed(cause) => cause.diagnostic(),
+                    ProxyOriginTlsFailure::Timeout => (Debug, None),
+                },
+            ),
+            Self::ProxyLookupFailed {
+                cause: ProxyLookupFailure::Internal,
+            } => parts(None, (Error, None)),
+            Self::ServerDrained {
+                server,
+                survivors: 1..,
+            }
+            | Self::ServerStopping {
+                server,
+                forced: true,
+                ..
+            } => parts(Some(Other(Server(server))), (Warn, None)),
+            Self::WsFailed {
+                connection,
+                cause: WsFailure::AllocationFailed,
+                ..
+            } => parts(Some(Other(Connection(connection))), (Warn, None)),
+            Self::ProxyHelperFailed {
+                query:
+                    ProxyHelperQuery::NetworkManagerSettings | ProxyHelperQuery::NetworkManagerLease,
+                code: 8,
+            }
+            | Self::ProxyPacShortage {
+                cause: ProxyPacShortage::NamePending,
+                ..
+            } => parts(None, (Debug, None)),
+            Self::SftpPipeFailed {
+                session,
+                op:
+                    SftpPipeOp::ReadOutput
+                    | SftpPipeOp::WriteInput
+                    | SftpPipeOp::FlushInput
+                    | SftpPipeOp::ShutdownInput,
+                ..
+            } => parts(Some(Other(SftpSession(session))), (Debug, None)),
             Self::HttpAlternateAddress { connection }
             | Self::HttpConnectionOpened { connection, .. }
-            | Self::HttpConnectionRetired { connection, .. }
+            | Self::HttpConnectionRetired {
+                connection,
+                end: HttpConnectionEnd::Retired(_),
+                ..
+            }
             | Self::HttpDecodeRejected { connection, .. }
-            | Self::HttpDialFailed { connection, .. }
             | Self::HttpDialFailureReused { connection }
             | Self::HttpGoAway { connection, .. }
             | Self::HttpLookupQueued { connection }
-            | Self::HttpRedirect { connection, .. }
-            | Self::HttpReplay { connection, .. } => return (Some(Client(connection)), None),
+            | Self::HttpRedirect { connection, .. } => {
+                parts(Some(Client(connection)), (Debug, None))
+            }
             Self::ServerRequestTimeout { id: connection, .. }
             | Self::WsCloseTimeout { connection }
             | Self::WsFailed { connection, .. }
             | Self::WsPongSuppressed { connection }
             | Self::WsRefusalWriteFailed { connection, .. }
             | Self::WsRefused { connection, .. }
-            | Self::WsWriteTimeout { connection } => Connection(connection),
+            | Self::WsWriteTimeout { connection } => {
+                parts(Some(Other(Connection(connection))), (Debug, None))
+            }
             Self::ProxyAnsweredAgain { route }
             | Self::ProxyFailedOver { route, .. }
             | Self::ProxyForward407 { route, .. }
-            | Self::ProxyMarkedDown { route, .. }
-            | Self::ProxyOriginTlsFailed { route, .. }
-            | Self::ProxyRouteFailed { route, .. }
             | Self::ProxySilentForTarget { route, .. } => {
-                return (Some(Client(route.connection)), None);
+                parts(Some(Client(route.connection)), (Debug, None))
             }
             Self::ServerAccepted { connection }
             | Self::ServerEvicted { connection }
-            | Self::ServerFailed { connection, .. }
             | Self::ServerLingerLimit { connection }
-            | Self::ServerPanicked { connection, .. }
-            | Self::ServerPollRegistrationFailed { connection, .. }
             | Self::ServerRefused { connection, .. }
             | Self::ServerRejected { connection, .. }
             | Self::ServerStubFailed { connection, .. }
-            | Self::ServerStubUnmatched { connection }
-            | Self::ServerTaskPanicked { connection } => {
-                let ServerConnection { id, .. } = connection;
-                Connection(id)
+            | Self::ServerStubUnmatched { connection } => {
+                parts(Some(Other(Connection(connection.id))), (Debug, None))
             }
-            Self::ServerAcceptFailed { server, .. }
-            | Self::ServerAcceptRetry { server, .. }
-            | Self::ServerDrained { server, .. }
+            Self::ServerPanicked { connection, .. } | Self::ServerTaskPanicked { connection } => {
+                parts(Some(Other(Connection(connection.id))), (Error, None))
+            }
+            Self::ServerPollRegistrationFailed { connection, .. } => {
+                parts(Some(Other(Connection(connection.id))), (Warn, None))
+            }
+            Self::ServerAcceptFailed { server, .. } | Self::ServerPollWaitFatal { server, .. } => {
+                parts(Some(Other(Server(server))), (Error, None))
+            }
+            Self::ServerAcceptRetry { server, .. }
             | Self::ServerEventsDropped { server, .. }
-            | Self::ServerListening { server, .. }
             | Self::ServerPollWaitFailed { server, .. }
-            | Self::ServerPollWaitFatal { server, .. }
-            | Self::ServerRecovered { server, .. }
-            | Self::ServerStopping { server, .. } => Server(server),
+            | Self::ServerRecovered { server, .. } => {
+                parts(Some(Other(Server(server))), (Warn, None))
+            }
+            Self::ServerDrained { server, .. }
+            | Self::ServerListening { server, .. }
+            | Self::ServerStopping { server, .. } => {
+                parts(Some(Other(Server(server))), (Debug, None))
+            }
             Self::SftpCloseRefused { session }
             | Self::SftpHostKeyAccepted { session }
             | Self::SftpKeyExchangeWarned { session }
-            | Self::SftpStarted { session }
-            | Self::SftpEnded { session, .. }
-            | Self::SftpProcessStopRequested { session, .. }
             | Self::SftpPipeFailed { session, .. }
-            | Self::SftpShutdownTimedOut { session, .. }
             | Self::SftpUploadTemporaryRetained { session, .. }
             | Self::ProcessOutlivesKill {
                 owner: ProcessOwner::SftpSession(session),
@@ -144,14 +279,30 @@ impl Event {
             | Self::ProcessStopFailed {
                 owner: ProcessOwner::SftpSession(session),
                 ..
-            } => SftpSession(session),
+            } => parts(Some(Other(SftpSession(session))), (Warn, None)),
+            Self::SftpStarted { session }
+            | Self::SftpEnded { session, .. }
+            | Self::SftpProcessStopRequested { session, .. }
+            | Self::SftpShutdownTimedOut { session, .. } => {
+                parts(Some(Other(SftpSession(session))), (Debug, None))
+            }
             Self::TlsCertificateRejected { judgement, .. }
             | Self::TlsCrlSkipped { judgement, .. }
             | Self::TlsDetailOmitted { judgement, .. }
             | Self::TlsPathRejected { judgement, .. }
             | Self::TlsPeerRefused { judgement, .. }
             | Self::TlsStapleSkipped { judgement, .. }
-            | Self::TlsSystemVerdict { judgement, .. } => Judgement(judgement),
+            | Self::TlsSystemVerdict { judgement, .. } => parts(
+                Some(Other(Judgement(judgement))),
+                (
+                    JUDGEMENT,
+                    if judgement == 0 {
+                        None
+                    } else {
+                        Some(judgement)
+                    },
+                ),
+            ),
             Self::ProcessOutlivesKill {
                 owner: ProcessOwner::ProxyHelper,
                 ..
@@ -161,26 +312,15 @@ impl Event {
                 ..
             }
             | Self::EntropyUnavailable
-            | Self::HttpInvariant { .. }
-            | Self::HttpOriginEvicted { .. }
             | Self::ProxyBypassEntrySkipped { .. }
-            | Self::ProxyDiscoveryEngineMissing
             | Self::ProxyDiscoveryUnavailable
             | Self::ProxyHelperFailed { .. }
             | Self::ProxyHelperMissing { .. }
-            | Self::ProxyLoginExhausted
-            | Self::ProxyLookupFailed { .. }
             | Self::ProxyPacFallback
             | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined { .. }
-            | Self::ProxyPasswordBackoff { .. }
             | Self::ProxyPasswordRefused
-            | Self::ProxySettingsRead { .. }
             | Self::ProxySettingsReadFailed { .. }
-            | Self::ProxyWpadCandidateFailed
-            | Self::RsaBlindingCacheBusy
-            | Self::RsaFault { .. }
-            | Self::ServerIdentityAges { .. }
             | Self::ServerPathLockUnavailable { .. }
             | Self::ServerSocketCleanupFailed { .. }
             | Self::ThreadStartFailed { .. }
@@ -188,41 +328,40 @@ impl Event {
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }
             | Self::TlsKeyLogFailed { .. }
-            | Self::TlsVerifierLimitReached { .. } => return (None, None),
-        };
-        (Some(Other(subject)), None)
+            | Self::TlsVerifierLimitReached { .. } => parts(None, (Warn, None)),
+            Self::HttpInvariant { .. } | Self::RsaFault { .. } => parts(None, (Error, None)),
+            Self::HttpOriginEvicted { .. }
+            | Self::ProxyDiscoveryEngineMissing
+            | Self::ProxyLoginExhausted
+            | Self::ProxyLookupFailed { .. }
+            | Self::ProxyPasswordBackoff { .. }
+            | Self::ProxySettingsRead { .. }
+            | Self::ProxyWpadCandidateFailed
+            | Self::RsaBlindingCacheBusy => parts(None, (Debug, None)),
+            Self::ServerIdentityAges { .. } => parts(None, (IDENTITY, None)),
+        }
     }
+}
 
-    /// The judgement of a certificate that this is a detail or the end of, or that made the
-    /// connection fail which this is about. It leads from the one to the other.
-    pub const fn judgement(self) -> Option<u64> {
+impl ProxyRouteFailure {
+    const fn diagnostic(self) -> (Level, Option<u64>) {
         match self {
-            Self::ServerFailed {
-                cause: ServerCause::Tls(failure),
-                ..
-            } => failure.judgement(),
-            Self::HttpConnectionRetired {
-                end: HttpConnectionEnd::Failed { failure, .. },
-                ..
-            }
-            | Self::HttpDialFailed { cause: failure, .. }
-            | Self::HttpReplay { failure, .. } => failure.judgement(),
-            Self::ProxyRouteFailed {
-                cause: ProxyRouteFailure::ProxyTls(cause),
-                ..
-            }
-            | Self::ProxyMarkedDown {
-                cause: ProxyRouteFailure::ProxyTls(cause),
-                ..
-            }
-            | Self::ProxyOriginTlsFailed {
-                cause: ProxyOriginTlsFailure::Failed(cause),
-                ..
-            } => cause.judgement(),
-            _ => match self.subject() {
-                Some(EventSubject::Judgement(judgement)) => Some(judgement),
-                _ => None,
-            },
+            Self::ProxyTls(cause) => cause.diagnostic(),
+            Self::Internal => (Level::Error, None),
+            Self::LocalSocket(_) | Self::LoginCapacity | Self::Entropy => (Level::Warn, None),
+            Self::OriginUnreachable(_)
+            | Self::ProxyUnreachable(_)
+            | Self::NoRoute(_)
+            | Self::Io(_)
+            | Self::Timeout
+            | Self::Authentication
+            | Self::HttpRefusal(_)
+            | Self::SocksRefusal { .. }
+            | Self::Closed
+            | Self::Protocol
+            | Self::Invalid
+            | Self::Unsupported
+            | Self::Misuse => (Level::Debug, None),
         }
     }
 }
@@ -232,8 +371,8 @@ mod tests {
     use super::*;
     use crate::{
         CertificateRejection, ClientPurpose, HttpCoding, HttpDecodeRejection, HttpFailure,
-        HttpProtocol, HttpRetirement, Level, ProxyRoute, ProxyScheme, TlsCause, TlsFailure,
-        TlsRole,
+        HttpProtocol, HttpRetirement, Level, ProxyRoute, ProxyScheme, ServerConnection, TlsCause,
+        TlsFailure, TlsRole,
     };
 
     fn client(id: u64) -> ClientConnection {
@@ -285,6 +424,101 @@ mod tests {
         };
         assert_eq!(refused.subject(), Some(EventSubject::Judgement(7)));
         assert_eq!(refused.judgement(), judgement);
+    }
+
+    #[test]
+    fn failure_severity_and_judgement_follow_the_cause() {
+        use crate::TlsFailureLimit::*;
+        let server = |cause| Event::ServerFailed {
+            connection: ServerConnection {
+                server: 1,
+                id: 2,
+                listener: 0,
+            },
+            cause,
+            phase: crate::ServerPhase::Handshake,
+            kind: std::io::ErrorKind::Other,
+        };
+        let proxy = |cause| Event::ProxyRouteFailed {
+            route: route(2),
+            cause,
+        };
+        let http = |cause| Event::HttpDialFailed {
+            connection: client(2),
+            stage: None,
+            cause,
+        };
+        assert_eq!(server(ServerCause::Invariant).level(), Level::Error);
+        assert_eq!(server(ServerCause::Internal).level(), Level::Warn);
+        assert_eq!(proxy(ProxyRouteFailure::Internal).level(), Level::Error);
+        assert_eq!(proxy(ProxyRouteFailure::Misuse).level(), Level::Debug);
+        assert_eq!(
+            Event::ProxyLookupFailed {
+                cause: ProxyLookupFailure::Internal
+            }
+            .level(),
+            Level::Error
+        );
+        for cause in [
+            ProxyRouteFailure::LocalSocket(std::io::ErrorKind::Other),
+            ProxyRouteFailure::Entropy,
+            ProxyRouteFailure::LoginCapacity,
+        ] {
+            assert_eq!(proxy(cause).level(), Level::Warn);
+        }
+        for cause in [HttpFailure::Local(None), HttpFailure::TlsSetup] {
+            assert_eq!(http(cause).level(), Level::Warn);
+        }
+        let check = |failure: TlsFailure, level, judgement| {
+            let tls = TlsCause::Tls(failure);
+            for event in [
+                server(ServerCause::Tls(failure)),
+                proxy(ProxyRouteFailure::ProxyTls(tls)),
+                http(HttpFailure::OriginTls(tls)),
+                http(HttpFailure::ProxyTls(tls)),
+                http(HttpFailure::PacTls(tls)),
+                Event::ProxyOriginTlsFailed {
+                    route: route(2),
+                    cause: ProxyOriginTlsFailure::Failed(tls),
+                },
+            ] {
+                assert_eq!((event.level(), event.judgement()), (level, judgement));
+                assert_eq!(event.subject(), Some(EventSubject::Connection(2)));
+            }
+        };
+        for limit in [
+            UnreadPlaintext,
+            WriteKeyRecords,
+            ReadKeyRecords,
+            SentKeyUpdates,
+        ] {
+            check(TlsFailure::Limit(limit), Level::Warn, None);
+        }
+        for limit in [
+            ClientHello,
+            VersionSelection,
+            Extensions,
+            CertificateMessage,
+            HandshakeMessage,
+            RetryCookie,
+            EarlyDataSkip,
+            EarlyDataSkipAfterRetry,
+            QuietMessages,
+            EmptyApplicationRecords,
+            ConsecutiveKeyUpdates,
+            QuietBytes,
+        ] {
+            check(TlsFailure::Limit(limit), Level::Debug, None);
+        }
+        check(TlsFailure::Internal, Level::Error, None);
+        check(
+            TlsFailure::Certificate {
+                judgement: Some(4),
+                cause: CertificateRejection::Expired,
+            },
+            Level::Debug,
+            Some(4),
+        );
     }
 
     #[test]

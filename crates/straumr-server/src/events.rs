@@ -508,7 +508,7 @@ impl Counts {
     pub fn of_server() -> Self {
         static LAST: AtomicU64 = AtomicU64::new(0);
         Self {
-            server: count(&LAST),
+            server: straumr_diagnostics::allocate(&LAST).get(),
             ..Self::default()
         }
     }

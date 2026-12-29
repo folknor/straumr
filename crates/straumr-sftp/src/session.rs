@@ -11,7 +11,7 @@ pub use crate::limits::MAX_OUTSTANDING;
 use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
 use crate::model::{Attrs, Handle, Limits, StatVfs};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use crate::error::{Capability, Error, Limit, Op, Result, Violation};
 use crate::proto::{
@@ -319,7 +319,7 @@ impl Default for Session {
 /// The number for one more session. The first is one, and zero is none.
 pub(crate) fn next_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    LAST.fetch_add(1, Ordering::Relaxed) + 1
+    straumr_diagnostics::allocate(&LAST).get()
 }
 
 /// Only a failed receive can supply the session error of a transport.

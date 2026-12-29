@@ -40,7 +40,7 @@ use std::{any::type_name, fmt, io};
 /// assert_eq!(reply.response().body_bytes(), Some(&b"7 of a b"[..]));
 /// assert_eq!(get("/tables/a/-7").response().status(), 400);
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Path<T>(pub T);
 impl<S: Sync, T: DeserializeOwned> FromRequestParts<S> for Path<T> {
     type Rejection = PathError;

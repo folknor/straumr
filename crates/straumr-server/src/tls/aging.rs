@@ -2,7 +2,7 @@
 //! an operator hears of it here.
 use std::sync::atomic::{AtomicU8, Ordering};
 use straumr_base::panics::contain;
-use straumr_diagnostics::{Event, Level, ServerIdentityStage as Stage, enabled_for, report};
+use straumr_diagnostics::{Event, ServerIdentityStage as Stage, report};
 use straumr_time::WallClock;
 use straumr_tls::x509::{Certificate, Validity};
 
@@ -30,7 +30,7 @@ impl Aging {
     /// Tell what is new. The clock is the application's, and is asked only for this here. So
     /// it is not asked if nobody would hear, and its panic is no failure of whoever serves.
     pub fn look(&self, clock: &dyn WallClock) {
-        if !enabled_for(Level::Warn) {
+        if !Event::identity_enabled() {
             return;
         }
         let mut now = None;

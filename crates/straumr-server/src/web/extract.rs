@@ -132,6 +132,39 @@ use futures_lite::future::block_on;
 use std::{any::Any, convert::Infallible, sync::Arc};
 
 mod path;
+
+// Extracted data and application state may both contain credentials.
+macro_rules! opaque_extractors {
+    ($($(#[$attr:meta])* $name:ident),+) => {
+        $($(#[$attr])*
+        impl<T> std::fmt::Debug for $name<T> {
+            fn fmt(&self,f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name),"(..)"))
+            }
+        })+
+
+        #[test]
+        fn extractor_debug_omits_values() {
+            $($(#[$attr])*
+            {
+                let value = $name("private-marker");
+                assert!(!format!("{value:?} {value:#?}").contains("private-marker"));
+            })+
+        }
+    }
+}
+
+opaque_extractors!(
+    State,
+    Extension,
+    Path,
+    #[cfg(feature = "form")]
+    Query,
+    #[cfg(feature = "form")]
+    Form,
+    #[cfg(feature = "json")]
+    Json
+);
 pub use path::{Path, PathError, TypeName};
 
 /// A request without its body, from [`Request::parts`].
@@ -379,7 +412,7 @@ impl<S: Sync, T: FromRequest<S>> FromRequest<S> for Result<T, T::Rejection> {
 }
 
 /// A clone of the state that was given to [`typed`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct State<S>(pub S);
 impl<S: Clone + Send + Sync> FromRequestParts<S> for State<S> {
     type Rejection = Infallible;
@@ -390,7 +423,7 @@ impl<S: Clone + Send + Sync> FromRequestParts<S> for State<S> {
 
 /// A clone of the value of this type that a layer has attached to
 /// [`Request::values`]. A missing one is a [`NoValue`], a 500.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Extension<T>(pub T);
 impl<S: Sync, T: Any + Clone + Send> FromRequestParts<S> for Extension<T> {
     type Rejection = NoValue;
@@ -401,7 +434,7 @@ impl<S: Sync, T: Any + Clone + Send> FromRequestParts<S> for Extension<T> {
 
 /// The query as a `T`, see [`Request::query`].
 #[cfg(feature = "form")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Query<T>(pub T);
 #[cfg(feature = "form")]
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequestParts<S> for Query<T> {
@@ -448,12 +481,12 @@ impl<S: Sync> FromRequest<S> for Body {
 /// As a reply it is a 200 with this content. [`Reply::json`] has any other status. If the
 /// value cannot be written that becomes a 500, with the reason in [`Reply::error`].
 #[cfg(feature = "json")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Json<T>(pub T);
 /// The body as a form in the encoding of a query, see [`Request::form`], up to the limit of
 /// the route.
 #[cfg(feature = "form")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Form<T>(pub T);
 /// The limit of the route holds for every body, whoever reads it.
 #[cfg(any(feature = "json", feature = "form"))]

@@ -1081,7 +1081,10 @@ impl Upload {
                                 self.pump.waited(start, cfg.transport.clocks.now());
                             }
                             Waited::Received(Err(e)) => {
-                                if e.cause == FailureCause::Internal {
+                                if matches!(
+                                    e.cause,
+                                    FailureCause::Internal | FailureCause::Invariant
+                                ) {
                                     return Err(self.astray(e.at(Phase::Body)));
                                 }
                                 if !crate::exchange::phase_timeout(&e.error) {

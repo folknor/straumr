@@ -44,8 +44,26 @@ pub fn next_connection_id() -> u64 {
 }
 
 fn next_number() -> NonZeroU64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::AtomicU64;
     static GIVEN: AtomicU64 = AtomicU64::new(0);
-    // Not even one for each nanosecond would come to the end of them in centuries.
-    NonZeroU64::MIN.saturating_add(GIVEN.fetch_add(1, Relaxed))
+    allocate(&GIVEN)
+}
+
+/// Allocate within one namespace. Exhaustion is permanent, even if a panic is caught.
+#[doc(hidden)]
+pub fn allocate(last: &std::sync::atomic::AtomicU64) -> NonZeroU64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let previous = last
+        .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+        .expect("diagnostic identifiers exhausted");
+    NonZeroU64::new(previous + 1).expect("checked increment")
+}
+
+#[test]
+fn exhausted_numbers_never_restart() {
+    let last = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+    assert_eq!(allocate(&last).get(), u64::MAX);
+    for _ in 0..2 {
+        assert!(std::panic::catch_unwind(|| allocate(&last)).is_err());
+    }
 }

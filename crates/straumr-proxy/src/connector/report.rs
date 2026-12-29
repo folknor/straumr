@@ -33,7 +33,29 @@ pub(super) fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>)
             Error::Script(_) => Cause::PacEvaluation,
             Error::Invalid(crate::InvalidInput::EmptyRouteList) => Cause::EmptyRoutes,
             Error::Invalid(_) => Cause::InvalidTarget,
-            _ => Cause::Internal,
+            Error::Internal(_) => Cause::Internal,
+            Error::InvalidConnect(_)
+            | Error::InvalidLimit(_)
+            | Error::Unsupported(_)
+            | Error::Dial { .. }
+            | Error::Io(_)
+            | Error::NotReady(_)
+            | Error::ProxyTlsSetup(_)
+            | Error::ProxyTls { .. }
+            | Error::OriginTlsSetup(_)
+            | Error::OriginTls(_)
+            | Error::AuthenticationRequired
+            | Error::Entropy(_)
+            | Error::AuthenticationRejected { .. }
+            | Error::LoginDenied(_)
+            | Error::LoginProvider(_)
+            | Error::DigestCountExhausted
+            | Error::LoginCapacity
+            | Error::Refused { .. }
+            | Error::Socks(_)
+            | Error::Closed
+            | Error::Protocol(_)
+            | Error::Misuse(_) => Cause::Other,
         }
     });
     ConnectError::new(error, None, Arc::new(earlier.unwrap_or_default()))
@@ -93,7 +115,8 @@ pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyR
         Error::Unsupported(_) => Cause::Unsupported,
         Error::LoginCapacity => Cause::LoginCapacity,
         Error::Entropy(_) => Cause::Entropy,
-        Error::Misuse(_) | Error::Internal(_) => Cause::Misuse,
+        Error::Misuse(_) => Cause::Misuse,
+        Error::Internal(_) => Cause::Internal,
         // Discovery precedes the first attempt. Only the HTTP connector sets
         // up origin TLS, after the connector has selected its route.
         Error::OriginTls(_)

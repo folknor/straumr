@@ -7,13 +7,13 @@
 use crate::tls::Error;
 use crate::x509::limits::DETAILS;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use straumr_diagnostics::{Event, Level, TlsRole, enabled_for, report};
+use core::sync::atomic::AtomicU64;
+use straumr_diagnostics::{Event, TlsRole, report};
 
 /// The numbers of judgements and searches, from 1 on.
 fn next_number() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    LAST.fetch_add(1, Ordering::Relaxed) + 1
+    straumr_diagnostics::allocate(&LAST).get()
 }
 
 /// One judgement of a peer, by the number in all the events about it. There is none if nobody
@@ -23,7 +23,7 @@ pub(crate) struct Judgement(Option<u64>);
 
 impl Judgement {
     pub(crate) fn begin() -> Self {
-        Self(enabled_for(Level::Debug).then(next_number))
+        Self(Event::judgement_enabled().then(next_number))
     }
 
     /// The result of a check, with this number on its refusal.
