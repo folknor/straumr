@@ -442,10 +442,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     } else {
         Driver::Blocking
     };
-    let seconds = args.u64("seconds")?;
-    if seconds == 0 {
-        return Err("--seconds must be positive".to_owned());
-    }
+    let seconds = args.bounded("seconds", 1, 600)?;
     let mut words = Vec::new();
     for name in SHARED.into_iter().chain(["extra"]) {
         if let Some(value) = args.raw(name) {

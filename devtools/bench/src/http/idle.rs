@@ -50,7 +50,7 @@ const PUMP: &str = "straumr-http-";
 const TOTAL: Duration = Duration::from_secs(1);
 
 /// How far beyond the observation every other deadline lies.
-const BEYOND: Duration = Duration::from_secs(24 * 3600);
+const BEYOND: Duration = crate::common::DISTANT;
 
 /// The setup requests' own budget, in place of the short total.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -75,10 +75,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             "--connections {connections}: 1 to {MAX_CONNECTIONS}"
         ));
     }
-    let seconds = args.u64("seconds")?;
-    if seconds == 0 {
-        return Err("--seconds must be positive".to_owned());
-    }
+    let seconds = args.bounded("seconds", 1, 600)?;
     let deadline = args.choice("deadline", &["no", "yes"])? == "yes";
     let observation = Duration::from_secs(seconds);
     // The held request takes one of the opened connections.
@@ -136,7 +133,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     // falling count as evidence of retirement, even on a direct invocation.
     let live = threads_with_prefix(PUMP)?;
     if live != opened {
-        return Err(format!("expected {opened} live {PUMP} threads, found {live}"));
+        return Err(format!(
+            "expected {opened} live {PUMP} threads, found {live}"
+        ));
     }
     let timers_before = timers.snapshot();
 

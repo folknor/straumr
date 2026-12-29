@@ -11,7 +11,6 @@
 
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::thread;
-use std::time::Duration;
 
 use straumr_sftp::proto::kinds;
 use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, Sftp};
@@ -35,7 +34,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .spawn(move || serve(server_read, server_write, bytes))
         .map_err(|e| format!("server thread: {e}"))?;
     // Well past any window, so no limit ends the run.
-    let long = SessionTimeout::new(Duration::from_secs(86_400)).map_err(|e| e.to_string())?;
+    let long = SessionTimeout::new(crate::common::DISTANT).map_err(|e| e.to_string())?;
     let options = SessionOptions {
         connect_timeout: long,
         idle_timeout: long,

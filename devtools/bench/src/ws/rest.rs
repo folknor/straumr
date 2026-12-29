@@ -152,10 +152,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let quiet = Quiet::parse(args)?;
     let read_timeout = args.u64("read-timeout")?;
     let ping_interval = args.u64("ping-interval")?;
-    let seconds = args.u64("seconds")?;
-    if !(2..=600).contains(&seconds) {
-        return Err(format!("--seconds {seconds}: 2 to 600"));
-    }
+    let seconds = args.bounded("seconds", 2, 600)?;
 
     let mut phases = Phases::start(markers);
     let mut peer = Peer::start("ws-blocking-peer", &quiet.args())?;

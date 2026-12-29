@@ -76,7 +76,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 }
 
 /// Longer than any run.
-const LONG: Duration = Duration::from_secs(24 * 3600);
+const LONG: Duration = crate::common::DISTANT;
 
 /// How long the instrument waits for its peer.
 fn reply_limit() -> Duration {

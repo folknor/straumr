@@ -15,6 +15,7 @@ pub enum Usage {
     Missing,
     Text,
     Number,
+    Range,
     Choice,
     Unknown,
 }
@@ -90,6 +91,16 @@ impl Args {
             .map_err(|e| self.invalid(Usage::Number, format!("--{name} {text:?}: {e}")))
     }
 
+    /// An unsigned number in the inclusive range.
+    pub fn bounded(&mut self, name: &str, min: u64, max: u64) -> Result<u64, Failure> {
+        let value = self.u64(name)?;
+        if (min..=max).contains(&value) {
+            Ok(value)
+        } else {
+            Err(self.invalid(Usage::Range, format!("--{name} {value}: {min} to {max}")))
+        }
+    }
+
     /// One of `choices`.
     pub fn choice(&mut self, name: &str, choices: &[&str]) -> Result<String, Failure> {
         let value = self.string(name)?;
@@ -108,6 +119,20 @@ impl Args {
         match self.values.keys().next().cloned() {
             None => Ok(()),
             Some(name) => Err(self.invalid(Usage::Unknown, format!("unknown argument --{name}"))),
+        }
+    }
+}
+
+#[test]
+fn peer_observation_bounds_are_usage_errors() {
+    for value in [0, 1, 600, 601, u64::MAX] {
+        let mut args = Args::parse(&["--seconds".into(), value.to_string().into()]).unwrap();
+        let result = args.bounded("seconds", 1, 600);
+        if matches!(value, 1 | 600) {
+            assert_eq!(result.unwrap(), value);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(args.failure_code(), 2.into());
         }
     }
 }

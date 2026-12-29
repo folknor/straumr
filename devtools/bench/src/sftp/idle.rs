@@ -53,7 +53,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("case", case.as_str());
     report.put("sessions", sessions);
     if case == "idle" {
-        let seconds = args.u64("seconds")?;
+        let seconds = args.bounded("seconds", 1, 3600)?;
         match driver {
             Driver::Blocking => idle(&server, sessions, seconds, report, markers),
             Driver::Tokio => {

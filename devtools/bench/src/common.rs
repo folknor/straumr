@@ -28,6 +28,10 @@ pub type Failure = String;
 /// An instrument's result.
 pub type Outcome = Result<(), Failure>;
 
+/// Keep a real timer armed beyond setup, observation and shutdown. Disabling
+/// the timer changes the work done by the driver.
+pub const DISTANT: Duration = Duration::from_hours(24);
+
 pub use crate::command::Args;
 
 /// A complete scalar record with optional sparse histogram bins.

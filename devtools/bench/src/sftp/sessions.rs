@@ -130,7 +130,7 @@ pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
 
 /// Options for sessions that are to stay for as long as the bench runs.
 fn lasting() -> Result<SessionOptions, Failure> {
-    let day = SessionTimeout::new(Duration::from_hours(24)).map_err(say)?;
+    let day = SessionTimeout::new(crate::common::DISTANT).map_err(say)?;
     Ok(SessionOptions {
         idle_timeout: day,
         shutdown_timeout: day,

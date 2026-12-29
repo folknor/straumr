@@ -37,9 +37,7 @@ SFTP now shares driver, server override, clock, transport and transfer parameter
 
 ## KIT-006 - The times of the benches have no plan
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP client 60 s and its peer 30 s, WS wire 60 s, TLS connect 2/5/10 s, SFTP sessions 30 s and server idle 120 s. A day is independently used for effectively inactive deadlines in HTTP, server and SFTP. Give each plan explicit setup, observation, shutdown and outer guard budgets, distinguish disabled from deliberately distant timers, and test that the holder barrier does not charge setup against its hold. Check the relationships with a fake clock and the Lua deadlines. Lint new literal guard sleeps outside these definitions.
+The idle observations now enforce the script ranges even on direct invocation. HTTP, server and SFTP share one deliberately distant timer, and SFTP uses a start barrier after preparation. Budget relationships for setup, observation, shutdown and outer guards still need a shared plan and fake-clock checks against Lua deadlines, including TLS connect entry, abandonment and drain. Guard new literal sleeps outside these definitions.
 
 ## KIT-014 - The report of a bench is lines of text that lose their types
 

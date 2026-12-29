@@ -55,7 +55,7 @@ use straumr_server::{
 };
 
 /// Beyond every run, so that no time of the server's own ends a wait.
-const DAY: Duration = Duration::from_secs(24 * 3600);
+const DAY: Duration = crate::common::DISTANT;
 /// `worker_idle_timeout`, so that no thread of a pool ends inside the window.
 const WORKER_IDLE: Duration = Duration::from_secs(1);
 /// From the last exchange to the warm sample: the threads that made it are gone.
@@ -758,10 +758,7 @@ fn each(kib: usize, baseline: usize, connections: usize) -> Result<i64, Failure>
 
 fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let plan = Plan::parse(args)?;
-    let seconds = args.u64("seconds")?;
-    if seconds == 0 {
-        return Err("--seconds must be positive".to_owned());
-    }
+    let seconds = args.bounded("seconds", 1, 600)?;
     let observation = Duration::from_secs(seconds);
     let n = plan.connections;
 
