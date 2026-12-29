@@ -424,7 +424,9 @@ impl ProxyConnector {
     }
     fn check_timeout(&self, mut issues: Vec<crate::ConfigIssue>) -> Vec<crate::ConfigIssue> {
         if self.timeout.is_zero() {
-            issues.push(crate::ConfigIssue::ZeroTimeout("timeout"));
+            issues.push(crate::ConfigIssue::ZeroTimeout(
+                crate::ConfigOption::Timeout,
+            ));
         }
         issues
     }

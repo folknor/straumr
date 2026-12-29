@@ -55,7 +55,10 @@ fn discovery_kde_named_variables() {
     ] {
         assert!(matches!(
             broken.lookup(&Target::parse(url).unwrap()),
-            Err(Error::InvalidSystemSettings(Origin::Kde))
+            Err(Error::InvalidSystemSettings(straumr_proxy::SystemProblem {
+                origin: Origin::Kde,
+                ..
+            }))
         ));
     }
 }

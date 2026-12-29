@@ -1,9 +1,8 @@
-//! Proxy endpoints, scheme vocabularies and manual routing tables.
+//! Proxy endpoints, scheme vocabularies.
 use crate::{
-    Credentials, Error, Result, Target,
+    Credentials, Error, Result,
     host::{bare, parse_host, parse_port, split_port},
     secret::SecretBuf,
-    target::RouteSlot,
 };
 use std::{fmt, str::FromStr};
 use url::Host;
@@ -381,152 +380,9 @@ pub enum Route {
     Proxy(Proxy),
 }
 
-/// A configured but unreadable proxy must prevent fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxySlot {
-    /// In failover order. An empty list means this slot is unset.
-    Proxies(Vec<Proxy>),
-    /// At least one entry could not be read.
-    Unreadable,
-}
-
-impl Default for ProxySlot {
-    fn default() -> Self {
-        Self::Proxies(Vec::new())
-    }
-}
-
-impl From<Proxy> for ProxySlot {
-    fn from(proxy: Proxy) -> Self {
-        Self::Proxies(vec![proxy])
-    }
-}
-
-impl ProxySlot {
-    /// Whether routing may consult the fallback list for this slot.
-    pub fn is_unset(&self) -> bool {
-        matches!(self, Self::Proxies(list) if list.is_empty())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expect_proxy(&self) -> &Proxy {
-        if let Self::Proxies(list) = self
-            && let [proxy] = list.as_slice()
-        {
-            return proxy;
-        }
-        panic!("expected one proxy, got {self:?}")
-    }
-}
-
-/// Manual proxies by destination scheme.
-///
-/// Where a system uses one proxy, with its login, for more than one of these,
-/// each slot has its own copy when the settings are read. A change to one slot
-/// then changes no other. A destination whose own slot is unset uses whatever
-/// `fallback` holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ManualProxies {
-    /// HTTP and WebSocket destinations.
-    pub http: ProxySlot,
-    /// HTTPS and secure WebSocket destinations.
-    pub https: ProxySlot,
-    /// `ftp` destinations, which `ftps` is not. These are proxies that make a
-    /// tunnel, as in the other slots. A gateway that speaks FTP itself makes
-    /// none, and one in the system's settings leaves this slot unreadable.
-    pub ftp: ProxySlot,
-    /// All other destinations and any unset scheme above.
-    pub fallback: ProxySlot,
-}
-
-impl ManualProxies {
-    pub(crate) fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-
-    pub(crate) fn routes(
-        &self,
-        bypass: &crate::Bypass,
-        context: crate::bypass::Context,
-        target: &Target,
-        unreadable: impl FnOnce(RouteSlot) -> Error,
-    ) -> Result<Vec<Route>> {
-        if bypass.in_context(target, context) {
-            return Ok(vec![Route::Direct]);
-        }
-        let mut slot = target.scheme().slot();
-        if self.get(slot).is_unset() {
-            slot = RouteSlot::Fallback;
-        }
-        match self.get(slot) {
-            ProxySlot::Proxies(list) if list.is_empty() => Ok(vec![Route::Direct]),
-            ProxySlot::Proxies(list) => Ok(list.iter().cloned().map(Route::Proxy).collect()),
-            ProxySlot::Unreadable => Err(unreadable(slot)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn manual_routes_select_only_the_applicable_slot() {
-        use crate::{Bypass, Dialect};
-        let proxy = |name| Proxy::parse(name).unwrap();
-        let bypass = Bypass::parse("direct.test", Dialect::NoProxy);
-        let mut table = ManualProxies {
-            http: ProxySlot::Unreadable,
-            https: ProxySlot::from(proxy("secure")),
-            ftp: ProxySlot::from(proxy("files")),
-            fallback: ProxySlot::from(proxy("fallback")),
-        };
-        let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
-            let target = Target::new(scheme, host, 81).unwrap();
-            table.routes(
-                &bypass,
-                crate::bypass::Context::Standalone,
-                &target,
-                |slot| {
-                    assert_eq!(slot, target.scheme().slot());
-                    Error::InvalidSystemSettings(crate::Origin::Application)
-                },
-            )
-        };
-        for (scheme, expected) in [
-            ("http", None),
-            ("ws", None),
-            ("https", Some("secure")),
-            ("wss", Some("secure")),
-            ("FTP", Some("files")),
-            ("ftps", Some("fallback")),
-            ("imap", Some("fallback")),
-        ] {
-            let result = resolve(&table, scheme, "a.test");
-            if let Some(name) = expected {
-                assert_eq!(result.unwrap(), [Route::Proxy(proxy(name))]);
-            } else {
-                assert!(matches!(result, Err(Error::InvalidSystemSettings(_))));
-            }
-            assert_eq!(
-                resolve(&table, scheme, "direct.test").unwrap(),
-                [Route::Direct]
-            );
-        }
-        table.ftp = ProxySlot::Unreadable;
-        assert!(resolve(&table, "ftp", "a.test").is_err());
-        assert!(resolve(&table, "imap", "a.test").is_ok());
-        table.http = ProxySlot::default();
-        table.ftp = ProxySlot::default();
-        for scheme in ["http", "ws", "ftp"] {
-            assert_eq!(
-                resolve(&table, scheme, "a.test").unwrap(),
-                [Route::Proxy(proxy("fallback"))]
-            );
-        }
-        table.fallback = ProxySlot::default();
-        assert_eq!(resolve(&table, "http", "a.test").unwrap(), [Route::Direct]);
-    }
 
     #[test]
     fn connect_fields_reserve_routing_framing_and_connection_control() {

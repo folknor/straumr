@@ -599,11 +599,11 @@ fn explicit_config() {
         ..Default::default()
     };
     let error = Resolver::explicit(&bad).unwrap_err();
-    assert_eq!(error.field, "http");
+    assert_eq!(error.field, RouteSlot::Http);
     let source = std::error::Error::source(&error).unwrap().to_string();
     assert!(!error.to_string().contains(&source));
     assert!(!error.to_string().contains("nope"));
-    assert_eq!(r.skipped_bypass_source(), Some("ProxyConfig.no_proxy"));
+    assert_eq!(r.skipped_bypass_source(), Some(ProxyBypassList::Config));
     assert_eq!(none.skipped_bypass_source(), None);
 }
 #[test]
@@ -613,11 +613,20 @@ fn unreadable_environment_slot_identifies_the_selected_variable() {
         ("HTTP_PROXY".into(), "ignored".into()),
         ("http_proxy".into(), "bad:port".into()),
     ];
-    let selected = environment(&vars, false).invalid[0].1;
+    let selected = |slot: ProxySlot| {
+        let ProxySlot::Invalid(crate::SlotFailure::Variable(p)) = slot else {
+            panic!()
+        };
+        p.variable
+    };
+    let mixed = [("Https_Proxy".into(), "bad:port".into())];
+    assert_eq!(
+        selected(environment(&mixed, true).proxies.https).name(),
+        "Https_Proxy"
+    );
+    let selected = selected(environment(&vars, false).proxies.http);
     assert_eq!(selected.name(), "http_proxy");
     assert_eq!(format!("{selected:?}"), "ProxyVariable(http_proxy)");
-    let mixed = [("Https_Proxy".into(), "bad:port".into())];
-    assert_eq!(environment(&mixed, true).invalid[0].1.name(), "Https_Proxy");
     let env = Resolver::builder()
         .environment([("HTTP_PROXY", "bad:port"), ("ALL_PROXY", "fallback:81")])
         .build();
@@ -625,7 +634,7 @@ fn unreadable_environment_slot_identifies_the_selected_variable() {
         let target = Target::new(scheme, "a.x", 81).unwrap();
         assert!(matches!(
             env.lookup(&target),
-            Err(Error::InvalidEnvironment(key)) if key.name() == "HTTP_PROXY"
+            Err(Error::InvalidEnvironment(key)) if key.variable.name() == "HTTP_PROXY"
         ));
     }
     for scheme in ["https", "wss", "imap"] {
@@ -637,7 +646,7 @@ fn unreadable_environment_slot_identifies_the_selected_variable() {
 #[test]
 fn unreadable_system_slot_identifies_the_settings_source() {
     let mut settings = SystemSettings::new(Origin::Application);
-    settings.proxies.http = ProxySlot::Unreadable;
+    settings.proxies.http = ProxySlot::Invalid(crate::SlotFailure::Malformed);
     settings.proxies.fallback = ProxySlot::from(Proxy::parse("fallback:81").unwrap());
     let system = Resolver::builder()
         .environment([("", ""); 0])
@@ -647,7 +656,10 @@ fn unreadable_system_slot_identifies_the_settings_source() {
         let target = Target::new(scheme, "a.x", 81).unwrap();
         assert!(matches!(
             system.lookup(&target),
-            Err(Error::InvalidSystemSettings(Origin::Application))
+            Err(Error::InvalidSystemSettings(crate::SystemProblem {
+                origin: Origin::Application,
+                ..
+            }))
         ));
     }
     for scheme in ["https", "wss", "imap"] {
@@ -697,7 +709,10 @@ fn system_settings_come_after_the_environment() {
             .collect::<Vec<_>>(),
         ["10.0.0.0/33"]
     );
-    assert_eq!(r.skipped_bypass_source(), Some("NO_PROXY"));
+    assert_eq!(
+        r.skipped_bypass_source(),
+        Some(ProxyBypassList::Environment)
+    );
     assert_eq!(show(r.lookup(&target)), "direct");
     // Any proxy variable makes the environment decide alone.
     let r = build(&[("HTTP_PROXY", "p:1")]);

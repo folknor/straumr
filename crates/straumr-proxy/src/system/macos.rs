@@ -2,7 +2,7 @@
 //! `cfnetwork` copies and turns into plain values.
 use super::{Origin, PacSource, SystemSettings};
 use crate::{Bypass, Dialect, proxy::Vocabulary};
-use crate::{secret::SecretText, target::RouteSlot};
+use crate::{RouteSlot, secret::SecretText};
 use std::collections::BTreeMap;
 
 /// What a key of the settings holds. No Debug: a value can hold a login.
@@ -108,7 +108,10 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             (Some(host), Some(port)) => {
                 s.set_at(key, Some((&host, &port)), Vocabulary::MacOs);
             }
-            _ => s.proxies.set(key, crate::ProxySlot::Unreadable),
+            _ => s.proxies.set(
+                key,
+                crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+            ),
         }
     }
     s.auto_detect = values.on("ProxyAutoDiscoveryEnable");
@@ -189,7 +192,7 @@ pub(super) mod tests {
         assert_eq!(read(None).proxies.http.expect_proxy().port(), 80);
         for port in [Value::Other, Value::List(Vec::new())] {
             let s = read(Some(port));
-            assert_eq!(s.proxies.http, crate::ProxySlot::Unreadable);
+            assert!(matches!(s.proxies.http, crate::ProxySlot::Invalid(_)));
             assert!(s.proxies.https.is_unset());
         }
     }
@@ -198,7 +201,7 @@ pub(super) mod tests {
     fn malformed_native_settings_retain_their_positions() {
         for key in ["__SCOPED__", "HTTPEnable", "ProxyAutoDiscoveryEnable"] {
             let s = settings(&of([(key, Value::Other)])).unwrap();
-            assert_eq!(s.proxies.fallback, crate::ProxySlot::Unreadable);
+            assert!(matches!(s.proxies.fallback, crate::ProxySlot::Invalid(_)));
         }
         let list = Value::List(vec![Some("".into()), None, Some("bad:port".into())]);
         let s = settings(&of([("ExceptionsList", list)])).unwrap();

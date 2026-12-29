@@ -20,7 +20,7 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
         .settings(SettingsSource::reader(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             let mut s = SystemSettings::new(Origin::Application);
-            s.proxies.ftp = ProxySlot::Unreadable;
+            s.proxies.ftp = ProxySlot::Invalid(straumr_proxy::SlotFailure::Malformed);
             s.bypass = Bypass::parse("secret/99", Dialect::NoProxy);
             s.pac = Some(PacSource::Location("htp:/secret".into()));
             Ok(Some(s))
@@ -36,29 +36,31 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
         "login_backoff",
         "down_ttl",
         "socks_addresses",
-        "refresh",
+        straumr_proxy::ConfigOption::Refresh,
         "limits",
-        "pac_failure",
+        straumr_proxy::ConfigOption::PacFailure,
     ] {
         assert!(shown.contains(word), "{shown}");
     }
     assert!(!shown.contains("secret") && !shown.contains("private.example"));
     let issues = c.validate();
     assert!(issues.contains(&SkippedBypass {
-        source: "NO_PROXY",
+        source: straumr_diagnostics::ProxyBypassList::Environment,
         count: 1
     }));
-    assert!(issues.contains(&ZeroTimeout("timeout")));
+    assert!(issues.contains(&ZeroTimeout(straumr_proxy::ConfigOption::Timeout)));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     for _ in 0..2 {
         let (live, read) = c.validate_with_settings();
         read.unwrap();
         assert!(issues.iter().all(|issue| live.contains(issue)));
         assert!(live.contains(&InvalidPacLocation));
-        assert!(live.contains(&Unreadable {
+        assert!(live.contains(&Unreadable(straumr_proxy::SystemProblem {
             origin: Origin::Application,
-            field: "ftp"
-        }));
+            field: straumr_proxy::SettingField::Slot(straumr_proxy::RouteSlot::Ftp),
+            cause: straumr_proxy::SettingCause::Malformed,
+            index: None,
+        })));
         assert!(live.contains(&SkippedSystemBypass {
             origin: Origin::Application,
             count: 1
@@ -81,14 +83,21 @@ fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
         .build();
     let (issues, read) = r.validate_with_settings();
     read.unwrap();
-    assert!(matches!(issues[0],InvalidVariable(name) if name.name()=="HTTPS_PROXY"));
+    assert!(matches!(issues[0],InvalidVariable(name) if name.variable.name()=="HTTPS_PROXY"));
+    let error = r
+        .lookup(&Target::parse("https://example.test").unwrap())
+        .unwrap_err();
+    assert!(
+        matches!((&issues[0],&error),(InvalidVariable(a),Error::InvalidEnvironment(b)) if a==b)
+    );
+    assert!(!format!("{error:?} {error}").contains("secret"));
     for name in [
-        "settings",
-        "refresh",
-        "settings_failure_ttl",
-        "lookup_timeout",
-        "pac_failure",
-        "pac_auto_logon",
+        straumr_proxy::ConfigOption::Settings,
+        straumr_proxy::ConfigOption::Refresh,
+        straumr_proxy::ConfigOption::SettingsFailureTtl,
+        straumr_proxy::ConfigOption::LookupTimeout,
+        straumr_proxy::ConfigOption::PacFailure,
+        straumr_proxy::ConfigOption::PacAutoLogon,
     ] {
         assert!(issues.contains(&Ignored(name)));
     }
@@ -140,7 +149,8 @@ fn pac_admission_and_direct_tuning() {
         .pac_failure(PacFailure::Error)
         .build();
     assert_eq!(
-        file.validate().contains(&Ignored("pac_failure")),
+        file.validate()
+            .contains(&Ignored(straumr_proxy::ConfigOption::PacFailure)),
         !cfg!(any(windows, target_os = "macos"))
     );
     for url in ["http://w/pac\0other", "http://w/pac\0"] {
@@ -156,7 +166,8 @@ fn pac_admission_and_direct_tuning() {
     let available = cfg!(any(feature = "pac", target_os = "macos"));
     assert_eq!(text.validate().contains(&MissingPacEngine), !available);
     assert_eq!(
-        text.validate().contains(&ZeroTimeout("lookup_timeout")),
+        text.validate()
+            .contains(&ZeroTimeout(straumr_proxy::ConfigOption::LookupTimeout)),
         available
     );
     #[cfg(all(feature = "pac", not(target_os = "macos")))]
@@ -189,7 +200,7 @@ fn unconditional_and_conditional_settings() {
     assert_eq!(
         explicit.validate(),
         [SkippedBypass {
-            source: "ProxyConfig.no_proxy",
+            source: straumr_diagnostics::ProxyBypassList::Config,
             count: 1
         }]
     );
@@ -202,9 +213,9 @@ fn unconditional_and_conditional_settings() {
         .pac_failure(PacFailure::Error)
         .build();
     let issues = r.validate();
-    assert!(issues.contains(&Ignored("refresh")));
+    assert!(issues.contains(&Ignored(straumr_proxy::ConfigOption::Refresh)));
     assert_eq!(
-        issues.contains(&Ignored("pac_failure")),
+        issues.contains(&Ignored(straumr_proxy::ConfigOption::PacFailure)),
         !cfg!(any(feature = "pac", windows, target_os = "macos"))
     );
     assert!(!format!("{r:?}").contains("secret"));
@@ -266,7 +277,8 @@ fn a_helper_environment_matters_only_where_helpers_run() {
     };
     let ignored = |r: Resolver| {
         assert!(!format!("{r:?}").contains("secret"));
-        r.validate().contains(&Ignored("helper_environment"))
+        r.validate()
+            .contains(&Ignored(straumr_proxy::ConfigOption::HelperEnvironment))
     };
     assert_eq!(ignored(builder().build()), !helpers);
     let mut search = SystemSettings::new(Origin::Application);
@@ -328,7 +340,10 @@ fn trust_for_scripts_matters_only_where_they_are_fetched() {
         ("manual", given(&|_| ()), false),
         ("live", live.settings(reader).build(), true),
     ] {
-        let ignored = |r: &Resolver| r.validate().contains(&Ignored("pac_tls"));
+        let ignored = |r: &Resolver| {
+            r.validate()
+                .contains(&Ignored(straumr_proxy::ConfigOption::PacTls))
+        };
         assert!(!ignored(&resolver), "{case}");
         let resolver = resolver.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
         assert_eq!(ignored(&resolver), native || !fetches, "{case}");
@@ -367,14 +382,14 @@ fn portable_tuning_depends_on_platform_and_source() {
         .lookup_timeout(Duration::ZERO)
         .build();
     let issues = r.validate();
-    assert!(issues.contains(&ZeroTimeout("lookup_timeout")));
-    assert!(issues.contains(&Ignored("pac_auto_logon")));
+    assert!(issues.contains(&ZeroTimeout(straumr_proxy::ConfigOption::LookupTimeout)));
+    assert!(issues.contains(&Ignored(straumr_proxy::ConfigOption::PacAutoLogon)));
     assert_eq!(
-        issues.contains(&ZeroTimeout("dns_timeout")),
+        issues.contains(&ZeroTimeout(straumr_proxy::ConfigOption::DnsTimeout)),
         !cfg!(target_os = "macos")
     );
     assert_eq!(
-        issues.contains(&Ignored("pac_tuning")),
+        issues.contains(&Ignored(straumr_proxy::ConfigOption::PacTuning)),
         cfg!(target_os = "macos")
     );
 }

@@ -1,0 +1,264 @@
+//! Manual routing and the redacted evidence for failed settings.
+use crate::{Error, Origin, Proxy, ProxyVariable, Result, Route, Target};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingCause {
+    Encoding,
+    Malformed,
+    Invalid(crate::InvalidInput),
+    Unsupported(crate::UnsupportedFeature),
+}
+impl From<Error> for SettingCause {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Invalid(input) => Self::Invalid(input),
+            Error::Unsupported(feature) => Self::Unsupported(feature),
+            _ => Self::Malformed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariableProblem {
+    pub variable: ProxyVariable,
+    pub slot: RouteSlot,
+    pub cause: SettingCause,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotFailure {
+    Malformed,
+    Endpoint {
+        cause: SettingCause,
+        index: Option<usize>,
+    },
+    Variable(VariableProblem),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingField {
+    Source,
+    Pac,
+    Slot(RouteSlot),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemProblem {
+    pub origin: Origin,
+    pub field: SettingField,
+    pub cause: SettingCause,
+    pub index: Option<usize>,
+}
+impl SystemProblem {
+    pub(crate) fn new(origin: Origin, field: SettingField) -> Self {
+        Self {
+            origin,
+            field,
+            cause: SettingCause::Malformed,
+            index: None,
+        }
+    }
+    pub(crate) fn slot(origin: Origin, key: RouteSlot, failure: SlotFailure) -> Self {
+        let mut problem = Self::new(origin, SettingField::Slot(key));
+        match failure {
+            SlotFailure::Malformed => {}
+            SlotFailure::Endpoint { cause, index } => {
+                problem.cause = cause;
+                problem.index = index;
+            }
+            SlotFailure::Variable(v) => problem.cause = v.cause,
+        }
+        problem
+    }
+}
+// FTP can be selected by desktop settings. Giving it an environment
+// variable would suppress desktop discovery for every other destination.
+macro_rules! slots {
+    ($($slot:ident => $field:ident, $variable:expr, $($explicit:ident)?;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum RouteSlot { $($slot,)+ }
+        impl RouteSlot {
+            pub const ALL: &'static [Self] = &[$(Self::$slot,)+];
+            pub const fn variable(self) -> Option<&'static str> {
+                match self { $(Self::$slot => $variable,)+ }
+            }
+            pub fn field(self) -> &'static str {
+                match self { $(Self::$slot => stringify!($field),)+ }
+            }
+            pub fn explicit(self, config: &crate::ProxyConfig) -> Option<(&'static str, &str)> {
+                match self { $(Self::$slot => slots!(@input config $($explicit)?),)+ }
+            }
+        }
+        impl crate::ManualProxies {
+            pub(crate) fn get(&self, key: RouteSlot) -> &crate::ProxySlot {
+                match key { $(RouteSlot::$slot => &self.$field,)+ }
+            }
+            pub(crate) fn set(&mut self, key: RouteSlot, value: crate::ProxySlot) {
+                match key { $(RouteSlot::$slot => self.$field = value,)+ }
+            }
+        }
+    };
+    (@input $config:ident $field:ident) => {Some((stringify!($field), &$config.$field))};
+    (@input $config:ident) => {None};
+}
+slots! {
+    Http => http, Some("HTTP_PROXY"), http;
+    Https => https, Some("HTTPS_PROXY"), https;
+    Ftp => ftp, None, ;
+    Fallback => fallback, Some("ALL_PROXY"), all;
+}
+
+/// A configured but unreadable proxy must prevent fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProxySlot {
+    #[default]
+    Unset,
+    Set(ProxyList),
+    Invalid(SlotFailure),
+}
+
+/// A nonempty list in failover order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyList(Vec<Proxy>);
+impl ProxyList {
+    pub fn as_slice(&self) -> &[Proxy] {
+        &self.0
+    }
+}
+impl From<Proxy> for ProxySlot {
+    fn from(proxy: Proxy) -> Self {
+        Self::Set(ProxyList(vec![proxy]))
+    }
+}
+impl ProxySlot {
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+    pub fn push(&mut self, proxy: Proxy) {
+        match self {
+            Self::Unset => *self = proxy.into(),
+            Self::Set(list) => list.0.push(proxy),
+            Self::Invalid(_) => {}
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn expect_proxy(&self) -> &Proxy {
+        if let Self::Set(list) = self
+            && let [proxy] = list.as_slice()
+        {
+            return proxy;
+        }
+        panic!("expected one proxy, got {self:?}")
+    }
+}
+
+/// Manual proxies by destination scheme.
+///
+/// Where a system uses one proxy, with its login, for more than one of these,
+/// each slot has its own copy when the settings are read. A change to one slot
+/// then changes no other. A destination whose own slot is unset uses whatever
+/// `fallback` holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManualProxies {
+    /// HTTP and WebSocket destinations.
+    pub http: ProxySlot,
+    /// HTTPS and secure WebSocket destinations.
+    pub https: ProxySlot,
+    /// `ftp` destinations, which `ftps` is not. These are proxies that make a
+    /// tunnel, as in the other slots. A gateway that speaks FTP itself makes
+    /// none, and one in the system's settings leaves this slot unreadable.
+    pub ftp: ProxySlot,
+    /// All other destinations and any unset scheme above.
+    pub fallback: ProxySlot,
+}
+
+impl ManualProxies {
+    pub(crate) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(crate) fn routes(
+        &self,
+        bypass: &crate::Bypass,
+        context: crate::bypass::Context,
+        target: &Target,
+        unreadable: impl FnOnce(RouteSlot, SlotFailure) -> Error,
+    ) -> Result<Vec<Route>> {
+        if bypass.in_context(target, context) {
+            return Ok(vec![Route::Direct]);
+        }
+        let mut slot = target.scheme().slot();
+        if self.get(slot).is_unset() {
+            slot = RouteSlot::Fallback;
+        }
+        match self.get(slot) {
+            ProxySlot::Unset => Ok(vec![Route::Direct]),
+            ProxySlot::Set(list) => Ok(list.as_slice().iter().cloned().map(Route::Proxy).collect()),
+            ProxySlot::Invalid(failure) => Err(unreadable(slot, *failure)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_routes_select_only_the_applicable_slot() {
+        use crate::{Bypass, Dialect};
+        let proxy = |name| Proxy::parse(name).unwrap();
+        let bypass = Bypass::parse("direct.test", Dialect::NoProxy);
+        let mut table = ManualProxies {
+            http: ProxySlot::Invalid(SlotFailure::Malformed),
+            https: ProxySlot::from(proxy("secure")),
+            ftp: ProxySlot::from(proxy("files")),
+            fallback: ProxySlot::from(proxy("fallback")),
+        };
+        let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
+            let target = Target::new(scheme, host, 81).unwrap();
+            table.routes(
+                &bypass,
+                crate::bypass::Context::Standalone,
+                &target,
+                |slot, failure| {
+                    assert_eq!(slot, target.scheme().slot());
+                    Error::InvalidSystemSettings(SystemProblem::slot(
+                        crate::Origin::Application,
+                        slot,
+                        failure,
+                    ))
+                },
+            )
+        };
+        for (scheme, expected) in [
+            ("http", None),
+            ("ws", None),
+            ("https", Some("secure")),
+            ("wss", Some("secure")),
+            ("FTP", Some("files")),
+            ("ftps", Some("fallback")),
+            ("imap", Some("fallback")),
+        ] {
+            let result = resolve(&table, scheme, "a.test");
+            if let Some(name) = expected {
+                assert_eq!(result.unwrap(), [Route::Proxy(proxy(name))]);
+            } else {
+                assert!(matches!(result, Err(Error::InvalidSystemSettings(_))));
+            }
+            assert_eq!(
+                resolve(&table, scheme, "direct.test").unwrap(),
+                [Route::Direct]
+            );
+        }
+        table.ftp = ProxySlot::Invalid(SlotFailure::Malformed);
+        assert!(resolve(&table, "ftp", "a.test").is_err());
+        assert!(resolve(&table, "imap", "a.test").is_ok());
+        table.http = ProxySlot::default();
+        table.ftp = ProxySlot::default();
+        for scheme in ["http", "ws", "ftp"] {
+            assert_eq!(
+                resolve(&table, scheme, "a.test").unwrap(),
+                [Route::Proxy(proxy("fallback"))]
+            );
+        }
+        table.fallback = ProxySlot::default();
+        assert_eq!(resolve(&table, "http", "a.test").unwrap(), [Route::Direct]);
+    }
+}

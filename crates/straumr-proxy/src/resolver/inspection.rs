@@ -2,23 +2,44 @@
 use super::*;
 use crate::Origin;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigOption {
+    Settings,
+    Refresh,
+    SettingsFailureTtl,
+    PacFailure,
+    PacAutoLogon,
+    LookupTimeout,
+    HelperEnvironment,
+    PacTls,
+    PacTuning,
+    DnsTimeout,
+    Timeout,
+}
+
 /// A startup finding. Names are fixed by the crate. Ignored options and skipped
 /// exceptions are advisory, and an invalid slot affects only targets selecting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigIssue {
-    InvalidVariable(ProxyVariable),
-    SkippedBypass { source: &'static str, count: usize },
-    SkippedSystemBypass { origin: Origin, count: usize },
-    Unreadable { origin: Origin, field: &'static str },
+    InvalidVariable(crate::VariableProblem),
+    SkippedBypass {
+        source: ProxyBypassList,
+        count: usize,
+    },
+    SkippedSystemBypass {
+        origin: Origin,
+        count: usize,
+    },
+    Unreadable(crate::SystemProblem),
     EmptyRoutes,
     InvalidPacLocation,
     InlineScriptTooLong,
     MissingHelperPath,
     UnsupportedDesktop,
     MissingPacEngine,
-    ZeroTimeout(&'static str),
-    Ignored(&'static str),
+    ZeroTimeout(ConfigOption),
+    Ignored(ConfigOption),
     ShadowedLogins(usize),
 }
 
@@ -65,14 +86,14 @@ impl fmt::Debug for Resolver {
             Kind::Table(t) => {
                 d.field(
                     "source",
-                    &if t.explicit {
+                    &if t.origin == TableOrigin::Explicit {
                         "explicit"
                     } else {
                         "environment"
                     },
                 )
                 .field("bypass", &t.bypass)
-                .field("invalid_variables", &t.invalid.len());
+                .field("invalid_variables", &self.variable_problems().count());
                 slots(&mut d, &t.proxies);
             }
             Kind::System(s) => {
@@ -98,17 +119,16 @@ impl fmt::Debug for Resolver {
     }
 }
 
-fn fields(proxies: &ManualProxies) -> impl Iterator<Item = (&'static str, &ProxySlot)> {
-    RouteSlot::ALL
-        .iter()
-        .map(|&key| (key.field(), proxies.get(key)))
+fn fields(proxies: &ManualProxies) -> impl Iterator<Item = (RouteSlot, &ProxySlot)> {
+    RouteSlot::ALL.iter().map(|&key| (key, proxies.get(key)))
 }
 
 fn slots(d: &mut fmt::DebugStruct<'_, '_>, proxies: &ManualProxies) {
     for (name, slot) in fields(proxies) {
         match slot {
-            ProxySlot::Unreadable => d.field(name, &"unreadable"),
-            ProxySlot::Proxies(list) => d.field(name, &list.len()),
+            ProxySlot::Unset => d.field(name.field(), &0),
+            ProxySlot::Invalid(_) => d.field(name.field(), &"unreadable"),
+            ProxySlot::Set(list) => d.field(name.field(), &list.as_slice().len()),
         };
     }
 }
@@ -126,9 +146,19 @@ fn inline(text: &str, issues: &mut Vec<ConfigIssue>) {
 
 fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
     let origin = s.origin;
+    if let Some(cause) = s.source_problem {
+        issues.push(ConfigIssue::Unreadable(crate::SystemProblem {
+            origin,
+            field: crate::SettingField::Source,
+            cause,
+            index: None,
+        }));
+    }
     for (field, slot) in fields(&s.proxies) {
-        if matches!(slot, ProxySlot::Unreadable) {
-            issues.push(ConfigIssue::Unreadable { origin, field });
+        if let ProxySlot::Invalid(problem) = slot {
+            issues.push(ConfigIssue::Unreadable(crate::SystemProblem::slot(
+                origin, field, *problem,
+            )));
         }
     }
     let count = s.bypass.skipped().len();
@@ -139,10 +169,10 @@ fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
         location(url, issues);
     }
     if matches!(s.pac, Some(PacSource::Unreadable)) {
-        issues.push(ConfigIssue::Unreadable {
+        issues.push(ConfigIssue::Unreadable(crate::SystemProblem::new(
             origin,
-            field: "pac",
-        });
+            crate::SettingField::Pac,
+        )));
     }
     if let Some(PacSource::Text(text)) = &s.pac {
         inline(text, issues);
@@ -170,10 +200,7 @@ impl Resolver {
     /// supply different settings on each refresh.
     pub fn validate(&self) -> Vec<ConfigIssue> {
         use ConfigIssue::*;
-        let mut issues: Vec<_> = self
-            .invalid_environment_variables()
-            .map(InvalidVariable)
-            .collect();
+        let mut issues: Vec<_> = self.variable_problems().map(InvalidVariable).collect();
         if let Some(source) = self.skipped_bypass_source() {
             issues.push(SkippedBypass {
                 source,
@@ -206,7 +233,7 @@ impl Resolver {
                 if let Some(source) = o.requested_source
                     && source != SourceKind::Disabled
                 {
-                    issues.push(Ignored("settings"));
+                    issues.push(Ignored(ConfigOption::Settings));
                 }
             }
             Kind::System(system) => {
@@ -229,30 +256,50 @@ impl Resolver {
             issues.push(MissingHelperPath);
         }
         for (set, used, name) in [
-            (o.helpers.is_pinned(), helpers, "helper_environment"),
-            (o.refresh.is_some(), live, "refresh"),
-            (o.failure_ttl.is_some(), live, "settings_failure_ttl"),
-            (o.failure.is_some(), scripts.fallback, "pac_failure"),
-            (o.auto_logon.is_some(), scripts.auto_logon, "pac_auto_logon"),
-            (o.lookup_timeout.is_some(), lookup, "lookup_timeout"),
+            (
+                o.helpers.is_pinned(),
+                helpers,
+                ConfigOption::HelperEnvironment,
+            ),
+            (o.refresh.is_some(), live, ConfigOption::Refresh),
+            (
+                o.failure_ttl.is_some(),
+                live,
+                ConfigOption::SettingsFailureTtl,
+            ),
+            (
+                o.failure.is_some(),
+                scripts.fallback,
+                ConfigOption::PacFailure,
+            ),
+            (
+                o.auto_logon.is_some(),
+                scripts.auto_logon,
+                ConfigOption::PacAutoLogon,
+            ),
+            (
+                o.lookup_timeout.is_some(),
+                lookup,
+                ConfigOption::LookupTimeout,
+            ),
         ] {
             if set && !used {
                 issues.push(Ignored(name));
             }
         }
         if lookup && o.lookup_timeout().is_zero() {
-            issues.push(ZeroTimeout("lookup_timeout"));
+            issues.push(ZeroTimeout(ConfigOption::LookupTimeout));
         }
         #[cfg(feature = "pac")]
         if self.0.pac_tls && !scripts.web {
-            issues.push(Ignored("pac_tls"));
+            issues.push(Ignored(ConfigOption::PacTls));
         }
         #[cfg(feature = "pac")]
         if let Some(tuning) = &o.pac_tuning {
             if !scripts.portable {
-                issues.push(Ignored("pac_tuning"));
+                issues.push(Ignored(ConfigOption::PacTuning));
             } else if tuning.script.dns_timeout.is_zero() {
-                issues.push(ZeroTimeout("dns_timeout"));
+                issues.push(ZeroTimeout(ConfigOption::DnsTimeout));
             }
         }
         issues

@@ -1,12 +1,11 @@
 //! Which routes a target takes.
 use crate::{
-    Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, Result, Route,
+    Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, Result, Route, RouteSlot,
     SystemSettings, Target,
     auth::ConfiguredLogins,
     pac::{Backend, Engine, Pac, ScriptKind, Source},
     secret::SecretText,
     system::HelperEnvironment,
-    target::RouteSlot,
     work::{Allowance, Flight, Runner},
 };
 use futures_lite::future::block_on;
@@ -81,14 +80,22 @@ pub struct ProxyConfig {
 #[derive(Debug)]
 pub struct ConfigError {
     /// The field name, one of `http`, `https` or `all`.
-    pub field: &'static str,
+    pub field: RouteSlot,
     /// What is wrong with it, without its text.
     pub source: Error,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ProxyConfig.{} names no usable proxy", self.field)
+        write!(
+            f,
+            "ProxyConfig.{} names no usable proxy",
+            if self.field == RouteSlot::Fallback {
+                "all"
+            } else {
+                self.field.field()
+            }
+        )
     }
 }
 
@@ -127,12 +134,15 @@ pub enum PacFailure {
     Error,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum TableOrigin {
+    Explicit,
+    #[default]
+    Environment,
+}
 #[derive(Default)]
 struct Table {
-    /// The variable behind each unreadable slot of `proxies`.
-    invalid: Vec<(RouteSlot, ProxyVariable)>,
-    /// From a [`ProxyConfig`] and not from variables.
-    explicit: bool,
+    origin: TableOrigin,
     proxies: ManualProxies,
     bypass: Bypass,
 }
@@ -314,7 +324,20 @@ impl Scripts {
 }
 mod inspection;
 mod news;
-pub use inspection::ConfigIssue;
+
+impl Error {
+    /// Safe classification used by the live settings observer. An application
+    /// reader's unrecognized errors are reported as Other.
+    pub fn settings_summary(
+        &self,
+    ) -> (
+        straumr_diagnostics::ProxySettingsOrigin,
+        straumr_diagnostics::ProxySettingsFailure,
+    ) {
+        news::failure(self)
+    }
+}
+pub use inspection::{ConfigIssue, ConfigOption};
 use news::News;
 
 struct Inner {
@@ -403,15 +426,15 @@ impl Resolver {
     /// Reports the first malformed proxy field in http, https, all order.
     pub fn explicit(config: &ProxyConfig) -> std::result::Result<Self, ConfigError> {
         let mut table = Table {
-            explicit: true,
+            origin: TableOrigin::Explicit,
             ..Table::default()
         };
         for &key in RouteSlot::ALL {
-            let Some((field, value)) = key.explicit(config) else {
+            let Some((_, value)) = key.explicit(config) else {
                 continue;
             };
             let proxy =
-                parse_proxy_setting(value).map_err(|source| ConfigError { field, source })?;
+                parse_proxy_setting(value).map_err(|source| ConfigError { field: key, source })?;
             table.proxies.set(key, proxy);
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
@@ -531,10 +554,9 @@ impl Resolver {
     pub(crate) fn names_https_proxy(&self) -> bool {
         let secure = |proxy: &Proxy| proxy.scheme().secure();
         let manual = |proxies: &ManualProxies| {
-            RouteSlot::ALL
-                .iter()
-                .map(|&key| proxies.get(key))
-                .any(|slot| matches!(slot, ProxySlot::Proxies(list) if list.iter().any(secure)))
+            RouteSlot::ALL.iter().map(|&key| proxies.get(key)).any(
+                |slot| matches!(slot, ProxySlot::Set(list) if list.as_slice().iter().any(secure)),
+            )
         };
         match &self.0.kind {
             Kind::Fixed(routes) => routes
@@ -557,15 +579,15 @@ impl Resolver {
             Kind::Fixed(routes) => routes.clone().map_err(Error::Invalid)?,
             Kind::Table(table) => table.proxies.routes(
                 &table.bypass,
-                if table.explicit {
+                if table.origin == TableOrigin::Explicit {
                     crate::bypass::Context::Explicit
                 } else {
                     crate::bypass::Context::Standalone
                 },
                 target,
-                |slot| {
-                    let selected = table.invalid.iter().find(|(key, _)| *key == slot);
-                    Error::InvalidEnvironment(selected.expect("invalid slot").1)
+                |_, failure| match failure {
+                    crate::SlotFailure::Variable(problem) => Error::InvalidEnvironment(problem),
+                    _ => Error::Internal(crate::Invariant::TableOrigin),
                 },
             )?,
             Kind::Pac(named) => inner
@@ -590,22 +612,31 @@ impl Resolver {
     /// Reports only the selected variable for each slot, according to
     /// the same precedence as lookup. Values are never returned.
     pub fn invalid_environment_variables(&self) -> impl Iterator<Item = ProxyVariable> + '_ {
-        let invalid = match &self.0.kind {
-            Kind::Table(table) => table.invalid.as_slice(),
-            _ => &[],
-        };
-        invalid.iter().map(|&(_, key)| key)
+        self.variable_problems().map(|p| p.variable)
+    }
+    fn variable_problems(&self) -> impl Iterator<Item = crate::VariableProblem> + '_ {
+        RouteSlot::ALL.iter().filter_map(|&slot| {
+            let Kind::Table(table) = &self.0.kind else {
+                return None;
+            };
+            match table.proxies.get(slot) {
+                ProxySlot::Invalid(crate::SlotFailure::Variable(problem)) => Some(*problem),
+                _ => None,
+            }
+        })
     }
 
     /// The configuration field or variable behind [`Self::skipped_bypass_entries`].
     /// Returns `None` when there are no skipped entries.
-    pub fn skipped_bypass_source(&self) -> Option<&'static str> {
+    pub fn skipped_bypass_source(&self) -> Option<ProxyBypassList> {
         if self.skipped_bypass_entries().is_empty() {
             return None;
         }
         match &self.0.kind {
-            Kind::Table(table) if table.explicit => Some("ProxyConfig.no_proxy"),
-            _ => Some("NO_PROXY"),
+            Kind::Table(table) if table.origin == TableOrigin::Explicit => {
+                Some(ProxyBypassList::Config)
+            }
+            _ => Some(ProxyBypassList::Environment),
         }
     }
 
@@ -802,7 +833,12 @@ impl Inner {
             }
         }
         if let Some(named) = named {
-            let named = named.map_err(Error::InvalidSystemSettings)?;
+            let named = named.map_err(|origin| {
+                Error::InvalidSystemSettings(crate::SystemProblem::new(
+                    origin,
+                    crate::SettingField::Pac,
+                ))
+            })?;
             match self.named(&named, target, runner, time).await? {
                 Ok(routes) => return Ok(routes),
                 Err((source, why)) if failure == PacFailure::Error => {
@@ -1227,16 +1263,18 @@ fn environment(vars: &EnvironmentSnapshot) -> Table {
         };
         if let Some((key, value)) = get(variable) {
             let proxy = std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| parse_proxy_setting(value).ok())
-                .unwrap_or(ProxySlot::Unreadable);
-            if matches!(proxy, ProxySlot::Unreadable) {
-                let name = key.to_str().expect("matched ASCII key");
-                table.invalid.push((
-                    slot,
-                    ProxyVariable::matched(slot, name).expect("matched environment variable"),
-                ));
-            }
+                .map_err(|_| crate::SettingCause::Encoding)
+                .and_then(|value| parse_proxy_setting(value).map_err(Into::into))
+                .unwrap_or_else(|cause| {
+                    let name = key.to_str().expect("matched ASCII key");
+                    let variable =
+                        ProxyVariable::matched(slot, name).expect("matched environment variable");
+                    ProxySlot::Invalid(crate::SlotFailure::Variable(crate::VariableProblem {
+                        variable,
+                        slot,
+                        cause,
+                    }))
+                });
             table.proxies.set(slot, proxy);
         }
     }

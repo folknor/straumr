@@ -1,7 +1,7 @@
 //! The settings that GNOME, MATE and others share, and those of KDE and
 //! NetworkManager.
 use super::{Origin, PacSource, SystemSettings};
-use crate::target::RouteSlot;
+use crate::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
@@ -133,14 +133,20 @@ fn gsettings(values: &Values) -> Option<SystemSettings> {
             ] {
                 let child = format!("{SCHEMA}.{key}");
                 let Some(host) = text(&child, "host") else {
-                    s.proxies.set(slot, crate::ProxySlot::Unreadable);
+                    s.proxies.set(
+                        slot,
+                        crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                    );
                     continue;
                 };
                 // A zero port disables a slot even when it retains the
                 // previous host.
                 let port = raw(&child, "port").unwrap_or("");
                 if port.is_empty() && raw(&child, "port").is_some() {
-                    s.proxies.set(slot, crate::ProxySlot::Unreadable);
+                    s.proxies.set(
+                        slot,
+                        crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                    );
                     continue;
                 }
                 let enabled = !host.trim().is_empty() && port != "0";
@@ -154,7 +160,7 @@ fn gsettings(values: &Values) -> Option<SystemSettings> {
                 return Some(SystemSettings::unreadable(Origin::Gnome));
             }
             if auth == "true"
-                && let crate::ProxySlot::Proxies(list) = &s.proxies.http
+                && let crate::ProxySlot::Set(list) = &s.proxies.http
                 && let [proxy] = list.as_slice()
             {
                 let (Some(user), Some(password)) = (
@@ -305,7 +311,10 @@ fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
                 if indirect {
                     match lookup(value) {
                         Some(url) => s.set_endpoint(key, url, None, Vocabulary::Kde),
-                        None => s.proxies.set(key, crate::ProxySlot::Unreadable),
+                        None => s.proxies.set(
+                            key,
+                            crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+                        ),
                     }
                 } else {
                     // `http://host 3128`, with the port after a space.

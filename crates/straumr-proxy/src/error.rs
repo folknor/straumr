@@ -38,9 +38,9 @@ pub enum Error {
         source: DialError,
     },
     /// A named environment setting could not be read as a proxy.
-    InvalidEnvironment(crate::ProxyVariable),
+    InvalidEnvironment(crate::VariableProblem),
     /// A system settings source supplied an unusable proxy setting.
-    InvalidSystemSettings(crate::Origin),
+    InvalidSystemSettings(crate::SystemProblem),
     /// A system settings helper failed to provide readable settings.
     SettingsProgram {
         program: SettingsHelper,
@@ -598,6 +598,7 @@ reasons! {
 reasons! {
     /// Internal states that should be impossible.
     Invariant {
+        TableOrigin => "inconsistent proxy table origin",
         NamedSearch => "search result for a configured script",
         UnexpectedForward => "forwarding on a tunnel-only route",
         EmptyPlan => "no route or address to try",
@@ -1328,7 +1329,11 @@ impl fmt::Display for Error {
                 }
             }),
             Self::InvalidEnvironment(variable) => {
-                write!(f, "invalid proxy environment variable {variable}")
+                write!(
+                    f,
+                    "invalid proxy environment variable {}",
+                    variable.variable
+                )
             }
             Self::Io(_) => f.write_str("connection to the proxy broke"),
             Self::NotReady(_) => f.write_str("the stream to the proxy is not ready"),

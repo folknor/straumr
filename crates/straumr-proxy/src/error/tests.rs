@@ -73,7 +73,11 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (Error::Protocol(ProxyViolation::ReplyTooLong), false),
         (Error::InvalidConnect(UsageError::ReservedHeader), false),
         (
-            Error::InvalidEnvironment(crate::ProxyVariable::new("HTTP_PROXY")),
+            Error::InvalidEnvironment(crate::VariableProblem {
+                variable: crate::ProxyVariable::new("HTTP_PROXY"),
+                slot: crate::RouteSlot::Http,
+                cause: crate::SettingCause::Encoding,
+            }),
             false,
         ),
     ] {

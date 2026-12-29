@@ -7,7 +7,14 @@ use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, SecretText, proxy::Vocabu
 pub(super) fn decoded(units: &[u16]) -> crate::Result<SecretText> {
     let mut text = straumr_crypto::Zeroizing::new(String::with_capacity(units.len() * 3));
     for c in char::decode_utf16(units.iter().copied()) {
-        text.push(c.map_err(|_| crate::Error::InvalidSystemSettings(Origin::Windows))?);
+        text.push(c.map_err(|_| {
+            crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                origin: Origin::Windows,
+                field: crate::SettingField::Source,
+                cause: crate::SettingCause::Encoding,
+                index: None,
+            })
+        })?);
     }
     Ok(std::mem::take(&mut *text).into())
 }
@@ -85,13 +92,18 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
         // Chromium also accepts comma lists within one assignment. A comma
         // in a login must never turn part of the login into a server.
         let plain = !server.contains('@');
-        for entry in server.split(|c| plain && c == ',') {
-            let ProxySlot::Proxies(list) = slot else {
+        for (index, entry) in server.split(|c| plain && c == ',').enumerate() {
+            if matches!(slot, ProxySlot::Invalid(_)) {
                 break;
             };
             match Proxy::parse_endpoint(entry, default, Vocabulary::WinInet, None) {
-                Ok(proxy) => list.push(proxy),
-                Err(_) => *slot = ProxySlot::Unreadable,
+                Ok(proxy) => slot.push(proxy),
+                Err(e) => {
+                    *slot = ProxySlot::Invalid(crate::SlotFailure::Endpoint {
+                        cause: e.into(),
+                        index: Some(index),
+                    })
+                }
             }
         }
     }
@@ -163,7 +175,10 @@ mod tests {
             let s = read(list, "*.local");
             assert!(matches!(
                 s.manual(&Target::parse("http://a.x/").unwrap()),
-                Err(crate::Error::InvalidSystemSettings(Origin::Windows))
+                Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                    origin: Origin::Windows,
+                    ..
+                }))
             ));
             assert_eq!(via(&s, "http://a.local/"), "direct");
         }
@@ -197,7 +212,10 @@ mod tests {
             assert!(
                 matches!(
                     s.manual(&Target::parse(FTP).unwrap()),
-                    Err(crate::Error::InvalidSystemSettings(Origin::Windows))
+                    Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                        origin: Origin::Windows,
+                        ..
+                    }))
                 ),
                 "{list}"
             );
@@ -212,7 +230,10 @@ mod tests {
         for url in ["http://a.x/", "ws://a.x/"] {
             assert!(matches!(
                 s.manual(&Target::parse(url).unwrap()),
-                Err(crate::Error::InvalidSystemSettings(Origin::Windows))
+                Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                    origin: Origin::Windows,
+                    ..
+                }))
             ));
         }
         assert_eq!(via(&s, "https://a.x/"), "socks4://d:1080");

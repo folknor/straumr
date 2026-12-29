@@ -2,7 +2,7 @@
 //! are apart, so every format is tested on every host.
 use crate::{Bypass, ManualProxies, Result, Route, Target};
 #[cfg(any(unix, test))]
-use crate::{Proxy, ProxySlot, Scheme, proxy::Vocabulary, target::RouteSlot};
+use crate::{Proxy, ProxySlot, RouteSlot, Scheme, proxy::Vocabulary};
 use straumr_http::Cutoff;
 
 #[cfg(target_os = "macos")]
@@ -102,6 +102,7 @@ pub struct SystemSettings {
     pub origin: Origin,
     /// Look for a PAC script with WPAD.
     pub auto_detect: bool,
+    pub source_problem: Option<crate::SettingCause>,
     /// A discovery decision tied to this store generation. An application
     /// enabling discovery on its own has no such snapshot.
     #[cfg(any(target_os = "macos", test))]
@@ -126,6 +127,7 @@ impl SystemSettings {
         Self {
             origin,
             auto_detect: false,
+            source_problem: None,
             #[cfg(any(target_os = "macos", test))]
             apple_discovery: None,
             pac: None,
@@ -138,8 +140,7 @@ impl SystemSettings {
     #[cfg(any(unix, test))]
     fn unreadable(origin: Origin) -> Self {
         let mut s = Self::new(origin);
-        // Unset slots use this one.
-        s.proxies.fallback = ProxySlot::Unreadable;
+        s.source_problem = Some(crate::SettingCause::Malformed);
         s
     }
     /// Read this machine's settings. None when there are none, and an error
@@ -197,7 +198,8 @@ impl SystemSettings {
     /// Whether anything is set for targets other than FTP.
     #[cfg(any(all(unix, not(target_os = "macos")), test))]
     pub(crate) fn covers_more_than_ftp(&self) -> bool {
-        self.uses_pac()
+        self.source_problem.is_some()
+            || self.uses_pac()
             || RouteSlot::ALL
                 .iter()
                 .any(|&key| key != RouteSlot::Ftp && !self.proxies.get(key).is_unset())
@@ -211,15 +213,38 @@ impl SystemSettings {
         target: &Target,
         context: crate::bypass::Context,
     ) -> Result<Vec<Route>> {
-        self.proxies.routes(&self.bypass, context, target, |_| {
-            crate::Error::InvalidSystemSettings(self.origin)
-        })
+        if let Some(cause) = self.source_problem {
+            return Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                origin: self.origin,
+                field: crate::SettingField::Source,
+                cause,
+                index: None,
+            }));
+        }
+        self.proxies
+            .routes(&self.bypass, context, target, |slot, failure| {
+                crate::Error::InvalidSystemSettings(crate::SystemProblem::slot(
+                    self.origin,
+                    slot,
+                    failure,
+                ))
+            })
     }
 
     #[cfg(any(unix, test))]
     fn store(&mut self, slot: RouteSlot, proxy: Result<Proxy>) {
-        self.proxies
-            .set(slot, proxy.map_or(ProxySlot::Unreadable, ProxySlot::from));
+        self.proxies.set(
+            slot,
+            proxy.map_or_else(
+                |error| {
+                    ProxySlot::Invalid(crate::SlotFailure::Endpoint {
+                        cause: error.into(),
+                        index: None,
+                    })
+                },
+                ProxySlot::from,
+            ),
+        );
     }
 
     /// A desktop with separate fields supplies a port even when it is

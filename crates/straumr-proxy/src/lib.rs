@@ -22,6 +22,11 @@ mod logins;
 mod network;
 mod pac;
 mod proxy;
+mod routing;
+pub use routing::{
+    ManualProxies, ProxyList, ProxySlot, RouteSlot, SettingCause, SettingField, SlotFailure,
+    SystemProblem, VariableProblem,
+};
 mod resolver;
 mod route;
 mod secret;
@@ -62,10 +67,10 @@ pub use crate::network::{
 pub use crate::pac::{PacAnswer, PacRejection, decode_pac_result, parse_pac_result};
 #[cfg(feature = "pac")]
 pub use crate::pac::{PacInputs, PacNameFailure, PacScript};
-pub use crate::proxy::{ManualProxies, Proxy, ProxyAddress, ProxySlot, Route, Scheme};
+pub use crate::proxy::{Proxy, ProxyAddress, Route, Scheme};
 pub use crate::resolver::{
-    ConfigError, ConfigIssue, DiscoveryTimes, PacFailure, ProxyConfig, ProxyVariable, Resolver,
-    ResolverBuilder, SettingsSource,
+    ConfigError, ConfigIssue, ConfigOption, DiscoveryTimes, PacFailure, ProxyConfig, ProxyVariable,
+    Resolver, ResolverBuilder, SettingsSource,
 };
 pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::secret::{LoginToken, SecretText};

@@ -130,9 +130,7 @@ fn nmcli_is_started_no_more_than_the_profiles_need() {
     let mode = |found: Option<SystemSettings>| {
         found.map(|s| match s.pac {
             Some(PacSource::Location(url)) => url,
-            None if matches!(s.proxies.fallback, crate::ProxySlot::Unreadable) => {
-                "unreadable".into()
-            }
+            None if s.source_problem.is_some() => "unreadable".into(),
             other => format!("{:?} {other:?}", s.auto_detect),
         })
     };
@@ -370,7 +368,7 @@ fn an_unknown_mode_is_not_an_absent_one() {
         assert!(settings.covers_more_than_ftp(), "{origin:?}");
         assert!(matches!(
             settings.manual(&target),
-            Err(crate::Error::InvalidSystemSettings(of)) if of == origin
+            Err(crate::Error::InvalidSystemSettings(of)) if of.origin == origin
         ));
     }
     for absent in ["", "\n\n", "--\n--\n--\n", "none\n\n\n"] {
@@ -414,7 +412,7 @@ fn discovery_kde_looks_up_the_merged_names_once() {
         assert_eq!(proxy.to_string(), "https://p.example:443");
         assert!(proxy.has_credentials());
         assert!(!direct(&s, "http://outside.example/"));
-        assert_eq!(s.proxies.https, crate::ProxySlot::Unreadable);
+        assert!(matches!(s.proxies.https, crate::ProxySlot::Invalid(_)));
     }
     // ReversedException is left over from the manual mode, and is not
     // taken for a list of the only hosts that use the proxy.
@@ -452,7 +450,7 @@ fn kde_files_are_merged_and_can_be_locked() {
         let s = merged(files, &KdeEnvironment::new()).unwrap();
         match &s.proxies.http {
             slot if slot.is_unset() => "Unset".into(),
-            slot @ crate::ProxySlot::Proxies(_) => slot.expect_proxy().to_string(),
+            slot @ crate::ProxySlot::Set(_) => slot.expect_proxy().to_string(),
             other => format!("{other:?}"),
         }
     };
@@ -561,10 +559,10 @@ fn discovery_gnome_enabled_slots_and_https_default() {
     let inherited = settings("3128", "0");
     assert!(inherited.proxies.http.expect_proxy().has_credentials());
     assert_eq!(inherited.proxies.https, inherited.proxies.http);
-    assert_eq!(
+    assert!(matches!(
         settings("bad", "0").proxies.https,
-        crate::ProxySlot::Unreadable
-    );
+        crate::ProxySlot::Invalid(_)
+    ));
     let own = settings("3128", "3129");
     assert!(!own.proxies.https.expect_proxy().has_credentials());
     assert_eq!(own.proxies.https.expect_proxy().host(), "q");
@@ -678,7 +676,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
 ",
     )
     .unwrap();
-    assert_eq!(s.proxies.http, crate::ProxySlot::Unreadable);
+    assert!(matches!(s.proxies.http, crate::ProxySlot::Invalid(_)));
     assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
 
     let s = gnome("org.gnome.system.proxy mode 'auto'").unwrap();
@@ -735,7 +733,7 @@ fn kde_settings() {
         "http://[::1]:3128"
     );
     let extra = mode("ProxyType=1\nhttpProxy=http://p 3128 extra").unwrap();
-    assert_eq!(extra.proxies.http, crate::ProxySlot::Unreadable);
+    assert!(matches!(extra.proxies.http, crate::ProxySlot::Invalid(_)));
     let broken = mode("ProxyType=1\nhttpsProxy=http://p notaport").unwrap();
     let target = Target::parse("https://a.x/").unwrap();
     assert!(broken.manual(&target).is_err());
@@ -862,9 +860,8 @@ fn discovery_separate_port_must_be_a_port() {
     ] {
         let mut s = SystemSettings::new(Origin::Gnome);
         s.set_at(RouteSlot::Http, Some((host, port)), Vocabulary::GSettings);
-        assert_eq!(
-            s.proxies.http,
-            crate::ProxySlot::Unreadable,
+        assert!(
+            matches!(s.proxies.http, crate::ProxySlot::Invalid(_)),
             "{host} {port}"
         );
     }
@@ -942,7 +939,10 @@ fn a_proxy_for_ftp_alone_waits_for_the_other_sources() {
     let fails = || Err(crate::Error::MissingEngine);
     let gnome = empty(Origin::Gnome);
     let usable = crate::ProxySlot::from(crate::Proxy::parse("p").unwrap());
-    for slot in [usable, crate::ProxySlot::Unreadable] {
+    for slot in [
+        usable,
+        crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
+    ] {
         let of = |found: Result<Option<SystemSettings>>| found.unwrap().unwrap().origin;
         let kde = ftp(Origin::Kde, slot.clone());
         for desktop in ["", "KDE"] {
@@ -968,7 +968,7 @@ fn damaged_strings_never_enable_discovery_or_disable_a_proxy() {
         assert!(!auto.auto_detect);
         assert_eq!(auto.pac, Some(PacSource::Unreadable));
         let manual = gnome(&format!("{SCHEMA} mode 'manual'\n{SCHEMA}.http host {bad}")).unwrap();
-        assert_eq!(manual.proxies.http, crate::ProxySlot::Unreadable);
+        assert!(matches!(manual.proxies.http, crate::ProxySlot::Invalid(_)));
     }
     assert!(
         gnome(&format!("{SCHEMA} mode 'auto'\n{SCHEMA} autoconfig-url ''"))

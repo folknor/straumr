@@ -10,7 +10,7 @@ pub(crate) mod news {
 }
 
 pub(crate) const VARIABLE_BYTES: usize = {
-    use crate::target::RouteSlot;
+    use crate::RouteSlot;
     let mut max = 0;
     let mut i = 0;
     while i < RouteSlot::ALL.len() {

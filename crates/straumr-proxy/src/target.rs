@@ -6,43 +6,7 @@ use crate::{
 use std::{fmt, net::IpAddr};
 use url::{Host, Url};
 
-// FTP can be selected by desktop settings. Giving it an environment
-// variable would suppress desktop discovery for every other destination.
-macro_rules! slots {
-    ($($slot:ident => $field:ident, $variable:expr, $($explicit:ident)?;)+) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub(crate) enum RouteSlot { $($slot,)+ }
-        impl RouteSlot {
-            pub const ALL: &'static [Self] = &[$(Self::$slot,)+];
-            pub const fn variable(self) -> Option<&'static str> {
-                match self { $(Self::$slot => $variable,)+ }
-            }
-            pub fn field(self) -> &'static str {
-                match self { $(Self::$slot => stringify!($field),)+ }
-            }
-            pub fn explicit(self, config: &crate::ProxyConfig) -> Option<(&'static str, &str)> {
-                match self { $(Self::$slot => slots!(@input config $($explicit)?),)+ }
-            }
-        }
-        impl crate::ManualProxies {
-            pub(crate) fn get(&self, key: RouteSlot) -> &crate::ProxySlot {
-                match key { $(RouteSlot::$slot => &self.$field,)+ }
-            }
-            pub(crate) fn set(&mut self, key: RouteSlot, value: crate::ProxySlot) {
-                match key { $(RouteSlot::$slot => self.$field = value,)+ }
-            }
-        }
-    };
-    (@input $config:ident $field:ident) => {Some((stringify!($field), &$config.$field))};
-    (@input $config:ident) => {None};
-}
-slots! {
-    Http => http, Some("HTTP_PROXY"), http;
-    Https => https, Some("HTTPS_PROXY"), https;
-    Ftp => ftp, None, ;
-    Fallback => fallback, Some("ALL_PROXY"), all;
-}
-
+use crate::RouteSlot;
 /// A normalized scheme outside the four web schemes. Only constructed
 /// through the same validation used for targets and bypass rules.
 #[derive(Debug, Clone, PartialEq, Eq)]

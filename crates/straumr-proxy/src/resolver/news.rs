@@ -158,7 +158,7 @@ impl Known {
 }
 
 /// Whose settings could not be read, and why.
-fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
+pub(super) fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
     let (origin, cause) = match error {
         Error::SystemRead(inner) => return failure(inner),
         Error::SettingsProgram { program, cause } => {

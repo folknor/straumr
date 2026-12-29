@@ -27,22 +27,6 @@ place is said in the hygiene accounts.
 
 # Choosing a proxy
 
-## PXY-008 - An invalid setting loses its reason and its place
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Invalidity outlives its explanation.** `environment` collapses UTF-8 and endpoint errors to the same unreadable marker and maintains a separate vector of names. `select` has to expect a matching entry. `SystemSettings::store` and `wininet::settings` discard the parse cause too. `manual` even discards the selected slot passed to its callback. A bad port and an unsupported FTP gateway from the same origin can yield the same error. Carry a redacted typed cause with each invalid slot, including source, slot, list index where known and original variable spelling. Make the invalid state require this evidence. Test that lookup and inspection agree on the chosen subject and that neither renders the value. Explicit `ConfigError` already preserves field and cause.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadable` with a typed table origin and slots of Unset, Set(nonempty proxies) or Invalid(problem). `Resolver::select` currently relies on `expect("invalid slot")`. `environment` discards both UTF-8 and proxy parse causes, `SystemSettings::store` and WinInet discard endpoint errors, and `SystemSettings::unreadable` encodes an unknown desktop mode as a bad fallback proxy. The latter causes inspection to blame a field that may never have been present. Preserve whole-source errors and selected-field errors separately. Keep malformed slots target-specific.
-
-## PXY-010 - Fields, options and problems are named by text
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`ConfigError.field`, `ConfigIssue::{Unreadable,Ignored,ZeroTimeout,SkippedBypass}` and `skipped_bypass_source` expose strings for closed choices. Use typed fields, options and the existing diagnostic bypass source or an equivalent domain enum. `InvalidSystemSettings(Origin)` loses the selected slot or script. `validate_with_settings` drops a typed read failure to SettingsReadFailed. Offer safe structured summaries from the same classification used for News. Keep raw inputs and arbitrary application errors out of Debug.
-
 # What the desktop and the system say
 
 ## PXY-021 - An unknown desktop or an unusable root is passed over silently
