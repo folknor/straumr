@@ -27,23 +27,15 @@ place is said in the hygiene accounts.
 
 # Benches
 
+## KIT-014 - Numeric-looking labels depend on a special list in the report writer
+
+Report::frame infers field types from Display output. A label such as "123" outside the special list gets a numeric tag and loses its string type in Lua. Give the writer an explicit way to report text and test numeric-looking labels through the decoder.
+
+# Fuzzers
+
 ## KIT-001 - Non-Unicode arguments can bypass fuzz CLI usage errors
 
 The fuzz CLI in devtools/fuzz-engine/src/cli.rs still collects std::env::args() into Unicode strings. A non-Unicode argument can panic before the usage handler runs.
-
-## KIT-006 - The times of the benches have no plan
-
-The idle observations now enforce the script ranges even on direct invocation. HTTP, server and SFTP share one deliberately distant timer, and SFTP uses a start barrier after preparation. Budget relationships for setup, observation, shutdown and outer guards still need a shared plan and fake-clock checks against Lua deadlines, including TLS connect entry, abandonment and drain. Guard new literal sleeps outside these definitions.
-
-## KIT-014 - The report of a bench is lines of text that lose their types
-
-The final report has a bounded counted frame and typed Lua decoding, and old revisions still have a legacy reader. Report::put still infers most field kinds from Display text. Replace this inference with declarations of names, units, kinds, build modes and per-operation denominators, and enforce them in the Lua decoder. Workload-specific checks remain independent.
-
-## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
-
-The command reader, measurement library, procfs counters, shared manifest, fixture author and measured binary now have separate modules or executables. Move host discovery to a leaf without diagnostics and preserve check_observer. The benchmark still aliases the unobserved test support dependency. Pass the TLS root fixture into machine.rs or move that helper into test TLS so generic support no longer reaches into a sibling's testdata.
-
-# Fuzzers
 
 ## KIT-029 - Which sources a pass covers is approximated
 
@@ -123,14 +115,12 @@ One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/s
 
 `devtools/fuzz/src/gzip.rs` uses its own 65,535 in an output bound based on the number of blocks and cuts. `straumr-server/src/web/compress/deflate/mod.rs` publishes the same `BLOCK` to the module already compiled by that harness. Use the encoder's block capacity for that implementation-dependent bound. Keep independent decompression with zlib-rs and independently chosen boundary cases.
 
-# Shared test crates and family tests
+## KIT-066 - Fuzz scheduler history checks
+
+The remaining verification concerns the scheduler's decisions and recorded reasons across a pass followed by failure, uncertain provenance, expired replay, a missing terminal record and a subsequent resolving pass.
 
 # Gate, lints and CI
 
 ## KIT-068 - The full gate runs over its runtime budget
 
 The previous full gate exceeded its runtime baseline while running more tests. The HTTP/2 shutdown tests now advance a HandClock for deadline cases. The remaining wall waits include observing real shutdown and quiet periods, and suite/streams.rs deliberately waits for live 100 ms heartbeats with no other wake source. The shared full pass must remeasure this changed suite. If it still exceeds the budget, the owner needs to decide whether to accept a new baseline.
-
-## KIT-066 - What a redesign of the tools should show
-
-The child protocol tests cover zero matches, wrong case, early return, panic and confirmed completion. All four measurement families use nearest rank, and phases have abandonment and marker-loss tests. Remaining gaps are scheduler history cases and exhaustive round trips of every command and peer record beyond the existing selected coverage.
