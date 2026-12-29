@@ -65,10 +65,10 @@ pub(super) fn fault(e: &io::Error) -> crate::ProxyTlsFault {
 /// before any byte arrives (a worker thread, the engine), and only the
 /// transport's failures may fall through to the next route.
 pub(crate) struct Heard {
-    pub socket: NetworkStream,
-    pub first_byte: Option<Arc<ProgressMark>>,
+    pub(super) socket: NetworkStream,
+    pub(super) first_byte: Option<Arc<ProgressMark>>,
     /// Set until the handshake ends.
-    pub handshake: Option<Arc<Attempt>>,
+    pub(super) handshake: Option<Arc<Attempt>>,
 }
 impl Heard {
     /// A handshake is polled once more after its time is up, to see whether the

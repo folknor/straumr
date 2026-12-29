@@ -8,7 +8,7 @@ pub(super) struct Question {
 }
 
 /// What the script's thread has to say, once.
-struct Reply<T> {
+pub(super) struct Reply<T> {
     answer: Result<T>,
     /// What happened on that thread, for whoever gets the reply to report. Until then that
     /// one is waited for by others, and a logger that asks the script would be too.
