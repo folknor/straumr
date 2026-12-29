@@ -3,7 +3,7 @@ use crate::RequestHead;
 use std::net::{IpAddr, Ipv6Addr};
 use straumr_http_core::grammar::{is_ows, is_token, trim_ows};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forwarding {
     XForwardedFor,
     RealIp,
@@ -12,7 +12,7 @@ pub enum Forwarding {
 /// Why there is no client address to trust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum WalkError {
+pub enum WalkProblem {
     /// A trusted proxy has not sent the header.
     Missing,
     /// The header is not of its form, or names no address.
@@ -20,7 +20,7 @@ pub enum WalkError {
     /// There are more trusted proxies than the limit.
     TooManyHops,
 }
-impl std::fmt::Display for WalkError {
+impl std::fmt::Display for WalkProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Missing => "a trusted proxy sent no forwarding header",
@@ -29,58 +29,132 @@ impl std::fmt::Display for WalkError {
         })
     }
 }
-impl std::error::Error for WalkError where Self: Send + Sync + 'static {}
-/// Only trust proxies that append to or replace the selected field. Walk
-/// repeated field lines from right to left. Never fall back to another field.
-pub fn client_ip(
-    h: &RequestHead<'_>,
-    peer: IpAddr,
-    header: Forwarding,
+impl std::error::Error for WalkProblem where Self: Send + Sync + 'static {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkError {
+    pub field: Forwarding,
+    pub max_hops: usize,
+    pub problem: WalkProblem,
+}
+impl std::fmt::Display for WalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({} with a limit of {} hops)",
+            self.problem,
+            self.field.rule().name,
+            self.max_hops
+        )
+    }
+}
+impl std::error::Error for WalkError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Peer,
+    Header { field: Forwarding, hops: usize },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientAddress {
+    pub address: IpAddr,
+    pub origin: Origin,
+}
+struct Rule {
+    name: &'static str,
+    singleton: bool,
+    quoted: bool,
+    parse: fn(&[u8]) -> Result<IpAddr, WalkProblem>,
+}
+impl Forwarding {
+    fn rule(self) -> Rule {
+        match self {
+            Self::XForwardedFor => Rule {
+                name: "x-forwarded-for",
+                singleton: false,
+                quoted: false,
+                parse: parse_xff_entry,
+            },
+            Self::RealIp => Rule {
+                name: "x-real-ip",
+                singleton: true,
+                quoted: false,
+                parse: parse_xff_entry,
+            },
+            Self::Forwarded => Rule {
+                name: "forwarded",
+                singleton: false,
+                quoted: true,
+                parse: parse_forwarded_element,
+            },
+        }
+    }
+}
+
+/// Configure one per listener. Trust only proxies that append to or replace the selected field.
+pub struct Policy<F> {
+    field: Forwarding,
     max_hops: usize,
-    trusted: impl Fn(IpAddr) -> bool,
-) -> Result<IpAddr, WalkError> {
-    let mut ip = peer.to_canonical();
-    if !trusted(ip) {
-        return Ok(ip);
-    }
-    let name = match header {
-        Forwarding::XForwardedFor => "x-forwarded-for",
-        Forwarding::RealIp => "x-real-ip",
-        Forwarding::Forwarded => "forwarded",
-    };
-    let lines: Vec<_> = h.header_all(name).collect();
-    if lines.is_empty() {
-        return Err(WalkError::Missing);
-    }
-    if header == Forwarding::RealIp && (lines.len() != 1 || lines[0].contains(&b',')) {
-        return Err(WalkError::Malformed);
-    }
-    let quoted = header == Forwarding::Forwarded;
-    let mut walked = 0;
-    for line in lines.into_iter().rev() {
-        if line.trim_ascii().is_empty() {
-            return Err(WalkError::Malformed);
-        }
-        for entry in RevElements::new(line, quoted) {
-            walked += 1;
-            if walked > max_hops {
-                return Err(WalkError::TooManyHops);
-            }
-            let addr = if quoted {
-                parse_forwarded_element(entry?)?
-            } else {
-                parse_xff_entry(entry?)?
-            };
-            ip = addr.to_canonical();
-            if !trusted(ip) {
-                return Ok(ip);
-            }
+    trusted: F,
+}
+impl<F: Fn(IpAddr) -> bool> Policy<F> {
+    pub fn new(field: Forwarding, max_hops: usize, trusted: F) -> Self {
+        Self {
+            field,
+            max_hops,
+            trusted,
         }
     }
-    if walked == 0 {
-        return Err(WalkError::Malformed);
+    /// Walk repeated field lines from right to left. Never fall back to another field.
+    pub fn resolve(&self, h: &RequestHead<'_>, peer: IpAddr) -> Result<ClientAddress, WalkError> {
+        let address = peer.to_canonical();
+        if !(self.trusted)(address) {
+            return Ok(ClientAddress {
+                address,
+                origin: Origin::Peer,
+            });
+        }
+        self.walk(h).map_err(|problem| WalkError {
+            field: self.field,
+            max_hops: self.max_hops,
+            problem,
+        })
     }
-    Ok(ip)
+    fn walk(&self, h: &RequestHead<'_>) -> Result<ClientAddress, WalkProblem> {
+        let rule = self.field.rule();
+        let lines: Vec<_> = h.header_all(rule.name).collect();
+        if lines.is_empty() {
+            return Err(WalkProblem::Missing);
+        }
+        if rule.singleton && (lines.len() != 1 || lines[0].contains(&b',')) {
+            return Err(WalkProblem::Malformed);
+        }
+        let mut hops = 0;
+        let mut last = None;
+        for line in lines.into_iter().rev() {
+            if line.trim_ascii().is_empty() {
+                return Err(WalkProblem::Malformed);
+            }
+            for entry in RevElements::new(line, rule.quoted) {
+                if hops == self.max_hops {
+                    return Err(WalkProblem::TooManyHops);
+                }
+                hops += 1;
+                let address = (rule.parse)(entry?)?.to_canonical();
+                let client = ClientAddress {
+                    address,
+                    origin: Origin::Header {
+                        field: self.field,
+                        hops,
+                    },
+                };
+                if !(self.trusted)(address) {
+                    return Ok(client);
+                }
+                last = Some(client);
+            }
+        }
+        last.ok_or(WalkProblem::Malformed)
+    }
 }
 // Adapted from serve-net (MIT), see NOTICE.
 /// The elements of one list line, from the right: commas split (outside
@@ -112,13 +186,13 @@ impl<'h> RevElements<'h> {
 }
 
 impl<'h> Iterator for RevElements<'h> {
-    type Item = Result<&'h [u8], WalkError>;
+    type Item = Result<&'h [u8], WalkProblem>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
             self.failed = false;
             self.end = 0;
-            return Some(Err(WalkError::Malformed));
+            return Some(Err(WalkProblem::Malformed));
         }
         while self.end > 0 {
             let mut i = self.end;
@@ -134,7 +208,7 @@ impl<'h> Iterator for RevElements<'h> {
             }
             if quoted {
                 self.end = 0;
-                return Some(Err(WalkError::Malformed));
+                return Some(Err(WalkProblem::Malformed));
             }
             let (s, e) = trim_span(self.line, i, self.end);
             // Past the comma (or at the start of the line).
@@ -162,21 +236,21 @@ fn trim_span(line: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
 
 /// An `X-Forwarded-For` entry: an IPv4 or IPv6 literal, IPv6 optionally in
 /// brackets, no port, no zone id.
-fn parse_xff_entry(entry: &[u8]) -> Result<IpAddr, WalkError> {
-    let text = core::str::from_utf8(entry).map_err(|_| WalkError::Malformed)?;
+fn parse_xff_entry(entry: &[u8]) -> Result<IpAddr, WalkProblem> {
+    let text = core::str::from_utf8(entry).map_err(|_| WalkProblem::Malformed)?;
     let inner = match text.strip_prefix('[') {
         Some(rest) => {
-            let v6 = rest.strip_suffix(']').ok_or(WalkError::Malformed)?;
-            let ip: Ipv6Addr = v6.parse().map_err(|_| WalkError::Malformed)?;
+            let v6 = rest.strip_suffix(']').ok_or(WalkProblem::Malformed)?;
+            let ip: Ipv6Addr = v6.parse().map_err(|_| WalkProblem::Malformed)?;
             return Ok(IpAddr::V6(ip));
         }
         None => text,
     };
-    inner.parse().map_err(|_| WalkError::Malformed)
+    inner.parse().map_err(|_| WalkProblem::Malformed)
 }
 
 /// A `Forwarded` element: `;`-separated pairs; its `for=` node is the entry.
-fn parse_forwarded_element(element: &[u8]) -> Result<IpAddr, WalkError> {
+fn parse_forwarded_element(element: &[u8]) -> Result<IpAddr, WalkProblem> {
     let mut node = None;
     // RFC 7239 section 4 requires every parameter name to be unique
     // within its element, including extension parameters.
@@ -184,15 +258,15 @@ fn parse_forwarded_element(element: &[u8]) -> Result<IpAddr, WalkError> {
     for_each_pair(element, |name, value| {
         if name.eq_ignore_ascii_case(b"for") {
             if node.is_some() {
-                return Err(WalkError::Malformed);
+                return Err(WalkProblem::Malformed);
             }
             node = Some(parse_node(value)?);
         } else if !others.insert(name.to_ascii_lowercase()) {
-            return Err(WalkError::Malformed);
+            return Err(WalkProblem::Malformed);
         }
         Ok(())
     })?;
-    node.ok_or(WalkError::Malformed)
+    node.ok_or(WalkProblem::Malformed)
 }
 
 /// Calls `f(name, value)` for every `name=value` pair of an element, with the
@@ -200,38 +274,38 @@ fn parse_forwarded_element(element: &[u8]) -> Result<IpAddr, WalkError> {
 /// parameter this server reads may contain one.
 fn for_each_pair<'e>(
     element: &'e [u8],
-    mut f: impl FnMut(&'e [u8], &'e [u8]) -> Result<(), WalkError>,
-) -> Result<(), WalkError> {
+    mut f: impl FnMut(&'e [u8], &'e [u8]) -> Result<(), WalkProblem>,
+) -> Result<(), WalkProblem> {
     let mut rest = element;
     loop {
         let rest_trim = trim_ows(rest);
         if rest_trim.is_empty() {
-            return Err(WalkError::Malformed);
+            return Err(WalkProblem::Malformed);
         }
         let eq = rest_trim
             .iter()
             .position(|&b| b == b'=')
-            .ok_or(WalkError::Malformed)?;
+            .ok_or(WalkProblem::Malformed)?;
         let name = &rest_trim[..eq];
         if !is_token(name) {
-            return Err(WalkError::Malformed);
+            return Err(WalkProblem::Malformed);
         }
         let after = &rest_trim[eq + 1..];
         let (value, tail) = if after.first() == Some(&b'"') {
             let close = after[1..]
                 .iter()
                 .position(|&b| b == b'"')
-                .ok_or(WalkError::Malformed)?;
+                .ok_or(WalkProblem::Malformed)?;
             let value = &after[1..1 + close];
             if value.contains(&b'\\') {
-                return Err(WalkError::Malformed);
+                return Err(WalkProblem::Malformed);
             }
             (value, &after[close + 2..])
         } else {
             let end = after.iter().position(|&b| b == b';').unwrap_or(after.len());
             let value = trim_ows(&after[..end]);
             if !is_token(value) {
-                return Err(WalkError::Malformed);
+                return Err(WalkProblem::Malformed);
             }
             (value, &after[end..])
         };
@@ -241,7 +315,7 @@ fn for_each_pair<'e>(
             return Ok(());
         }
         if tail[0] != b';' {
-            return Err(WalkError::Malformed);
+            return Err(WalkProblem::Malformed);
         }
         rest = &tail[1..];
     }
@@ -249,22 +323,22 @@ fn for_each_pair<'e>(
 
 /// An RFC 7239 node with a usable address. Unknown and obfuscated node
 /// names give no address. The optional port may itself be obfuscated.
-fn parse_node(value: &[u8]) -> Result<IpAddr, WalkError> {
-    let text = core::str::from_utf8(value).map_err(|_| WalkError::Malformed)?;
+fn parse_node(value: &[u8]) -> Result<IpAddr, WalkProblem> {
+    let text = core::str::from_utf8(value).map_err(|_| WalkProblem::Malformed)?;
     let (host, port) = if let Some(rest) = text.strip_prefix('[') {
-        let close = rest.find(']').ok_or(WalkError::Malformed)?;
-        let ip: Ipv6Addr = rest[..close].parse().map_err(|_| WalkError::Malformed)?;
+        let close = rest.find(']').ok_or(WalkProblem::Malformed)?;
+        let ip: Ipv6Addr = rest[..close].parse().map_err(|_| WalkProblem::Malformed)?;
         (IpAddr::V6(ip), &rest[close + 1..])
     } else {
         let (h, p) = match text.find(':') {
             Some(at) => (&text[..at], &text[at..]),
             None => (text, ""),
         };
-        let ip = h.parse().map_err(|_| WalkError::Malformed)?;
+        let ip = h.parse().map_err(|_| WalkProblem::Malformed)?;
         (IpAddr::V4(ip), p)
     };
     if !port.is_empty() {
-        let p = port.strip_prefix(':').ok_or(WalkError::Malformed)?;
+        let p = port.strip_prefix(':').ok_or(WalkProblem::Malformed)?;
         let valid = if let Some(id) = p.strip_prefix('_') {
             !id.is_empty()
                 && id
@@ -274,7 +348,7 @@ fn parse_node(value: &[u8]) -> Result<IpAddr, WalkError> {
             p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
         };
         if !valid {
-            return Err(WalkError::Malformed);
+            return Err(WalkProblem::Malformed);
         }
     }
     Ok(host)

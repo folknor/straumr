@@ -199,13 +199,8 @@ fn escaped_body_cannot_read_another_request() {
 fn forwarding_spoofs() {
     use Forwarding::*;
     let resolve = |s: &str, which, hops| {
-        client_ip(
-            &head(s).view(),
-            "127.0.0.1".parse().unwrap(),
-            which,
-            hops,
-            |ip| ip.is_loopback(),
-        )
+        Policy::new(which, hops, |ip| ip.is_loopback())
+            .resolve(&head(s).view(), "127.0.0.1".parse().unwrap())
     };
     assert_eq!(
         resolve(
@@ -214,6 +209,7 @@ fn forwarding_spoofs() {
             2
         )
         .unwrap()
+        .address
         .to_string(),
         "192.0.2.3"
     );
@@ -224,15 +220,22 @@ fn forwarding_spoofs() {
             1
         )
         .unwrap()
+        .address
         .to_string(),
         "2001:db8::2"
     );
     assert_eq!(
         resolve("X-Real-IP: 192.0.2.2\r\n", RealIp, 1)
             .unwrap()
+            .address
             .to_string(),
         "192.0.2.2"
     );
+    let error = resolve("X-Real-IP: sentinel\r\n", RealIp, 3).unwrap_err();
+    assert_eq!(error.field, RealIp);
+    assert_eq!(error.max_hops, 3);
+    assert_eq!(error.problem, WalkProblem::Malformed);
+    assert!(!format!("{error} {error:?}").contains("sentinel"));
     for (s, h) in [
         ("X-Real-IP: 1.2.3.4\r\nX-Real-IP: 5.6.7.8\r\n", RealIp),
         ("Forwarded: for=unknown\r\n", Forwarded),
@@ -242,14 +245,11 @@ fn forwarding_spoofs() {
         ("X-Real-IP: 1.2.3.4\r\n", XForwardedFor),
     ] {
         assert!(resolve(s, h, 1).is_err());
-        assert_eq!(
-            client_ip(&head(s).view(), "192.0.2.9".parse().unwrap(), h, 1, |_| {
-                false
-            })
-            .unwrap()
-            .to_string(),
-            "192.0.2.9"
-        );
+        let direct = Policy::new(h, 1, |_| false)
+            .resolve(&head(s).view(), "192.0.2.9".parse().unwrap())
+            .unwrap();
+        assert_eq!(direct.address.to_string(), "192.0.2.9");
+        assert_eq!(direct.origin, Origin::Peer);
     }
 }
 #[test]
@@ -802,12 +802,9 @@ fn web_contract_nested_miss_has_no_route_parameters() {
 #[test]
 fn web_contract_forwarded_element_grammar() {
     let resolve = |entry: &str| {
-        client_ip(
+        Policy::new(Forwarding::Forwarded, 2, |ip| ip.is_loopback()).resolve(
             &head(&format!("Forwarded: {entry}\r\n")).view(),
             "127.0.0.1".parse().unwrap(),
-            Forwarding::Forwarded,
-            2,
-            |ip| ip.is_loopback(),
         )
     };
     for invalid in [
@@ -816,11 +813,25 @@ fn web_contract_forwarded_element_grammar() {
         "for=192.0.2.1;proto=http;Proto=https",
         "for=192.0.2.1;ext=a;EXT=b",
     ] {
-        assert_eq!(resolve(invalid), Err(WalkError::Malformed), "{invalid}");
+        assert_eq!(
+            resolve(invalid),
+            Err(WalkError {
+                field: Forwarding::Forwarded,
+                max_hops: 2,
+                problem: WalkProblem::Malformed
+            }),
+            "{invalid}"
+        );
     }
     assert_eq!(
         resolve("for=\"192.0.2.1:_a-1._\";proto=https, for=127.0.0.2;proto=http").unwrap(),
-        "192.0.2.1".parse::<std::net::IpAddr>().unwrap()
+        ClientAddress {
+            address: "192.0.2.1".parse::<std::net::IpAddr>().unwrap(),
+            origin: Origin::Header {
+                field: Forwarding::Forwarded,
+                hops: 2
+            }
+        }
     );
 }
 
