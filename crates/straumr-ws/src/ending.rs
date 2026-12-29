@@ -11,7 +11,7 @@ use crate::{
     OwnedCloseFrame,
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
-    error::{Error, WsError, is_timeout, said_by_peer},
+    error::{Error, WsError, explanation, is_timeout},
     keepalive::Millis,
     tuning::{SEARCH_READ, SEARCH_RETRIES},
 };
@@ -646,8 +646,10 @@ impl Driver {
 
     fn give_up(&mut self, now: Duration, error: Error) {
         self.conn.start_ending(now);
-        let explains = matches!(&error, Error::Io(e) if said_by_peer(e));
-        let error = self.write_failure().filter(|_| !explains).unwrap_or(error);
+        let error = match self.write_failure() {
+            Some(lost) => explanation(error).unwrap_or(lost),
+            None => error,
+        };
         self.conn.give_up(match error {
             Error::Io(_) | Error::Protocol(WsError::WriteTimeout) => GiveUp::Transport,
             _ => GiveUp::CloseTimeout,

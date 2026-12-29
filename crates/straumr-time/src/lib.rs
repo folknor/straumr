@@ -35,7 +35,8 @@ pub use clock::{
 };
 pub use loss::{
     LAST_ANSWER_TIME, apart, ask_past_loss, discard_foreign, foreign, is_news_of_loss,
-    news_of_loss, read_past_loss, read_until_loss, repoll, say_loss, waits_past_loss,
+    news_of_loss, read_past_loss, read_until_loss, repoll, say_loss, simultaneous_loss,
+    waits_past_loss,
 };
 #[doc(hidden)]
 pub use over::known;

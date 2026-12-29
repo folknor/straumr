@@ -143,14 +143,30 @@ pub fn ask_past_loss<T>(
 ) -> (Asked<io::Result<T>>, Option<io::Error>) {
     // No poll waits, so there is nothing to end for the news.
     let (asked, lost) = read_past_loss(|| ask(cx, poll));
-    let failed = matches!(&asked, Asked::Ready(Err(e)) if e.kind() != io::ErrorKind::Interrupted);
-    // A discarded error can run another stream in its destructor. The caller's
-    // listener and poll mark have already been restored.
-    if failed && lost.is_some() {
-        apart(|| drop(lost));
-        return (asked, None);
-    }
+    let failure = match &asked {
+        Asked::Ready(Err(e)) => Some(e),
+        _ => None,
+    };
+    let lost = simultaneous_loss(lost, failure);
     (asked, lost)
+}
+
+/// Resolve simultaneous input and output failures after the driver has
+/// classified retryable timeouts. Only a permanent read error supersedes
+/// the output loss. Disposing of it cannot mark a surrounding poll.
+#[must_use]
+pub fn simultaneous_loss(
+    lost: Option<io::Error>,
+    failure: Option<&io::Error>,
+) -> Option<io::Error> {
+    if lost.is_some()
+        && failure.is_some_and(|e| e.kind() != io::ErrorKind::Interrupted && !is_news_of_loss(e))
+    {
+        discard_foreign(lost);
+        None
+    } else {
+        lost
+    }
 }
 
 /// Whether the read that runs in this thread belongs to a caller of [`read_past_loss`], who ends

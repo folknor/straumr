@@ -63,20 +63,6 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 # What a wait proves
 
-## WAIT-018 - Which failure wins if a read also finds lost output is decided in several places
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`loss::ask_past_loss` suppresses a simultaneous loss for a final read error and keeps it for Interrupted. WS `blocking.rs::take_in` repeats this over ReadFeedback. WS `opening.rs::receive` repeats it over Asked, with special handling for news and EOF. HTTP `session.rs` and WS `tokio.rs` already consume the shared poll helper. The rules agree on ordinary terminal errors and interruptions. A blocking retryable timeout is classified before this decision, while an async stream-returned timeout counts as final. Opening additionally prefers the loss over unexplained EOF. Keep that protocol choice local.
-
-The disposal paths already differ. `ask_past_loss` drops displaced loss inside `apart`, with a destructor test in loss.rs. `take_in` uses Option::filter after the outer listener has been restored. `receive` also drops unused losses after restoration, including the ignored second element in PastLoss. An arbitrary error destructor that calls say_loss or put_off can affect an enclosing listener or poll in those cases. Centralize precedence and isolated disposal in a read observation with a classified input and optional output failure. Make the listening policy explicit using the three modes already visible in WS opening. Keep first-loss selection inside the listener. A bare tuple leaves every adapter responsible for this discipline.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-blocking::take_in filters a simultaneous loss when ReadFeedback is Failed other than Interrupted. Turn::watch_read relies on straumr_time::ask_past_loss, which independently filters a ready permanent read error. opening::receive matches terminal errors, news, EOF and interrupted reads itself. They agree on ordinary terminal read errors. The time helper additionally drops the superseded loss inside apart. The blocking filter drops it directly. A foreign payload destructor can run other I/O. Put the simultaneous-result rule and isolated disposal in straumr-time, after each adapter has classified temporary outcomes. Keep the distinction between a blocking timeout and a final poll error.
-
-For a *previously known* loss, opening::drive_client plus refusal and Driver::{hold,give_up} independently prefer a peer explanation to the failed write. They share said_by_peer's immediate-payload test. A refusal explains an opening failure, a valid Close remains deliverable on an open connection, and ordinary malformed input does not replace the write error. Keep those protocol outcomes separate. Give the common choice between a previous write failure and a later I/O explanation one owner in the WS driver. Preserve tests/failed_writes.rs, tests/last_answers.rs and ending/tests::an_alert_explains_a_failed_write.
-
 ## WAIT-022 - Timekeeping and the protocol of streams are one crate
 
 *Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*

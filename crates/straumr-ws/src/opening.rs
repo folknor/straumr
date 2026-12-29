@@ -16,7 +16,7 @@ use straumr_time::{
 use crate::{
     AcceptPolicy, Accepted, Acceptor, ClientOpening, ClientOptions, Connection, Error,
     RequestRefusal,
-    error::{is_timeout, said_by_peer},
+    error::{explanation, is_timeout},
 };
 
 /// The time that `accept`, `accept_with`, `connect` and `connect_with` have for the whole
@@ -154,10 +154,18 @@ async fn receive<T>(
             let (read, loss) = match listen {
                 Listen::No => (read(), None),
                 Listen::UntilLoss => read_until_loss(read),
-                Listen::PastLoss => (read_past_loss(read).0, None),
+                Listen::PastLoss => {
+                    let (read, repeated) = read_past_loss(read);
+                    straumr_time::discard_foreign(repeated);
+                    (read, None)
+                }
             };
             // What the stream calls a timeout is its end, and not that of the time for the opening.
-            let loss = loss.map(over);
+            let failure = match &read {
+                Asked::Ready(Err(e)) => Some(e),
+                _ => None,
+            };
+            let loss = straumr_time::simultaneous_loss(loss, failure).map(over);
             if loss.is_some() {
                 io.lost();
             }
@@ -177,7 +185,10 @@ async fn receive<T>(
                     let ended = loss.unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into());
                     return Poll::Ready(Err(Cut::Failed(ended)));
                 }
-                Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => None,
+                Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    straumr_time::discard_foreign(e);
+                    None
+                }
                 Asked::Ready(Err(e)) if is_news_of_loss(&e) => Some(e),
                 // It says itself what it was.
                 Asked::Ready(Err(e)) => return Poll::Ready(Err(Cut::Failed(e))),
@@ -189,6 +200,7 @@ async fn receive<T>(
                 Asked::Nothing | Asked::PutOff => None,
             };
             if let Some(loss) = loss {
+                straumr_time::discard_foreign(failed);
                 return Poll::Ready(Err(Cut::Lost(loss)));
             }
             if let Some(error) = failed {
@@ -377,10 +389,11 @@ pub(crate) async fn drive_client(
     let heard = within(end, receive(io, Listen::PastLoss, &mut parse)).await;
     let explained = match heard.filter(|_| !io.expired()) {
         Some(Ok((reply, _))) => refusal(reply),
-        Some(Err(Cut::Failed(read))) if said_by_peer(&read) => Some(read.into()),
+        Some(Err(Cut::Failed(read))) => explanation(read.into()),
         _ => None,
     };
     if let Some(explained) = explained {
+        straumr_time::discard_foreign(lost);
         return Err(explained);
     }
     if whole.is_some_and(|end| end.expired()) {

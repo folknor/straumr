@@ -547,9 +547,11 @@ impl<S: Read + Write> WebSocket<S> {
             }
             _ => {}
         }
-        let failed =
-            matches!(&read, ReadFeedback::Failed(e) if e.kind() != io::ErrorKind::Interrupted);
-        if let Some(loss) = loss.filter(|_| !failed) {
+        let failure = match &read {
+            ReadFeedback::Failed(e) => Some(e),
+            _ => None,
+        };
+        if let Some(loss) = straumr_time::simultaneous_loss(loss, failure) {
             self.driver.lost(self.elapsed(), turn, loss);
         }
         read
