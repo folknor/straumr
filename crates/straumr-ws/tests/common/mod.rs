@@ -2,8 +2,6 @@
 //! input split into pieces, draining its output after every poll the way a
 //! real I/O loop does.
 
-#![allow(dead_code)]
-
 use straumr_ws::{
     Connection, Event, WsError,
     frame::{FrameHeader, Opcode, apply_mask},

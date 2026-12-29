@@ -10,6 +10,10 @@
 //!
 //! [`wipe`]: straumr_ws::Connection::wipe
 
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod common;
 
 use common::client_frame;

@@ -2,11 +2,11 @@
 //! deadlines of its own, writes that fail, reads cut anywhere, a slow
 //! caller, a peer that misbehaves.
 
-mod common;
+use crate::common;
 
-#[path = "blocking_driver/backpressure.rs"]
+#[path = "../blocking_driver/backpressure.rs"]
 mod backpressure;
-#[path = "blocking_driver/socket_timers.rs"]
+#[path = "../blocking_driver/socket_timers.rs"]
 mod socket_timers;
 
 use std::{

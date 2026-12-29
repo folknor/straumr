@@ -4,7 +4,7 @@
 //! compression threats, T-19 to T-21, come down to one test: there is no
 //! compression to attack.
 
-mod common;
+use crate::common;
 
 use common::{Ev, client_frame, drive, server_frame};
 use straumr_ws::{

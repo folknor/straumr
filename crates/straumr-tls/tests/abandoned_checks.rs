@@ -18,7 +18,6 @@ use straumr_tls::{
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-#[allow(dead_code)]
 mod support;
 
 const LIMIT: usize = 64;

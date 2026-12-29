@@ -1,5 +1,5 @@
 //! Check exactly what each operation tells.
-mod common;
+use crate::common;
 
 use std::time::Duration;
 use straumr_diagnostics::{Event, EventSubject, Level, WsFailure};

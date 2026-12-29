@@ -1,7 +1,7 @@
 //! `feed_all`: a read of any size, handed over whole, gives the same events
 //! as the same bytes fed piece by piece, wherever the reads cut the frames.
 
-mod common;
+use crate::common;
 
 use common::{Ev, client_frame, close_payload, drive};
 use straumr_ws::{Connection, Event};

@@ -15,7 +15,7 @@
 //! - Every frame shape round-trips through encode and decode, and masking
 //!   is its own inverse at any offset.
 
-mod common;
+use crate::common;
 
 use common::{Ev, client_frame, drive, split};
 use proptest::prelude::*;

@@ -4,19 +4,19 @@
 
 #![cfg(feature = "tokio")]
 
-mod common;
+use crate::common;
 
-#[path = "async_driver/closing.rs"]
+#[path = "../async_driver/closing.rs"]
 mod closing;
-#[path = "async_driver/halves.rs"]
+#[path = "../async_driver/halves.rs"]
 mod halves;
-#[path = "async_driver/opening.rs"]
+#[path = "../async_driver/opening.rs"]
 mod opening;
-#[path = "async_driver/panics.rs"]
+#[path = "../async_driver/panics.rs"]
 mod panics;
-#[path = "async_driver/sink.rs"]
+#[path = "../async_driver/sink.rs"]
 mod sink;
-#[path = "async_driver/timers.rs"]
+#[path = "../async_driver/timers.rs"]
 mod timers;
 
 use std::{

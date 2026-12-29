@@ -3,7 +3,7 @@
 //! an HTTP layer, the facts a server needs for its policy (Origin, Host,
 //! target), refusals, and RFC 6455's own example.
 
-mod common;
+use crate::common;
 
 use proptest::prelude::*;
 use straumr_ws::{

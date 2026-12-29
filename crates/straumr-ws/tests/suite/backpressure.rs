@@ -1,7 +1,7 @@
 //! The output budget and its control headroom (slow consumers), split
 //! borrows, detaching messages, prepared messages, counters, and wiping.
 
-mod common;
+use crate::common;
 
 use common::{client_frame, decode_frames, drive};
 use straumr_ws::frame::ControlPayload;

@@ -2,7 +2,7 @@
 //! `next_deadline`), the slow-message and close-hang defenses, and
 //! `should_close_transport`.
 
-mod common;
+use crate::common;
 
 use core::time::Duration;
 

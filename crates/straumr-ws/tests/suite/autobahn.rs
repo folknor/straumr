@@ -11,7 +11,7 @@
 //! They are its behaviour written down as data. The suite itself is run by hand, see
 //! `docs/test-environment.md`.
 
-mod common;
+use crate::common;
 
 use common::{Ev, KEY, client_frame, close_payload, decode_frames, drive, raw, server_frame};
 use straumr_ws::{Connection, Limits, WsError, frame::Opcode};

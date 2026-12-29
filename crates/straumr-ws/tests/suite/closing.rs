@@ -2,7 +2,7 @@
 //! in both orders, including Pings in flight, data still delivered while
 //! closing, and EOF handling.
 
-mod common;
+use crate::common;
 
 use common::{Ev, client_frame, close_payload, decode_frames, drive, raw, server_frame};
 use straumr_ws::{CloseCode, Connection, Event, Limits, State, WsError, frame::Opcode};

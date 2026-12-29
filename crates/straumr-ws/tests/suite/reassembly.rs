@@ -1,6 +1,6 @@
 //! Frame budgets, input buffering and reassembly across read boundaries.
 
-mod common;
+use crate::common;
 
 use common::{Ev, client_frame, drive};
 use straumr_ws::{

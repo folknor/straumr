@@ -15,6 +15,10 @@ use straumr_test_support::Heap;
 #[global_allocator]
 static GLOBAL: Heap = Heap::new();
 
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod common;
 
 fn frame_into(out: &mut Vec<u8>, b0: u8, payload: &[u8]) {

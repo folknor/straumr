@@ -2,15 +2,24 @@
 //! made-up heaps, and the settings of the tests of this crate. The soak itself is in
 //! `soak.rs`, whose allocator allows no other test beside it.
 
+#[path = "support/model_settings.rs"]
+mod model_settings;
+#[path = "support/soak_settings.rs"]
+mod soak_settings;
 #[path = "support/soak.rs"]
 mod support;
 #[path = "support/test_env.rs"]
+#[expect(
+    dead_code,
+    reason = "the settings test passes its own values to parse and never reads the environment"
+)]
 mod test_env;
 
 use std::env::VarError;
 
+use model_settings::MODEL_SEEDS;
+use soak_settings::{SOAK_PAIRS, SOAK_ROUNDS};
 use support::{Progress, Seen, Soak, Trend};
-use test_env::{MODEL_SEEDS, SOAK_PAIRS, SOAK_ROUNDS};
 
 /// Too short to say anything about growth.
 #[test]
