@@ -18,11 +18,12 @@ use super::HelperEnvironment;
 use straumr_crypto::Zeroizing;
 use straumr_diagnostics::{
     Event, ProcessOwner, ProxyHelperQuery,
-    process::{Reaper, is_gone},
+    process::{Capacity, Lease, Reaper, is_gone},
     report,
 };
 use straumr_http::Cutoff;
 
+static HELPERS: Capacity = Capacity::new(helper::READERS);
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
 
 /// A program that is ended with its owner, if it is not over by then. Nobody waits for that
@@ -30,19 +31,21 @@ static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READE
 /// after any more. Empty if the program is not ours any more.
 struct Running {
     child: Option<Child>,
-    slot: Arc<async_lock::SemaphoreGuard<'static>>,
-    reaper: Reaper,
+    slot: Lease,
+    reaper: Option<Reaper>,
 }
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
             // To let go of a place wakes nobody and runs nobody's code: all take one at once
             // or not at all.
-            let slot = Box::new(Arc::clone(&self.slot));
+            let slot = self.slot.clone();
             // It tells what fails, and the lookup has its answer without that.
-            let _stopped = self
-                .reaper
-                .stop(child, Some(slot), ProcessOwner::ProxyHelper);
+            let _stopped = self.reaper.take().expect("one child").stop(
+                child,
+                Some(slot),
+                ProcessOwner::ProxyHelper,
+            );
         }
     }
 }
@@ -86,8 +89,13 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let until = end.clone();
-    aside(end, &READERS, move |slot| supervise(command, slot, &until))
-        .unwrap_or_else(|why| Err(why.into()))
+    let slot = HELPERS
+        .reserve()
+        .map_err(|_| Failure::Worker(WorkerFailure::Capacity))?;
+    aside(end, &READERS, move |_reader| {
+        supervise(command, slot, &until)
+    })
+    .unwrap_or_else(|why| Err(why.into()))
 }
 
 /// Standard output, untranslated and in UTF-8. None when the program is
@@ -139,14 +147,10 @@ fn unread(why: Unanswered) -> Failure {
 }
 
 /// What the program printed and how it ended. None if there is no such program.
-fn supervise(
-    mut command: Command,
-    slot: async_lock::SemaphoreGuard<'static>,
-    end: &Cutoff,
-) -> Output {
+fn supervise(mut command: Command, slot: Lease, end: &Cutoff) -> Output {
     // Held until the program is over and its output is read. Either can take longer than
     // this does.
-    let slot = Arc::new(slot);
+
     let reaper = straumr_diagnostics::process::reaper()
         .map_err(|error| Failure::Worker(WorkerFailure::Start(error)))?;
     let child = match command.spawn() {
@@ -156,8 +160,8 @@ fn supervise(
     };
     let mut running = Running {
         child: Some(child),
-        slot: Arc::clone(&slot),
-        reaper,
+        slot: slot.clone(),
+        reaper: Some(reaper),
     };
     let output = running.child.as_mut().and_then(|child| child.stdout.take());
     let stdout = output.ok_or(Failure::MissingOutput)?;

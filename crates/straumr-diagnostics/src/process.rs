@@ -22,10 +22,7 @@ use std::{
     process::{Child, ExitStatus},
     time::{Duration, Instant},
 };
-use straumr_base::{
-    Signal,
-    panics::{Contained, contain},
-};
+use straumr_base::{Signal, panics::contain};
 
 #[derive(Clone, Copy)]
 struct Policy {
@@ -53,15 +50,48 @@ static DESK: Desk<Child> = Desk::new(PRODUCTION);
 
 /// Says that the thread is there that waits for processes that were killed. Get it before you
 /// start one.
-#[derive(Clone, Copy, Debug)]
-pub struct Reaper(());
+#[derive(Debug)]
+pub struct Reaper(Lease);
 
-/// What is let go once the process is over or nobody can ask after it any more, such as a place
-/// that it takes.
-///
-/// It is dropped on the thread that everybody's processes depend on. That must not wait, report
-/// anything or run code of the application.
-pub type Kept = Box<dyn Send>;
+/// A try-only limit. Releasing a lease calls no application code and wakes no waiter.
+#[derive(Debug)]
+pub struct Capacity(std::sync::atomic::AtomicUsize, usize);
+
+/// Held until the last owner (worker or reaper) is finished.
+#[derive(Debug, Clone)]
+pub struct Lease {
+    _charge: std::sync::Arc<Charge>,
+}
+#[derive(Debug)]
+struct Charge(&'static Capacity);
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl Capacity {
+    pub const fn new(limit: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0), limit)
+    }
+    pub fn reserve(&'static self) -> io::Result<Lease> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0
+            .try_update(Relaxed, Relaxed, |used| {
+                if used < self.1 { Some(used + 1) } else { None }
+            })
+            .map_err(|used| {
+                io::Error::new(
+                    io::ErrorKind::QuotaExceeded,
+                    format!("all {used} places in use"),
+                )
+            })?;
+        Ok(Lease {
+            _charge: std::sync::Arc::new(Charge(self)),
+        })
+    }
+}
+static CHILDREN: Capacity = Capacity::new(256);
+type Kept = (Lease, Option<Lease>);
 
 /// How [`Reaper::stop`] went.
 #[derive(Debug, Default)]
@@ -74,9 +104,10 @@ pub struct Stopped {
 
 /// Start the thread unless it is there. A refusal is told, and no process should be started then.
 pub fn reaper() -> io::Result<Reaper> {
+    let place = CHILDREN.reserve()?;
     DESK.start(|run| REAPER.spawn_untold(run).map(drop))
         .inspect_err(|error| REAPER.report_refusal(error))?;
-    Ok(Reaper(()))
+    Ok(Reaper(place))
 }
 
 impl Reaper {
@@ -89,8 +120,8 @@ impl Reaper {
     ///
     /// The observer is somebody else's code. By the time it is called, and may panic, the
     /// process is reaped, gone or handed over.
-    pub fn stop(self, process: Child, kept: Option<Kept>, owner: ProcessOwner) -> Stopped {
-        DESK.stop(process, kept, owner)
+    pub fn stop(self, process: Child, kept: Option<Lease>, owner: ProcessOwner) -> Stopped {
+        DESK.stop(process, Some((self.0, kept)), owner)
     }
 }
 
@@ -140,7 +171,7 @@ fn look(process: &mut impl Process) -> io::Result<Option<ExitStatus>> {
 /// A process that was killed and is not known to have ended.
 struct Waiting<P> {
     process: P,
-    _kept: Option<Contained<Kept>>,
+    _kept: Option<Kept>,
     owner: ProcessOwner,
     /// When it is told of, unless it has ended.
     mark: Instant,
@@ -301,7 +332,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             unknown => {
                 self.arrivals.lock().new.push(Waiting {
                     process,
-                    _kept: kept.map(Contained::new),
+                    _kept: kept,
                     owner,
                     mark: asked + self.policy.warn,
                     outlives: false,
@@ -777,17 +808,13 @@ mod tests {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         use straumr_base::Lock;
         static GATE: Lock<()> = Lock::new(());
-        struct Place(Arc<AtomicBool>);
-        impl Drop for Place {
-            fn drop(&mut self) {
-                self.0.store(true, SeqCst);
-            }
-        }
+        static POOL: Capacity = Capacity::new(3);
         let kill = || {
-            let (end, free) = (Arc::new(AtomicBool::new(false)), Arc::default());
-            let kept: Kept = Box::new(Place(Arc::clone(&free)));
+            let end = Arc::new(AtomicBool::new(false));
+            let kept = POOL.reserve().unwrap();
+            let free = std::sync::Arc::downgrade(&kept._charge);
             assert!(
-                DESK.stop(Stuck(Arc::clone(&end)), Some(kept), HELPER)
+                DESK.stop(Stuck(Arc::clone(&end)), Some((kept, None)), HELPER)
                     .killed
             );
             (end, free)
@@ -805,16 +832,23 @@ mod tests {
             .unwrap();
         let (first, free) = kill();
         eventually("the first event", || CALLS.load(SeqCst) == 1);
-        assert!(!free.load(SeqCst), "its place is taken as long as it lives");
+        assert!(
+            free.upgrade().is_some(),
+            "its place is taken as long as it lives"
+        );
         let (second, _) = kill();
         eventually("the second event", || CALLS.load(SeqCst) == 2);
         // The observer hangs.
         let (third, last) = kill();
+        assert_eq!(
+            POOL.reserve().unwrap_err().kind(),
+            io::ErrorKind::QuotaExceeded
+        );
         for end in [&first, &second, &third] {
             end.store(true, SeqCst);
         }
-        eventually("the first place", || free.load(SeqCst));
-        eventually("the last place", || last.load(SeqCst));
+        eventually("the first place", || free.upgrade().is_none());
+        eventually("the last place", || last.upgrade().is_none());
         drop(closed);
         eventually("the reporter", || !DESK.mail.lock().telling);
     }

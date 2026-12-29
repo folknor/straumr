@@ -901,7 +901,15 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
         drop(body);
         Err(io::ErrorKind::WouldBlock.into())
     } else {
-        straumr_diagnostics::NamedThread::new(name).spawn(body)
+        // Descendants and foreign readers can hold a pipe indefinitely.
+        static WORKERS: straumr_diagnostics::process::Capacity =
+            straumr_diagnostics::process::Capacity::new(1024);
+        WORKERS.reserve().and_then(|place| {
+            straumr_diagnostics::NamedThread::new(name).spawn(move || {
+                let _place = place;
+                body()
+            })
+        })
     };
     started.map(drop).map_err(|error| Error::WorkerSpawn {
         name,

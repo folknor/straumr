@@ -220,22 +220,6 @@ Bundle state and signal in a waitable object with a mutation API that releases t
 
 # Threads and processes
 
-## WAIT-042 - Processes that will not end pile up in the reaper
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Reaping has no corresponding admission bound.** D/process.rs `Arrivals.new` and `attend`'s waiting vector can retain processes indefinitely. Proxy keeps a reader permit until disposal. SFTP process.rs passes `None` and a later session can add another child. Each turn scans all entries, reads time even for those not due, counts survivors and scans for the next wake. A burst also leaves vector capacity behind. Reserve a permit before spawning, transfer it with the child, and refuse new admissions with a typed reason when full. Never evict a child owed a wait. Use a due-time queue and a maintained overdue count if the bound is large. Exercise admission, eventual release and work per turn with the existing `Stuck` fake.
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Outstanding lifetimes have no shared bound.** Blocking from_io permits a missing or ineffective interrupt. Windows child stdin/stdout workers can stay blocked on descendants. Killing a direct child does not stop its descendants. The shared reaper bounds event mail, while its arrivals and waiting vectors retain every outstanding child. SFTP passes None for the reaper's Kept slot. Repeated stalled sessions can accumulate threads, handles or pending children beyond the number of live clients. Introduce admission permits held through actual worker exit and reaping, use the existing Kept facility, and report exhaustion with counts. Exercise a small injected limit with held workers and a fake reaper. The library cannot guarantee termination of arbitrary user code or independently surviving descendants.
-
-## WAIT-043 - The reaper runs any destructor
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**The reaper accepts arbitrary cleanup.** D/process.rs `Kept = Box<dyn Send>` permits a blocking destructor on the sole reaper when `retain_mut` removes a child. `Contained` can catch a panic but cannot bound a wait. Immediate return paths drop the original unwrapped value. The current proxy caller documents why its permit wakes nobody. Encode that fact in a concrete shared permit or completion token and use the same release path for immediate and deferred completion. A signature can exclude arbitrary destructors. Test exactly one release for all scripted exits.
-
 ## WAIT-044 - The reaper's threads are started with a lock held
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

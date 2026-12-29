@@ -97,7 +97,7 @@ impl Callers {
     pub(crate) fn enter(&self) -> crate::Result<Ticket<'_>> {
         let charge = |count: &AtomicUsize, limit| {
             count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     (used < limit).then_some(used + 1)
                 })
                 .is_ok()

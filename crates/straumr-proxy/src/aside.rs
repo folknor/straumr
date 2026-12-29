@@ -126,7 +126,7 @@ pub(crate) mod bounded {
     /// taken until both are done.
     pub(crate) fn read_output<T: Send + 'static>(
         end: &Cutoff,
-        slot: std::sync::Arc<async_lock::SemaphoreGuard<'static>>,
+        slot: straumr_diagnostics::process::Lease,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Unanswered> {
         super::spawn(end, move || {

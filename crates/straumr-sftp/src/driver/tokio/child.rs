@@ -35,7 +35,7 @@ pub(super) struct Child {
     process: Process,
     /// The number of the session.
     session: u64,
-    reaper: Reaper,
+    reaper: Option<Reaper>,
     runtime: Handle,
     watch: Option<JoinHandle<()>>,
 }
@@ -72,7 +72,7 @@ impl Child {
         let child = Self {
             process: Arc::new(ChildLock::new(Some(process))),
             session,
-            reaper,
+            reaper: Some(reaper),
             runtime,
             watch: None,
         };
@@ -107,7 +107,11 @@ impl Child {
     /// Return the first error.
     pub(super) fn stop(&mut self) -> Option<StopFailure> {
         let process = self.take()?;
-        crate::process::stop(self.reaper, process, self.session)
+        crate::process::stop(
+            self.reaper.take().expect("one child"),
+            process,
+            self.session,
+        )
     }
 
     /// Leave the process alone. There is none any more.
@@ -350,7 +354,7 @@ mod tests {
         let child = |process| Child {
             process,
             session: 1,
-            reaper: crate::process::reaper().unwrap(),
+            reaper: Some(crate::process::reaper().unwrap()),
             runtime: Handle::current(),
             watch: None,
         };
