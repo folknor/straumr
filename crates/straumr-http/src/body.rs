@@ -54,7 +54,7 @@ enum Source {
     Bytes(Arc<[u8]>),
     Stream(Reader, Option<u64>),
 }
-/// A checked zero-length reader may be redirected but cannot justify a stale retry.
+/// A checked zero-length reader needs no upload but remains a one-shot source.
 pub(crate) enum Content {
     Bytes(Arc<[u8]>),
     VerifiedEmpty,
@@ -68,22 +68,20 @@ impl Content {
             Self::Stream(_, n) => n.map(std::num::NonZeroU64::get),
         }
     }
-    pub(crate) fn again(&self) -> Option<Self> {
-        if let Self::Bytes(b) = self {
-            Some(Self::Bytes(Arc::clone(b)))
-        } else {
-            None
+    fn replay_bytes(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Bytes(bytes) => Some(Arc::clone(bytes)),
+            Self::VerifiedEmpty | Self::Stream(..) => None,
         }
     }
+    pub(crate) fn again(&self) -> Option<Self> {
+        self.replay_bytes().map(Self::Bytes)
+    }
     pub(crate) fn redirect(&self) -> Option<Body> {
-        match self {
-            Self::Bytes(bytes) => Some(Body {
-                upload_pin: None,
-                source: Source::Bytes(Arc::clone(bytes)),
-            }),
-            Self::VerifiedEmpty => Some(Body::empty()),
-            Self::Stream(..) => None,
-        }
+        Some(Body {
+            upload_pin: None,
+            source: Source::Bytes(self.replay_bytes()?),
+        })
     }
     pub(crate) fn open(self) -> Option<Producer> {
         Some(Producer(match self {

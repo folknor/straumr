@@ -252,8 +252,6 @@ impl Client {
             let hop = &mut call.hop;
             let progress = reserve.progress();
             hop.progress = Some(Arc::clone(&progress));
-            // A redirect can use the verified empty body, but stale retries
-            // require bytes supplied by the caller, even at length zero.
             let again = (source == ReservationSource::Inventory
                 && matches!(attempt, Attempt::Initial)
                 && replay == Replay::StaleConnection)

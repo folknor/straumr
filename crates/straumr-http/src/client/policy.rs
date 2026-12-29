@@ -538,11 +538,15 @@ mod tests {
                     .is_some_and(|plan| plan.expect == straumr_http_core::ContinueState::Waiting),
                 !data.is_empty()
             );
+            assert_eq!(
+                retry.submit(true).1.retry.unwrap().is_empty(),
+                data.is_empty()
+            );
             assert!(hop.submit(false).1.retry.is_none());
         }
         let verified = prepare(Body::stream(futures_lite::io::empty(), Some(0)));
         assert!(verified.again().is_none() && verified.head.upload.is_none());
-        assert!(verified.submit(true).1.retry.unwrap().is_empty());
+        assert!(verified.submit(true).1.retry.is_none());
     }
 
     fn get() -> Request {
