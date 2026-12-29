@@ -450,10 +450,10 @@ impl Pool {
         Arc::new(Self {
             origins: PoolLock::default(),
             count: Arc::default(),
-            slots: Slots::new(cfg.limits.connections, purpose),
+            slots: Slots::new(cfg.limits.connections.0, purpose),
             turn: OFFER_TIME,
-            pending: Arc::new(AtomicUsize::new(cfg.limits.pending_dials)),
-            max_origins: cfg.limits.origins,
+            pending: Arc::new(AtomicUsize::new(cfg.limits.pending_dials.0)),
+            max_origins: cfg.limits.origins.0,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
             idle_time: cfg.idle_pool.map(|p| p.timeout.get()),

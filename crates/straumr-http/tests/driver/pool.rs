@@ -104,7 +104,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
             total_timeout: Duration::from_secs(60),
             ..setup()
         };
-        cfg.limits.connections = total;
+        cfg.limits.connections.0 = total;
         let c = BlockingClient::try_new(cfg).unwrap();
         for _ in 0..ROUNDS {
             let r = c.send(Request::get(&url).unwrap()).unwrap();
@@ -134,7 +134,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         total_timeout: Duration::from_secs(60),
         ..setup()
     };
-    cfg.limits.h2_streams = 1;
+    cfg.limits.h2_streams.0 = 1;
     let c = BlockingClient::try_new(cfg).unwrap();
     for _ in 0..200 {
         let r = c.send(Request::get(&url).unwrap()).unwrap();
@@ -224,7 +224,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
         connector: Arc::new(Dial(dropping, Arc::new(Mutex::new(wait)), Arc::default())),
         ..setup()
     };
-    cfg.limits.connections = 1;
+    cfg.limits.connections.0 = 1;
     let c = BlockingClient::try_new(cfg).unwrap();
     let get = || Request::get("http://a.test/").unwrap();
     c.send(get()).unwrap();

@@ -149,17 +149,17 @@ fn guide_http() {
         ),
         format!(
             "`ClientLimits::h2_streams` ({} by default)",
-            limits.h2_streams
+            limits.h2_streams.0
         ),
         // The security overview rounds to KiB. The client table gives exact bytes.
         format!(
             "The client starts with {} KiB and {} (`ClientLimits::h2_stream_window` and `h2_connection_window`)",
-            (u64::from(limits.h2_stream_window) + 512) / 1024,
-            bytes(limits.h2_connection_window)
+            (u64::from(limits.h2_stream_window.0) + 512) / 1024,
+            bytes(limits.h2_connection_window.0)
         ),
         format!(
             "Across {} live HTTP/2 connections (the default client limit)",
-            limits.connections
+            limits.connections.0
         ),
     ] {
         contains_once(SECURITY, &claim);

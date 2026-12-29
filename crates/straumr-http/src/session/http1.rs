@@ -87,7 +87,7 @@ impl H1Engine {
             began_at: None,
             reused: false,
             interim: false,
-            read_ahead: cfg.limits.h1_read_ahead,
+            read_ahead: cfg.limits.h1_read_ahead.0,
             bare: false,
         }
     }

@@ -62,56 +62,90 @@ pub struct DecodedBytes(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferedBytes(pub u64);
 
-/// Resource limits for client requests, responses, and connection admission.
-#[derive(Clone, Debug)]
-pub struct ClientLimits {
+macro_rules! quantities {
+    ($($name:ident($ty:ty)),+ $(,)?) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub struct $name(pub $ty);
+    )+};
+}
+quantities! {
+    OriginCount(usize), ConnectionCount(usize), PendingDialCount(usize),
+    ReadAheadBytes(usize), StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32),
+}
+
+// A field has one unit, path, identifier and default. Keep the consumer
+// groups exhaustive in the configuration compiler.
+macro_rules! limits {
+    ($($(#[$attr:meta])* pub $field:ident : $unit:ty => $id:ident = $default:expr,)+) => {
+        /// Resource limits for requests, responses and connection admission.
+        #[derive(Clone,Debug)]
+        pub struct ClientLimits { $($(#[$attr])* pub $field:$unit,)+ }
+        impl Default for ClientLimits {
+            fn default()->Self { Self { $($field:$default,)+ } }
+        }
+        /// The setting responsible for a configuration refusal.
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        #[non_exhaustive]
+        pub enum ClientSetting { Addresses, MaxConnectionsPerHost, $($id,)+ }
+        impl ClientSetting {
+            pub fn path(self)->&'static str {
+                match self {
+                    Self::Addresses=>"addresses",
+                    Self::MaxConnectionsPerHost=>"max_connections_per_host",
+                    $(Self::$id=>concat!("limits.",stringify!($field)),)+
+                }
+            }
+        }
+    };
+}
+limits! {
     /// Origins a client keeps connections for. A request to one more takes the place of the
     /// origin that has not been asked for the longest, unless all of them are in use: then it is
     /// refused with [`PoolLimit::Origins`](crate::PoolLimit::Origins). At least 1.
     /// Default: 256.
-    pub origins: usize,
+    pub origins: OriginCount => Origins = OriginCount(MAX_ORIGINS),
     /// Default: 1,024.
-    pub request_fields: usize,
+    pub request_fields: usize => RequestFields = MAX_REQUEST_FIELDS,
     /// Longest request URL, without its fragment. At least 9, the length of
     /// `http://a/`.
     /// Default: 64 KiB.
-    pub url_bytes: usize,
+    pub url_bytes: usize => UrlBytes = MAX_URL_BYTES,
     /// Name and value lengths plus 32 bytes per field, including defaults.
     /// Default: 64 KiB.
-    pub request_field_bytes: usize,
+    pub request_field_bytes: usize => RequestFieldBytes = MAX_REQUEST_FIELD_BYTES,
     /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
     /// line after them. The range is that of
     /// [`Limits::try_with_max_header_bytes`](straumr_http_core::Limits::try_with_max_header_bytes).
     /// Default: 64 KiB.
-    pub h1_response_head_bytes: usize,
+    pub h1_response_head_bytes: usize => H1ResponseHeadBytes = MAX_H1_RESPONSE_HEAD_BYTES,
     /// Fields in one HTTP/1.1 response head. The range is that of
     /// [`Limits::try_with_max_headers`](straumr_http_core::Limits::try_with_max_headers).
     /// Default: 100.
-    pub h1_response_fields: usize,
+    pub h1_response_fields: usize => H1ResponseFields = straumr_http_core::Limits::new().max_headers(),
     /// Maximum informational responses per request on HTTP/1.1 and HTTP/2.
     /// Default: 16.
-    pub interim: u16,
+    pub interim: u16 => Interim = straumr_http_core::Limits::new().max_interim(),
     /// Size of one HTTP/2 response head, counting 32 bytes for each field
     /// beside its name and value. The range is that of
     /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::Config::try_max_header_list_size).
     /// Default: 64 KiB.
-    pub h2_response_header_list_size: u32,
+    pub h2_response_header_list_size: u32 => H2ResponseHeaderListSize = MAX_H2_RESPONSE_HEADER_LIST_SIZE,
     /// Bytes of an HTTP/1.1 response body read before the caller asks for them.
     /// At least 1.
     /// Default: 65,535 bytes.
-    pub h1_read_ahead: usize,
+    pub h1_read_ahead: ReadAheadBytes => H1ReadAhead = ReadAheadBytes(H1_READ_AHEAD),
     /// Requests at once on one HTTP/2 connection, if the peer allows as many,
     /// in 1..=2^32-1.
     /// Default: 32.
-    pub h2_streams: u32,
+    pub h2_streams: StreamCount => H2Streams = StreamCount(32),
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
     /// Default: 65,535 bytes.
-    pub h2_stream_window: u32,
+    pub h2_stream_window: StreamWindow => H2StreamWindow = StreamWindow(straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE),
     /// Default: 8 MiB.
-    pub h2_connection_window: u32,
+    pub h2_connection_window: ConnectionWindow => H2ConnectionWindow = ConnectionWindow(1 << 23),
     /// Maximum bytes collected by response buffering helpers.
     /// Default: 32 MiB.
-    pub buffered_body: BufferedBytes,
+    pub buffered_body: BufferedBytes => BufferedBody = BufferedBytes(32 * 1024 * 1024),
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
     /// request that needs another takes the place of an idle one, or waits for
@@ -122,34 +156,12 @@ pub struct ClientLimits {
     /// with the default stack, including while idle. A full pool may check
     /// every connection under the pool lock when admitting a new dial.
     /// Default: 256 total, with 64 per host by default.
-    pub connections: usize,
+    pub connections: ConnectionCount => Connections = ConnectionCount(256),
     /// Callers that can join shared dial queues across this client. This includes the
     /// caller claiming the next turn until it starts dialing. Zero refuses new shared
     /// dials. Existing available connections remain usable.
     /// Default: 1,024.
-    pub pending_dials: usize,
-}
-
-impl Default for ClientLimits {
-    fn default() -> Self {
-        Self {
-            origins: MAX_ORIGINS,
-            request_fields: MAX_REQUEST_FIELDS,
-            url_bytes: MAX_URL_BYTES,
-            request_field_bytes: MAX_REQUEST_FIELD_BYTES,
-            h1_response_head_bytes: MAX_H1_RESPONSE_HEAD_BYTES,
-            h1_response_fields: straumr_http_core::Limits::new().max_headers(),
-            interim: straumr_http_core::Limits::new().max_interim(),
-            h2_response_header_list_size: MAX_H2_RESPONSE_HEADER_LIST_SIZE,
-            h1_read_ahead: H1_READ_AHEAD,
-            h2_streams: 32,
-            h2_stream_window: straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE,
-            h2_connection_window: 1 << 23,
-            buffered_body: BufferedBytes(32 * 1024 * 1024),
-            connections: 256,
-            pending_dials: 1024,
-        }
-    }
+    pub pending_dials: PendingDialCount => PendingDials = PendingDialCount(1024),
 }
 
 #[cfg(test)]

@@ -193,7 +193,7 @@ async fn a_dial_that_is_given_up() {
 }
 
 async fn an_origin_that_makes_room() {
-    let client = client(|config| config.limits.origins = 1);
+    let client = client(|config| config.limits.origins.0 = 1);
     let mut first = None;
     for _ in 0..2 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

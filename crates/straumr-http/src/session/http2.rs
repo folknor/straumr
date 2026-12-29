@@ -24,7 +24,7 @@ pub(super) struct H2Engine {
 impl H2Engine {
     pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Instant) -> Self {
         Self {
-            conn: conn::ClientConn::new(cfg.h2.client_stream_limit(cfg.limits.h2_streams)),
+            conn: conn::ClientConn::new(cfg.h2.client_stream_limit(cfg.limits.h2_streams.0)),
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -372,12 +372,12 @@ mod tests {
     #[test]
     fn client_window_limits_drive_the_initial_frames() {
         let mut cfg = Config::default();
-        cfg.limits.h2_stream_window = 65_534;
+        cfg.limits.h2_stream_window.0 = 65_534;
         assert!(cfg.validate().is_err());
-        cfg.limits.h2_stream_window = 123_456;
-        cfg.limits.h2_connection_window = frame::MAX_WINDOW + 1;
+        cfg.limits.h2_stream_window.0 = 123_456;
+        cfg.limits.h2_connection_window.0 = frame::MAX_WINDOW + 1;
         assert!(cfg.validate().is_err());
-        cfg.limits.h2_connection_window = 654_321;
+        cfg.limits.h2_connection_window.0 = 654_321;
         let engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), Instant::now());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {

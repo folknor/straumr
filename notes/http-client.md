@@ -31,10 +31,6 @@ place is said in the hygiene accounts.
 
 # Settings
 
-## CLI-025 - Separate capacities and flow-control window units
-
-The settings and origin constructors now give typed reasons. Capacity and window units are still interchangeable integers.
-
 # Pool and dials
 
 # Sessions
@@ -52,7 +48,3 @@ The settings and origin constructors now give typed reasons. Capacity and window
 I would extract a shared outbound transport crate used by HTTP, proxy and WebSocket. Give it the driver clock selection, socket adapters, DNS and address race, TLS policy and roots, origin plan, connector and route contracts, and connection-stage errors. Separate optional HTTP forwarding types from the socket layer. Move the SOCKS outcome vocabulary to the shared connection errors used by both HTTP and proxy, with wire framing and retry policy remaining in proxy. Avoid making the low-level crate depend back on the HTTP client for `Error`, `Dispatch`, `SafeDebug`, lock ranks or offload. Split connection errors from request and body errors, map them once at the client boundary and carry their structured causes through. Move the common worker and synchronization support with its users, preserving lock ordering and diagnostics. Keep pool admission, route retention, replay and request dispatch in HTTP.
 
 Move the HTTP-only scheme type out of HTTP core's H2 connection fields into its existing scheme module. A connector for a plain HTTP/1 Unix socket should not need to reach through the H2 engine for a scheme. Keep the HTTP-only restriction distinct from WebScheme, which also admits WS and WSS.
-
-## CLI-072 - Compile the complete setting description
-
-Socket, transport, response-budget and scheduling ownership are separated. The remaining limits work is to bind identifiers, paths and units to the setting declaration and replace the exhaustive discard in Config::derive.

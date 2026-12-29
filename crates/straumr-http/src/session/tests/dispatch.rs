@@ -99,7 +99,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
             let total = Duration::from_secs(5);
             let (mut p, mut call) = pumped_with(h2, total, body, |cfg| {
                 // A second request can wait behind the first.
-                cfg.limits.h2_streams = 2;
+                cfg.limits.h2_streams.0 = 2;
             });
             p.script.0.lock().unwrap().writes = false;
             p.push(&SETTINGS);
@@ -343,7 +343,7 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
 
 #[test]
 fn multiplexed_uploads_track_each_request_past_the_preface() {
-    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 40);
+    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams.0 = 40);
     let now = w.now;
     let entry = &w.entry;
     let pump = &mut w.work.session;

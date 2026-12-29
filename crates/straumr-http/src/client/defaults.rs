@@ -67,7 +67,7 @@ fn actual() -> Vec<Row> {
         user_agent,
     } = Config::default();
     let ClientLimits {
-        origins,
+        origins: OriginCount(origins),
         request_fields,
         url_bytes,
         request_field_bytes,
@@ -75,13 +75,13 @@ fn actual() -> Vec<Row> {
         h1_response_fields,
         interim,
         h2_response_header_list_size,
-        h1_read_ahead,
-        h2_streams,
-        h2_stream_window,
-        h2_connection_window,
+        h1_read_ahead: ReadAheadBytes(h1_read_ahead),
+        h2_streams: StreamCount(h2_streams),
+        h2_stream_window: StreamWindow(h2_stream_window),
+        h2_connection_window: ConnectionWindow(h2_connection_window),
         buffered_body,
-        connections,
-        pending_dials,
+        connections: ConnectionCount(connections),
+        pending_dials: PendingDialCount(pending_dials),
     } = limits;
     let crate::DialOptions {
         resolver,
@@ -222,7 +222,11 @@ fn table() -> Vec<Row> {
 /// The fields of a struct, each with what follows `Default:` in its rustdoc.
 fn rustdoc(source: &str, item: &str, prefix: &str) -> Vec<Row> {
     let mut lines = source.lines();
-    let head = format!("pub struct {item} {{");
+    let head = if item == "ClientLimits" {
+        "limits! {".to_owned()
+    } else {
+        format!("pub struct {item} {{")
+    };
     assert!(lines.any(|line| line == head));
     let mut rows = Vec::new();
     let mut default = None;

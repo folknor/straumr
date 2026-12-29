@@ -1,4 +1,5 @@
 //! The reasons that this crate gives as the source of its errors. None prints what was refused: a URL, a value, a body or a parser's text.
+use crate::ClientSetting;
 use std::fmt;
 use straumr_http_core::ContentCoding;
 
@@ -13,32 +14,6 @@ pub struct InvalidSetting {
     limit: Option<straumr_http_core::InvalidLimit>,
 }
 
-macro_rules! settings {
-    ($($id:ident => $path:literal),+ $(,)?) => {
-        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-        #[non_exhaustive]
-        pub enum ClientSetting { $($id),+ }
-        impl ClientSetting {
-            pub fn path(self)-> &'static str {
-                match self { $(Self::$id => $path),+ }
-            }
-        }
-    }
-}
-settings! {
-    Addresses=>"addresses",
-    MaxConnectionsPerHost=>"max_connections_per_host",
-    Origins=>"limits.origins",
-    Connections=>"limits.connections",
-    UrlBytes=>"limits.url_bytes",
-    H1ReadAhead=>"limits.h1_read_ahead",
-    H1ResponseHeadBytes=>"limits.h1_response_head_bytes",
-    H1ResponseFields=>"limits.h1_response_fields",
-    H2ResponseHeaderListSize=>"limits.h2_response_header_list_size",
-    H2Streams=>"limits.h2_streams",
-    H2StreamWindow=>"limits.h2_stream_window",
-    H2ConnectionWindow=>"limits.h2_connection_window",
-}
 impl InvalidSetting {
     pub(crate) fn new(id: ClientSetting) -> Self {
         Self {

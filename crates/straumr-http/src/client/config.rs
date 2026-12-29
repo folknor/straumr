@@ -276,30 +276,31 @@ impl Config {
         let invalid =
             |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting::new(setting));
         let limits = &self.limits;
-        // Review zero semantics whenever a limit is added.
+        // Pool and response reader settings are consumed by their owners.
+        // Decode the protocol units here, so streams and bytes cannot be exchanged.
         let crate::ClientLimits {
-            origins: _,
+            origins: OriginCount(origins),
+            connections: ConnectionCount(connections),
+            h1_read_ahead: ReadAheadBytes(read_ahead),
+            h2_streams: StreamCount(streams),
+            h2_stream_window: StreamWindow(stream_window),
+            h2_connection_window: ConnectionWindow(connection_window),
+            h1_response_head_bytes,
+            h1_response_fields,
+            h2_response_header_list_size,
+            interim,
             request_fields: _,
-            url_bytes: _,
             request_field_bytes: _,
-            h1_response_head_bytes: _,
-            h1_response_fields: _,
-            interim: _,
-            h2_response_header_list_size: _,
-            h1_read_ahead: _,
-            h2_streams: _,
-            h2_stream_window: _,
-            h2_connection_window: _,
+            url_bytes,
             buffered_body: _,
-            connections: _,
             pending_dials: _,
-        } = limits;
+        } = *limits;
         use ClientSetting::*;
         for (id, valid) in [
-            (Origins, limits.origins > 0),
-            (Connections, limits.connections > 0),
-            (UrlBytes, limits.url_bytes >= "http://a/".len()),
-            (H1ReadAhead, limits.h1_read_ahead > 0),
+            (Origins, origins > 0),
+            (Connections, connections > 0),
+            (UrlBytes, url_bytes >= "http://a/".len()),
+            (H1ReadAhead, read_ahead > 0),
             (MaxConnectionsPerHost, self.max_connections_per_host > 0),
         ] {
             if !valid {
@@ -315,14 +316,14 @@ impl Config {
         }
         macro_rules! apply {
             ($builder:expr, $method:ident, $field:ident,$id:ident) => {
-                $builder.$method(limits.$field).map_err(|why| {
+                $builder.$method($field).map_err(|why| {
                     Error::with_source(ErrorKind::Invalid, InvalidSetting::protocol($id, why))
                 })
             };
         }
         let h1 = h1::Limits::new()
             .with_max_body(h1::BodyLimit(u64::MAX))
-            .with_max_interim(limits.interim);
+            .with_max_interim(interim);
         let h1 = apply!(
             h1,
             try_with_max_header_bytes,
@@ -364,19 +365,19 @@ impl Config {
         // The engine derives from the list size how much a field block may take
         // before it is decoded, in bytes and in frames, so that this refuses
         // nothing that the setting allows.
-        let h2 = h2::conn::Config::new().max_interim(limits.interim);
+        let h2 = h2::conn::Config::new().max_interim(interim);
         let h2 = apply!(
             h2,
             try_max_header_list_size,
             h2_response_header_list_size,
             H2ResponseHeaderListSize
         )?;
-        let h2 = apply!(h2, try_max_concurrent_streams, h2_streams, H2Streams)?;
-        let h2 = apply!(h2, try_stream_window, h2_stream_window, H2StreamWindow)?;
+        let h2 = apply!(h2, try_max_concurrent_streams, streams, H2Streams)?;
+        let h2 = apply!(h2, try_stream_window, stream_window, H2StreamWindow)?;
         let h2 = apply!(
             h2,
             try_connection_window,
-            h2_connection_window,
+            connection_window,
             H2ConnectionWindow
         )?;
         self.connector.check()?;

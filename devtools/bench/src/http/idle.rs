@@ -107,8 +107,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         limits: ClientLimits {
             // One stream per HTTP/2 connection, so N concurrent requests
             // open N connections as they do on HTTP/1.1.
-            h2_streams: 1,
-            connections: opened_usize.max(ClientLimits::default().connections),
+            h2_streams: straumr_http::StreamCount(1),
+            connections: straumr_http::ConnectionCount(
+                opened_usize.max(ClientLimits::default().connections.0),
+            ),
             ..ClientLimits::default()
         },
         ..base

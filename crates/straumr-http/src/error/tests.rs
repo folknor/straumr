@@ -211,7 +211,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::RANGE, http::HeaderValue::from_static("x"));
     let mut config = crate::Config::default();
-    config.limits.origins = 0;
+    config.limits.origins.0 = 0;
     for error in [
         answer,
         resume::parse_acknowledgement(crate::StatusCode::PERMANENT_REDIRECT, &headers, 1)

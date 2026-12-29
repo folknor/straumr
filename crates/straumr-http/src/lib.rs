@@ -142,7 +142,7 @@ driver_items! {
         ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, RequestBodyFailure, Result, TlsFailure,
     };
     pub use reason::{
-        BodyMismatch, ClientSetting, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,
+        BodyMismatch, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,
     };
     pub use request::*;
     use {
@@ -153,5 +153,6 @@ driver_items! {
             time::{Duration, Instant},
         },
     };
-    pub use limits::{BufferedBytes, ClientLimits, DecodedBytes, WireBytes};
+    pub use limits::{BufferedBytes, ClientLimits, ClientSetting, DecodedBytes, WireBytes,
+        OriginCount, ConnectionCount, PendingDialCount, ReadAheadBytes, StreamCount, StreamWindow, ConnectionWindow};
 }

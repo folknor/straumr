@@ -102,7 +102,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     config.idle_pool = None;
     // Twice as many: one that is closing still counts.
     config.max_connections_per_host = config.max_connections_per_host.max(callers * 2);
-    config.limits.connections = config.limits.connections.max(callers * 2);
+    config.limits.connections.0 = config.limits.connections.0.max(callers * 2);
     if lookup != "pinned" {
         config.addresses.clear();
     }

@@ -25,10 +25,10 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
     }
     const WINDOW: usize = (1 << 31) - 1;
     let cases: [(&str, Set, &[usize], &[usize]); 11] = [
-        ("limits.origins", |c, n| c.limits.origins = n, &[0], &[1]),
+        ("limits.origins", |c, n| c.limits.origins.0 = n, &[0], &[1]),
         (
             "limits.connections",
-            |c, n| c.limits.connections = n,
+            |c, n| c.limits.connections.0 = n,
             &[0],
             &[1],
         ),
@@ -40,7 +40,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         ),
         (
             "limits.h1_read_ahead",
-            |c, n| c.limits.h1_read_ahead = n,
+            |c, n| c.limits.h1_read_ahead.0 = n,
             &[0],
             &[1],
         ),
@@ -64,19 +64,19 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         ),
         (
             "limits.h2_streams",
-            |c, n| c.limits.h2_streams = narrow(n),
+            |c, n| c.limits.h2_streams.0 = narrow(n),
             &[0],
             &[1, u32::MAX as usize],
         ),
         (
             "limits.h2_stream_window",
-            |c, n| c.limits.h2_stream_window = narrow(n),
+            |c, n| c.limits.h2_stream_window.0 = narrow(n),
             &[65_534, WINDOW + 1],
             &[65_535, WINDOW],
         ),
         (
             "limits.h2_connection_window",
-            |c, n| c.limits.h2_connection_window = narrow(n),
+            |c, n| c.limits.h2_connection_window.0 = narrow(n),
             &[65_534, WINDOW + 1],
             &[65_535, WINDOW],
         ),
