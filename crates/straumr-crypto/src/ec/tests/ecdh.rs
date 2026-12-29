@@ -1,27 +1,21 @@
-use super::p256::fe_from_hex;
 use crate::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
-
-fn be32(hex: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    fe_from_hex(hex).write_be_bytes(&mut out);
-    out
-}
+use straumr_test_support::from_hex;
 
 #[test]
 fn nist_kas_ecc_cdh_p256() {
     // NIST CAVP KAS-ECC-CDH, P-256, first vector.
     let secret = EcdhPrivateKey::from_bytes(
         CurveId::P256,
-        &be32("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534"),
+        &from_hex::<32>("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534"),
     )
     .unwrap();
 
     let mut sec1 = [0u8; 65];
     sec1[0] = 0x04;
-    sec1[1..33].copy_from_slice(&be32(
+    sec1[1..33].copy_from_slice(&from_hex::<32>(
         "700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287",
     ));
-    sec1[33..65].copy_from_slice(&be32(
+    sec1[33..65].copy_from_slice(&from_hex::<32>(
         "db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac",
     ));
     let peer = EcPublicKey::from_sec1(CurveId::P256, &sec1).unwrap();
@@ -29,7 +23,7 @@ fn nist_kas_ecc_cdh_p256() {
     let z = secret.diffie_hellman(&peer).unwrap();
     assert_eq!(
         z[..],
-        be32("46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b")
+        from_hex::<32>("46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b")
     );
 }
 
@@ -61,7 +55,7 @@ fn alice_bob_agree() {
 /// scalar.
 #[test]
 fn to_bytes_roundtrip() {
-    let d = be32("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534");
+    let d = from_hex::<32>("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534");
     let k = crate::ec::EcdhPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     assert_eq!(*k.to_bytes(), d);
     assert_eq!(

@@ -1,9 +1,5 @@
 use super::*;
-use alloc::vec::Vec;
-
-fn unhex(s: &str) -> Vec<u8> {
-    straumr_test_support::from_hex_vec(s)
-}
+use straumr_test_support::{from_hex, from_hex_vec};
 
 // NIST ACVP FIPS 203 known-answer tests for ML-KEM (keyGen, deterministic
 // encapsulation, decapsulation). Vectors are a bounded subset (at most the
@@ -20,10 +16,10 @@ macro_rules! acvp_mlkem_tests {
             assert_eq!(lines.clone().count(), 20);
             for line in lines {
                 let mut it = line.split_whitespace();
-                let d: [u8; 32] = unhex(it.next().unwrap()).try_into().unwrap();
-                let z: [u8; 32] = unhex(it.next().unwrap()).try_into().unwrap();
-                let ek_exp = unhex(it.next().unwrap());
-                let dk_exp = unhex(it.next().unwrap());
+                let d: [u8; 32] = from_hex(it.next().unwrap());
+                let z: [u8; 32] = from_hex(it.next().unwrap());
+                let ek_exp = from_hex_vec(it.next().unwrap());
+                let dk_exp = from_hex_vec(it.next().unwrap());
                 let (dk, ek) = <$dk_ty>::from_seeds(&d, &z);
                 assert_eq!(ek.to_bytes()[..], ek_exp[..], "ek");
                 assert_eq!(dk.as_bytes()[..], dk_exp[..], "dk");
@@ -38,10 +34,10 @@ macro_rules! acvp_mlkem_tests {
             assert_eq!(lines.clone().count(), 20);
             for line in lines {
                 let mut it = line.split_whitespace();
-                let ek_bytes = unhex(it.next().unwrap());
-                let m: [u8; 32] = unhex(it.next().unwrap()).try_into().unwrap();
-                let c_exp = unhex(it.next().unwrap());
-                let k_exp = unhex(it.next().unwrap());
+                let ek_bytes = from_hex_vec(it.next().unwrap());
+                let m: [u8; 32] = from_hex(it.next().unwrap());
+                let c_exp = from_hex_vec(it.next().unwrap());
+                let k_exp = from_hex_vec(it.next().unwrap());
                 let ek = <$ek_ty>::from_bytes_validated(ek_bytes.try_into().unwrap()).unwrap();
                 let (ct, k) = ek.encapsulate_deterministic(&m);
                 assert_eq!(ct.to_bytes()[..], c_exp[..], "ciphertext");
@@ -57,9 +53,9 @@ macro_rules! acvp_mlkem_tests {
             assert_eq!(lines.clone().count(), 10);
             for line in lines {
                 let mut it = line.split_whitespace();
-                let dk_bytes = unhex(it.next().unwrap());
-                let ct_bytes = unhex(it.next().unwrap());
-                let k_exp = unhex(it.next().unwrap());
+                let dk_bytes = from_hex_vec(it.next().unwrap());
+                let ct_bytes = from_hex_vec(it.next().unwrap());
+                let k_exp = from_hex_vec(it.next().unwrap());
                 let dk = <$dk_ty>::from_bytes_validated(&dk_bytes.try_into().unwrap()).unwrap();
                 let k = dk.decapsulate(&<$ct_ty>::from_bytes(ct_bytes.try_into().unwrap()));
                 assert_eq!(k[..], k_exp[..], "shared secret");
@@ -106,7 +102,7 @@ macro_rules! acvp_mlkem_keycheck_tests {
             let mut seen = (0usize, 0usize);
             for line in include_str!($ekf).lines() {
                 let mut it = line.split_whitespace();
-                let ek: [u8; <$ek_ty>::BYTES] = unhex(it.next().unwrap()).try_into().unwrap();
+                let ek: [u8; <$ek_ty>::BYTES] = from_hex(it.next().unwrap());
                 let want = match it.next() {
                     Some("1") => true,
                     Some("0") => false,
@@ -118,7 +114,7 @@ macro_rules! acvp_mlkem_keycheck_tests {
             }
             for line in include_str!($dkf).lines() {
                 let mut it = line.split_whitespace();
-                let dk: [u8; <$dk_ty>::BYTES] = unhex(it.next().unwrap()).try_into().unwrap();
+                let dk: [u8; <$dk_ty>::BYTES] = from_hex(it.next().unwrap());
                 let want = match it.next() {
                     Some("1") => true,
                     Some("0") => false,
@@ -161,7 +157,6 @@ acvp_mlkem_keycheck_tests!(
 /// select) to a value nothing in this crate produced.
 #[test]
 fn implicit_rejection_matches_openssl_768() {
-    use straumr_test_support::{from_hex, from_hex_vec};
     let (dk, _ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
     let ct: [u8; MlKem768Ciphertext::BYTES] =
         from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"))
@@ -220,7 +215,6 @@ fn roundtrip_768() {
 /// `d = z = 0³²`). The refactor must produce identical bytes.
 #[test]
 fn openssl_interop_768_unchanged_after_refactor() {
-    use straumr_test_support::{from_hex, from_hex_vec};
     let (dk, ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
 
     let e = ek.to_bytes();
@@ -380,8 +374,8 @@ fn mlkem1024_rng_errors() {
 fn acvp_seed() -> ([u8; 32], [u8; 32]) {
     let mut fields = include_str!("../../testdata/mlkem1024_keygen.kat").split_whitespace();
     (
-        straumr_test_support::from_hex(fields.next().unwrap()),
-        straumr_test_support::from_hex(fields.next().unwrap()),
+        from_hex(fields.next().unwrap()),
+        from_hex(fields.next().unwrap()),
     )
 }
 
@@ -390,7 +384,6 @@ fn acvp_seed() -> ([u8; 32], [u8; 32]) {
 // with bit zero toggled in one byte at a time, including both sides of u|v.
 #[test]
 fn mlkem1024_openssl_answers() {
-    use straumr_test_support::from_hex;
     let (d, z) = acvp_seed();
     let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
     let (ct, k) = ek.encapsulate_deterministic(&core::array::from_fn(|i| i as u8));
@@ -458,11 +451,11 @@ fn mlkem1024_openssl_both_directions() {
     let (d, z) = acvp_seed();
     let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
     // Seed-only PKCS#8 and SubjectPublicKeyInfo for id-alg-ml-kem-1024.
-    let mut key = unhex("3054020100300b060960864801650304040304428040");
+    let mut key = from_hex_vec("3054020100300b060960864801650304040304428040");
     key.extend_from_slice(&d);
     key.extend_from_slice(&z);
     fs::write(dir.join("key.der"), key).unwrap();
-    let mut public = unhex("30820632300b06096086480165030404030382062100");
+    let mut public = from_hex_vec("30820632300b06096086480165030404030382062100");
     public.extend_from_slice(&ek.to_bytes());
     fs::write(dir.join("public.der"), &public).unwrap();
     run(&[

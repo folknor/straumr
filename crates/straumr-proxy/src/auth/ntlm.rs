@@ -481,17 +481,11 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
 mod tests {
     use super::*;
     use crate::util::hex;
+    use straumr_test_support::{from_hex, from_hex_vec};
 
-    fn unhex(s: &str) -> Vec<u8> {
-        let s: String = s.split_whitespace().collect();
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
     /// MS-NLMP section 4.2.4's CHALLENGE_MESSAGE.
     fn spec_challenge() -> Vec<u8> {
-        unhex(
+        from_hex_vec(
             "4e544c4d53535000 02000000 0c000c00 38000000 33828ae2 0123456789abcdef
              0000000000000000 24002400 44000000 06007017 0000000f
              530065007200760065007200
@@ -538,7 +532,7 @@ mod tests {
         // The spec's challenge with MsvAvTimestamp added.
         let mut ch = spec_challenge();
         ch.truncate(ch.len() - 4);
-        ch.extend_from_slice(&unhex("0700 0800 0102030405060708 00000000"));
+        ch.extend_from_slice(&from_hex_vec("0700 0800 0102030405060708 00000000"));
         ch[40] += 12;
         ch[42] += 12;
         let m = authenticate(&c, &ch, [0xaa; 8], 0).unwrap();
@@ -554,8 +548,9 @@ mod tests {
         assert_eq!(hmac_md5(&key, &[&c.negotiate, &ch, &zeroed]), m[72..88]);
         // The blob carries the server's time and MsvAvFlags with the MIC bit.
         let blob = &m[nt_off + 16..];
-        assert_eq!(&blob[8..16], &unhex("0102030405060708")[..]);
-        assert!(blob.windows(8).any(|w| w == unhex("0600 0400 02000000")));
+        assert_eq!(blob[8..16], from_hex::<8>("0102030405060708"));
+        let flags = from_hex_vec("0600 0400 02000000");
+        assert!(blob.windows(8).any(|w| w == flags));
     }
     #[test]
     fn broken_challenges_are_refused() {
@@ -601,7 +596,7 @@ mod tests {
     #[test]
     fn target_info_has_one_exact_terminator_and_fixed_width_flags() {
         let names = "0100 0200 6100 0200 0200 6200";
-        assert!(pairs(&unhex(&format!("{names} 00000000"))).is_ok());
+        assert!(pairs(&from_hex_vec(&format!("{names} 00000000"))).is_ok());
         for bytes in [
             "0000 0100 00",
             "0000 0000 0000 0000",
@@ -611,7 +606,7 @@ mod tests {
             "0a00 0100 00 00000000",
         ] {
             assert!(
-                pairs(&unhex(&format!("{names} {bytes}"))).is_err(),
+                pairs(&from_hex_vec(&format!("{names} {bytes}"))).is_err(),
                 "{bytes}"
             );
         }
@@ -622,9 +617,9 @@ mod tests {
     /// fail. What came is echoed.
     #[test]
     fn a_challenge_without_both_names_is_answered() {
-        let list = unhex("0200 0200 6200 00000000");
+        let list = from_hex_vec("0200 0200 6200 00000000");
         assert_eq!(pairs(&list).unwrap(), [(2, &b"b\0"[..])]);
-        assert!(pairs(&unhex("0100 0200 6100 00000000")).is_ok());
+        assert!(pairs(&from_hex_vec("0100 0200 6100 00000000")).is_ok());
         let mut ch = spec_challenge();
         ch.truncate(68);
         ch.extend_from_slice(&list);

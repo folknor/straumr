@@ -614,14 +614,6 @@ mod tests {
         }
     }
 
-    /// Decodes a hex string.
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     /// Records captured from an OpenSSL 3.6.4 `s_client` ↔ `s_server`
     /// TLS 1.2 handshake under `ECDHE-RSA-CHACHA20-POLY1305` (0xCCA8), with
     /// the master secret from `-keylogfile`: the encrypted Finished (record
@@ -630,18 +622,22 @@ mod tests {
     /// construction that differs from RFC 7905 fails the tag check.
     #[test]
     fn openssl_chacha20_poly1305_capture() {
-        let client_random = hex("05685d32ae4656d9bc57b316381384366ddc5ba7ff9d569bff061df32727a108");
-        let server_random = hex("b8df4e027cebe47b226cb0208d56a1764d879befe31815ac8d0bdb3771f475d5");
-        let master = hex(
+        use straumr_test_support::{from_hex, from_hex_vec};
+
+        let client_random =
+            from_hex("05685d32ae4656d9bc57b316381384366ddc5ba7ff9d569bff061df32727a108");
+        let server_random =
+            from_hex("b8df4e027cebe47b226cb0208d56a1764d879befe31815ac8d0bdb3771f475d5");
+        let master = from_hex(
             "e8e28391119fef9c3476f3d04aaa22f0dba4b71040a9349161b4e8da0c6595b2\
              2d532f486fafcc8e8628b6db7b77fc1b",
         );
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlg::ChaCha20Poly1305,
-            master.as_slice().try_into().unwrap(),
-            server_random.as_slice().try_into().unwrap(),
-            client_random.as_slice().try_into().unwrap(),
+            &master,
+            &server_random,
+            &client_random,
         );
         // Client → server: Finished, then close_notify - under the client
         // write keys, which are the server's read side.
@@ -654,10 +650,12 @@ mod tests {
             ("1503030012", "a7ebff71130d181113f922d47b0990c8b8fc", "0100"),
         ];
         for (hdr, frag, plain) in records {
-            let hdr: RecordHeader = hex(hdr).try_into().unwrap();
-            let (ct, got) = client.decrypt(&hdr, &hex(frag)).expect("authentic");
+            let hdr: RecordHeader = from_hex(hdr);
+            let (ct, got) = client
+                .decrypt(&hdr, &from_hex_vec(frag))
+                .expect("authentic");
             assert_eq!(ct, ContentType::from_u8(hdr[0]));
-            assert_eq!(got, hex(plain));
+            assert_eq!(got, from_hex_vec(plain));
         }
         // Server → client: Finished, then close_notify.
         let records = [
@@ -669,10 +667,12 @@ mod tests {
             ("1503030012", "a29863441bc4748db492dd2a48d13f1c22df", "0100"),
         ];
         for (hdr, frag, plain) in records {
-            let hdr: RecordHeader = hex(hdr).try_into().unwrap();
-            let (ct, got) = server.decrypt(&hdr, &hex(frag)).expect("authentic");
+            let hdr: RecordHeader = from_hex(hdr);
+            let (ct, got) = server
+                .decrypt(&hdr, &from_hex_vec(frag))
+                .expect("authentic");
             assert_eq!(ct, ContentType::from_u8(hdr[0]));
-            assert_eq!(got, hex(plain));
+            assert_eq!(got, from_hex_vec(plain));
         }
 
         // And the same keys seal what OpenSSL sent, byte for byte: the
@@ -680,35 +680,39 @@ mod tests {
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlg::ChaCha20Poly1305,
-            master.as_slice().try_into().unwrap(),
-            server_random.as_slice().try_into().unwrap(),
-            client_random.as_slice().try_into().unwrap(),
+            &master,
+            &server_random,
+            &client_random,
         );
         assert_eq!(
             client
                 .encrypt(
                     ContentType::Handshake,
-                    &hex("1400000c45ee8e8639b1877661c2d3f7")
+                    &from_hex_vec("1400000c45ee8e8639b1877661c2d3f7")
                 )
                 .unwrap(),
-            hex("c4c795d95c7a73b608fe701473382d656f1c201ea771c6c9fe67bbdd8b799cd9")
+            from_hex_vec("c4c795d95c7a73b608fe701473382d656f1c201ea771c6c9fe67bbdd8b799cd9")
         );
         assert_eq!(
-            client.encrypt(ContentType::Alert, &hex("0100")).unwrap(),
-            hex("a7ebff71130d181113f922d47b0990c8b8fc")
+            client
+                .encrypt(ContentType::Alert, &from_hex_vec("0100"))
+                .unwrap(),
+            from_hex_vec("a7ebff71130d181113f922d47b0990c8b8fc")
         );
         assert_eq!(
             server
                 .encrypt(
                     ContentType::Handshake,
-                    &hex("1400000c5c39bdf06ed0f7846ba5366c")
+                    &from_hex_vec("1400000c5c39bdf06ed0f7846ba5366c")
                 )
                 .unwrap(),
-            hex("5cb0cc145e86ea758ad680665c5ffc44d4dbc21cd59d41b80f4c936e99a22aec")
+            from_hex_vec("5cb0cc145e86ea758ad680665c5ffc44d4dbc21cd59d41b80f4c936e99a22aec")
         );
         assert_eq!(
-            server.encrypt(ContentType::Alert, &hex("0100")).unwrap(),
-            hex("a29863441bc4748db492dd2a48d13f1c22df")
+            server
+                .encrypt(ContentType::Alert, &from_hex_vec("0100"))
+                .unwrap(),
+            from_hex_vec("a29863441bc4748db492dd2a48d13f1c22df")
         );
     }
 

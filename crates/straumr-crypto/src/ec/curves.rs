@@ -383,6 +383,8 @@ mod tests {
     }
     #[test]
     fn p256_known_multiples() {
+        use straumr_test_support::from_hex;
+
         // Cross-check small multiples against the established P-256 values.
         let curve = &P256_ENGINE;
         let two_g = curve
@@ -390,14 +392,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             widen(&two_g.0).to_be_bytes(32),
-            hex("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978").to_be_bytes(32)
+            from_hex::<32>("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978")
         );
         let three_g = curve
             .to_affine(&curve.mul_generator(&Uint::from_u64(3)))
             .unwrap();
         assert_eq!(
             widen(&three_g.0).to_be_bytes(32),
-            hex("5ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c").to_be_bytes(32)
+            from_hex::<32>("5ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c")
         );
     }
 }

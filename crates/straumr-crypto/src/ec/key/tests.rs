@@ -5,10 +5,7 @@ use crate::ec::curves::{P256_ENGINE, P256Params, for_each_engine, hex};
 use crate::ec::weierstrass::{CurveParams, Engine, narrow, widen};
 use crate::hash::{Sha256, Sha384, Sha512};
 use alloc::vec;
-
-fn from_hex(s: &str) -> Vec<u8> {
-    straumr_test_support::from_hex_vec(s)
-}
+use straumr_test_support::from_hex_vec;
 
 #[test]
 fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
@@ -44,16 +41,16 @@ fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
 // RFC 6979 A.2.5 - P-256, SHA-256, message "sample".
 #[test]
 fn rfc6979_p256_sample() {
-    let d = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    let d = from_hex_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     let sig = sk.sign::<Sha256>(b"sample").unwrap();
     assert_eq!(
         sig.r_bytes(),
-        from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+        from_hex_vec("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
     );
     assert_eq!(
         sig.s_bytes(),
-        from_hex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        from_hex_vec("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
     );
     sk.public_key().verify::<Sha256>(b"sample", &sig).unwrap();
 }
@@ -88,28 +85,28 @@ fn sign_prehash_matches_message_signing() {
         );
     }
     // RFC 6979 A.2.5 exact vector via the prehash entry point.
-    let d = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    let d = from_hex_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     let sig = sk
         .sign_prehash::<Sha256>(Sha256::digest(b"sample").as_ref())
         .unwrap();
     assert_eq!(
         sig.r_bytes(),
-        from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+        from_hex_vec("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
     );
 }
 
 // RFC 6979 A.2.6 - P-384, SHA-384, message "sample".
 #[test]
 fn rfc6979_p384_sample() {
-    let d = from_hex(
+    let d = from_hex_vec(
         "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8\
          96d5724e4c70a825f872c9ea60d2edf5",
     );
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P384, &d).unwrap();
     assert_eq!(
         sk.public_key().to_sec1(),
-        from_hex(
+        from_hex_vec(
             "04\
              ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64\
              def8f0ea9055866064a254515480bc13\
@@ -120,14 +117,14 @@ fn rfc6979_p384_sample() {
     let sig = sk.sign::<Sha384>(b"sample").unwrap();
     assert_eq!(
         sig.r_bytes(),
-        from_hex(
+        from_hex_vec(
             "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c\
              81a648152e44acf96e36dd1e80fabe46"
         )
     );
     assert_eq!(
         sig.s_bytes(),
-        from_hex(
+        from_hex_vec(
             "99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94f\
              a329c145786e679e7b82c71a38628ac8"
         )
@@ -138,7 +135,7 @@ fn rfc6979_p384_sample() {
 // RFC 6979 A.2.7 - P-521, SHA-512, message "sample".
 #[test]
 fn rfc6979_p521_sample() {
-    let d = from_hex(
+    let d = from_hex_vec(
         "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75\
          caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b8\
          3538",
@@ -147,7 +144,7 @@ fn rfc6979_p521_sample() {
     let sig = sk.sign::<Sha512>(b"sample").unwrap();
     assert_eq!(
         sig.r_bytes(),
-        from_hex(
+        from_hex_vec(
             "00c328fafcbd79dd77850370c46325d987cb525569fb63c5d3bc53950e6d4c5f\
              174e25a1ee9017b5d450606add152b534931d7d4e8455cc91f9b15bf05ec36e3\
              77fa"
@@ -448,7 +445,7 @@ FN7ev05ViuIhHs4Nf8urHf8E9mS7xW18RnHM0LqbtkLBpFgOCM7v0JXWsyacSGg\n\
 E2aHEj9+RUM5NRAvRB/ggKn1BUHMrJ1RRFpTJHBmL+XV9GJ8KiIeIyiCcogoils\n\
 x2dqVh/sT12MnE=\n\
 -----END ENCRYPTED PRIVATE KEY-----\n";
-    let expected = from_hex(
+    let expected = from_hex_vec(
         "0436ab9c84d88199b0ea0c00217b03edf8f54354e3f6e81c2c179f369dec04f733\
          78bf7291f3cf8850e526a63d5b2240787bf513cc221a6d6a7ac797e22a1e7656",
     );
@@ -726,7 +723,7 @@ fn reduce_once_matches_long_division() {
 #[test]
 fn private_scalar_to_bytes_fixed_width() {
     // RFC 6979 A.2.5 P-256 key.
-    let d = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    let d = from_hex_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     assert_eq!(sk.to_bytes()[..], d);
     let ek = EcdhPrivateKey::from(sk.clone());
@@ -910,8 +907,8 @@ fn private_key_encodings_are_pinned() {
     ]
     .concat();
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
-    assert_eq!(*sk.to_sec1_der(), from_hex(&sec1_256));
-    assert_eq!(*sk.to_pkcs8_der(), from_hex(&p8_256));
+    assert_eq!(*sk.to_sec1_der(), from_hex_vec(&sec1_256));
+    assert_eq!(*sk.to_pkcs8_der(), from_hex_vec(&p8_256));
 
     // P-521: the scalar is left-padded to the 66-byte order width.
     let sec1_521 = [
@@ -932,15 +929,15 @@ fn private_key_encodings_are_pinned() {
     ]
     .concat();
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P521, &d).unwrap();
-    assert_eq!(*sk.to_sec1_der(), from_hex(&sec1_521));
-    assert_eq!(*sk.to_pkcs8_der(), from_hex(&p8_521));
+    assert_eq!(*sk.to_sec1_der(), from_hex_vec(&sec1_521));
+    assert_eq!(*sk.to_pkcs8_der(), from_hex_vec(&p8_521));
     // The PEM bodies are the same bytes.
     assert_eq!(
         crate::der::pem_decode(&sk.to_sec1_pem(), "EC PRIVATE KEY").unwrap(),
-        from_hex(&sec1_521)
+        from_hex_vec(&sec1_521)
     );
     assert_eq!(
         crate::der::pem_decode(&sk.to_pkcs8_pem(), "PRIVATE KEY").unwrap(),
-        from_hex(&p8_521)
+        from_hex_vec(&p8_521)
     );
 }
