@@ -870,7 +870,8 @@ fn headers(
     enc.encode(
         fields.iter().map(|(n, v)| HeaderField::new(n, v)),
         &mut block,
-    ).unwrap();
+    )
+    .unwrap();
     let mut wire = vec![];
     frame::encode(
         &Frame::Headers {
@@ -1809,7 +1810,12 @@ fn what_is_arriving_is_told_with_its_stream() {
     use Receiving::{Data, Fields};
     let (one, three) = (sid(1), sid(3));
     let frames: [(&[u8], [Option<Receiving>; 3]); 9] = {
-        let fields = |block, stream| Some(Fields { block, stream });
+        let fields = |block, stream| {
+            Some(Fields {
+                block: BlockId(block),
+                stream,
+            })
+        };
         let data = Some(Data { stream: one });
         // Before the stream is known, with the frame header, and once the frame is whole.
         [
@@ -1880,7 +1886,13 @@ fn what_is_arriving_is_told_with_its_stream() {
     feed_all(&mut c, &[0, 0, 1, 9, 4, 0, 0, 0, 3]);
     drain_client(&mut c);
     let stream = Some(one);
-    assert_eq!(c.receiving(), Some(Fields { block: 0, stream }));
+    assert_eq!(
+        c.receiving(),
+        Some(Fields {
+            block: BlockId(0),
+            stream
+        })
+    );
     feed_all(&mut c, &[0x88]);
     assert!(matches!(drain_client(&mut c)[..], [C::Error(_)]));
     assert_eq!(c.receiving(), None);
