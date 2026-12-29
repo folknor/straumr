@@ -106,3 +106,15 @@ params.size = { integer = "u32", min = 2, max = 67108864, default = "262144", he
 params.places = { integer = "u32", min = 1, max = 128, default = "4", help = "how many handlers run at once" }
 params.queue = { integer = "u32", min = 0, max = 1048576, default = "8", help = "how many callers may wait for a place; those beyond that are answered 503" }
 params.settle-ms = { integer = "u32", min = 1, max = 20000, default = "3000", help = "the observation, from the start of the uploads" }
+
+[bench.server-cancel]
+script_file = "../benches/server/server-cancel.lua"
+description = "In-memory HTTP/2 connection lifecycle including both endpoints, a response, cancellation and graceful retirement"
+version = 1
+date = 2026-12-29
+changelog = [{ version = 1, date = 2026-12-29, note = "One completed and one cancelled request per connection" }]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }]
+params.count = { integer = "u32", min = 1, max = 100000, default = "10000", help = "connections in the window" }

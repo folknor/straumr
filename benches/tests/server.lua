@@ -206,3 +206,12 @@ test("a load bench fails with its instrument", function()
         assert(r.outcome == "failed", bench)
     end
 end)
+
+test("server-cancel requires every cancellation and retirement", function()
+    for _, field in ipairs({ "none", "connections", "completed", "cancelled", "retired" }) do
+        local output = "setup_ms=1\nwindow_ms=2\nteardown_ms=1\nconnections=3\ncompleted=3\ncancelled=3\nretired=3\n"
+        local r = run { bench = "server-cancel", params = { "--count", "3" },
+            calls = { { stderr = string.gsub(output, field .. "=3", field .. "=2") } } }
+        assert(r.outcome == (field == "none" and "completed" or "failed"), tostring(r.reason))
+    end
+end)

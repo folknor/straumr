@@ -32,6 +32,7 @@
 
 mod app;
 mod bodies;
+mod cancel;
 mod client;
 mod connect;
 mod h1;
@@ -50,6 +51,7 @@ use std::path::PathBuf;
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
     let bench = match name {
         "server-reply" => reply::run,
+        "server-cancel" => return Some(cancel::run(args, report, markers)),
         "server-upload" => upload::run,
         "server-connect" => connect::run,
         "server-bodies" => bodies::run,
