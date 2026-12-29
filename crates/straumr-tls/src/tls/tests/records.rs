@@ -92,9 +92,11 @@ fn sealed_output_reports_a_close_that_could_not_be_queued() {
     };
     let mut server = ServerConnection::new(Arc::clone(engine), ConfigRng::new(&config.engines.rng));
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
-    server.feed(&client.pop()).unwrap();
+    server.read_tls(&client.pop());
+    server.process_new_packets().unwrap();
     client.feed(&server.write_tls()).unwrap();
-    server.feed(&client.pop()).unwrap();
+    server.read_tls(&client.pop());
+    server.process_new_packets().unwrap();
     assert!(server.is_handshake_complete());
     server.set_write_seq_for_test(u64::MAX);
     for _ in 0..2 {

@@ -587,9 +587,11 @@ fn a_read_that_decides_the_version_is_not_charged() {
         let hello = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
         client.feed(&flight[..5]).unwrap();
         // The connection would cut it into chunks that stay below the bound.
-        let engine = client.session.live_mut().unwrap();
         let rest = [&flight[5..hello], &junk].concat();
-        assert_eq!(engine.feed(&rest), Err(rule.into()));
+        assert_eq!(
+            client.session.advance(|engine, _| engine.feed(&rest)),
+            Err(rule.into())
+        );
         assert_eq!(client.negotiated_version(), Some(version));
     }
 
@@ -602,7 +604,10 @@ fn a_read_that_decides_the_version_is_not_charged() {
         server.send_early(&[7; 16384]).unwrap();
         wire.extend(server.pop());
     }
-    assert_eq!(client.session.live_mut().unwrap().feed(&wire), Ok(()));
+    assert_eq!(
+        client.session.advance(|engine, _| engine.feed(&wire)),
+        Ok(())
+    );
     assert_eq!(client.negotiated_version(), Some(TLSv1_3));
 }
 
