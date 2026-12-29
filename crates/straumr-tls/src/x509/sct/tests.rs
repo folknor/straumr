@@ -368,7 +368,7 @@ fn signed_entries_check_their_wire_lengths() {
     );
     assert_eq!(
         standalone(&sct, b"cert", &[log.log], &Time::from_unix(1)),
-        SctVerification::Malformed
+        SctVerification::Malformed(Error::Malformed(Fault::SctExtensionsLength))
     );
 }
 
@@ -461,6 +461,17 @@ fn standalone_x509_sct_accepts_and_rejects() {
     let signed = proto.signed_data_for_x509(&leaf_der).unwrap();
     let sct = sign_sct(&log, ts, &signed);
 
+    for (scheme, expected) in [
+        ([5, 3], SctVerification::UnsupportedHash(5)),
+        ([4, 99], SctVerification::UnsupportedSignature(99)),
+    ] {
+        let mut other = sct.clone();
+        other.scheme = CtScheme(scheme);
+        assert_eq!(
+            standalone(&other, &leaf_der, core::slice::from_ref(&log.log), now),
+            expected
+        );
+    }
     // Accepts against the right log.
     assert_eq!(
         standalone(&sct, &leaf_der, core::slice::from_ref(&log.log), now),
@@ -478,7 +489,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
     tampered.timestamp = CtTimestamp(ts + 5);
     assert_eq!(
         standalone(&tampered, &leaf_der, core::slice::from_ref(&log.log), now),
-        SctVerification::BadSignature
+        SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::Error::Verification))
     );
     // Tampered signature bytes → BadSignature.
     let mut badsig = sct.clone();
@@ -486,7 +497,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
     badsig.signature[n - 1] ^= 0x01;
     assert_eq!(
         standalone(&badsig, &leaf_der, core::slice::from_ref(&log.log), now),
-        SctVerification::BadSignature
+        SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::Error::Verification))
     );
     // Future timestamp (now before the SCT) → FutureTimestamp.
     assert_eq!(
@@ -581,22 +592,25 @@ fn duplicate_log_id_counts_once() {
     bad_b.signature[0] ^= 0x80;
     let mixed = embed(&[sign_for(&log_a, ts), bad_a.clone(), bad_b]);
     let checked = verify_embedded_scts(&mixed, &issuer, &logs, now).unwrap();
-    assert_eq!(
-        checked.results,
+    assert!(matches!(
+        checked.results.as_slice(),
         [
             SctVerification::Valid,
             SctVerification::DuplicateLog,
-            SctVerification::BadSignature
+            SctVerification::BadSignature(Error::Ec(_))
         ]
-    );
+    ));
     assert_eq!(checked.logs, [a]);
     // A log is not given up over a first SCT that is wrong.
     let later = embed(&[bad_a, sign_for(&log_a, ts)]);
     let checked = verify_embedded_scts(&later, &issuer, &logs, now).unwrap();
-    assert_eq!(
-        checked.results,
-        [SctVerification::BadSignature, SctVerification::Valid]
-    );
+    assert!(matches!(
+        checked.results.as_slice(),
+        [
+            SctVerification::BadSignature(Error::Ec(_)),
+            SctVerification::Valid
+        ]
+    ));
     assert_eq!(checked.logs, [a]);
 
     // Two genuinely different logs do reach 2.
@@ -684,7 +698,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     for (checked, expected) in [
         (
             check(&wrong_issuer, &log, now),
-            SctVerification::BadSignature,
+            SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::Error::Verification)),
         ),
         (
             check(&issuer, &make_test_log(b"nope"), now),

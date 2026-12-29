@@ -210,7 +210,11 @@ pub enum SctVerification {
     /// A trusted log matched, and it is not a signature of that log as this crate
     /// takes them for version 1: ECDSA or RSA PKCS#1 v1.5, as its key is, with
     /// SHA-256.
-    BadSignature,
+    BadSignature(Error),
+    /// The SCT requested a hash other than SHA-256.
+    UnsupportedHash(u8),
+    /// The signature scheme is unknown for SHA-256.
+    UnsupportedSignature(u8),
     /// The SCT's `timestamp` is in the future relative to the supplied
     /// verification time (RFC 6962 §5.2). That has whole seconds and the timestamp
     /// milliseconds, so an SCT from within the running second is one too.
@@ -219,7 +223,7 @@ pub enum SctVerification {
     /// certificate or the other SCTs.
     UnsupportedVersion,
     /// The signed entry or its extensions cannot be encoded at their wire lengths.
-    Malformed,
+    Malformed(Error),
     /// An earlier SCT in the same list already verified for this `LogID`.
     /// The signature was not checked: a second SCT from a log that has
     /// already spoken cannot raise the distinct-log count, so verifying it
@@ -458,16 +462,17 @@ impl Sct {
     ///
     /// Whether that goes with the key is for the registry to say. SHA-256 is the only
     /// `hash` that is taken. RFC 6962 §2.1.4 names it for RSA, and for ECDSA no other.
-    fn verify_signature(&self, log: &CtLog, signed_data: &[u8]) -> bool {
+    fn verify_signature(&self, log: &CtLog, signed_data: &[u8]) -> Result<(), SctVerification> {
         let sig_alg_oid = match self.scheme.0 {
             [4, 1] => algorithm_oid::SHA256_WITH_RSA,
             [4, 3] => algorithm_oid::ECDSA_WITH_SHA256,
-            _ => return false,
+            [4, signature] => return Err(SctVerification::UnsupportedSignature(signature)),
+            [hash, _] => return Err(SctVerification::UnsupportedHash(hash)),
         };
-        let Ok(sig_alg) = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid) else {
-            return false;
-        };
-        crate::signature_registry::verify(&log.key, &sig_alg, signed_data, &self.signature).is_ok()
+        let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid)
+            .map_err(SctVerification::BadSignature)?;
+        crate::signature_registry::verify(&log.key, &sig_alg, signed_data, &self.signature)
+            .map_err(SctVerification::BadSignature)
     }
 
     /// Whether a log of `logs` had signed this by `now`, for `entry`: a certificate, or
@@ -481,13 +486,12 @@ impl Sct {
         let Some(log) = logs.iter().find(|log| log.id == self.log_id) else {
             return SctVerification::UnknownLog;
         };
-        let Ok(signed) = self.signed_data(entry) else {
-            return SctVerification::Malformed;
-        };
-        if self.verify_signature(log, &signed) {
-            SctVerification::Valid
-        } else {
-            SctVerification::BadSignature
+        match self.signed_data(entry) {
+            Err(error) => SctVerification::Malformed(error),
+            Ok(signed) => match self.verify_signature(log, &signed) {
+                Ok(()) => SctVerification::Valid,
+                Err(reason) => reason,
+            },
         }
     }
 }

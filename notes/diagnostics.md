@@ -127,16 +127,6 @@ Keep the stable tag for aggregation and carry the actual maximum with the error 
 
 **Errors lose the list position.** `crl::Frame::read` propagates Entry::read errors without an entry index. `ocsp::Basic::read` does the same for rows and embedded certificate framing. `OcspResponse::named` enumerates candidates but retains only the first error when none can be used. `Extensions::read_others` knows the field and count, yet LimitExceeded(Extensions) retains neither the enclosing field nor the position. The same failure can concern a whole list or one row's extensions. Preserve a bounded location with the cause, using indices and field enums. Keep the current rule for when a failed candidate matters. A shared indexed reader and tests failing the second of several entries can enforce this without printing names, serials or raw OIDs.
 
-## DIAG-042 - Results of SCTs and OCSP lose their reason
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**SCT results discard causes.** `Sct::verify_signature` returns false for unsupported identifiers and for every registry error via is_ok. `Sct::verify` reduces distinct signed-data length faults to Malformed. The public per-entry results already have a place to carry the distinction. Retain a typed reason for unsupported schemes, signature failures and encoding faults. Test each result and the unchanged valid-log count. The same loss occurs in `From<Error> for OcspCheckError` where DisallowedKey and DisallowedAlgorithm both become SignaturePolicy. Preserve which rule applied in a small enum and test both through the policy API. No additional logging in the sans-IO reader is needed.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Two more distinctions matter for callers. `Sct::verify_signature` collapses unsupported hash, unsupported signature scheme and every registry failure into false, which becomes `BadSignature`. `Sct::verify` reduces signed-input construction errors to `Malformed`. Return a typed scheme refusal, verification cause or input fault alongside the per-entry verdict.
-
 ## DIAG-045 - A failed dial does not say at which step
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
