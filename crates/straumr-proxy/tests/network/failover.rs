@@ -365,7 +365,7 @@ fn limited(routes: &[&str], a: Does, b: Does, millis: u64) -> Two {
     two
 }
 fn is_proxy(route: &RouteTaken, url: &str) -> bool {
-    *route == RouteTaken::Proxy(Proxy::parse(url).unwrap().address())
+    *route == RouteTaken::Proxy(Proxy::parse(url).unwrap().address().clone())
 }
 
 /// A proxy that needs more than its part of the time gets there, whether or not something is
@@ -708,7 +708,7 @@ fn a_refusal_leaves_the_proxies_that_were_passed_over() {
     let tunnel = tunnel.unwrap();
     assert_eq!(asked, "b a");
     let is = |route: &RouteTaken, url: &str| {
-        *route == RouteTaken::Proxy(Proxy::parse(url).unwrap().address())
+        *route == RouteTaken::Proxy(Proxy::parse(url).unwrap().address().clone())
     };
     assert!(is(tunnel.route(), HTTP[0]));
     let [refused] = tunnel.earlier() else {

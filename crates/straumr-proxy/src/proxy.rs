@@ -27,10 +27,15 @@ pub enum Scheme {
 pub(crate) enum Vocabulary {
     ProxyUrl,
     Pac,
+    #[cfg_attr(not(any(windows, test)), expect(dead_code))]
     WinInet,
+    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
     CfNetwork,
+    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
     MacOs,
+    #[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), expect(dead_code))]
     GSettings,
+    #[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), expect(dead_code))]
     Kde,
 }
 
