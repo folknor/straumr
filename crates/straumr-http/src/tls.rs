@@ -430,7 +430,7 @@ mod tests {
         let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32));
         let (root, _) = Certificate::loopback_server(&valid, &[]).unwrap();
         let mut roots = RootCertStore::new();
-        roots.add_der(root.to_der().to_vec()).unwrap();
+        roots.add_der(root.to_der()).unwrap();
         Trust::roots(roots).unwrap()
     }
 
@@ -719,7 +719,7 @@ mod tests {
                     .map_err(unusable)
             }),
         ] {
-            let policy = policy.with_entropy(entropy.clone());
+            let policy = policy.with_entropy(Arc::clone(&entropy));
             let config = futures_lite::future::block_on(policy.config("example.com", &[])).unwrap();
             assert!(Arc::ptr_eq(config.entropy_source(), &entropy));
         }
@@ -787,7 +787,7 @@ mod tests {
         )
         .unwrap();
         let mut roots = RootCertStore::new();
-        roots.add_der(root.to_der().to_vec()).unwrap();
+        roots.add_der(root.to_der()).unwrap();
         let server = ServerConfig::builder(
             ServerPolicy::public(),
             Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(leaf)).unwrap(),
