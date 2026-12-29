@@ -36,9 +36,9 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
         "login_backoff",
         "down_ttl",
         "socks_addresses",
-        straumr_proxy::ConfigOption::Refresh,
+        "refresh",
         "limits",
-        straumr_proxy::ConfigOption::PacFailure,
+        "pac_failure",
     ] {
         assert!(shown.contains(word), "{shown}");
     }
