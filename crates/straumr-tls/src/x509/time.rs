@@ -55,17 +55,14 @@ impl Time {
         if !(1..=Self::LAST_YEAR).contains(&i64::from(year)) {
             return Err(TimeRule::Year);
         }
-        if !(1..=12).contains(&month) {
-            return Err(TimeRule::Month);
-        }
-        let days = calendar::days(i64::from(year), month, day).ok_or(TimeRule::Day)?;
-        if hour > 23 || minute > 59 || second > 59 {
-            return Err(TimeRule::TimeOfDay);
-        }
-        let seconds = i128::from(days) * i128::from(calendar::SECONDS_PER_DAY)
-            + i128::from(hour) * 3600
-            + i128::from(minute) * 60
-            + i128::from(second);
+        let date =
+            calendar::CivilDate::new(i64::from(year), month, day).map_err(|error| match error {
+                calendar::InvalidDate::Month => TimeRule::Month,
+                calendar::InvalidDate::Day => TimeRule::Day,
+                calendar::InvalidDate::Range => TimeRule::Year,
+            })?;
+        let time = calendar::TimeOfDay::new(hour, minute, second).ok_or(TimeRule::TimeOfDay)?;
+        let seconds = date.epoch().at(time);
         Ok(Self { seconds })
     }
 
@@ -77,20 +74,11 @@ impl Time {
         }
     }
 
-    fn calendar(self) -> (i64, u8, u8, i128) {
-        let days = i64::try_from(
-            self.seconds
-                .div_euclid(i128::from(calendar::SECONDS_PER_DAY)),
-        )
-        .expect("days of a clock reading fit i64");
-        let (year, month, day) = calendar::date(days);
-        (
-            year,
-            month,
-            day,
-            self.seconds
-                .rem_euclid(i128::from(calendar::SECONDS_PER_DAY)),
-        )
+    fn calendar(self) -> (i64, u8, u8, (u8, u8, u8)) {
+        let (days, time) =
+            calendar::EpochDay::split(self.seconds).expect("days of a clock reading fit i64");
+        let (year, month, day) = days.civil().fields();
+        (year, month, day, time.fields())
     }
 
     /// Unsigned Unix seconds, or None for a date before 1970.
@@ -134,7 +122,7 @@ impl Time {
     }
 
     fn encode(self, field: TimeField, allow_short: bool) -> Result<Vec<u8>, Error> {
-        let (year, month, day, tod) = self.calendar();
+        let (year, month, day, (hour, minute, second)) = self.calendar();
         if year > Self::LAST_YEAR {
             return Err(field.breaks(TimeRule::Year));
         }
@@ -145,9 +133,9 @@ impl Time {
             i128::from(year % 100),
             i128::from(month),
             i128::from(day),
-            tod / 3600,
-            tod / 60 % 60,
-            tod % 60,
+            i128::from(hour),
+            i128::from(minute),
+            i128::from(second),
         ]) {
             *pair = two_digits(n);
         }
@@ -163,13 +151,13 @@ impl Time {
 /// UTC with a full year, including for instants written as UTCTime on the wire.
 impl fmt::Display for Time {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (year, month, day, tod) = self.calendar();
+        let (year, month, day, (hour, minute, second)) = self.calendar();
         write!(
             f,
             "{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
-            tod / 3600,
-            tod / 60 % 60,
-            tod % 60
+            i128::from(hour),
+            i128::from(minute),
+            i128::from(second)
         )
     }
 }

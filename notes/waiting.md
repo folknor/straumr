@@ -47,14 +47,6 @@ Tokio registration in `on_tokio!` calls TCP or Unix `from_std`. The locked Tokio
 
 **Runtime availability is a panic contract.** Tokio's begin uses TokioClock::current by default. Child::spawn calls Handle::current even with a supplied clock. Missing runtime or drivers are documented prerequisites, and registration can happen after launch. Use try_current for a typed refusal where available, make runtime ownership explicit and keep the post-spawn guard. Test no runtime, stopped runtime and missing facilities separately. The existing dead-runtime registration test covers only one case. I found no explicit production process abort on malformed SSH settings.
 
-## WAIT-010 - The day, the date and the time of day are split in several places
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-ServerIdentityAges needs an ordered validity interval with signed epoch seconds. See the disagreement below. A bare u64 also fails to say whether the value is seconds or a count. In base/src/calendar.rs give date and days a checked CivilDate and an EpochDay. Have the date constructor distinguish invalid month, invalid day and arithmetic range, so X.509 can retain its detailed reasons. Keep const conversion and the full i64 day range tested there.
-
-tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-core/src/date.rs parsing and from_unix_seconds each split or assemble Unix days and clock fields. Their ordinary units agree. Move signed Euclidean split and checked ordinary time-of-day composition into base/calendar with the date types. Keep HTTP's special 23:59:60 mapping, weekday, century and clamp rules and X.509's rejection of leap seconds and wire year limits in their respective codecs.
-
 # What a wait proves
 
 ## WAIT-022 - Timekeeping and the protocol of streams are one crate

@@ -177,31 +177,35 @@ impl HttpDate {
         let day = u8::try_from(decimal(&day)?).ok()?;
         let month_index = MONTHS.iter().position(|m| **m == month)?;
         let month = u8::try_from(month_index + 1).ok()?;
-        let second_of_day = hour * 3600 + minute * 60 + second;
+        let leap = (hour, minute, second) == (23, 59, 60);
+        let time = calendar::TimeOfDay::new(
+            hour.try_into().ok()?,
+            minute.try_into().ok()?,
+            (second - i64::from(leap)).try_into().ok()?,
+        )?;
+        let second_of_day = i64::from(time.seconds()) + i64::from(leap);
         if let Some(now) = clock {
-            let (this_year, this_month, today) =
-                calendar::date(now / (calendar::SECONDS_PER_DAY as i64));
+            let (today_epoch, current) = calendar::EpochDay::split(i128::from(now))?;
+            let (this_year, this_month, today) = today_epoch.civil().fields();
             let latest = this_year + 50;
             year = latest - (latest - year).rem_euclid(100);
             // Later in that very year than it is now is more than 50 years ahead.
             if year == latest
-                && (month, day, second_of_day)
-                    > (this_month, today, now % (calendar::SECONDS_PER_DAY as i64))
+                && (month, day, second_of_day) > (this_month, today, i64::from(current.seconds()))
             {
                 year -= 100;
             }
         }
         // The time of day goes to 23:59:60, a leap second. Unix time has no
         // number of its own for that, and it reads as the next midnight.
-        let leap = (hour, minute, second) == (23, 59, 60);
-        if year < 1970 || hour > 23 || minute > 59 || (second > 59 && !leap) {
+        if year < 1970 {
             return None;
         }
-        let days = calendar::days(year, month, day)?;
-        if WEEKDAYS[usize::from(weekday_from_days(days) - 1)] != weekday {
+        let days = calendar::CivilDate::new(year, month, day).ok()?.epoch();
+        if WEEKDAYS[usize::from(weekday_from_days(days.0) - 1)] != weekday {
             return None;
         }
-        u64::try_from(days * (calendar::SECONDS_PER_DAY as i64) + second_of_day).ok()
+        u64::try_from(days.at(time) + i128::from(leap)).ok()
     }
 
     /// Formats `secs` seconds after the Unix epoch. Times after the year
@@ -222,12 +226,10 @@ impl HttpDate {
         } else {
             secs
         };
-        // At most 2,932,896 days after the clamp, so the cast is exact.
-        #[expect(clippy::cast_possible_wrap, reason = "at most 2,932,896 days")]
-        let days = (secs / calendar::SECONDS_PER_DAY) as i64;
-        let rem = secs % calendar::SECONDS_PER_DAY;
-        let (year, month, day) = calendar::date(days);
-        let weekday = weekday_from_days(days);
+        let (days, time) = calendar::EpochDay::split(secs as i128).expect("four digit year fits");
+        let (hour, minute, second) = time.fields();
+        let (year, month, day) = days.civil().fields();
+        let weekday = weekday_from_days(days.0);
         let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
         copy3(&mut out, 0, WEEKDAYS[(weekday - 1) as usize]);
         two_digits(&mut out, 5, day as u64);
@@ -237,9 +239,9 @@ impl HttpDate {
         let year = year as u64;
         two_digits(&mut out, 12, year / 100);
         two_digits(&mut out, 14, year % 100);
-        two_digits(&mut out, 17, rem / 3600);
-        two_digits(&mut out, 20, rem % 3600 / 60);
-        two_digits(&mut out, 23, rem % 60);
+        two_digits(&mut out, 17, hour as u64);
+        two_digits(&mut out, 20, minute as u64);
+        two_digits(&mut out, 23, second as u64);
         Self(out)
     }
 
@@ -538,7 +540,7 @@ mod tests {
                 HttpDate::parse_unix_seconds(date.as_str(), 1_577_836_800),
                 Some(secs)
             );
-            let (py, pm, pd) = calendar::date(days as i64);
+            let (py, pm, pd) = calendar::EpochDay(days as i64).civil().fields();
             assert_eq!((py as u64, pm as u64, pd as u64), (y, m, d), "day {days}");
             let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
             let len = match m {

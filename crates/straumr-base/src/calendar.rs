@@ -12,6 +12,100 @@ const ERA: i64 = 146_097;
 /// From the first of March of the year 0 to 1970-01-01.
 const EPOCH: i64 = 719_468;
 
+/// A signed count from 1970-01-01.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EpochDay(pub i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidDate {
+    Month,
+    Day,
+    Range,
+}
+
+/// A Gregorian date representable as an epoch day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CivilDate(EpochDay);
+
+impl CivilDate {
+    pub const fn new(year: i64, month: u8, day: u8) -> Result<Self, InvalidDate> {
+        if month == 0 || month > 12 {
+            return Err(InvalidDate::Month);
+        }
+        if day == 0 || day > days_in_month(year, month) {
+            return Err(InvalidDate::Day);
+        }
+        match days(year, month, day) {
+            Some(value) => Ok(Self(EpochDay(value))),
+            None => Err(InvalidDate::Range),
+        }
+    }
+
+    pub const fn epoch(self) -> EpochDay {
+        self.0
+    }
+
+    pub const fn fields(self) -> (i64, u8, u8) {
+        date(self.0.0)
+    }
+}
+
+/// Whole seconds since midnight, excluding leap seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TimeOfDay(u32);
+
+impl TimeOfDay {
+    pub const fn new(hour: u8, minute: u8, second: u8) -> Option<Self> {
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some(Self(
+            hour as u32 * 3600 + minute as u32 * 60 + second as u32,
+        ))
+    }
+
+    pub const fn seconds(self) -> u32 {
+        self.0
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ordinary clock fields are below 60"
+    )]
+    pub const fn fields(self) -> (u8, u8, u8) {
+        (
+            (self.0 / 3600) as u8,
+            (self.0 / 60 % 60) as u8,
+            (self.0 % 60) as u8,
+        )
+    }
+}
+
+impl EpochDay {
+    pub const fn civil(self) -> CivilDate {
+        CivilDate(self)
+    }
+    pub const fn at(self, time: TimeOfDay) -> i128 {
+        self.0 as i128 * SECONDS_PER_DAY as i128 + time.0 as i128
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked day and Euclidean remainder below 86400"
+    )]
+    pub const fn split(seconds: i128) -> Option<(Self, TimeOfDay)> {
+        let day = seconds.div_euclid(SECONDS_PER_DAY as i128);
+        if day < i64::MIN as i128 || day > i64::MAX as i128 {
+            return None;
+        }
+        Some((
+            Self(day as i64),
+            TimeOfDay(seconds.rem_euclid(SECONDS_PER_DAY as i128) as u32),
+        ))
+    }
+}
+
 /// The days from 1970-01-01 to this date. `None` if there is no such date, or if it is too far away
 /// to be counted.
 ///
@@ -19,7 +113,7 @@ const EPOCH: i64 = 719_468;
 /// is a call for every division and took more of the time of reading a list than anything else.
 #[must_use]
 #[inline]
-pub const fn days(year: i64, month: u8, day: u8) -> Option<i64> {
+const fn days(year: i64, month: u8, day: u8) -> Option<i64> {
     if day < 1 || day > days_in_month(year, month) {
         return None;
     }
@@ -57,7 +151,7 @@ const fn days_in_month(year: i64, month: u8) -> u8 {
     clippy::cast_sign_loss,
     reason = "a day is below 32 and a month below 13"
 )]
-pub const fn date(days: i64) -> (i64, u8, u8) {
+const fn date(days: i64) -> (i64, u8, u8) {
     // The epoch is added to the two parts, since the sum with all the days may not fit.
     let day = days.rem_euclid(ERA) + EPOCH % ERA;
     let era = days.div_euclid(ERA) + EPOCH / ERA + day / ERA;
@@ -75,6 +169,21 @@ pub const fn date(days: i64) -> (i64, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_days_and_ordinary_clock_fields() {
+        for day in [EpochDay(i64::MIN), EpochDay(-1), EpochDay(i64::MAX)] {
+            let (y, m, d) = day.civil().fields();
+            assert_eq!(CivilDate::new(y, m, d).unwrap().epoch(), day);
+            let time = TimeOfDay::new(23, 59, 59).unwrap();
+            assert_eq!(EpochDay::split(day.at(time)), Some((day, time)));
+        }
+        assert_eq!(EpochDay::split(-1).unwrap().1.fields(), (23, 59, 59));
+        assert_eq!(TimeOfDay::new(23, 59, 60), None);
+        assert_eq!(CivilDate::new(1, 13, 1), Err(InvalidDate::Month));
+        assert_eq!(CivilDate::new(1, 2, 29), Err(InvalidDate::Day));
+        assert_eq!(CivilDate::new(i64::MAX, 1, 1), Err(InvalidDate::Range));
+    }
 
     /// Day by day through more than 400 years on both sides of the epoch and of the year 0, and to
     /// the last year of four digits.
