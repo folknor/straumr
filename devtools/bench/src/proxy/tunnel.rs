@@ -381,7 +381,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         };
         peer.counts()?.all_by(&before, route, 2)?;
     }
-    drop(peer);
+    peer.finish()?;
     phases.finish(report);
     report.put("path", way.path);
     report.put("api", api);

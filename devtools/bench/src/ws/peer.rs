@@ -7,18 +7,19 @@
 //! exits with 0, or with 1 and the reason on stderr.
 
 use super::shape::{self, Answers, Flow, Plan};
-use super::wire::PATIENCE;
+use super::wire::wire_limit;
 use crate::common::{Args, Failure, Outcome, Report};
-use std::io::{BufRead as _, BufReader, Read, Write};
+use crate::process::{Process as Child, SpawnPeer as _};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use straumr_ws::blocking::TimedSocket;
 
 /// A peer process.
 pub struct Peer {
     child: Child,
-    stdout: BufReader<ChildStdout>,
+    stdout: crate::process::Lines,
     port: u16,
 }
 
@@ -28,23 +29,18 @@ impl Peer {
         let mut child = Command::new(exe)
             .arg(name)
             .args(args)
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the peer: {e}"))?;
-        let stdout = child.stdout.take().ok_or("the peer has no stdout")?;
+        let stdout = child.lines(|_| true)?;
         let mut peer = Self {
             child,
-            stdout: BufReader::new(stdout),
+            stdout,
             port: 0,
         };
-        let mut line = String::new();
-        peer.stdout
-            .read_line(&mut line)
-            .map_err(|e| format!("cannot read the peer's port: {e}"))?;
+        let line = peer.stdout.next("WebSocket peer port", wire_limit())?;
         peer.port = line
             .trim()
             .strip_prefix("port ")
@@ -71,30 +67,15 @@ impl Peer {
     /// Ends its input, waits for it, and puts what it saw into `report`.
     pub fn finish(mut self, report: &mut Report) -> Outcome {
         drop(self.child.stdin.take());
-        let mut said = String::new();
-        self.stdout
-            .read_to_string(&mut said)
-            .map_err(|e| format!("cannot read what the peer saw: {e}"))?;
-        let status = self.child.wait().map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("the peer ended with {status}"));
-        }
-        for line in said.lines() {
+        let said = self.stdout.rest()?;
+        self.child.finish()?;
+        for line in said {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| format!("the peer said {line:?}"))?;
             report.put(key, value);
         }
         Ok(())
-    }
-}
-
-/// After a failure here the peer may wait for something that never comes.
-impl Drop for Peer {
-    fn drop(&mut self) {
-        // An error only says that it has ended, or was waited for.
-        self.child.kill().ok();
-        self.child.wait().ok();
     }
 }
 
@@ -122,8 +103,8 @@ pub fn accept_one() -> std::io::Result<TimedSocket> {
 
 pub fn timed(stream: TcpStream) -> std::io::Result<TimedSocket> {
     let mut socket = TimedSocket::new(stream)?;
-    socket.set_read_timeout(Some(PATIENCE));
-    socket.set_write_timeout(Some(PATIENCE));
+    socket.set_read_timeout(Some(wire_limit()));
+    socket.set_write_timeout(Some(wire_limit()));
     Ok(socket)
 }
 

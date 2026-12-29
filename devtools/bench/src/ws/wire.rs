@@ -15,7 +15,9 @@ use straumr_ws::blocking::TimedSocket;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// How long either end waits for the other before it gives up.
-pub const PATIENCE: Duration = Duration::from_secs(60);
+pub fn wire_limit() -> Duration {
+    straumr_test_support::patience() * 6
+}
 
 /// Calls of the driver on its stream, which one task or thread makes at a time.
 /// They are no system calls: a read of a `TimedSocket` that waits is three.
@@ -130,7 +132,7 @@ pub trait Impatient {
 
 impl Impatient for TimedSocket {
     fn wait(&mut self, wait: bool) {
-        self.set_read_timeout(Some(if wait { PATIENCE } else { Duration::ZERO }));
+        self.set_read_timeout(Some(if wait { wire_limit() } else { Duration::ZERO }));
     }
 }
 

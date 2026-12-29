@@ -33,16 +33,17 @@ use crate::alloc;
 use crate::common::{
     Args, Failure, Markers, Outcome, Phases, Report, cpu_ticks, millis, resident_kib,
 };
+use crate::process::{Process as Child, SpawnPeer as _};
 use futures_lite::AsyncRead;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead as _, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
 use std::pin::Pin;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -66,7 +67,9 @@ const SETTLE: Duration = Duration::from_millis(4500);
 const RETIRE: Duration = Duration::from_secs(2);
 const RETIRED: Duration = Duration::from_secs(10);
 /// What any one step may take before the run fails.
-const PATIENCE: Duration = Duration::from_secs(120);
+fn step_limit() -> Duration {
+    straumr_test_support::patience() * 12
+}
 /// How much longer than asked for the observation may last.
 const TOLERANCE: Duration = Duration::from_secs(1);
 
@@ -193,7 +196,7 @@ impl Plan {
         Admission {
             max_connections: self.places(),
             // Longer than the clients have for the replies that a stop releases.
-            drain_timeout: PATIENCE * 2,
+            drain_timeout: step_limit() * 2,
             ..Admission::default()
         }
     }
@@ -585,7 +588,7 @@ fn thread() -> std::thread::Builder {
 struct Clients {
     child: Child,
     orders: Option<ChildStdin>,
-    answers: mpsc::Receiver<String>,
+    answers: crate::process::Lines,
 }
 impl Clients {
     fn start(plan: Plan, address: &str) -> Result<Self, Failure> {
@@ -596,42 +599,27 @@ impl Clients {
             .args(["--state", name_of(STATES, &plan.state)])
             .args(["--protocol", plan.protocol()])
             .args(["--connections", &plan.connections.to_string()])
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the clients: {e}"))?;
         let orders = child.stdin.take();
-        let stdout = child.stdout.take();
-        let (tx, answers) = mpsc::channel();
-        // It ends with the child, whose end closes the channel.
-        let read = move || {
-            for line in BufReader::new(stdout?).lines() {
-                tx.send(line.ok()?).ok()?;
-            }
-            Some(())
-        };
-        let reader = std::thread::Builder::new().name("idle-answers".into());
-        let clients = Self {
+        let answers = child.lines(|_| true)?;
+        Ok(Self {
             child,
             orders,
             answers,
-        };
-        let _detached = reader.spawn(read).map_err(|e| e.to_string())?;
-        Ok(clients)
+        })
     }
     fn order(&mut self, order: &str) -> Outcome {
         let orders = self.orders.as_mut().ok_or("the clients are gone")?;
         writeln!(orders, "{order}").map_err(|e| format!("{order}: {e}"))?;
-        match self.answers.recv_timeout(PATIENCE) {
-            Ok(line) if line == order => Ok(()),
-            Ok(line) => Err(format!("the clients answered {order} with {line:?}")),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{order} took too long")),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(format!("the clients failed at {order}"))
-            }
+        let line = self.answers.next(order, step_limit())?;
+        if line == order {
+            Ok(())
+        } else {
+            Err(format!("the clients answered {order} with {line:?}"))
         }
     }
     fn alive(&mut self) -> Outcome {
@@ -643,21 +631,7 @@ impl Clients {
     }
     fn finish(mut self) -> Outcome {
         drop(self.orders.take());
-        let status = self.child.wait().map_err(|e| format!("the clients: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("the clients ended with {status}"))
-        }
-    }
-}
-impl Drop for Clients {
-    /// Without orders they end by themselves.
-    fn drop(&mut self) {
-        drop(self.orders.take());
-        if let Err(e) = self.child.wait() {
-            eprintln!("note: the clients could not be reaped: {e}");
-        }
+        self.child.finish()
     }
 }
 
@@ -680,7 +654,7 @@ fn until(
         if ended {
             return Err(format!("the server ended before {what}"));
         }
-        if start.elapsed() > PATIENCE {
+        if start.elapsed() > step_limit() {
             let (entered, left) = shared.counts();
             return Err(format!("{what}: {entered} have begun and {left} are over"));
         }

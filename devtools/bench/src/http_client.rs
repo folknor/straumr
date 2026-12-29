@@ -36,12 +36,13 @@ mod stats;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use crate::network;
+use crate::process::{Process as Child, SpawnPeer as _};
 use futures_lite::{AsyncRead, AsyncWrite};
 use stats::{Snapshot, Span};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
@@ -78,7 +79,9 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 const LONG: Duration = Duration::from_secs(24 * 3600);
 
 /// How long the instrument waits for its peer.
-const PATIENCE: Duration = Duration::from_secs(60);
+fn reply_limit() -> Duration {
+    straumr_test_support::patience() * 6
+}
 
 /// Whole answers read in setup, so that the session is up, both ends have each
 /// other's settings and the allocator has its free lists.
@@ -407,7 +410,7 @@ struct Peer {
     stdin: Option<ChildStdin>,
     port: u16,
     heads: String,
-    snapshots: mpsc::Receiver<String>,
+    snapshots: crate::process::Lines,
     gathered: watch::Receiver<u64>,
 }
 
@@ -428,33 +431,20 @@ impl Peer {
             command.arg(format!("--{name}")).arg(value);
         }
         let mut child = command
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the peer: {e}"))?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or("the peer has no stdout")?;
-        let (lines, snapshots) = mpsc::channel();
         let (rounds, gathered) = watch::channel(0);
-        std::thread::Builder::new()
-            .name("peer-lines".to_owned())
-            .spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let round = line.strip_prefix("gathered ").and_then(|n| n.parse().ok());
-                    match round {
-                        Some(round) => {
-                            rounds.send_replace(round);
-                        }
-                        // Nobody asks any more once the peer is dropped.
-                        None if lines.send(line).is_err() => return,
-                        None => {}
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        let snapshots = child.lines(move |line| {
+            if let Some(round) = line.strip_prefix("gathered ").and_then(|n| n.parse().ok()) {
+                rounds.send_replace(round);
+                return false;
+            }
+            true
+        })?;
         // Made first, so that its drop reaps the child if that never listens.
         let mut peer = Self {
             child,
@@ -477,8 +467,7 @@ impl Peer {
     }
 
     fn line(&self) -> Result<String, Failure> {
-        let line = self.snapshots.recv_timeout(PATIENCE);
-        line.map_err(|_| "the peer says nothing".to_owned())
+        self.snapshots.next("HTTP peer greeting", reply_limit())
     }
 
     /// What the peer has counted, once it has read `resets` resets altogether.
@@ -488,12 +477,15 @@ impl Peer {
         writeln!(stdin, "snapshot {resets}").map_err(|e| format!("the peer: {e}"))?;
         let begun = Instant::now();
         loop {
-            match self.snapshots.try_recv() {
-                Ok(line) => return Snapshot::parse(&line),
-                Err(mpsc::TryRecvError::Empty) if begun.elapsed() < PATIENCE => {
+            match self.snapshots.0.try_recv() {
+                Ok(line) => return Snapshot::parse(&line?),
+                Err(mpsc::TryRecvError::Empty) if begun.elapsed() < reply_limit() => {
                     driver.sleep(Duration::from_micros(200)).await;
                 }
-                Err(_) => return Err("the peer gives no counts".to_owned()),
+                Err(mpsc::TryRecvError::Empty) => {
+                    return Err("timed out waiting for HTTP peer counts".into());
+                }
+                Err(e) => return Err(format!("waiting for HTTP peer counts: {e}")),
             }
         }
     }
@@ -504,12 +496,11 @@ impl Peer {
     }
 }
 
-impl Drop for Peer {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Err(e) = self.child.wait() {
-            eprintln!("note: the peer could not be reaped: {e}");
-        }
+impl Bench {
+    fn finish(self) -> Outcome {
+        drop(self.engine);
+        drop(self.peer.stdin);
+        self.peer.child.finish()
     }
 }
 

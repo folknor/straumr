@@ -26,10 +26,11 @@
 //! first question until none of its questions is open.
 
 use crate::common::{Args, Failure, Outcome};
+use crate::process::{Process as Child, SpawnPeer as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -136,7 +137,7 @@ const PORTS: [&str; 6] = ["proxy", "origin", "warm", "silent", "mute", "pair"];
 pub struct Peer {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: crate::process::Lines,
     pub ports: Ports,
 }
 
@@ -199,19 +200,17 @@ impl Peer {
         let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
         let mut child = Command::new(exe)
             .args(["proxy-peer", "--dns-ms", &dns.as_millis().to_string()])
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the peer: {e}"))?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or("the peer has no stdout")?;
+        let stdout = child.lines(|_| true)?;
         let mut peer = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout,
             ports: Ports {
                 proxy: 0,
                 origin: 0,
@@ -240,13 +239,9 @@ impl Peer {
     }
 
     fn line(&mut self, required: &[&str]) -> Result<Reading, Failure> {
-        let mut line = String::new();
-        self.stdout
-            .read_line(&mut line)
-            .map_err(io_text("reading from the peer"))?;
-        if !line.ends_with('\n') {
-            return Err("truncated proxy peer record".to_owned());
-        }
+        let line = self
+            .stdout
+            .next("proxy peer record", straumr_test_support::patience() * 6)?;
         crate::common::counters(&line, required, &[]).map(Reading)
     }
 
@@ -269,12 +264,10 @@ impl Peer {
     }
 }
 
-impl Drop for Peer {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Err(e) = self.child.wait() {
-            eprintln!("note: the peer could not be reaped: {e}");
-        }
+impl Peer {
+    pub fn finish(self) -> Outcome {
+        drop(self.stdin);
+        self.child.finish()
     }
 }
 

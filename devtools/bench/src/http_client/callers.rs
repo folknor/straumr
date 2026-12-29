@@ -157,7 +157,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         })?);
         let begun = Instant::now();
         while bench.parked() == 0 {
-            if begun.elapsed() > Duration::from_secs(30) {
+            if begun.elapsed() > straumr_test_support::patience() * 3 {
                 return Err("nobody dialled a second connection".to_owned());
             }
             bench.engine.run(driver.sleep(Duration::from_millis(1)));
@@ -227,7 +227,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     );
     report.put("peer_peak_open", span.to.get("peak_open"));
     report.put("peer_connections_used", span.to.get("used"));
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }
@@ -347,7 +347,7 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     latencies.put(report, "");
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "closed", "requests"]);
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }

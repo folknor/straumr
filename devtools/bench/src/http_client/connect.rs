@@ -162,7 +162,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     latencies.put(report, "");
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests"]);
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }

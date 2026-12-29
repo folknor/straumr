@@ -148,7 +148,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         left = threads_with_prefix(PUMP)?;
     }
     let shutdown_time = shutdown.elapsed();
-    drop(peer);
+    peer.finish()?;
     phases.finish(report);
 
     report.put("protocol", wire.name());

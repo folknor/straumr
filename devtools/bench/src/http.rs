@@ -35,8 +35,9 @@ mod send;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
 use crate::network;
-use std::io::{BufRead as _, BufReader, Read as _};
-use std::process::{Child, Command, Stdio};
+use crate::process::{Process as Child, SpawnPeer as _};
+use std::io::Read as _;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_http::{
@@ -120,34 +121,18 @@ impl Peer {
         let mut child = Command::new(exe)
             .args(["http-peer", "--protocol", wire.name(), "--continue"])
             .arg(if send_continue { "yes" } else { "no" })
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the peer: {e}"))?;
-        let port = Self::port(&mut child);
-        let port = match port {
-            Ok(port) => port,
-            Err(e) => {
-                // Closing its stdin ends it; reap it before failing.
-                drop(child.stdin.take());
-                if let Err(wait) = child.wait() {
-                    eprintln!("note: the peer could not be reaped: {wait}");
-                }
-                return Err(e);
-            }
-        };
+        let port = Self::port(&mut child)?;
         Ok(Self { child, port })
     }
 
     fn port(child: &mut Child) -> Result<u16, Failure> {
-        let stdout = child.stdout.take().ok_or("the peer has no stdout")?;
-        let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .map_err(|e| format!("cannot read the peer's port: {e}"))?;
+        let stdout = child.lines(|_| true)?;
+        let line = stdout.next("HTTP peer port", straumr_test_support::patience() * 6)?;
         line.trim()
             .strip_prefix("port ")
             .and_then(|port| port.parse().ok())
@@ -160,12 +145,9 @@ impl Peer {
     }
 }
 
-impl Drop for Peer {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        if let Err(e) = self.child.wait() {
-            eprintln!("note: the peer could not be reaped: {e}");
-        }
+impl Peer {
+    fn finish(self) -> Outcome {
+        self.child.finish()
     }
 }
 

@@ -39,7 +39,7 @@ const WORKERS: u64 = 4;
 const ENTRY: Duration = Duration::from_secs(2);
 
 /// How long a handshake may take while abandoned checks are stuck.
-const PATIENCE: Duration = Duration::from_secs(5);
+const ABANDONED_CHECK_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long teardown waits for them once they may end.
 const DRAIN: Duration = Duration::from_secs(10);
@@ -145,7 +145,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let ended = all(
         &runtime,
         slots,
-        (abandoned > 0).then_some(PATIENCE),
+        (abandoned > 0).then_some(ABANDONED_CHECK_DEADLINE),
         |open| {
             if open {
                 phases.open_window();

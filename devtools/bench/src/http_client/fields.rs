@@ -86,7 +86,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests"]);
     report.put("head_bytes", span.get("block_bytes") / requests);
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }

@@ -135,7 +135,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let dialed_window = dialed.load(Relaxed) - dialed_setup;
 
     drop(client);
-    drop(peer);
+    peer.finish()?;
     phases.finish(report);
     report.put("protocol", wire.name());
     report.put("headers", fields);

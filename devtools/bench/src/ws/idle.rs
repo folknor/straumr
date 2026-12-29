@@ -6,6 +6,7 @@
 use crate::common::{
     Args, Markers, Outcome, Phases, Report, cpu_ticks as cpu, millis, resident_kib as resident,
 };
+use crate::process::SpawnPeer as _;
 use std::{
     error::Error,
     net::{Ipv4Addr, SocketAddr},
@@ -81,12 +82,11 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let mut child = Command::new(std::env::current_exe()?)
-        .env_remove("BROKKR_MARKER_FIFO")
         .args(["ws-client", "--address", &addr.to_string()])
         .args(["--connections", &count.to_string()])
         .stdout(Stdio::piped())
         .stdin(Stdio::null())
-        .spawn()?;
+        .spawn_peer()?;
     // Pings, so that the timers are part of the measurement.
     let keepalive = Keepalive::new()
         .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
@@ -149,15 +149,11 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         resident()?.saturating_sub(before) * 1024 / count,
     );
     drop(send);
-    let output = child.wait_with_output()?;
-    let status = output.status;
-    if !status.success() {
-        return Err(format!("client exited with {status}").into());
-    }
-    let samples = String::from_utf8(output.stdout)?;
+    let samples = child.lines(|_| true)?.rest()?;
+    child.finish()?;
     let mut broadcasts = 0;
     for sample in samples
-        .lines()
+        .iter()
         .filter_map(|line| line.strip_prefix("broadcast_ms="))
     {
         broadcasts += 1;

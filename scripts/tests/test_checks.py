@@ -230,6 +230,11 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scratch()
 
+    def test_instrument_guards(self):
+        for text in ("const PATIENCE: Duration = duration();", "command.spawn()"):
+            self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)))
+        self.assertFalse(list(workspace.instrument_errors(Path("process.rs"), "command.spawn()")))
+
     def test_bench_recipes(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
         self.assertEqual(list(workspace.bench_errors(config)), [])

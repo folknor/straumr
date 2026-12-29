@@ -28,7 +28,7 @@
 
 use super::peer::{self, Peer};
 use super::shape::{ACK, Content, Flow, Plan, Side};
-use super::wire::{Counted, Counts, Impatient, Memory, PATIENCE};
+use super::wire::{Counted, Counts, Impatient, Memory, wire_limit};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::future::poll_fn;
 use std::io::{Read, Write};
@@ -539,7 +539,7 @@ async fn run_tokio<S: Stream>(
 async fn acknowledged(
     receive: impl Future<Output = Option<Result<Message, straumr_ws::Error>>>,
 ) -> Outcome {
-    let last = tokio::time::timeout(PATIENCE, receive)
+    let last = tokio::time::timeout(wire_limit(), receive)
         .await
         .map_err(|e| format!("no acknowledgment: {e}"))?;
     let last = last.ok_or("closed without an acknowledgment")?;

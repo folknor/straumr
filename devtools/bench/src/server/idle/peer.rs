@@ -1,6 +1,6 @@
 //! The clients' side, in its own process.
 
-use super::{DONE, ORDINARY, PATIENCE, PROTOCOL, Plan, STALLED, State, pattern};
+use super::{DONE, ORDINARY, PROTOCOL, Plan, STALLED, State, pattern, step_limit};
 use crate::common::{Args, Failure, Outcome};
 use std::io::{self, BufRead as _, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -28,7 +28,7 @@ fn connect(address: &str) -> io::Result<Box<dyn Io>> {
     if let Some(name) = address.strip_prefix('@') {
         let socket = UnixStream::connect_addr(&UnixAddr::from_abstract_name(name)?)?;
         #[expect(clippy::disallowed_methods, reason = "the server keeps it open")]
-        socket.set_read_timeout(Some(PATIENCE))?; // held-peer
+        socket.set_read_timeout(Some(step_limit()))?; // held-peer
         return Ok(Box::new(socket));
     }
     let address: SocketAddr = address.parse().map_err(io::Error::other)?;
@@ -36,7 +36,7 @@ fn connect(address: &str) -> io::Result<Box<dyn Io>> {
     #[expect(clippy::disallowed_methods, reason = "the server keeps it open")]
     socket.set_nodelay(true)?;
     #[expect(clippy::disallowed_methods, reason = "the server keeps it open")]
-    socket.set_read_timeout(Some(PATIENCE))?; // held-peer
+    socket.set_read_timeout(Some(step_limit()))?; // held-peer
     Ok(Box::new(socket))
 }
 

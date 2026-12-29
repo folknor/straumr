@@ -241,7 +241,19 @@ def fuzz_errors(load=read):
             yield f"{directory}: wrong coverage target, directory or instrumentation"
 
 
+def instrument_errors(path, source):
+    # Workload deadlines and simulated clocks have domain-specific names.
+    # Process ownership belongs to the shared launcher. Commands returned
+    # to the SFTP drivers and namespace execs don't spawn a child here.
+    if re.search(r"\b(?:const|static|let)\s+(?:mut\s+)?PATIENCE\b", source):
+        yield f"{path}: use shared patience for hang guards"
+    if path.name != "process.rs" and re.search(r"\.spawn\(\s*\)", source):
+        yield f"{path}: spawn instrument peers with SpawnPeer"
+
+
 def bench_errors(config):
+    for path in (ROOT / "devtools/bench/src").rglob("*.rs"):
+        yield from instrument_errors(path, path.read_text(encoding="utf-8"))
     common = read(ROOT / "brokkr.d/benches.toml")
     crypto = read(ROOT / "brokkr.d/benches-crypto.toml")
     builds = common["data"]["build"]

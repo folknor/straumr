@@ -216,7 +216,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             return Err(format!("{drops} of {opens} opens tried the silent address"));
         }
     }
-    drop(peer);
+    peer.finish()?;
     phases.finish(report);
     report.put("setting", &lab.setting);
     report.put("connector", &lab.connector);

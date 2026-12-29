@@ -23,6 +23,7 @@ mod http;
 mod http_client;
 mod network;
 mod pki;
+mod process;
 mod proxy;
 mod server;
 mod sftp;

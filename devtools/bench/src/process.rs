@@ -1,0 +1,210 @@
+//! Lifecycle and bounded control records for instrument subprocesses.
+use crate::common::{Failure, Outcome};
+use std::{
+    io::{self, BufRead as _, BufReader, Read as _},
+    process::{Child, Command, ExitStatus},
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+
+pub struct Process(Child);
+
+pub trait SpawnPeer {
+    fn spawn_peer(&mut self) -> io::Result<Process>;
+}
+
+impl SpawnPeer for Command {
+    fn spawn_peer(&mut self) -> io::Result<Process> {
+        self.env_remove("BROKKR_MARKER_FIFO").spawn().map(Process)
+    }
+}
+
+impl std::ops::Deref for Process {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Process {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Process {
+    pub fn finish(mut self) -> Outcome {
+        drop(self.stdin.take());
+        let status = self.wait_until(straumr_test_support::patience())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("peer {} ended with {status}", self.id()))
+        }
+    }
+
+    fn wait_until(&mut self, limit: Duration) -> Result<ExitStatus, Failure> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self
+                .try_wait()
+                .map_err(|e| format!("waiting for peer {}: {e}", self.id()))?
+            {
+                return Ok(status);
+            }
+            if start.elapsed() >= limit {
+                return Err(format!("peer {} did not exit within {limit:?}", self.id()));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn lines(
+        &mut self,
+        filter: impl Fn(&str) -> bool + Send + 'static,
+    ) -> Result<Lines, Failure> {
+        let stdout = self.stdout.take().ok_or("missing peer output pipe")?;
+        let (tx, rx) = mpsc::sync_channel(16);
+        let pid = self.id();
+        std::thread::Builder::new()
+            .name("peer-lines".into())
+            .spawn(move || {
+                let mut input = BufReader::new(stdout);
+                loop {
+                    match record(&mut input) {
+                        Ok(None) => break,
+                        Ok(Some(line)) => {
+                            if filter(&line) && tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _sent = tx.send(Err(format!("reading peer {pid}: {error}")));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("starting peer {pid} reader: {e}"))?;
+        Ok(Lines(rx))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if matches!(self.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let killed = self.kill();
+        if let Err(error) = self.0.wait() {
+            eprintln!(
+                "error: reaping peer {}: {error} (kill: {killed:?})",
+                self.id()
+            );
+        }
+    }
+}
+
+const LIMIT: usize = 16 * 1024;
+fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader.take(LIMIT as u64 + 1).read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > LIMIT || !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized or truncated peer record",
+        ));
+    }
+    line.pop();
+    if line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+pub struct Lines(pub Receiver<Result<String, Failure>>);
+impl Lines {
+    pub fn next(&self, what: &str, limit: Duration) -> Result<String, Failure> {
+        self.0.recv_timeout(limit).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => format!("timed out waiting for {what}"),
+            mpsc::RecvTimeoutError::Disconnected => format!("peer closed before {what}"),
+        })?
+    }
+    pub fn rest(&self) -> Result<Vec<String>, Failure> {
+        let mut lines = Vec::new();
+        let limit = straumr_test_support::patience() * 6;
+        let start = Instant::now();
+        loop {
+            match self.0.recv_timeout(limit.saturating_sub(start.elapsed())) {
+                Ok(line) if lines.len() < 256 => lines.push(line?),
+                Ok(_) => return Err("too many peer records".to_owned()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(lines),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("peer output did not end".to_owned());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn peer_control_records_are_complete_and_bounded() {
+    assert_eq!(
+        record(&mut &b"ready\r\n"[..]).unwrap().as_deref(),
+        Some("ready")
+    );
+    assert!(record(&mut &b""[..]).unwrap().is_none());
+    assert!(record(&mut &b"ready"[..]).is_err());
+    assert!(record(&mut vec![b'x'; LIMIT + 1].as_slice()).is_err());
+    let (tx, rx) = mpsc::sync_channel(1);
+    let lines = Lines(rx);
+    assert!(
+        lines
+            .next("port", Duration::ZERO)
+            .unwrap_err()
+            .contains("timed out")
+    );
+    drop(tx);
+    assert!(
+        lines
+            .next("port", Duration::ZERO)
+            .unwrap_err()
+            .contains("closed")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_exit_status_and_abandonment() {
+    use std::process::Stdio;
+    fn start(script: &str) -> Process {
+        straumr_test_support::require_peer("sh")
+            .args(["-c", script])
+            .env("BROKKR_MARKER_FIFO", "parent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn_peer()
+            .unwrap()
+    }
+    let mut child = start(r#"test -z "$BROKKR_MARKER_FIFO" && echo ready; exit 7"#);
+    let lines = child.lines(|_| true).unwrap();
+    assert_eq!(
+        lines
+            .next("ready", straumr_test_support::patience())
+            .unwrap(),
+        "ready"
+    );
+    assert!(child.finish().unwrap_err().contains('7'));
+    let mut stalled = start("read line");
+    assert!(stalled.wait_until(Duration::ZERO).is_err());
+    drop(stalled);
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _child = start("read line");
+            panic!("handshake failed");
+        })
+        .is_err()
+    );
+}

@@ -154,7 +154,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(format!("{} paths were asked for", after.get("paths")));
     }
     drop(client);
-    drop(peer);
+    peer.finish()?;
     phases.finish(report);
     report.put("route", route);
     report.put("resolver", kind);

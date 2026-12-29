@@ -42,7 +42,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// How long the peer waits for requests to gather, resets to come or fences to
 /// be answered. Past it the run has failed.
-const PATIENCE: Duration = Duration::from_secs(30);
+fn peer_limit() -> Duration {
+    straumr_test_support::patience() * 3
+}
 
 /// Bytes of output it makes before it writes them.
 const OUTPUT: usize = 256 * 1024;
@@ -278,7 +280,7 @@ impl Shared {
 
     fn overdue(&self) -> bool {
         let since = lock(&self.gathering).since;
-        since.is_some_and(|since| since.elapsed() > PATIENCE)
+        since.is_some_and(|since| since.elapsed() > peer_limit())
     }
 
     fn open(&self) -> (u64, Arc<Slot>) {
@@ -345,7 +347,7 @@ impl Shared {
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Outcome {
     let begun = Instant::now();
     while !done() {
-        if begun.elapsed() > PATIENCE {
+        if begun.elapsed() > peer_limit() {
             return Err(format!("the peer waited too long for {what}"));
         }
         std::thread::sleep(Duration::from_micros(200));

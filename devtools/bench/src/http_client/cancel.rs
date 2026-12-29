@@ -306,7 +306,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ],
     );
     report.put("peer_late_pending", span.to.get("late_pending"));
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }

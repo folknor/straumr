@@ -30,7 +30,9 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 
 /// How long the processes have to start, to see the end of their input, or to
 /// be gone.
-const PATIENCE: Duration = Duration::from_secs(30);
+fn session_limit() -> Duration {
+    straumr_test_support::patience() * 3
+}
 const PAUSE: Duration = Duration::from_millis(5);
 
 /// Counts of the sessions that open and close.
@@ -228,7 +230,7 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
 
     // They connected when they had seen the end of their input, and the
     // connections outlive them.
-    let end = Instant::now() + PATIENCE;
+    let end = Instant::now() + session_limit();
     while (!holders.complete()? || holders.alive()? != 0) && Instant::now() < end {
         thread::sleep(PAUSE);
     }
@@ -334,7 +336,7 @@ macro_rules! churns {
                     idle.push(sftp);
                 }
             }
-            let end = Instant::now() + PATIENCE;
+            let end = Instant::now() + session_limit();
             while !holders.complete()? {
                 if Instant::now() >= end {
                     return Err(format!("{} servers saw the end of their input", holders.here.len()));

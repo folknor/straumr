@@ -13,12 +13,13 @@ use crate::alloc;
 use crate::common::{
     Args, Failure, Markers, Outcome, Phases, Report, cpu_ticks, threads_with_prefix,
 };
+use crate::process::{Process as Child, SpawnPeer as _};
 use std::cell::RefCell;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -302,23 +303,16 @@ impl Peer {
             command.arg(format!("--{name}")).arg(value);
         }
         let child = command
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::from(OwnedFd::from(far)))
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the peer: {e}"))?;
         Ok((Self { child }, Link::new(near)))
     }
 
-    fn end(mut self) -> Outcome {
-        let status = self.child.wait().map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("the peer failed: {status}"))
-        }
+    fn end(self) -> Outcome {
+        self.child.finish()
     }
 }
 

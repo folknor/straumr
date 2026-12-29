@@ -4,9 +4,10 @@
 use super::stats::{self, Lines, us};
 use super::{Common, Driver, Shape, app, pin};
 use crate::common::{Failure, Markers, Outcome, Phases, Report, millis, read_fixture};
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use crate::process::{Process as Child, SpawnPeer as _};
+use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -133,7 +134,7 @@ fn identity(common: &Common) -> Result<Acceptor, Failure> {
 struct Generator {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: crate::process::Lines,
 }
 
 impl Generator {
@@ -145,29 +146,22 @@ impl Generator {
                 args.iter()
                     .flat_map(|(name, value)| [format!("--{name}"), value.clone()]),
             )
-            // The marker FIFO is the measured child's alone.
-            .env_remove("BROKKR_MARKER_FIFO")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()
+            .spawn_peer()
             .map_err(|e| format!("cannot start the generator: {e}"))?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or("the generator has no stdout")?;
+        let stdout = child.lines(|_| true)?;
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout,
         })
     }
     fn line(&mut self) -> Result<String, Failure> {
-        let mut line = String::new();
         self.stdout
-            .read_line(&mut line)
-            .map_err(|e| format!("hearing the generator: {e}"))?;
-        line.strip_suffix('\n')
-            .map(str::to_owned)
-            .ok_or_else(|| "the generator failed, see its error above".to_owned())
+            .next("load generator", straumr_test_support::patience() * 12)
     }
     fn hear(&mut self, word: &str) -> Outcome {
         let line = self.line()?;
@@ -189,30 +183,15 @@ impl Generator {
                 return Ok(lines);
             }
             let (key, value) = line.split_once('=').ok_or("the generator said no figure")?;
+            if lines.len() >= 1024 {
+                return Err("too many load figures".to_owned());
+            }
             lines.push((key.to_owned(), value.to_owned()));
         }
     }
     fn finish(mut self) -> Outcome {
         drop(self.stdin.take());
-        let status = self
-            .child
-            .wait()
-            .map_err(|e| format!("reaping the generator: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("the generator ended with {status}"))
-        }
-    }
-}
-
-impl Drop for Generator {
-    /// It must not outlive a run that has failed.
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            drop(self.child.kill());
-            drop(self.child.wait());
-        }
+        self.child.finish()
     }
 }
 

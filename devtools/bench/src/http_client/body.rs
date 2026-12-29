@@ -276,7 +276,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("writes_per_mib", per_mib(writes));
     let frames = span.get(if up { "data_in" } else { "data_out" });
     report.put("data_frames_per_mib", per_mib(frames));
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }
@@ -352,7 +352,7 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         "decoded_mib_per_s",
         format!("{:.1}", mib / window.as_secs_f64()),
     );
-    drop(bench);
+    bench.finish()?;
     phases.finish(report);
     Ok(())
 }

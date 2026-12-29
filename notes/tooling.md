@@ -51,18 +51,6 @@ The registry is split between the root include list, family TOMLs, Lua paths and
 
 Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP client 60 s and its peer 30 s, WS wire 60 s, TLS connect 2/5/10 s, SFTP sessions 30 s and server idle 120 s. A day is independently used for effectively inactive deadlines in HTTP, server and SFTP. Give each plan explicit setup, observation, shutdown and outer guard budgets, distinguish disabled from deliberately distant timers, and test that the holder barrier does not charge setup against its hold. Check the relationships with a fake clock and the Lua deadlines. Lint new literal guard sleeps outside these definitions.
 
-## KIT-009 - Every instrument starts and ends its child in its own way
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-HTTP, HTTP client, WS, TLS idle, proxy, server idle and server load independently launch the current executable, wire pipes, exempt peers from the marker FIFO and decide when a child is done. `ws/idle.rs` omits the FIFO removal for ws-client. That process runs the same main and opens the FIFO even though it emits no phases. HTTP, HTTP client, proxy and server idle drops check wait errors but ignore a non-success status. WS peer kills and waits even after finish and discards both errors. TLS idle has an explicit end but no guard on early return. HTTP client's reader-thread spawn can fail before Peer owns the child. Install one child guard immediately on spawn, remove the FIFO in its constructor, require explicit checked finish and bounded close, kill and reap on failure. Exercise startup failure, bad handshake, exit after valid output, stalled close and unwinding with a local test child. Lint raw child launches outside the owner, including the explicit namespace and SFTP exceptions.
-
-## KIT-010 - Reading from a peer can block and grow without a limit
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Reading the HTTP or WS peer port and proxy counts can block indefinitely and grow a String until newline. WS finish reads everything to EOF. HTTP client's `map_while(Result::ok)` drops the read error, forwards to an unbounded channel, and reports timeout and disconnect alike. Give control records byte, queue and time limits, preserve the I/O cause and child status, and test truncated, oversized, delayed and missing lines. An outer brokkr deadline cannot explain which exchange failed.
-
 ## KIT-014 - The report of a bench is lines of text that lose their types
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
@@ -126,12 +114,6 @@ Own the domain in one workload declaration. Generate choice parsers and renderer
 Split the bench binary internally into a command layer, a measurement library, workload modules and fixture authoring. Give the generator a separate executable so ordinary command dispatch cannot reach it. Keep shared typed fixture formats below generator and consumer. The current `common.rs` owns CLI grammar, error text, report formatting, phases, observer policy, proc inspection and fixture I/O. Moving proc sampling and statistics together would resolve the rank and tick discrepancies without coupling workload implementations. Keep measured programs and peers on opposite sides of the explicit wire contract. In particular the independent frame construction in `ws/shape.rs` is valuable.
 
 Move host discovery to a leaf test utility without diagnostics. The bench currently takes `straumr-test-support-unobserved` through a renamed workspace dependency and aliases it back in `main.rs` to avoid the default observer. Test-support's program lookup need not pull socket clocks or event observation into the dependency decision. Retain `check_observer` as a build-level confirmation even after the split. Move the machine root fixture dependency out of generic support or pass it in. `machine.rs` reaches into a sibling TLS testdata directory despite having no Cargo edge to it. The separate test-TLS crate is the right side of the boundary for constructors using finished TLS types.
-
-## KIT-067 - No rule holds the waits of the devtools to the shared patience
-
-*Found while the tests got one patience, 2026-12-29; seen by search, not read closely.*
-
-`test-patience-owner`, `tests-no-own-wait`, `tests-no-bare-timeout` and the sleep rules of `brokkr.toml` take paths under `crates/` only. `devtools/bench/src` has several constants named `PATIENCE` with times of their own, and `devtools/fuzz/src/server.rs` has one of simulated time. `STRAUMR_TEST_PATIENCE` does nothing for the bench, so on a slow machine a bench can give up too early. Decide which of these are hang guards that should follow the shared patience and which are budgets of a measurement, and extend the rules to the former.
 
 # Files and scratch space
 

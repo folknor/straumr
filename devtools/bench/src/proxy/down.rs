@@ -99,7 +99,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err("the mute proxy was not sent a CONNECT for every dial".to_owned());
     }
     drop(client);
-    drop(peer);
+    peer.finish()?;
     phases.finish(report);
     report.put("silence", silence);
     report.put("deadline_ms", deadline);
