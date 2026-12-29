@@ -406,7 +406,7 @@ async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_discon
 
     for ready in [true, false] {
         let mut cfg = Config {
-            on_disconnect: OnDisconnect::EndReply,
+            on_disconnect: crate::web::OnDisconnect::EndReply,
             silence: Duration::from_secs(1),
             ..Config::default()
         };

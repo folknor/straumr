@@ -65,7 +65,7 @@
 //! [`ContextInfo::stop`] and [`ContextInfo::wait_stop`]. What is left then
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
-    App, Body, Config, ContextInfo, OnDisconnect, Reader, Reply, Upgrade, Upgraded,
+    App, Body, Config, ContextInfo, Reader, Reply, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
     drive::{Cut, Found, Runs, Wire, drive},
@@ -1040,7 +1040,7 @@ impl Wire for Direct<'_> {
     ) -> Result<T, Failed> {
         let Self { link, cell } = self;
         let life = link.io.life().clone();
-        let watched = link.on_disconnect == OnDisconnect::EndRequest;
+        let watched = link.on_disconnect.watches(super::drive::WorkPhase::Handler);
         let peer = watched.then_some(Watched::Link(link));
         let done = attend(cell, &life, peer, work).await;
         done.map_err(|failed| failed.during(Phase::Handler))
@@ -1086,7 +1086,7 @@ impl Wire for Direct<'_> {
             reads: 0,
         };
         let req = req.attach(Body::new(Box::new(borrowed), Arc::clone(&state)));
-        let watched = cfg.on_disconnect == OnDisconnect::EndRequest;
+        let watched = cfg.on_disconnect.watches(super::drive::WorkPhase::Handler);
         let peer = watched.then_some(Watched::Lent(&lease.0));
         // It goes after the reason is told, and may hold a reader of a reply.
         let mut work = std::pin::pin!(app.serve(req, leave));

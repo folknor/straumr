@@ -90,9 +90,17 @@ pub enum OnDisconnect {
     /// one: that goes on, and its reply is dropped.
     EndRequest,
 }
+pub(super) enum WorkPhase {
+    Handler,
+    Source,
+}
 impl OnDisconnect {
-    pub(crate) fn watches(self) -> bool {
-        self != Self::Ignore
+    pub(super) fn watches(self, phase: WorkPhase) -> bool {
+        match self {
+            Self::Ignore => false,
+            Self::EndRequest => true,
+            Self::EndReply => matches!(phase, WorkPhase::Source),
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -478,7 +486,7 @@ impl<S> Socket<S> {
                 Poll::Pending => {}
             }
             // The body of the request is nobody's any more.
-            let more = self.on_disconnect.watches()
+            let more = self.on_disconnect.watches(super::drive::WorkPhase::Source)
                 && self.look(Some(0), left, &mut arrived)? == Found::More;
             let Wait::Until(until) = quiet.wait() else {
                 continue;
@@ -615,7 +623,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         let mut work = std::pin::pin!(work);
-        let ends = self.on_disconnect == OnDisconnect::EndRequest;
+        let ends = self.on_disconnect.watches(super::drive::WorkPhase::Handler);
         let left = |io: &Conn| io.rest().map_err(Failed::from);
         loop {
             sleeper.begin();

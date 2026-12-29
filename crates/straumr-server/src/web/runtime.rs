@@ -32,8 +32,7 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Handoff, OnDisconnect, Peer, Reader, Resources, Threads, Upgrade,
-    Upgraded, Whose,
+    App, Config, ContextInfo, Handoff, Peer, Reader, Resources, Threads, Upgrade, Upgraded, Whose,
     ahead::Ahead,
     blocking::waits,
     drive::{self, Cut, Wire},
@@ -617,7 +616,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         mut owes: impl FnMut(&Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        if self.cfg.on_disconnect != OnDisconnect::EndRequest {
+        if !self
+            .cfg
+            .on_disconnect
+            .watches(super::drive::WorkPhase::Handler)
+        {
             return Ok(work.await);
         }
         let mut work = std::pin::pin!(work);
@@ -671,7 +674,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
         let mut quiet = Patience::of(self.cfg).read(r, clock);
-        let watch = self.cfg.on_disconnect.watches();
+        let watch = self
+            .cfg
+            .on_disconnect
+            .watches(super::drive::WorkPhase::Source);
         let total = self.total;
         let alive = || {
             if total != Deadline::NEVER {

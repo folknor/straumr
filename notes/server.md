@@ -430,14 +430,6 @@ The matrix agrees today, including the surprising last row. Failed OS registrati
 
 `runtime::Tasks` maps task ID to `(u64, Peer, usize)`, reconstructing default attribution if a panicking task lacks an entry. Carry a named connection identity from admission through task tracking, events and poller registration. Represent missing attribution explicitly. `Held::new` similarly falls back to a fresh disconnected notification after a debug assertion. Have admission issue its seat and wake handle together so a holder cannot be fabricated.
 
-## SRV-095 - Which work ends when the client goes is decided in several places
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-Handler watching is selected by `drive::Socket::handle`, `blocking::Direct::handle`, `Direct::exchange` and `runtime::Socket::handle`. Reply watching uses `OnDisconnect::watches` in `drive::Socket::pull` and `runtime::Socket::source`. HTTP/2 uses that predicate for EOF in `Conn::end_of_input`, then reconstructs the policy over the mailbox phase in `Stream::abandon` for stream and connection losses. These agree on the three policies for pending application work. EOF under Ignore can be a half-close, whereas a reset has already lost the stream. Keep those observations distinct.
-
-Give `OnDisconnect` one exhaustive mapping to handler and source behavior. Query it with a two-case work phase. Take the HTTP/2 phase snapshot and close the output atomically as `Mail::disconnect` does now. Keep the driver's ability to detect departure and whether synchronous work is interruptible separate. The memory override and forced cancellation on loss of the connection budget are different inputs.
-
 ## SRV-096 - How much a probe may read ahead is worked out on two paths
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

@@ -532,11 +532,11 @@ impl Stream<'_> {
     fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect, room: Retention) {
         self.mail.state.end(lost);
         let phase = self.mail.disconnect();
-        let ends = match policy {
-            OnDisconnect::Ignore => false,
-            OnDisconnect::EndReply => phase == Phase::Response,
-            OnDisconnect::EndRequest => true,
-        };
+        let ends = policy.watches(if phase == Phase::Response {
+            super::drive::WorkPhase::Source
+        } else {
+            super::drive::WorkPhase::Handler
+        });
         // Also if the work is let go on. It can end before synchronous code does
         // that it has called.
         self.cut |= self.work.is_some();
@@ -1329,7 +1329,11 @@ impl<'a> Conn<'a> {
             let cut = HeadFailure::Parse(PeerError::UnexpectedEof).failed();
             self.whose.failure(Phase::Head, cut);
         }
-        if self.cfg.on_disconnect.watches() {
+        if self
+            .cfg
+            .on_disconnect
+            .watches(super::drive::WorkPhase::Source)
+        {
             let busy = self.streams.values().any(|stream| stream.open);
             let result = if busy {
                 Err(super::drive::gone())
