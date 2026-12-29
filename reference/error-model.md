@@ -35,10 +35,9 @@ knows both. Most faults this model was made for were in such conversions.
 6. **Our errors neither print nor hold a rejected text, URL, credential or parser's
    message.** They say which field broke which rule. Numbers are an exception, as is the head
    of a refusal, held for deliberate access and never printed. In straumr-server,
-   `RouteError` and `MountError` keep and print the application's route pattern or mount
-   prefix, quoted and escaped. The method and reason alone cannot identify which of a
-   table of routes failed to register. This exception covers registration only. It does
-   not cover request targets, and both errors stay out of `known`.
+   `RouteError` and `MountError` keep the rejected registration for deliberate
+   inspection. Their formatters and registration panics print only the typed
+   reason, omitting the method, pattern and prefix.
    In straumr-sftp the exceptions are the paths
    an operation works on and what a server or `ssh` said, on one line and escaped, since there
    is no other explanation. The caller's paths are whole. What the other side said, names of

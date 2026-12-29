@@ -335,7 +335,15 @@ fn a_set_that_cannot_be_mounted_leaves_nothing_behind() {
         ),
     ] {
         let error = app.try_mount(prefix, set(routes)).unwrap_err();
-        assert_eq!(error.to_string(), told);
+        let identified = match &error {
+            MountError::Prefix { prefix, reason } => format!("{prefix:?}: {reason}"),
+            MountError::Route(error) => {
+                format!("{} {:?}: {}", error.method, error.pattern, error.reason)
+            }
+            _ => panic!("unexpected mount failure"),
+        };
+        assert_eq!(identified, told);
+        assert_eq!(error.to_string(), told.rsplit_once(": ").unwrap().1);
         assert_eq!(
             matches!(error, MountError::Prefix { .. }),
             routes.is_empty()
@@ -357,7 +365,7 @@ fn a_set_that_cannot_be_mounted_leaves_nothing_behind() {
 }
 
 #[test]
-#[should_panic(expected = r#"GET "/a/b": duplicate route"#)]
+#[should_panic(expected = "duplicate route")]
 fn mount_panics_on_a_duplicate() {
     let mut app = App::default();
     app.route(Method::GET, "/a/b", NONE, |_| async {

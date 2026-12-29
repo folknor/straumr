@@ -1,5 +1,9 @@
 use straumr_http_core::{ServerConn, ServerEvent};
-use straumr_server::router::Router;
+use straumr_server::router::{Capture, Router};
+
+fn pairs(captures: Vec<Capture<'_>>) -> Vec<(&str, &str)> {
+    captures.into_iter().map(|c| (c.name, c.raw)).collect()
+}
 
 #[test]
 fn test_routes_match_method_and_path_and_report_allow() {
@@ -34,7 +38,7 @@ fn test_routes_match_method_and_path_and_report_allow() {
         match (router.resolve(&head), expected) {
             (Ok(route), Some((value, params))) => {
                 assert_eq!(*route.value, value);
-                assert_eq!(route.params, params);
+                assert_eq!(pairs(route.params), params);
             }
             (Err(response), None) if request.ends_with("/bench/x") => {
                 assert_eq!(response.status(), 405);
@@ -66,7 +70,10 @@ fn rest_captures_require_a_name_and_take_the_remaining_path() {
     let ServerEvent::Request(head) = conn.poll().unwrap() else {
         panic!("expected request head")
     };
-    assert_eq!(router.resolve(&head).unwrap().params, [("name", "a/b")]);
+    assert_eq!(
+        pairs(router.resolve(&head).unwrap().params),
+        [("name", "a/b")]
+    );
 }
 
 #[test]
@@ -118,6 +125,6 @@ fn duplicate_shape_preserves_the_original_handlers() {
         };
         let matched = router.resolve(&head).unwrap();
         assert_eq!(*matched.value, value);
-        assert_eq!(matched.params, [(name, "x")]);
+        assert_eq!(pairs(matched.params), [(name, "x")]);
     }
 }

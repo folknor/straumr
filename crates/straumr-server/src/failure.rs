@@ -964,8 +964,8 @@ pub(crate) fn unshared(error: &io::Error) -> &io::Error {
 /// themselves.
 ///
 /// [`RouteError`](crate::router::RouteError) and [`MountError`](crate::router::MountError)
-/// identify a failed registration by printing the application's pattern or prefix.
-/// Keep both out of here since even an invalid input is printed in full.
+/// describe registration, outside the connection error path. Their formatters
+/// omit the text that callers may inspect on the errors themselves.
 macro_rules! ours {
     (
         copied: $($(#[$copied_if:meta])* $copied:ty),* ;

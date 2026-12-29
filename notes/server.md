@@ -226,20 +226,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 # Routes and requests
 
-## SRV-034 - Rejected routes are told in full, by text and by panic
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Registration errors are an explicit exception to redaction and refusal.** `router.rs::insert` and `mount` panic on configuration accepted as strings. Both have fallible forms. `RouteError` and `MountError` print the entire rejected text, even invalid input, through Debug, Display and the panic message. `reference/error-model.md` deliberately permits this for identifying registrations. Quoting handles control characters but provides no length or data bound. Prefer fallible registration for dynamic text and identify registrations by caller-supplied label or index, keeping the original for explicit inspection. A checked pattern type can separate static registrations from dynamic parsing. Test long and sensitive-looking rejected patterns and update the current test that requires the full panic text if the policy changes. I found no need to print request targets to do this.
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`router.rs` returns static strings from parse, parse_prefix, distinct_names and vacant. RouteError and MountError expose these as the only reason. Introduce a RouteProblem covering invalid path, unnamed capture, invalid rest position, repeated name, prefix restrictions and occupied method/shape. Preserve the original pattern for direct display only. Use validated Pattern and Prefix values with a composition operation. Root prefix is now an empty vector while a root route has two empty segments. Keep shape equality separate from exact equality because different methods may have different capture names. Replace ranks 0/1/2 with ordered segment specificity and the raw capture tuples with named raw captures. The percent-encoded slash in `../tests/router.rs` must survive.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`router.rs` exposes `RouteError::reason` and `MountError::Prefix::reason` as static prose. `parse`, `parse_prefix`, `distinct_names` and `vacant` know the variants. Return typed pattern, prefix and duplicate-registration reasons.
-
 ## SRV-035 - That a route lacks a capture is found at the first request
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

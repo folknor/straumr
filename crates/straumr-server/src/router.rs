@@ -25,7 +25,7 @@ pub struct Router<T> {
 
 #[derive(Debug)]
 struct Route<T> {
-    pattern: Vec<Segment>,
+    pattern: Pattern,
     handlers: Vec<(Method, T)>,
 }
 
@@ -64,23 +64,49 @@ pub(crate) fn is_path(path: &str) -> bool {
         && straumr_http_core::grammar::is_target_chars(path.as_bytes())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pattern(Vec<Segment>);
+struct Prefix(Vec<Segment>);
+impl Prefix {
+    fn compose(&self, route: Pattern) -> Pattern {
+        if self.0.is_empty() {
+            return route;
+        }
+        let mut parts = self.0.clone();
+        if !is_root(&route.0) {
+            parts.extend(route.0.into_iter().skip(1));
+        }
+        Pattern(parts)
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Specificity {
+    Rest,
+    Parameter,
+    Literal,
+}
+
 /// What is between the slashes. The first segment is the empty one before the first
 /// slash.
-fn parse(pattern: &str) -> Result<Vec<Segment>, &'static str> {
+fn parse(pattern: &str) -> Result<Pattern, RouteProblem> {
     if !is_path(pattern) {
-        return Err("invalid route pattern");
+        return Err(RouteProblem::InvalidPath);
     }
     let mut parts = pattern.split('/').peekable();
     let mut pattern = Vec::new();
     while let Some(part) = parts.next() {
         pattern.push(if let Some(name) = part.strip_prefix(':') {
             if name.is_empty() {
-                return Err("empty route parameter name");
+                return Err(RouteProblem::UnnamedCapture);
             }
             Segment::Param(name.into())
         } else if let Some(name) = part.strip_prefix('*') {
-            if name.is_empty() || parts.peek().is_some() {
-                return Err("invalid rest capture");
+            if name.is_empty() {
+                return Err(RouteProblem::UnnamedCapture);
+            }
+            if parts.peek().is_some() {
+                return Err(RouteProblem::RestNotLast);
             }
             Segment::Rest(name.into())
         } else {
@@ -88,19 +114,19 @@ fn parse(pattern: &str) -> Result<Vec<Segment>, &'static str> {
         });
     }
     distinct_names(&pattern)?;
-    Ok(pattern)
+    Ok(Pattern(pattern))
 }
 
 /// Like [`parse`], with nothing for `/`, which adds nothing to a path.
-fn parse_prefix(prefix: &str) -> Result<Vec<Segment>, &'static str> {
-    let pattern = parse(prefix)?;
+fn parse_prefix(prefix: &str) -> Result<Prefix, RouteProblem> {
+    let Pattern(pattern) = parse(prefix)?;
     if is_root(&pattern) {
-        return Ok(Vec::new());
+        return Ok(Prefix(Vec::new()));
     }
     match pattern.last() {
-        Some(Segment::Rest(_)) => Err("rest capture in a prefix"),
-        Some(Segment::Literal(last)) if last.is_empty() => Err("slash at the end of a prefix"),
-        _ => Ok(pattern),
+        Some(Segment::Rest(_)) => Err(RouteProblem::RestInPrefix),
+        Some(Segment::Literal(last)) if last.is_empty() => Err(RouteProblem::TrailingSlash),
+        _ => Ok(Prefix(pattern)),
     }
 }
 
@@ -108,7 +134,7 @@ fn is_root(pattern: &[Segment]) -> bool {
     matches!(pattern, [_, Segment::Literal(last)] if last.is_empty())
 }
 
-fn distinct_names(pattern: &[Segment]) -> Result<(), &'static str> {
+fn distinct_names(pattern: &[Segment]) -> Result<(), RouteProblem> {
     let mut names = std::collections::BTreeSet::new();
     let distinct = pattern.iter().all(|segment| match segment {
         Segment::Param(name) | Segment::Rest(name) => names.insert(name),
@@ -117,7 +143,7 @@ fn distinct_names(pattern: &[Segment]) -> Result<(), &'static str> {
     if distinct {
         Ok(())
     } else {
-        Err("duplicate capture name")
+        Err(RouteProblem::DuplicateName)
     }
 }
 
@@ -127,26 +153,63 @@ impl<T> Default for Router<T> {
     }
 }
 
+/// Why a route or mount prefix was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteProblem {
+    InvalidPath,
+    UnnamedCapture,
+    RestNotLast,
+    RestInPrefix,
+    TrailingSlash,
+    DuplicateName,
+    Occupied,
+}
+impl std::fmt::Display for RouteProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidPath => "invalid route pattern",
+            Self::UnnamedCapture => "empty route parameter name",
+            Self::RestNotLast => "invalid rest capture",
+            Self::RestInPrefix => "rest capture in a prefix",
+            Self::TrailingSlash => "slash at the end of a prefix",
+            Self::DuplicateName => "duplicate capture name",
+            Self::Occupied => "duplicate route",
+        })
+    }
+}
+
+/// A capture with the original percent encoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Capture<'a> {
+    pub name: &'a str,
+    pub raw: &'a str,
+}
+
 /// A route match with named, percent-encoded parameter values.
 pub struct Matched<'a, T> {
     pub value: &'a T,
-    pub params: Vec<(&'a str, &'a str)>,
+    pub params: Vec<Capture<'a>>,
 }
 
 /// A rejected route registration.
 ///
-/// To identify the failed registration, this error keeps and prints the pattern,
-/// even when invalid. Keep secrets out of route patterns.
-#[derive(Debug, PartialEq, Eq)]
+/// Inspect the method and pattern explicitly. Formatting prints only the reason.
+#[derive(PartialEq, Eq)]
 pub struct RouteError {
     pub method: Method,
     pub pattern: String,
-    pub reason: &'static str,
+    pub reason: RouteProblem,
+}
+
+impl std::fmt::Debug for RouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl std::fmt::Display for RouteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {:?}: {}", self.method, self.pattern, self.reason)
+        std::fmt::Display::fmt(&self.reason, f)
     }
 }
 
@@ -154,24 +217,29 @@ impl std::error::Error for RouteError where Self: Send + Sync + 'static {}
 
 /// Why a table of routes was not added to another.
 ///
-/// This error keeps and prints the rejected prefix or the full pattern of the
-/// failed registration. Keep secrets out of prefixes and route patterns.
-#[derive(Debug, PartialEq, Eq)]
+/// Inspect the prefix or pattern explicitly. Formatting prints only the reason.
+#[derive(PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MountError {
     /// The prefix is none, whatever the routes are.
     Prefix {
         prefix: String,
-        reason: &'static str,
+        reason: RouteProblem,
     },
     /// This route cannot be added, with the prefix in its pattern.
     Route(RouteError),
 }
 
+impl std::fmt::Debug for MountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl std::fmt::Display for MountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Prefix { prefix, reason } => write!(f, "{prefix:?}: {reason}"),
+            Self::Prefix { reason, .. } => std::fmt::Display::fmt(reason, f),
             Self::Route(error) => error.fmt(f),
         }
     }
@@ -200,7 +268,7 @@ impl<T> Router<T> {
         value: T,
     ) -> Result<&mut T, RouteError> {
         let parsed = parse(pattern).and_then(|parsed| {
-            self.vacant(&method, &parsed)?;
+            self.vacant(&method, &parsed.0)?;
             Ok(parsed)
         });
         match parsed {
@@ -238,17 +306,12 @@ impl<T> Router<T> {
         // compare each with what was here before.
         let mut mounted = Vec::new();
         for route in routes.routes {
-            let mut pattern = prefix.clone();
-            if pattern.is_empty() {
-                pattern = route.pattern;
-            } else if !is_root(&route.pattern) {
-                pattern.extend(route.pattern.into_iter().skip(1));
-            }
+            let pattern = prefix.compose(route.pattern);
             for (method, value) in route.handlers {
                 let checked =
-                    distinct_names(&pattern).and_then(|()| self.vacant(&method, &pattern));
+                    distinct_names(&pattern.0).and_then(|()| self.vacant(&method, &pattern.0));
                 if let Err(reason) = checked {
-                    let segments: Vec<_> = pattern.iter().map(ToString::to_string).collect();
+                    let segments: Vec<_> = pattern.0.iter().map(ToString::to_string).collect();
                     return Err(MountError::Route(RouteError {
                         method,
                         pattern: segments.join("/"),
@@ -271,18 +334,19 @@ impl<T> Router<T> {
     }
 
     /// Duplicate detection ignores capture names.
-    fn vacant(&self, method: &Method, pattern: &[Segment]) -> Result<(), &'static str> {
+    fn vacant(&self, method: &Method, pattern: &[Segment]) -> Result<(), RouteProblem> {
         let taken = self.routes.iter().any(|route| {
-            route.pattern.len() == pattern.len()
+            route.pattern.0.len() == pattern.len()
                 && route
                     .pattern
+                    .0
                     .iter()
                     .zip(pattern)
                     .all(|(a, b)| a.same_shape(b))
                 && route.handlers.iter().any(|(m, _)| m == method)
         });
         if taken {
-            Err("duplicate route")
+            Err(RouteProblem::Occupied)
         } else {
             Ok(())
         }
@@ -290,7 +354,7 @@ impl<T> Router<T> {
 
     /// Group only identical patterns so each method still gets its own parameter
     /// names.
-    fn add(&mut self, method: Method, pattern: Vec<Segment>, value: T) -> &mut T {
+    fn add(&mut self, method: Method, pattern: Pattern, value: T) -> &mut T {
         let known = self.routes.iter().position(|r| r.pattern == pattern);
         let at = known.unwrap_or_else(|| {
             self.routes.push(Route {
@@ -315,13 +379,13 @@ impl<T> Router<T> {
             let mut params = Vec::new();
             let mut rank = Vec::new();
             let mut done = false;
-            let matches = route.pattern.iter().all(|segment| {
+            let matches = route.pattern.0.iter().all(|segment| {
                 if done {
                     return false;
                 }
                 if let Segment::Rest(name) = segment {
-                    params.push((name.as_str(), path));
-                    rank.push(0);
+                    params.push(Capture { name, raw: path });
+                    rank.push(Specificity::Rest);
                     done = true;
                     return true;
                 }
@@ -334,12 +398,12 @@ impl<T> Router<T> {
                 };
                 match segment {
                     Segment::Param(name) => {
-                        params.push((name.as_str(), value));
-                        rank.push(1);
+                        params.push(Capture { name, raw: value });
+                        rank.push(Specificity::Parameter);
                         !value.is_empty()
                     }
                     Segment::Literal(literal) => {
-                        rank.push(2);
+                        rank.push(Specificity::Literal);
                         literal == value
                     }
                     Segment::Rest(_) => unreachable!(),
@@ -386,17 +450,40 @@ mod tests {
     fn repeated_capture_names_are_ambiguous() {
         let mut routes = Router::default();
         let error = routes.try_insert(Method::GET, "/:id/:id", ()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "GET \"/:id/:id\": duplicate capture name"
-        );
+        assert_eq!(error.pattern, "/:id/:id");
+        assert_eq!(error.reason, RouteProblem::DuplicateName);
+        assert_eq!(error.to_string(), "duplicate capture name");
         assert!(routes.routes.is_empty());
         assert!(routes.try_insert(Method::GET, "/:id/*id", ()).is_err());
     }
 
     #[test]
-    #[should_panic(expected = "POST \"bad\": invalid route pattern")]
-    fn panic_names_the_registration() {
-        Router::default().insert(Method::POST, "bad", ());
+    fn route_errors_and_panics_omit_rejected_text() {
+        let pattern = "private".repeat(8192);
+        let method = Method::from_bytes(b"SECRET").unwrap();
+        let error = Router::default()
+            .try_insert(method.clone(), &pattern, ())
+            .unwrap_err();
+        assert_eq!(error.pattern, pattern);
+        assert_eq!(error.method, method);
+        let mount = Router::<()>::default()
+            .try_mount(&pattern, Router::default())
+            .unwrap_err();
+        for text in [
+            format!("{error:?}"),
+            error.to_string(),
+            format!("{mount:?}"),
+            mount.to_string(),
+        ] {
+            assert_eq!(text, "invalid route pattern");
+        }
+        let panic = std::panic::catch_unwind(|| {
+            Router::default().insert(method, &pattern, ());
+        })
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<String>().unwrap(),
+            "invalid route pattern"
+        );
     }
 }

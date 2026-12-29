@@ -15,10 +15,11 @@ impl fmt::Debug for Params {
 
 impl Params {
     pub(super) fn from_captures<'a>(
-        captures: impl IntoIterator<Item = (&'a str, &'a str)>,
+        captures: impl IntoIterator<Item = crate::router::Capture<'a>>,
     ) -> Self {
         // No route has a name twice.
-        let owned = |(key, value): (&str, &str)| (key.to_owned(), value.to_owned());
+        let owned =
+            |capture: crate::router::Capture<'_>| (capture.name.to_owned(), capture.raw.to_owned());
         Self(captures.into_iter().map(owned).collect())
     }
     #[cfg(feature = "extract")]
@@ -75,7 +76,10 @@ mod tests {
 
     #[test]
     fn debug_shows_names_and_lengths() {
-        let params = Params::from_captures([("token", "s3cret")]);
+        let params = Params::from_captures([crate::router::Capture {
+            name: "token",
+            raw: "s3cret",
+        }]);
         assert_eq!(params.get("token").unwrap().as_str(), "s3cret");
         assert_eq!(format!("{params:?}"), r#"{"token": <6 bytes>}"#);
         assert_eq!(format!("{:?}", params.get("token")), "Some(<6 bytes>)");
