@@ -1,0 +1,149 @@
+use super::*;
+
+#[test]
+fn keepalive_change_accounts_for_input_since_the_last_tick() {
+    let mut conn = Connection::server();
+    conn.feed_all(&masked(1, true, b"ready"));
+    assert!(matches!(conn.poll(), Ok(Event::Text("ready"))));
+    let rules = Keepalive::new().with_idle_timeout(Duration::from_millis(10));
+    conn.set_keepalive(rules, Millis(30));
+    assert_eq!(conn.next_deadline(), Some(Millis(40)));
+    assert_eq!(conn.on_time(Millis(40)), Err(WsError::IdleTimeout));
+}
+
+#[test]
+fn keepalive_change_starts_progress_before_the_first_tick() {
+    let rules = Keepalive::new().with_message_timeout(Duration::from_millis(10));
+    for wire in [masked(2, false, b"part"), vec![0x89]] {
+        let mut conn = Connection::server();
+        conn.feed_all(&wire);
+        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+        conn.set_keepalive(rules, Millis(30));
+        assert_eq!(conn.next_deadline(), Some(Millis(40)));
+        assert_eq!(conn.on_time(Millis(40)), Err(WsError::MessageTimeout));
+    }
+}
+
+#[test]
+fn test_ending_starts_once_and_rounds_up() {
+    let mut conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(100)));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    assert_eq!(conn.close_deadline(), None);
+    assert!(!conn.ending_expired(Duration::MAX));
+    conn.start_ending(Duration::from_micros(1_500));
+    conn.start_ending(Duration::from_millis(50));
+    conn = conn.with_keepalive(Keepalive::new());
+    assert_eq!(conn.close_deadline(), Some(Millis(102)));
+    assert_eq!(conn.next_deadline(), Some(Millis(102)));
+    assert!(!conn.ending_expired(Duration::from_micros(101_999)));
+    assert!(conn.ending_expired(Duration::from_millis(102)));
+    // Observation alone must leave the late search possible.
+    conn.expire_transport(false);
+    assert_eq!(conn.state(), State::Closing);
+    assert!(!conn.transport_end(Drain::Abandoned));
+    conn.give_up(GiveUp::CloseTimeout);
+    assert_eq!(conn.state(), State::Closed);
+    assert!(conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), None);
+    assert!(matches!(conn.poll(), Ok(Event::Closed)));
+}
+
+#[test]
+fn test_ending_without_a_timeout_never_expires() {
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.start_ending(Duration::ZERO);
+    assert_eq!(conn.close_deadline(), None);
+    assert_eq!(conn.next_deadline(), None);
+    assert!(!conn.ending_expired(Duration::MAX));
+}
+
+#[test]
+fn test_ending_retains_a_saturated_deadline() {
+    let mut conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(1)));
+    conn.start_ending(Duration::from_millis(u64::MAX));
+    conn.start_ending(Duration::ZERO);
+    assert_eq!(conn.close_deadline(), Some(Millis(u64::MAX)));
+    assert!(conn.ending_expired(Duration::from_millis(u64::MAX)));
+}
+
+#[test]
+fn test_write_failure_deadline_while_parsing_buffered_input() {
+    let mut conn = Connection::try_client().unwrap();
+    conn.send_text("queued").unwrap();
+    assert_eq!(conn.feed(&[0x81, 1, b'x']), 3);
+    conn.start_ending(Duration::from_millis(42));
+    assert_eq!(conn.next_deadline(), Some(Millis(5042)));
+    assert!(matches!(conn.poll(), Ok(Event::Text("x"))));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    conn.give_up(GiveUp::Transport);
+    assert_eq!(conn.state(), State::Closed);
+    assert!(conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), None);
+    assert_eq!(
+        conn.send_text("y"),
+        Err(WsError::Refused(CallRefusal::ConnectionFailed))
+    );
+    assert!(matches!(
+        conn.writer.session.phase,
+        Phase::Closed {
+            transport: TransportEnd::Broken,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn protocol_contract_complete_buffered_frames_do_not_time_out() {
+    #[cfg(feature = "tokio")]
+    let reports = crate::reports::Reports::begin();
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Duration::ZERO));
+    conn.feed_all(&[masked(1, true, b"a"), masked(1, true, b"b")].concat());
+    assert!(matches!(conn.poll(), Ok(Event::Text("a"))));
+    assert_eq!(conn.next_deadline(), None);
+    assert_eq!(conn.check_progress(Duration::ZERO), Ok(()));
+    assert!(matches!(conn.poll(), Ok(Event::Text("b"))));
+    conn.feed_all(&masked(9, true, b"ab")[..7]);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(
+        conn.check_progress(Duration::ZERO),
+        Err(WsError::MessageTimeout)
+    );
+    #[cfg(feature = "tokio")]
+    {
+        use crate::reports::Report;
+        use straumr_diagnostics::WsFailure;
+        reports.expect(&[Report::Failed(Role::Server, WsFailure::MessageTimeout)]);
+    }
+}
+
+#[test]
+fn protocol_contract_positive_timers_never_truncate_to_zero() {
+    let short = Duration::from_nanos(1);
+    let mut conn = Connection::server().with_keepalive(
+        Keepalive::new()
+            .with_ping_interval(crate::NonZeroDuration::new(short).unwrap())
+            .with_idle_timeout(Duration::from_micros(1001)),
+    );
+    assert_eq!(conn.on_time(Millis(10)), Ok(Tick::Nothing));
+    assert_eq!(conn.next_deadline(), Some(Millis(11)));
+    assert_eq!(conn.on_time(Millis(11)), Ok(Tick::PingQueued));
+    assert_eq!(conn.on_time(Millis(12)), Err(WsError::IdleTimeout));
+
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(short));
+    conn.feed_all(&[0x81]);
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(1)), Err(WsError::MessageTimeout));
+
+    let mut conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(short));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(1)), Err(WsError::CloseTimeout));
+    assert!(conn.output().is_empty());
+}

@@ -793,9 +793,45 @@ mod tests {
             let parsed = Opcode::from_u8(byte);
             assert_eq!(parsed.is_some(), matches!(byte, 0..=2 | 8..=10));
             if let Some(code) = parsed {
+                let literal = match code {
+                    Opcode::Continuation => 0,
+                    Opcode::Text => 1,
+                    Opcode::Binary => 2,
+                    Opcode::Close => 8,
+                    Opcode::Ping => 9,
+                    Opcode::Pong => 10,
+                };
+                assert_eq!(byte, literal);
                 assert_eq!(code.as_u8(), byte);
                 assert_eq!(code.is_control(), byte >= 8);
             }
+        }
+    }
+
+    #[test]
+    fn length_prefix_changes_at_the_wire_boundaries() {
+        for (length, expected) in [
+            (125, &[0x82, 125][..]),
+            (126, &[0x82, 126, 0, 126]),
+            (65535, &[0x82, 126, 255, 255]),
+            (65536, &[0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0]),
+            (
+                i64::MAX as u64,
+                &[0x82, 127, 127, 255, 255, 255, 255, 255, 255, 255],
+            ),
+        ] {
+            let mut out = Vec::new();
+            let header = FrameHeader::new(Opcode::Binary, true, length);
+            header.encode(&mut out).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!(
+                FrameHeader::decode(expected)
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .payload_len,
+                length
+            );
         }
     }
 

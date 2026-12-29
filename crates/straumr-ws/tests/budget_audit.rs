@@ -199,7 +199,9 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
             let path = entry.path();
             // Out-of-line #[cfg(test)] modules.
             if entry.file_type().unwrap().is_dir() {
-                directories.push(path);
+                if !test_module(&path.with_extension("rs")) {
+                    directories.push(path);
+                }
             } else if path.extension().is_some_and(|x| x == "rs") && !test_module(&path) {
                 files.push(path);
             }

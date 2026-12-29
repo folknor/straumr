@@ -188,15 +188,6 @@ The server HTTP/1 conformance matrix already compares dispatch, refusal, phase a
 
 # WebSocket
 
-## TST-115 - Evidence to keep in the protocol tests
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-* Keep independent wire vectors in `frame.rs`, `tests/autobahn.rs`, `tests/closing.rs` and the mask reference. Round trips alone can agree on an incorrect mapping. Add compile-time coverage of opcode meanings and literal boundary cases for length forms and status classes.
-* Organize opening tests around one attempted exchange across raw, incremental, HTTP and driver handoffs. Assert the selected protocol observed at both ends, single consumption, fresh attempts, terminal rejection, host attribution, double slashes, cumulative informational heads and 426 field semantics. Keep the independent grammar and policy oracles in `tests/handshake.rs`, `tests/opening_responses.rs` and `tests/prop.rs`.
-* Split `conn/tests.rs` by transition under test. Run the same delivery cases through borrowing, detach, owned and reusable paths, including control interruption, split UTF-8, limit changes, and replacement of a pending Pong before and after a partial write. Keep allocation and wiping instrumentation isolated as in `tests/memory.rs` and `tests/wipe.rs`. The source-text checks in `tests/budget_audit.rs` check annotations, so retain measured bounds too.
-* For timers, compare the projected action with the next observation over the same scripted inputs, including full output versus failed optional Ping, buffered completion behind controls, live setting changes, fractional starts, blocked flush and close drain. Keep real transport tests for last answers and refusal shutdown separate from the deterministic protocol cases.
-
 ## TST-116 - Tests of the drivers should use one transcript
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
