@@ -215,6 +215,25 @@ fn short_of(said: io::Error, left: io::Error) -> io::Error {
     }
 }
 
+/// A nonempty DNS answer or list supplied to an address-only dial.
+#[derive(Clone, Debug)]
+pub struct Addresses(Vec<SocketAddr>);
+impl TryFrom<Vec<SocketAddr>> for Addresses {
+    type Error = DialError;
+    fn try_from(list: Vec<SocketAddr>) -> Result<Self, DialError> {
+        if list.is_empty() {
+            Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
+        } else {
+            Ok(Self(list))
+        }
+    }
+}
+impl Addresses {
+    pub fn into_vec(self) -> Vec<SocketAddr> {
+        self.0
+    }
+}
+
 /// Alternate the address families, starting with that of the first.
 fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let v6 = list.first().is_some_and(SocketAddr::is_ipv6);
@@ -258,13 +277,13 @@ impl Failures {
 
 async fn race<T>(
     connection: ClientConnection,
-    list: Vec<SocketAddr>,
+    list: Addresses,
     delay: Duration,
     window: Window<'_>,
     observer: &DialWaitObserver,
     connect: impl Fn(SocketAddr) -> Attempt<T>,
 ) -> Result<T, DialError> {
-    let mut waiting = interleave(list).into_iter();
+    let mut waiting = interleave(list.into_vec()).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
     let mut started = 0usize;
@@ -341,7 +360,7 @@ async fn race<T>(
                 return Poll::Ready(Err(failed
                     .0
                     .take()
-                    .unwrap_or_else(|| DialError::Unreachable(io::ErrorKind::NotFound.into()))));
+                    .expect("a nonempty race exhausted its addresses without success")));
             }
         }
     });
@@ -437,7 +456,7 @@ mod tests {
             let observer = DialWaitObserver::new(move |w| log.lock().unwrap().push(w));
             let list = (0..steps.len())
                 .map(|i| SocketAddr::from(([127, 0, 0, 1], u16::try_from(i).unwrap())))
-                .collect();
+                .collect::<Vec<_>>();
             let connect = |addr: SocketAddr| -> Attempt<()> {
                 let e = || io::Error::other(addr.to_string());
                 match steps[usize::from(addr.port())] {
@@ -452,7 +471,7 @@ mod tests {
             let delay = Duration::from_secs(60);
             let result = block_on(poll_once(race(
                 connection(),
-                list,
+                Addresses::try_from(list).unwrap(),
                 delay,
                 Window::Start(&long()),
                 &observer,
@@ -544,7 +563,8 @@ mod tests {
             });
             let cutoff = Cutoff::after(clock.handle(), Duration::from_secs(seconds));
             let end = cutoff.end();
-            let list = vec![([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into()];
+            let list: Vec<SocketAddr> =
+                vec![([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into()];
             // Nothing is tried until it is polled.
             let connect = |_| -> Attempt<()> {
                 let (started, clock) = (Arc::clone(&started), Arc::clone(&clock));
@@ -557,7 +577,7 @@ mod tests {
             let delay = Duration::from_secs(60);
             let result = block_on(poll_once(race(
                 connection(),
-                list,
+                Addresses::try_from(list).unwrap(),
                 delay,
                 Window::Start(&cutoff),
                 &observer,
@@ -599,7 +619,7 @@ mod tests {
             let started = Mutex::new(0);
             let list = (0..addresses)
                 .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
-                .collect();
+                .collect::<Vec<_>>();
             let connect = |_| -> Attempt<()> {
                 *started.lock().unwrap() += 1;
                 Box::pin(pending())
@@ -609,7 +629,7 @@ mod tests {
             let observer = DialWaitObserver::new(move |w| log.lock().unwrap().push(w));
             let mut dial = Box::pin(race(
                 connection(),
-                list,
+                Addresses::try_from(list).unwrap(),
                 delay,
                 Window::Start(&cutoff),
                 &observer,
@@ -648,7 +668,7 @@ mod tests {
                 let list = ports
                     .iter()
                     .map(|&port| SocketAddr::from(([127, 0, 0, 1], port)))
-                    .collect();
+                    .collect::<Vec<_>>();
                 let observer = DialWaitObserver::default();
                 let connect = |addr: SocketAddr| -> Attempt<()> {
                     if addr.port() == 0 {
@@ -661,7 +681,7 @@ mod tests {
                 };
                 let mut dial = Box::pin(race(
                     connection(),
-                    list,
+                    Addresses::try_from(list).unwrap(),
                     Duration::MAX,
                     window,
                     &observer,
@@ -709,14 +729,14 @@ mod tests {
         };
         let list = (1..=4)
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
-            .collect();
+            .collect::<Vec<_>>();
         let delay = Duration::from_secs(1);
         let clock = straumr_test_support::HandClock::new();
         let cutoff = Cutoff::after(clock.handle(), Duration::from_millis(1500));
         let observer = DialWaitObserver::default();
         let mut dial = Box::pin(race(
             connection(),
-            list,
+            Addresses::try_from(list).unwrap(),
             delay,
             Window::Start(&cutoff),
             &observer,
@@ -731,6 +751,27 @@ mod tests {
         failed.store(true, Ordering::Relaxed);
         assert!(matches!(block_on(poll_once(dial)), Some(Ok(()))));
         assert_eq!(started.get(), 4);
+    }
+
+    #[test]
+    fn empty_resolution_has_the_same_failure_as_an_empty_dial() {
+        struct Empty;
+        impl Resolver for Empty {
+            fn resolve(&self, _: &str, _: u16) -> Resolve {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+        let context = DialContext::new(DialOptions {
+            resolver: Some(Arc::new(Empty)),
+            ..Default::default()
+        });
+        let error = futures_lite::future::block_on(context.resolve(
+            "empty.test",
+            80,
+            &DialWaitObserver::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(error,DialError::Unreachable(e) if e.kind()==io::ErrorKind::NotFound));
     }
 
     #[test]

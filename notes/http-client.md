@@ -276,18 +276,6 @@ A factory can still carry a second client policy, rejected by check_factory, and
 
 # Addresses and transports
 
-## CLI-061 - An empty list of addresses is made an error in three places and means something else in a fourth
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`DialContext::resolve`, the empty fallback of `socket.rs::race` and the proxy's `Attempt::lookup` all make Unreachable with NotFound. They agree today. Separate checks are necessary while callers can hand an empty vector to dial and external networks can bypass the HTTP resolver. The proxy also deliberately uses an empty vector for ByName where a socket address is optional. Blanket rejection would break that case. Known hosts are checked before the network hook and again at the HTTP resolver boundary, correctly using the same `known_host`.
-
-Use a validated, nonempty address set with a single conversion error, and keep ByName as a separate variant through dispatch. Test empty custom resolver, empty external network, ByName with and without an address requirement and localhost bypass. Make the internal race take only the validated set.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`DialContext::resolve`, the exhausted-with-no-failure branch of `socket.rs::race`, and proxy `Attempt::lookup` for `Found::Addresses` all manufacture Unreachable with NotFound. The same proxy function lowers `Found::ByName` to an empty list when allowed, and `SystemNetwork::connect` reports Local with InvalidInput for an empty list. These are legitimate different outcomes for different facts. The representation hides the difference. Normalize an empty address answer once at the raw lookup boundary and never send a by-name request through an address-only dial. Preserve known-host bypass at both entry points. They already call one owner, `known_host`, before handing work to different extension points.
-
 ## CLI-067 - A route is chosen with more than its cache key
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*

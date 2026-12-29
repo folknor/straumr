@@ -116,10 +116,8 @@ pub enum Coverage {
 #[derive(Clone, Debug)]
 pub(crate) struct Addresses(Vec<SocketAddr>);
 impl Addresses {
-    pub(crate) fn new(mut addresses: Vec<SocketAddr>, port: u16) -> Result<Self, DialError> {
-        if addresses.is_empty() {
-            return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
-        }
+    pub(crate) fn new(addresses: Vec<SocketAddr>, port: u16) -> Result<Self, DialError> {
+        let mut addresses = straumr_http::socket::Addresses::try_from(addresses)?.into_vec();
         for address in &mut addresses {
             address.set_port(port);
         }

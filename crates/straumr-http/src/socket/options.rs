@@ -4,7 +4,7 @@ use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Dr
 use super::{DialWait, DialWaitObserver};
 use crate::{ClientConnection, ClientPurpose, Cutoff};
 use std::{
-    fmt, io,
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
@@ -167,10 +167,7 @@ impl DialContext {
             let dns = &self.options.dns;
             dns.lookup(self.connection, host, port, observer).await
         }?;
-        if list.is_empty() {
-            return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
-        }
-        Ok(list)
+        super::Addresses::try_from(list).map(super::Addresses::into_vec)
     }
 
     /// The first address to accept wins. Another attempt joins whenever one fails or
@@ -231,6 +228,14 @@ impl DialContext {
                 cutoff.clone(),
             ))
         };
-        super::race(self.connection, list, delay, window, observer, connect).await
+        super::race(
+            self.connection,
+            list.try_into()?,
+            delay,
+            window,
+            observer,
+            connect,
+        )
+        .await
     }
 }
