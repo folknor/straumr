@@ -35,12 +35,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-020 - Tests at the edges of a kernel do not follow its numbers
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Boundary coverage can silently stop following tuning.** CBC's window test runs through 40 blocks and splits at 1 and 17. GCM's differential lengths include 1023-1025. Poly1305 tests name 384 and sweep through 1100. They cover the current choices, but a larger window or threshold can move outside the sweep. Add generated below/at/above and two-window-plus-tail cases alongside independent fixed vectors. Assert the selected path as well as output, following the direct ChaCha tests that already read MAX_TAIL. A test-only const-generic window can exercise several legal sizes without changing production configuration.
-
 ## TST-022 - What tests of the symmetric code should pin
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

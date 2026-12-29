@@ -130,11 +130,38 @@ fn all_lengths_match_reference() {
     let _ = ran;
 }
 
+#[cfg(target_arch = "x86_64")]
+fn thresholds() -> impl Iterator<Item = usize> {
+    [simd::MIN_LEN, ifma::MIN_LEN]
+        .into_iter()
+        .flat_map(|n| [n - 1, n, n + 1, 2 * n + 7])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vector_thresholds_select_the_expected_kernel() {
+    crate::cpu::levels::at_every_level("poly1305 thresholds", || {
+        for len in thresholds() {
+            let expected = if len >= ifma::MIN_LEN && Avx512Ifma::get().is_some() {
+                "avx512ifma"
+            } else if len >= simd::MIN_LEN && Avx2::get().is_some() {
+                "avx2"
+            } else {
+                "scalar"
+            };
+            assert_eq!(Poly1305::selected_kernel(len), expected, "len={len}");
+        }
+    });
+}
+
 fn lengths_match_reference() {
     use alloc::vec::Vec;
     let mut state = 0x243f_6a88_85a3_08d3u64;
     let mut data = Vec::new();
-    for len in (0usize..=1024).chain([1500, 4096 + 17]) {
+    let lengths = (0usize..=1024).chain([1500, 4096 + 17]);
+    #[cfg(target_arch = "x86_64")]
+    let lengths = lengths.chain(thresholds());
+    for len in lengths {
         let mut key = [0u8; 32];
         for b in &mut key {
             *b = xorshift(&mut state) as u8;
@@ -292,7 +319,10 @@ fn simd_matches_scalar() {
     }
 
     let mut data = Vec::new();
-    for len in (0usize..=1100).chain([2048 + 5, 4096, 16384 + 13, 65536 + 17, 100_003]) {
+    for len in (0usize..=1100)
+        .chain([2048 + 5, 4096, 16384 + 13, 65536 + 17, 100_003])
+        .chain(thresholds())
+    {
         let mut key = [0u8; 32];
         fill(&mut key);
         data.resize(len, 0);
@@ -323,7 +353,7 @@ fn simd_matches_scalar() {
         assert_eq!(p.finish(), expected, "chunked len={len}");
 
         // A cycle of odd chunk sizes either side of every threshold
-        // (16-byte blocks, 128-byte groups, the 384-byte IFMA minimum).
+        // (16-byte blocks, 128-byte groups, the IFMA minimum).
         let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
         let mut rest = &data[..];
         for chunk_len in [1usize, 15, 17, 127, 129, 383, 385, 3, 1023].iter().cycle() {

@@ -540,6 +540,8 @@ mod tests {
 
         let mut lens: Vec<usize> = (0..=300).collect();
         lens.extend([511, 512, 513, 1023, 1024, 1025, 4096, 8191]);
+        let window = 16 * crate::tuning::GCTR_BLOCKS;
+        lens.extend([window - 1, window, window + 1, 2 * window + 7]);
 
         fn check(fused: &Gcm, plain: &Gcm, nonce: &[u8; 12], aad: &[u8], len: usize) {
             use std::vec::Vec;
