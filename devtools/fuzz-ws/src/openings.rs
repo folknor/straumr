@@ -80,8 +80,8 @@ fn opened<T>(result: Result<T, Error>) -> Result<T, Out> {
     })
 }
 
-fn dialled<T>(result: Result<T, DialError>) -> Result<T, Out> {
-    result.map_err(|error| match &error {
+fn dialled<T>(result: Result<T, straumr_ws::DialFailure>) -> Result<T, Out> {
+    result.map_err(|error| match &error.reason {
         DialError::Refused(refusal) => Out::Refused(refusal.status().as_u16()),
         DialError::Response(_) => Out::Response,
         DialError::UpgradeTimeout | DialError::ConnectorTimeout(_) => Out::Timeout,

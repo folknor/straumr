@@ -24,7 +24,7 @@ use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way
 ///
 /// # Errors
 ///
-/// [`DialError`].
+/// [`DialFailure`].
 ///
 /// # Examples
 ///
@@ -50,7 +50,7 @@ pub fn dial(
     url: &str,
     handshake: &crate::ClientOptions,
     dialer: &Dialer,
-) -> Result<(WebSocket<Stream>, Option<crate::SelectedProtocol>), DialError> {
+) -> Result<(WebSocket<Stream>, Option<crate::SelectedProtocol>), DialFailure> {
     let opened = dialer.open_blocking(url, handshake)?;
     let stream = Stream {
         io: opened.io,
@@ -83,7 +83,7 @@ pub fn dial(
 ///     Err(e) if e.is_timeout() => println!("nothing yet"),
 ///     other => println!("{other:?}"),
 /// }
-/// # Ok::<(), straumr_ws::DialError>(())
+/// # Ok::<(), straumr_ws::DialFailure>(())
 /// ```
 pub struct Stream {
     io: Box<dyn Duplex>,

@@ -34,6 +34,25 @@ use crate::{
     url::WsUrl,
 };
 
+/// Failure of one dial, correlated with connector and WebSocket events.
+#[derive(Debug)]
+pub struct DialFailure {
+    /// Absent only when the destination failed validation before context creation.
+    pub connection: Option<core::num::NonZeroU64>,
+    /// The operation that failed and its original error.
+    pub reason: DialError,
+}
+impl fmt::Display for DialFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.reason.fmt(f)
+    }
+}
+impl std::error::Error for DialFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reason)
+    }
+}
+
 /// How connections are opened: the route, the TLS trust, and the deadline.
 /// Keep one for many connections; clones share the loaded trust roots.
 ///
@@ -314,19 +333,28 @@ impl Dialer {
         url: &str,
         handshake: &crate::ClientOptions,
         driver: Driver,
-    ) -> Result<Opening, DialError> {
+    ) -> Result<Opening, DialFailure> {
         let clock = self.clock.clone().unwrap_or_else(|| driver.clock());
         let deadline = Cutoff::after(clock, self.timeout);
         // All that can be wrong with the request, before anything is dialled.
-        let url = WsUrl::parse(url).map_err(DialError::Url)?;
-        let origin = connector_origin(&url).map_err(DialError::Url)?;
+        let url = WsUrl::parse(url).map_err(|e| DialFailure {
+            connection: None,
+            reason: DialError::Url(e),
+        })?;
+        let origin = connector_origin(&url).map_err(|e| DialFailure {
+            connection: None,
+            reason: DialError::Url(e),
+        })?;
         let source = Arc::clone(&self.entropy);
         // One number for the connection and for the WebSocket on it.
         let context = DialContext::new(self.options.clone());
         let (host, path) = (url.authority(), url.target());
         let client =
             ClientOpening::numbered(handshake, host, path, source, context.connection().id)
-                .map_err(opening_error)?;
+                .map_err(|e| DialFailure {
+                    connection: Some(context.connection().id),
+                    reason: opening_error(e),
+                })?;
         let target = Target {
             origin,
             address: self.address,
@@ -343,18 +371,29 @@ impl Dialer {
         &self,
         url: &str,
         handshake: &crate::ClientOptions,
-    ) -> Result<Opened, DialError> {
+    ) -> Result<Opened, DialFailure> {
         let opening = self.prepare(url, handshake, Driver::Blocking)?;
-        future::block_on(self.establish(opening))
+        future::block_on(self.attempt(opening))
     }
 
     #[cfg(feature = "tokio")]
-    async fn open(&self, url: &str, handshake: &crate::ClientOptions) -> Result<Opened, DialError> {
+    async fn open(
+        &self,
+        url: &str,
+        handshake: &crate::ClientOptions,
+    ) -> Result<Opened, DialFailure> {
         let opening = self.prepare(url, handshake, Driver::Tokio)?;
-        let mut work = std::pin::pin!(self.establish(opening));
+        let mut work = std::pin::pin!(self.attempt(opening));
         // Declared after the work, so that it is dropped before it.
         let relay = Relay::default();
         poll_fn(|cx| relay.poll(cx, work.as_mut())).await
+    }
+
+    async fn attempt(&self, opening: Opening) -> Result<Opened, DialFailure> {
+        let connection = Some(opening.target.context.connection().id);
+        self.establish(opening)
+            .await
+            .map_err(|reason| DialFailure { connection, reason })
     }
 
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
@@ -617,7 +656,7 @@ pub enum Stage {
 /// ```
 /// use straumr_ws::{ClientHandshake, DialError, Dialer, UrlError, blocking};
 ///
-/// match blocking::dial("http://a.example/", &ClientHandshake::template(), &Dialer::new()) {
+/// match blocking::dial("http://a.example/", &ClientHandshake::template(), &Dialer::new()).map_err(|e|e.reason) {
 ///     Err(DialError::Url(e)) => assert_eq!(e, UrlError::InvalidScheme),
 ///     Err(DialError::Refused(r)) if r.status() == 401 => println!("log in again"),
 ///     Err(DialError::Certificate(_)) => println!("not trusted"),

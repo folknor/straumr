@@ -147,7 +147,7 @@ pub use client::{
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
 pub use conn::{Connection, Event, Sender, State};
 #[cfg(feature = "dial")]
-pub use dial::{DialError, Dialer, Stage};
+pub use dial::{DialError, DialFailure, Dialer, Stage};
 pub use error::{
     CallRefusal, ConfigError, DriverAborted, Error, HeadReadError, RequestRefusal,
     ResponseRejected, UrlError, WsError,

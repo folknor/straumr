@@ -76,7 +76,10 @@ fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error,
         .with_connector(Arc::clone(connector));
     let url = format!("{}/{SECRET}", http.replacen("http", "ws", 1));
     let handshake = ws::ClientHandshake::template();
-    let dialled = ws::blocking::dial(&url, &handshake, &dialer).err().unwrap();
+    let dialled = ws::blocking::dial(&url, &handshake, &dialer)
+        .err()
+        .unwrap()
+        .reason;
     for error in [&failure as &(dyn StdError + 'static), &dialled] {
         reads_well(error);
     }
@@ -627,7 +630,7 @@ fn a_tls_policy_that_cannot_be_used() {
         let dialer = ws::Dialer::new().with_connector(connector);
         let handshake = ws::ClientHandshake::template();
         let dialled = ws::blocking::dial("wss://origin.test/", &handshake, &dialer);
-        let dialled = dialled.err().unwrap();
+        let dialled = dialled.err().unwrap().reason;
         // Not a failed dial, though nobody could have been reached.
         assert_eq!(failure.kind(), ErrorKind::TlsSetup, "{way}");
         assert!(failure.unprocessed(), "{way}");

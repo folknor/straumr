@@ -1108,7 +1108,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, DialError::Refused(reply) if reply.status() == 503),
+        matches!(&error.reason, DialError::Refused(reply) if reply.status() == 503),
         "{error:?}"
     );
 }
@@ -1151,9 +1151,9 @@ fn failed_opening_write_preserves_the_diallers_tls_peer() {
     let dialer = Dialer::new().with_connector(std::sync::Arc::new(Alert));
     let error =
         blocking::dial("wss://a.example/", &ClientHandshake::template(), &dialer).unwrap_err();
-    assert!(matches!(error, DialError::Tls(_)), "{error:?}");
+    assert!(matches!(error.reason, DialError::Tls(_)), "{error:?}");
     assert!(matches!(
-        error.tls(),
+        error.reason.tls(),
         Some((
             TlsPeer::Origin,
             TlsError::AlertReceived(AlertDescription::CertificateRequired)

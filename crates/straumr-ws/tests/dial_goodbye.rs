@@ -177,7 +177,7 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
                 blocking::dial(&url, &request, &dialer).err()
             };
             let expected = matches!(
-                (end, &failure),
+                (end, failure.as_ref().map(|e| &e.reason)),
                 (End::Refused, Some(DialError::Refused(_)))
                     | (End::Malformed, Some(DialError::Response(_)))
                     | (End::Misled, Some(DialError::Connector(_)))
@@ -229,10 +229,16 @@ fn both_ends_of_a_tunnel_hear_that_the_end_is_meant() {
     let dialer = Dialer::new().with_connector(Arc::new(HttpConnector::new(routes)));
     let (url, request) = ("wss://localhost:9/", ClientHandshake::template());
     let failure = blocking::dial(url, &request, &dialer).unwrap_err();
-    assert!(matches!(failure, DialError::Refused(_)), "{failure:?}");
+    assert!(
+        matches!(failure.reason, DialError::Refused(_)),
+        "{failure:?}"
+    );
     let failure = runtime().block_on(ws::dial(url, &request, &dialer));
     let failure = failure.unwrap_err();
-    assert!(matches!(failure, DialError::Refused(_)), "{failure:?}");
+    assert!(
+        matches!(failure.reason, DialError::Refused(_)),
+        "{failure:?}"
+    );
     assert_eq!(peer.join().unwrap(), [(true, true); 2]);
 }
 
@@ -534,7 +540,7 @@ fn whoever_waits_in_vain_tries_once_to_close_and_wakes_nobody() {
                     panic!("{case}: it waits");
                 };
                 let late = matches!(
-                    done,
+                    done.map_err(|e| e.reason),
                     Err(DialError::UpgradeTimeout | DialError::ConnectorTimeout(_))
                 );
                 assert!(late, "{case}");
@@ -599,7 +605,7 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
                 blocking::dial(URL, &request, &given.dialer).map(drop)
             };
             let failure = failure.unwrap_err();
-            assert!(expected(&failure), "{case}: {failure:?}");
+            assert!(expected(&failure.reason), "{case}: {failure:?}");
             assert_eq!(*given.seen.events.lock().unwrap(), events, "{case}");
         }
     }
@@ -633,7 +639,10 @@ fn the_route_goes_after_the_stream() {
     use Event::{Close, RouteGone, StreamGone};
     let given = given(Then::Silent, Closing::Done, true);
     let failure = blocking::dial(URL, &ClientHandshake::template(), &given.dialer).unwrap_err();
-    assert!(matches!(failure, DialError::Connector(_)), "{failure:?}");
+    assert!(
+        matches!(failure.reason, DialError::Connector(_)),
+        "{failure:?}"
+    );
     let events = given.seen.events.lock().unwrap();
     assert_eq!(*events, [Close, StreamGone, RouteGone]);
 }

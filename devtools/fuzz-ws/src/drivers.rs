@@ -303,7 +303,7 @@ pub fn route(url: &str) {
     let parsed = straumr_ws::WsUrl::parse(url).unwrap();
     let dialer = local(parsed.host(), None, true);
     let result = blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer);
-    if let Err(straumr_ws::DialError::Url(error)) = result {
+    if let Err(straumr_ws::DialError::Url(error)) = result.map_err(|e| e.reason) {
         panic!("{url} parsed before: {error}");
     }
 }

@@ -131,7 +131,7 @@ fn exercise() {
             ];
             for error in errors.map(Option::unwrap) {
                 assert!(
-                    matches!(&error, DialError::Connect(why) if why.kind() == LOCAL),
+                    matches!(&error.reason, DialError::Connect(why) if why.kind() == LOCAL),
                     "{error:?}"
                 );
             }

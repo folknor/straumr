@@ -191,9 +191,15 @@ fn fails(
     dialer: &Dialer,
     check: impl Fn(&DialError),
 ) {
-    check(&blocking::dial(url, request, dialer).unwrap_err());
+    let first = blocking::dial(url, request, dialer).unwrap_err();
+    check(&first.reason);
     let e = runtime().block_on(async { ws::dial(url, request, dialer).await.unwrap_err() });
-    check(&e);
+    check(&e.reason);
+    if matches!(first.reason, DialError::Url(_)) {
+        assert!(first.connection.is_none() && e.connection.is_none());
+    } else {
+        assert_ne!(first.connection.unwrap(), e.connection.unwrap());
+    }
 }
 
 /// Dials twice through the blocking route and exchanges messages.

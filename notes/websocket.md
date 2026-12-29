@@ -165,12 +165,6 @@ Error::Io and DialError::Io still omit the transport operation (read, write, flu
 
 # Dialing
 
-## WSK-056 - Errors of a dial lose its number
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The dial ID disappears on failure.** `Dialer::prepare` obtains a DialContext number and gives it to ClientOpening. HTTP can emit HttpTlsEstablished under that number. `establish` returns plain Response, Refused or a source-less Upgrade timeout and drops the context. The caller cannot correlate these with concurrent attempts. Carry an optional attempt ID beside the error reason from context creation onwards, including route rejection. Keep pre-parse errors unnumbered. Test two interleaved attempts against the observer, without including URLs, credentials or response bodies.
-
 ## WSK-059 - Errors are passed as the whole enum where a few can occur
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*

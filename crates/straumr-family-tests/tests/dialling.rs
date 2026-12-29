@@ -172,7 +172,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                 let url = format!("ws://origin.test:{}/", address.port());
                 let request = ws::ClientHandshake::template();
                 let refused = ws::blocking::dial(&url, &request, &dialer).unwrap_err();
-                let refused = match refused {
+                let refused = match refused.reason {
                     ws::DialError::Refused(refused) => refused,
                     other => panic!("{}: {other:?}", way.name),
                 };
@@ -303,7 +303,7 @@ fn every_connector_waits_for_the_clients_pool() {
         let error = ws::blocking::dial("ws://a.invalid/", &request, &dialer).unwrap_err();
         let stage = ws::Stage::Transport(Some(straumr_http::ConnectStage::Resolve));
         assert!(
-            error.timeout_stage() == Some(stage),
+            error.reason.timeout_stage() == Some(stage),
             "{}: {error:?}",
             way.name
         );
