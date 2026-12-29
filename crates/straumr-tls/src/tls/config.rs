@@ -896,7 +896,7 @@ pub enum ConfigError {
     },
     /// An ALPN protocol at zero-based `index` is empty or longer than 255 bytes.
     AlpnName { index: usize, length: usize },
-    /// The client offer exceeds its budget, including one length byte per protocol.
+    /// The client offer exceeds 49151 bytes, including one length byte per protocol.
     AlpnOffer { size: usize, maximum: usize },
     /// A record limit outside the RFC 8449 bounds.
     RecordSizeLimit,
