@@ -98,7 +98,9 @@ fn test_server_send_informational_refusals() {
             &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
             &mut out
         ),
-        Err(UsageError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed(
+            straumr_http_core::InterimRefusal::Http10
+        ))
     );
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -113,7 +115,9 @@ fn test_server_send_informational_refusals() {
             &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
             &mut out
         ),
-        Err(UsageError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed(
+            straumr_http_core::InterimRefusal::FinalStarted
+        ))
     );
     assert!(out.is_empty());
 
@@ -374,7 +378,9 @@ fn test_server_send_continue_after_body_began_is_interim_not_allowed() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"ab")));
     assert_eq!(
         conn.send_continue(&mut Vec::new()),
-        Err(UsageError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed(
+            straumr_http_core::InterimRefusal::BodyStarted
+        ))
     );
 }
 

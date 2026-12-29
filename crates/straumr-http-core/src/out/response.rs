@@ -356,7 +356,7 @@ impl Response {
     }
 
     /// Streams a body of exactly `len` bytes, sent with `content-length`;
-    /// sending more or fewer is [`UsageError::BodyLengthMismatch`].
+    /// sending more or fewer is [`UsageError::BodyOverrun`] or [`UsageError::BodyIncomplete`].
     ///
     /// # Examples
     ///

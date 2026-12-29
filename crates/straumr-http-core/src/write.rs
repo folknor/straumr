@@ -728,8 +728,17 @@ mod tests {
         };
         let mut pending = conn.response_body_length().unwrap();
         pending.consume(2).unwrap();
-        assert_eq!(pending.finish(), Err(UsageError::BodyLengthMismatch));
-        assert_eq!(pending.consume(2), Err(UsageError::BodyLengthMismatch));
+        assert_eq!(
+            pending.finish(),
+            Err(UsageError::BodyIncomplete { remaining: 1 })
+        );
+        assert_eq!(
+            pending.consume(2),
+            Err(UsageError::BodyOverrun {
+                remaining: 1,
+                attempted: 2
+            })
+        );
         assert_eq!(pending.remaining(), 1);
         assert_eq!(conn.response_body_length().unwrap().remaining(), 3);
         conn.send_body(token, b"ab", &mut out).unwrap();
@@ -806,7 +815,7 @@ mod tests {
         conn.send_body(token, b"ab", &mut out).unwrap();
         assert_eq!(
             conn.end_body_with_trailers(token, &[], &mut out),
-            Err(UsageError::BodyLengthMismatch)
+            Err(UsageError::BodyIncomplete { remaining: 1 })
         );
         conn.send_body(token, b"c", &mut out).unwrap();
         assert_eq!(

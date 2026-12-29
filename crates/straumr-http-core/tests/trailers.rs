@@ -309,7 +309,7 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
             let before = out.len();
             assert_eq!(
                 conn.end_body_with_trailers(token, &[("x-ok", b"1"), (&spelled, b"v")], &mut out),
-                Err(UsageError::TrailerNotAllowed),
+                Err(UsageError::ForbiddenTrailer),
                 "{spelled}"
             );
             assert_eq!(out.len(), before, "{spelled}: bytes written on refusal");
@@ -333,7 +333,7 @@ fn test_client_trailers_forbidden_fields_are_refused() {
         let before = out.len();
         assert_eq!(
             conn.end_body_with_trailers(token, &[(name, b"v")], &mut out),
-            Err(UsageError::TrailerNotAllowed),
+            Err(UsageError::ForbiddenTrailer),
             "{name}"
         );
         assert_eq!(out.len(), before);
@@ -428,7 +428,7 @@ fn test_server_trailers_dropped_for_http10_but_validated() {
     conn.send_body(token, b"data", &mut out).unwrap();
     assert_eq!(
         conn.end_body_with_trailers(token, &[("set-cookie", b"a=1")], &mut out),
-        Err(UsageError::TrailerNotAllowed)
+        Err(UsageError::ForbiddenTrailer)
     );
     conn.end_body_with_trailers(token, &[("x-sum", b"9")], &mut out)
         .unwrap();

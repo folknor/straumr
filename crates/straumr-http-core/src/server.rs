@@ -289,6 +289,18 @@ impl std::fmt::Debug for ServerConn {
     }
 }
 
+fn check_interim(version: Version, phase: ResponsePhase) -> Result<(), UsageError> {
+    if version != Version::Http11 {
+        Err(UsageError::InterimNotAllowed(crate::InterimRefusal::Http10))
+    } else if phase != ResponsePhase::Idle {
+        Err(UsageError::InterimNotAllowed(
+            crate::InterimRefusal::FinalStarted,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl ServerConn {
     /// Whether a streamed response declared with
     /// [`Response::content_length`] has had every byte of its body sent, so
@@ -959,9 +971,7 @@ impl ServerConn {
                 crate::InvalidState::InterimNeedsRequest,
             ));
         };
-        if exchange.info.version != Version::Http11 || self.resp != ResponsePhase::Idle {
-            return Err(UsageError::InterimNotAllowed);
-        }
+        check_interim(exchange.info.version, self.resp)?;
         write_status_line(out, status.as_status());
         out.extend_from_slice(interim.fields());
         out.extend_from_slice(b"\r\n");
@@ -1548,15 +1558,29 @@ impl ServerConn {
                 crate::InvalidState::ContinueNeedsBody,
             ));
         };
+        check_interim(exchange.info.version, self.resp)?;
         let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
-            return Err(UsageError::InterimNotAllowed);
+            return Err(UsageError::InterimNotAllowed(
+                crate::InterimRefusal::BodyFinished,
+            ));
         };
-        if decoder.is_read()
-            || *interim != ContinueState::Available
-            || self.resp != ResponsePhase::Idle
-            || exchange.info.version != Version::Http11
-        {
-            return Err(UsageError::InterimNotAllowed);
+        if decoder.is_read() {
+            return Err(UsageError::InterimNotAllowed(
+                crate::InterimRefusal::BodyFinished,
+            ));
+        }
+        match interim {
+            ContinueState::Available => {}
+            ContinueState::Sent => {
+                return Err(UsageError::InterimNotAllowed(
+                    crate::InterimRefusal::AlreadyContinued,
+                ));
+            }
+            ContinueState::BodyStarted => {
+                return Err(UsageError::InterimNotAllowed(
+                    crate::InterimRefusal::BodyStarted,
+                ));
+            }
         }
         *interim = ContinueState::Sent;
         write_status_line(out, crate::status::CONTINUE);
@@ -1569,7 +1593,7 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::BodyLengthMismatch`] past the declared
+    /// [`UsageError::BodyOverrun`] past the declared
     /// [`Response::content_length`], or [`UsageError::InvalidState`] when
     /// `token` does not identify the active stream.
     ///
@@ -1601,7 +1625,7 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::BodyLengthMismatch`] when fewer bytes than the declared
+    /// [`UsageError::BodyIncomplete`] when fewer bytes than the declared
     /// length were sent, or [`UsageError::InvalidState`] when `token` does
     /// not identify the active stream. A failed end leaves it active.
     ///
@@ -1617,7 +1641,7 @@ impl ServerConn {
     /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).content_length(3), &mut out).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"ab", &mut out).unwrap();
-    /// assert_eq!(conn.end_body(token, &mut out), Err(UsageError::BodyLengthMismatch));
+    /// assert_eq!(conn.end_body(token, &mut out), Err(UsageError::BodyIncomplete{remaining:1}));
     /// ```
     pub fn end_body<O: Output + ?Sized>(
         &mut self,
@@ -1645,7 +1669,7 @@ impl ServerConn {
     /// `host`, `authorization`, `set-cookie`, `content-type`, `date`, and
     /// others of those kinds) or for a body declared with
     /// [`Response::content_length`]; the field errors of
-    /// [`Response::header`]; [`UsageError::BodyLengthMismatch`] and
+    /// [`Response::header`]; [`UsageError::BodyIncomplete`] and
     /// [`UsageError::InvalidState`] as for [`end_body`](Self::end_body).
     ///
     /// # Examples

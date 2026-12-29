@@ -38,17 +38,17 @@ impl UpgradeOffer {
     /// them matches a protocol in the request offer.
     /// Names compare ASCII case-insensitively; a bare name matches a versioned
     /// one either way (`websocket` and `websocket/13`).
-    fn switches_to_offered(&self, response: ResponseHead<'_>) -> bool {
+    fn switches_to_offered(&self, response: ResponseHead<'_>) -> Result<(), crate::UpgradeRefusal> {
         if !response
             .header_list("connection")
             .any(|option| option.eq_ignore_ascii_case(b"upgrade"))
         {
-            return false;
+            return Err(crate::UpgradeRefusal::MissingConnection);
         }
         let mut named = false;
         for chosen in response.header_list("upgrade") {
             let Ok(chosen) = Protocol::parse(chosen) else {
-                return false;
+                return Err(crate::UpgradeRefusal::InvalidSelection);
             };
             named = true;
             let offered = self
@@ -57,10 +57,14 @@ impl UpgradeOffer {
                 .filter_map(|o| Protocol::parse(o).ok())
                 .any(|offer| chosen.answers(offer, Selection::Receive));
             if !offered {
-                return false;
+                return Err(crate::UpgradeRefusal::NotOffered);
             }
         }
-        named
+        if named {
+            Ok(())
+        } else {
+            Err(crate::UpgradeRefusal::MissingSelection)
+        }
     }
 }
 
@@ -1109,7 +1113,7 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::BodyLengthMismatch`] past the declared length;
+    /// [`UsageError::BodyOverrun`] past the declared length;
     /// [`UsageError::InvalidState`] when the token is stale or foreign,
     /// or when the server answered an `expect_continue` request with a final
     /// status (the body must not be sent then).
@@ -1147,7 +1151,7 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::BodyLengthMismatch`] when fewer bytes than declared were
+    /// [`UsageError::BodyIncomplete`] when fewer bytes than declared were
     /// sent; [`UsageError::InvalidState`] when the token is stale or
     /// foreign, or when the server answered an `expect_continue` request
     /// with a final status (the body must not be sent then).
@@ -1324,10 +1328,15 @@ impl ClientConn {
                 // RFC 9110 section 7.8 requires every selected protocol to
                 // have been offered. A handoff retires the HTTP upload.
                 let head = ResponseHead::new(self.buf.from(start), &self.scanner.fields, &info);
-                if kind == HandOff::Upgrade
-                    && (!current.upload.wire_complete() || !current.offer.switches_to_offered(head))
-                {
-                    return Err(self.fail(PeerError::UnexpectedUpgrade));
+                if kind == HandOff::Upgrade {
+                    let switch = if current.upload.wire_complete() {
+                        current.offer.switches_to_offered(head)
+                    } else {
+                        Err(crate::UpgradeRefusal::UploadIncomplete)
+                    };
+                    if let Err(reason) = switch {
+                        return Err(self.fail(PeerError::UnexpectedUpgrade(reason)));
+                    }
                 }
                 self.state = State::Upgraded(info);
             } else if let disposition @ (crate::status::Disposition::Continue

@@ -421,7 +421,13 @@ fn a_body_declared_empty_is_checked_and_its_filters_are_finished() {
         let extra = Reply::reader(ok(), Some(0), &b"x"[..]);
         let error = get(extra).unwrap_err();
         let cause = error.get_ref().and_then(|e| e.downcast_ref());
-        assert_eq!(cause, Some(&UsageError::BodyLengthMismatch));
+        assert_eq!(
+            cause,
+            Some(&UsageError::BodyOverrun {
+                remaining: 0,
+                attempted: 1
+            })
+        );
     }
 }
 

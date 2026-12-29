@@ -738,11 +738,14 @@ fn upload_tokens_are_distinct_across_connections_and_resets() {
     }
     assert_eq!(
         conn.send_body(current, b"xxx", &mut out),
-        Err(UsageError::BodyLengthMismatch)
+        Err(UsageError::BodyOverrun {
+            remaining: 2,
+            attempted: 3
+        })
     );
     assert_eq!(
         conn.end_body(current, &mut out),
-        Err(UsageError::BodyLengthMismatch)
+        Err(UsageError::BodyIncomplete { remaining: 2 })
     );
     assert!(conn.is_waiting_for_continue());
     assert!(out.is_empty());

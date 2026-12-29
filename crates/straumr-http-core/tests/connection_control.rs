@@ -724,7 +724,10 @@ fn a_205_is_declared_empty_or_refused() {
                 assert!(streams, "{request} {body:?}");
                 assert_eq!(
                     conn.send_body(token, b"x", &mut out),
-                    Err(UsageError::BodyLengthMismatch)
+                    Err(UsageError::BodyOverrun {
+                        remaining: 0,
+                        attempted: 1
+                    })
                 );
                 conn.end_body(token, &mut out).unwrap();
             } else {

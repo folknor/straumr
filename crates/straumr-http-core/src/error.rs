@@ -134,7 +134,7 @@ pub enum PeerError {
     /// A `101 Switching Protocols` before the request is complete, without
     /// the Upgrade connection option, or without a valid selection from
     /// the request's offered protocols.
-    UnexpectedUpgrade,
+    UnexpectedUpgrade(UpgradeRefusal),
 }
 
 impl PeerError {
@@ -171,7 +171,7 @@ impl PeerError {
             | Self::InvalidChunkTerminator
             | Self::UnexpectedEof
             | Self::UnexpectedData
-            | Self::UnexpectedUpgrade => crate::RefusalStatus::BAD_REQUEST,
+            | Self::UnexpectedUpgrade(_) => crate::RefusalStatus::BAD_REQUEST,
         }
     }
     /// Which limit was reached, if that is what this is.
@@ -216,7 +216,13 @@ impl PeerError {
             Self::InvalidChunkTerminator => "chunk data not followed by CRLF",
             Self::UnexpectedEof => "connection closed in the middle of a message",
             Self::UnexpectedData => "data received when no message was expected",
-            Self::UnexpectedUpgrade => "unexpected or invalid HTTP protocol switch",
+            Self::UnexpectedUpgrade(reason) => match reason {
+                UpgradeRefusal::UploadIncomplete => "protocol switch before the upload finished",
+                UpgradeRefusal::MissingConnection => "protocol switch without Connection upgrade",
+                UpgradeRefusal::MissingSelection => "protocol switch without a selected protocol",
+                UpgradeRefusal::InvalidSelection => "invalid selected upgrade protocol",
+                UpgradeRefusal::NotOffered => "the selected upgrade protocol was never offered",
+            },
         }
     }
 }
@@ -265,6 +271,25 @@ impl From<ParseError> for std::io::Error {
     }
 }
 
+/// Why an interim response cannot go out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InterimRefusal {
+    Http10,
+    FinalStarted,
+    AlreadyContinued,
+    BodyStarted,
+    BodyFinished,
+}
+/// Why a peer's 101 cannot hand off the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UpgradeRefusal {
+    UploadIncomplete,
+    MissingConnection,
+    MissingSelection,
+    InvalidSelection,
+    NotOffered,
+}
+
 /// A rejected local operation or invalid outgoing message.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -276,12 +301,13 @@ pub enum UsageError {
     InvalidHeaderValue,
     MissingHost,
     InvalidHost,
+    DuplicateHost,
     UnexpectedData,
     HeadersTooLarge,
     /// An outgoing message tried to set a header the connection owns
     /// (`content-length`, `transfer-encoding`, `connection`, `upgrade`,
     /// `trailer`, `keep-alive`, `proxy-connection`, and `te` on a response);
-    /// use the builder methods instead. In a request that is made for an
+    /// the connection writes those it needs. In a request that is made for an
     /// application in the same process, only the first two.
     ReservedHeader,
     /// A TRACE request would expose credentials in the response.
@@ -292,7 +318,13 @@ pub enum UsageError {
     BodyNotAllowed,
     /// A streamed body's length differs from the `content_length` declared
     /// for it.
-    BodyLengthMismatch,
+    BodyOverrun {
+        remaining: u64,
+        attempted: usize,
+    },
+    BodyIncomplete {
+        remaining: u64,
+    },
     /// A 101 selects a protocol absent from the request's Upgrade field.
     UpgradeNotOffered,
     /// An outgoing Upgrade field names `h2c`, deprecated by RFC 9113 section 3.1.
@@ -301,12 +333,13 @@ pub enum UsageError {
     /// HTTP/1.0 request (RFC 9110 section 15.2 forbids it), after the final
     /// response started, or a `100 Continue` after the body began or twice.
     /// Skip the interim response.
-    InterimNotAllowed,
+    InterimNotAllowed(InterimRefusal),
     /// An outgoing trailer field that RFC 9110 section 6.5.1 keeps out of
     /// trailers (framing, routing, authentication, request modifiers,
     /// response control, content handling), or trailers on a body that is
     /// not chunked. Send the field in the header section instead.
     TrailerNotAllowed,
+    ForbiddenTrailer,
     /// The operation cannot be performed in the current state.
     InvalidState(InvalidState),
     /// The copied parts of a request head are inconsistent.
@@ -421,21 +454,33 @@ impl fmt::Display for UsageError {
             Self::InvalidHeaderValue => "invalid field value or surrounding whitespace",
             Self::InvalidHeaderName => "invalid field name",
             Self::MissingHost => "request needs a Host field",
-            Self::InvalidHost => "duplicate or malformed Host field",
+            Self::DuplicateHost => "duplicate Host field",
+            Self::InvalidHost => "malformed Host field",
             Self::HeadersTooLarge => "outgoing header offsets exceed the representable range",
-            Self::ReservedHeader => {
-                "header is managed by the connection; use the builder method instead"
-            }
+            Self::ReservedHeader => "the connection owns this header",
             Self::TraceCredential => "a TRACE request cannot carry credentials",
             Self::BodyNotAllowed => "this status code or method cannot carry a body",
-            Self::BodyLengthMismatch => "streamed body length differs from the declared length",
-            Self::InterimNotAllowed => {
-                "interim response not allowed now (HTTP/1.0 peer, after the final response, \
-                 or 100 Continue after the body began)"
+            Self::BodyOverrun {
+                remaining,
+                attempted,
+            } => {
+                return write!(
+                    f,
+                    "tried to write {attempted} body bytes with {remaining} remaining"
+                );
             }
-            Self::TrailerNotAllowed => {
-                "field not allowed in trailers, or trailers on a body that is not chunked"
+            Self::BodyIncomplete { remaining } => {
+                return write!(f, "body ended with {remaining} bytes still owed");
             }
+            Self::InterimNotAllowed(reason) => match reason {
+                InterimRefusal::Http10 => "HTTP/1.0 cannot receive interim responses",
+                InterimRefusal::FinalStarted => "the final response has already started",
+                InterimRefusal::AlreadyContinued => "100 Continue has already been sent",
+                InterimRefusal::BodyStarted => "100 Continue after the request body started",
+                InterimRefusal::BodyFinished => "100 Continue after the request body ended",
+            },
+            Self::TrailerNotAllowed => "trailers require chunked framing",
+            Self::ForbiddenTrailer => "this field is forbidden in trailers",
             Self::UpgradeNotOffered => "a 101 names a protocol the request did not offer",
             Self::DeprecatedProtocol => "the h2c upgrade is deprecated",
             Self::InvalidHead(rule) => return write!(f, "invalid request head: {rule}"),
@@ -528,7 +573,7 @@ mod tests {
         crate::Limits::new().over_chunk_extensions(),
         PeerError::UnexpectedEof,
         PeerError::UnexpectedData,
-        PeerError::UnexpectedUpgrade,
+        PeerError::UnexpectedUpgrade(super::UpgradeRefusal::NotOffered),
     ];
     const USAGE: &[UsageError] = &[
         UsageError::InvalidTarget,
@@ -542,10 +587,14 @@ mod tests {
         UsageError::ReservedHeader,
         UsageError::TraceCredential,
         UsageError::BodyNotAllowed,
-        UsageError::BodyLengthMismatch,
+        UsageError::BodyOverrun {
+            remaining: 0,
+            attempted: 1,
+        },
+        UsageError::BodyIncomplete { remaining: 1 },
         UsageError::UpgradeNotOffered,
         UsageError::DeprecatedProtocol,
-        UsageError::InterimNotAllowed,
+        UsageError::InterimNotAllowed(super::InterimRefusal::Http10),
         UsageError::TrailerNotAllowed,
         UsageError::InvalidState(InvalidState::NoRequest),
         UsageError::InvalidState(InvalidState::InterimNeedsRequest),

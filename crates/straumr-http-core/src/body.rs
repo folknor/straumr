@@ -468,12 +468,15 @@ impl BodyLength {
     ///
     /// # Errors
     ///
-    /// Returns [`UsageError::BodyLengthMismatch`] if the block exceeds the bytes left.
+    /// Returns [`UsageError::BodyOverrun`] if the block exceeds the bytes left.
     pub fn consume(&mut self, bytes: usize) -> Result<(), UsageError> {
         self.0 = self
             .0
             .checked_sub(bytes as u64)
-            .ok_or(UsageError::BodyLengthMismatch)?;
+            .ok_or(UsageError::BodyOverrun {
+                remaining: self.0,
+                attempted: bytes,
+            })?;
         Ok(())
     }
 
@@ -481,12 +484,12 @@ impl BodyLength {
     ///
     /// # Errors
     ///
-    /// Returns [`UsageError::BodyLengthMismatch`] if bytes are still owed.
+    /// Returns [`UsageError::BodyIncomplete`] if bytes are still owed.
     pub fn finish(self) -> Result<(), UsageError> {
         if self.0 == 0 {
             Ok(())
         } else {
-            Err(UsageError::BodyLengthMismatch)
+            Err(UsageError::BodyIncomplete { remaining: self.0 })
         }
     }
 }
@@ -718,12 +721,15 @@ mod tests {
         let mut e = Encoder::Length(BodyLength::new(3));
         assert_eq!(
             e.write(b"abcd", &mut out),
-            Err(UsageError::BodyLengthMismatch)
+            Err(UsageError::BodyOverrun {
+                remaining: 3,
+                attempted: 4
+            })
         );
         e.write(b"ab", &mut out).unwrap();
         assert_eq!(
             e.finish_with_trailers(&[], &mut out),
-            Err(UsageError::BodyLengthMismatch)
+            Err(UsageError::BodyIncomplete { remaining: 1 })
         );
         e.write(b"c", &mut out).unwrap();
         assert_eq!(e.finish_with_trailers(&[], &mut out), Ok(()));

@@ -45,16 +45,6 @@ Use one structured field failure with section, insertion or input index and caus
 
 `fields::ReservedHeader` already describes why a request field is reserved. `check_field` takes a bool and returns the unit `UsageError::ReservedHeader`. Retain the role and field position in the failure. The two builders already track the first rejected position separately, in `Request` and `Response::Fault`. A caller receiving just the send error loses it. Likewise avoid mapping any future `PeerError` to InvalidHeaderValue by wildcard in `check_field`. Give field validation its own small exhaustive error set.
 
-## MSG-040 - Local refusals and refused upgrades do not say which rule they broke
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`error.rs::UsageError` combines duplicate and malformed Host, a forbidden trailer name and an incompatible encoder, and multiple causes of InterimNotAllowed. The latter's Display lists HTTP/1.0, a final response and a started body, but `send_continue` also refuses a second continue before any body arrives. ReservedHeader recommends a builder method even for managed names without a corresponding setter. Use reason enums like the existing InvalidState and InvalidHead, with exhaustive formatting and one assertion per refusal path. Explain ownership of the managed field without promising a setter. These are local errors. The core's no-report rule should remain in place.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`PeerError::UnexpectedUpgrade` covers incomplete upload, absent Connection option, no selection, invalid selection and unoffered protocol. `UsageError::InterimNotAllowed` merges wrong version, final already started, already continued and body started or finished. Use nested reason enums without retaining field values. `BodyLengthMismatch` loses whether a write exceeded the remainder or finish came early. `BodyLength::consume/finish` know the remainder and attempted size.
-
 ## MSG-044 - What a message means depends on modules of one protocol
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*

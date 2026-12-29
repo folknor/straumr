@@ -122,7 +122,10 @@ type ReadAll = fn(Reply) -> io::Result<Vec<u8>>;
 const READS: [ReadAll; 2] = [read, write];
 fn mismatched(error: &io::Error) -> bool {
     let cause = error.get_ref().and_then(|e| e.downcast_ref::<UsageError>());
-    cause == Some(&UsageError::BodyLengthMismatch)
+    matches!(
+        cause,
+        Some(UsageError::BodyOverrun { .. } | UsageError::BodyIncomplete { .. })
+    )
 }
 
 #[test]

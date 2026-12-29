@@ -88,7 +88,9 @@ pub use client::{ClientConn, ClientEvent, ClientLeniency, ContinueState};
 pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;
-pub use error::{InvalidHead, InvalidState, ParseError, PeerError, UsageError};
+pub use error::{
+    InterimRefusal, InvalidHead, InvalidState, ParseError, PeerError, UpgradeRefusal, UsageError,
+};
 pub use grammar::{Authority, OriginForm};
 mod scheme;
 pub use forward::HopByHop;

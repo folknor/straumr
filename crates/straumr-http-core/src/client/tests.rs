@@ -30,7 +30,10 @@ fn test_terminal_phases_retire_upload_tokens() {
                 assert!(conn.is_upgraded());
                 assert_eq!(conn.outstanding(), 0);
             } else {
-                assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedUpgrade);
+                assert_eq!(
+                    conn.poll().unwrap_err(),
+                    PeerError::UnexpectedUpgrade(crate::UpgradeRefusal::UploadIncomplete)
+                );
                 assert!(!conn.is_upgraded());
             }
         } else {
@@ -214,7 +217,10 @@ fn test_unrequested_upgrade_and_unsolicited_data_are_errors() {
     conn.send_request(&get(), &mut Vec::new()).unwrap();
     let _taken =
         conn.feed(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedUpgrade);
+    assert_eq!(
+        conn.poll().unwrap_err(),
+        PeerError::UnexpectedUpgrade(crate::UpgradeRefusal::NotOffered)
+    );
 
     let mut conn = ClientConn::new();
     let _taken = conn.feed(b"HTTP/1.1 200 OK\r\n\r\n");
@@ -242,7 +248,14 @@ fn switching_protocols_requires_a_complete_message_and_connection_option() {
         if switches {
             assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
         } else {
-            assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedUpgrade);
+            assert_eq!(
+                conn.poll().unwrap_err(),
+                PeerError::UnexpectedUpgrade(if sent < 2 {
+                    crate::UpgradeRefusal::UploadIncomplete
+                } else {
+                    crate::UpgradeRefusal::MissingConnection
+                })
+            );
         }
         assert_eq!(conn.is_upgraded(), switches);
     }
@@ -269,7 +282,7 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
                 matches!(conn.poll(), Ok(ClientEvent::Upgraded))
             }
             Err(e) => {
-                assert_eq!(e, PeerError::UnexpectedUpgrade);
+                assert!(matches!(e, PeerError::UnexpectedUpgrade(_)));
                 false
             }
             other => panic!("unexpected {other:?}"),

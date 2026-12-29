@@ -785,7 +785,10 @@ const ROWS: &[Row] = &[
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
             );
             ensure(
-                ev.last() == Some(&Ev::Err(PeerError::UnexpectedUpgrade)),
+                ev.last()
+                    == Some(&Ev::Err(PeerError::UnexpectedUpgrade(
+                        straumr_http_core::UpgradeRefusal::NotOffered,
+                    ))),
                 "unrequested 101 accepted",
             )
         },
@@ -832,8 +835,14 @@ const ROWS: &[Row] = &[
             );
             let cont = conn.send_continue(&mut out);
             ensure(
-                hints == Err(UsageError::InterimNotAllowed)
-                    && cont == Err(UsageError::InterimNotAllowed)
+                hints
+                    == Err(UsageError::InterimNotAllowed(
+                        straumr_http_core::InterimRefusal::Http10,
+                    ))
+                    && cont
+                        == Err(UsageError::InterimNotAllowed(
+                            straumr_http_core::InterimRefusal::Http10,
+                        ))
                     && out.is_empty(),
                 "1xx written to an HTTP/1.0 client",
             )
@@ -868,8 +877,9 @@ const ROWS: &[Row] = &[
             );
             let events = client(&get(), &out);
             ensure(
-                late == Err(UsageError::InterimNotAllowed)
-                    && matches!(events.first(), Some(Ev::Status { status: 204, .. })),
+                late == Err(UsageError::InterimNotAllowed(
+                    straumr_http_core::InterimRefusal::FinalStarted,
+                )) && matches!(events.first(), Some(Ev::Status { status: 204, .. })),
                 "interim after the final response, or not skipped",
             )
         },
@@ -943,7 +953,7 @@ const ROWS: &[Row] = &[
             .iter()
             .all(|n| {
                 conn.end_body_with_trailers(token, &[(n, b"v")], &mut out)
-                    == Err(UsageError::TrailerNotAllowed)
+                    == Err(UsageError::ForbiddenTrailer)
             });
             ensure(refused, "a forbidden trailer field was sent")
         },

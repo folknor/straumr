@@ -74,7 +74,7 @@ fn test_early_streamed_response_asks_for_no_input() {
         // A refused end leaves the response unfinished.
         assert_eq!(
             conn.end_body(token, &mut out),
-            Err(UsageError::BodyLengthMismatch)
+            Err(UsageError::BodyIncomplete { remaining: 1 })
         );
         assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
         conn.send_body(token, b"o", &mut out).unwrap();

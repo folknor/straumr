@@ -68,7 +68,9 @@ fn test_send_continue_then_body_then_final_response() {
     // Only once per request.
     assert_eq!(
         conn.send_continue(&mut out),
-        Err(UsageError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed(
+            straumr_http_core::InterimRefusal::AlreadyContinued
+        ))
     );
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
     let _feed_result = conn.feed(b"abc");
@@ -98,7 +100,9 @@ fn test_send_continue_refused_out_of_place() {
     first_request(&mut conn).unwrap();
     assert_eq!(
         conn.send_continue(&mut out),
-        Err(UsageError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed(
+            straumr_http_core::InterimRefusal::Http10
+        ))
     );
     // After the final response has started.
     let mut conn = ServerConn::new();
@@ -112,7 +116,9 @@ fn test_send_continue_refused_out_of_place() {
     out.clear();
     assert_eq!(
         conn.send_continue(&mut out),
-        Err(UsageError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed(
+            straumr_http_core::InterimRefusal::FinalStarted
+        ))
     );
     assert!(out.is_empty());
 }

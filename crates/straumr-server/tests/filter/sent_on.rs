@@ -19,7 +19,11 @@ fn writer(len: Option<u64>, told: mpsc::Sender<io::Error>) -> Reply {
     })
 }
 fn failing(reply: Reply) -> Reply {
-    let push = |_: &[u8], _: &mut Vec<u8>| Err(io::Error::other(UsageError::BodyLengthMismatch));
+    let push = |_: &[u8], _: &mut Vec<u8>| {
+        Err(io::Error::other(UsageError::BodyIncomplete {
+            remaining: 1,
+        }))
+    };
     reply.filter_body(filter(push, done, unknown).0)
 }
 fn taken(reply: Reply) -> impl AsyncRead + Unpin + Send + 'static {

@@ -619,7 +619,7 @@ mod tests {
                 .header("host", "a")
                 .header("Host", "b")
                 .error(),
-            Some(UsageError::InvalidHost)
+            Some(UsageError::DuplicateHost)
         );
         assert_eq!(
             Request::get("/").header("host", "a b").error(),

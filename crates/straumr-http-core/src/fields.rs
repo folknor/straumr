@@ -291,7 +291,7 @@ pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), UsageErro
 /// A forbidden name takes precedence over a malformed value.
 pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), UsageError> {
     if is_trailer_forbidden(name.as_bytes()) {
-        return Err(UsageError::TrailerNotAllowed);
+        return Err(UsageError::ForbiddenTrailer);
     }
     validate_field(name, value)
 }
@@ -318,7 +318,7 @@ fn trailer_errors_follow_field_order_then_name_before_value() {
     let other = ("bad name", b"".as_slice());
     assert_eq!(
         check_trailers(&[bad, other]),
-        Err(UsageError::TrailerNotAllowed)
+        Err(UsageError::ForbiddenTrailer)
     );
     assert_eq!(
         check_trailers(&[other, bad]),
@@ -370,7 +370,10 @@ pub(crate) fn check_request_field(
     has_host: bool,
 ) -> Result<bool, UsageError> {
     let host = name.eq_ignore_ascii_case("host");
-    if host && (has_host || !crate::grammar::is_host_value(value)) {
+    if host && has_host {
+        return Err(UsageError::DuplicateHost);
+    }
+    if host && !crate::grammar::is_host_value(value) {
         return Err(UsageError::InvalidHost);
     }
     check_field(name, value, is_h1_managed_field(name.as_bytes()))?;

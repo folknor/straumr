@@ -193,7 +193,13 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
     ] {
         let shown = String::from_utf8_lossy(answer);
         let events = drive_client(&upgrade_request(), &[answer], Limits::new());
-        assert_eq!(events, [Ev::Err(PeerError::UnexpectedUpgrade)], "{shown}");
+        assert_eq!(
+            events,
+            [Ev::Err(PeerError::UnexpectedUpgrade(
+                straumr_http_core::UpgradeRefusal::MissingSelection
+            ))],
+            "{shown}"
+        );
 
         let mut conn = ClientConn::new();
         conn.send_request(&upgrade_request(), &mut Vec::new())
@@ -201,7 +207,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
         let _feed_result = conn.feed(answer);
         assert_eq!(
             conn.poll().unwrap_err(),
-            PeerError::UnexpectedUpgrade,
+            PeerError::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::MissingSelection),
             "{shown}"
         );
         assert!(!conn.is_upgraded(), "{shown}");

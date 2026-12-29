@@ -347,7 +347,7 @@ const ALL_ERRORS: &[PeerError] = &[
     PeerError::InvalidChunkTerminator,
     PeerError::UnexpectedEof,
     PeerError::UnexpectedData,
-    PeerError::UnexpectedUpgrade,
+    PeerError::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::NotOffered),
     straumr_http_core::BodyLimit(1).exceeded(),
 ];
 

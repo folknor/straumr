@@ -223,7 +223,7 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
             io::Error::new(io::ErrorKind::ConnectionReset, ResetCause::Peer(code))
         },
         crate::time::expired,
-        || io::Error::other(crate::UsageError::BodyLengthMismatch),
+        || io::Error::other(crate::UsageError::BodyIncomplete { remaining: 1 }),
         || BodyError::TooLarge.into(),
         || Cancelled::Forced.into(),
         || io::Error::from_raw_os_error(2),
@@ -332,7 +332,7 @@ fn what_is_copied_is_the_payload_on_both_sides() {
     check(Silent);
     check(crate::web::NoWorker::Full);
     check(crate::web::Refusal::from(crate::web::NoWorker::Full));
-    check(crate::UsageError::BodyLengthMismatch);
+    check(crate::UsageError::BodyIncomplete { remaining: 1 });
     #[cfg(feature = "tls")]
     check(straumr_tls::tls::Error::BadRecordMac);
 }

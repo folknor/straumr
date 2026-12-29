@@ -172,7 +172,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
         use std::error::Error as _;
         use straumr_http_core::PeerError;
         let expected = if valid_http {
-            PeerError::UnexpectedUpgrade
+            PeerError::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::NotOffered)
         } else if extra.starts_with("Transfer-Encoding") {
             PeerError::InvalidTransferEncoding
         } else if extra.starts_with("Sec-WebSocket-Accept ") {

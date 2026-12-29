@@ -292,7 +292,7 @@ fn test_client_conn_and_stateless_parser_agree_on_every_mutation() {
     for input in single_mutations(SEEDS, INTERESTING) {
         let same = match (ours(&input), client(&input)) {
             (Ours::Head(a), Ours::Head(b)) => a == b,
-            (Ours::Head(a), Ours::Refused(PeerError::UnexpectedUpgrade)) => a.status == 101,
+            (Ours::Head(a), Ours::Refused(PeerError::UnexpectedUpgrade(_))) => a.status == 101,
             (Ours::Refused(a), Ours::Refused(b)) => a == b,
             (Ours::Incomplete, Ours::Incomplete) => true,
             _ => false,
