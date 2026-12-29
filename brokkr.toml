@@ -57,8 +57,8 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
-    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
     "straumr-http-core/client",
@@ -118,8 +118,8 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
-    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
     "straumr-http-core/client",
@@ -701,10 +701,10 @@ packages = [
     "straumr-ws",
 ]
 features = [
-    "blocking", "client", "compression", "dial", "extract", "files", "form", "futures-io",
+    "blocking", "client", "compression", "connector", "dial", "extract", "files", "form", "futures-io",
     "high-level-client", "http-connector", "json", "legacy-digests", "log",
-    "multipart", "native-roots", "observer", "pac", "public-suffix", "socket", "stub",
-    "system-trust", "tcp", "tls", "tokio", "ureq", "web", "webpki-roots",
+    "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
+    "system-trust", "tcp", "threads", "tls", "tokio", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
@@ -766,8 +766,8 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
-    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
     "straumr-http-core/client",
@@ -834,8 +834,8 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
-    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
     "straumr-http-core/client",

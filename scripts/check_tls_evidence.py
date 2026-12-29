@@ -29,7 +29,7 @@ TEST = re.compile(r"""^[ ]*\#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*
                       (?:async\s+)?fn\s+(\w+)""", re.M | re.X)
 CODE = re.compile(r"`([^`]+)`")
 
-LIMITS = ("src/x509/limits.rs", "src/tls/limits.rs")
+LIMITS = ("src/x509/limits.rs", "src/tls/limits.rs", "src/tls/pki/limits.rs")
 CONSTANT = re.compile(r"\bconst (\w+): ([^=;]+?)\s*=\s*([^;]+);")
 FIELD = re.compile(r"^    (\w+): ([^,]+),$", re.M)
 TRUST = "docs/tls-trust.md"
@@ -63,8 +63,8 @@ WORDING = [
     ("expansions", TRUST, "**{n}** candidate expansions"),
     ("closures", TRUST, "**{n}** complete path closures"),
     ("comparisons", TRUST, "**{n}** name-constraint comparisons"),
-    ("extensions", TRUST, "At most **{n}** extensions in one list"),
-    ("policy_entries", TRUST, "At most **{n}** entries in one `certificatePolicies` or `policyMappings`"),
+    ("EXTENSIONS", TRUST, "At most **{n}** extensions in one list"),
+    ("POLICY_ENTRIES", TRUST, "At most **{n}** entries in one `certificatePolicies` or `policyMappings`"),
     ("SCTS", TRUST, "At most **{n}** SCTs in one list"),
     ("rdn_attributes", TRUST, "more than **{n}** attributes"),
     ("OCSP_MAX_AGE", TRUST, "counts for {hours} hours from its `thisUpdate`"),
