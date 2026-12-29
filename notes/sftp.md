@@ -27,14 +27,6 @@ place is said in the hygiene accounts.
 
 # Protocol and session
 
-## SFT-011 - Units of owners, times, limits and space are plain numbers
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `Owner`, `Times`, `Limits`, `StatVfs`
-
-Representation and proposed invariant: Distinguish user and group IDs, epoch seconds and byte lengths. Named access and modification fields should survive conversion to checkpoint evidence. Decode optional peer ceilings to nonzero values with packet, payload and handle-count units. Separate block counts, fragment bytes and file counts in StatVfs. Keep saturating available-byte multiplication in that owner.
-
 # Transfers
 
 ## SFT-017 - What a refusal names depends on the way through the client

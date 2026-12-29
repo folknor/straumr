@@ -19,15 +19,15 @@ impl AttrPatch {
             out.u64(size)?;
         }
         if let Some(Owner { uid, gid }) = self.owner {
-            out.u32(uid)?;
-            out.u32(gid)?;
+            out.u32(uid.get())?;
+            out.u32(gid.get())?;
         }
         if let Some(mode) = self.permissions {
             out.u32(mode.bits())?;
         }
         if let Some(Times { accessed, modified }) = self.times {
-            out.u32(accessed)?;
-            out.u32(modified)?;
+            out.u32(accessed.get())?;
+            out.u32(modified.get())?;
         }
         if self.extended.iter().len() != 0 {
             out.length(self.extended.iter().len())?;
@@ -51,8 +51,8 @@ impl Attrs {
         }
         if flags & ATTR_UIDGID != 0 {
             attrs.owner = Some(Owner {
-                uid: r.u32()?,
-                gid: r.u32()?,
+                uid: r.u32()?.into(),
+                gid: r.u32()?.into(),
             });
         }
         if flags & ATTR_PERMISSIONS != 0 {
@@ -65,8 +65,8 @@ impl Attrs {
         }
         if flags & ATTR_ACMODTIME != 0 {
             attrs.times = Some(Times {
-                accessed: r.u32()?,
-                modified: r.u32()?,
+                accessed: r.u32()?.into(),
+                modified: r.u32()?.into(),
             });
         }
         if flags & ATTR_EXTENDED != 0 {
@@ -87,12 +87,12 @@ impl Limits {
     /// Parse the payload of the reply to [`Request::Limits`].
     pub fn decode(payload: &[u8]) -> Result<Self> {
         let mut r = Reader(payload);
-        let mut next = || r.u64().map(|value| (value != 0).then_some(value));
+        let mut next = || r.u64().map(std::num::NonZeroU64::new);
         let limits = Self {
-            packet: next()?,
-            read: next()?,
-            write: next()?,
-            handles: next()?,
+            packet: next()?.map(Into::into),
+            read: next()?.map(Into::into),
+            write: next()?.map(Into::into),
+            handles: next()?.map(Into::into),
         };
         r.finish()?;
         Ok(limits)
@@ -104,17 +104,17 @@ impl StatVfs {
     pub fn decode(payload: &[u8]) -> Result<Self> {
         let mut r = Reader(payload);
         let vfs = Self {
-            block_size: r.u64()?,
-            fragment_size: r.u64()?,
-            blocks: r.u64()?,
-            blocks_free: r.u64()?,
-            blocks_available: r.u64()?,
-            files: r.u64()?,
-            files_free: r.u64()?,
-            files_available: r.u64()?,
+            block_size: r.u64()?.into(),
+            fragment_size: r.u64()?.into(),
+            blocks: r.u64()?.into(),
+            blocks_free: r.u64()?.into(),
+            blocks_available: r.u64()?.into(),
+            files: r.u64()?.into(),
+            files_free: r.u64()?.into(),
+            files_available: r.u64()?.into(),
             filesystem_id: r.u64()?,
             flags: r.u64()?,
-            max_name_length: r.u64()?,
+            max_name_length: r.u64()?.into(),
         };
         r.finish()?;
         Ok(vfs)

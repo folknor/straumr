@@ -108,7 +108,10 @@ impl WireAttrs {
     fn typed(&self) -> Attrs {
         Attrs {
             size: self.size,
-            owner: self.owner.map(|(uid, gid)| Owner { uid, gid }),
+            owner: self.owner.map(|(uid, gid)| Owner {
+                uid: uid.into(),
+                gid: gid.into(),
+            }),
             permissions: self.mode.map(|mode| {
                 let typed = Mode::new(mode);
                 assert_eq!(typed.bits(), mode & 0o7777);
@@ -122,9 +125,10 @@ impl WireAttrs {
                     other => FileType::Other(other),
                 }
             }),
-            times: self
-                .times
-                .map(|(accessed, modified)| Times { accessed, modified }),
+            times: self.times.map(|(accessed, modified)| Times {
+                accessed: accessed.into(),
+                modified: modified.into(),
+            }),
             extended: records(self.extended.as_deref().unwrap_or_default())
                 .iter()
                 .cloned()
@@ -822,13 +826,13 @@ proptest! {
         limits in any::<[Option<std::num::NonZeroU64>; 4]>(),
         vfs in any::<[u64; 11]>(),
     ) {
-        let limits = limits.map(|limit| limit.map(std::num::NonZeroU64::get));
+
         let [packet, read, write, handles] = limits;
         // Zero stands for a limit that is not stated.
-        let payload = limits.map(|limit| limit.unwrap_or(0).to_be_bytes()).concat();
+        let payload = limits.map(|limit| limit.map_or(0,std::num::NonZeroU64::get).to_be_bytes()).concat();
         prop_assert_eq!(
             Limits::decode(&payload).unwrap(),
-            Limits { packet, read, write, handles }
+            Limits {packet:packet.map(Into::into),read:read.map(Into::into),write:write.map(Into::into),handles:handles.map(Into::into)}
         );
         for length in 0..payload.len() {
             prop_assert!(Limits::decode(&payload[..length]).is_err());
@@ -839,17 +843,17 @@ proptest! {
         prop_assert_eq!(
             StatVfs::decode(&payload).unwrap(),
             StatVfs {
-                block_size: vfs[0],
-                fragment_size: vfs[1],
-                blocks: vfs[2],
-                blocks_free: vfs[3],
-                blocks_available: vfs[4],
-                files: vfs[5],
-                files_free: vfs[6],
-                files_available: vfs[7],
+                block_size: vfs[0].into(),
+                fragment_size: vfs[1].into(),
+                blocks: vfs[2].into(),
+                blocks_free: vfs[3].into(),
+                blocks_available: vfs[4].into(),
+                files: vfs[5].into(),
+                files_free: vfs[6].into(),
+                files_available: vfs[7].into(),
                 filesystem_id: vfs[8],
                 flags: vfs[9],
-                max_name_length: vfs[10],
+                max_name_length: vfs[10].into(),
             }
         );
         for length in 0..payload.len() {

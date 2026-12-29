@@ -169,33 +169,73 @@ impl Handle {
     }
 }
 
+macro_rules! unit {
+    ($name:ident, $raw:ty, $doc:literal) => {
+        #[doc=$doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub $raw);
+        impl From<$raw> for $name {
+            fn from(value: $raw) -> Self {
+                Self(value)
+            }
+        }
+        impl $name {
+            /// The numeric value in this unit.
+            pub fn get(self) -> $raw {
+                self.0
+            }
+        }
+    };
+}
+unit!(UserId, u32, "Remote numeric user ID.");
+unit!(GroupId, u32, "Remote numeric group ID.");
+unit!(UnixSeconds, u32, "Whole seconds since the Unix epoch.");
+unit!(ByteCount, u64, "A byte length in filesystem statistics.");
+unit!(BlockCount, u64, "A count of filesystem fragments.");
+unit!(FileCount, u64, "A count of filesystem entries.");
+unit!(
+    PacketLimit,
+    std::num::NonZeroU64,
+    "Maximum encoded packet bytes."
+);
+unit!(
+    PayloadLimit,
+    std::num::NonZeroU64,
+    "Maximum data payload bytes."
+);
+unit!(
+    HandleLimit,
+    std::num::NonZeroU64,
+    "Maximum simultaneous handles."
+);
+
 /// Numeric ownership of a remote file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     /// User ID.
-    pub uid: u32,
+    pub uid: UserId,
     /// Group ID.
-    pub gid: u32,
+    pub gid: GroupId,
 }
 
 /// SFTP v3 timestamps in seconds since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Times {
     /// Last access time.
-    pub accessed: u32,
+    pub accessed: UnixSeconds,
     /// Last modification time.
-    pub modified: u32,
+    pub modified: UnixSeconds,
 }
 
 impl Times {
     /// Last access time as a system time, if representable.
     pub fn accessed_at(self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.accessed)))
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.accessed.get())))
     }
 
     /// Last modification time as a system time, if representable.
     pub fn modified_at(self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.modified)))
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.modified.get())))
     }
 }
 
@@ -330,7 +370,7 @@ impl Attrs {
 
     /// Modification time in seconds since the Unix epoch.
     pub fn mtime(&self) -> Option<u32> {
-        self.times.map(|times| times.modified)
+        self.times.map(|times| times.modified.get())
     }
 
     /// Whether this is a directory. False if the server did not say.
@@ -352,37 +392,57 @@ impl Attrs {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
     /// The longest message it accepts.
-    pub packet: Option<u64>,
+    pub packet: Option<PacketLimit>,
     /// The longest read it answers in full.
-    pub read: Option<u64>,
+    pub read: Option<PayloadLimit>,
     /// The longest write it accepts.
-    pub write: Option<u64>,
+    pub write: Option<PayloadLimit>,
     /// How many handles may be open at once.
-    pub handles: Option<u64>,
+    pub handles: Option<HandleLimit>,
 }
 
 /// The state of a remote file system.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the fields are those of statvfs(3)")]
 pub struct StatVfs {
-    pub block_size: u64,
+    pub block_size: ByteCount,
     /// The unit of the three block counts.
-    pub fragment_size: u64,
-    pub blocks: u64,
-    pub blocks_free: u64,
+    pub fragment_size: ByteCount,
+    pub blocks: BlockCount,
+    pub blocks_free: BlockCount,
     /// Free blocks that an unprivileged user may take.
-    pub blocks_available: u64,
-    pub files: u64,
-    pub files_free: u64,
-    pub files_available: u64,
+    pub blocks_available: BlockCount,
+    pub files: FileCount,
+    pub files_free: FileCount,
+    pub files_available: FileCount,
     pub filesystem_id: u64,
     pub flags: u64,
-    pub max_name_length: u64,
+    pub max_name_length: ByteCount,
 }
 
 impl StatVfs {
     /// Bytes an unprivileged user may still write.
     pub fn available_bytes(&self) -> u64 {
-        self.blocks_available.saturating_mul(self.fragment_size)
+        self.blocks_available
+            .get()
+            .saturating_mul(self.fragment_size.get())
+    }
+}
+
+impl Default for ByteCount {
+    fn default() -> Self {
+        Self(0)
+    }
+}
+
+impl Default for BlockCount {
+    fn default() -> Self {
+        Self(0)
+    }
+}
+
+impl Default for FileCount {
+    fn default() -> Self {
+        Self(0)
     }
 }

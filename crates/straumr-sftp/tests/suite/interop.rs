@@ -25,7 +25,7 @@ fn the_server_offers_what_we_use() {
     assert!(
         sftp.limits()
             .read
-            .is_some_and(|n| n >= u64::from(quick().chunk_size.get()))
+            .is_some_and(|n| n.0.get() >= u64::from(quick().chunk_size.get()))
     );
     for extension in [
         Extension::POSIX_RENAME,
@@ -165,8 +165,8 @@ fn metadata_and_names() {
     sftp.set_permissions(&file, Mode::new(0o640)).unwrap();
     let times = AttrPatch {
         times: Some(Times {
-            accessed: 1_000_000_000,
-            modified: 1_100_000_000,
+            accessed: 1_000_000_000u32.into(),
+            modified: 1_100_000_000u32.into(),
         }),
         ..AttrPatch::default()
     };
@@ -190,7 +190,14 @@ fn metadata_and_names() {
         let seen = fs::metadata(path).unwrap();
         let owner = sftp.stat(common::remote(path)).unwrap().owner;
         let (uid, gid) = (seen.uid(), seen.gid());
-        assert_eq!(owner, Some(Owner { uid, gid }), "{path}");
+        assert_eq!(
+            owner,
+            Some(Owner {
+                uid: uid.into(),
+                gid: gid.into()
+            }),
+            "{path}"
+        );
     }
 
     sftp.symlink(&SymlinkTarget::new("file").unwrap(), &dir.remote("link"))
@@ -220,7 +227,7 @@ fn metadata_and_names() {
     );
     assert!(sftp.exists(&file).unwrap());
     assert!(!sftp.exists(dir.remote("none")).unwrap());
-    assert!(sftp.stat_vfs(&file).unwrap().block_size > 0);
+    assert!(sftp.stat_vfs(&file).unwrap().block_size.get() > 0);
     assert!(sftp.stat(dir.remote("none")).unwrap_err().is_not_found());
     assert!(sftp.is_usable());
 }
