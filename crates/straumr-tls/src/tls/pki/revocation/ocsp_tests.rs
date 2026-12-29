@@ -156,7 +156,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     };
     for cert in [&allowed, &restricted] {
         let view = IssuerView {
-            fingerprint: [0; 32],
+            fingerprint: crate::CertSha256([0; 32]),
             name: cert.subject_der().unwrap(),
             spki: cert.spki_der().unwrap(),
             key: &issuer,

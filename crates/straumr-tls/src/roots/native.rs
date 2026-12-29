@@ -410,7 +410,7 @@ fn add_file(store: &mut RootCertStore, out: &mut NativeRoots, path: &Path, bytes
     // reported at every occurrence.
     let mut add = |der: &[u8]| -> Result<(), crate::tls::StoreError> {
         let before = store.len();
-        store.admit(der, super::imposed_names)?;
+        store.admit(der, crate::tls::pki::Origin::Bundle)?;
         out.accepted += 1;
         out.loaded += store.len() - before;
         Ok(())

@@ -70,7 +70,10 @@ pub(crate) use platform_staples::StapleChecks;
 pub(crate) use revocation::Pair;
 pub use store::RootCertStore;
 #[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
+pub(crate) use store::RootInput;
+#[cfg(feature = "system-trust")]
 pub(crate) use store::TrustAnchor;
+pub(crate) use store::{Admission, Origin};
 pub use verify::CertificatePolicy;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use verify::supplied_path;

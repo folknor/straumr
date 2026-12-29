@@ -51,7 +51,7 @@ struct Candidate<'a> {
     /// the peer did not send, with numbers past the end of the chain.
     index: usize,
     cert: CertFields<'a>,
-    fingerprint: Fingerprint,
+    fingerprint: crate::CertSha256,
     key: IssuerKey,
     /// Every response the peer sent with this certificate.
     staples: Vec<Staple>,
@@ -120,7 +120,8 @@ impl<'a> Verifier<'a> {
     }
 }
 
-type Fingerprint = [u8; 32];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyId(crate::SpkiSha256);
 
 /// An issuer's key with the digest that names it in the signature memos:
 /// SHA-256 of the key's canonical SPKI encoding, so one key sent in two
@@ -130,12 +131,14 @@ type Fingerprint = [u8; 32];
 #[derive(Clone)]
 pub(crate) struct IssuerKey {
     key: AnyPublicKey,
-    digest: Fingerprint,
+    digest: KeyId,
 }
 
 impl IssuerKey {
     pub(crate) fn new(key: AnyPublicKey) -> Self {
-        let digest = straumr_crypto::hash::sha256(&key.to_spki_der());
+        let digest = KeyId(crate::SpkiSha256(straumr_crypto::hash::sha256(
+            &key.to_spki_der(),
+        )));
         Self { key, digest }
     }
     pub(crate) fn key(&self) -> &AnyPublicKey {
@@ -144,13 +147,16 @@ impl IssuerKey {
     pub(crate) fn into_key(self) -> AnyPublicKey {
         self.key
     }
-    pub(super) fn digest(&self) -> Fingerprint {
+    pub(super) fn canonical_spki(&self) -> crate::SpkiSha256 {
+        self.digest.0
+    }
+    pub(super) fn digest(&self) -> KeyId {
         self.digest
     }
 }
 
 pub(super) struct Work {
-    edges: Vec<(usize, Fingerprint, Result<(), SignatureFault>)>,
+    edges: Vec<(usize, KeyId, Result<(), SignatureFault>)>,
     signatures: SignatureWork,
     /// The certificates whose staples failed, each below one issuer. That
     /// verdict holds on every path through the two, since nothing above them
@@ -196,7 +202,7 @@ impl Work {
         self.signatures.trail.tell(SearchDetail::PathRejected {
             child_index: child,
             anchor: issuer.is_anchor(),
-            issuer: issuer.view().fingerprint,
+            issuer: issuer.view().fingerprint.0,
             cause: reason.diagnostic(),
         });
     }
@@ -267,7 +273,7 @@ impl From<Exhausted> for CertificateReason {
 pub(super) struct SignatureWork {
     trail: Trail,
     budget: SignatureBudget,
-    crls: Vec<(TlsCrl, Fingerprint, bool)>,
+    crls: Vec<(TlsCrl, KeyId, bool)>,
     /// Whether one of those the response of a chain entry may be signed by did sign
     /// it: the issuer (`None`) or a certificate in the response, by its position
     /// there. The issuer goes by its key. The entry fixes the response and
@@ -280,7 +286,7 @@ pub(super) struct SignatureWork {
 struct StapleVerdict {
     entry: usize,
     signer: Option<usize>,
-    issuer: Fingerprint,
+    issuer: KeyId,
     verdict: Result<(), CertificateReason>,
 }
 
@@ -298,14 +304,14 @@ impl SignatureWork {
     pub fn skipped(
         &mut self,
         child_index: Option<usize>,
-        issuer: Fingerprint,
+        issuer: crate::CertSha256,
         list: TlsCrl,
         cause: CrlRejection,
     ) {
         self.trail.tell(SearchDetail::CrlSkipped {
             list,
             child_index,
-            issuer,
+            issuer: issuer.0,
             cause,
         });
     }
@@ -316,13 +322,13 @@ impl SignatureWork {
         &mut self,
         entry: usize,
         child_index: usize,
-        issuer: Option<Fingerprint>,
+        issuer: Option<crate::SpkiSha256>,
         cause: straumr_diagnostics::StapleRejection,
     ) {
         self.trail.tell(SearchDetail::StapleSkipped {
             index: entry,
             child_index,
-            issuer,
+            issuer: issuer.map(|hash| hash.0),
             cause,
         });
     }
@@ -336,7 +342,7 @@ impl SignatureWork {
         &mut self,
         id: TlsCrl,
         crl: crate::x509::Admitted<'_>,
-        digest: Fingerprint,
+        digest: KeyId,
     ) -> Result<bool, CertificateReason> {
         if let Some((_, _, ok)) = self.crls.iter().find(|(i, k, _)| *i == id && *k == digest) {
             return Ok(*ok);
@@ -354,7 +360,7 @@ impl SignatureWork {
         &mut self,
         entry: usize,
         signer: Option<usize>,
-        issuer: Fingerprint,
+        issuer: KeyId,
         authenticate: impl FnOnce(
             &mut dyn FnMut() -> Result<(), CertificateReason>,
         ) -> Result<(), CertificateReason>,
@@ -599,7 +605,7 @@ enum Issuer<'a> {
 /// for one key differ in the encoding an OCSP `CertID` hashes and in key usage.
 #[derive(PartialEq, Eq)]
 enum IssuerId {
-    Anchor(Fingerprint),
+    Anchor(crate::CertSha256),
     Intermediate(usize),
 }
 

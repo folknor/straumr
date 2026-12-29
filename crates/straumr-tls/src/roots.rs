@@ -83,7 +83,7 @@ use straumr_crypto::der::{self, PemError, PemLabel, pem_blocks};
     feature = "native-roots",
     feature = "system-trust"
 ))]
-fn imposed_names(fingerprint: &[u8; 32]) -> Option<crate::x509::NameConstraints> {
+pub(crate) fn imposed_names(fingerprint: CertSha256) -> Option<crate::x509::NameConstraints> {
     use crate::x509::{NameConstraints, NameSubtrees};
     /// TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1, of the Turkish government.
     const TUBITAK: [u8; 32] = [
@@ -91,7 +91,7 @@ fn imposed_names(fingerprint: &[u8; 32]) -> Option<crate::x509::NameConstraints>
         0xca, 0xec, 0x65, 0x8b, 0x26, 0x60, 0xea, 0x16, 0x29, 0xdd, 0x7e, 0x86, 0x79, 0x90, 0x64,
         0x87, 0x16,
     ];
-    (*fingerprint == TUBITAK).then(|| NameConstraints {
+    (fingerprint == CertSha256(TUBITAK)).then(|| NameConstraints {
         permitted: NameSubtrees {
             dns: alloc::vec![".tr".into()],
             ..NameSubtrees::default()
@@ -154,14 +154,17 @@ impl RootCertStore {
     /// and keeps the limits.
     pub fn add_all_pem(&mut self, pem: &str) -> Result<PemRoots, PemRootsError> {
         let before = self.len();
-        let (mut accepted, mut skipped) = (0, alloc::vec::Vec::new());
+        let (mut accepted, mut relaxed, mut skipped) = (0, 0, alloc::vec::Vec::new());
         let mut blocks = Certificates::new(pem);
         for (index, decoded) in blocks.by_ref() {
             let added = decoded
                 .map_err(|cause| StoreError::Certificate(der::Error::from(cause).into()))
-                .and_then(|der| self.add_der(der));
+                .and_then(|der| self.admit(&der, crate::tls::pki::Origin::Manual));
             match added {
-                Ok(()) => accepted += 1,
+                Ok(change) => {
+                    accepted += 1;
+                    relaxed += usize::from(change == crate::tls::pki::Admission::Relaxed);
+                }
                 Err(reason) => skipped.push(SkippedPem { index, reason }),
             }
         }
@@ -172,6 +175,7 @@ impl RootCertStore {
             return Err(PemRootsError::Refused(skipped));
         }
         Ok(PemRoots {
+            relaxed,
             accepted,
             loaded: self.len() - before,
             skipped,
@@ -291,7 +295,7 @@ impl RootCertStore {
         let before = self.len();
         let mut skipped = alloc::vec::Vec::new();
         for der in bundle {
-            if let Err(reason) = self.admit(der, imposed_names) {
+            if let Err(reason) = self.admit(der, crate::tls::pki::Origin::Bundle) {
                 skipped.push(SkippedRoot { der, reason });
             }
         }
@@ -379,6 +383,8 @@ impl RootCertStore {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PemRoots {
+    /// Existing roots whose bundle restrictions the explicit grant lifted.
+    pub relaxed: usize,
     /// How many certificates were taken, those included that are in the text twice or were in
     /// the store before. Never zero. That one is taken does not mean that it may issue
     /// others, or that it is not distrusted.

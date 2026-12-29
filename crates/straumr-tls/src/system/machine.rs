@@ -136,7 +136,7 @@ pub(crate) trait PathVerifier: Send + Sync {
 pub(crate) struct Machine {
     verifier: Box<dyn PathVerifier>,
     extras: Vec<Extra>,
-    by_digest: alloc::collections::BTreeMap<[u8; 32], usize>,
+    by_digest: alloc::collections::BTreeMap<crate::CertSha256, usize>,
 }
 
 impl Machine {
@@ -181,7 +181,7 @@ impl Machine {
         !self.extras.is_empty()
             && self
                 .by_digest
-                .get(&straumr_crypto::hash::sha256(cert))
+                .get(&crate::CertSha256(straumr_crypto::hash::sha256(cert)))
                 .is_some_and(|&i| self.extras[i].der == cert)
     }
 

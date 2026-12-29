@@ -34,7 +34,7 @@ pub struct IssuerPolicy(P256);
 enum P256 {
     Accepted,
     /// Only below the anchors with these fingerprints.
-    Private(BTreeSet<[u8; 32]>),
+    Private(BTreeSet<crate::CertSha256>),
     Refused,
 }
 
@@ -86,7 +86,7 @@ impl IssuerPolicy {
     /// trust list, which has a chain of its own with an anchor of its own. Both
     /// have to be named then.
     pub fn only_private_p256(anchors: impl IntoIterator<Item = crate::CertSha256>) -> Self {
-        let anchors: BTreeSet<_> = anchors.into_iter().map(|hash| hash.0).collect();
+        let anchors: BTreeSet<_> = anchors.into_iter().collect();
         if anchors.is_empty() {
             Self::refuse_p256()
         } else {
@@ -111,7 +111,7 @@ impl IssuerPolicy {
 
     /// Whether issuers of a path that ends at this certificate may have P-256
     /// keys, itself included.
-    pub(crate) fn permits_p256_below(&self, anchor_sha256: &[u8; 32]) -> bool {
+    pub(crate) fn permits_p256_below(&self, anchor_sha256: &crate::CertSha256) -> bool {
         match &self.0 {
             P256::Accepted => true,
             P256::Private(anchors) => anchors.contains(anchor_sha256),
@@ -158,7 +158,7 @@ mod tests {
         let empty = IssuerPolicy::only_private_p256([]);
         assert_eq!(empty, IssuerPolicy::refuse_p256());
         assert!(empty.restricts() && empty.refuses_p256_always());
-        assert!(!empty.permits_p256_below(&[0; 32]));
+        assert!(!empty.permits_p256_below(&crate::CertSha256([0; 32])));
         assert_eq!(IssuerPolicy::default(), IssuerPolicy::accept_p256());
     }
 

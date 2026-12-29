@@ -1,10 +1,11 @@
 //! Trust from the platform verifier or an installed root bundle.
 #[cfg(not(any(windows, target_os = "macos")))]
 use crate::tls::RootCertStore;
+use crate::tls::pki::{Origin, RootInput};
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::tls::trust::PlatformVerifier;
 use crate::tls::{StoreError, Trust, pki::TrustAnchor};
-use crate::x509::{Certificate, Validity};
+use crate::x509::Validity;
 #[cfg(any(windows, target_os = "macos", test))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -279,15 +280,19 @@ where
 
 /// Every extra root comes through here, whoever verifies with it. Subject and issuer have
 /// to be the same name, which a `RootCertStore` does not ask of a pin.
-fn parse_extra(der: &[u8], digest: [u8; 32]) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
-    let parsed = Certificate::decode_checked(der)
-        .map_err(|error| ExtraRootFault::Refused(StoreError::Certificate(error)))?;
-    if !parsed.fields.self_issued {
-        return Err(ExtraRootFault::NotSelfIssued);
+fn parse_extra(input: RootInput<'_>) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
+    input.anchor(Origin::Manual, |parsed| {
+        if !parsed.fields.self_issued {
+            return Err(ExtraRootFault::NotSelfIssued);
+        }
+        Ok(parsed.fields.validity.clone())
+    })
+}
+
+impl From<StoreError> for ExtraRootFault {
+    fn from(error: StoreError) -> Self {
+        Self::Refused(error)
     }
-    let validity = parsed.fields.validity.clone();
-    let anchor = TrustAnchor::new(parsed, digest).map_err(ExtraRootFault::Refused)?;
-    Ok((anchor, validity))
 }
 
 /// A platform call or local processing step in certificate verification.
@@ -445,12 +450,10 @@ fn collect_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Ex
         left = left
             .checked_sub(der.len() as u64)
             .ok_or_else(|| ExtraRootError::input(index, ExtraRootFault::Bytes))?;
-        let digest = straumr_crypto::hash::sha256(&der);
-        if seen.insert(digest) {
-            extras.push(
-                Extra::from_input(der, digest)
-                    .map_err(|error| ExtraRootError::input(index, error))?,
-            );
+        let input = RootInput::new(&der);
+        if seen.insert(input.digest()) {
+            let parsed = parse_extra(input).map_err(|error| ExtraRootError::input(index, error))?;
+            extras.push(Extra::from_input(der, parsed));
         }
     }
     Ok(extras)
@@ -459,22 +462,23 @@ fn collect_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Ex
 impl Extra {
     #[cfg(test)]
     fn parse(der: Vec<u8>) -> Result<Self, ExtraRootFault> {
-        let digest = straumr_crypto::hash::sha256(&der);
-        Self::from_input(der, digest)
+        let parsed = parse_extra(RootInput::new(&der))?;
+        Ok(Self::from_input(der, parsed))
     }
 
-    fn from_input(der: Vec<u8>, digest: [u8; 32]) -> Result<Self, ExtraRootFault> {
-        let (anchor, validity) = parse_extra(&der, digest)?;
+    fn from_input(der: Vec<u8>, (anchor, validity): (TrustAnchor, Validity)) -> Self {
+        #[cfg(not(any(windows, target_os = "macos", test)))]
+        let _ = der;
         // Windows judges the validity of a pin by itself.
         #[cfg(not(any(target_os = "macos", test)))]
         let _ = validity;
-        Ok(Self {
+        Self {
             #[cfg(any(target_os = "macos", test))]
             validity,
             #[cfg(any(windows, target_os = "macos", test))]
             der,
             anchor,
-        })
+        }
     }
 }
 

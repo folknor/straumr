@@ -4,6 +4,7 @@ use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
 use crate::x509::{Certificate, KeyUsage, NameConstraints, cert::CaRole};
+use crate::{CertSha256, SpkiSha256};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -35,7 +36,7 @@ pub(crate) struct TrustAnchor {
     /// ([`RootCertStore::distrust_cert_sha256`]) applies to a root that is in
     /// the store: the root certificate itself is not part of the validated
     /// path and is otherwise never hashed.
-    pub(crate) cert_sha256: [u8; 32],
+    pub(crate) cert_sha256: CertSha256,
     /// Private, so that [`TrustAnchor::new`] is the only way to an anchor.
     key_usage: KeyUsage,
     pub(super) constraints: CaConstraints,
@@ -46,6 +47,74 @@ pub(crate) struct TrustAnchor {
     imposed: Option<NameConstraints>,
 }
 
+/// The digest used to look up a grant is computed before any key decoding.
+pub(crate) struct RootInput<'a> {
+    der: &'a [u8],
+    digest: CertSha256,
+}
+
+pub(crate) enum Origin {
+    Manual,
+    #[cfg(any(
+        feature = "native-roots",
+        feature = "system-trust",
+        feature = "webpki-roots"
+    ))]
+    Bundle,
+    #[cfg(test)]
+    Test(NameConstraints),
+}
+
+impl Origin {
+    // Only the one bundle table can impose a restriction on a given fingerprint.
+    fn grant(self, _digest: CertSha256) -> Option<NameConstraints> {
+        match self {
+            Self::Manual => None,
+            #[cfg(any(
+                feature = "native-roots",
+                feature = "system-trust",
+                feature = "webpki-roots"
+            ))]
+            Self::Bundle => crate::roots::imposed_names(_digest),
+            #[cfg(test)]
+            Self::Test(names) => Some(names),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) enum Admission {
+    Inserted,
+    AlreadyGranted,
+    Relaxed,
+}
+
+impl<'a> RootInput<'a> {
+    pub(crate) fn new(der: &'a [u8]) -> Self {
+        Self {
+            der,
+            digest: CertSha256(sha256(der)),
+        }
+    }
+    #[cfg(feature = "system-trust")]
+    pub(crate) fn digest(&self) -> CertSha256 {
+        self.digest
+    }
+
+    pub(crate) fn anchor<T, E: From<StoreError>>(
+        self,
+        origin: Origin,
+        inspect: impl FnOnce(&ParsedCert<'_>) -> Result<T, E>,
+    ) -> Result<(TrustAnchor, T), E> {
+        let parsed = Certificate::decode_checked(self.der).map_err(StoreError::Certificate)?;
+        let value = inspect(&parsed)?;
+        Ok((
+            TrustAnchor::new(parsed, self.digest, origin.grant(self.digest))?,
+            value,
+        ))
+    }
+}
+
 impl TrustAnchor {
     /// The one check of whether a certificate can be a trust anchor, whoever
     /// builds the paths that end at it. The anchors handed to a platform's verifier
@@ -54,11 +123,12 @@ impl TrustAnchor {
     /// An anchor may carry a smaller key than the default policy permits.
     /// Verification applies the active signature policy before using it.
     ///
-    /// `cert_sha256` is of this very certificate. Whoever adds it to a store has it
-    /// from looking whether it is there.
-    pub(crate) fn new(parsed: ParsedCert<'_>, cert_sha256: [u8; 32]) -> Result<Self, StoreError> {
+    fn new(
+        parsed: ParsedCert<'_>,
+        cert_sha256: CertSha256,
+        imposed: Option<NameConstraints>,
+    ) -> Result<Self, StoreError> {
         let ParsedCert { fields: cert, key } = parsed;
-        debug_assert_eq!(cert_sha256, sha256(cert.der));
         if let Some(bit) = cert.usage.forbidden_for(&key) {
             return Err(StoreError::ForbiddenKeyUsage(bit));
         }
@@ -73,7 +143,7 @@ impl TrustAnchor {
             key_usage: cert.usage,
             constraints: cert.constraints,
             policy_limits: cert.policies.limits,
-            imposed: None,
+            imposed,
         })
     }
 
@@ -134,15 +204,15 @@ struct Anchors {
     by_subject: BTreeMap<Vec<u8>, Vec<usize>>,
     /// Indices into `list` by the SHA-256 of the certificate, which is what makes two roots the
     /// same one here. A renewal can share both name and key.
-    by_fingerprint: BTreeMap<[u8; 32], usize>,
+    by_fingerprint: BTreeMap<CertSha256, usize>,
 }
 
 /// The distrust list of a [`RootCertStore`]: SHA-256 hashes of refused
 /// `SubjectPublicKeyInfo`s and of refused whole certificates (DER).
 #[derive(Clone, Default)]
 struct Distrust {
-    spki_sha256: BTreeSet<[u8; 32]>,
-    cert_sha256: BTreeSet<[u8; 32]>,
+    spki_sha256: BTreeSet<SpkiSha256>,
+    cert_sha256: BTreeSet<CertSha256>,
 }
 
 impl Distrust {
@@ -194,59 +264,46 @@ impl RootCertStore {
     ///
     /// [`StoreError`] distinguishes invalid certificates, unsupported critical
     /// extensions and key usages that the kind of key rules out.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "The same signature as that of `CrlStore::add_der`, which keeps the bytes"
-    )]
-    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
-        self.admit(&der, |_| None)
+    pub fn add_der(&mut self, der: impl AsRef<[u8]>) -> Result<(), StoreError> {
+        self.admit(der.as_ref(), Origin::Manual).map(drop)
     }
 
     /// Adds a trust anchor from a PEM-encoded root certificate.
     pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
         let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
-        self.admit(cert.to_der(), |_| None)
+        self.add_der(cert.to_der())
     }
 
-    /// Adds a root. `imposed` says by the SHA-256 fingerprint which names whoever put it into a
-    /// bundle allows it, beyond what it says itself.
-    ///
-    /// Bundled, installed and caller-supplied roots can overlap, and most of the work is to read
-    /// the key. So whether it is there already is asked first. Nothing is left to check of
-    /// one that is: these same bytes have passed [`TrustAnchor::new`].
-    pub(crate) fn admit(
-        &mut self,
-        der: &[u8],
-        imposed: impl FnOnce(&[u8; 32]) -> Option<NameConstraints>,
-    ) -> Result<(), StoreError> {
-        let fingerprint = sha256(der);
-        let imposed = imposed(&fingerprint);
-        if self.grant_again(&fingerprint, imposed.is_some()) {
-            return Ok(());
+    /// Probe before parsing so that repeated roots never decode their keys twice.
+    pub(crate) fn admit(&mut self, der: &[u8], origin: Origin) -> Result<Admission, StoreError> {
+        let input = RootInput::new(der);
+        if let Some(&index) = self.anchors.by_fingerprint.get(&input.digest) {
+            return Ok(self.merge(index, origin.grant(input.digest)));
         }
-        let parsed = Certificate::decode_checked(der).map_err(StoreError::Certificate)?;
-        let mut anchor = TrustAnchor::new(parsed, fingerprint)?;
-        anchor.imposed = imposed;
-        self.add_anchor(anchor);
-        Ok(())
+        self.insert(input.anchor::<_, StoreError>(origin, |_| Ok(()))?.0);
+        Ok(Admission::Inserted)
     }
 
-    /// Whether the root is there. The store trusts what any source grants. So a root that is
-    /// also there without a limit has none, in whichever order the two came.
-    fn grant_again(&mut self, fingerprint: &[u8; 32], limited: bool) -> bool {
-        let Some(&known) = self.anchors.by_fingerprint.get(fingerprint) else {
-            return false;
-        };
-        if !limited && self.anchors.list[known].imposed.is_some() {
-            Arc::make_mut(&mut self.anchors).list[known].imposed = None;
+    /// Grants combine by union. A limited grant cannot narrow existing authority.
+    fn merge(&mut self, index: usize, imposed: Option<NameConstraints>) -> Admission {
+        if imposed.is_none() && self.anchors.list[index].imposed.is_some() {
+            Arc::make_mut(&mut self.anchors).list[index].imposed = None;
+            Admission::Relaxed
+        } else {
+            Admission::AlreadyGranted
         }
-        true
     }
 
+    #[cfg(feature = "system-trust")]
     pub(crate) fn add_anchor(&mut self, anchor: TrustAnchor) {
-        if self.grant_again(&anchor.cert_sha256, anchor.imposed.is_some()) {
-            return;
+        if let Some(&index) = self.anchors.by_fingerprint.get(&anchor.cert_sha256) {
+            self.merge(index, anchor.imposed);
+        } else {
+            self.insert(anchor);
         }
+    }
+
+    fn insert(&mut self, anchor: TrustAnchor) {
         let Anchors {
             list,
             by_subject,
@@ -294,7 +351,7 @@ impl RootCertStore {
     pub fn distrust_spki_sha256(&mut self, spki_sha256: crate::SpkiSha256) {
         Arc::make_mut(&mut self.distrusted)
             .spki_sha256
-            .insert(spki_sha256.0);
+            .insert(spki_sha256);
     }
 
     /// Distrusts the one certificate whose DER encoding has this SHA-256
@@ -309,7 +366,7 @@ impl RootCertStore {
     pub fn distrust_cert_sha256(&mut self, cert_sha256: crate::CertSha256) {
         Arc::make_mut(&mut self.distrusted)
             .cert_sha256
-            .insert(cert_sha256.0);
+            .insert(cert_sha256);
     }
 
     /// Whether the DER certificate `cert_der` is on this store's distrust
@@ -332,9 +389,9 @@ impl RootCertStore {
         der: &[u8],
         spki: &[u8],
         key: &IssuerKey,
-    ) -> Result<[u8; 32], CertificateReason> {
+    ) -> Result<CertSha256, CertificateReason> {
         self.check_distrust_spki(spki, key)?;
-        let fp = sha256(der);
+        let fp = CertSha256(sha256(der));
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(CertificateReason::Distrusted);
         }
@@ -354,14 +411,14 @@ impl RootCertStore {
         }
         let refused = match key.key() {
             AnyPublicKey::Ecdsa(ec) => {
-                listed.contains(&key.digest())
-                    || listed.contains(&sha256(&ec.compressed_spki_der()))
+                listed.contains(&key.canonical_spki())
+                    || listed.contains(&SpkiSha256(sha256(&ec.compressed_spki_der())))
             }
             // Listed as they were encoded, the restrictions of a PSS key included.
             AnyPublicKey::Rsa(_)
             | AnyPublicKey::RsaPss(..)
             | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => listed.contains(&sha256(spki_der)),
+            | AnyPublicKey::MlDsa(_) => listed.contains(&SpkiSha256(sha256(spki_der))),
         };
         if refused {
             return Err(CertificateReason::Distrusted);
@@ -421,8 +478,8 @@ mod tests {
                 key_usage(Ku::KEY_CERT_SIGN).unwrap()
             ]
         };
-        let imposed = |_: &[u8; 32]| {
-            Some(NameConstraints {
+        let imposed = || {
+            Origin::Test(NameConstraints {
                 permitted: NameSubtrees {
                     dns: alloc::vec![DnsSubtree::from(".tr")],
                     ..NameSubtrees::default()
@@ -491,15 +548,21 @@ mod tests {
             };
             let der = root.to_der();
             let mut limited = RootCertStore::new();
-            limited.admit(der, imposed).unwrap();
+            assert_eq!(limited.admit(der, imposed()).unwrap(), Admission::Inserted);
             let before = limited.clone();
             // Once more with the limit changes nothing.
-            limited.admit(der, imposed).unwrap();
+            assert_eq!(
+                limited.admit(der, imposed()).unwrap(),
+                Admission::AlreadyGranted
+            );
             let mut last = limited.clone();
-            last.add_der(der.to_vec()).unwrap();
+            assert_eq!(last.admit(der, Origin::Manual).unwrap(), Admission::Relaxed);
             let mut first = RootCertStore::new();
-            first.add_der(der.to_vec()).unwrap();
-            first.admit(der, imposed).unwrap();
+            first.add_der(der).unwrap();
+            assert_eq!(
+                first.admit(der, imposed()).unwrap(),
+                Admission::AlreadyGranted
+            );
             for (store, is_limited) in [
                 (&limited, true),
                 (&before, true),
@@ -539,7 +602,7 @@ mod tests {
         let (first, renewed) = (root(1), root(2));
         let mut store = RootCertStore::new();
         let add = |store: &mut RootCertStore, root: &Certificate| {
-            store.add_der(root.to_der().to_vec()).unwrap();
+            store.add_der(root.to_der()).unwrap();
         };
         assert_eq!(reads(&mut || add(&mut store, &first)), 1);
         let shared = store.clone();
@@ -566,7 +629,7 @@ mod tests {
 
         let mut damaged = first.to_der().to_vec();
         damaged.push(0);
-        let refused = || store.clone().add_der(damaged.clone()).unwrap_err();
+        let refused = || store.clone().add_der(&damaged).unwrap_err();
         assert_eq!(refused(), refused());
     }
 

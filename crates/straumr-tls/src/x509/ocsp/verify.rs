@@ -1,6 +1,6 @@
 //! Authenticate OCSP signers and evaluate a response for one certificate.
 use super::{
-    Bound, Embedded, Error, IssuerName, KeyBits, MissingNextUpdate, OcspHash, OcspSingleResponse,
+    Bound, Embedded, IssuerName, KeyBits, MissingNextUpdate, OcspHash, OcspSingleResponse,
     ResponderId, Target, Window, key_bits, sha1,
 };
 use crate::signature_registry::{SignaturePolicy, Use};
@@ -220,8 +220,8 @@ impl SignerFailure for OcspCheckError {
 
 impl<'a> Pair<'a> {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    pub(crate) fn issuer_digest(&self) -> [u8; 32] {
-        straumr_crypto::hash::sha256(self.authority.spki)
+    pub(crate) fn issuer_digest(&self) -> crate::SpkiSha256 {
+        crate::SpkiSha256(straumr_crypto::hash::sha256(self.authority.spki))
     }
 
     fn of(

@@ -80,7 +80,9 @@ fn a_root_that_is_added_by_hand_loses_the_limit_of_mozilla() {
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
     let limited = roots
         .map(AsRef::<[u8]>::as_ref)
-        .find(|der| super::imposed_names(&straumr_crypto::hash::sha256(der)).is_some())
+        .find(|der| {
+            super::imposed_names(super::CertSha256(straumr_crypto::hash::sha256(der))).is_some()
+        })
         .unwrap();
     let text = straumr_crypto::der::pem_encode(PemLabel::Certificate, limited);
     let subject = crate::x509::Certificate::decode_checked(limited)
@@ -94,6 +96,8 @@ fn a_root_that_is_added_by_hand_loses_the_limit_of_mozilla() {
     let before = names(&store);
     let report = store.add_all_pem(&text).unwrap();
     assert_eq!((report.accepted, report.loaded), (1, 0));
+    assert_eq!(report.relaxed, 1);
+    assert_eq!(store.add_all_pem(&text).unwrap().relaxed, 0);
     assert_eq!(names(&store), before - 1);
 }
 
@@ -156,7 +160,10 @@ fn mozilla_bundle() {
 #[cfg(feature = "webpki-roots")]
 #[test]
 fn bundled_roots_have_the_constraints_of_mozilla() {
-    use crate::{tls::pki::TrustAnchor, x509::NameConstraints};
+    use crate::{
+        tls::pki::{Origin, RootInput},
+        x509::NameConstraints,
+    };
     use alloc::{collections::BTreeMap, vec::Vec};
     use straumr_crypto::der::encode_sequence;
     // By subject and key, as often as there are certificates for them.
@@ -176,8 +183,9 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
     let store = super::RootCertStore::mozilla();
     let mut constrained = 0;
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        let bare = crate::x509::Certificate::decode_checked(der).unwrap();
-        let bare = TrustAnchor::new(bare, straumr_crypto::hash::sha256(der)).unwrap();
+        let (bare, ()) = RootInput::new(der)
+            .anchor::<_, crate::tls::StoreError>(Origin::Manual, |_| Ok(()))
+            .unwrap();
         let loaded = store
             .anchors_with_subject(&bare.subject_der)
             .find(|anchor| anchor.cert_sha256 == bare.cert_sha256)
@@ -185,17 +193,12 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
         let listed = expected
             .get_mut(&(bare.subject_der.clone(), bare.spki_der.clone()))
             .and_then(Vec::pop)
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} is not in webpki-roots",
-                    super::CertSha256(bare.cert_sha256)
-                )
-            });
+            .unwrap_or_else(|| panic!("{} is not in webpki-roots", bare.cert_sha256));
         let own = bare.names().cloned();
         let wanted: Vec<_> = own.chain(listed).collect();
         constrained += usize::from(!wanted.is_empty());
         let names: Vec<_> = loaded.names().cloned().collect();
-        assert_eq!(names, wanted, "{}", super::CertSha256(bare.cert_sha256));
+        assert_eq!(names, wanted, "{}", bare.cert_sha256);
     }
     assert!(expected.values().all(Vec::is_empty), "only in webpki-roots");
     // Or this would compare nothing with nothing.

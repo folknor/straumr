@@ -75,7 +75,7 @@ impl Staple {
 /// one step up.
 #[derive(Clone, Copy)]
 pub(super) struct IssuerView<'a> {
-    pub(super) fingerprint: [u8; 32],
+    pub(super) fingerprint: crate::CertSha256,
     /// Where the peer sent it, `None` for a local anchor.
     pub(super) position: Option<usize>,
     pub(super) name: &'a [u8],

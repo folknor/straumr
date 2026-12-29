@@ -207,34 +207,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 # Stores and roots
 
-## CERT-067 - Hashes of certificates, keys and encodings are one type, and a root is admitted by convention
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`roots.rs` already defines ordered, copyable `CertSha256` and `SpkiSha256`. `IssuerPolicy::only_private_p256` and both public distrust setters immediately discard those types. `TrustAnchor.cert_sha256`, both distrust sets, `Anchors.by_fingerprint`, the imposed-constraints callback, `P256::Private`, `Candidate.fingerprint`, `IssuerId::Anchor` and the signature caches accept interchangeable arrays. The alias `Fingerprint` changes none of that.
-
-Carry the two public types through the stores and policy. Add a private `KeyId` computed only by `IssuerKey::new` from the re-encoded public key. A certificate hash identifies the grant. A hash of the received SPKI identifies an encoding. A key ID allows sharing signature work. The distinction is visible in `check_distrust_spki`, which checks both EC point encodings, and in `distrust_ec_key_in_either_point_encoding`. Keep the original SPKI for OCSP. Bind the certificate hash to the bytes at admission so `TrustAnchor::new` never has to take a caller's word for the pairing under a debug assertion. Preserve the store's pre-decode duplicate lookup.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-The existing `CertSha256` and `SpkiSha256` end too soon. `tls/pki/store.rs` immediately unwraps them into two sets of identical arrays. `TrustAnchor::new` takes the parsed cert and a separately supplied array with a debug assertion. `imposed_names`, `system/path.rs` and the issuer exemption lookup all take raw hashes. Keep the two types through storage and lookup, and bind the once-computed certificate fingerprint to its DER before the fast duplicate lookup. Preserve the optimization of skipping key decoding on a hit.
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Root admission and indexing rely on conventions.** `TrustAnchor::new` takes a parsed certificate and an independent digest, checking agreement only in a debug assertion. `admit` probes `grant_again` and then `add_anchor` probes again on a miss. `grant_again` receives one bit about imposed constraints and relies on limited grants for a fingerprint all meaning the same thing. Today's bundle lookup is by fingerprint. Encode that single mapping at the owner, carry bytes and fingerprint together from lookup through decode, and separate vacant insertion from merging. Check permutations of duplicate, limited and unrestricted grants, retaining the existing strict-read count test. `add_der` explicitly suppresses a lint to take ownership solely to mirror the CRL API, though only CRLs keep the buffer. A borrowed root input would also remove caller copies. The signature enforces that change.
-
-## CERT-068 - What a grant of a root allows is a boolean, and each way in decides on limits itself
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-A related issue in `store.rs` is `grant_again(fingerprint, limited: bool)`. An unrestricted grant removes an imposed restriction, a limited grant never narrows an unrestricted grant, and a second limited grant leaves the first in place without comparing the two. The boolean loses what was granted. Represent the grant as unrestricted or carrying the imposed constraints. If limited grants are unique per fingerprint by construction, encode their source and verify that invariant. Otherwise define the result of two different limited grants explicitly. There is no evidence here that today's root inputs supply conflicting sets. Preserve the separate constraints in the certificate itself and the copy-on-write behavior tested in `an_imposed_constraint_holds_until_the_root_is_granted_without`.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`roots.rs::add_bundle` and `roots/native.rs::add_file` explicitly pass `imposed_names` to `RootCertStore::admit`. Manual DER and PEM admission in `tls/pki/store.rs` pass a closure returning none. `roots.rs::add_all_pem` goes through manual DER. `system/mod.rs::parse_extra` constructs an anchor directly and the built-in backend inserts it with `add_anchor`. The choices agree by source today. The fingerprint rule itself already has one owner. The scattered decision is which admissions invoke it. The tests for an installed constrained root and for adding one by hand demonstrate why this matters. A second grant can remove a limit without increasing the store's length.
-
-Require a grant origin at admission, with one exhaustive projection to imposed constraints. Keep the extra root's self-issued check and retain the store's single merge rule in `grant_again`. An admission result such as `Inserted`, `AlreadyGranted` or `Relaxed` would let reports distinguish a change of authority from a duplicate. Today a caller inspecting only `loaded` cannot tell. The closure API also admits hypothetical different nonempty constraints for one fingerprint while the merge only distinguishes presence. The actual single table avoids this ambiguity today.
-
 ## CERT-073 - Counts alone hide a partial load and a rollback
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*

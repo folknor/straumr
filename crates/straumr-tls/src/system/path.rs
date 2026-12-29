@@ -95,7 +95,9 @@ fn judge_supplied(
 /// Whether `path` is one from `leaf` to `anchor` at all, with no certificate on it twice.
 /// If not, the platform has given something else than it says, and the server is not to blame.
 fn leads_to(path: &[Vec<u8>], leaf: &[u8], anchor: &TrustAnchor) -> bool {
-    let is_anchor = |cert: &Vec<u8>| straumr_crypto::hash::sha256(cert) == anchor.cert_sha256;
+    let is_anchor = |cert: &Vec<u8>| {
+        crate::CertSha256(straumr_crypto::hash::sha256(cert)) == anchor.cert_sha256
+    };
     path.first().is_some_and(|first| first == leaf)
         && path.last().is_some_and(is_anchor)
         && (1..path.len()).all(|i| !path[..i].contains(&path[i]))
@@ -143,7 +145,9 @@ fn refused_path(
                 };
                 if issuer.is_none()
                     && is_p256(&key)
-                    && !issuers.permits_p256_below(&straumr_crypto::hash::sha256(anchor))
+                    && !issuers.permits_p256_below(&crate::CertSha256(
+                        straumr_crypto::hash::sha256(anchor),
+                    ))
                 {
                     issuer = Some(about(server, CertificateReason::P256Issuer, cert));
                 }
