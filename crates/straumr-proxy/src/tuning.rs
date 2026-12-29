@@ -173,6 +173,8 @@ pub(crate) mod pac {
     pub(crate) const PROBE_V4: (&str, &str) = ("0.0.0.0:0", "192.0.2.1:9");
     pub(crate) const PROBE_V6: (&str, &str) = ("[::]:0", "[2001:db8::1]:9");
     pub(crate) const SCRIPT_BYTES: usize = 1 << 20;
+    /// Every permitted Latin-1 source can expand to two UTF-8 bytes per byte.
+    pub(crate) const DECODED_SCRIPT_BYTES: usize = 2 * SCRIPT_BYTES;
     pub(crate) const SCRIPT_STACK: usize = 16 << 20;
     pub(crate) const LOOP_ITERATIONS: u64 = 20_000_000;
     pub(crate) const RECURSION: usize = 400;

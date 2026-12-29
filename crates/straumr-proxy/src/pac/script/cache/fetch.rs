@@ -118,7 +118,7 @@ fn decode(bytes: Vec<u8>) -> Result<String, PacFetchFailure> {
         Err(e) => {
             let bytes = e.into_bytes();
             let expanded = bytes.len() + bytes.iter().filter(|b| !b.is_ascii()).count();
-            if expanded > limits::SCRIPT_BYTES {
+            if expanded > limits::DECODED_SCRIPT_BYTES {
                 return Err(PacFetchFailure::TooLong);
             }
             Ok(bytes.into_iter().map(char::from).collect())
@@ -127,10 +127,10 @@ fn decode(bytes: Vec<u8>) -> Result<String, PacFetchFailure> {
 }
 #[test]
 fn the_script_limit_also_applies_after_latin1_conversion() {
-    let half = limits::SCRIPT_BYTES / 2;
+    let half = limits::DECODED_SCRIPT_BYTES / 2;
     assert_eq!(
         decode(vec![0xff; half]).unwrap().len(),
-        limits::SCRIPT_BYTES
+        limits::DECODED_SCRIPT_BYTES
     );
     assert!(matches!(
         decode(vec![0xff; half + 1]),

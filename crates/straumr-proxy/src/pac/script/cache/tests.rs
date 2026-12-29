@@ -245,7 +245,11 @@ fn file_size_is_checked_before_latin1_decoding() {
     ) else {
         panic!("a Latin-1 PAC file at the byte limit should load");
     };
-    assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
+    let mut allowance = Allowance::new(Arc::clone(&runtime.clock), timeout);
+    assert_eq!(
+        block_on(script.find_on(&target, &Runner::Caller, &mut allowance)).unwrap(),
+        "DIRECT"
+    );
 
     bytes.push(0xe9);
     std::fs::write(&path, &bytes).unwrap();
