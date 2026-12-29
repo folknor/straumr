@@ -518,3 +518,14 @@ fn completion_cancellation_keeps_its_origin() {
         assert_eq!(failed.cause, FailureCause::Cancelled(reason));
     }
 }
+
+#[cfg(feature = "web")]
+#[test]
+fn source_silence_survives_sharing_and_differs_from_an_application_timeout() {
+    let failed = Failed::from(Silent).kept(|error| {
+        assert!(error.told().get_ref().unwrap().is::<Silent>());
+    });
+    assert_eq!(failed.cause, FailureCause::Application);
+    assert!(failed.error.get_ref().unwrap().is::<Silent>());
+    assert!(io::Error::from(io::ErrorKind::TimedOut).get_ref().is_none());
+}

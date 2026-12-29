@@ -1,9 +1,6 @@
 //! How long the source of a reply may say nothing.
 use super::{Config, Reader};
-use crate::{
-    failure::{Failed, silent},
-    time::Deadline,
-};
+use crate::{failure::Failed, time::Deadline};
 use futures_lite::AsyncRead as _;
 use std::{
     io,
@@ -105,15 +102,7 @@ fn tick(every: Option<Duration>, now: Instant) -> Deadline {
     every.map_or(Deadline::NEVER, |every| Deadline::after(now, every))
 }
 
-/// The source had nothing for too long. It is a failure of the application's, and none of a
-/// connection that has ended by then as well.
-#[derive(Debug)]
-pub(crate) struct Silent;
-impl From<Silent> for Failed {
-    fn from(_: Silent) -> Self {
-        silent()
-    }
-}
+pub(crate) use crate::Silent;
 
 /// What a driver does after a poll that found nothing.
 pub(crate) enum Wait {

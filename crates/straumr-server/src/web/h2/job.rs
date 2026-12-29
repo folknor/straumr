@@ -228,7 +228,7 @@ async fn answer(
     // On its worker before the head is out.
     let source = match stage.start() {
         Some(Started::Read(source)) => source,
-        None => return Err(disagree("a body that nobody has furnished")),
+        None => return Err(disagree(crate::DriverFault::NotPrepared)),
     };
     page.publish(Part {
         head: Some(head),

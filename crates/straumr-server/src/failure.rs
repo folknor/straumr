@@ -934,10 +934,47 @@ impl From<CutShort> for io::Error {
     }
 }
 
+/// A driver invariant failed before the next operation could start.
+#[cfg(feature = "web")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverFault {
+    MissingSource,
+    MissingBody,
+    HandoffMismatch,
+    RepeatedPreparation,
+    ResumedAfterFailure,
+    NotPrepared,
+    MissingHome,
+    LostLease,
+    ParserFull,
+    HeadFull,
+    UploadPanic,
+}
+#[cfg(feature = "web")]
+impl fmt::Display for DriverFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingSource => "a reply declares a body it has not",
+            Self::MissingBody => "the engine waits for a body",
+            Self::HandoffMismatch => "a handoff that only one side knows of",
+            Self::RepeatedPreparation => "a body is furnished once",
+            Self::ResumedAfterFailure => "a body goes on after its failure",
+            Self::NotPrepared => "a body that nobody has furnished",
+            Self::MissingHome => "no app has said where this body runs",
+            Self::LostLease => "the connection did not come back from an upload",
+            Self::ParserFull => "parser input full",
+            Self::HeadFull => "HTTP head buffer is full",
+            Self::UploadPanic => "a read of the upload panicked",
+        })
+    }
+}
+#[cfg(feature = "web")]
+impl Error for DriverFault {}
+
 /// A source of a reply's body that let its budget pass.
 #[cfg(feature = "web")]
 #[derive(Clone, Copy, Debug)]
-struct Silent;
+pub struct Silent;
 #[cfg(feature = "web")]
 impl fmt::Display for Silent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -947,9 +984,11 @@ impl fmt::Display for Silent {
 #[cfg(feature = "web")]
 impl Error for Silent where Self: Send + Sync + 'static {}
 #[cfg(feature = "web")]
-pub(crate) fn silent() -> Failed {
-    let error = io::Error::new(io::ErrorKind::TimedOut, Silent);
-    Failed::new(FailureCause::Application, error)
+impl From<Silent> for Failed {
+    fn from(_: Silent) -> Self {
+        let error = io::Error::new(io::ErrorKind::TimedOut, Silent);
+        Failed::application(error)
+    }
 }
 
 /// An error that one side reports, while the other, which can lose or replace
@@ -1105,6 +1144,8 @@ ours! {
         Http2Error,
         #[cfg(feature = "web")]
         Silent,
+        #[cfg(feature = "web")]
+        DriverFault,
         #[cfg(feature = "web")]
         crate::web::NoPlace,
         #[cfg(feature = "web")]

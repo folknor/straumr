@@ -104,7 +104,9 @@ pub(super) async fn furnish<W: Runs>(
 ) -> Result<(), Unsent> {
     if std::mem::replace(&mut stage.furnished, true) {
         // A body that was taken before looks like one of nothing.
-        return Err(Unsent::Refused(disagree("a body is furnished once")));
+        return Err(Unsent::Refused(disagree(
+            crate::DriverFault::RepeatedPreparation,
+        )));
     }
     let (declared, length) = (body.declared(response), body.length(response));
     let mut ready = match std::mem::take(&mut body.source) {
@@ -160,7 +162,7 @@ pub(super) async fn furnish<W: Runs>(
 fn admit(home: Home, whose: &Whose) -> Result<sync::Admitted, Unsent> {
     let Home::App(offload) = home else {
         // `Next::run` claims every reply. Without that no limit would hold.
-        let unclaimed = io::Error::other("no app has said where this body runs");
+        let unclaimed = io::Error::other(crate::DriverFault::MissingHome);
         return Err(Unsent::Refused(Failed::internal(unclaimed)));
     };
     // The reply may come from another app, which was called with a request of its own.

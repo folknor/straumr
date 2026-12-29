@@ -1087,7 +1087,7 @@ impl Wire for Direct<'_> {
         let ended = |failed: Failed| failed.shared(|lost| state.end(lost));
         let Some(upload) = lease.recall() else {
             // Nobody else takes it. The body is closed by now, so this is not for its reader.
-            let gone = io::Error::other("the connection did not come back from an upload");
+            let gone = io::Error::other(crate::DriverFault::LostLease);
             return Err(ended(Failed::internal(gone).at(Phase::Handler)));
         };
         *c = upload.conn;
@@ -1441,7 +1441,7 @@ impl Upload {
         }
     }
     fn full(&mut self) {
-        let full = Failed::internal(io::Error::other("parser input full"));
+        let full = Failed::internal(io::Error::other(crate::DriverFault::ParserFull));
         self.astray(full.at(Phase::Body));
     }
     fn receive(&mut self, ReadWait { start, end, limit }: ReadWait) {
@@ -1512,7 +1512,7 @@ impl Lent {
         // so nothing that follows them can be trusted.
         self.upload.clear_poison();
         if let Some(upload) = &mut *upload {
-            let panicked = io::Error::other("a read of the upload panicked");
+            let panicked = io::Error::other(crate::DriverFault::UploadPanic);
             upload.astray(Failed::internal(panicked).at(Phase::Body));
         }
         upload

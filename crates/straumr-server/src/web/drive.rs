@@ -718,7 +718,9 @@ async fn receive(
     let n = dest.len().min(cap);
     let dest = &mut dest[..n];
     if dest.is_empty() {
-        return Err(Failed::internal(io::Error::other("parser input full")));
+        return Err(Failed::internal(io::Error::other(
+            crate::DriverFault::ParserFull,
+        )));
     }
     let n = straumr_base::Transfer::Read
         .count(dest.len(), w.read(dest, d).await)
@@ -1176,9 +1178,7 @@ async fn commit<W: Wire>(
     // A response without content never runs its producer and needs no worker.
     if prepared.streams() {
         let ReplyBody::Stream(body) = &mut reply.body else {
-            return Err(Unsent::Refused(disagree(
-                "a reply declares a body it has not",
-            )));
+            return Err(Unsent::Refused(disagree(crate::DriverFault::MissingSource)));
         };
         furnish(w, site.whose, body, &reply.response, stage).await?;
     }
@@ -1193,7 +1193,7 @@ async fn commit<W: Wire>(
 }
 /// The engine and the reply have each their own idea of what is sent, by a fault of this
 /// server's own.
-pub(super) fn disagree(what: &'static str) -> Failed {
+pub(super) fn disagree(what: crate::DriverFault) -> Failed {
     Failed::internal(io::Error::other(what))
 }
 
@@ -1413,7 +1413,7 @@ async fn answer<W: Wire>(
         }
         BodyPlan::Stream(token) => {
             let started = outgoing.stage.start();
-            match started.ok_or_else(|| disagree("the engine waits for a body"))? {
+            match started.ok_or_else(|| disagree(crate::DriverFault::MissingBody))? {
                 Started::Push(_, work, chain) => {
                     let mut sink = Sink {
                         w: &mut *w,
@@ -1622,7 +1622,7 @@ fn http1<W: Wire>(
                                 if n == 0 {
                                     c.feed_eof();
                                 } else if c.feed(&first[..n]) != n {
-                                    let full = io::Error::other("HTTP head buffer is full");
+                                    let full = io::Error::other(crate::DriverFault::HeadFull);
                                     return Err(Failed::internal(full));
                                 }
                                 Ok(())
@@ -1718,9 +1718,7 @@ fn http1<W: Wire>(
                     return Ok(Next::Handoff(w, leftover, handoff));
                 }
                 _ => {
-                    return Err(
-                        disagree("a handoff that only one side knows of").at(Phase::Response)
-                    );
+                    return Err(disagree(crate::DriverFault::HandoffMismatch).at(Phase::Response));
                 }
             }
             // So that a goodbye knows of it as well.

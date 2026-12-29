@@ -99,6 +99,8 @@ pub enum ServerRefusal {
     Workers,
     /// The system gave no thread for a worker.
     WorkerThread,
+    /// A worker returned no result.
+    WorkerLost,
     /// Every place under a concurrency limit is taken, and so is every place to wait.
     Places,
     /// No place under a concurrency limit was free in time.

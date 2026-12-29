@@ -78,13 +78,13 @@ pub use events::{
     Streak, WaitsFor, next_connection_id,
 };
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
-#[cfg(feature = "web")]
-pub use failure::Http2Error;
 pub use failure::{
     BodyError, BodyFormat, Cancelled, ConnectionError, ContentError, DeclarationError,
     FailureCause, FieldError, Format, JsonPosition, ListenerError, ListenerOperation,
     MultipartLimit, MultipartProblem, Phase, UploadLimit,
 };
+#[cfg(feature = "web")]
+pub use failure::{DriverFault, Http2Error, Silent};
 mod setting;
 pub use setting::InvalidSetting;
 mod stop;

@@ -510,3 +510,15 @@ fn claimed(reply: &Reply) -> &Offload {
         _ => panic!("no stream"),
     }
 }
+
+#[test]
+fn a_closed_worker_channel_is_not_source_eof() {
+    let (sender, receiver) = async_channel::bounded(1);
+    drop(sender);
+    let mut reader = super::Checked::new(None, receiver);
+    let error = block_on(reader.read(&mut [0])).unwrap_err();
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref()),
+        Some(NoWorker::NoResult)
+    ));
+}

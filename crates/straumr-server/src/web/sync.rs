@@ -255,6 +255,8 @@ pub enum NoWorker {
     Full,
     /// The system has no thread to give.
     NoThread(Arc<io::Error>),
+    /// The result channel closed without delivering a result.
+    NoResult,
 }
 impl NoWorker {
     fn thread(error: io::Error) -> Self {
@@ -265,6 +267,7 @@ impl std::fmt::Debug for NoWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Full => f.write_str("Full"),
+            Self::NoResult => f.write_str("NoResult"),
             Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
         }
     }
@@ -273,6 +276,7 @@ impl std::fmt::Display for NoWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Full => "every worker under the limit is taken",
+            Self::NoResult => "the worker returned no result",
             Self::NoThread(_) => "no thread could be started for a worker",
         })
     }
@@ -283,7 +287,7 @@ where
 {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Full => None,
+            Self::Full | Self::NoResult => None,
             Self::NoThread(error) => Some(&**error),
         }
     }
@@ -292,6 +296,7 @@ impl From<NoWorker> for io::Error {
     fn from(error: NoWorker) -> Self {
         let kind = match &error {
             NoWorker::Full => io::ErrorKind::WouldBlock,
+            NoWorker::NoResult => io::ErrorKind::BrokenPipe,
             NoWorker::NoThread(error) => error.kind(),
         };
         Self::new(kind, error)
@@ -421,7 +426,7 @@ impl AsyncRead for Checked {
                 checked.map(|()| 0).map_err(terminal)
             }
             Some(Err(panic)) => panic.resume(),
-            None => Err(io::ErrorKind::UnexpectedEof.into()),
+            None => Err(NoWorker::NoResult.into()),
         })
     }
 }
@@ -480,11 +485,7 @@ async fn launch(
     match rx.recv().await {
         Ok(Ok(reply)) => reply,
         Ok(Err(panic)) => panic.resume(),
-        // The thread has ended before the job began.
-        Err(_) => {
-            let error = "the thread ended before its work began";
-            NoWorker::thread(io::Error::other(error)).into()
-        }
+        Err(_) => NoWorker::NoResult.into(),
     }
 }
 

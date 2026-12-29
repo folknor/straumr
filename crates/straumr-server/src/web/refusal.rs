@@ -23,6 +23,7 @@ impl Refusal {
     pub(crate) fn diagnostic(&self) -> ServerRefusal {
         match self {
             Self::Worker(NoWorker::Full) => ServerRefusal::Workers,
+            Self::Worker(NoWorker::NoResult) => ServerRefusal::WorkerLost,
             Self::Worker(NoWorker::NoThread(_)) => ServerRefusal::WorkerThread,
             Self::Place(NoPlace::Full) => ServerRefusal::Places,
             Self::Place(NoPlace::TimedOut) => ServerRefusal::PlaceTimeout,

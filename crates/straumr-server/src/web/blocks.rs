@@ -158,7 +158,7 @@ impl<'a, I> Blocks<'a, I> {
             }
             At::Failed(failed) => return Err(failed),
             At::Ended => (Block::End(0), At::Ended),
-            At::Broken => return Err(disagree("a body goes on after its failure")),
+            At::Broken => return Err(disagree(crate::DriverFault::ResumedAfterFailure)),
         };
         self.at = at;
         Ok(block)

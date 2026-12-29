@@ -65,14 +65,6 @@ A callback can return a streaming Response although it cannot supply the produce
 
 `tls/stream.rs::Wire` combines a slice, optional probe counter, restless and closing flags. A probe can deliberately coexist with nonblocking output. Model read mode and output policy independently, with scoped restoration around calls. `Channel::at_once` and the blocking Socket methods pass `(Option<usize>, bool)` for progress and output debt. Use a named result that distinguishes pending, EOF and bytes and preserves debt even on a successful read. `blocking/taken.rs::Attempt` already names Done and Later with readiness flags. Keep its guarantee that a write which took bytes reports them before any subsequent failure.
 
-## SRV-026 - Several failures of the drivers cannot be told apart
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-- `quiet::Silent` becomes another private `../failure::Silent`, exposed as Application and TimedOut. A source can return its own TimedOut. Export one typed source-silence reason or a public classifier that survives sharing through `Kept`. Keep the distinction between an application timeout and a wire timeout.
-- `drive::disagree`, the missing home in `stage::admit`, both parser-full cases, the missing lease in `Direct::exchange` and the missing prepared body use prose under Internal. Eliminate impossible states as above and use a closed driver fault for the remaining invariant failures. Preserve the existing typed `UsageError`, `BodyError`, `NoPlace` and `NoWorker` causes.
-- `sync::launch` maps a closed result channel to `NoWorker::NoThread` with invented prose about a thread ending before work began. `Checked::poll_read` maps a missing worker result to UnexpectedEof. Both have evidence only that no result arrived. Model worker disappearance separately from reservation failure and source EOF, then project it into a handler refusal or a failed source as appropriate.
-
 ## SRV-027 - The blocking server, the exchange and the web transport are not split by lifetime
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
