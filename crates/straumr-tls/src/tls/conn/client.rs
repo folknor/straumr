@@ -20,7 +20,7 @@ use crate::tls::codec::{
     SignatureScheme, hs_type, validate_new_session_ticket,
 };
 use crate::tls::crypto::kex::tls13::ClientExchange;
-use crate::tls::crypto::sign::{SigningSeed, sign_client_certificate_verify};
+use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content,
     lookup_suite,
@@ -31,7 +31,7 @@ use crate::tls::plan::ClientPlan;
 use crate::tls::{
     CertChain, CertificateMessageLimit, Due, Error, ExtensionRule, FormRule,
     HandshakeField as Field, HandshakeMessage as Message, InternalFault, ProtocolFault as Fault,
-    ProtocolVersion, ReferenceName, RetryRequest, SigningKey, VersionFault, Versions,
+    ProtocolVersion, ReferenceName, RetryRequest, VersionFault, Versions,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, crypto::default_suites};
@@ -108,7 +108,7 @@ pub(crate) struct SentHello {
     pub(super) groups: Vec<NamedGroup>,
     pub(super) schemes: Vec<SignatureScheme>,
     pub(super) extensions: Vec<ExtensionType>,
-    pub(super) signing_seed: Option<SigningSeed>,
+    pub(super) prepared_signer: Option<PreparedSigner>,
 }
 
 /// The client handshake progress, by what is due.
@@ -150,7 +150,7 @@ impl ClientState {
 pub(crate) struct Offered {
     /// Every ephemeral key there is, including unused reservations for a retry.
     exchange: ClientExchange,
-    signing_seed: Option<SigningSeed>,
+    prepared_signer: Option<PreparedSigner>,
     /// Those of the first hello, which the second has as well (RFC 8446 §4.1.2). Only
     /// its key shares are narrowed to the group that the retry selected.
     random: Random,
@@ -172,7 +172,7 @@ pub(super) enum Round {
 /// The ServerHello fixed the keys of the handshake.
 pub(crate) struct Keyed {
     pub(super) transcript: Transcript,
-    signing_seed: Option<SigningSeed>,
+    prepared_signer: Option<PreparedSigner>,
     random: Random,
     pub(super) extensions: Vec<ExtensionType>,
     pub(super) server: Box<ServerKeys>,
@@ -200,7 +200,7 @@ pub(crate) enum CertificateAnswer {
     Without,
     /// Our `CertificateVerify` is under this, which is on the list as RFC 8446 §4.4.3
     /// requires.
-    Under(SignatureScheme, Arc<EngineIdentity>),
+    Under(SignatureScheme),
 }
 
 /// What is left to complete the handshake once our `CertificateVerify` is out.
@@ -280,7 +280,7 @@ impl ClientConnection {
         let exchange = ClientExchange::new(groups, share_groups, rng)?;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
-        let signing_seed = SigningSeed::reserve(config.common.identity.as_deref(), rng)?;
+        let prepared_signer = PreparedSigner::reserve(config.common.identity.as_ref(), rng)?;
         let mut records = ConnectionCore::new_client(config.offers_tls12());
         let side = Client13 {
             config,
@@ -295,7 +295,7 @@ impl ClientConnection {
         records.emit_handshake(&hello)?;
         let offered = Offered {
             exchange,
-            signing_seed,
+            prepared_signer,
             random,
             suites,
             groups,
@@ -544,7 +544,7 @@ fn on_server_hello(
                     groups: offered.groups,
                     schemes: cx.side.config.plan.schemes.clone(),
                     extensions: offered.extensions,
-                    signing_seed: offered.signing_seed,
+                    prepared_signer: offered.prepared_signer,
                 }))
             }
             Round::First(_) => Err(VersionFault::Tls13NotSelected.into()),
@@ -615,7 +615,7 @@ fn on_server_hello(
     cx.observed.suite = Some(suite.id);
     let keyed = Keyed {
         transcript,
-        signing_seed: offered.signing_seed,
+        prepared_signer: offered.prepared_signer,
         random: offered.random,
         extensions: offered.extensions,
         server,
@@ -711,7 +711,7 @@ fn on_hello_retry_request(
         random,
         suites,
         groups,
-        signing_seed,
+        prepared_signer,
         ..
     } = *offered;
     let (hello, extensions) = cx.side.hello(random, &suites, &groups, &exchange, cookie)?;
@@ -720,7 +720,7 @@ fn on_hello_retry_request(
     cx.observed.retry = Some(Retry::Received(request));
     let offered = Offered {
         exchange,
-        signing_seed,
+        prepared_signer,
         random,
         suites,
         groups,
@@ -798,7 +798,7 @@ fn on_certificate(
                 crate::tls::version::Version::Tls13,
                 &request.signature_algorithms,
             )?;
-            Some(CertificateAnswer::Under(scheme, Arc::clone(own)))
+            Some(CertificateAnswer::Under(scheme))
         });
         #[cfg(test)]
         cx.side
@@ -861,7 +861,7 @@ fn on_finished(
 ) -> Step<Client13> {
     let Keyed {
         mut transcript,
-        signing_seed,
+        prepared_signer,
         random,
         extensions: _,
         server: keys,
@@ -892,7 +892,7 @@ fn on_finished(
         exporter,
         server,
     };
-    let (scheme, identity) = match answer {
+    let scheme = match answer {
         CertificateAnswer::NotAsked => return tail.finish(cx),
         // The empty one goes out without a CertificateVerify, and the
         // server's policy decides (RFC 8446 §4.4.2).
@@ -900,29 +900,25 @@ fn on_finished(
             send(cx.records, &mut tail.transcript, &certificate_message(&[]))?;
             return tail.finish(cx);
         }
-        CertificateAnswer::Under(scheme, identity) => (scheme, identity),
+        CertificateAnswer::Under(scheme) => scheme,
     };
     // Built and hashed, but not sent before there is a signature.
+    let signer = prepared_signer.ok_or(Error::InappropriateState)?;
+    let identity = Arc::clone(&signer.identity);
     let certificate = certificate_message(identity.chain());
     let th = tail.transcript.hash_with(&certificate);
-    let content = certificate_verify_content(false, th.as_slice());
+    let content = certificate_verify_content(crate::tls::crypto::Sender::Client, &th);
     let flight = Box::new(UnsignedFlight {
         unsigned: Unsigned { scheme, content },
         certificate,
         identity,
         tail,
     });
-    if matches!(flight.identity.key(), SigningKey::External { .. }) {
+    let Some(signature) =
+        signer.sign(ProtocolVersion::TLSv1_3, scheme, &flight.unsigned.content)?
+    else {
         return Ok(Progress::Continue(ClientState::Signature(flight)));
-    }
-    // What randomness this takes was reserved with the first hello.
-    let signature = sign_client_certificate_verify(
-        &flight.identity.key,
-        scheme,
-        &flight.unsigned.content,
-        signing_seed,
-        ProtocolVersion::TLSv1_3,
-    )?;
+    };
     flight.finish(cx, &signature)
 }
 

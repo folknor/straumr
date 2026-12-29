@@ -35,7 +35,7 @@ use crate::tls::crypto::Sender;
 #[cfg(test)]
 use crate::tls::crypto::default_suites;
 use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
-use crate::tls::crypto::sign::{SigningSeed, sign_client_certificate_verify};
+use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{Transcript, lookup_tls12};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::plan::ClientPlan;
@@ -142,7 +142,7 @@ pub(crate) struct Offered12 {
     random: Random,
     transcript: Transcript<()>,
     ephemerals: Ephemerals,
-    signing_seed: Option<SigningSeed>,
+    prepared_signer: Option<PreparedSigner>,
 }
 
 /// Both hellos are known.
@@ -151,7 +151,7 @@ pub(crate) struct Running12 {
     offer: Offer12,
     transcript: Transcript,
     ephemerals: Ephemerals,
-    signing_seed: Option<SigningSeed>,
+    prepared_signer: Option<PreparedSigner>,
 }
 
 /// The server has proved who it is, and sent its half of the key exchange.
@@ -162,7 +162,7 @@ pub(crate) struct Exchanged12 {
     /// Of the group that the server chose. The others are gone.
     own: EcdheKey,
     point: Vec<u8>,
-    signing_seed: Option<SigningSeed>,
+    prepared_signer: Option<PreparedSigner>,
 }
 
 /// Our flight is out.
@@ -180,7 +180,7 @@ pub(crate) enum CertificateAnswer12 {
     /// us send an empty `Certificate`, and the server decides whether that is fatal.
     Without,
     /// Our `CertificateVerify` is under this.
-    Under(SignatureScheme, Arc<EngineIdentity>),
+    Under(SignatureScheme),
 }
 
 /// An ephemeral key for every group we can be asked for, since a client learns the group
@@ -267,7 +267,7 @@ impl ClientConnection12 {
             schemes: config.tls12_signature_schemes(),
             ocsp: config.common.requests_ocsp(),
         };
-        let signing_seed = SigningSeed::reserve(config.common.identity.as_deref(), rng)?;
+        let prepared_signer = PreparedSigner::reserve(config.common.identity.as_ref(), rng)?;
         let side = Client12 {
             config,
             server_name,
@@ -282,7 +282,7 @@ impl ClientConnection12 {
             random,
             transcript,
             ephemerals,
-            signing_seed,
+            prepared_signer,
         };
         let state = ClientState12::ServerHello(Box::new(offered));
         Ok(Engine::at(side, records, state))
@@ -304,7 +304,7 @@ impl ClientConnection12 {
             mut groups,
             schemes,
             extensions,
-            signing_seed,
+            prepared_signer,
         } = hello;
         if !extensions.contains(&ExtensionType::EXTENDED_MASTER_SECRET) {
             return Err(Error::Internal(crate::tls::InternalFault::MissingEmsOffer));
@@ -325,7 +325,7 @@ impl ClientConnection12 {
             random,
             transcript,
             ephemerals,
-            signing_seed,
+            prepared_signer,
         };
         let side = Client12 {
             config,
@@ -490,7 +490,7 @@ fn on_server_hello(
         random: client_random,
         transcript,
         ephemerals,
-        signing_seed,
+        prepared_signer,
     } = offered;
     let common = &cx.side.config.common;
     let sh = ServerHello::decode(message.body())?;
@@ -603,7 +603,7 @@ fn on_server_hello(
         offer,
         transcript,
         ephemerals,
-        signing_seed,
+        prepared_signer,
     };
     let next = ClientState12::Certificate(Box::new(running), status.is_some());
     Ok(Progress::Continue(next))
@@ -622,7 +622,7 @@ fn on_server_key_exchange(
         offer,
         mut transcript,
         ephemerals,
-        signing_seed,
+        prepared_signer,
     } = running;
     let (server, exchange) = certificates.prove12(
         &cx.side.config.common,
@@ -640,7 +640,7 @@ fn on_server_key_exchange(
         server,
         own: ephemerals.choose(exchange.group)?,
         point: exchange.point,
-        signing_seed,
+        prepared_signer,
     };
     let next = ClientState12::ServerHelloDone(Box::new(exchanged), CertificateAnswer12::NotAsked);
     Ok(Progress::Continue(next))
@@ -690,7 +690,7 @@ fn on_server_hello_done(
         server,
         own,
         point: _,
-        signing_seed,
+        prepared_signer,
     } = *exchanged;
     drop(own);
 
@@ -702,7 +702,13 @@ fn on_server_hello_done(
     let chain = match answer {
         CertificateAnswer12::NotAsked => None,
         CertificateAnswer12::Without => Some(&[][..]),
-        CertificateAnswer12::Under(_, identity) => Some(identity.chain()),
+        CertificateAnswer12::Under(_) => Some(
+            prepared_signer
+                .as_ref()
+                .ok_or(Error::InappropriateState)?
+                .identity
+                .chain(),
+        ),
     };
     let certificate =
         chain.map(|chain| CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new()));
@@ -718,14 +724,15 @@ fn on_server_hello_done(
     // messages from CH up to and including ClientKeyExchange - the signer hashes
     // them internally per its scheme.
     let verify = match answer {
-        CertificateAnswer12::Under(scheme, identity) => {
-            let signature = sign_client_certificate_verify(
-                identity.key(),
-                *scheme,
-                transcript.buffered_bytes(),
-                signing_seed,
-                ProtocolVersion::TLSv1_2,
-            )?;
+        CertificateAnswer12::Under(scheme) => {
+            let signature = prepared_signer
+                .ok_or(Error::InappropriateState)?
+                .sign(
+                    ProtocolVersion::TLSv1_2,
+                    *scheme,
+                    transcript.buffered_bytes(),
+                )?
+                .ok_or(Error::InappropriateState)?;
             let verify = CertificateVerify {
                 scheme: *scheme,
                 signature: &signature,
@@ -785,7 +792,7 @@ fn answer_to(
     }
     let scheme = own.negotiate(crate::tls::version::Version::Tls12, &request.sig_schemes);
     Ok(scheme.map_or(CertificateAnswer12::Without, |scheme| {
-        CertificateAnswer12::Under(scheme, Arc::clone(own))
+        CertificateAnswer12::Under(scheme)
     }))
 }
 

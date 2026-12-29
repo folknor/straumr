@@ -7,11 +7,13 @@
 //! what is signed and how, and whose `verify(key, message, signature)` uses the parsed key and
 //! delegates to the underlying primitive.
 
+use super::{Secret, Sender};
 use crate::signature_registry::{
     Operation, RsaForm, SCHEMES, SignaturePolicy, Use, ecdsa_scheme, find_by_tls_scheme,
     mldsa_scheme, operation, rsa_fits,
 };
 use crate::tls::codec::SignatureScheme;
+use crate::tls::opts::EngineIdentity;
 use crate::tls::{
     Error, HandshakeMessage, InternalFault, ProtocolFault, ProtocolVersion, SigningKey,
 };
@@ -19,6 +21,7 @@ use crate::tls::{
 use crate::x509::Certificate;
 use crate::x509::Error as X509Error;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
 #[cfg(test)]
@@ -35,13 +38,13 @@ const SIG_PREFIX: [u8; 64] = [0x20; 64];
 /// Builds the octet string signed in a `CertificateVerify`:
 /// `0x20 * 64 || context_string || 0x00 || Transcript-Hash(Handshake Context)`.
 ///
-/// `server` selects the server context string (the peer that signs during a
+/// The sender selects the server context string (the peer that signs during a
 /// normal 1-RTT handshake) versus the client one (client authentication).
-pub(crate) fn certificate_verify_content(server: bool, transcript_hash: &[u8]) -> Vec<u8> {
-    let context: &[u8] = if server {
-        b"TLS 1.3, server CertificateVerify"
-    } else {
-        b"TLS 1.3, client CertificateVerify"
+pub(crate) fn certificate_verify_content(sender: Sender, digest: &Secret) -> Vec<u8> {
+    let transcript_hash = digest.as_slice();
+    let context: &[u8] = match sender {
+        Sender::Server => b"TLS 1.3, server CertificateVerify",
+        Sender::Client => b"TLS 1.3, client CertificateVerify",
     };
     let mut out = Vec::with_capacity(SIG_PREFIX.len() + context.len() + 1 + transcript_hash.len());
     out.extend_from_slice(&SIG_PREFIX);
@@ -100,20 +103,51 @@ fn sign_rsa<R: RngCore + CryptoRng>(
 /// the connection. Reserve signing entropy for local RSA and ML-DSA identities.
 /// A version handoff transfers ownership and signing consumes it once. Boxed, so that
 /// handing it on leaves no copy behind.
-pub(crate) struct SigningSeed(Box<Zeroizing<[u8; 32]>>);
-
-impl SigningSeed {
+pub(crate) struct PreparedSigner {
+    pub(crate) identity: Arc<EngineIdentity>,
+    mode: SigningMode,
+}
+enum SigningMode {
+    Deterministic,
+    Seeded(Box<Zeroizing<[u8; 32]>>),
+    External,
+}
+impl PreparedSigner {
     pub(crate) fn reserve(
-        cert: Option<&crate::tls::opts::EngineIdentity>,
+        cert: Option<&Arc<EngineIdentity>>,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Option<Self>, Error> {
-        if !cert.is_some_and(|cert| matches!(cert.key(), SigningKey::Rsa(_) | SigningKey::MlDsa(_)))
-        {
+        let Some(identity) = cert else {
             return Ok(None);
+        };
+        let mode = match identity.key() {
+            SigningKey::Rsa(_) | SigningKey::MlDsa(_) => {
+                let mut seed = Box::new(Zeroizing::new([0; 32]));
+                rng.try_fill_bytes(&mut seed[..]).map_err(Error::Entropy)?;
+                SigningMode::Seeded(seed)
+            }
+            SigningKey::Ecdsa(_) => SigningMode::Deterministic,
+            SigningKey::External { .. } => SigningMode::External,
+        };
+        Ok(Some(Self {
+            identity: Arc::clone(identity),
+            mode,
+        }))
+    }
+    /// Only an external signer suspends the flight.
+    pub(crate) fn sign(
+        self,
+        version: ProtocolVersion,
+        scheme: SignatureScheme,
+        content: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        match self.mode {
+            SigningMode::External => Ok(None),
+            mode => {
+                sign_client_certificate_verify(self.identity.key(), scheme, content, mode, version)
+                    .map(Some)
+            }
         }
-        let mut seed = Box::new(Zeroizing::new([0; 32]));
-        rng.try_fill_bytes(&mut seed[..]).map_err(Error::Entropy)?;
-        Ok(Some(Self(seed)))
     }
 }
 
@@ -303,22 +337,26 @@ impl SigningKey {
 ///
 /// The caller selects a scheme allowed by the CertificateRequest and
 /// protocol version. External signing suspends before reaching this path.
-pub(crate) fn sign_client_certificate_verify(
+fn sign_client_certificate_verify(
     key: &SigningKey,
     scheme: SignatureScheme,
     content: &[u8],
-    seed: Option<SigningSeed>,
+    mode: SigningMode,
     version: crate::tls::ProtocolVersion,
 ) -> Result<Vec<u8>, Error> {
-    let mut rng = seed
-        .map(|seed| {
+    let mut rng = match mode {
+        SigningMode::External => return Err(Error::InappropriateState),
+        SigningMode::Deterministic => None,
+        SigningMode::Seeded(seed) => {
             let mut context = b"TLS client CertificateVerify".to_vec();
             context.extend_from_slice(&version.as_u16().to_be_bytes());
             context.extend_from_slice(&scheme.codepoint().to_be_bytes());
-            straumr_crypto::rng::HmacDrbg::<Sha256>::new(&seed.0[..], &[], &context)
-        })
-        .transpose()
-        .map_err(Error::Entropy)?;
+            Some(
+                straumr_crypto::rng::HmacDrbg::<Sha256>::new(&seed[..], &[], &context)
+                    .map_err(Error::Entropy)?,
+            )
+        }
+    };
     key.sign(version, scheme, content, rng.as_mut())
 }
 

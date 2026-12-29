@@ -55,7 +55,7 @@ impl ClientConnection {
         let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
         let keyed = Keyed {
             transcript: transcript.with_alg(suite.hash),
-            signing_seed: offered.signing_seed,
+            prepared_signer: offered.prepared_signer,
             random: offered.random,
             extensions: offered.extensions,
             server: Box::new(ServerKeys {
@@ -77,7 +77,7 @@ impl ClientConnection {
         match self.state_now() {
             ClientState::Certificate(_, CertificateAnswer::NotAsked) => None,
             ClientState::Certificate(_, CertificateAnswer::Without) => Some(None),
-            ClientState::Certificate(_, CertificateAnswer::Under(scheme, _)) => Some(Some(*scheme)),
+            ClientState::Certificate(_, CertificateAnswer::Under(scheme)) => Some(Some(*scheme)),
             _ => panic!("no Certificate is due"),
         }
     }

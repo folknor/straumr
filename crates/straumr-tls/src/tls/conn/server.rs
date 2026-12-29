@@ -612,7 +612,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     // The signature input is the transcript hash
     // through Certificate.
     let th = signing.transcript.current_hash();
-    let content = certificate_verify_content(true, th.as_slice());
+    let content = certificate_verify_content(crate::tls::crypto::Sender::Server, &th);
     #[cfg(test)]
     {
         cx.side.signed_under = Some(scheme);

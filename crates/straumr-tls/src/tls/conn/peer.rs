@@ -139,7 +139,7 @@ impl ServerCertificates {
             HandshakeMessage::CertificateVerify,
             scheme,
             &key,
-            &certificate_verify_content(true, transcript.current_hash().as_slice()),
+            &certificate_verify_content(Sender::Server, &transcript.current_hash()),
             signature,
             &common.signature_policy,
         )?;
@@ -380,7 +380,7 @@ impl JudgedClient {
         message: Received<'_>,
     ) -> Result<ClientIdentity, Error> {
         let CertificateVerify { scheme, signature } = verify_message13(message, offered)?;
-        let content = certificate_verify_content(false, transcript.current_hash().as_slice());
+        let content = certificate_verify_content(Sender::Client, &transcript.current_hash());
         self.verify(ProtocolVersion::TLSv1_3, scheme, &content, signature)?;
         transcript.update(message.raw());
         Ok(self.proven(scheme))

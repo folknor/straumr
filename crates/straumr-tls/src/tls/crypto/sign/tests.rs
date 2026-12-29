@@ -80,7 +80,7 @@ fn every_server_key_type_round_trips_certificate_verify() {
     use straumr_crypto::keys::AnyPublicKey;
 
     let mut rng = crate::test_util::drbg(b"cv-all-keys", b"nonce");
-    let content = certificate_verify_content(true, &[0x5a; 32]);
+    let content = certificate_verify_content(Sender::Server, &Secret::from([0x5a; 32]));
 
     let rsa = crate::test_util::rsa_test_key_a();
     let p256 = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -207,7 +207,7 @@ fn every_server_key_type_round_trips_certificate_verify() {
         verify_signature(TLS13, SIGNED, scheme, pk, &content, &sig, &policy)
             .unwrap_or_else(|e| panic!("{algo}: {e:?}"));
         // Wrong content: a bad signature, never a decode/misbehaviour error.
-        let other = certificate_verify_content(false, &[0x5a; 32]);
+        let other = certificate_verify_content(Sender::Client, &Secret::from([0x5a; 32]));
         assert!(matches!(
             verify_signature(TLS13, SIGNED, scheme, pk, &other, &sig, &policy),
             Err(Error::PeerSignatureInvalid(_))
@@ -248,7 +248,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
     use straumr_crypto::keys::PssRestriction;
 
     let mut rng = crate::test_util::drbg(b"cv-pss-forms", b"nonce");
-    let content = certificate_verify_content(true, &[0x5a; 32]);
+    let content = certificate_verify_content(Sender::Server, &Secret::from([0x5a; 32]));
     let rsa = crate::test_util::rsa_test_key_a();
     let policy = SignaturePolicy::modern();
     let rsae_key = AnyPublicKey::Rsa(rsa.public_key().clone());
@@ -321,7 +321,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
                 &key,
                 pss,
                 msg,
-                Some(SigningSeed(Box::new(Zeroizing::new([byte; 32])))),
+                SigningMode::Seeded(Box::new(Zeroizing::new([byte; 32]))),
                 crate::tls::ProtocolVersion::TLSv1_3,
             )
             .unwrap()
@@ -335,7 +335,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
                 &key,
                 pss,
                 &content,
-                None,
+                SigningMode::Deterministic,
                 crate::tls::ProtocolVersion::TLSv1_3
             ),
             Err(Error::InappropriateState)
@@ -583,7 +583,7 @@ fn rfc8448_certificate_verify() {
     transcript.extend_from_slice(&flight[0..485]);
     let th = Sha256::digest(&transcript);
 
-    let content = certificate_verify_content(true, th.as_ref());
+    let content = certificate_verify_content(Sender::Server, &Secret::from(th));
 
     // CertificateVerify message at flight[485..621]: 0f 00 00 84 | 08 04 |
     // 00 80 | sig(128).
@@ -733,7 +733,7 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
             &SigningKey::Rsa(rsa.clone()),
             scheme,
             msg,
-            Some(SigningSeed(Box::new(Zeroizing::new([1; 32])))),
+            SigningMode::Seeded(Box::new(Zeroizing::new([1; 32]))),
             crate::tls::ProtocolVersion::TLSv1_2,
         )
         .unwrap();

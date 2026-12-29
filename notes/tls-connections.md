@@ -87,12 +87,6 @@ The classifications agree on usable production 1.2 identities. They differ on an
 
 Own the family projection on `SigKind` from an actual public key, the certificate type on that family, and local capability on the prepared signer. `ServerPlan::new` already filters suites by family. `server12::on_client_hello` allocates a fresh filtered candidate list from a second classification. Production should carry the resolved compatible suites. The test-only `ServerConfig12::from_key` uses a plan of defaults, so make that constructor resolve the family too. The peer's proof against the negotiated suite is an independent obligation and stays.
 
-## HND-027 - The role of the signer, the randomness and the key travel as loose arguments
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`crypto/sign.rs::certificate_verify_content(server: bool, transcript_hash: &[u8])` has four production call sites in `conn/client.rs`, `conn/server.rs` and both peer proof paths in `conn/peer.rs`. Use a signer role and a transcript digest. `SigningSeed::reserve` and `SigningKey::sign` pass optional randomness separately from the key. Represent a prepared client signer as deterministic local, seeded local or external. Keep scheme, signed content and the selected identity in a single pending signature operation. The existing check of the returned signature against the leaf remains essential.
-
 # What reaches a verifier
 
 ## HND-029 - Positions, entries and judgements are plain integers of one type
