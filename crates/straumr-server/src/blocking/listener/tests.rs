@@ -3,6 +3,18 @@ use crate::admission::Stop;
 #[cfg(feature = "web")]
 use std::task::Wake;
 
+#[cfg(unix)]
+#[test]
+fn a_listener_changes_mode_only_when_ready() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let clone = listener.try_clone().unwrap();
+    let socket = socket2::SockRef::from(&clone);
+    let server = Server::from_listener(listener, Config::default()).unwrap();
+    assert!(!socket.nonblocking().unwrap());
+    let _ready = server.into_listener().0.ready().unwrap();
+    assert!(socket.nonblocking().unwrap());
+}
+
 #[test]
 fn wait_resource_pressure_and_listener_context() {
     assert!(retryable_wait(&io::ErrorKind::OutOfMemory.into()));

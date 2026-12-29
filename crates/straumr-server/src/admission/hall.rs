@@ -434,17 +434,17 @@ impl<D: Driver> Seat<D> {
         let Some(stage) = stage(&state) else {
             return false;
         };
-        let entered = state.places.enter(self.id, stage);
-        if entered.kept
-            && let Some(holder) = state.places.holder_mut(self.id)
-        {
+        let super::Entered::Kept { wake } = state.places.enter(self.id, stage) else {
+            return false;
+        };
+        if let Some(holder) = state.places.holder_mut(self.id) {
             also(holder);
         }
         drop(state);
-        if entered.wake {
+        if wake {
             self.hall.driver.ring(Change::Room);
         }
-        entered.kept
+        true
     }
 }
 impl<D: Driver> Drop for Seat<D> {

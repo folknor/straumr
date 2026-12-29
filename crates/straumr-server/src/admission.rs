@@ -192,11 +192,24 @@ pub(crate) struct Places<W> {
 /// What came of a change of stage.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Entered {
-    /// False if the connection has lost its place, and has to close.
-    pub kept: bool,
-    /// The accept loop waits for a connection like this one.
-    pub wake: bool,
+pub(crate) enum Entered {
+    Rejected,
+    Kept { wake: bool },
+}
+
+#[cfg(test)]
+impl Entered {
+    fn kept(self) -> bool {
+        matches!(self, Self::Kept { .. })
+    }
+}
+
+/// Prefer the oldest idle peer, then the earliest expired head. The
+/// connection number breaks ties within each class.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Idle(Instant),
+    LateHead(Deadline),
 }
 
 impl<W> Places<W> {
@@ -269,10 +282,12 @@ impl<W> Places<W> {
             }
             kept
         });
-        let kept = entered.unwrap_or(false);
-        Entered {
-            kept,
-            wake: kept && self.uncovered && stage != Stage::Busy,
+        if entered == Some(true) {
+            Entered::Kept {
+                wake: self.uncovered && stage != Stage::Busy,
+            }
+        } else {
+            Entered::Rejected
         }
     }
     /// It closes by itself from here on. Whether it had to.
@@ -342,8 +357,8 @@ impl<W> Places<W> {
                 Stage::Busy => {}
                 // The sample may be older than this, and the peers of that time gone.
                 Stage::Idle(since) if since > now => next = next.min(Deadline::at(since)),
-                Stage::Idle(since) => ready.push((false, Deadline::at(since), id)),
-                Stage::Head(from) if from.passed(now) => ready.push((true, from, id)),
+                Stage::Idle(since) => ready.push((Priority::Idle(since), id)),
+                Stage::Head(from) if from.passed(now) => ready.push((Priority::LateHead(from), id)),
                 Stage::Head(from) => next = next.min(from),
             }
         }
@@ -351,7 +366,7 @@ impl<W> Places<W> {
         ready.truncate(wanted);
         self.uncovered = ready.len() < wanted;
         let mut victims = Vec::with_capacity(ready.len());
-        for (.., id) in ready {
+        for (_, id) in ready {
             let listener = self.change(id, |place| {
                 place.evicted = Some(demand.last);
                 place.listener
@@ -490,9 +505,9 @@ mod tests {
     fn whoever_is_idle_goes_first_and_then_who_is_late() {
         let now = Instant::now();
         let mut places = places(now, 5);
-        assert!(places.enter(3, Stage::Idle(now + STEP)).kept);
-        assert!(places.enter(4, Stage::Idle(now)).kept);
-        assert!(places.enter(5, Stage::Busy).kept);
+        assert!(places.enter(3, Stage::Idle(now + STEP)).kept());
+        assert!(places.enter(4, Stage::Idle(now)).kept());
+        assert!(places.enter(5, Stage::Busy).kept());
         let limit = 5;
         assert_eq!(
             evict(&mut places, None, limit, now),
@@ -506,7 +521,7 @@ mod tests {
         let late = now + STEP * 3;
         assert_eq!(evict(&mut places, waiting(0, 0), limit, late).0, [4]);
         assert_eq!(evict(&mut places, waiting(0, 2), limit, late).0, [3, 1]);
-        assert!(!places.enter(1, Stage::Busy).kept);
+        assert!(!places.enter(1, Stage::Busy).kept());
         assert!(places.close(1) && places.evicted(1));
         assert!(!places.close(2));
     }
@@ -571,13 +586,13 @@ mod tests {
         assert_eq!(none(&mut places, now), (vec![], from));
         // Handing it to the application ends that, and it is asked for the next.
         let entered = places.enter(1, Stage::Busy);
-        assert_eq!((entered.kept, entered.wake), (true, false));
+        assert_eq!(entered, Entered::Kept { wake: false });
         let later = now + STEP * 9;
         assert_eq!(none(&mut places, later), (vec![], Deadline::NEVER));
         let entered = places.enter(1, Stage::Idle(later));
-        assert_eq!((entered.kept, entered.wake), (true, true));
+        assert_eq!(entered, Entered::Kept { wake: true });
         // The first byte of the next one: that has a time of its own.
-        assert!(places.enter(1, places.head(later)).kept);
+        assert!(places.enter(1, places.head(later)).kept());
         assert_eq!(none(&mut places, later).1, Deadline::at(later + STEP * 2));
         assert_eq!(none(&mut places, later + STEP * 2).0, [1]);
 
@@ -594,7 +609,7 @@ mod tests {
         let now = Instant::now();
         let mut places = places(now, 1);
         let later = now + STEP;
-        assert!(places.enter(1, Stage::Idle(later)).kept);
+        assert!(places.enter(1, Stage::Idle(later)).kept());
         let asked = evict(&mut places, waiting(0, 0), 1, now);
         assert_eq!(asked, (vec![], Deadline::at(later)));
         assert_eq!(evict(&mut places, waiting(0, 0), 1, later).0, [1]);
@@ -624,11 +639,14 @@ mod tests {
         let late = now + STEP * 2;
         let mut places = places(now, 4);
         assert_eq!(evict(&mut places, waiting(0, 1), 4, late).0, [1, 2]);
-        assert!(places.enter(3, Stage::Busy).kept);
-        assert!(places.enter(4, Stage::Busy).kept);
+        assert!(places.enter(3, Stage::Busy).kept());
+        assert!(places.enter(4, Stage::Busy).kept());
         assert_eq!(evict(&mut places, waiting(1, 2), 4, late).0, [0; 0]);
         // So the accept loop is told as soon as somebody could go.
-        assert!(places.enter(4, Stage::Idle(late)).wake);
+        assert_eq!(
+            places.enter(4, Stage::Idle(late)),
+            Entered::Kept { wake: true }
+        );
         assert_eq!(evict(&mut places, waiting(1, 2), 4, late).0, [4]);
         assert_eq!(evict(&mut places, waiting(1, 2), 4, late).0, [0; 0]);
     }
@@ -643,7 +661,7 @@ mod tests {
         for idle in [true, false] {
             let mut places = places(now, 3);
             for id in 1..=if idle { 3 } else { 2 } {
-                assert!(places.enter(id, Stage::Idle(now)).kept);
+                assert!(places.enter(id, Stage::Idle(now)).kept());
             }
             assert_eq!(evict(&mut places, waiting(0, 0), 3, late).0, [1]);
             assert_eq!(evict(&mut places, waiting(0, 1), 3, late).0, [2]);
@@ -654,7 +672,7 @@ mod tests {
             places.admit(5, 0, late, ());
 
             assert!(places.remove(1).is_some());
-            assert!(places.enter(4, Stage::Idle(late)).kept);
+            assert!(places.enter(4, Stage::Idle(late)).kept());
             let third = evict(&mut places, waiting(2, 2), 3, late);
             assert_eq!(third, (vec![], Deadline::NEVER));
         }
@@ -668,7 +686,7 @@ mod tests {
         let limit = 4;
         let idle = |places: &mut Places<()>, id: u64| {
             let since = now + Duration::from_secs(id);
-            assert!(places.enter(id, Stage::Idle(since)).kept);
+            assert!(places.enter(id, Stage::Idle(since)).kept());
         };
         let full = || {
             let mut places = places(now, limit as u64);

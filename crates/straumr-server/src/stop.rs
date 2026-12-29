@@ -25,18 +25,39 @@ use straumr_base::{
 };
 use straumr_time::Sleeper;
 
-const LIVE: u8 = 0;
-const STOPPED: u8 = 1;
-/// Nobody is left who could stop it.
-const ABANDONED: u8 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum End {
+    Stopped = 1,
+    Abandoned = 2,
+}
+
+/// Zero while live. Only the first transition publishes an end.
+#[derive(Default)]
+struct Publication(AtomicU8);
+impl Publication {
+    fn end(&self) -> Option<End> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(End::Stopped),
+            2 => Some(End::Abandoned),
+            _ => unreachable!("only End values can be published"),
+        }
+    }
+
+    fn publish(&self, end: End) -> bool {
+        self.0
+            .compare_exchange(0, end as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 #[derive(Default)]
 struct Shared {
-    /// It leaves `LIVE` once.
-    state: AtomicU8,
+    state: Publication,
     line: StopLineLock<Line>,
 }
-/// Everybody who waits. Nobody comes in once the state is no longer `LIVE`.
+/// Everybody who waits. Nobody comes in once an end has been published.
 #[derive(Default)]
 struct Line {
     /// How many have ever waited, which numbers them.
@@ -61,12 +82,9 @@ impl Place {
     }
 }
 impl Shared {
-    fn state(&self) -> u8 {
-        self.state.load(Ordering::Acquire)
-    }
     fn join(&self) -> Option<(u64, Arc<Place>)> {
         let mut line = self.line.lock();
-        if self.state() != LIVE {
+        if self.state.end().is_some() {
             return None;
         }
         let id = line.joined;
@@ -91,9 +109,7 @@ impl Shared {
 struct Owner(Arc<Shared>);
 impl Drop for Owner {
     fn drop(&mut self) {
-        let state = &self.0.state;
-        let left = state.compare_exchange(LIVE, ABANDONED, Ordering::AcqRel, Ordering::Acquire);
-        if left.is_ok() {
+        if self.0.state.publish(End::Abandoned) {
             // A task that waits for what never comes would otherwise be kept by its own waker.
             self.0.empty().into_iter().for_each(discard);
         }
@@ -145,10 +161,10 @@ impl StopSource {
     /// Whether this caller was the first to mark the stop. This runs no code
     /// of anybody else's, so it can be called under a lock.
     pub(crate) fn mark(&self) -> bool {
-        self.0.0.state.swap(STOPPED, Ordering::AcqRel) == LIVE
+        self.0.0.state.publish(End::Stopped)
     }
     pub(crate) fn is_marked(&self) -> bool {
-        self.0.0.state() == STOPPED
+        self.0.0.state.end() == Some(End::Stopped)
     }
     /// Tell those who wait of the [mark](Self::mark).
     pub(crate) fn notify(&self) {
@@ -175,7 +191,7 @@ impl StopToken {
     /// Whether the stop is there. It stays.
     #[must_use]
     pub fn stopping(&self) -> bool {
-        self.state() == STOPPED
+        self.state() == Some(End::Stopped)
     }
     /// Wait for the stop.
     ///
@@ -215,10 +231,12 @@ impl StopToken {
     }
     /// Whether it makes sense to look again.
     pub(crate) fn can_stop(&self) -> bool {
-        self.state() != ABANDONED
+        self.state() != Some(End::Abandoned)
     }
-    fn state(&self) -> u8 {
-        self.0.as_ref().map_or(ABANDONED, |shared| shared.state())
+    fn state(&self) -> Option<End> {
+        self.0
+            .as_ref()
+            .map_or(Some(End::Abandoned), |shared| shared.state.end())
     }
     fn shown(&self, name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(name)
@@ -264,13 +282,12 @@ impl Future for Stopped {
         }
         // Behind the waker. A stop from here on finds it.
         match self.token.state() {
-            LIVE => Poll::Pending,
-            state => {
+            None => Poll::Pending,
+            Some(end) => {
                 self.leave();
-                if state == STOPPED {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
+                match end {
+                    End::Stopped => Poll::Ready(()),
+                    End::Abandoned => Poll::Pending,
                 }
             }
         }
@@ -296,6 +313,18 @@ mod tests {
         thread,
     };
     use straumr_test_support::{AskedClock, HandClock, patience, watched};
+
+    #[test]
+    fn only_the_first_end_is_published() {
+        for first in [End::Stopped, End::Abandoned] {
+            let state = Publication::default();
+            assert_eq!(state.end(), None);
+            assert!(state.publish(first));
+            assert!(!state.publish(End::Stopped));
+            assert!(!state.publish(End::Abandoned));
+            assert_eq!(state.end(), Some(first));
+        }
+    }
 
     const BEYOND: Duration = Duration::from_secs(3600);
 

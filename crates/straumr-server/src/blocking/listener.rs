@@ -621,28 +621,29 @@ pub struct Server {
 impl Server {
     pub fn bind(addr: impl ToSocketAddrs, config: Config) -> io::Result<Self> {
         config.validate()?;
-        Self::open(TcpListener::bind(addr)?, config)
+        Ok(Self::open(TcpListener::bind(addr)?, config))
     }
 
     pub fn from_listener(listener: TcpListener, config: Config) -> io::Result<Self> {
         config.validate()?;
-        Self::open(listener, config)
+        Ok(Self::open(listener, config))
     }
 
-    fn open(listener: TcpListener, config: Config) -> io::Result<Self> {
-        listener.set_nonblocking(true)?;
+    fn open(listener: TcpListener, config: Config) -> Self {
+        // Listen::ready owns the mode change for every source, once the
+        // listener has its final number for setup errors.
         let events = Events::default();
         events.stop.configure(
             Arc::clone(config.transport.clocks.clock()),
             config.admission,
         );
-        Ok(Self {
+        Self {
             listener,
             config,
             events,
             security: Security::Plain,
             number: 0,
-        })
+        }
     }
 
     /// The number of the listener in events and errors, which is zero otherwise. It tells

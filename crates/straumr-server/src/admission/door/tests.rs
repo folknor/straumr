@@ -177,7 +177,7 @@ fn nobody_gets_a_place_whose_time_is_up() {
                 .lock()
                 .places
                 .enter(first.arrival.id, Stage::Busy)
-                .kept
+                .kept()
         );
         assert!(door.accepted(0, Ok(("second", PEER))).is_none());
         assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP * 2));

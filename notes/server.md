@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Admission and shutdown
 
-## SRV-001 - A listener is prepared twice, with two kinds of error
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**The same listener is prepared twice with different errors.** `blocking::Server::open` sets nonblocking mode, then `Listen::ready` calls `Source::prepare` on that listener again. The first error is a bare IO error, the second a numbered `ListenerError` for "get ready". The second check can still matter when a caller retains a cloned listener and changes its mode. Make the transition to ready the single owner, or explicitly distinguish early configuration from reassertion and use the same operation error for both. Test the from-listener path with a clone and check the source chain. A prepared-listener type can constrain the accept loop.
-
 ## SRV-002 - A wake mechanism that cannot be opened fails differently by system
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
@@ -87,23 +81,11 @@ Split standalone connection settings from listener admission. `serve_connection`
 
 `Arrival.id`, `Seat.id`, `Whose.id`, server numbers, worker numbers, stop waiter numbers and queue ordinals are all u64. `Place.evicted: Option<u64>` is particularly opaque. The payload is the last queue ticket this eviction can cover, **not** a connection identifier. Give Demand a range of QueueTicket and the mark a named covered-through ticket. Give the shared diagnostic identity ConnectionId, ServerId and ListenerNumber, with a separate caller-supplied or unassigned origin for standalone connections. `events.rs` already constructs `straumr_diagnostics::ServerConnection`. Reuse a single identity from acceptance through reporting instead of rebuilding triples. Keep Peer out of the process-wide projection.
 
-## SRV-009 - The order of eviction and the answer to a change are tuples of flags
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Places::evict` sorts `(false, idle_since, id)` before `(true, grace_end, id)`. Model the order explicitly as Idle then LateHead, with the relevant time in each and the ID as tie breaker. `Entered { kept, wake }` admits rejecting a change while waking the listener for that change. Return Rejected or Kept with an optional notification. The queue coverage algorithm and tests for stale marks are worth keeping.
-
 ## SRV-010 - Forced, expired and clean ends of a server look alike
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
 
 `Stop::Over { reason, cut }` can express Forced without a cut. Expiry can be noticed by a worker before the listener performs a cut. Name that intermediate state explicitly. `Hall::drain` calls cut with Expired even on a clean empty drain, and `Completion` retains only survivors. `ListenerEvent::Stopping { forced: true }` covers both explicit abort and the expiry cut with survivors. A consumer cannot distinguish those from the bit, and a clean drain should not need a fictional expiry. Return a completion with reason and count, project it to Drained and the serve result, and keep first-reason semantics. Keep pending graceful and forced notifications in order. `blocking/listener/tests.rs` covers first reason, clean drain, sampling races and late departures.
-
-## SRV-011 - The states of a stop are bytes
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`stop.rs` has a separate one-way publication mechanism. Hide its AtomicU8 and LIVE, STOPPED, ABANDONED behind a closed state and transition API. Today any unrecognised non-live byte in Stopped::poll behaves like abandonment. Preserve the split between mark and notify, the second observation after installing the waker, and the last-source cleanup. This token cannot replace the hall's drain state.
 
 ## SRV-012 - The number of a listener is computed in several places
 
