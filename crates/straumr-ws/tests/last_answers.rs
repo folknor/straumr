@@ -102,7 +102,7 @@ where
             let Message::Close(Some(close)) = ws.read().unwrap() else {
                 panic!("no Close")
             };
-            assert_eq!(close.code, CloseCode::POLICY_VIOLATION);
+            assert_eq!(close.code(), CloseCode::POLICY_VIOLATION);
         }
         assert!(went(&ws.read().unwrap_err()));
         let end = Instant::now();

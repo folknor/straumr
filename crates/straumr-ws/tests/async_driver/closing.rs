@@ -249,10 +249,9 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
     assert_eq!(next(&mut ws).await, Message::text("last words"));
     assert_eq!(
         next(&mut ws).await,
-        Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::POLICY_VIOLATION,
-            reason: "no".into()
-        }))
+        Message::Close(Some(
+            OwnedCloseFrame::new(CloseCode::POLICY_VIOLATION, "no").unwrap()
+        ))
     );
     assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
     assert!(ws.recv().await.is_none());
@@ -512,10 +511,9 @@ async fn test_async_finish_lets_the_close_survive_unread_input() {
     });
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),
-        Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::MESSAGE_TOO_BIG,
-            reason: String::new()
-        }))
+        Message::Close(Some(
+            OwnedCloseFrame::new(CloseCode::MESSAGE_TOO_BIG, "").unwrap()
+        ))
     );
     sending.abort();
     drop(sending.await);

@@ -64,7 +64,7 @@ fn run(conn: &mut Connection, pieces: &[&[u8]], all: bool) -> (Vec<Seen>, Vec<u8
                     Ok(Event::Ping(p)) => Seen::Ping(p.to_vec()),
                     Ok(Event::Pong(p)) => Seen::Pong(p.to_vec()),
                     Ok(Event::Close(c)) => {
-                        Seen::Close(c.map(|f| (f.code.as_u16(), f.reason.to_string())))
+                        Seen::Close(c.map(|f| (f.code().as_u16(), f.reason().to_string())))
                     }
                     Ok(_) => break,
                     Err(e) => Seen::Error(e),

@@ -146,20 +146,7 @@ impl Event<'_> {
 }
 
 fn owned_close(frame: Option<CloseFrame<'_>>) -> Result<Option<crate::OwnedCloseFrame>, WsError> {
-    let Some(frame) = frame else { return Ok(None) };
-    if frame.reason.len() > 123 {
-        return Err(WsError::Refused(crate::CallRefusal::ReasonTooLong));
-    }
-    // budget: fixed: at most 123 bytes
-    let mut reason = String::new();
-    reason
-        .try_reserve_exact(frame.reason.len())
-        .map_err(|_| WsError::AllocationFailed)?;
-    reason.push_str(frame.reason);
-    Ok(Some(crate::OwnedCloseFrame {
-        code: frame.code,
-        reason,
-    }))
+    frame.map(crate::OwnedCloseFrame::try_from).transpose()
 }
 
 #[derive(Debug)]

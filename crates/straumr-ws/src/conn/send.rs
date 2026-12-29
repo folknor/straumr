@@ -477,23 +477,12 @@ impl Writer {
         self.queue.control(opcode, payload).map_err(unsent)
     }
 
-    fn close(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WsError> {
+    fn close(&mut self, frame: Option<(CloseCode, &str)>) -> Result<(), WsError> {
         self.check_can_send()?;
-        if let Some(code) = code {
-            // RFC 6455 section 7.4.1 assigns 1010 to a client that
-            // required an extension. A server can echo it, never initiate it.
-            if !code.is_sendable()
-                || (code == CloseCode::MANDATORY_EXTENSION && self.role() == Role::Server)
-            {
-                return Err(WsError::Refused(CallRefusal::CloseCodeNotSendable));
-            }
-        } else if !reason.is_empty() {
-            return Err(WsError::Refused(CallRefusal::ReasonWithoutCode));
-        }
-        if reason.len() > crate::frame::MAX_CLOSE_REASON {
-            return Err(WsError::Refused(CallRefusal::ReasonTooLong));
-        }
-        self.queue_close(code, reason).map_err(unsent)?;
+        let frame = frame
+            .map(|(code, reason)| crate::CloseFrame::new(code, reason)?.initiate(self.role()))
+            .transpose()?;
+        self.queue_close(frame).map_err(unsent)?;
         self.phase.sent_close();
         Ok(())
     }
@@ -527,12 +516,11 @@ impl Writer {
 
     pub(super) fn queue_close(
         &mut self,
-        code: Option<CloseCode>,
-        reason: &str,
+        frame: Option<crate::CloseFrame<'_>>,
     ) -> Result<(), WsError> {
         let mut payload = [0u8; MAX_CONTROL_PAYLOAD];
-        let len = match code {
-            Some(c) => {
+        let len = match frame {
+            Some(crate::CloseFrame { code: c, reason }) => {
                 payload[..2].copy_from_slice(&c.as_u16().to_be_bytes());
                 let n = reason.len();
                 assert!(n <= crate::frame::MAX_CLOSE_REASON);
@@ -564,7 +552,7 @@ impl Writer {
             // A client may fail to obtain a mask for this Close, and then
             // ends without one. The original failure stands, and what was
             // accepted before it still goes out: its sender was told so.
-            let _queued = self.queue_close(Some(code), "");
+            let _queued = self.queue_close(Some(crate::CloseFrame { code, reason: "" }));
         }
         self.end(ClosedBy::Failed);
         crate::reports::Report::failed(self.connection(), self.role(), failure.cause);
@@ -714,7 +702,7 @@ impl Connection {
     /// assert!(conn.send_text("late").is_err());
     /// ```
     pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), WsError> {
-        self.writer.close(Some(code), reason)
+        self.writer.close(Some((code, reason)))
     }
 
     /// The bytes waiting to be written to the transport (including queued
@@ -805,7 +793,7 @@ impl Connection {
             Message::Ping(payload) => self.send_ping(payload.as_ref()),
             Message::Pong(payload) => self.send_pong(payload.as_ref()),
             Message::Close(Some(frame)) => self.close(frame.code, &frame.reason),
-            Message::Close(None) => self.writer.close(None, ""),
+            Message::Close(None) => self.writer.close(None),
         }
     }
 
@@ -940,7 +928,7 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), WsError> {
-        self.writer.close(Some(code), reason)
+        self.writer.close(Some((code, reason)))
     }
 
     /// As [`Connection::send_prepared`].

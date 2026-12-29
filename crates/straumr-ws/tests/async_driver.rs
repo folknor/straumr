@@ -57,10 +57,7 @@ fn client(stream: DuplexStream) -> WebSocket<DuplexStream> {
 }
 
 fn normal() -> Message {
-    Message::Close(Some(OwnedCloseFrame {
-        code: CloseCode::NORMAL,
-        reason: String::new(),
-    }))
+    Message::Close(Some(OwnedCloseFrame::new(CloseCode::NORMAL, "").unwrap()))
 }
 
 async fn next<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocket<S>) -> Message {
@@ -93,10 +90,9 @@ fn transcript(frame: Frame) -> (Vec<u8>, Vec<Message>) {
         Message::Pong(ControlPayload::default()),
         Message::Binary(vec![1, 2, 3, 4]),
         Message::Text("a".repeat(200)),
-        Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::NORMAL,
-            reason: "bye".into(),
-        })),
+        Message::Close(Some(
+            OwnedCloseFrame::new(CloseCode::NORMAL, "bye").unwrap(),
+        )),
     ];
     (wire, messages)
 }

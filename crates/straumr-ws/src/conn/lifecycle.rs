@@ -124,7 +124,7 @@ impl Writer {
     /// Echo only the code, and only if we have not already sent Close.
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
         if self.phase.state() == State::Open {
-            self.queue_close(code, "")
+            self.queue_close(code.map(|code| crate::CloseFrame { code, reason: "" }))
                 .map_err(|error| self.reply_mask_failed(error))?;
         }
         self.end(ClosedBy::PeerClose);

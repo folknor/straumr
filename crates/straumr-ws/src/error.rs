@@ -22,8 +22,6 @@ pub enum CallRefusal {
     ControlTooLong,
     /// Close code is reserved, unassigned or unavailable to this role.
     CloseCodeNotSendable,
-    /// A close reason needs a status code.
-    ReasonWithoutCode,
     /// Close reason over 123 bytes.
     ReasonTooLong,
     /// A Close frame was already sent.
@@ -59,7 +57,6 @@ impl fmt::Display for CallRefusal {
             Self::FragmentedControl => f.write_str("A control header must be final."),
             Self::InvalidLength => f.write_str("A payload length exceeds the wire range."),
             Self::ReservedBits => f.write_str("A raw header has more than three reserved bits."),
-            Self::ReasonWithoutCode => f.write_str("a close reason needs a status code"),
             Self::ReasonTooLong => f.write_str("close reason over 123 bytes"),
             Self::CloseAlreadySent => f.write_str("a Close frame was already sent"),
             Self::ConnectionFailed => f.write_str("the connection failed"),
@@ -773,7 +770,6 @@ impl Error {
                 | CallRefusal::FragmentedControl
                 | CallRefusal::InvalidLength
                 | CallRefusal::ReservedBits
-                | CallRefusal::ReasonWithoutCode
                 | CallRefusal::ReasonTooLong
                 | CallRefusal::FragmentInProgress { .. }
                 | CallRefusal::OtherKindInProgress

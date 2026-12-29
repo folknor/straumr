@@ -232,10 +232,9 @@ fn test_send_owned_messages_and_to_message() {
         Message::from(&[1u8][..]),
         Message::Ping(ControlPayload::new(&[2]).unwrap()),
         Message::Pong(ControlPayload::new(&[3]).unwrap()),
-        Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::NORMAL,
-            reason: "bye".into(),
-        })),
+        Message::Close(Some(
+            OwnedCloseFrame::new(CloseCode::NORMAL, "bye").unwrap(),
+        )),
     ] {
         conn.send(&m).unwrap();
     }
@@ -263,10 +262,9 @@ fn test_send_owned_messages_and_to_message() {
     let event = server.poll().unwrap();
     assert_eq!(
         event.to_message().unwrap(),
-        Some(Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::NORMAL,
-            reason: "ok".into()
-        })))
+        Some(Message::Close(Some(
+            OwnedCloseFrame::new(CloseCode::NORMAL, "ok").unwrap()
+        )))
     );
 }
 

@@ -67,12 +67,6 @@ Keep a raw header inspection API. Give the engine a checked header with a data s
 
 Received and terminal delivery now distinguish every control from data. Borrowed Ping and Pong still use arbitrary slices. Local sends still pair a data kind with unrelated bytes.
 
-## WSK-020 - A close can have a reason without a code, and a code that may not be sent
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`CloseCode::new` admits every integer. `CloseFrame` and `OwnedCloseFrame` admit reporting codes and unbounded reasons. `Writer::close` accepts an optional code beside a reason, although its only no-code caller passes an empty reason. `ReasonWithoutCode` is consequently unreachable through today's public calls. Use empty or status with a bounded UTF-8 reason, distinguish a wire status from a reported outcome, and authorize initiation separately from echo. `parse_close` currently uses None for both an empty Close and an inconclusive prefix, and can return a frame for a valid but unfinished prefix. Its prefix caller correctly discards success. Split prefix validation from completed construction so only the latter can produce a frame.
-
 ## WSK-022 - What an opcode, a length and a mask mean is written several times
 
 Outgoing frame sizes and receive mask checks still project direction separately from the endpoint. Fragment sizing and splitting use the same maximum but compute the piece count and boundaries separately.

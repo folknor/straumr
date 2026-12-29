@@ -20,7 +20,7 @@ use crate::{close::OwnedCloseFrame, frame::ControlPayload};
 ///
 /// assert_eq!(Message::from("hi"), Message::Text("hi".to_string()));
 /// assert_eq!(Message::from(vec![1, 2]), Message::Binary(vec![1, 2]));
-/// let bye = Message::Close(Some(straumr_ws::OwnedCloseFrame {code: CloseCode::NORMAL, reason: "done".to_string()}));
+/// let bye = Message::Close(Some(straumr_ws::OwnedCloseFrame::new(CloseCode::NORMAL,"done").unwrap()));
 /// assert!(bye.is_close());
 /// ```
 #[non_exhaustive]

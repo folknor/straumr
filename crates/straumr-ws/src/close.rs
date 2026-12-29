@@ -177,8 +177,8 @@ impl From<CloseCode> for u16 {
 /// assert_eq!(client.feed(&[0x88, 0x05, 0x03, 0xE8, b'b', b'y', b'e']), 7);
 /// match client.poll().unwrap() {
 ///     Event::Close(Some(frame)) => {
-///         assert_eq!(frame.code, CloseCode::NORMAL);
-///         assert_eq!(frame.reason, "bye");
+///         assert_eq!(frame.code(), CloseCode::NORMAL);
+///         assert_eq!(frame.reason(), "bye");
 ///     }
 ///     other => panic!("{other:?}"),
 /// }
@@ -186,9 +186,9 @@ impl From<CloseCode> for u16 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CloseFrame<'a> {
     /// The status code (always sendable: invalid codes fail the connection).
-    pub code: CloseCode,
+    pub(crate) code: CloseCode,
     /// The reason, validated as UTF-8 (at most 123 bytes).
-    pub reason: &'a str,
+    pub(crate) reason: &'a str,
 }
 
 /// The owned status and reason of a [`Message::Close`](crate::Message::Close).
@@ -196,9 +196,9 @@ pub struct CloseFrame<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedCloseFrame {
     /// WebSocket close status.
-    pub code: CloseCode,
+    pub(crate) code: CloseCode,
     /// UTF-8 reason following the status.
-    pub reason: String,
+    pub(crate) reason: String,
 }
 
 fn debug(name: &str, code: CloseCode, reason: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -220,12 +220,75 @@ impl fmt::Debug for OwnedCloseFrame {
     }
 }
 
-impl From<CloseFrame<'_>> for OwnedCloseFrame {
-    fn from(frame: CloseFrame<'_>) -> Self {
-        Self {
-            code: frame.code,
-            reason: frame.reason.into(),
+impl<'a> CloseFrame<'a> {
+    /// Validate a status and reason for the wire. Initiation also checks the endpoint role.
+    ///
+    /// # Errors
+    ///
+    /// Reporting-only or invalid codes and reasons longer than 123 bytes are refused.
+    pub fn new(code: CloseCode, reason: &'a str) -> Result<Self, crate::WsError> {
+        if !code.is_sendable() {
+            return Err(crate::WsError::Refused(
+                crate::CallRefusal::CloseCodeNotSendable,
+            ));
         }
+        if reason.len() > crate::frame::MAX_CLOSE_REASON {
+            return Err(crate::WsError::Refused(crate::CallRefusal::ReasonTooLong));
+        }
+        Ok(Self { code, reason })
+    }
+    /// The validated wire status.
+    #[must_use]
+    pub fn code(&self) -> CloseCode {
+        self.code
+    }
+    /// The UTF-8 reason, at most 123 bytes.
+    #[must_use]
+    pub fn reason(&self) -> &'a str {
+        self.reason
+    }
+    pub(crate) fn initiate(self, role: crate::Role) -> Result<Self, crate::WsError> {
+        if role == crate::Role::Server && self.code == CloseCode::MANDATORY_EXTENSION {
+            return Err(crate::WsError::Refused(
+                crate::CallRefusal::CloseCodeNotSendable,
+            ));
+        }
+        Ok(self)
+    }
+}
+impl OwnedCloseFrame {
+    /// Copy a validated status and bounded reason.
+    ///
+    /// # Errors
+    ///
+    /// As [`CloseFrame::new`], or allocation failure.
+    pub fn new(code: CloseCode, reason: &str) -> Result<Self, crate::WsError> {
+        Self::try_from(CloseFrame::new(code, reason)?)
+    }
+    /// The validated status.
+    #[must_use]
+    pub fn code(&self) -> CloseCode {
+        self.code
+    }
+    /// The UTF-8 reason.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+impl TryFrom<CloseFrame<'_>> for OwnedCloseFrame {
+    type Error = crate::WsError;
+    fn try_from(frame: CloseFrame<'_>) -> Result<Self, Self::Error> {
+        // budget: fixed: a validated reason is at most 123 bytes
+        let mut reason = String::new();
+        reason
+            .try_reserve_exact(frame.reason.len())
+            .map_err(|_| crate::WsError::AllocationFailed)?;
+        reason.push_str(frame.reason);
+        Ok(Self {
+            code: frame.code,
+            reason,
+        })
     }
 }
 
@@ -270,4 +333,11 @@ mod tests {
         assert_eq!(u16::from(CloseCode::NORMAL), 1000);
         assert_eq!(std::format!("{}", CloseCode::NORMAL), "1000");
     }
+}
+
+#[test]
+fn test_wire_close_construction() {
+    assert!(OwnedCloseFrame::new(CloseCode::ABNORMAL, "").is_err());
+    assert!(OwnedCloseFrame::new(CloseCode::NORMAL, &"a".repeat(124)).is_err());
+    assert!(OwnedCloseFrame::new(CloseCode::NORMAL, &"a".repeat(123)).is_ok());
 }

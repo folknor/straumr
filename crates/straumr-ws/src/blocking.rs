@@ -25,7 +25,7 @@
 //! assert_eq!(ws.read()?, Message::Text("hello".into()));
 //! ws.close(CloseCode::NORMAL, "")?;
 //! // The peer's answer, then the end of the closing handshake.
-//! assert_eq!(ws.read()?, Message::Close(Some(straumr_ws::OwnedCloseFrame {code: CloseCode::NORMAL, reason: String::new()})));
+//! assert_eq!(ws.read()?, Message::Close(Some(straumr_ws::OwnedCloseFrame::new(CloseCode::NORMAL,"").unwrap())));
 //! assert!(matches!(ws.read(), Err(Error::Closed)));
 //! // The end of the stream. By itself this does all of the above as well.
 //! ws.shutdown()?;

@@ -147,14 +147,8 @@ impl<S> Shared<S> {
         if !matches!(parked.admission, Admission::Vacant) {
             return Err(Error::Protocol(WsError::OutputFull));
         }
-        // Close has its own headroom. Bound the reason even before the
-        // engine can validate the code and the state of the connection.
+        // A validated Close always fits its reserved headroom.
         match message {
-            Message::Close(Some(frame)) if frame.reason.len() > crate::frame::MAX_CLOSE_REASON => {
-                return Err(Error::refused(WsError::Refused(
-                    crate::CallRefusal::ReasonTooLong,
-                )));
-            }
             Message::Close(_) => {}
             _ if Item::Message(message).size(self.role, &self.limits) as u64
                 > self.limits.max_output() =>
@@ -265,13 +259,7 @@ impl<S> Access<'_, S> {
                 Message::Binary(bytes) if bytes.capacity() as u64 > limit => {
                     *bytes = core::mem::take(bytes).into_boxed_slice().into_vec();
                 }
-                Message::Close(Some(frame))
-                    if frame.reason.capacity() > crate::frame::MAX_CLOSE_REASON =>
-                {
-                    frame.reason = core::mem::take(&mut frame.reason)
-                        .into_boxed_str()
-                        .into_string();
-                }
+
                 _ => {}
             }
         }
@@ -495,10 +483,10 @@ mod tests {
             assert!(
                 recv.access()
                     .receive(&mut cx, |_, _| {
-                        send.start_send_unpin(Message::Close(Some(crate::OwnedCloseFrame {
-                            code: CloseCode::ABNORMAL,
-                            reason: String::new(),
-                        })))
+                        send.start_send_unpin(Message::Close(Some(
+                            crate::OwnedCloseFrame::new(CloseCode::MANDATORY_EXTENSION, "")
+                                .unwrap(),
+                        )))
                         .unwrap();
                         Poll::Ready(())
                     })

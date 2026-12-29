@@ -1120,7 +1120,7 @@ impl Case {
                     marks.reached("pong");
                 }
                 What::Got(Message::Close(frame)) => {
-                    let code = frame.as_ref().map(|f| f.code.as_u16().to_be_bytes());
+                    let code = frame.as_ref().map(|f| f.code().as_u16().to_be_bytes());
                     let code = code.as_ref().map_or(&[][..], |code| &code[..]);
                     let echo = frames.iter().find(|f| f.0 == Opcode::Close);
                     assert!(

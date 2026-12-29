@@ -55,10 +55,9 @@ async fn test_async_tcp_echo_and_close_both_roles() {
         control,
         [
             Message::Ping(ControlPayload::new(b"p").unwrap()),
-            Message::Close(Some(OwnedCloseFrame {
-                code: CloseCode::NORMAL,
-                reason: "done".into()
-            }))
+            Message::Close(Some(
+                OwnedCloseFrame::new(CloseCode::NORMAL, "done").unwrap()
+            ))
         ]
     );
 }

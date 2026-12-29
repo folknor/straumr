@@ -59,18 +59,14 @@ fn test_blocking_echo_round_trip_and_close() {
     ws.close(CloseCode::NORMAL, "done").unwrap();
     assert_eq!(
         ws.read().unwrap(),
-        Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::NORMAL,
-            reason: String::new()
-        }))
+        Message::Close(Some(OwnedCloseFrame::new(CloseCode::NORMAL, "").unwrap()))
     );
     assert!(matches!(ws.read(), Err(Error::Closed)));
     let seen = server.join().unwrap();
     assert!(seen.contains(&Message::Ping(ControlPayload::new(b"p").unwrap())));
-    assert!(seen.contains(&Message::Close(Some(OwnedCloseFrame {
-        code: CloseCode::NORMAL,
-        reason: "done".into()
-    }))));
+    assert!(seen.contains(&Message::Close(Some(
+        OwnedCloseFrame::new(CloseCode::NORMAL, "done").unwrap()
+    ))));
 }
 
 #[test]
@@ -149,10 +145,9 @@ fn test_blocking_idle_timeout_through_read_timeout() {
     );
     assert_eq!(
         ws.read().unwrap(),
-        Message::Close(Some(OwnedCloseFrame {
-            code: CloseCode::GOING_AWAY,
-            reason: String::new()
-        }))
+        Message::Close(Some(
+            OwnedCloseFrame::new(CloseCode::GOING_AWAY, "").unwrap()
+        ))
     );
 }
 

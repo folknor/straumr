@@ -51,7 +51,7 @@ fn next(conn: &mut Connection, stream: &mut Peer) -> Got {
             Ok(Event::Binary(b)) => Some(Got::Binary(b.to_vec())),
             Ok(Event::Ping(p)) => Some(Got::Ping(p.to_vec())),
             Ok(Event::Pong(p)) => Some(Got::Pong(p.to_vec())),
-            Ok(Event::Close(f)) => Some(Got::Close(f.map(|f| f.code.as_u16()))),
+            Ok(Event::Close(f)) => Some(Got::Close(f.map(|f| f.code().as_u16()))),
             Ok(Event::Closed) => Some(Got::Closed),
             Ok(Event::NeedInput) => None,
             Ok(other) => panic!("unexpected {other:?}"),

@@ -34,7 +34,7 @@ impl Ev {
             Ok(Event::Ping(p)) => Self::Ping(p.to_vec()),
             Ok(Event::Pong(p)) => Self::Pong(p.to_vec()),
             Ok(Event::Close(frame)) => {
-                Self::Close(frame.map(|f| (f.code.as_u16(), f.reason.to_owned())))
+                Self::Close(frame.map(|f| (f.code().as_u16(), f.reason().to_owned())))
             }
             Ok(other) => panic!("unexpected event {other:?}"),
             Err(e) => Self::Err(e),

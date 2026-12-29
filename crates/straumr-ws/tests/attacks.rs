@@ -223,11 +223,11 @@ fn test_attack_close_reason_control_characters_delivered_verbatim() {
     let _feed_result = conn.feed(&server_frame(0x8, true, &payload));
     match conn.poll().unwrap() {
         Event::Close(Some(frame)) => {
-            assert_eq!(frame.code, CloseCode::NORMAL);
-            assert_eq!(frame.reason, "bye\n\u{1b}[31mred");
+            assert_eq!(frame.code(), CloseCode::NORMAL);
+            assert_eq!(frame.reason(), "bye\n\u{1b}[31mred");
             // What a caller logs: the escaped form.
             assert_eq!(
-                frame.reason.escape_debug().to_string(),
+                frame.reason().escape_debug().to_string(),
                 "bye\\n\\u{1b}[31mred"
             );
         }

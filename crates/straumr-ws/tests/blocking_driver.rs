@@ -133,10 +133,9 @@ fn test_blocking_every_cut_of_a_transcript() {
                     Message::text("κόσμε"),
                     Message::Ping(ControlPayload::new(b"ping").unwrap()),
                     Message::Binary(vec![1, 2, 3, 4]),
-                    Message::Close(Some(OwnedCloseFrame {
-                        code: CloseCode::NORMAL,
-                        reason: "bye".into()
-                    })),
+                    Message::Close(Some(
+                        OwnedCloseFrame::new(CloseCode::NORMAL, "bye").unwrap()
+                    )),
                 ],
                 "cut {cut}"
             );

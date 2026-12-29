@@ -869,7 +869,7 @@ fn poll_inner<'r>(
                         if let Some(key) = header.mask {
                             apply_mask(prefix, key, 0);
                         }
-                        if let Err(e) = parse_close(prefix, len) {
+                        if let Err(e) = check_close_prefix(prefix, len) {
                             // Terminal, so this header cannot be counted again.
                             // Count the same as a malformed Close read in one go.
                             reader.frames_in = reader.frames_in.saturating_add(1);
@@ -906,7 +906,7 @@ fn poll_inner<'r>(
                     }
                     Control::Close => {
                         reader.closes_in = reader.closes_in.saturating_add(1);
-                        let frame = match parse_close(payload, len) {
+                        let frame = match parse_close(payload) {
                             Ok(frame) => frame,
                             Err(e) => return Err(writer.on_error(e)),
                         };
@@ -994,25 +994,33 @@ fn poll_inner<'r>(
     }
 }
 
-/// Parses and validates a Close payload (RFC 6455 section 5.5.1).
-fn parse_close(payload: &[u8], declared: usize) -> Result<Option<CloseFrame<'_>>, WsError> {
+fn close_status(hi: u8, lo: u8) -> Result<CloseCode, WsError> {
+    let code = CloseCode::new(u16::from_be_bytes([hi, lo]));
+    code.is_sendable()
+        .then_some(code)
+        .ok_or(WsError::InvalidCloseCode)
+}
+/// Reject a known-invalid prefix immediately. A split UTF-8 scalar may still complete.
+fn check_close_prefix(prefix: &[u8], declared: usize) -> Result<(), WsError> {
     if declared == 1 {
         return Err(WsError::InvalidClosePayload);
     }
-    match payload {
-        [] | [_] => Ok(None),
-        [hi, lo, reason @ ..] => {
-            let code = CloseCode::new(u16::from_be_bytes([*hi, *lo]));
-            if !code.is_sendable() {
-                return Err(WsError::InvalidCloseCode);
-            }
-            let reason = match core::str::from_utf8(reason) {
-                Ok(reason) => reason,
-                Err(e) if payload.len() < declared && e.error_len().is_none() => return Ok(None),
-                Err(_) => return Err(WsError::InvalidUtf8),
-            };
-            Ok(Some(CloseFrame { code, reason }))
+    if let [hi, lo, reason @ ..] = prefix {
+        close_status(*hi, *lo)?;
+        if core::str::from_utf8(reason).is_err_and(|e| e.error_len().is_some()) {
+            return Err(WsError::InvalidUtf8);
         }
+    }
+    Ok(())
+}
+fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
+    match payload {
+        [] => Ok(None),
+        [_] => Err(WsError::InvalidClosePayload),
+        [hi, lo, reason @ ..] => Ok(Some(CloseFrame {
+            code: close_status(*hi, *lo)?,
+            reason: core::str::from_utf8(reason).map_err(|_| WsError::InvalidUtf8)?,
+        })),
     }
 }
 
