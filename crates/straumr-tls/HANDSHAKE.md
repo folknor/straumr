@@ -174,7 +174,7 @@ client offering ALPN must offer a protocol the server can select.
 HTTP/2 has demands of its own on TLS 1.2
 ([RFC 9113 section 9.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-9.2.2)).
 A client that offers `h2` and TLS 1.2 without P-256 or without
-`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` fails at `build` with `Http2NeedsTls13`. A server
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` fails at `build` with `Http2Baseline`. A server
 chooses `h2` in TLS 1.3 alone. In TLS 1.2 it takes another protocol of its
 nonempty list or sends `no_application_protocol` if none match. A client
 that offers no ALPN is served.

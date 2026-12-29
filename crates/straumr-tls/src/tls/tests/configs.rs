@@ -576,7 +576,14 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
 #[test]
 fn h2_is_offered_only_where_it_can_be_spoken() {
     let public = ClientPolicy::public;
-    let refused = Some(ConfigError::Http2NeedsTls13);
+    let refused = Some(ConfigError::Http2Baseline {
+        missing_p256: true,
+        missing_suite: false,
+    });
+    let suite = Some(ConfigError::Http2Baseline {
+        missing_p256: false,
+        missing_suite: true,
+    });
     let build = |policy: &ClientPolicy, protocols: &[&[u8]], identity: Option<Identity>| {
         let protocols = protocols.iter().map(|p| p.to_vec()).collect();
         let mut client =
@@ -605,9 +612,9 @@ fn h2_is_offered_only_where_it_can_be_spoken() {
         (public().no_256_bit_key_exchange(), refused.clone()),
         (public().no_256_bit_key_exchange().tls13_only(), None),
         (public().hybrid_only(), None),
-        (other_suite.clone(), refused.clone()),
+        (other_suite.clone(), suite.clone()),
         // Without RSA its suites are gone.
-        (public().min_rsa_bits(u32::MAX), refused),
+        (public().min_rsa_bits(u32::MAX), suite),
         (ClientPolicy::private(), None),
     ] {
         assert_eq!(build(&policy, &[b"http/1.1", b"h2"], None), expected);

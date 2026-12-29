@@ -72,9 +72,7 @@ pub(crate) struct AlpnList(Arc<[Vec<u8>]>);
 
 impl AlpnList {
     fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
-        if !super::codec::extension::alpn_names(&protocols) {
-            return Err(ConfigError::Alpn);
-        }
+        super::codec::extension::alpn_names(&protocols)?;
         Ok(Self(protocols.into()))
     }
 
@@ -107,22 +105,21 @@ impl ClientSettings {
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
         // A server names one of its list, a client all of them.
-        if !super::codec::extension::alpn_names(&self.alpn_protocols)
-            || !super::codec::extension::alpn_fits(&self.alpn_protocols)
-        {
-            return Err(ConfigError::Alpn);
-        }
+        super::codec::extension::alpn_offer(&self.alpn_protocols)?;
         if let Some(trust) = trust {
             self.check_trust(trust.auth(), private, &resolved)?;
         }
         let plan = &resolved.plan;
         let old = plan.versions != Versions::Tls13;
-        let baseline = plan.groups.contains(&NamedGroup::Secp256r1)
-            && plan
-                .suites
-                .contains(&SupportedCipherSuite::EcdheRsaAes128GcmSha256);
-        if old && !baseline && self.alpn_protocols.iter().any(|p| p == H2) {
-            return Err(ConfigError::Http2NeedsTls13);
+        let missing_p256 = !plan.groups.contains(&NamedGroup::Secp256r1);
+        let missing_suite = !plan
+            .suites
+            .contains(&SupportedCipherSuite::EcdheRsaAes128GcmSha256);
+        if old && (missing_p256 || missing_suite) && self.alpn_protocols.iter().any(|p| p == H2) {
+            return Err(ConfigError::Http2Baseline {
+                missing_p256,
+                missing_suite,
+            });
         }
         Ok(resolved)
     }
@@ -511,7 +508,7 @@ impl ServerConfig {
 
     /// The same configuration with other [ALPN protocols](ServerConfigBuilder::alpn), for a
     /// listener that speaks something else. The two share everything but the list. Nothing is
-    /// built, so a key log is not reported again either. It fails with [`ConfigError::Alpn`] alone.
+    /// built, so a key log is not reported again either. It fails with [`ConfigError::AlpnName`] alone.
     pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
         Ok(Self {
             alpn: AlpnList::new(protocols)?,
@@ -897,10 +894,14 @@ pub enum ConfigError {
     /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
     /// Choose a policy that offers both in TLS 1.2, use a TLS 1.3-only
     /// policy, or omit `h2`.
-    Http2NeedsTls13,
-    /// An ALPN protocol is empty or longer than 255 bytes, or a client offers more of them
-    /// than there is always room for in a hello: 49151 bytes, with one for the length of each.
-    Alpn,
+    Http2Baseline {
+        missing_p256: bool,
+        missing_suite: bool,
+    },
+    /// An ALPN protocol at zero-based `index` is empty or longer than 255 bytes.
+    AlpnName { index: usize, length: usize },
+    /// The client offer exceeds its budget, including one length byte per protocol.
+    AlpnOffer { size: usize, maximum: usize },
     /// A record limit outside the RFC 8449 bounds.
     RecordSizeLimit,
     /// A [`CertificateMessageLimit`] outside of its range.
@@ -1023,10 +1024,24 @@ impl core::fmt::Display for ConfigError {
                 "the policy does not let the identity sign in any TLS version it permits"
             }
             ConfigError::NoUsableCipherSuites => "the policy leaves no usable cipher suite",
-            ConfigError::Http2NeedsTls13 => {
-                "offering h2 with TLS 1.2 requires P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+            ConfigError::Http2Baseline {
+                missing_p256,
+                missing_suite,
+            } => {
+                return write!(
+                    f,
+                    "offering h2 with TLS 1.2 requires P-256 (missing {missing_p256}) and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (missing {missing_suite})"
+                );
             }
-            ConfigError::Alpn => "the ALPN protocols cannot be put into a hello",
+            ConfigError::AlpnName { index, length } => {
+                return write!(
+                    f,
+                    "ALPN name at index {index} has {length} bytes, expected 1 through 255"
+                );
+            }
+            ConfigError::AlpnOffer { size, maximum } => {
+                return write!(f, "ALPN offer has {size} bytes, maximum {maximum}");
+            }
             ConfigError::RecordSizeLimit => {
                 return write!(
                     f,
@@ -1200,7 +1215,7 @@ impl<T> ClientConfigBuilder<T> {
         self
     }
     /// The ALPN protocols to offer, best first. With `h2` see
-    /// [`ConfigError::Http2NeedsTls13`].
+    /// [`ConfigError::Http2Baseline`].
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
         self.settings.alpn_protocols = protocols;
         self

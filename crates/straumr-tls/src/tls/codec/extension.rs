@@ -226,9 +226,14 @@ pub(crate) fn try_alpn_protocols(protocols: &[&[u8]]) -> Result<RawExtension, Er
 }
 
 /// Whether each of `protocols` can be named in an ALPN extension (RFC 7301 section 3.1).
-pub(crate) fn alpn_names(protocols: &[Vec<u8>]) -> bool {
-    let named = |p: &Vec<u8>| (1..=usize::from(u8::MAX)).contains(&p.len());
-    protocols.iter().all(named)
+pub(crate) fn alpn_names(protocols: &[Vec<u8>]) -> Result<(), crate::tls::ConfigError> {
+    for (index, protocol) in protocols.iter().enumerate() {
+        let length = protocol.len();
+        if !(1..=usize::from(u8::MAX)).contains(&length) {
+            return Err(crate::tls::ConfigError::AlpnName { index, length });
+        }
+    }
+    Ok(())
 }
 
 /// Whether every hello of a client can offer `protocols` whatever else it has to say, which is
@@ -236,9 +241,17 @@ pub(crate) fn alpn_names(protocols: &[Vec<u8>]) -> bool {
 /// have 16 bits for their length (RFC 8446 section 4.1.2). A cookie of the server's can be
 /// among them, and the rest, with the longest name and every key share, is far below
 /// 8 KiB.
-pub(crate) fn alpn_fits(protocols: &[Vec<u8>]) -> bool {
-    let size = protocols.iter().map(|p| 1 + p.len());
-    size.fold(0, usize::saturating_add) <= crate::tls::limits::MAX_ALPN_BYTES
+pub(crate) fn alpn_offer(protocols: &[Vec<u8>]) -> Result<(), crate::tls::ConfigError> {
+    alpn_names(protocols)?;
+    let size = protocols
+        .iter()
+        .map(|p| 1 + p.len())
+        .fold(0, usize::saturating_add);
+    let maximum = crate::tls::limits::MAX_ALPN_BYTES;
+    if size > maximum {
+        return Err(crate::tls::ConfigError::AlpnOffer { size, maximum });
+    }
+    Ok(())
 }
 
 /// Parses an ALPN extension body. Returns the list of protocol names.

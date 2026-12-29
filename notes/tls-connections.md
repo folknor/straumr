@@ -41,16 +41,6 @@ Compile one engine trust enum with roots in the built-in case, a mandatory deleg
 
 Carry a compiled server verification plan with three variants through `opts.rs` into `conn/peer.rs::server_verdict`. Built-in owns an anchored store and name rule, delegated owns a mandatory verifier and name rule, explicitly unchecked permits an absent name. Keep an additional check only on variants allowing one. Derive the public built-in policy, OCSP request rule, required name, callback blocking hint and evidence of built-in checks from that plan. Preserve the distinction between explicitly exempt names and dangerous trust with no exemption. A subsequent `verify_server_with` cares about it.
 
-## HND-004 - A refused ALPN list does not say what was wrong
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ConfigError::Alpn` merges empty names, names over 255 bytes and an excessive client total. The text about fitting a hello also serves the server, which sends only a selection. Have `codec/extension.rs` return an indexed length error or a total with the applicable maximum. Use a validated list for both roles with the aggregate check on the client only. Test the two name boundaries and the aggregate boundary, including `ServerConfig::with_alpn`.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`ConfigError::Alpn` loses whether the name was empty, too long or the offer too large. Return index and length or total and budget, without logging protocol bytes. `Http2NeedsTls13` also covers a fix within TLS 1.2. Carry which baseline prerequisites are missing.
-
 ## HND-005 - A chain or a staple that is too large is refused without its size
 
 *Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*

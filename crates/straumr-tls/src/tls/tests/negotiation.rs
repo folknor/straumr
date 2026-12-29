@@ -99,13 +99,25 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
         assert!(hello.len() > most);
         let mut over = full.clone();
         over.last_mut().unwrap().push(b'a');
-        assert_eq!(build(over.clone()).err(), Some(ConfigError::Alpn));
+        assert_eq!(
+            build(over.clone()).err(),
+            Some(ConfigError::AlpnOffer {
+                size: most + 1,
+                maximum: most
+            })
+        );
         // A server names one of them at a time.
         tls13_server_builder().alpn(over).build().unwrap();
         for protocols in [alloc::vec![alloc::vec![b'a'; 256]], alloc::vec![Vec::new()]] {
-            assert_eq!(build(protocols.clone()).err(), Some(ConfigError::Alpn));
+            let expected = Some(ConfigError::AlpnName {
+                index: 1,
+                length: protocols[0].len(),
+            });
+            let mut protocols = protocols;
+            protocols.insert(0, b"one".to_vec());
+            assert_eq!(build(protocols.clone()).err(), expected);
             let server = tls13_server_builder().alpn(protocols).build();
-            assert_eq!(server.err(), Some(ConfigError::Alpn));
+            assert_eq!(server.err(), expected);
         }
     }
 }
@@ -157,8 +169,9 @@ fn a_configuration_can_be_shared_under_another_alpn_list() {
         assert_eq!(renewed.alpn_protocols(), second);
         assert_eq!(server.alpn_protocols(), first);
         for bad in [Vec::new(), alloc::vec![b'a'; 256]] {
+            let length = bad.len();
             let refused = server.with_alpn(alloc::vec![bad]).err();
-            assert_eq!(refused, Some(ConfigError::Alpn));
+            assert_eq!(refused, Some(ConfigError::AlpnName { index: 0, length }));
         }
     }
 }
