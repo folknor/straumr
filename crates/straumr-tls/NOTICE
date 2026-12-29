@@ -28,7 +28,8 @@ LICENSES/rustls-platform-verifier-MIT. Removed rustls, the second chain engine
 for extra roots and long-lived handles. Extra roots are judged on the path
 Windows chose. Revocation is checked below the root, not for the leaf alone.
 
-Case identifiers in tests/limbo-policy.txt from https://github.com/C2SP/x509-limbo
+Case identifiers in tests/limbo-policy.txt and tests/limbo/ledger.rs from
+https://github.com/C2SP/x509-limbo
 commit 5a527272010712a5f27ba70eaacb3cc3e72f30cd, Apache-2.0
 (see LICENSES/x509-limbo-Apache-2.0). Copyright the x509-limbo contributors.
 Only identifiers are retained. The outcomes and reasons are local observations.

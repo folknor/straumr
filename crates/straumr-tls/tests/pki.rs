@@ -1,6 +1,9 @@
 #[path = "support/dates.rs"]
 mod dates;
+#[path = "pki/openssl_verify.rs"]
+mod openssl_verify;
 
+use openssl_verify::{Answer, Fault};
 use std::fs;
 use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use straumr_crypto::{
@@ -13,10 +16,13 @@ use straumr_crypto::{
 #[cfg(feature = "webpki-roots")]
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 use straumr_tls::{
-    tls::{CertificatePolicy, Identity, ReferenceName, RootCertStore, ServerConfig, ServerPolicy},
+    tls::{
+        CertificatePolicy, CertificateReason, Identity, NameForm, ReferenceName, RootCertStore,
+        ServerConfig, ServerPolicy,
+    },
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
-        KeyUsageBits as Ku, Time, extension::*, oid,
+        KeyUsageBit, KeyUsageBits as Ku, Time, extension::*, oid,
     },
 };
 
@@ -211,13 +217,13 @@ impl Graph {
             ca,
         }
     }
-    fn intermediate(&self, ca: bool, usage: Ku, extra: Vec<Extension>) -> Certificate {
+    fn intermediate(&self, ca: bool, usage: Option<Ku>, extra: Vec<Extension>) -> Certificate {
         let mut extensions = vec![
             basic_constraints(ca, None).unwrap(),
-            key_usage(usage).unwrap(),
             subject_key_identifier_raw(&[2; 20]),
             authority_key_identifier(&[1; 20]),
         ];
+        extensions.extend(usage.map(|usage| key_usage(usage).unwrap()));
         extensions.extend(extra);
         Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&self.ca),
@@ -237,91 +243,164 @@ impl Graph {
     }
 }
 
+/// One chain that both verifiers judge.
+struct Row {
+    what: &'static str,
+    intermediate: Certificate,
+    leaf: Certificate,
+    host: &'static str,
+    time: Time,
+    /// `None` if both accept it.
+    refusal: Option<Refusal>,
+}
+
+/// Why both refuse a chain. Without the reasons, a mistake in the chain or in the call would pass
+/// for the refusal that the row is about.
+struct Refusal {
+    reason: CertificateReason,
+    position: usize,
+    /// What OpenSSL has to name.
+    openssl: Fault,
+    /// What it may name as well.
+    besides: &'static [Fault],
+}
+
+fn differential_rows(g: &Graph) -> Vec<Row> {
+    use CertificateReason::*;
+    let issuing = |extra| g.intermediate(true, Some(Ku::KEY_CERT_SIGN), extra);
+    let sound = |what, refusal| Row {
+        what,
+        intermediate: issuing(vec![]),
+        leaf: g.leaf.clone(),
+        host: "api.svc.example",
+        time: now(),
+        refusal,
+    };
+    let refused = |what, reason, position, openssl, besides| {
+        let refusal = Refusal {
+            reason,
+            position,
+            openssl,
+            besides,
+        };
+        sound(what, Some(refusal))
+    };
+    let candidate = |reason| RejectedIssuerCandidate(Box::new(reason));
+    let mut broken = g.leaf.to_der().to_vec();
+    *broken.last_mut().unwrap() ^= 1;
+    let unknown = straumr_crypto::oid!(1, 2, 3, 4);
+    let wrong = straumr_tls::x509::Error::Ec(straumr_crypto::ec::Error::Verification);
+    vec![
+        sound("a sound chain", None),
+        Row {
+            leaf: Certificate::from_der(broken).unwrap(),
+            ..refused(
+                "a flipped bit in the signature",
+                InvalidSignature(Some(wrong)),
+                0,
+                (7, 0),
+                &[],
+            )
+        },
+        // OpenSSL looks at the dates of the root too.
+        Row {
+            time: Time::utc(2050, 1, 1, 0, 0, 0),
+            ..refused("expired", Expired, 0, (10, 0), &[(10, 1), (10, 2)])
+        },
+        Row {
+            host: "a.b.svc.example",
+            ..refused("another name", NameMismatch, 0, (62, 0), &[])
+        },
+        // It has no key usage, so that nothing else is wrong with it.
+        Row {
+            intermediate: g.intermediate(false, None, vec![]),
+            ..refused(
+                "an issuer that is no CA",
+                candidate(NotCa),
+                1,
+                (79, 1),
+                &[(26, 1)],
+            )
+        },
+        Row {
+            intermediate: g.intermediate(true, Some(Ku::DIGITAL_SIGNATURE), vec![]),
+            ..refused(
+                "a CA that may not sign certificates",
+                candidate(MissingKeyUsage(KeyUsageBit::KeyCertSign)),
+                1,
+                (32, 1),
+                &[(79, 1), (26, 1)],
+            )
+        },
+        Row {
+            intermediate: issuing(vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap()]),
+            ..refused("a CA for clients", Purpose, 1, (26, 1), &[])
+        },
+        Row {
+            intermediate: issuing(vec![
+                name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
+            ]),
+            ..refused(
+                "a CA for other names",
+                NameConstraint(NameForm::Dns),
+                0,
+                (47, 0),
+                &[],
+            )
+        },
+        Row {
+            intermediate: issuing(vec![Extension {
+                oid: unknown.into(),
+                critical: true,
+                value: vec![5, 0],
+            }]),
+            ..refused(
+                "a CA with an unknown critical extension",
+                candidate(UnsupportedCritical(unknown.into())),
+                1,
+                (34, 1),
+                &[],
+            )
+        },
+    ]
+}
+
 #[test]
 fn pki_openssl_differential() {
+    const ISSUER: &str = "issuer.pem";
+    const LEAF: &str = "leaf.pem";
     let openssl = straumr_test_support::test_peer("openssl");
     let g = Graph::new();
     let scratch = straumr_test_support::Scratch::new("verify");
     let dir = scratch.path();
     fs::write(dir.join("ca.pem"), g.root.to_pem()).unwrap();
-    let good = g.intermediate(true, Ku::KEY_CERT_SIGN, vec![]);
-    let mut broken = g.leaf.to_der().to_vec();
-    *broken.last_mut().unwrap() ^= 1;
-    let bad = Certificate::from_der(broken).unwrap();
-    let host = "api.svc.example";
-    let other = Time::utc(2050, 1, 1, 0, 0, 0);
-    for (inter, leaf, name, time, expected) in [
-        (good.clone(), &g.leaf, host, now(), true),
-        (good.clone(), &bad, host, now(), false),
-        (good.clone(), &g.leaf, host, other, false),
-        (good.clone(), &g.leaf, "a.b.svc.example", now(), false),
-        (
-            g.intermediate(false, Ku::DIGITAL_SIGNATURE, vec![]),
-            &g.leaf,
-            host,
-            now(),
-            false,
-        ),
-        (
-            g.intermediate(true, Ku::DIGITAL_SIGNATURE, vec![]),
-            &g.leaf,
-            host,
-            now(),
-            false,
-        ),
-        (
-            g.intermediate(
-                true,
-                Ku::KEY_CERT_SIGN,
-                vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap()],
-            ),
-            &g.leaf,
-            host,
-            now(),
-            false,
-        ),
-        (
-            g.intermediate(
-                true,
-                Ku::KEY_CERT_SIGN,
-                vec![name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap()],
-            ),
-            &g.leaf,
-            host,
-            now(),
-            false,
-        ),
-        (
-            g.intermediate(
-                true,
-                Ku::KEY_CERT_SIGN,
-                vec![Extension {
-                    oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
-                    critical: true,
-                    value: vec![5, 0],
-                }],
-            ),
-            &g.leaf,
-            host,
-            now(),
-            false,
-        ),
-    ] {
-        assert_eq!(
-            CertificatePolicy::new(g.roots())
-                .verify_server_chain(
-                    &[leaf.to_der().to_vec(), inter.to_der().to_vec()],
-                    &ReferenceName::parse(name).unwrap(),
-                    &time
-                )
-                .is_ok(),
-            expected
+    for row in differential_rows(&g) {
+        let what = row.what;
+        let ours = CertificatePolicy::new(g.roots()).verify_server_chain(
+            &[
+                row.leaf.to_der().to_vec(),
+                row.intermediate.to_der().to_vec(),
+            ],
+            &ReferenceName::parse(row.host).unwrap(),
+            &row.time,
         );
+        match &row.refusal {
+            None => assert_eq!(ours, Ok(()), "{what}"),
+            Some(refusal) => {
+                let ours = ours.expect_err(what);
+                let ours = ours
+                    .certificate()
+                    .unwrap_or_else(|| panic!("{what}: {ours:?}"));
+                assert_eq!(ours.reason(), &refusal.reason, "{what}");
+                assert_eq!(ours.position(), Some(refusal.position), "{what}");
+                assert_eq!(ours.ocsp_position(), None, "{what}");
+            }
+        }
         let Some(openssl) = &openssl else {
             continue;
         };
-        fs::write(dir.join("issuer.pem"), inter.to_pem()).unwrap();
-        fs::write(dir.join("leaf.pem"), leaf.to_pem()).unwrap();
+        fs::write(dir.join(ISSUER), row.intermediate.to_pem()).unwrap();
+        fs::write(dir.join(LEAF), row.leaf.to_pem()).unwrap();
         let output = openssl
             .command()
             .current_dir(dir)
@@ -329,25 +408,31 @@ fn pki_openssl_differential() {
                 "verify",
                 "-x509_strict",
                 "-attime",
-                &time.to_unix_checked().unwrap().to_string(),
+                &row.time.to_unix_checked().unwrap().to_string(),
                 "-purpose",
                 "sslserver",
                 "-verify_hostname",
-                name,
+                row.host,
                 "-trusted",
                 "ca.pem",
                 "-untrusted",
-                "issuer.pem",
-                "leaf.pem",
+                ISSUER,
+                LEAF,
             ])
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.success(),
-            expected,
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+        let theirs = openssl_verify::answer(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+            LEAF,
         );
+        let theirs = theirs.unwrap_or_else(|error| panic!("{what}: {error}"));
+        let alike = match &row.refusal {
+            None => theirs == Answer::Verified,
+            Some(refusal) => theirs.refuses_for(refusal.openssl, refusal.besides),
+        };
+        assert!(alike, "{what}: OpenSSL says {theirs:?}");
     }
 }
 
@@ -356,13 +441,13 @@ fn pki_alternate_paths_and_mutations() {
     let g = Graph::new();
     let policy = CertificatePolicy::new(g.roots());
     let good = g
-        .intermediate(true, Ku::KEY_CERT_SIGN, vec![])
+        .intermediate(true, Some(Ku::KEY_CERT_SIGN), vec![])
         .to_der()
         .to_vec();
     let wrong = g
         .intermediate(
             true,
-            Ku::KEY_CERT_SIGN,
+            Some(Ku::KEY_CERT_SIGN),
             vec![extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap()],
         )
         .to_der()

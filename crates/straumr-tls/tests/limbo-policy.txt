@@ -1,4 +1,4 @@
-reject pathlen::validation-ignores-pathlen-in-leaf The leaf is a CA certificate; an unpinned CA leaf is refused, as rustls-webpki does
+reject pathlen::validation-ignores-pathlen-in-leaf The leaf is a CA certificate and its key usage lacks digitalSignature; an unpinned CA leaf is refused in any case, as rustls-webpki does
 accept pathlen::max-chain-depth-0-exhausted Harness option: the API has a fixed bound of ten certificates below the anchor and no per-call depth
 accept pathlen::max-chain-depth-1-exhausted Harness option: the API has a fixed bound of ten certificates below the anchor and no per-call depth
 accept rfc5280::aki::leaf-missing-aki RFC 5280 4.2.1.1 binds issuing CAs; paths are found by issuer name and signature, as in Chromium and rustls-webpki
@@ -12,7 +12,7 @@ accept rfc5280::ski::root-missing-ski RFC 5280 4.2.1.2 binds issuing CAs; key id
 accept rfc5280::ski::intermediate-missing-ski RFC 5280 4.2.1.2 binds issuing CAs; key identifiers play no part in path validation
 accept rfc5280::validity::expired-root RFC 5280 6.1.1(d) makes the anchor a name and key without dates; Chromium and rustls-webpki ignore root expiry too
 accept rfc5280::root-non-critical-basic-constraints The anchor's basicConstraints are enforced whatever the critical bit; marking it critical binds the CA
-reject rfc5280::ca-as-leaf The leaf is a CA certificate; an unpinned CA leaf is refused, as rustls-webpki does
+reject rfc5280::ca-as-leaf The leaf is a CA certificate and its key usage lacks digitalSignature; an unpinned CA leaf is refused in any case, as rustls-webpki does
 accept webpki::aki::root-with-aki-missing-keyidentifier BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
 accept webpki::aki::root-with-aki-authoritycertissuer BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
 accept webpki::aki::root-with-aki-authoritycertserialnumber BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read

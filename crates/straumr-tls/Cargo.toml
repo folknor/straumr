@@ -64,7 +64,9 @@ straumr-test-support = { workspace = true, features = ["tokio"] }
 # For the README.
 straumr-time = { workspace = true, features = ["socket"] }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}
-serde_json.workspace = true
+# For the format of the x509-limbo corpus, whose objects are read without leeway.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 # json loads serde_json, whose impls for integers and strings break inference
 # that only works while the standard library has the sole impl.
 # gzip shows that a cut under a compressed body is still told as one.
