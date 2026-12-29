@@ -450,11 +450,14 @@ impl Capacity {
             shared.refuse(&job);
             return Some(job);
         }
-        shared.jobs = shared
-            .jobs
-            .checked_add(1)
-            .expect("job identities exhausted");
-        let number = JobId(shared.jobs);
+        // Never let a stale authorization refer to a later job.
+        let Some(next) = shared.jobs.checked_add(1) else {
+            shared.drain(None);
+            shared.refuse(&job);
+            return Some(job);
+        };
+        shared.jobs = next;
+        let number = JobId(next);
         let Job {
             delivery,
             req,

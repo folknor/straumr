@@ -193,14 +193,10 @@ impl Waiting {
         after: Option<Stamp>,
         free: &Arc<AtomicUsize>,
     ) -> Option<Waiter> {
-        free.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-            .ok()?;
+        free.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).ok()?;
         let permit = Permit(Arc::clone(free));
         let mut table = self.lock();
-        table.last = table
-            .last
-            .checked_add(1)
-            .expect("waiter identities exhausted");
+        table.last = table.last.checked_add(1)?;
         let id = WaiterId(table.last);
         let seat = Seat {
             after,
@@ -390,6 +386,15 @@ impl Drop for Waiter {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn exhausted_identities_return_the_admission_permit() {
+        let waiting = Arc::new(Waiting::default());
+        waiting.lock().last = u64::MAX;
+        let free = Arc::new(AtomicUsize::new(1));
+        assert!(waiting.admit(None, &free).is_none());
+        assert_eq!(free.load(SeqCst), 1);
+    }
 
     struct Route {
         room: Arc<AtomicUsize>,
