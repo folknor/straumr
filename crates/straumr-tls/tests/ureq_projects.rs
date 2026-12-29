@@ -78,8 +78,8 @@ fn observed(tls: TlsConnector) -> (TlsConnector, Seen) {
         log.lock().unwrap().push((
             secured.server_name.to_string(),
             secured.port,
-            secured.handshake.group,
-            secured.handshake.retried,
+            secured.handshake.group(),
+            secured.handshake.retried(),
         ));
     });
     (tls, seen)

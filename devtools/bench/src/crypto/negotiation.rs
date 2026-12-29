@@ -275,22 +275,22 @@ impl Setting<'_> {
             return Err("an end that completed does not say what it settled".to_owned());
         };
         let same = |a: &HandshakeInfo, b: &HandshakeInfo| {
-            (a.version, a.cipher_suite, a.group, a.retried)
-                == (b.version, b.cipher_suite, b.group, b.retried)
+            (a.version(), a.cipher_suite(), a.group(), a.retried())
+                == (b.version(), b.cipher_suite(), b.group(), b.retried())
         };
         if !same(client, server) {
             return Err(format!("the ends disagree: {client:?}, {server:?}"));
         }
-        if client.version != self.versions.agreed {
-            return Err(format!("negotiated {:?}", client.version));
+        if client.version() != self.versions.agreed {
+            return Err(format!("negotiated {:?}", client.version()));
         }
         if let Some(group) = self.group
-            && (client.group != group || client.retried)
+            && (client.group() != group || client.retried())
         {
             return Err(format!("not {group:?} at once: {client:?}"));
         }
-        if client.peer_signature_scheme.is_none()
-            || server.peer_signature_scheme.is_some() != self.client_auth
+        if client.peer_signature_scheme().is_none()
+            || server.peer_signature_scheme().is_some() != self.client_auth
         {
             return Err(format!("not authenticated as asked: {server:?}"));
         }

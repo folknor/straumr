@@ -624,8 +624,11 @@ fn a_response_has_the_handshake_of_its_origin() {
         for _ in 0..2 {
             let response = get(format!("https://localhost:{}/", secure.port()));
             let settled = response.handshake.unwrap();
-            assert_eq!(settled.version, straumr_tls::tls::ProtocolVersion::TLSv1_3);
-            assert!(!settled.retried);
+            assert_eq!(
+                settled.version(),
+                straumr_tls::tls::ProtocolVersion::TLSv1_3
+            );
+            assert!(!settled.retried());
             assert_eq!(response.text().unwrap(), "origin");
         }
     }

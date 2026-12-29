@@ -67,8 +67,8 @@ fn describe(info: Option<&Info>) -> String {
     let info = info.expect("TLS info");
     format!(
         "group={}{} sni={} alpn={} certs={} {:?}",
-        info.handshake.group.name(),
-        if info.handshake.retried {
+        info.handshake.group().name(),
+        if info.handshake.retried() {
             "(retried)"
         } else {
             ""
@@ -78,7 +78,7 @@ fn describe(info: Option<&Info>) -> String {
         info.client_certificates
             .as_ref()
             .map_or(0, |chain| chain.as_slice().len()),
-        info.handshake.version,
+        info.handshake.version(),
     )
 }
 
