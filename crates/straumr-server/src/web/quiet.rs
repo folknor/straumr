@@ -72,6 +72,7 @@ impl Joining {
     pub fn poll(
         &mut self,
         reader: &mut Reader,
+        alive: impl Fn() -> Result<(), crate::Cancelled>,
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Option<Result<usize, Failed>> {
@@ -81,6 +82,9 @@ impl Joining {
         if spent || self.left == 0 {
             return None;
         }
+        if let Err(reason) = alive() {
+            return Some(Err(reason.into()));
+        }
         self.left -= 1;
         let read = Pin::new(reader).poll_read(cx, out);
         let mut late = false;
@@ -88,6 +92,11 @@ impl Joining {
             let now = straumr_time::now(clock.as_ref());
             late = Deadline::after(*next, patience.silence).passed(now);
             *next = now;
+        }
+        if !matches!(read, Poll::Ready(Err(_)))
+            && let Err(reason) = alive()
+        {
+            return Some(Err(reason.into()));
         }
         match read {
             Poll::Ready(Err(own)) => Some(Err(Failed::application(own))),

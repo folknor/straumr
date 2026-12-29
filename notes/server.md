@@ -155,14 +155,6 @@ Give the body subsystem a consuming preparation interface for local pull, local 
 
 Keep SSE framing and its prefix scanner in `sse.rs`, timing in `quiet::Patience` and the reader's heartbeat capability with the body pipeline. Current `Reader::beats` and `beat` recurse through Filtered, whose measured-chain rule must survive composition. The blocking producer writes its own heartbeats. Avoid inferring this capability from Content-Type.
 
-## SRV-053 - A failed source, its silence and the end of the connection are ordered in several loops
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`quiet::Quiet::poll` and `Joining::poll` both give the source's own error precedence over late success. Quiet checks before polling and checks success afterwards. Joining polls directly and compares the time afterwards with the previous sample, even for Pending. `drive::Socket::pull` and `runtime::Socket::source` also arbitrate connection expiry against source error, silence and peer loss. The blocking loop checks the connection again for a ready result other than an own error, while Tokio checks after Pending as well. Joining bypasses both loops and their connection checks. The count and elapsed bounds on joining limit how many extra polls can happen, without proving the connection is still live. `h2/job::Page` relies on the connection and mailbox for cancellation.
-
-Give the reader one timed poll operation with explicit outcomes for data, own error, silence and pending. Pass a liveness observation where available. Make joining a caller with a bounded effort and no wait. Decide explicitly whether a Pending attempt starts a wait or releases the current block. Preserve the last-byte hold until EOF and trailer sequencing in `Blocks`. Exercise a manual clock crossing a connection deadline inside the second ready read, in addition to the existing first-poll cases in drive and runtime tests.
-
 ## SRV-059 - Reply, filters and driver parts import each other
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

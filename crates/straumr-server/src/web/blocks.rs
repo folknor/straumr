@@ -193,7 +193,7 @@ impl<'a, I> Blocks<'a, I> {
         let (owed, follows) = (&mut self.owed, self.follows);
         let found = poll_fn(|cx| {
             let mut n = first;
-            let mut read = |out: &mut [u8]| joining.poll(source, cx, out);
+            let mut read = |out: &mut [u8]| joining.poll(source, || w.alive(), cx, out);
             while !owed.is_done() && n.get() < buf.len() {
                 let end = n.get() + owed.cap(buf.len() - n.get());
                 let at = match read(&mut buf[n.get()..end]) {
@@ -639,6 +639,32 @@ mod tests {
             };
             Some((Patience::of(&cfg), hand::clock()))
         };
+        struct Limited(std::time::Instant);
+        impl Runs for Limited {
+            type Inline = std::convert::Infallible;
+            fn alive(&self) -> Result<(), crate::Cancelled> {
+                if hand::now() >= self.0 {
+                    Err(crate::Cancelled::ConnectionDeadline)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for second in [Poll::Ready(Ok(1)), Poll::Pending] {
+            let mut runs = Limited(hand::now() + SILENCE);
+            let mut source = Running::Reader(Reader::plain(Late(Some(second), false)));
+            let response = Response::new(crate::FinalStatus::OK).chunked();
+            let mut body = Blocks::new(&mut source, &response, false);
+            let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
+            assert_eq!(
+                next().map_err(Failed::into_error).unwrap(),
+                Block::More(NonZeroUsize::MIN)
+            );
+            assert_eq!(
+                next().unwrap_err().cause,
+                crate::FailureCause::Cancelled(crate::Cancelled::ConnectionDeadline)
+            );
+        }
         let long = JOINED_READS + 5;
         let quick = blocks(Some(long), false, clock(), Bytes(std::time::Duration::ZERO));
         assert_eq!(quick[0], more(JOINED_READS + 1));
