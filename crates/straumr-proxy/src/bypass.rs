@@ -257,7 +257,7 @@ impl Bypass {
         let host = target.host();
         let host = host.as_str();
         let listed = self.rules.iter().any(|entry| {
-            entry.port.is_none_or(|p| p == target.port)
+            entry.port.is_none_or(|p| p == target.port())
                 && (entry.scheme.as_ref()).is_none_or(|s| same_protocol(s, target.scheme()))
                 && match &entry.rule {
                     Rule::Everything => true,

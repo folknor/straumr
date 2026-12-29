@@ -220,7 +220,7 @@ pub(crate) fn provider_for(
 ) -> Option<Selected> {
     // SOCKS chooses its own wire login. Keep this guard before wants()
     // so a system-identity provider never evaluates a SOCKS endpoint.
-    if proxy.scheme.is_socks() || proxy.has_custom_authorization() {
+    if proxy.scheme().is_socks() || proxy.has_custom_authorization() {
         return None;
     }
     let provider = provider.filter(|p| p.wants(proxy))?;

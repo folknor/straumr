@@ -25,7 +25,7 @@ fn endpoint_debug_is_private() {
     let p = Proxy::parse("https://private.example:29491").unwrap();
     let target = crate::Target::new("https", marker, 29491).unwrap();
     let policy = LoginPolicy::new([marker, "*.private.example"]).unwrap();
-    let address = p.address();
+    let address = p.address().clone();
     let route = crate::Route::Proxy(p);
     let shown = format!(
         "{policy:?}{policy:#?}{target:?}{target:#?}{address:?}{address:#?}{route:?}{route:#?}"
@@ -65,15 +65,18 @@ impl LoginPolicy {
         self
     }
     pub fn allows(&self, proxy: &Proxy) -> bool {
-        if proxy.scheme.is_socks() {
+        if proxy.scheme().is_socks() {
             return false;
         }
-        let listed = self.hosts.iter().any(|entry| entry.matches(&proxy.host));
+        let listed = self
+            .hosts
+            .iter()
+            .any(|entry| entry.matches(&proxy.address.host));
         listed
             && (self.plain
-                || proxy.scheme == crate::Scheme::Https
+                || proxy.scheme() == crate::Scheme::Https
                 // Password disclosure requires a literal loopback address.
-                || matches!(loopback(&proxy.host), Some(Loopback::Literal(_))))
+                || matches!(loopback(&proxy.address.host), Some(Loopback::Literal(_))))
     }
 }
 

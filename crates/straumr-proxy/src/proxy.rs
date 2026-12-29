@@ -127,8 +127,8 @@ impl Scheme {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProxyAddress {
     scheme: Scheme,
-    host: Host<String>,
-    port: u16,
+    pub(crate) host: Host<String>,
+    port: std::num::NonZeroU16,
 }
 
 impl ProxyAddress {
@@ -140,10 +140,7 @@ impl ProxyAddress {
         bare(&self.host)
     }
     pub fn port(&self) -> u16 {
-        self.port
-    }
-    pub(crate) fn matches(&self, proxy: &Proxy) -> bool {
-        (self.scheme, &self.host, self.port) == (proxy.scheme, &proxy.host, proxy.port)
+        self.port.get()
     }
 }
 impl fmt::Display for ProxyAddress {
@@ -163,31 +160,26 @@ impl fmt::Debug for ProxyAddress {
 /// and never holds credentials or header values. Neither does Debug.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
-    pub(crate) scheme: Scheme,
-    pub(crate) host: Host<String>,
-    pub(crate) port: u16,
+    pub(crate) address: ProxyAddress,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) connect_headers: Vec<(http::HeaderName, http::HeaderValue)>,
     pub(crate) authorization: Option<http::HeaderValue>,
 }
 impl Proxy {
     /// This proxy without its login and header fields.
-    pub fn address(&self) -> ProxyAddress {
-        ProxyAddress {
-            scheme: self.scheme,
-            host: self.host.clone(),
-            port: self.port,
-        }
+    pub fn address(&self) -> &ProxyAddress {
+        &self.address
     }
 
     pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
-        if port == 0 {
-            return Err(Error::Invalid(crate::InvalidInput::ProxyPort));
-        }
+        let port = std::num::NonZeroU16::new(port)
+            .ok_or(Error::Invalid(crate::InvalidInput::ProxyPort))?;
         Ok(Self {
-            scheme,
-            host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::ProxyHost))?,
-            port,
+            address: ProxyAddress {
+                scheme,
+                host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::ProxyHost))?,
+                port,
+            },
             credentials: None,
             connect_headers: Vec::new(),
             authorization: None,
@@ -282,7 +274,7 @@ impl Proxy {
     /// Refuses a login the proxy's SOCKS version cannot carry. An HTTP login
     /// is checked when the proxy's challenge picks how it is sent.
     pub fn with_credentials(mut self, credentials: Credentials) -> Result<Self> {
-        credentials.check(self.scheme)?;
+        credentials.check(self.address.scheme)?;
         self.credentials = Some(credentials);
         Ok(self)
     }
@@ -322,17 +314,17 @@ impl Proxy {
         Ok(self)
     }
     pub fn scheme(&self) -> Scheme {
-        self.scheme
+        self.address.scheme
     }
     /// The host without brackets.
     pub fn host(&self) -> String {
-        bare(&self.host)
+        self.address.host()
     }
     pub fn port(&self) -> u16 {
-        self.port
+        self.address.port()
     }
     pub(crate) fn has_custom_authorization(&self) -> bool {
-        !self.scheme.is_socks() && self.authorization.is_some()
+        !self.address.scheme.is_socks() && self.authorization.is_some()
     }
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
@@ -351,7 +343,7 @@ impl fmt::Display for Proxy {
 }
 impl fmt::Debug for Proxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Proxy({:?}", self.scheme)?;
+        write!(f, "Proxy({:?}", self.address.scheme)?;
         if self.credentials.is_some() {
             f.write_str(", credentials ***")?;
         }

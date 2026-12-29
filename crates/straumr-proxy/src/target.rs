@@ -43,11 +43,16 @@ slots! {
     Fallback => fallback, Some("ALL_PROXY"), all;
 }
 
+/// A normalized scheme outside the four web schemes. Only constructed
+/// through the same validation used for targets and bypass rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherScheme(String);
+
 /// The destination scheme, independent of the protocol spoken by the proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetScheme {
     Web(straumr_http_core::WebScheme),
-    Other(String),
+    Other(OtherScheme),
 }
 pub(crate) fn valid_scheme(scheme: &str) -> bool {
     scheme
@@ -65,13 +70,14 @@ impl TargetScheme {
             return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
         }
         let scheme = scheme.to_ascii_lowercase();
-        Ok(straumr_http_core::WebScheme::parse(&scheme).map_or(Self::Other(scheme), Self::Web))
+        Ok(straumr_http_core::WebScheme::parse(&scheme)
+            .map_or(Self::Other(OtherScheme(scheme)), Self::Web))
     }
 
     pub fn as_str(&self) -> &str {
         match self {
             Self::Web(scheme) => scheme.as_str(),
-            Self::Other(scheme) => scheme,
+            Self::Other(scheme) => &scheme.0,
         }
     }
 
@@ -83,7 +89,7 @@ impl TargetScheme {
             },
             // In lower case, as `parse` leaves it. No system has a field for
             // `ftps`.
-            Self::Other(scheme) if scheme == "ftp" => RouteSlot::Ftp,
+            Self::Other(scheme) if scheme.0 == "ftp" => RouteSlot::Ftp,
             Self::Other(_) => RouteSlot::Fallback,
         }
     }
@@ -105,7 +111,7 @@ fn in_the_open(scheme: straumr_http_core::WebScheme) -> bool {
 pub struct Target {
     scheme: TargetScheme,
     pub(crate) host: Host<String>,
-    pub(crate) port: u16,
+    port: std::num::NonZeroU16,
     pub(crate) path: String,
 }
 impl Target {
@@ -115,9 +121,8 @@ impl Target {
     }
     fn at_path(scheme: &str, host: &str, port: u16, path: &str) -> Result<Self> {
         let scheme = TargetScheme::parse(scheme)?;
-        if port == 0 {
-            return Err(Error::Invalid(crate::InvalidInput::TargetPort));
-        }
+        let port = std::num::NonZeroU16::new(port)
+            .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?;
         Ok(Self {
             scheme,
             host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
@@ -160,22 +165,21 @@ impl Target {
         bare(&self.host)
     }
     pub fn port(&self) -> u16 {
-        self.port
+        self.port.get()
     }
     pub(crate) fn ip(&self) -> Option<IpAddr> {
         ip(&self.host)
     }
     pub(crate) fn at_address(&self, address: std::net::SocketAddr) -> Result<Self> {
-        if address.port() == 0 {
-            return Err(Error::Invalid(crate::InvalidInput::TargetPort));
-        }
+        let port = std::num::NonZeroU16::new(address.port())
+            .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?;
         let host = match address.ip() {
             IpAddr::V4(ip) => Host::Ipv4(ip),
             IpAddr::V6(ip) => Host::Ipv6(ip),
         };
         Ok(Self {
             host,
-            port: address.port(),
+            port,
             ..self.clone()
         })
     }
@@ -225,7 +229,7 @@ impl Target {
         } else {
             "/"
         };
-        if self.port == default_port {
+        if self.port() == default_port {
             format!("{scheme}://{}{path}", self.host)
         } else {
             format!("{scheme}://{}:{}{path}", self.host, self.port)

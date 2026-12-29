@@ -201,7 +201,7 @@ impl Handshake {
         nonces: Arc<Nonces>,
     ) -> Result<Self> {
         let left = limits.total_bytes();
-        let (protocol, phase) = match proxy.scheme {
+        let (protocol, phase) = match proxy.scheme() {
             Scheme::Http | Scheme::Https => {
                 let (connect, phase) =
                     connect::Connect::new(proxy, target, limits, provider, entropy, nonces)?;

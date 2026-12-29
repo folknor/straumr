@@ -70,7 +70,7 @@ pub(super) fn place(connection: ClientConnection, routes: &[Route], index: usize
         count: routes.len(),
         proxy: match &routes[index] {
             Route::Direct => None,
-            Route::Proxy(proxy) => Some(proxy.scheme.into()),
+            Route::Proxy(proxy) => Some(proxy.scheme().into()),
         },
     }
 }

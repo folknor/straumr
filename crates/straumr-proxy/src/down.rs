@@ -109,7 +109,7 @@ pub(crate) struct Wait {
 /// The origin that a proxy is asked for.
 type Place = (Host<String>, u16);
 fn place(target: &Target) -> Place {
-    (target.host.clone(), target.port)
+    (target.host.clone(), target.port())
 }
 
 /// One proxy opened a target for which another was silent for longer than that took.
@@ -206,7 +206,7 @@ impl Known {
             return;
         };
         let is = |address: &ProxyAddress, i: usize| match &routes[i] {
-            Route::Proxy(proxy) => target.through[i] && address.matches(proxy),
+            Route::Proxy(proxy) => target.through[i] && address == proxy.address(),
             Route::Direct => false,
         };
         let beat = |winner: usize, beaten: usize| {
@@ -257,7 +257,7 @@ impl DownList {
     pub fn before(&self, proxy: &Proxy, share: Duration) -> Wait {
         let (now, proxy, class) = (
             straumr_time::now(self.clock.as_ref()),
-            proxy.address(),
+            proxy.address().clone(),
             class(share),
         );
         let mut known = self.known.lock();
@@ -282,7 +282,7 @@ impl DownList {
     /// [`Wait::silent`] had said that it goes behind. Most often it is asked again only once
     /// that is over with time, so this does not depend on it.
     pub fn answered(&self, proxy: &Proxy) -> bool {
-        let proxy = proxy.address();
+        let proxy = proxy.address().clone();
         let mut known = self.known.lock();
         if let Some(asked) = known.asked.get_mut(&proxy) {
             asked.answers += 1;
@@ -296,7 +296,7 @@ impl DownList {
     pub fn failed(&self, proxy: &Proxy, reader: Reader) -> bool {
         let now = straumr_time::now(self.clock.as_ref());
         let mut known = self.known.lock();
-        known.change(proxy.address(), reader, now, |record| {
+        known.change(proxy.address().clone(), reader, now, |record| {
             record.down = record.down.max(Some(now));
         })
     }
@@ -317,9 +317,9 @@ impl DownList {
     ) -> Vec<T> {
         let mut news = Vec::new();
         let now = straumr_time::now(self.clock.as_ref());
-        let (place, winner) = (place(target), winner.address());
+        let (place, winner) = (place(target), winner.address().clone());
         let mut known = self.known.lock();
-        for (beaten, tag) in beaten.map(|(proxy, tag)| (proxy.address(), tag)) {
+        for (beaten, tag) in beaten.map(|(proxy, tag)| (proxy.address().clone(), tag)) {
             if beaten == winner {
                 continue;
             }
@@ -359,12 +359,12 @@ impl DownList {
 
     /// `proxy` has answered for `target`, whatever it said.
     pub fn answered_for(&self, target: &Target, proxy: &Proxy) {
-        self.forget(target, |rival| rival.beaten.matches(proxy));
+        self.forget(target, |rival| &rival.beaten == proxy.address());
     }
 
     /// `proxy` did not open `target`. For that it no longer goes before others.
     pub fn failed_for(&self, target: &Target, proxy: &Proxy) {
-        self.forget(target, |rival| rival.winner.matches(proxy));
+        self.forget(target, |rival| &rival.winner == proxy.address());
     }
 
     fn forget(&self, target: &Target, which: impl Fn(&Rival) -> bool) {
@@ -385,7 +385,7 @@ impl DownList {
             Route::Direct => false,
             Route::Proxy(p) => known
                 .proxies
-                .get(&p.address())
+                .get(p.address())
                 .is_some_and(|record| record.is_behind(reader, now)),
         };
         for group in order.chunk_by_mut(|a, b| proxy(*a) && proxy(*b)) {
@@ -402,7 +402,7 @@ impl DownList {
 
     #[cfg(test)]
     pub fn holds(&self, proxy: &Proxy) -> bool {
-        self.known.lock().proxies.contains_key(&proxy.address())
+        self.known.lock().proxies.contains_key(proxy.address())
     }
 }
 

@@ -458,7 +458,7 @@ impl Resolver {
     /// Whether a proxy with TLS is configured here. One that the system's settings or a
     /// script name is not known before a lookup.
     pub(crate) fn names_https_proxy(&self) -> bool {
-        let secure = |proxy: &Proxy| proxy.scheme == crate::Scheme::Https;
+        let secure = |proxy: &Proxy| proxy.scheme() == crate::Scheme::Https;
         let manual = |proxies: &ManualProxies| {
             RouteSlot::ALL
                 .iter()

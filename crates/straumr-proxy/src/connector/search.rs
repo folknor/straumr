@@ -295,7 +295,7 @@ impl<'a> Search<'a> {
                 // It would wait here for a turn with the login that the other one has.
                 let others = self.take_over(begun, |running| {
                     let other = running.proxy.as_ref();
-                    other.is_some_and(|other| other.proxy.address().matches(proxy))
+                    other.is_some_and(|other| other.proxy.address() == proxy.address())
                 });
                 self.give_up(others);
                 let seen = Arc::new(AttemptProgress::new(
@@ -481,7 +481,7 @@ impl<'a> Search<'a> {
             && seen.reach.get() == Reach::Answered
         {
             let address = seen.proxy.address();
-            (self.unanswered).retain(|(proxy, ..)| !address.matches(proxy));
+            (self.unanswered).retain(|(proxy, ..)| address != proxy.address());
         }
     }
 

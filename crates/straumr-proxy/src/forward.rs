@@ -50,7 +50,7 @@ impl Mode {
     /// Whether this proxy is asked for a tunnel. `has_provider`: a login provider logs in.
     pub fn tunnels(self, proxy: &Proxy, has_provider: impl FnOnce() -> bool) -> bool {
         self != Self::Forward
-            || proxy.scheme.is_socks()
+            || proxy.scheme().is_socks()
             || !proxy.connect_headers.is_empty()
             || has_provider()
     }

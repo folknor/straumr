@@ -146,7 +146,8 @@ impl Entry {
 /// that SOCKS 4 sends: there is no password, and no reply says that it was right.
 /// Attempts with one would take turns for ever.
 fn remembered(proxy: &Proxy) -> Option<&Credentials> {
-    if proxy.has_custom_authorization() || matches!(proxy.scheme, Scheme::Socks4 | Scheme::Socks4a)
+    if proxy.has_custom_authorization()
+        || matches!(proxy.scheme(), Scheme::Socks4 | Scheme::Socks4a)
     {
         return None;
     }
@@ -171,7 +172,7 @@ impl Logins {
             return Ok(None);
         };
         let key = Key {
-            address: proxy.address(),
+            address: proxy.address().clone(),
             login: login.clone(),
         };
         let now = straumr_time::now(self.clock.as_ref());
@@ -210,7 +211,7 @@ impl Logins {
         self.list
             .lock()
             .iter()
-            .find(|(key, _)| key.address.matches(proxy) && &key.login == credentials)
+            .find(|(key, _)| &key.address == proxy.address() && &key.login == credentials)
             .is_some_and(|(_, entry)| entry.check().is_err())
     }
     pub fn refusal_count(&self) -> usize {
@@ -226,7 +227,7 @@ impl Logins {
         };
         let mut list = self.list.lock();
         let Some(index) = list.iter().position(|(key, entry)| {
-            key.address.matches(proxy) && &key.login == login && entry.check().is_err()
+            &key.address == proxy.address() && &key.login == login && entry.check().is_err()
         }) else {
             return false;
         };

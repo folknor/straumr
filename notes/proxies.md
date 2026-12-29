@@ -85,12 +85,6 @@ The scheme vocabulary in `proxy.rs` already separates spellings by source. The o
 
 Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4 carrying its name encoding, and SOCKS 5 carrying its resolver choice. Derive the first message's scope, usable login kind and target preparation from those variants. Make a prepared SOCKS destination give both the encoded address and the family used for retry. Keep validation at the standalone handshake boundary. A wildcard treating any future scheme as SOCKS, plaintext, remote resolution or ready after TCP currently makes those answers too easy to inherit. The registry commit's useful property here is compiler-enforced coverage. The source-specific spelling table need not become a second protocol registry.
 
-## PXY-015 - The identity of a proxy's address is written twice
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-Embed `ProxyAddress` in Proxy. Its derived equality and hash drive down tracking while `ProxyAddress::matches` independently compares the same three fields for configured logins and down-list checks. They agree today. One borrowed key avoids hand-maintained equality and cloning a host just to format it. Keep credentials and headers outside address equality. Use a normalized host and nonzero port in the address and Target. Preserve the original IP family for rendering and a separate canonical view for comparisons. `TargetScheme::Other(String)` publicly admits a web spelling or invalid scheme although Target construction checks it. Use a checked other scheme and project a bypass protocol key from it, retaining distinct non-web schemes even when their route slot is the same.
-
 # What the desktop and the system say
 
 ## PXY-021 - An unknown desktop or an unusable root is passed over silently

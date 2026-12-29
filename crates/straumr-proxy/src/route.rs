@@ -14,7 +14,7 @@ impl From<&Route> for RouteTaken {
     fn from(route: &Route) -> Self {
         match route {
             Route::Direct => Self::Direct,
-            Route::Proxy(proxy) => Self::Proxy(proxy.address()),
+            Route::Proxy(proxy) => Self::Proxy(proxy.address().clone()),
         }
     }
 }

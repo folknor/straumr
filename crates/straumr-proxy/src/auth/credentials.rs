@@ -88,11 +88,11 @@ impl ConfiguredLogins {
         if self
             .entries
             .iter()
-            .any(|(address, _)| address.matches(&proxy))
+            .any(|(address, _)| address == proxy.address())
         {
             self.duplicates += 1;
         } else {
-            self.entries.push((proxy.address(), proxy.credentials));
+            self.entries.push((proxy.address, proxy.credentials));
         }
         Ok(())
     }
@@ -104,7 +104,7 @@ impl ConfiguredLogins {
                 && let Some((_, login)) = self
                     .entries
                     .iter()
-                    .find(|(address, _)| address.matches(proxy))
+                    .find(|(address, _)| address == proxy.address())
             {
                 proxy.credentials.clone_from(login);
             }

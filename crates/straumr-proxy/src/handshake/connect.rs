@@ -72,7 +72,8 @@ impl Connect {
     ) -> Result<(Self, Phase)> {
         let authority = straumr_http_core::grammar::OwnedAuthority::parse(format!(
             "{}:{}",
-            target.host, target.port
+            target.host,
+            target.port()
         ))
         .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?;
         let seen = nonces.look();

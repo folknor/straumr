@@ -18,12 +18,13 @@ impl Socks4 {
     pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
         let mut out = SecretBuf::default();
         out.push(&[4, 1]);
-        out.push(&target.port.to_be_bytes());
+        out.push(&target.port().to_be_bytes());
         let name = match (target.ip(), &target.host) {
             // In 4a the marker is never a literal destination. Send even
             // a numeric host in that range in the trailing name field.
             (Some(IpAddr::V4(v4)), _)
-                if proxy.scheme == Scheme::Socks4a && matches!(v4.octets(), [0, 0, 0, 1..=255]) =>
+                if proxy.scheme() == Scheme::Socks4a
+                    && matches!(v4.octets(), [0, 0, 0, 1..=255]) =>
             {
                 out.push(&[0, 0, 0, 1]);
                 Some(v4.to_string())
@@ -32,7 +33,7 @@ impl Socks4 {
                 out.push(&v4.octets());
                 None
             }
-            (None, Host::Domain(name)) if proxy.scheme == Scheme::Socks4a => {
+            (None, Host::Domain(name)) if proxy.scheme() == Scheme::Socks4a => {
                 // 0.0.0.x with x set announces a name after the user.
                 out.push(&[0, 0, 0, 1]);
                 Some(name.clone())
@@ -103,7 +104,7 @@ enum State {
 
 impl Socks5 {
     pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
-        if proxy.scheme == Scheme::Socks5 && target.ip().is_none() {
+        if proxy.scheme() == Scheme::Socks5 && target.ip().is_none() {
             return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
         }
         let methods = if proxy.has_credentials() {
@@ -152,7 +153,7 @@ impl Socks5 {
                 out.push(name.as_bytes());
             }
         }
-        out.push(&target.port.to_be_bytes());
+        out.push(&target.port().to_be_bytes());
 
         Ok(out)
     }

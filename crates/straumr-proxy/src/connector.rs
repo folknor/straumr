@@ -664,7 +664,7 @@ impl ProxyConnector {
         target: &Target,
         means: &Means,
     ) -> Result<Reached> {
-        let peer = (&*target.host(), target.port);
+        let peer = (&*target.host(), target.port());
         let network = self.network.as_ref();
         let stream = attempt.dial(network, DialTarget::Origin, peer, means);
         Ok((Unclaimed::new(Inner::Plain(stream.await?)), None))
@@ -715,8 +715,8 @@ impl ProxyConnector {
             }
         };
         let mut addresses = Vec::new().into_iter();
-        let mut current = if proxy.scheme.resolves_locally() && target.ip().is_none() {
-            let peer = (&*bare(&target.host), target.port);
+        let mut current = if proxy.scheme().resolves_locally() && target.ip().is_none() {
+            let peer = (&*bare(&target.host), target.port());
             let (first, rest) = attempt
                 .socks_destination(self.network.as_ref(), peer, means)
                 .await?
@@ -724,7 +724,7 @@ impl ProxyConnector {
             addresses = rest;
             attempt.start(ConnectStep::Login)?;
             let address =
-                if proxy.scheme == crate::Scheme::Socks4 && family(first.ip()) != Family::V4 {
+                if proxy.scheme() == crate::Scheme::Socks4 && family(first.ip()) != Family::V4 {
                     addresses
                         .find(|address| family(address.ip()) == Family::V4)
                         .ok_or(Error::Unsupported(
@@ -813,13 +813,13 @@ impl ProxyConnector {
     /// A stream to the proxy itself.
     async fn reach(&self, means: &Means, seen: &AttemptProgress) -> Result<Unclaimed<Inner>> {
         let proxy = &seen.proxy;
-        let host = bare(&proxy.host);
+        let host = bare(&proxy.address.host);
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         // Built before the proxy is dialled, so a TLS setting that cannot be
         // used (roots that fail to load, a failing factory) reaches nobody
         // and is final.
         let attempt = Arc::clone(&seen.attempt);
-        let session = if proxy.scheme == crate::Scheme::Https {
+        let session = if proxy.scheme() == crate::Scheme::Https {
             attempt.start(ConnectStep::ProxyTls)?;
             let session = self.proxy_tls.client(&host, offer).await;
             Some(session.map_err(Error::ProxyTlsSetup)?)
@@ -835,7 +835,7 @@ impl ProxyConnector {
         drop(last);
         seen.heard.store(false, Relaxed);
         seen.reach.advance(Reach::Dialing);
-        let (network, peer) = (self.network.as_ref(), (&*host, proxy.port));
+        let (network, peer) = (self.network.as_ref(), (&*host, proxy.port()));
         let socket = attempt
             .dial(network, DialTarget::Proxy, peer, means)
             .await?;
@@ -843,7 +843,10 @@ impl ProxyConnector {
             // The greeting of SOCKS 5 names no target, so who is silent on that is silent
             // to everybody. With the others there is nothing to tell a proxy by between
             // its connection and its answer for a target.
-            if !matches!(proxy.scheme, crate::Scheme::Socks5 | crate::Scheme::Socks5h) {
+            if !matches!(
+                proxy.scheme(),
+                crate::Scheme::Socks5 | crate::Scheme::Socks5h
+            ) {
                 seen.reach.advance(Reach::ProxyReady);
                 seen.no_longer_down();
             }
