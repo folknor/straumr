@@ -217,20 +217,46 @@ def run_stage(kind, logs, root=Path(".")):
         args.extend(["-p", "straumr-tls", "--test", "probe"])
     else:
         args.extend(["--workspace", "--all-features"])
-    with (logs / f"{kind}.txt").open("wb") as log:
-        with subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT) as child:
-            for line in child.stdout:
-                log.write(line)
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-            status = child.wait()
+    log = logs / f"{kind}.txt"
+    log.unlink(missing_ok=True)
+    # Never copy arbitrary test stderr into the workflow log or its artifacts.
+    with subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.STDOUT) as child:
+        status = child.wait()
+    log.write_text(f"nextest exit {status}\n", encoding="utf-8")
     if not report.is_file():
         print(f"{kind}: nextest left no fresh report", file=sys.stderr)
         return 1
-    report.replace(archive)
-    evidence = validate(kind, archive)
+    try:
+        evidence = validate(kind, report)
+        archive_results(report, archive)
+    except ElementTree.ParseError:
+        print(f"{kind}: malformed nextest report", file=sys.stderr)
+        return 1
+    finally:
+        report.unlink(missing_ok=True)
     return status or evidence
+
+
+def archive_results(report, archive):
+    """Retain test identities and results only. No messages, output or paths."""
+    suite = ElementTree.Element("testsuite", name="nextest")
+    for case in ElementTree.parse(report).getroot().iter("testcase"):
+        if len(suite) >= 50000:
+            suite.set("truncated", "true")
+            break
+        item = ElementTree.SubElement(suite, "testcase", **{
+            key: re.sub(r"[^a-zA-Z0-9_:.-]", "_", case.get(key, "")[:256])
+            for key in ("classname", "name")
+        })
+        for child in case:
+            if child.tag not in OUTPUT:
+                ElementTree.SubElement(item, child.tag if child.tag in {"error", "skipped"} else "failure")
+                break
+            if any(line.startswith(SKIP_PREFIX) for line in (child.text or "").splitlines()):
+                ElementTree.SubElement(item, "skipped")
+                break
+    ElementTree.ElementTree(suite).write(archive, encoding="utf-8")
 
 
 def main():

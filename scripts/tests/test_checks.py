@@ -337,12 +337,18 @@ class Checks(unittest.TestCase):
                 self.assertEqual(required.run_stage("probe", root, root), 1)
             validate.assert_not_called()
             def finish():
-                report.write_bytes(b"fresh")
+                report.write_bytes(b'<testsuite><testcase name="fresh"><failure message="private"/>'
+                                   b'<system-err>private</system-err></testcase></testsuite>')
                 return 7
             child.wait.side_effect = finish
             self.assertEqual(required.run_stage("probe", root, root), 7)
-            validate.assert_called_once_with("probe", root / "probe-junit.xml")
-            self.assertEqual((root / "probe-junit.xml").read_bytes(), b"fresh")
+            validate.assert_called_once_with("probe", report)
+            archived = (root / "probe-junit.xml").read_bytes()
+            self.assertIn(b"fresh", archived)
+            self.assertIn(b"<failure", archived)
+            self.assertNotIn(b"private", archived)
+            self.assertFalse(report.exists())
+            self.assertIs(spawn.call_args.kwargs["stdout"], subprocess.DEVNULL)
 
     def test_probe_names(self):
         self.assertEqual(list(required.check_probe(release.ROOT)), [])

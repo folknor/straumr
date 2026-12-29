@@ -159,10 +159,6 @@ Move private-default checks beside their crate's constructors. `tests/settings.r
 
 # Gate, lints and CI
 
-## KIT-060 - That a test was skipped is known from its output
-
-The Rust writer, captured protocol witness and JUnit reader now check the skip channel. Optional skips are reported without reasons and required skips fail. The full CI archives still include unbounded child output and the original JUnit output. Bound and redact those artifacts after validation, including on failed stages.
-
 ## KIT-061 - The lints for production leave the tools without rules
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
