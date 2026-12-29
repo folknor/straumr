@@ -97,6 +97,21 @@ class Checks(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(len(list(workspace.patience_errors(value))), 1)
 
+    def test_environment_reader_locations(self):
+        config = workspace.read(release.ROOT / "brokkr.toml")
+        def load(name):
+            return (release.ROOT / name).read_text(encoding="utf-8")
+        self.assertEqual(list(workspace.owner_errors(config, load)), [])
+        for duplicate in (True, False):
+            def moved(name):
+                source = load(name)
+                if name.endswith("machine.rs"):
+                    return source + '"STRAUMR_TEST_ROOT"'
+                if not duplicate and name.endswith("lib.rs"):
+                    return source.replace('"STRAUMR_TEST_ROOT"', '""')
+                return source
+            self.assertTrue(list(workspace.owner_errors(config, moved)))
+
     def test_environment_of_lanes_and_guide(self):
         rows = {"STRAUMR_NATIVE_BUILD": "Unset or `1`. Text.", "STRAUMR_TEST_CPU": "A level.", "STRAUMR_EXPECT_CPU": "A level."}
         source = "".join(f'"{name}"' for name in rows) + ' level("portable", &[]), level(\n        "haswell",'

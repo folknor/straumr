@@ -159,16 +159,6 @@ One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/s
 
 # Shared test crates and family tests
 
-## KIT-043 - Who owns a variable of the test environment is enforced in part
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Environment ownership is partly enforced. `test-environment-owners` and `environment_errors` match only quoted STRAUMR names and compare a set from exempt files to the guide. They miss duplicate owners and non-prefixed control variables. Test root and survey inputs are interpreted on first use, sometimes in a worker. Relative paths depend on cwd. Use a typed environment snapshot per selected command or test group, validating only the external inputs that group needs. Check names, multiplicity, empty and non-Unicode behavior and the guide against that schema. Keep an explicit list of private re-exec markers.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-Keep `brokkr.toml` as assembly and separate dependency/feature policy, platform execution, test-environment ownership and crate-specific source rules. The payoff comes from generating repeated decisions, beyond splitting files. For example `test-environment-owners` excludes five files as a group. `environment_errors` unions their string literals using another copy of the same character pattern. Moving a variable into the wrong excluded file or declaring it in two owners leaves the union unchanged. Declare variable, exact owner and value domain together, generate the ownership rules and check declarations individually. Use textlint for lexical bans and actual typed or execution evidence for semantic requirements.
-
 ## KIT-054 - Private defaults are checked by searching the source
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

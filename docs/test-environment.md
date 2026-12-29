@@ -56,6 +56,10 @@ short: some tests put Unix sockets in there, and the system limits the whole pat
 socket to about 100 bytes, less on macOS than on Linux. The names of the scratch
 directories and sockets need up to about 50 of them, whatever the test is called.
 
+Test support reads each fixture and survey setting once per process when first
+needed. Paths can contain non-Unicode characters. Relative paths resolve against
+the working directory at first use. Each survey group must have a nonempty name.
+
 | Variable | Owner | Meaning |
 |---|---|---|
 | `STRAUMR_TEST_ROOT` | Test support fixtures resolver | Nonempty directory containing `testdata/wycheproof` and `testdata/mldsa`. Defaults to the directory of `straumr-crypto`. |

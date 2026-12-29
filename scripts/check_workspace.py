@@ -10,6 +10,7 @@ import sys
 
 # Brokkr runs Python isolated. Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_inputs import owner_errors
 from workspace import DEPENDENCY_TABLES, LICENSES, ROOT, published, read, report, workspace
 
 # The gate's sweep over everything, and its shape for the foreign targets.
@@ -400,6 +401,7 @@ def main():
     errors.extend(fuzz_errors())
     errors.extend(bench_errors(config))
     errors.extend(environment_errors(config))
+    errors.extend(owner_errors(config, lambda path: (ROOT / path).read_text(encoding="utf-8")))
     errors.extend(leaf_errors(inventory))
     errors.extend(patience_errors(os.environ.get("STRAUMR_TEST_PATIENCE")))
     for filename in LICENSES:

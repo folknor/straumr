@@ -385,39 +385,66 @@ pub fn skipped(reason: impl std::fmt::Display) {
     writeln!(std::io::stderr(), "{SKIP_PREFIX} {reason}").expect("record skipped test");
 }
 
+fn selected_path(name: &str, value: std::ffi::OsString) -> PathBuf {
+    assert!(
+        !value.is_empty(),
+        "empty {name}, see docs/test-environment.md"
+    );
+    std::path::absolute(value).unwrap_or_else(|error| panic!("resolving {name}: {error}"))
+}
+
 fn required_path(name: &str) -> PathBuf {
-    match std::env::var_os(name) {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => panic!("set {name} to a nonempty path, see docs/test-environment.md"),
-    }
+    let path = std::env::var_os(name)
+        .unwrap_or_else(|| panic!("set {name}, see docs/test-environment.md"));
+    selected_path(name, path)
 }
 
 pub fn limbo_json() -> PathBuf {
-    required_path("STRAUMR_LIMBO_JSON")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| required_path("STRAUMR_LIMBO_JSON"))
+        .clone()
 }
 
 pub fn survey_hosts() -> PathBuf {
-    required_path("STRAUMR_SURVEY_HOSTS")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| required_path("STRAUMR_SURVEY_HOSTS"))
+        .clone()
 }
 
 pub fn survey_groups() -> Option<String> {
-    match std::env::var("STRAUMR_SURVEY_GROUPS") {
-        Ok(names) => Some(names),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => panic!("STRAUMR_SURVEY_GROUPS: {error}"),
-    }
+    static GROUPS: OnceLock<Option<String>> = OnceLock::new();
+    GROUPS
+        .get_or_init(|| match std::env::var("STRAUMR_SURVEY_GROUPS") {
+            Ok(names) => {
+                assert!(
+                    names.split(',').all(|name| !name.trim().is_empty()),
+                    "empty survey group"
+                );
+                Some(names)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => panic!("STRAUMR_SURVEY_GROUPS: {error}"),
+        })
+        .clone()
 }
 
 pub fn fixtures(manifest_dir: &str) -> PathBuf {
-    match std::env::var_os("STRAUMR_TEST_ROOT") {
-        Some(root) => {
-            assert!(
-                !root.is_empty(),
-                "STRAUMR_TEST_ROOT must name a fixture directory"
-            );
-            PathBuf::from(root)
-        }
-        None => PathBuf::from(manifest_dir),
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    const NAME: &str = "STRAUMR_TEST_ROOT";
+    ROOT.get_or_init(|| std::env::var_os(NAME).map(|root| selected_path(NAME, root)))
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(manifest_dir))
+}
+
+#[test]
+fn selected_paths_are_absolute_and_nonempty() {
+    assert!(selected_path("fixture", "relative".into()).is_absolute());
+    assert!(std::panic::catch_unwind(|| selected_path("fixture", "".into())).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(selected_path("fixture", raw.clone()).ends_with(raw));
     }
 }
 
