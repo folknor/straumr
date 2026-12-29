@@ -18,6 +18,7 @@ pub enum EventSubject {
     Judgement(u64),
     /// A server as a whole, or one of its listeners.
     Server(u64),
+    Identity(std::num::NonZeroU64),
 }
 
 /// As the events have it. The connection of a client is there once, so what is said of it is said
@@ -360,7 +361,10 @@ impl Event {
             | Self::ProxyWpadHostUnknown
             | Self::ProxyWpadCandidateFailed
             | Self::RsaBlindingCacheBusy => parts(None, (Debug, None)),
-            Self::ServerIdentityAges { .. } => parts(None, (IDENTITY, None)),
+            Self::ServerIdentityAges { generation, .. } => parts(
+                Some(Other(EventSubject::Identity(generation))),
+                (IDENTITY, None),
+            ),
         }
     }
 }

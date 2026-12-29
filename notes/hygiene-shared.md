@@ -31,15 +31,9 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ## SHR-051 - Nobody hears that a certificate ages unless a server's Acceptor serves it
 
-*Paths relative to `crates/`.*
-
-`ServerIdentityAges` is told by `tls::Acceptor` of straumr-server alone. Nothing tells of the certificate that a client
-shows (`ClientConfigBuilder::identity` of straumr-tls, used by the HTTP, proxy and WebSocket clients), or of a server
-built on `straumr_tls::tls::ServerConfig` without that acceptor. Once such a certificate has expired every peer refuses
-it, and this side has only an alert. `tls::Identity::new` reads the leaf strictly and throws its validity away.
-
-Move: the identity keeps the validity, with a public `validity()`. An event has to settle when it is due (a client's
-certificate may never be asked for), and what clones of one identity under different clocks share. The stages and the
-arithmetic are in `straumr-server/src/tls/aging.rs`.
-
-Bench: N/A
+Identity::validity() now exposes the checked leaf dates for either role. The server
+acceptor reports stages per installation. Owner decision for clients and bare TLS
+configurations: when should a warning be due for a configured certificate that may
+never be requested, and should clones using different clocks suppress each other's
+warnings? A configuration-time check would need a clock and observer side effects
+outside the sans-IO handshake.

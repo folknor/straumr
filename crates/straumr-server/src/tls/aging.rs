@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use straumr_base::panics::contain;
 use straumr_diagnostics::{Event, ServerIdentityStage as Stage, report};
 use straumr_time::WallClock;
-use straumr_tls::x509::{Certificate, Validity};
+use straumr_tls::x509::Validity;
 
 /// Local warning history is independent of the diagnostics vocabulary.
 enum Warning {
@@ -28,17 +28,18 @@ impl Warning {
 /// Only the leaf counts. A certificate above it that is over can be one that clients do
 /// without, sent for the sake of old ones.
 pub(super) struct Aging {
-    /// `None` if it cannot be read, which nobody serves.
-    validity: Option<Validity>,
+    pub(super) generation: std::num::NonZeroU64,
+    validity: Validity,
     /// A bit for each [`Warning`]. The clock can be set, and go back.
     told: AtomicU8,
 }
 
 impl Aging {
-    pub fn of(leaf: Vec<u8>) -> Self {
-        let certificate = Certificate::from_der(leaf).ok();
+    pub fn of(validity: Validity) -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
-            validity: certificate.and_then(|certificate| certificate.validity().ok()),
+            generation: straumr_diagnostics::allocate(&LAST),
+            validity,
             told: AtomicU8::new(0),
         }
     }
@@ -58,11 +59,12 @@ impl Aging {
     }
 
     fn news(&self, now: u64) -> Option<Event> {
-        let validity = self.validity.as_ref()?;
+        let validity = &self.validity;
         let (stage, not_before, not_after) = stage(validity, now)?;
         let (bit, stage) = stage.report();
         let told = self.told.fetch_or(bit, Ordering::Relaxed);
         (told & bit == 0).then_some(Event::ServerIdentityAges {
+            generation: self.generation,
             stage,
             not_before,
             not_after,
@@ -110,7 +112,7 @@ mod tests {
             &mut super::super::OsRng,
         )
         .unwrap();
-        let v = Aging::of(id.0.chain().leaf().to_vec()).validity.unwrap();
+        let v = id.0.validity();
         assert_eq!(v.not_before.to_unix_checked().unwrap(), now - BACKDATE);
         assert_eq!(v.not_after.to_unix_checked().unwrap(), now + LIFETIME);
         assert_eq!(WARNING_DIVISOR, 10);
@@ -125,10 +127,7 @@ mod tests {
     }
 
     fn aging(from: u64, to: u64) -> Aging {
-        Aging {
-            validity: Some(Validity::new(Time::from_unix(from), Time::from_unix(to))),
-            told: AtomicU8::new(0),
-        }
+        Aging::of(Validity::new(Time::from_unix(from), Time::from_unix(to)))
     }
 
     fn stages(aging: &Aging, times: &[u64]) -> Vec<Option<Stage>> {
@@ -155,6 +154,7 @@ mod tests {
         assert_eq!(stages(&year, &[1950, 999, 2001]), [None, None, None]);
         // Whoever finds it over does not hear that it will be.
         let late = aging(1000, 2000);
+        assert_ne!(year.generation, late.generation);
         assert_eq!(stages(&late, &[2001, 2001]), [over, None]);
     }
 

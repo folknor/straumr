@@ -45,15 +45,9 @@ test that rechecks can emit details but only the outer handshake concludes the j
 Process-wide uniqueness and observer installation assume one linked instance of diagnostics.
 The reaper's name is repeated in diagnostics/src/process.rs and sftp/src/process.rs.
 
-## DIAG-010 - Warnings on certificates, socket paths and key logs do not say of which one
+## DIAG-010 - Identify key log sinks and socket bindings
 
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Several warnings are indistinguishable across instances.** D/lib.rs and D/subject.rs give no subject for `ServerIdentityAges` (only dates and stage), socket path lock and cleanup failures (only kind), or `TlsKeyLogFailed` (only kind). The path lock event even has identical forms for bind and removal, as server web/park/tests.rs expects. Server tls/aging.rs and web/local.rs show why a server number may not exist yet. Give the acceptor/identity generation, socket binding and key log sink opaque handles that the application can associate with its resources. Add operation to the lock event. Test two resources with identical dates or errors and both operations. Keep paths, names and key material out.
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Certificate warnings have no identity.** `Aging::news` sends only stage and validity endpoints. Two acceptors with equal validity periods cannot be distinguished. Sharing an acceptor across servers explains why a listener ID cannot own this event. Give the acceptor or installed leaf an opaque diagnostic number accessible from its snapshot, preserve it with the existing shared aging state on same-leaf replacement and change it on rotation. Test equal dates across distinct acceptors and replacement without logging names or DER. The once-per-stage atomic flag and the outside-lock call to `Offers::look` are worth keeping.
+TlsKeyLogFailed still lacks an opaque sink identifier. Keep paths and key material out.
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
 

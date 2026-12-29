@@ -82,6 +82,7 @@ impl SigningKey {
 /// authenticate with less than it asks for.
 #[derive(Clone)]
 pub struct Identity {
+    validity: crate::x509::Validity,
     chain: CertChain,
     key: Arc<SigningKey>,
     signer: Option<Arc<dyn HandshakeSigner>>,
@@ -269,6 +270,7 @@ impl Identity {
             local => local,
         };
         Ok(Self {
+            validity: fields.validity,
             chain,
             key: Arc::new(key),
             signer,
@@ -278,6 +280,20 @@ impl Identity {
             #[cfg(test)]
             insists: None,
         })
+    }
+
+    #[cfg(test)]
+    fn test_validity(chain: &[Vec<u8>]) -> crate::x509::Validity {
+        use crate::x509::{Time, Validity};
+        Certificate::from_der(chain[0].clone())
+            .and_then(|cert| cert.validity())
+            .unwrap_or_else(|_| Validity::new(Time::from_unix(0), Time::from_unix(0)))
+    }
+
+    /// The leaf's validity as read when this identity was checked. The owner
+    /// can compare this with its clock even if a peer never asks for a certificate.
+    pub fn validity(&self) -> &crate::x509::Validity {
+        &self.validity
     }
 
     /// The certificates, leaf first.
@@ -381,6 +397,8 @@ impl Identity {
     #[cfg(test)]
     pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self {
+            // Test fixtures may deliberately present an unreadable leaf.
+            validity: Self::test_validity(&chain),
             shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
@@ -401,6 +419,8 @@ impl Identity {
     ) -> Self {
         let leaf = crate::test_util::p384_key(b"hostile").public_key();
         Self {
+            // Test fixtures may deliberately present an unreadable leaf.
+            validity: Self::test_validity(&chain),
             shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),

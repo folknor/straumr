@@ -390,6 +390,7 @@ events! {
     /// The clock of this host can be what is wrong. Told when the acceptor gets it or when a
     /// handshake begins, once for each `stage` for as long as the acceptor keeps it.
     ServerIdentityAges {
+        generation: std::num::NonZeroU64,
         stage: ServerIdentityStage,
         /// In seconds since 1970, as is the other. Zero if it is earlier.
         not_before: u64,

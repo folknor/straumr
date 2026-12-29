@@ -327,6 +327,11 @@ pub struct Acceptor(Arc<OffersLock<Arc<Offers>>>);
 pub struct Snapshot(Arc<Offers>);
 
 impl Snapshot {
+    /// Correlates `ServerIdentityAges` with this acceptor until its leaf changes.
+    pub fn identity_generation(&self) -> std::num::NonZeroU64 {
+        self.0.aging.generation
+    }
+
     /// The configuration, to start a new one from with [`ServerConfig::to_builder`]. If it was
     /// made with an empty ALPN list, that is `http/1.1` here, which is what an acceptor takes
     /// it for.
@@ -641,7 +646,7 @@ fn prepare(config: &ServerConfig, since: Option<&Offers>) -> io::Result<Arc<Offe
     let own = leaf(config);
     let aging = match since.filter(|since| leaf(&since.all) == own) {
         Some(since) => Arc::clone(&since.aging),
-        None => Arc::new(Aging::of(own.to_vec())),
+        None => Arc::new(Aging::of(config.identity().identity().validity().clone())),
     };
     Ok(Arc::new(Offers { all, http1, aging }))
 }
@@ -960,12 +965,21 @@ mod tests {
         // The same configuration, and still somebody else.
         let other = Acceptor::with_config(first.config()).unwrap();
         is_changed(&other, &first);
+        assert_ne!(
+            first.identity_generation(),
+            other.snapshot().identity_generation()
+        );
 
         acceptor.clone().replace(&first, first.config()).unwrap();
         let second = acceptor.snapshot();
+        assert_eq!(first.identity_generation(), second.identity_generation());
         is_changed(&acceptor, &first);
         acceptor.set_identity(generated()).unwrap();
         is_changed(&acceptor, &second);
+        assert_ne!(
+            acceptor.snapshot().identity_generation(),
+            second.identity_generation()
+        );
 
         // What can never be served is told as that.
         let before = acceptor.offers();
