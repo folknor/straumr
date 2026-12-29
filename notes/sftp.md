@@ -179,24 +179,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 The Tokio connection path does synchronous path metadata, file opening, environment capture and process spawn in a poll. The deadline is measured before that work but cannot interrupt it. Validated reconnect avoids repeated preparation. For the general async entry point, isolate potentially blocking preparation and spawn in an owned job with the child guard already in place before handing the result back. Account for cancellation before spawn and after spawn, keep the original deadline and runtime handle, and avoid a detached child if the receiver disappears.
 
-## SFT-047 - When paths and environment are read depends on the entry point
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Two entry points choose when configuration becomes real.** `connect_with` in each driver re-resolves paths, environment and executable on every attempt. `connect_validated` reuses a snapshot. The latter still leaves relative PATH entries for subprocesses, raw option paths, child working directory, user SSH files and the contents of named files live. `base_directory` explicitly excludes relative PATH entries and the child. A service can validate once and get different helper behavior after a directory change. Make a prepared launch the ordinary driver input, separate the convenience that snapshots now, and offer a pinned child directory and explicit search base. Test both in isolated processes with different working directories, including empty and absent PATH. A type can enforce which inputs were captured. It cannot freeze files that SSH reopens.
-
-## SFT-049 - A program that is not found gives no reason
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Executable lookup loses the reason for absence.** `Paths::resolve_program` discards every relative resolution and executable error in PATH, including failure to obtain the current directory. An unusable default /usr/bin/ssh also silently switches to PATH. `printenv_program` tries only /usr/bin/printenv and /bin/printenv, merging missing, inaccessible and unusable into NoBuiltInAskpass. The explicit program and askpass settings are useful escape hatches. On Unix `executable` rejects only ACCESS from accessat, accepting all other errors after the mode-bit check. Several targets skip the effective access check entirely. Windows checks regular files and appends .exe only on bare searches. A candidate can therefore fail later at spawn or helper invocation. Give lookup a platform policy with injectable candidate roots and access results. Keep a redacted candidate index, stage and cause on exhaustion, distinguish unsupported checks from actual errors, and test fallback, unsupported, permission and unexpected errors separately. Do not dump PATH or candidate names.
-
-## SFT-054 - The built-in helper answers more questions than it says
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The helper's lookup contract is narrower than its documentation.** Built-in askpass uses printenv with the entire child environment as its lookup table. The statement that no other question is answered assumes that no other prompt names an inherited variable. For short key paths the old and current prompts are identical and the same secret is assigned twice. A custom helper receives no configured secret, as documented. Prefer a helper with explicit expected questions and a dedicated credential channel. At minimum deduplicate prompt keys and test unrelated inherited names and repeated prompts. The installed helper and caller-supplied commands remain trust boundaries.
-
 ## SFT-057 - A start is many loose values, and both drivers put it together
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -216,12 +198,6 @@ Keep startup's time origin and launch selection together in a common connection 
 Keep the builder permissive if useful, but grant checked host, user, nonzero port, environment identifier, option name and option value at preparation. Separate a host suitable for argv from a predictable prompt host. `check_host` and `asked_host` ask different questions. Preserve the latter's refusal to guess. A resolved path, readable regular file, executable, and quoted SSH option word prove different things. `ResolvedProgram` is a start. Carry the checked path through key prompting and quoting without treating a quoted string as a filesystem path. File checks establish properties at preparation time only.
 
 `Variables` and extra SSH options are both lists of pairs but have different lookup rules. Encapsulate last-wins environment lookup with platform case rules. Keep first-wins prompt options, repeatable IdentityFile and raw unknown options in an ordered option collection. Preserve original indices for `Setting` and `RequiredBy`. A plain map would lose information.
-
-## SFT-060 - Preparation, authentication and options share one file
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Split `ssh.rs` into the public configuration, local resolution and environment snapshot, ordered option plan, and authentication/prompt preparation. Keep validation as the point where relative paths and environment are captured. Keep the precise session deadline separate from the rounded seconds rendered for SSH. Move the shared vocabulary for marked places and known option hints alongside the launch plan. Today `ssh` constructs `login::Login` and `login` imports `ssh::RejectedOption`. The interpreter should consume a plan and bytes without knowing the builder.
 
 # Logins and the process
 

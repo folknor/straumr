@@ -715,3 +715,51 @@ fn accepting_new_keys_checks_the_destination_without_creating_it() {
     std::fs::write(&file, []).unwrap();
     config.known_hosts(file).validate().unwrap();
 }
+
+#[test]
+fn pinned_search_and_child_agree_and_report_the_failed_candidate() {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let config = SshConfig::new("h")
+        .working_directory(dir)
+        .environment([("PATH", ".")]);
+    let command = config
+        .clone()
+        .program(exe.file_name().unwrap())
+        .validate()
+        .unwrap()
+        .command(SessionTimeout::new(Duration::from_secs(1)).unwrap())
+        .into_command();
+    assert_eq!(command.get_current_dir(), Some(dir));
+    assert_eq!(Path::new(command.get_program()), exe);
+    let Error::InvalidConfig(e) = config
+        .program("missing-ssh-fixture")
+        .validate()
+        .unwrap_err()
+    else {
+        panic!()
+    };
+    let (index, cause) = e.candidate().unwrap();
+    assert_eq!(index, 0);
+    assert_eq!(cause.fault(), SettingFault::Unreadable);
+}
+
+#[cfg(unix)]
+#[test]
+fn built_in_lookup_also_sees_unrelated_inherited_names() {
+    let cfg = SshConfig::new("h")
+        .program(std::env::current_exe().unwrap())
+        .environment([("EXTRA", "visible")])
+        .inherit_env("EXTRA")
+        .user("alice")
+        .auth(Auth::Password("example".into()));
+    let command = cfg
+        .command(SessionTimeout::new(Duration::from_secs(1)).unwrap())
+        .unwrap()
+        .into_command();
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "EXTRA" && v == Some(OsStr::new("visible")))
+    );
+}

@@ -212,6 +212,7 @@ pub struct SshConfig {
     extra_env: Vec<String>,
     environment: Option<Variables>,
     base: Option<PathBuf>,
+    working_directory: Option<PathBuf>,
     program: Option<PathBuf>,
     options: Vec<(String, String)>,
 }
@@ -260,6 +261,7 @@ pub struct SshCommand {
 
 #[derive(Clone)]
 struct CommandTemplate {
+    working_directory: Option<PathBuf>,
     program: ResolvedProgram,
     default_program: bool,
     args: Vec<OsString>,
@@ -301,6 +303,9 @@ impl SshCommand {
 
     fn render(self, log_verbose: Option<&str>) -> Command {
         let mut command = Command::new(self.template.program.0);
+        if let Some(directory) = self.template.working_directory {
+            command.current_dir(directory);
+        }
         if let Some(log_verbose) = log_verbose {
             command.arg("-o").arg(format!(
                 "{}={log_verbose}",
@@ -366,6 +371,7 @@ impl SshConfig {
             extra_env: Vec::new(),
             environment: None,
             base: None,
+            working_directory: None,
             program: None,
             options: Vec::new(),
         }
@@ -488,11 +494,18 @@ impl SshConfig {
     }
 
     /// Resolve relative SSH settings, including explicit program paths, under
-    /// this absolute directory. Relative PATH entries still use the process
-    /// working directory. Neither the child nor local transfers change directory.
+    /// this absolute directory. Relative PATH entries use the child working
+    /// directory. This setting does not change it or affect local transfers.
     /// Windows drive-relative paths such as `D:key` are unsupported.
     pub fn base_directory(mut self, path: impl Into<PathBuf>) -> Self {
         self.base = Some(path.into());
+        self
+    }
+
+    /// Use an absolute directory for the child and relative PATH entries.
+    /// This also anchors relative settings unless base_directory takes precedence.
+    pub fn working_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.working_directory = Some(directory.into());
         self
     }
 
@@ -551,6 +564,15 @@ impl SshConfig {
             }
         }
         let mut paths = Paths::new(self.base.as_deref())?;
+        if let Some(dir) = &self.working_directory {
+            if !dir.is_absolute() {
+                return Err(Error::config(
+                    Setting::WorkingDirectory,
+                    SettingFault::RelativePath,
+                ));
+            }
+            paths.cwd = Some(dir.clone());
+        }
         let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut args = Vec::new();
         match &self.config {
@@ -679,6 +701,7 @@ impl SshConfig {
             parent
         };
         Ok(CommandTemplate {
+            working_directory: self.working_directory.clone(),
             program,
             default_program: self.program.is_none(),
             args,
@@ -744,117 +767,8 @@ use authentication::PromptPlan;
 #[cfg(test)]
 use authentication::{asked_host, passphrase_prompts};
 
-fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
-    // Windows skips empty PATH entries. Unix searches the current directory.
-    std::env::split_paths(path).filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
-}
-
-struct Paths<'a> {
-    base: Option<&'a Path>,
-    cwd: Option<PathBuf>,
-}
-
-impl<'a> Paths<'a> {
-    fn new(base: Option<&'a Path>) -> Result<Self> {
-        if base.is_some_and(|path| !path.is_absolute()) {
-            return Err(Error::config(
-                Setting::BaseDirectory,
-                SettingFault::RelativePath,
-            ));
-        }
-        Ok(Self { base, cwd: None })
-    }
-
-    fn resolve_program(
-        &mut self,
-        program: Option<&Path>,
-        search: Option<&OsStr>,
-    ) -> Result<ResolvedProgram> {
-        let setting = Setting::Program;
-        let program = if let Some(program) = program {
-            program
-        } else {
-            // On Windows a root without a drive depends on the current drive.
-            #[cfg(unix)]
-            {
-                let usual = Path::new("/usr/bin/ssh");
-                if executable(usual, setting).is_ok() {
-                    return Ok(ResolvedProgram(usual.to_owned()));
-                }
-            }
-            Path::new("ssh")
-        };
-        if program.as_os_str().is_empty() {
-            return Err(Error::config(setting, SettingFault::Empty));
-        }
-        // Only a bare name is searched for, which `/`, `..` and `name/` are not.
-        if program.file_name() != Some(program.as_os_str()) {
-            let path = self.absolute(program, setting)?;
-            executable(&path, setting)?;
-            return Ok(ResolvedProgram(path));
-        }
-        // One place without it says nothing about the next, so the reasons of
-        // the single places are not reported.
-        let found = |search_path: &OsStr| {
-            search_dirs(search_path).find_map(|dir| {
-                let mut candidate = self.resolve(&dir.join(program), setting, None).ok()?;
-                if cfg!(windows) && candidate.extension().is_none() {
-                    candidate.set_extension("exe");
-                }
-                executable(&candidate, setting).ok().map(|()| candidate)
-            })
-        };
-        search
-            .and_then(found)
-            .map(ResolvedProgram)
-            .ok_or_else(|| Error::config(setting, SettingFault::ProgramNotFound))
-    }
-}
-
-fn executable(path: &Path, setting: Setting) -> Result<()> {
-    let metadata = path
-        .metadata()
-        .map_err(|source| Error::unreadable(setting, source))?;
-    if !metadata.is_file() {
-        return Err(Error::config(setting, SettingFault::NotAFile));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(Error::config(setting, SettingFault::NotExecutable));
-        }
-        // An execute bit for somebody else does not make this a PATH hit.
-        // Where the kernel lacks effective-ID checks, keep the mode check.
-        #[cfg(not(any(
-            target_os = "android",
-            target_os = "espidf",
-            target_os = "horizon",
-            target_os = "vita"
-        )))]
-        {
-            use rustix::fs::{Access, AtFlags, CWD, accessat};
-            if let Err(rustix::io::Errno::ACCESS) =
-                accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)
-            {
-                return Err(Error::config(setting, SettingFault::NotExecutable));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn printenv_program() -> Option<&'static Path> {
-    // The stock Windows OpenSSH installation has no printenv. Require a
-    // caller-selected helper there instead of using an arbitrary PATH entry.
-    if cfg!(windows) {
-        return None;
-    }
-    ["/usr/bin/printenv", "/bin/printenv"]
-        .into_iter()
-        .map(Path::new)
-        .find(|path| executable(path, Setting::Askpass).is_ok())
-}
+mod resolution;
+use resolution::*;
 
 fn required(setting: Setting, by: RequiredBy) -> Error {
     Error::config(setting, SettingFault::Required(by))
@@ -917,86 +831,6 @@ fn check_user(user: &str) -> Result<()> {
         return Err(Error::config(Setting::User, SettingFault::UnsafeText));
     }
     Ok(())
-}
-
-impl Paths<'_> {
-    /// An absolute path cannot start with `-` or `~`, or be the word `none`.
-    fn absolute(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
-        self.resolve(path, setting, self.base)
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "capture the working directory once for relative settings and PATH"
-    )]
-    fn resolve(&mut self, path: &Path, setting: Setting, base: Option<&Path>) -> Result<PathBuf> {
-        let joined;
-        let path = if path.is_absolute() || path.as_os_str().is_empty() {
-            path
-        } else {
-            #[cfg(windows)]
-            if matches!(
-                path.components().next(),
-                Some(std::path::Component::Prefix(_))
-            ) {
-                return Err(Error::config(setting, SettingFault::RelativePath));
-            }
-            let dir = if let Some(base) = base {
-                base
-            } else {
-                match &mut self.cwd {
-                    Some(dir) => dir.as_path(),
-                    slot @ None => slot
-                        .insert(std::env::current_dir().map_err(|e| Error::unresolved(setting, e))?)
-                        .as_path(),
-                }
-            };
-            joined = dir.join(path);
-            &joined
-        };
-        let mut absolute =
-            std::path::absolute(path).map_err(|source| Error::unresolved(setting, source))?;
-        // `file/.` names no file. The standard library drops the dot, but keeps a
-        // slash, which says the same.
-        if path.as_os_str().as_encoded_bytes().ends_with(b"/.") {
-            absolute.push("");
-        }
-        Ok(absolute)
-    }
-
-    /// Check now what `ssh` would only mention in passing.
-    fn readable(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
-        let path = self.absolute(path, setting)?;
-        let unreadable = |source| Error::unreadable(setting, source);
-        match crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true)) {
-            Ok(Some(_)) => Ok(path),
-            Ok(None) => Err(Error::config(setting, SettingFault::NotAFile)),
-            Err(source) => Err(unreadable(source)),
-        }
-    }
-}
-
-fn text(path: &Path, setting: Setting) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| Error::config(setting, SettingFault::NotUtf8))
-}
-
-/// A path as one word for the option parser, safe from its expansions.
-fn quote(path: &Path, setting: Setting) -> Result<String> {
-    let path = text(path, setting)?;
-    if path.contains(|c: char| c.is_control()) || path.contains("${") {
-        return Err(Error::config(setting, SettingFault::UnquotablePath));
-    }
-    let mut quoted = String::from("\"");
-    for c in path.chars() {
-        match c {
-            '"' | '\\' => quoted.extend(['\\', c]),
-            '%' => quoted.push_str("%%"),
-            _ => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    Ok(quoted)
 }
 
 #[cfg(test)]

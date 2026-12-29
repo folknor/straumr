@@ -78,7 +78,7 @@ impl SshConfig {
         if !isolated {
             return Err(needed(RequiredBy::ConfigFile));
         }
-        let program = printenv_program().ok_or_else(|| needed(RequiredBy::NoBuiltInAskpass))?;
+        let program = printenv_program()?;
         let prompts = if let Some(key) = key {
             passphrase_prompts(&key)?
         } else {

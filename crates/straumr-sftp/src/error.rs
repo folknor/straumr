@@ -362,6 +362,8 @@ pub enum Setting {
     EnvironmentEntry(usize),
     /// Directory for relative SSH settings.
     BaseDirectory,
+    /// Working directory of the child.
+    WorkingDirectory,
     /// The value of an extra option, by its position, counting from 0.
     OptionValue(usize),
     /// A session timeout.
@@ -381,6 +383,7 @@ impl fmt::Display for Setting {
             Self::ConfigFile => "the configuration file",
             Self::Program => "the SSH program",
             Self::Askpass => "the askpass program",
+            Self::WorkingDirectory => "child working directory",
             Self::BaseDirectory => "the SSH settings directory",
             Self::EnvironmentEntry(index) => return write!(f, "environment entry #{index}"),
             Self::EnvironmentName(index) => return write!(f, "environment variable #{index}"),
@@ -529,12 +532,20 @@ impl fmt::Display for RequiredBy {
 /// end up in any setting by mistake.
 #[derive(Clone, Debug)]
 pub struct InvalidConfig {
+    candidate: Option<Box<(usize, InvalidConfig)>>,
     setting: Setting,
     fault: SettingFault,
     source: Option<IoCause>,
 }
 
 impl InvalidConfig {
+    /// The first PATH or built-in helper candidate that failed for a reason other than absence,
+    /// or the first missing candidate if all were missing. No path is retained.
+    pub fn candidate(&self) -> Option<(usize, &Self)> {
+        self.candidate
+            .as_deref()
+            .map(|(index, cause)| (*index, cause))
+    }
     /// The setting.
     pub fn setting(&self) -> Setting {
         self.setting
@@ -1030,8 +1041,26 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn record_candidate(&mut self, index: usize, reason: InvalidConfig) {
+        let Self::InvalidConfig(error) = self else {
+            return;
+        };
+        let absent = |c: &InvalidConfig| {
+            c.source
+                .as_ref()
+                .is_some_and(|e| e.0.kind() == io::ErrorKind::NotFound)
+        };
+        if error
+            .candidate()
+            .is_none_or(|(_, old)| absent(old) && !absent(&reason))
+        {
+            error.candidate = Some(Box::new((index, reason)));
+        }
+    }
+
     pub(crate) fn config(setting: Setting, fault: SettingFault) -> Self {
         Self::InvalidConfig(InvalidConfig {
+            candidate: None,
             setting,
             fault,
             source: None,
@@ -1040,6 +1069,7 @@ impl Error {
 
     pub(crate) fn unresolved(setting: Setting, source: io::Error) -> Self {
         Self::InvalidConfig(InvalidConfig {
+            candidate: None,
             setting,
             fault: SettingFault::Unresolved,
             source: Some(source.into()),
@@ -1048,6 +1078,7 @@ impl Error {
 
     pub(crate) fn unreadable(setting: Setting, source: io::Error) -> Self {
         Self::InvalidConfig(InvalidConfig {
+            candidate: None,
             setting,
             fault: SettingFault::Unreadable,
             source: Some(source.into()),
