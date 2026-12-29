@@ -19,44 +19,80 @@ pub(crate) enum Exchange {
 
 // Local rows are in preference order. P-521 is peer certificate vocabulary only.
 macro_rules! group_rows {
- ($apply:ident)=>{$apply!{
- X25519MlKem768 X25519MLKEM768 0x11ec "X25519MLKEM768" (Exchange::Kem768ThenX) (None),
- Secp384r1MlKem1024 SECP384R1MLKEM1024 0x11ed "SecP384r1MLKEM1024" (Exchange::P384ThenKem1024) (None),
- Secp384r1 SECP384R1 0x0018 "secp384r1" (Exchange::Classical(Curve::Nist(CurveId::P384))) (Some(CurveId::P384)),
- X25519 X25519 0x001d "x25519" (Exchange::Classical(Curve::X25519)) (None),
- Secp256r1 SECP256R1 0x0017 "secp256r1" (Exchange::Classical(Curve::Nist(CurveId::P256))) (Some(CurveId::P256));
- SECP521R1 0x0019 P521
- }};
+    ($apply:ident) => {
+        $apply! {
+            X25519MlKem768 X25519MLKEM768 0x11ec "X25519MLKEM768"
+                (Exchange::Kem768ThenX) (None),
+            Secp384r1MlKem1024 SECP384R1MLKEM1024 0x11ed "SecP384r1MLKEM1024"
+                (Exchange::P384ThenKem1024) (None),
+            Secp384r1 SECP384R1 0x0018 "secp384r1"
+                (Exchange::Classical(Curve::Nist(CurveId::P384))) (Some(CurveId::P384)),
+            X25519 X25519 0x001d "x25519"
+                (Exchange::Classical(Curve::X25519)) (None),
+            Secp256r1 SECP256R1 0x0017 "secp256r1"
+                (Exchange::Classical(Curve::Nist(CurveId::P256))) (Some(CurveId::P256));
+            SECP521R1 0x0019 P521
+        }
+    };
 }
 pub(crate) use group_rows;
-macro_rules! groups{
- ($($id:ident $wire:ident $code:literal $name:literal ($exchange:expr) ($sign:expr)),+; $peer:ident $number:literal $curve:ident)=>{
-/// A key-exchange group of TLS 1.3 or, but for the hybrids, of TLS 1.2.
-///
-/// `#[non_exhaustive]`: new groups (further PQ hybrids above all) keep
-/// arriving, and each one would otherwise break every downstream exhaustive
-/// `match`. Match with a wildcard arm, or use [`NamedGroup::name`] /
-/// [`NamedGroup::codepoint`].
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[non_exhaustive]
-pub enum NamedGroup {$(#[doc=$name] $id,)+}
-impl NamedGroup {
- /// All the implemented exchanges in preference order. Role defaults are separate.
- pub const ALL:[Self;[$(Self::$id),+].len()]=[$(Self::$id),+];
- /// The IANA group name.
- pub const fn name(self)->&'static str{match self{$(Self::$id=>$name,)+}}
- pub(crate) const fn exchange(self)->Exchange{match self{$(Self::$id=>$exchange,)+}}
- pub(crate) const fn signing_curve(self)->Option<CurveId>{match self{$(Self::$id=>$sign,)+}}
- pub(crate) const fn to_wire(self)->Wire{match self{$(Self::$id=>Wire::$wire,)+}}
- pub(crate) const fn from_wire(group:Wire)->Option<Self>{Self::from_codepoint(group.codepoint())}
- /// The locally implemented group with this code point.
- #[deny(unreachable_patterns)]
- pub const fn from_codepoint(code:u16)->Option<Self>{match code{$($code=>Some(Self::$id),)+ $number=>None,_=>None}}
+
+macro_rules! groups {
+    ($($id:ident $wire:ident $code:literal $name:literal ($exchange:expr) ($sign:expr)),+;
+        $peer:ident $number:literal $curve:ident) => {
+        /// A key exchange group for TLS 1.3. The classical groups also support TLS 1.2.
+        #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+        #[non_exhaustive]
+        pub enum NamedGroup {
+            $(#[doc = $name]
+            $id,)+
+        }
+
+        impl NamedGroup {
+            /// All implemented exchanges in preference order. Role defaults are separate.
+            pub const ALL: [Self; [$(Self::$id),+].len()] = [$(Self::$id),+];
+
+            /// The IANA group name.
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$id => $name,)+ }
+            }
+
+            pub(crate) const fn exchange(self) -> Exchange {
+                match self { $(Self::$id => $exchange,)+ }
+            }
+
+            pub(crate) const fn signing_curve(self) -> Option<CurveId> {
+                match self { $(Self::$id => $sign,)+ }
+            }
+
+            pub(crate) const fn to_wire(self) -> Wire {
+                match self { $(Self::$id => Wire::$wire,)+ }
+            }
+
+            pub(crate) const fn from_wire(group: Wire) -> Option<Self> {
+                Self::from_codepoint(group.codepoint())
+            }
+
+            /// The locally implemented group with this code point.
+            #[deny(unreachable_patterns)]
+            pub const fn from_codepoint(code: u16) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$id),)+
+                    $number => None,
+                    _ => None,
+                }
+            }
+        }
+
+        pub(crate) fn signing_curve(group: Wire) -> Option<CurveId> {
+            if group == Wire::$peer {
+                Some(CurveId::$curve)
+            } else {
+                NamedGroup::from_wire(group).and_then(NamedGroup::signing_curve)
+            }
+        }
+    };
 }
-pub(crate) fn signing_curve(group:Wire)->Option<CurveId>{
- if group==Wire::$peer{Some(CurveId::$curve)}else{NamedGroup::from_wire(group).and_then(NamedGroup::signing_curve)}
-}
-};}
 group_rows!(groups);
 
 /// Each private policy starts with exactly one hybrid. Narrowing a policy

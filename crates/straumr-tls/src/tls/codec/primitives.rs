@@ -90,10 +90,12 @@ pub(crate) fn legacy_suite_name(codepoint: u16) -> &'static str {
     }
 }
 
-macro_rules! wire_groups{
- ($($id:ident $wire:ident $code:literal $name:literal $exchange:tt $sign:tt),+; $peer:ident $number:literal $curve:ident)=>{
- u16_id!(NamedGroup{$($wire=$code,)+ $peer=$number});
- };}
+macro_rules! wire_groups {
+    ($($id:ident $wire:ident $code:literal $name:literal $exchange:tt $sign:tt),+;
+        $peer:ident $number:literal $curve:ident) => {
+        u16_id!(NamedGroup { $($wire = $code,)+ $peer = $number });
+    };
+}
 crate::tls::groups::group_rows!(wire_groups);
 
 /// A TLS signature scheme code point (RFC 8446 §4.2.3).
@@ -196,12 +198,15 @@ wire_id!(pub ExtensionType);
 macro_rules! extension_types {
     ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal [$($place:ident),*], )*) => {
         impl ExtensionType {
-        /// TLS 1.3 response and independent request placements (RFC 8446 §4.2).
-        /// The server_name in a CertificateRequest for exported authenticators
-        /// (RFC 9261) does not apply to this handshake.
-        pub(super) fn places(self)->Option<&'static [crate::tls::HandshakeMessage]>{
-         match self{$(Self::$name=>Some(&[$(crate::tls::HandshakeMessage::$place),*]),)*_=>None}
-        }
+            /// TLS 1.3 response and independent request placements (RFC 8446 §4.2).
+            /// The server_name in a CertificateRequest for exported authenticators
+            /// (RFC 9261) does not apply to this handshake.
+            pub(super) fn places(self) -> Option<&'static [crate::tls::HandshakeMessage]> {
+                match self {
+                    $(Self::$name => Some(&[$(crate::tls::HandshakeMessage::$place),*]),)*
+                    _ => None,
+                }
+            }
 
             $(
                 $(#[$doc])*

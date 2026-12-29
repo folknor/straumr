@@ -38,26 +38,30 @@ const OCSP: u8 = 1;
 
 /// Local readers are narrower than the registry. An extension such as
 /// early_data can legally appear in EncryptedExtensions, but we never offer it.
-pub(crate) enum Encrypted {
-    ServerName,
-    Groups,
-    Alpn,
-    RecordLimit,
-}
-pub(crate) enum Staple {
-    Ocsp,
-    Crl,
+macro_rules! readers {
+    ($kind:ident, $message:ident, $($ty:ident => $case:ident),+ $(,)?) => {
+        pub(crate) enum $kind { $($case,)+ }
+
+        impl $kind {
+            pub(crate) fn of(ty: ExtensionType) -> Result<Self, Error> {
+                match ty {
+                    $(ExtensionType::$ty => Ok(Self::$case),)+
+                    _ => Err(ProtocolFault::Extension(
+                        Message::$message, ty, ExtensionRule::Unasked,
+                    ).into()),
+                }
+            }
+        }
+    };
 }
 
-macro_rules! readers{
- ($kind:ident,$message:ident, $($ty:ident=>$case:ident),+)=>{impl $kind{
- pub(crate) fn of(ty:ExtensionType)->Result<Self,Error>{
- match ty{$(ExtensionType::$ty=>Ok(Self::$case),)+ _=>Err(ProtocolFault::Extension(Message::$message,ty,ExtensionRule::Unasked).into())}
- }
- }};
-}
-readers!(Encrypted,EncryptedExtensions,SERVER_NAME=>ServerName,SUPPORTED_GROUPS=>Groups,ALPN=>Alpn,RECORD_SIZE_LIMIT=>RecordLimit);
-readers!(Staple,Certificate,STATUS_REQUEST=>Ocsp,STAPLED_CRL=>Crl);
+readers!(Encrypted, EncryptedExtensions,
+    SERVER_NAME => ServerName,
+    SUPPORTED_GROUPS => Groups,
+    ALPN => Alpn,
+    RECORD_SIZE_LIMIT => RecordLimit,
+);
+readers!(Staple, Certificate, STATUS_REQUEST => Ocsp, STAPLED_CRL => Crl);
 
 /// Judges an extension with which a server answers our ClientHello, whose
 /// extensions are `offered`. RFC 8446 §4.2: one we did not send is
