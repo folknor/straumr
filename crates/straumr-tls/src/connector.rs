@@ -1,27 +1,18 @@
 //! ureq 3 transport for use after TCP, a proxy tunnel or a custom transport.
 use crate::tls::trust::{NameCheck, ServerAuth};
-use crate::{
-    TlsStream,
-    stream::transport_error,
-    tls::{self, ClientConfig, ConfigError, Connection, HandshakeInfo, ReferenceName},
-};
-use alloc::{boxed::Box, sync::Arc, vec};
-use std::{
-    fmt,
-    io::{self, Read, Write},
-};
-// unranked: nobody locks it, see `Secure`.
-use straumr_base::Lock;
+use crate::tls::{ClientConfig, ConfigError, HandshakeInfo, ReferenceName};
+use alloc::{sync::Arc, vec};
+use std::fmt;
 use ureq::{
-    Agent, Error, Timeout,
+    Agent, Error,
     unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     unversioned::transport::{
-        Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers, NextTimeout,
-        SocksConnector, TcpConnector, Transport,
-        time::{Duration, Instant},
+        ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout, SocksConnector,
+        TcpConnector, Transport,
     },
 };
 
+mod bridge;
 mod failure;
 use failure::Failure;
 pub use failure::UreqFailure;
@@ -51,7 +42,7 @@ type Observer = dyn Fn(&Secured<'_>) + Send + Sync;
 
 /// A connection that [`TlsConnector`] has just secured, for
 /// [`TlsConnector::on_handshake`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct Secured<'a> {
     /// The name or address in the URL. The server has authenticated as that unless
@@ -60,6 +51,14 @@ pub struct Secured<'a> {
     /// The port in the URL, or 443. A resolver or a proxy may have led elsewhere.
     pub port: u16,
     pub handshake: HandshakeInfo,
+}
+
+impl fmt::Debug for Secured<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Secured")
+            .field("handshake", &self.handshake.diagnostic())
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for TlsConnector {
@@ -155,7 +154,8 @@ impl TlsConnector {
     /// Calls `observer` after every handshake that this connector and its later
     /// clones complete, for example to see which key-exchange group a server
     /// chose. It runs on the thread of the request, which waits for it. Its time
-    /// counts towards the connection deadline, checked when it returns.
+    /// counts towards the connection deadline, checked when it returns. The deadline
+    /// cannot interrupt a blocked observer. A panic unwinds through the request.
     ///
     /// ureq does not tell which connection a response came over. A request over a
     /// pooled connection makes no call, and one with redirects can make several. If
@@ -180,12 +180,16 @@ fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Failure> {
     .ok_or(Failure::ServerName)
 }
 
-/// What [`reference_name`] refuses, for whoever comes before TLS.
-fn named(uri: &ureq::http::Uri) -> Result<(), Failure> {
-    if uri.scheme() == Some(&ureq::http::uri::Scheme::HTTPS) {
-        reference_name(uri)?;
+/// The resolver sees only the URI. Keep this in step with ConnectionDetails::needs_tls.
+fn destination(uri: &ureq::http::Uri) -> Result<Option<(ReferenceName, u16)>, Failure> {
+    const HTTPS_PORT: u16 = 443;
+    if uri.scheme() != Some(&ureq::http::uri::Scheme::HTTPS) {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some((
+        reference_name(uri)?,
+        uri.port_u16().unwrap_or(HTTPS_PORT),
+    )))
 }
 
 /// Looks up no host for TLS that could not be verified afterwards.
@@ -198,7 +202,7 @@ impl Resolver for NamedHosts {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
-        named(uri)?;
+        destination(uri)?;
         self.0.resolve(uri, config, timeout).map_err(looked_up)
     }
 }
@@ -222,7 +226,7 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
         details: &ConnectionDetails,
         previous: Option<In>,
     ) -> Result<Option<Self::Out>, Error> {
-        named(details.uri)?;
+        destination(details.uri)?;
         self.0.connect(details, previous).map_err(dialled)
     }
 }
@@ -240,214 +244,40 @@ fn dialled(error: Error) -> Error {
     }
 }
 
-impl<T: Transport> Connector<T> for TlsConnector {
-    type Out = Box<dyn Transport>;
-    fn connect(
-        &self,
-        d: &ConnectionDetails,
-        previous: Option<T>,
-    ) -> Result<Option<Self::Out>, Error> {
-        let Some(t) = previous else { return Ok(None) };
-        if !d.needs_tls() || t.is_tls() {
-            return Ok(Some(t.boxed()));
-        }
-        let name = reference_name(d.uri)?;
-        let cfg = self.config.with_server_name(name.clone());
-        // The host is the caller's to add to an error.
-        let conn = Connection::client(&cfg).map_err(tls::Error::into_io);
-        let conn = conn.map_err(Failure::Stream)?;
-        let wire = Wire {
-            transport: t.boxed(),
-            clock: Arc::clone(&d.current_time),
-            started: d.now,
-            timeout: d.timeout,
-            write_failed: false,
-        };
-        wire.remaining()?;
-        let mut stream = TlsStream::new(wire, conn).map_err(reported)?;
-        if let Some(observer) = &self.observer
-            && let Some(handshake) = stream.connection().handshake_info()
-        {
-            observer(&Secured {
-                server_name: &name,
-                port: d.uri.port_u16().unwrap_or(443),
-                handshake,
-            });
-        }
-        // Finishing the handshake and reporting it may have taken the last
-        // of the connect budget after the final transport operation.
-        stream.get_mut().remaining()?;
-        Ok(Some(Box::new(Secure {
-            // unranked: as above.
-            stream: Lock::new(stream),
-            buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
-        })))
-    }
-}
-/// ureq's transport as TLS needs it. ureq gives its timeouts the kind `Other`,
-/// and what TLS may ask for again goes by the kind.
-struct Wire {
-    transport: Box<dyn Transport>,
-    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
-    started: Instant,
-    timeout: NextTimeout,
-    write_failed: bool,
-}
-
-impl Wire {
-    // During setup the start is the one supplied by ureq. Its public
-    // TransportAdapter::set_timeout would start the clock over.
-    fn remaining(&self) -> Result<NextTimeout, Error> {
-        let mut timeout = self.timeout;
-        if let Duration::Exact(limit) = timeout.after {
-            let now = (self.clock)();
-            let elapsed = match (self.started, now) {
-                (Instant::Exact(start), Instant::Exact(end)) => {
-                    end.saturating_duration_since(start)
-                }
-                _ if now > self.started => limit,
-                _ => core::time::Duration::ZERO,
-            };
-            if elapsed >= limit {
-                return Err(Error::Timeout(timeout.reason));
-            }
-            timeout.after = Duration::Exact(limit - elapsed);
-        }
-        Ok(timeout)
-    }
-
-    fn set_timeout(&mut self, timeout: NextTimeout) {
-        self.started = (self.clock)();
-        self.timeout = timeout;
-    }
-}
-
-/// The limit that ureq's `error` says has run out.
-fn timeout(error: &io::Error) -> Option<Timeout> {
-    match failure::carried(error)? {
-        Error::Timeout(reason) => Some(*reason),
-        _ => None,
-    }
-}
-
-impl Read for Wire {
-    /// ureq goes on after some of its timeouts: it sends the body if no `100
-    /// Continue` has come in time.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.remaining()
-            .and_then(|timeout| self.transport.maybe_await_input(timeout))
-            .map_err(Error::into_io)
-            .map_err(|error| match timeout(&error) {
-                Some(reason) => io::Error::new(io::ErrorKind::TimedOut, Error::Timeout(reason)),
-                None => error,
-            })?;
-        let buffers = self.transport.buffers();
-        let input = buffers.input();
-        let n = input.len().min(buf.len());
-        buf[..n].copy_from_slice(&input[..n]);
-        buffers.input_consume(n);
-        Ok(n)
-    }
-}
-impl Write for Wire {
-    /// A transport of ureq is given a block whole and cannot say how much of
-    /// it is gone, so no failure of its can be made up for by a second try.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.write_failed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        let output = self.transport.buffers().output();
-        let n = output.len().min(buf.len());
-        output[..n].copy_from_slice(&buf[..n]);
-        self.remaining()
-            .and_then(|timeout| self.transport.transmit_output(n, timeout))
-            .map_err(|error| {
-                self.write_failed = true;
-                let error = error.into_io();
-                let kind = straumr_time::lasting(error.kind());
-                if kind == error.kind() {
-                    error
-                } else {
-                    io::Error::new(kind, Error::Io(error))
-                }
-            })?;
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The error for ureq, which knows its own timeouts by their type and looks into nothing else
-/// that is here.
-fn reported(error: io::Error) -> Error {
-    // Of a read, which can be made again.
-    if let Some(reason) = timeout(&error) {
-        return Error::Timeout(reason);
-    }
-    match transport_error(&error).and_then(timeout) {
-        // An answer to the peer could not be sent in that time. For ureq this
-        // limit would be the signal to send the body, on a stream that is over.
-        Some(Timeout::Await100) | None => Failure::Stream(error).into(),
-        Some(reason) => Error::Timeout(reason),
-    }
-}
-
-// An outstanding external signing operation is Send but need not be Sync.
-// Transport requires Sync, and all access here is exclusive.
-struct Secure {
-    // unranked: as above.
-    stream: Lock<TlsStream<Wire>>,
-    buffers: LazyBuffers,
-}
-impl fmt::Debug for Secure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("straumr TLS")
-    }
-}
-impl Transport for Secure {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        &mut self.buffers
-    }
-    fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
-        let s = self.stream.get_mut();
-        s.get_mut().set_timeout(timeout);
-        s.write_all(
-            self.buffers
-                .output()
-                .get(..n)
-                .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?,
-        )
-        .map_err(reported)?;
-        // The stream has taken the last record even if the transport has not.
-        // ureq starts another clock after this.
-        s.flush().map_err(reported)
-    }
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        let s = self.stream.get_mut();
-        s.get_mut().set_timeout(timeout);
-        let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
-        self.buffers.input_appended(n);
-        Ok(n > 0)
-    }
-    fn is_open(&mut self) -> bool {
-        let s = self.stream.get_mut();
-        // ureq probes the socket and checks its HTTP buffer. Account for
-        // read-ahead between those two, including the transport under TLS.
-        if !self.buffers.input().is_empty() || !s.reusable_client() {
-            return false;
-        }
-        let wire = &mut s.get_mut().transport;
-        wire.buffers().input().is_empty() && wire.is_open()
-    }
-    fn is_tls(&self) -> bool {
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use ureq::Timeout;
+
+    #[test]
+    fn ureq_destination_matches_the_transport() {
+        use ureq::unversioned::transport::time::Instant;
+        let resolver = DefaultResolver::default();
+        let config = Agent::config_builder().proxy(None).build();
+        for (url, port) in [
+            ("http://localhost/", None),
+            ("https://localhost/", Some(443)),
+            ("https://[::1]:8443/", Some(8443)),
+        ] {
+            let details = ConnectionDetails {
+                uri: &url.parse().unwrap(),
+                config: &config,
+                addrs: resolver.empty(),
+                resolver: &resolver,
+                request_level: false,
+                now: Instant::AlreadyHappened,
+                current_time: Arc::new(|| Instant::AlreadyHappened),
+                timeout: NextTimeout::default(),
+                run_connector: Arc::new(|_| unreachable!()),
+                register_shutdown: Arc::new(|_| unreachable!()),
+            };
+            let target = destination(details.uri).unwrap();
+            assert_eq!(details.needs_tls(), target.is_some());
+            assert_eq!(target.map(|(_, p)| p), port);
+        }
+    }
+
     use crate::tls::{ClientPolicy, Identity, IssuerPolicy, SigningKey, Trust};
 
     fn trusting_a_stranger() -> crate::tls::ClientConfigBuilder {

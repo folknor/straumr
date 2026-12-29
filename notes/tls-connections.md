@@ -692,35 +692,3 @@ Preserve known layer, nesting and stage on the marked payload, with an explicit 
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
 
 `Wire::read/write`, `reported`, `failure::below` and `UreqFailure::of/of_body` each interpret part of a nested ureq, I/O and TLS error. There are two distinct decisions. A read timeout can go back to ureq for control flow. A failed whole-block write cannot be retried. A wrapped write-side `Await100` stays a stream failure for ureq even though `below` can expose the timeout to diagnostics. Preserve that difference. Give the bridge an internal classification carrying the operation and whether the stream ended, with separate projections for ureq and the caller. Keep `TlsFailureClass` as the owner of peer/local/truncation and retain the conservative treatment of foreign errors. A foreign raw TLS-looking payload is weaker evidence than a nested connector's own failure. The tests in `connector/failure.rs` already encode this.
-
-## HND-092 - The observer's data prints the peer, and a callback can block or panic
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`Secured` derives Debug over `ReferenceName`, which prints DNS names or IPs, and port. An observer formatting it can record internal destinations and proxy identities. This is opt-in callback data. The process diagnostics already have a compact `HandshakeInfo::diagnostic`. Make default Debug use that summary and let observers access the name explicitly. Test DNS and IP markers. The observer runs inline before the last deadline check. A callback that blocks cannot be interrupted by that check, and a panic unwinds through the request. Document the panic contract and test it alongside the existing simulated clock test. A time check alone cannot enforce callback termination.
-
-## HND-093 - The connector repeats the port and the scheme rule of ureq
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`TlsConnector::connect` defaults the observed port to 443. `straumr-http-core/src/scheme.rs` and ureq's private `util.rs` have the same number. TLS has no HTTP-core dependency. Keep an adapter constant or move the workspace default into a common lower layer. Test the observer with an omitted and explicit port against the resolver's effective address. `named` also repeats ureq's current `ConnectionDetails::needs_tls` HTTPS predicate because the resolver has only a URI. Pin equivalence for the supported schemes with a constructed details object. The unversioned transport interface makes dependency-update tests particularly useful.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`connector.rs::named` decides by HTTPS scheme for the resolver and dialler. `TlsConnector::connect` asks `ConnectionDetails::needs_tls`, which in the locked ureq 3.6.1 source also compares the scheme to HTTPS. They agree on scheme. An existing TLS transport separately makes another wrap unnecessary. The early checks before lookup and dial are useful, and all three sites already use `reference_name` for the syntax. Give this adapter one URI projection to plain or HTTPS with a checked reference name, and test its agreement with the upstream predicate on dependency upgrades. Preserve the pre-lookup rejection, IPv6 brackets and the distinction between proxy and target.
-
-## HND-094 - The time that is left has three separate parts
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`Wire::remaining` owns elapsed-time subtraction for the ureq clock and its special instants. The adapter cannot just restart the timer with each transport call. Keep the injected clock and verify zero, exact expiry, reversal and non-exact instants. The existing measured test covers elapsed time and observer cost. `Secure::stream` uses an unranked Lock only to meet Sync and accesses it via `get_mut`. There is no held lock across transport I/O here. A private exclusive-access wrapper exposing only mutable access could make that invariant structural.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`Wire` stores clock, start and `NextTimeout` separately. Give the budget constructors for an already-running connection attempt and a new transport operation. Preserve the final check after the observer and charge all pieces of a write and flush to the same operation. Keep ureq's clock and sentinel semantics. The connect-budget test in `tests/ureq_projects.rs` exercises the important difference.
-
-## HND-095 - Choice, configuration and transport of the connector are one module
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-Separate the ureq resolver/dialler and configuration from the transport bridge. Keep `Secure::is_open` checking buffered plaintext, TLS reuse state and buffered underlying input together. They are independent layers of evidence. The large project tests mix HTTP features with transport invariants. Group the latter by connection budget, pooling, error provenance, and continuation after a 100 wait. Keep proxy nesting and the real request tests across the boundary.

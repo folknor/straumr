@@ -1,0 +1,284 @@
+//! Transport state for TLS over a ureq transport.
+use super::{Failure, Secured, TlsConnector, destination, failure};
+use crate::{
+    TlsStream,
+    stream::transport_error,
+    tls::{self, Connection},
+};
+use alloc::{boxed::Box, sync::Arc};
+use std::{
+    fmt,
+    io::{self, Read, Write},
+};
+// unranked: nobody locks it, see `Secure`.
+use straumr_base::Lock;
+use ureq::{
+    Error, Timeout,
+    unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
+        time::{Duration, Instant},
+    },
+};
+
+impl<T: Transport> Connector<T> for TlsConnector {
+    type Out = Box<dyn Transport>;
+    fn connect(
+        &self,
+        d: &ConnectionDetails,
+        previous: Option<T>,
+    ) -> Result<Option<Self::Out>, Error> {
+        let Some(t) = previous else { return Ok(None) };
+        if t.is_tls() {
+            return Ok(Some(t.boxed()));
+        }
+        let Some((name, port)) = destination(d.uri)? else {
+            return Ok(Some(t.boxed()));
+        };
+        let cfg = self.config.with_server_name(name.clone());
+        // The host is the caller's to add to an error.
+        let conn = Connection::client(&cfg).map_err(tls::Error::into_io);
+        let conn = conn.map_err(Failure::Stream)?;
+        let wire = Wire {
+            transport: t.boxed(),
+            budget: Budget::connecting(d),
+            write_failed: false,
+        };
+        wire.budget.remaining()?;
+        let mut stream = TlsStream::new(wire, conn).map_err(reported)?;
+        if let Some(observer) = &self.observer
+            && let Some(handshake) = stream.connection().handshake_info()
+        {
+            observer(&Secured {
+                server_name: &name,
+                port,
+                handshake,
+            });
+        }
+        // Finishing the handshake and reporting it may have taken the last
+        // of the connect budget after the final transport operation.
+        stream.get_mut().budget.remaining()?;
+        Ok(Some(Box::new(Secure {
+            // unranked: as above.
+            stream: Lock::new(stream),
+            buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
+        })))
+    }
+}
+/// ureq's transport as TLS needs it. ureq gives its timeouts the kind `Other`,
+/// and what TLS may ask for again goes by the kind.
+struct Wire {
+    transport: Box<dyn Transport>,
+    budget: Budget,
+    write_failed: bool,
+}
+
+struct Budget {
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    started: Instant,
+    timeout: NextTimeout,
+}
+
+impl Budget {
+    fn connecting(d: &ConnectionDetails) -> Self {
+        Self {
+            clock: Arc::clone(&d.current_time),
+            started: d.now,
+            timeout: d.timeout,
+        }
+    }
+
+    // During setup the start is the one supplied by ureq. Its public
+    // TransportAdapter::set_timeout would start the clock over.
+    fn remaining(&self) -> Result<NextTimeout, Error> {
+        let mut timeout = self.timeout;
+        if let Duration::Exact(limit) = timeout.after {
+            let now = (self.clock)();
+            let elapsed = match (self.started, now) {
+                (Instant::Exact(start), Instant::Exact(end)) => {
+                    end.saturating_duration_since(start)
+                }
+                _ if now > self.started => limit,
+                _ => core::time::Duration::ZERO,
+            };
+            if elapsed >= limit {
+                return Err(Error::Timeout(timeout.reason));
+            }
+            timeout.after = Duration::Exact(limit - elapsed);
+        }
+        Ok(timeout)
+    }
+
+    fn begin_operation(&mut self, timeout: NextTimeout) {
+        self.started = (self.clock)();
+        self.timeout = timeout;
+    }
+}
+
+/// The limit that ureq's `error` says has run out.
+fn timeout(error: &io::Error) -> Option<Timeout> {
+    match failure::carried(error)? {
+        Error::Timeout(reason) => Some(*reason),
+        _ => None,
+    }
+}
+
+impl Read for Wire {
+    /// ureq goes on after some of its timeouts: it sends the body if no `100
+    /// Continue` has come in time.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.budget
+            .remaining()
+            .and_then(|timeout| self.transport.maybe_await_input(timeout))
+            .map_err(Error::into_io)
+            .map_err(|error| match timeout(&error) {
+                Some(reason) => io::Error::new(io::ErrorKind::TimedOut, Error::Timeout(reason)),
+                None => error,
+            })?;
+        let buffers = self.transport.buffers();
+        let input = buffers.input();
+        let n = input.len().min(buf.len());
+        buf[..n].copy_from_slice(&input[..n]);
+        buffers.input_consume(n);
+        Ok(n)
+    }
+}
+impl Write for Wire {
+    /// A transport of ureq is given a block whole and cannot say how much of
+    /// it is gone, so no failure of its can be made up for by a second try.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.write_failed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let output = self.transport.buffers().output();
+        let n = output.len().min(buf.len());
+        output[..n].copy_from_slice(&buf[..n]);
+        self.budget
+            .remaining()
+            .and_then(|timeout| self.transport.transmit_output(n, timeout))
+            .map_err(|error| {
+                self.write_failed = true;
+                let error = error.into_io();
+                let kind = straumr_time::lasting(error.kind());
+                if kind == error.kind() {
+                    error
+                } else {
+                    io::Error::new(kind, Error::Io(error))
+                }
+            })?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The error for ureq, which knows its own timeouts by their type and looks into nothing else
+/// that is here.
+fn reported(error: io::Error) -> Error {
+    // Of a read, which can be made again.
+    if let Some(reason) = timeout(&error) {
+        return Error::Timeout(reason);
+    }
+    match transport_error(&error).and_then(timeout) {
+        // An answer to the peer could not be sent in that time. For ureq this
+        // limit would be the signal to send the body, on a stream that is over.
+        Some(Timeout::Await100) | None => Failure::Stream(error).into(),
+        Some(reason) => Error::Timeout(reason),
+    }
+}
+
+// An outstanding external signing operation is Send but need not be Sync.
+// Transport requires Sync, and all access here is exclusive.
+struct Secure {
+    // unranked: as above.
+    stream: Lock<TlsStream<Wire>>,
+    buffers: LazyBuffers,
+}
+impl fmt::Debug for Secure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("straumr TLS")
+    }
+}
+impl Transport for Secure {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+    fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+        let s = self.stream.get_mut();
+        s.get_mut().budget.begin_operation(timeout);
+        s.write_all(
+            self.buffers
+                .output()
+                .get(..n)
+                .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?,
+        )
+        .map_err(reported)?;
+        // The stream has taken the last record even if the transport has not.
+        // ureq starts another clock after this.
+        s.flush().map_err(reported)
+    }
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        let s = self.stream.get_mut();
+        s.get_mut().budget.begin_operation(timeout);
+        let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
+        self.buffers.input_appended(n);
+        Ok(n > 0)
+    }
+    fn is_open(&mut self) -> bool {
+        let s = self.stream.get_mut();
+        // ureq probes the socket and checks its HTTP buffer. Account for
+        // read-ahead between those two, including the transport under TLS.
+        if !self.buffers.input().is_empty() || !s.reusable_client() {
+            return false;
+        }
+        let wire = &mut s.get_mut().transport;
+        wire.buffers().input().is_empty() && wire.is_open()
+    }
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ureq_budget_boundaries() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let remaining = |started, now, after| {
+            Budget {
+                clock: Arc::new(move || now),
+                started,
+                timeout: NextTimeout {
+                    after,
+                    reason: Timeout::Connect,
+                    ..Default::default()
+                },
+            }
+            .remaining()
+            .map(|t| t.after)
+        };
+        for (a, b, limit) in [
+            (start, start, Duration::from_secs(0)),
+            (start, start + second, second),
+            (Instant::AlreadyHappened, start, second),
+            (start, Instant::NotHappening, second),
+        ] {
+            assert!(matches!(
+                remaining(a, b, limit),
+                Err(Error::Timeout(Timeout::Connect))
+            ));
+        }
+        assert_eq!(remaining(start + second, start, second).unwrap(), second);
+        assert_eq!(
+            remaining(start, Instant::AlreadyHappened, second).unwrap(),
+            second
+        );
+        assert_eq!(
+            remaining(start, Instant::NotHappening, Duration::NotHappening).unwrap(),
+            Duration::NotHappening
+        );
+    }
+}
