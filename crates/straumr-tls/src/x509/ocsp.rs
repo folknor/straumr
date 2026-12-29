@@ -87,7 +87,7 @@ use straumr_crypto::der::{
     encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv, pem_decode,
     pem_encode, tag,
 };
-use straumr_crypto::hash::{sha1, sha256, sha384, sha512};
+use straumr_crypto::hash::{Digest, HashId, sha1};
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 use straumr_crypto::rng::{CryptoRng, RngCore};
 
@@ -1141,27 +1141,34 @@ pub enum OcspHash {
 }
 
 impl OcspHash {
-    fn oid(self) -> Oid<'static> {
+    fn sha2(self) -> Option<HashId> {
         match self {
-            Self::Sha1 => algorithm_oid::ID_SHA1,
-            Self::Sha256 => algorithm_oid::ID_SHA256,
-            Self::Sha384 => algorithm_oid::ID_SHA384,
-            Self::Sha512 => algorithm_oid::ID_SHA512,
+            Self::Sha1 => None,
+            Self::Sha256 => Some(HashId::Sha256),
+            Self::Sha384 => Some(HashId::Sha384),
+            Self::Sha512 => Some(HashId::Sha512),
         }
     }
 
+    fn oid(self) -> Oid<'static> {
+        self.sha2().map_or(algorithm_oid::ID_SHA1, HashId::oid)
+    }
+
     fn from_oid(oid: Oid<'_>) -> Option<Self> {
-        [Self::Sha1, Self::Sha256, Self::Sha384, Self::Sha512]
-            .into_iter()
-            .find(|hash| hash.oid() == oid)
+        if oid == algorithm_oid::ID_SHA1 {
+            return Some(Self::Sha1);
+        }
+        Some(match HashId::from_oid(oid)? {
+            HashId::Sha256 => Self::Sha256,
+            HashId::Sha384 => Self::Sha384,
+            HashId::Sha512 => Self::Sha512,
+        })
     }
 
     fn digest(self, bytes: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Sha1 => sha1(bytes).to_vec(),
-            Self::Sha256 => sha256(bytes).to_vec(),
-            Self::Sha384 => sha384(bytes).to_vec(),
-            Self::Sha512 => sha512(bytes).to_vec(),
+        match self.sha2() {
+            None => sha1(bytes).to_vec(),
+            Some(id) => straumr_crypto::with_digest!(id, D => D::digest(bytes).to_vec()),
         }
     }
 }

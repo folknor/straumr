@@ -91,30 +91,6 @@ Split the large inline ChaCha and Poly1305 architecture modules into files along
 
 # Digests, key derivation and CPU paths
 
-## ALG-013 - Which digest an identifier means is listed in several places, and the reverse lists can miss one
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Digest identity is registered in pieces.** In `hash/mod.rs`, HashId, oid, from_oid's three-element search list, with_digest and sha2_identities enumerate the same SHA-2 family. Matches enforce exhaustiveness, the reverse search list does not. Generate the forward and reverse mappings, concrete associations and dispatch from one registry. Test every registered identifier for OID round trip, uniqueness and concrete type identity against independent expected OIDs. No current mismatch found.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`hash/mod.rs` declares `HashId`, matches its OID, hand-lists the inverse search in `from_oid`, dispatches the type in `with_digest!` and independently supplies the names to `sha2_identities!` for `IdentifiedDigest::ID` and output length. These agree for SHA-256, SHA-384 and SHA-512. Adding a variant forces several exhaustive matches but leaves the inverse search free to omit it. `keys/pss.rs` consumes that search. `rsa/digest_info.rs` already derives its SHA-2 prefix from the identity.
-
-Use one row per identified digest in `hash`, generating the enum, all-values slice, type dispatch, identity implementations and OID projection. Reverse lookup should use that slice and check OID uniqueness. Keep the OID constants themselves in `algorithm_oid`. In TLS, `x509/ocsp.rs` independently writes the same three OID and digest associations in `OcspHash::{oid,from_oid,digest}`, plus SHA-1. Delegate the shared subset and retain an explicit OCSP allowlist. Likewise retain the smaller `HashAlg` in TLS `crypto/schedule.rs`. Its `with_suite_hash!` already derives `id` through the concrete digest. Do not let a new signature hash automatically become a suite or CertID hash.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-The same completeness issue appears in `hash/mod.rs::HashId::{oid,from_oid}`, `ec/curves.rs::CurveId::{ALL,named_curve_oid,from_named_curve_oid}` and `mldsa/encoding.rs::ParameterSet::{oid,from_oid}`. The inverse searches correctly reuse the forward map but each search population is manually enumerated. A new variant forces a forward arm without forcing inclusion in the inverse. Generate the inventory with the enum in each owning module. TLS `x509/ocsp.rs::OcspHash::{oid,from_oid,digest}` independently maps the same three SHA-2 names and adds SHA-1. The mappings agree. Expose the crypto inverse and delegate the SHA-2 branch to `HashId` and `with_digest!`, retaining OCSP's own allowlist and SHA-1 case.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`OcspHash::{oid,from_oid,digest}` repeats the SHA-2 mapping in `straumr-crypto/src/hash/mod.rs::HashId::{oid,from_oid}` and `with_digest!`. Both reverse lookups use hand-maintained arrays. They agree. Give crypto one exhaustive SHA-2 mapping with a public reverse lookup and let OCSP explicitly admit its supported subset plus SHA-1. A newly implemented digest should require a protocol decision.
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`OcspHash::from_oid` repeats the variants in a hand-maintained array beside exhaustive oid and digest matches. Adding a variant forces the matches to change but leaves the reverse list compilable. Generate both directions from one table, following the local byte_enum precedent, and test known external OIDs and unknown ones.
-
 ## ALG-014 - The dimensions of a digest are written several times, and the raw compression reaches back into HMAC
 
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

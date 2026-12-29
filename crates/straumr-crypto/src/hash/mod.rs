@@ -57,36 +57,6 @@ pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 5] {
     ]
 }
 
-/// Which SHA-2 digest: SHA-256, SHA-384 or SHA-512.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HashId {
-    /// SHA-256.
-    Sha256,
-    /// SHA-384.
-    Sha384,
-    /// SHA-512.
-    Sha512,
-}
-
-impl HashId {
-    /// The digest's object identifier.
-    pub const fn oid(self) -> Oid<'static> {
-        use crate::algorithm_oid;
-        match self {
-            HashId::Sha256 => algorithm_oid::ID_SHA256,
-            HashId::Sha384 => algorithm_oid::ID_SHA384,
-            HashId::Sha512 => algorithm_oid::ID_SHA512,
-        }
-    }
-
-    /// The digest that this identifier names, if it is one of them.
-    pub(crate) fn from_oid(oid: Oid<'_>) -> Option<Self> {
-        [Self::Sha256, Self::Sha384, Self::Sha512]
-            .into_iter()
-            .find(|hash| hash.oid() == oid)
-    }
-}
-
 /// Evaluates an expression with the type of the digest that a [`HashId`](crate::hash::HashId)
 /// stands for, which is how a digest known only at run time gets to a function that is generic
 /// over it. The expression is compiled for each of them and has the same type for all.
@@ -100,20 +70,21 @@ impl HashId {
 #[macro_export]
 macro_rules! with_digest {
     ($hash:expr, $digest:ident => $body:expr) => {
+        $crate::with_digest!(@rows dispatch ($hash, $digest, $body))
+    };
+    (@rows $action:ident $args:tt) => {
+        $crate::with_digest! { @$action $args Sha256 ID_SHA256, Sha384 ID_SHA384, Sha512 ID_SHA512 }
+    };
+    (@dispatch ($hash:expr, $digest:ident, $body:expr) $($name:ident $oid:ident),+) => {
         match $hash {
-            $crate::hash::HashId::Sha256 => {
-                type $digest = $crate::hash::Sha256;
+            $($crate::hash::HashId::$name => {
+                type $digest = $crate::hash::$name;
                 $body
-            }
-            $crate::hash::HashId::Sha384 => {
-                type $digest = $crate::hash::Sha384;
-                $body
-            }
-            $crate::hash::HashId::Sha512 => {
-                type $digest = $crate::hash::Sha512;
-                $body
-            }
+            })+
         }
+    };
+    (@declare ($callback:ident) $($name:ident $oid:ident),+) => {
+        $callback! { $($name $oid),+ }
     };
 }
 
@@ -124,7 +95,22 @@ pub trait IdentifiedDigest: Digest {
 }
 
 macro_rules! sha2_identities {
-    ($($name:ident),+ $(,)?) => {
+    ($($name:ident $oid:ident),+ $(,)?) => {
+        /// Identified SHA-2 digests.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum HashId { $(#[doc = stringify!($name)] $name,)+ }
+        impl HashId {
+            /// All registered digests.
+            pub const ALL: &'static [Self] = &[$(Self::$name),+];
+            /// The digest's object identifier.
+            pub const fn oid(self) -> Oid<'static> {
+                match self { $(Self::$name => crate::algorithm_oid::$oid,)+ }
+            }
+            /// Look up a registered digest by object identifier.
+            pub fn from_oid(oid: Oid<'_>) -> Option<Self> {
+                Self::ALL.iter().copied().find(|hash| hash.oid() == oid)
+            }
+        }
         $(
             impl IdentifiedDigest for $name {
                 const ID: HashId = HashId::$name;
@@ -142,7 +128,19 @@ macro_rules! sha2_identities {
     };
 }
 
-sha2_identities!(Sha256, Sha384, Sha512);
+with_digest! { @rows declare (sha2_identities) }
+
+#[test]
+fn registered_sha2_identifiers() {
+    let expected = [(Sha256::ID, 1), (Sha384::ID, 2), (Sha512::ID, 3)];
+    assert_eq!(expected.len(), HashId::ALL.len());
+    for (id, arc) in expected {
+        assert_eq!(id.oid().body(), &[96, 134, 72, 1, 101, 3, 4, 2, arc]);
+        assert_eq!(HashId::from_oid(id.oid()), Some(id));
+        assert_eq!(with_digest!(id, D => D::ID), id);
+    }
+    assert_eq!(HashId::from_oid(crate::algorithm_oid::ID_SHA1), None);
+}
 
 // Only digest implementations whose state wipes itself on drop may
 // supply the keyed compression paths.
