@@ -77,24 +77,6 @@ Received and terminal delivery now distinguish every control from data. Borrowed
 
 Outgoing frame sizes and receive mask checks still project direction separately from the endpoint. Fragment sizing and splitting use the same maximum but compute the piece count and boundaries separately.
 
-## WSK-024 - Which errors close with which code, and how they are reported, is listed twice
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**One error classification is maintained twice.** WsError::close_code and Report::failed group the same engine failures for wire and observer purposes. Report::failed accepts the whole enum then uses unreachable for call refusals and transport deadlines. Writer::fail relies on callers to keep those out. Separate a closed set of engine failures carrying both projections and accept only that type at fail. Exhaustive matches and a table checking status, event cause and count would enforce this. The existing early return on an already closed phase prevents reporting a latched failure twice.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Close status and failure disposition.** `close.rs` has named constants, allowed ranges, reporting-only ranges and two application ranges. `parse_close` consumes the wire predicate. `Writer::close` adds the server initiation restriction for 1010. `Writer::peer_close` can echo that code via `queue_close`. The difference is deliberate in `protocol_contract_only_client_initiates_extension_close` and the Autobahn cases. Encode it as an operation on a classified status. `Writer::fail` independently excludes only ABNORMAL from `WsError::close_code`. Today that is the only reporting-only result in the mapping. Make the mapping return a wire reply or report-only outcome, eliminating that special case.
-
-`error.rs::WsError::close_code` and `reports.rs::Report::failed` repeat the protocol-failure group. `Writer::fail` accepts errors the latter declares unreachable. `unsent` and `reply_mask_failed` distinguish local failure from failure of an owed reply after the fact. Use a closed engine-failure type with one exhaustive disposition giving diagnostic class and possible wire action. Preserve distinct frame and message diagnostics even though both map to 1009. Give local encoding its own construction error. Today oversized control encoding gives a local refusal with no close code, whereas local fragmented control, bad RSV value and overlong data length give errors mapping to 1002. This is a real discrepancy in error provenance, even though the raw encoder itself never sends a Close.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-WsError::close_code and Report::failed independently enumerate the same protocol-error family and distinguish invalid text, size, EOF, mandatory mask, allocation and timer failures. Writer::fail decides whether a status actually goes on the wire. Error::fmt uses absence of a code as the classification of a refused call. Report::failed has an unreachable arm for local errors and transport deadlines. The current classifications agree. They project different details, for example two size failures share a status but have different diagnostics.
-
-Define a closed engine failure kind with exhaustive projections to reporting status, optional sendable Close and WsFailure. Give Writer::fail only engine failures. Keep call refusals and transport deadlines outside that input. Preserve the precise original error as payload. This is the opportunity closest to 80782dea. reports::deferred::counters already generates both accumulation and replay with an exhaustive match. No need for another registry of counters.
-
 ## WSK-030 - Receiving has several responsibilities in one place
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*

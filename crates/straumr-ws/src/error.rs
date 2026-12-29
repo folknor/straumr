@@ -12,6 +12,12 @@ use crate::{PolicyRefusal, close::CloseCode, message::MessageKind};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CallRefusal {
+    /// A raw header has more than three reserved bits.
+    ReservedBits,
+    /// A payload length exceeds the wire range.
+    InvalidLength,
+    /// A control header must be final.
+    FragmentedControl,
     /// Control frame payload over 125 bytes.
     ControlTooLong,
     /// Close code is reserved, unassigned or unavailable to this role.
@@ -50,6 +56,9 @@ impl fmt::Display for CallRefusal {
             Self::CloseCodeNotSendable => {
                 f.write_str("close code may not be sent by this endpoint")
             }
+            Self::FragmentedControl => f.write_str("A control header must be final."),
+            Self::InvalidLength => f.write_str("A payload length exceeds the wire range."),
+            Self::ReservedBits => f.write_str("A raw header has more than three reserved bits."),
             Self::ReasonWithoutCode => f.write_str("a close reason needs a status code"),
             Self::ReasonTooLong => f.write_str("close reason over 123 bytes"),
             Self::CloseAlreadySent => f.write_str("a Close frame was already sent"),
@@ -196,6 +205,17 @@ impl WsError {
     #[must_use]
     pub const fn close_code(&self) -> Option<CloseCode> {
         match self {
+            Self::CloseTimeout | Self::WriteTimeout => Some(CloseCode::ABNORMAL),
+            other => match other.engine_failure() {
+                Some(failure) => Some(failure.status),
+                None => None,
+            },
+        }
+    }
+
+    pub(crate) const fn engine_failure(self) -> Option<EngineFailure> {
+        use straumr_diagnostics::WsFailure as Cause;
+        let (status, cause) = match self {
             Self::ReservedBits
             | Self::ReservedOpcode
             | Self::FragmentedControl
@@ -206,16 +226,39 @@ impl WsError {
             | Self::UnexpectedContinuation
             | Self::ExpectedContinuation
             | Self::InvalidClosePayload
-            | Self::InvalidCloseCode => Some(CloseCode::PROTOCOL_ERROR),
-            Self::InvalidUtf8 => Some(CloseCode::INVALID_PAYLOAD),
-            Self::FrameTooLarge | Self::MessageTooLarge => Some(CloseCode::MESSAGE_TOO_BIG),
-            Self::UnexpectedEof | Self::ReplyMaskUnavailable(_) => Some(CloseCode::ABNORMAL),
-            Self::IdleTimeout => Some(CloseCode::GOING_AWAY),
-            Self::CloseTimeout | Self::WriteTimeout => Some(CloseCode::ABNORMAL),
-            Self::MessageTimeout => Some(CloseCode::POLICY_VIOLATION),
-            Self::AllocationFailed => Some(CloseCode::INTERNAL_ERROR),
-            Self::Refused(_) | Self::RandomUnavailable(_) | Self::OutputFull => None,
-        }
+            | Self::InvalidCloseCode => (CloseCode::PROTOCOL_ERROR, Cause::Protocol),
+            Self::InvalidUtf8 => (CloseCode::INVALID_PAYLOAD, Cause::InvalidUtf8),
+            Self::FrameTooLarge => (CloseCode::MESSAGE_TOO_BIG, Cause::FrameTooLarge),
+            Self::MessageTooLarge => (CloseCode::MESSAGE_TOO_BIG, Cause::MessageTooLarge),
+            Self::UnexpectedEof => (CloseCode::ABNORMAL, Cause::UnexpectedEof),
+            Self::ReplyMaskUnavailable(_) => (CloseCode::ABNORMAL, Cause::ReplyMaskUnavailable),
+            Self::IdleTimeout => (CloseCode::GOING_AWAY, Cause::IdleTimeout),
+            Self::MessageTimeout => (CloseCode::POLICY_VIOLATION, Cause::MessageTimeout),
+            Self::AllocationFailed => (CloseCode::INTERNAL_ERROR, Cause::AllocationFailed),
+            Self::CloseTimeout
+            | Self::WriteTimeout
+            | Self::Refused(_)
+            | Self::RandomUnavailable(_)
+            | Self::OutputFull => return None,
+        };
+        Some(EngineFailure {
+            error: self,
+            status,
+            cause,
+        })
+    }
+}
+
+/// Only the exhaustive disposition above can authorize a terminal engine transition.
+pub(crate) struct EngineFailure {
+    pub(crate) error: WsError,
+    status: CloseCode,
+    pub(crate) cause: straumr_diagnostics::WsFailure,
+}
+
+impl EngineFailure {
+    pub(crate) fn reply(&self) -> Option<CloseCode> {
+        self.status.is_sendable().then_some(self.status)
     }
 }
 
@@ -727,6 +770,9 @@ impl Error {
                 CallRefusal::CloseAlreadySent | CallRefusal::ConnectionFailed => Self::Closed,
                 CallRefusal::ControlTooLong
                 | CallRefusal::CloseCodeNotSendable
+                | CallRefusal::FragmentedControl
+                | CallRefusal::InvalidLength
+                | CallRefusal::ReservedBits
                 | CallRefusal::ReasonWithoutCode
                 | CallRefusal::ReasonTooLong
                 | CallRefusal::FragmentInProgress { .. }

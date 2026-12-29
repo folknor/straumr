@@ -718,7 +718,7 @@ fn poll_inner<'r>(
 ) -> Result<Parsed<'r>, WsError> {
     reader.lent = None;
     if core::mem::take(&mut reader.allocation_failed) {
-        return Err(writer.fail(WsError::AllocationFailed));
+        return Err(writer.on_error(WsError::AllocationFailed));
     }
     let limits = writer.queue.limits;
     if matches!(reader.message, Reassembly::Delivered) {
@@ -744,14 +744,14 @@ fn poll_inner<'r>(
     if reader.in_message() {
         let remaining = if let Some(frame) = reader.frame {
             if frame.payload_len > limits.max_frame() {
-                return Err(writer.fail(WsError::FrameTooLarge));
+                return Err(writer.on_error(WsError::FrameTooLarge));
             }
             frame.remaining
         } else {
             0
         };
         if (reader.message_len() as u64).saturating_add(remaining) > limits.max_message() {
-            return Err(writer.fail(WsError::MessageTooLarge));
+            return Err(writer.on_error(WsError::MessageTooLarge));
         }
     }
     {
@@ -761,7 +761,7 @@ fn poll_inner<'r>(
                 if f.remaining > 0 && avail == 0 {
                     reader.frame = Some(f);
                     if writer.phase.eof() {
-                        return Err(writer.fail(WsError::UnexpectedEof));
+                        return Err(writer.on_error(WsError::UnexpectedEof));
                     }
                     return Ok(Parsed::Event(Event::NeedInput));
                 }
@@ -793,7 +793,7 @@ fn poll_inner<'r>(
                             reader
                                 .msg
                                 .grow(chunk.len(), max, claim)
-                                .map_err(|e| writer.fail(e))?;
+                                .map_err(|e| writer.on_error(e))?;
                             // budget: max_message: grow made room first
                             reader.msg.extend_from_slice(chunk);
                         }
@@ -802,11 +802,11 @@ fn poll_inner<'r>(
                             reader
                                 .text
                                 .grow(need, max, claim)
-                                .map_err(|e| writer.fail(e))?;
+                                .map_err(|e| writer.on_error(e))?;
                             reader
                                 .utf8
                                 .push_text(&mut reader.text, chunk, complete)
-                                .map_err(|e| writer.fail(e))?;
+                                .map_err(|e| writer.on_error(e))?;
                         }
                     }
                 }
@@ -835,29 +835,31 @@ fn poll_inner<'r>(
             let unread = reader.input.get(reader.pos..reader.filled).unwrap_or(&[]);
             let (header, header_len) = match FrameHeader::decode(unread) {
                 Ok(Some(h)) => h,
-                Ok(None) if writer.phase.eof() => return Err(writer.fail(WsError::UnexpectedEof)),
+                Ok(None) if writer.phase.eof() => {
+                    return Err(writer.on_error(WsError::UnexpectedEof));
+                }
                 Ok(None) => return Ok(Parsed::Event(Event::NeedInput)),
-                Err(e) => return Err(writer.fail(e)),
+                Err(e) => return Err(writer.on_error(e)),
             };
             // No extension is ever negotiated, so every reserved bit is an
             // error: a compressed frame is refused from its header.
             if header.rsv != 0 {
-                return Err(writer.fail(WsError::ReservedBits));
+                return Err(writer.on_error(WsError::ReservedBits));
             }
             match (writer.role(), header.mask) {
-                (Role::Server, None) => return Err(writer.fail(WsError::UnmaskedFrame)),
-                (Role::Client, Some(_)) => return Err(writer.fail(WsError::MaskedFrame)),
+                (Role::Server, None) => return Err(writer.on_error(WsError::UnmaskedFrame)),
+                (Role::Client, Some(_)) => return Err(writer.on_error(WsError::MaskedFrame)),
                 _ => {}
             }
             if header.payload_len > limits.max_frame() {
-                return Err(writer.fail(WsError::FrameTooLarge));
+                return Err(writer.on_error(WsError::FrameTooLarge));
             }
             let available = unread.len() - header_len;
 
             if let Kind::Control(control) = header.opcode.kind() {
                 // At most 125 bytes: wait until the whole frame is here.
                 let len = usize::try_from(header.payload_len)
-                    .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
+                    .map_err(|_| writer.on_error(WsError::FrameTooLarge))?;
                 if available < len {
                     if control == Control::Close {
                         // Leave the buffered wire image untouched for the next poll.
@@ -872,11 +874,11 @@ fn poll_inner<'r>(
                             // Count the same as a malformed Close read in one go.
                             reader.frames_in = reader.frames_in.saturating_add(1);
                             reader.closes_in = reader.closes_in.saturating_add(1);
-                            return Err(writer.fail(e));
+                            return Err(writer.on_error(e));
                         }
                     }
                     if writer.phase.eof() {
-                        return Err(writer.fail(WsError::UnexpectedEof));
+                        return Err(writer.on_error(WsError::UnexpectedEof));
                     }
                     return Ok(Parsed::Event(Event::NeedInput));
                 }
@@ -906,7 +908,7 @@ fn poll_inner<'r>(
                         reader.closes_in = reader.closes_in.saturating_add(1);
                         let frame = match parse_close(payload, len) {
                             Ok(frame) => frame,
-                            Err(e) => return Err(writer.fail(e)),
+                            Err(e) => return Err(writer.on_error(e)),
                         };
                         writer.peer_close(frame.map(|f| f.code))?;
                         return Ok(Parsed::Event(Event::Close(frame)));
@@ -918,15 +920,17 @@ fn poll_inner<'r>(
             let kind = match (header.opcode.kind(), reader.message.kind()) {
                 (Kind::Continue, Some(kind)) => kind,
                 (Kind::Continue, None) => {
-                    return Err(writer.fail(WsError::UnexpectedContinuation));
+                    return Err(writer.on_error(WsError::UnexpectedContinuation));
                 }
-                (Kind::Start(_), Some(_)) => return Err(writer.fail(WsError::ExpectedContinuation)),
+                (Kind::Start(_), Some(_)) => {
+                    return Err(writer.on_error(WsError::ExpectedContinuation));
+                }
                 (Kind::Start(kind), None) => kind,
                 (Kind::Control(_), _) => unreachable!("control frames returned above"),
             };
             let total = (reader.message_len() as u64).saturating_add(header.payload_len);
             if total > limits.max_message() {
-                return Err(writer.fail(WsError::MessageTooLarge));
+                return Err(writer.on_error(WsError::MessageTooLarge));
             }
 
             if matches!(header.opcode.kind(), Kind::Start(_))
@@ -937,7 +941,7 @@ fn poll_inner<'r>(
                 // place and hand out a slice of the input, no copy.
                 let start = reader.pos + header_len;
                 let len = usize::try_from(header.payload_len)
-                    .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
+                    .map_err(|_| writer.on_error(WsError::FrameTooLarge))?;
                 let end = start + len;
                 reader.pos = end;
                 let payload = reader.input.get_mut(start..end).unwrap_or(&mut []);
@@ -950,7 +954,7 @@ fn poll_inner<'r>(
                 let event = match kind {
                     MessageKind::Text => match core::str::from_utf8(payload) {
                         Ok(text) => Event::Text(text),
-                        Err(_) => return Err(writer.fail(WsError::InvalidUtf8)),
+                        Err(_) => return Err(writer.on_error(WsError::InvalidUtf8)),
                     },
                     MessageKind::Binary => Event::Binary(payload),
                 };
@@ -1028,19 +1032,19 @@ impl Connection {
                 Event::NeedInput => return Ok(Polled::NeedInput),
                 Event::Close(frame) => {
                     return Ok(Polled::Close(
-                        owned_close(frame).map_err(|e| self.writer.fail(e))?,
+                        owned_close(frame).map_err(|e| self.writer.on_error(e))?,
                     ));
                 }
                 Event::Closed => return Ok(Polled::Closed),
                 Event::Ping(data) => {
-                    Message::Ping(ControlPayload::new(data).map_err(|e| self.writer.fail(e))?)
+                    Message::Ping(ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?)
                 }
                 Event::Pong(data) => {
-                    Message::Pong(ControlPayload::new(data).map_err(|e| self.writer.fail(e))?)
+                    Message::Pong(ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?)
                 }
                 data @ (Event::Text(_) | Event::Binary(_)) => data
                     .to_message()
-                    .map_err(|e| self.writer.fail(e))?
+                    .map_err(|e| self.writer.on_error(e))?
                     .expect("data event"),
             },
         };
@@ -1050,21 +1054,23 @@ impl Connection {
     pub(crate) fn poll_into(&mut self, into: &mut Vec<u8>) -> Result<Polled<Received>, WsError> {
         let parsed = poll_inner(&mut self.reader, &mut self.writer, Delivery::Reuse)?;
         if let Parsed::Loan(lent) = parsed {
-            let kind = self.detach(lent, into).map_err(|e| self.writer.fail(e))?;
+            let kind = self
+                .detach(lent, into)
+                .map_err(|e| self.writer.on_error(e))?;
             return Ok(Polled::Message(Received::Data(kind)));
         }
         Ok(match parsed.event() {
             Event::Text(_) | Event::Binary(_) => unreachable!("data was detached above"),
             Event::Close(frame) => {
-                Polled::Close(owned_close(frame).map_err(|e| self.writer.fail(e))?)
+                Polled::Close(owned_close(frame).map_err(|e| self.writer.on_error(e))?)
             }
             Event::NeedInput => Polled::NeedInput,
             Event::Closed => Polled::Closed,
             Event::Ping(data) => Polled::Message(Received::Ping(
-                ControlPayload::new(data).map_err(|e| self.writer.fail(e))?,
+                ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?,
             )),
             Event::Pong(data) => Polled::Message(Received::Pong(
-                ControlPayload::new(data).map_err(|e| self.writer.fail(e))?,
+                ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?,
             )),
         })
     }
@@ -1072,7 +1078,7 @@ impl Connection {
     pub(crate) fn poll_close_search<T>(&mut self) -> Result<Polled<T>, WsError> {
         Ok(match self.poll()? {
             Event::Close(frame) => {
-                Polled::Close(owned_close(frame).map_err(|e| self.writer.fail(e))?)
+                Polled::Close(owned_close(frame).map_err(|e| self.writer.on_error(e))?)
             }
             Event::NeedInput => Polled::NeedInput,
             Event::Closed => Polled::Closed,
@@ -1116,7 +1122,7 @@ impl Connection {
         };
         self.detach(lent, into)
             .map(Some)
-            .map_err(|e| self.writer.fail(e))
+            .map_err(|e| self.writer.on_error(e))
     }
 
     fn detach(&mut self, lent: Lent, into: &mut Vec<u8>) -> Result<MessageKind, WsError> {

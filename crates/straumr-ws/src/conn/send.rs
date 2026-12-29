@@ -415,8 +415,10 @@ impl Writer {
 
     pub(super) fn reply_mask_failed(&mut self, error: WsError) -> WsError {
         match error {
-            WsError::RandomUnavailable(cause) => self.fail(WsError::ReplyMaskUnavailable(cause)),
-            other => self.fail(other),
+            WsError::RandomUnavailable(cause) => {
+                self.on_error(WsError::ReplyMaskUnavailable(cause))
+            }
+            other => self.on_error(other),
         }
     }
 
@@ -544,13 +546,19 @@ impl Writer {
 
     /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
     /// error's code unless one was sent or the transport is already gone.
-    pub(super) fn fail(&mut self, e: WsError) -> WsError {
+    pub(super) fn on_error(&mut self, e: WsError) -> WsError {
+        match e.engine_failure() {
+            Some(failure) => self.fail(failure),
+            None => e,
+        }
+    }
+    fn fail(&mut self, failure: crate::error::EngineFailure) -> WsError {
+        let e = failure.error;
         // A terminal transition must only report the first failure.
         if matches!(self.phase, Phase::Closed { .. }) {
             return e;
         }
-        if let Some(code) = e.close_code()
-            && code != CloseCode::ABNORMAL
+        if let Some(code) = failure.reply()
             && matches!(self.phase, Phase::Open(_))
         {
             // A client may fail to obtain a mask for this Close, and then
@@ -559,7 +567,7 @@ impl Writer {
             let _queued = self.queue_close(Some(code), "");
         }
         self.end(ClosedBy::Failed);
-        crate::reports::Report::failed(self.connection(), self.role(), &e);
+        crate::reports::Report::failed(self.connection(), self.role(), failure.cause);
         e
     }
 
@@ -747,7 +755,7 @@ impl Connection {
         self.writer
             .queue
             .advance(n)
-            .map_err(|e| self.writer.fail(e))
+            .map_err(|e| self.writer.on_error(e))
     }
 
     /// For a driver past the close deadline, which writes nothing more: a

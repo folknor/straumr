@@ -387,7 +387,7 @@ impl FrameHeader {
     /// that defines them. The raw encoder can build extension test vectors.
     /// The connection negotiates no extensions and rejects reserved bits.
     /// A value above 7 is refused by
-    /// [`encode`](Self::encode) with [`WsError::ReservedBits`].
+    /// [`encode`](Self::encode) with [`CallRefusal::ReservedBits`].
     ///
     /// # Examples
     ///
@@ -397,7 +397,7 @@ impl FrameHeader {
     /// let mut out = Vec::new();
     /// FrameHeader::new(Opcode::Text, true, 0).with_rsv(0b100).encode(&mut out)?;
     /// assert_eq!(out, [0xC1, 0x00]); // FIN, RSV1, text
-    /// assert_eq!(FrameHeader::new(Opcode::Text, true, 0).with_rsv(8).encode(&mut out), Err(WsError::ReservedBits));
+    /// assert_eq!(FrameHeader::new(Opcode::Text, true, 0).with_rsv(8).encode(&mut out), Err(WsError::Refused(straumr_ws::CallRefusal::ReservedBits)));
     /// # Ok::<(), WsError>(())
     /// ```
     #[must_use]
@@ -496,10 +496,10 @@ impl FrameHeader {
     /// # Errors
     ///
     /// The same rules [`decode`](Self::decode) enforces, so every encoded
-    /// header decodes: [`WsError::FragmentedControl`] and
+    /// header decodes: [`CallRefusal::FragmentedControl`] and
     /// [`WsError::Refused`] with [`CallRefusal::ControlTooLong`] for control frames,
-    /// [`WsError::InvalidLength`] above 2^63 - 1, and
-    /// [`WsError::ReservedBits`] when `rsv` uses more than three bits.
+    /// [`CallRefusal::InvalidLength`] above 2^63 - 1, and
+    /// [`CallRefusal::ReservedBits`] when `rsv` uses more than three bits.
     ///
     /// # Examples
     ///
@@ -544,18 +544,18 @@ impl FrameHeader {
     /// ```
     pub fn encode_to_slice(&self, out: &mut [u8]) -> Result<usize, WsError> {
         if self.rsv > 0x07 {
-            return Err(WsError::ReservedBits);
+            return Err(WsError::Refused(CallRefusal::ReservedBits));
         }
         if self.opcode.is_control() {
             if !self.fin {
-                return Err(WsError::FragmentedControl);
+                return Err(WsError::Refused(CallRefusal::FragmentedControl));
             }
             if self.payload_len > MAX_CONTROL_PAYLOAD as u64 {
                 return Err(WsError::Refused(CallRefusal::ControlTooLong));
             }
         }
         if self.payload_len > MAX_PAYLOAD_LEN {
-            return Err(WsError::InvalidLength);
+            return Err(WsError::Refused(CallRefusal::InvalidLength));
         }
         let len = self.encoded_len();
         let Some(out) = out.get_mut(..len) else {
@@ -708,12 +708,21 @@ mod tests {
         assert_eq!(oversized, WsError::Refused(CallRefusal::ControlTooLong));
         assert_eq!(oversized.close_code(), None);
         let mut h = FrameHeader::new(Opcode::Close, false, 0);
-        assert_eq!(h.encode(&mut out), Err(WsError::FragmentedControl));
+        assert_eq!(
+            h.encode(&mut out),
+            Err(WsError::Refused(CallRefusal::FragmentedControl))
+        );
         h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD_LEN + 1);
-        assert_eq!(h.encode(&mut out), Err(WsError::InvalidLength));
+        assert_eq!(
+            h.encode(&mut out),
+            Err(WsError::Refused(CallRefusal::InvalidLength))
+        );
         h = FrameHeader::new(Opcode::Binary, true, 0);
         h.rsv = 8;
-        assert_eq!(h.encode(&mut out), Err(WsError::ReservedBits));
+        assert_eq!(
+            h.encode(&mut out),
+            Err(WsError::Refused(CallRefusal::ReservedBits))
+        );
         assert!(out.is_empty());
     }
 

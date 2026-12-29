@@ -494,11 +494,11 @@ impl Connection {
         let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
         if is_due(clock.last_rx, clock.idle) {
             clock.start_ending(elapsed);
-            return Err(writer.fail(WsError::IdleTimeout));
+            return Err(writer.on_error(WsError::IdleTimeout));
         }
         if progress_overdue(clock, reader, now) {
             clock.start_ending(elapsed);
-            return Err(writer.fail(WsError::MessageTimeout));
+            return Err(writer.on_error(WsError::MessageTimeout));
         }
         if !clock.ping_attempted
             && writer.phase.state() == State::Open
@@ -551,7 +551,7 @@ impl Connection {
         self.clock.now = now;
         if progress_overdue(&mut self.clock, &mut self.reader, now) {
             self.start_ending(elapsed);
-            return Err(self.writer.fail(WsError::MessageTimeout));
+            return Err(self.writer.on_error(WsError::MessageTimeout));
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 //! The engine and policy can run inside a Tokio turn. Only this closed set
 //! of reports can be counted there and delivered when the outermost turn has returned the core.
 
-use crate::{PolicyRefusal, Role, WsError};
+use crate::{PolicyRefusal, Role};
 use straumr_diagnostics::{Event, WsFailure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,35 +16,7 @@ pub(crate) enum Report {
 }
 
 impl Report {
-    pub(crate) fn failed(connection: u64, role: Role, error: &WsError) {
-        let cause = match error {
-            WsError::ReservedBits
-            | WsError::ReservedOpcode
-            | WsError::FragmentedControl
-            | WsError::ControlTooLong
-            | WsError::InvalidLength
-            | WsError::UnmaskedFrame
-            | WsError::MaskedFrame
-            | WsError::UnexpectedContinuation
-            | WsError::ExpectedContinuation
-            | WsError::InvalidClosePayload
-            | WsError::InvalidCloseCode => WsFailure::Protocol,
-            WsError::InvalidUtf8 => WsFailure::InvalidUtf8,
-            WsError::FrameTooLarge => WsFailure::FrameTooLarge,
-            WsError::MessageTooLarge => WsFailure::MessageTooLarge,
-            WsError::UnexpectedEof => WsFailure::UnexpectedEof,
-            WsError::ReplyMaskUnavailable(_) => WsFailure::ReplyMaskUnavailable,
-            WsError::AllocationFailed => WsFailure::AllocationFailed,
-            WsError::MessageTimeout => WsFailure::MessageTimeout,
-            WsError::IdleTimeout => WsFailure::IdleTimeout,
-            WsError::Refused(_)
-            | WsError::RandomUnavailable(_)
-            | WsError::OutputFull
-            | WsError::CloseTimeout
-            | WsError::WriteTimeout => {
-                unreachable!("a refused call or transport deadline cannot fail the engine")
-            }
-        };
+    pub(crate) fn failed(connection: u64, role: Role, cause: WsFailure) {
         Self::Failed(role, cause).send(connection);
     }
 
