@@ -77,7 +77,7 @@ struct Again(usize);
 
 impl Default for Again {
     fn default() -> Self {
-        Self(crate::tls::limits::ASYNC_POLL_BUDGET)
+        Self(crate::tls::limits::scheduling::RETRIES)
     }
 }
 
@@ -115,6 +115,7 @@ struct Polled<'a, 'cx, W> {
     /// time does not keep a read from looking for input.
     reading: Again,
     reads: usize,
+    writes: usize,
     /// Something that the stream owed was sent or flushed.
     moved: bool,
     /// What is sent now is one side's business.
@@ -133,6 +134,7 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
             writing: Again::default(),
             reading: Again::default(),
             reads: 0,
+            writes: 0,
             moved: false,
             alone: false,
             last_words: false,
@@ -223,7 +225,19 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
         }
     }
     fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<Halt>> {
-        self.output(|cx| W::write(io, cx, buf))
+        if self.writes >= crate::tls::limits::scheduling::WRITES {
+            if !self.last_words {
+                apart(|| self.both.as_ref().unwrap_or(self.cx.waker()).wake_by_ref());
+            }
+            return Err(Stop::Later(if self.reader {
+                Halt::Nothing
+            } else {
+                Halt::PutOff
+            }));
+        }
+        let n = self.output(|cx| W::write(io, cx, buf))?;
+        self.writes += 1;
+        Ok(n)
     }
     fn flush(&mut self, io: &mut S) -> Result<(), Stop<Halt>> {
         self.output(|cx| W::flush(io, cx))
@@ -234,7 +248,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
     fn may_wait(&mut self) {}
 
     fn turn(&mut self) -> Result<(), Halt> {
-        if self.reads == crate::tls::limits::ASYNC_POLL_BUDGET {
+        if self.reads == crate::tls::limits::scheduling::READS {
             return Err(self.come_again());
         }
         self.reads += 1;
@@ -251,7 +265,8 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
             // search for the peer's last words has to end.
             Halt::PutOff => {
                 search.unheard += 1;
-                (search.unheard <= crate::tls::limits::ASYNC_POLL_BUDGET).then_some(Halt::PutOff)
+                (search.unheard <= crate::tls::limits::scheduling::LOSS_POLLS)
+                    .then_some(Halt::PutOff)
             }
             // A failed write can beat the reactor's notice of the peer's last input. Look
             // once more without waiting for a socket wake, once until input comes, so that
@@ -386,14 +401,18 @@ impl Wake for Both {
 ///
 /// It is atomic only for the future to be [`Send`], which has it and a reference to it.
 #[derive(Default)]
-pub(super) struct Turn(AtomicUsize);
+pub(super) struct Turn {
+    steps: AtomicUsize,
+    writes: AtomicUsize,
+}
 
 impl Turn {
     /// Polls all of `handshake`, which takes its steps from this.
     async fn poll_by_poll<T>(&self, handshake: impl Future<Output = T>) -> T {
         let mut handshake = core::pin::pin!(handshake);
         poll_fn(|cx| {
-            self.0.store(0, Ordering::Relaxed);
+            self.steps.store(0, Ordering::Relaxed);
+            self.writes.store(0, Ordering::Relaxed);
             handshake.as_mut().poll(cx)
         })
         .await
@@ -402,12 +421,12 @@ impl Turn {
     /// Asked in the poll that does the step, also if an earlier one had begun it. A peer or a
     /// signer that is always ready must not keep timers from running.
     fn step(&self, cx: &Context<'_>) -> Poll<()> {
-        let taken = self.0.load(Ordering::Relaxed);
-        if taken == crate::tls::limits::ASYNC_POLL_BUDGET {
+        let taken = self.steps.load(Ordering::Relaxed);
+        if taken == crate::tls::limits::scheduling::STEPS {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        self.0.store(taken + 1, Ordering::Relaxed);
+        self.steps.store(taken + 1, Ordering::Relaxed);
         Poll::Ready(())
     }
 }
@@ -461,7 +480,11 @@ impl<S> TlsStream<S> {
         loop {
             let next = poll_fn(|cx| {
                 ready!(turn.step(cx));
-                settle(stream.shake(&mut Polled::<W>::new(cx), &mut shaking))
+                let mut port = Polled::<W>::new(cx);
+                port.writes = turn.writes.load(Ordering::Relaxed);
+                let result = stream.shake(&mut port, &mut shaking);
+                turn.writes.store(port.writes, Ordering::Relaxed);
+                settle(result)
             });
             match next.await {
                 Ok(Next::Done) => return Ok(stream),
@@ -501,7 +524,7 @@ impl<S> TlsStream<S> {
         let mut wait = core::pin::pin!(wait);
         let mut signed = None;
         loop {
-            let listens = self.listens();
+            let room = self.signer_room();
             let read = poll_fn(|cx| {
                 ready!(turn.step(cx));
                 if signed.is_none()
@@ -509,8 +532,8 @@ impl<S> TlsStream<S> {
                 {
                     signed = Some(result);
                 }
-                if listens {
-                    storage.resize(DRIVER_READ_CHUNK, 0);
+                if room > 0 {
+                    storage.resize(room, 0);
                     match W::read(&mut self.io, cx, storage) {
                         Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
                             cx.waker().wake_by_ref();
