@@ -797,7 +797,7 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
     let text = pem();
     std::fs::write(&bundle, &text).unwrap();
     std::fs::write(dir.join("12345678.0"), &text).unwrap();
-    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_owned()]));
+    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()]));
     // Two selected locations and both directory entries, including the non-hash.
     let exact = Budget {
         bytes: 2 * text.len() as u64,
@@ -854,7 +854,7 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     std::fs::write(&bad, block.repeat(count)).unwrap();
     std::fs::write(&good, pem()).unwrap();
     let mut store = RootCertStore::new();
-    let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_owned()]));
+    let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_path_buf()]));
     let out = plan.load_with(&mut store, RootRequirement::EachNamed);
     assert!(matches!(out.stopped, Some(SkipReason::RequiredSource)));
     assert!(store.is_empty());
