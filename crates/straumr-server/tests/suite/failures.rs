@@ -783,7 +783,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let mut server = runtime::Server::new(app).with_events(tx);
                     server.admission.drain_timeout = BEYOND;
-                    server.tcp(listener, std::future::pending()).await
+                    server.tcp(listener, std::future::pending()).await.map(drop)
                 })
             } else {
                 let mut server = web::blocking::Server::new(app)
@@ -841,7 +841,7 @@ fn a_broken_listener_leaves_the_others_serving() {
                         tokio::net::TcpListener::from_std(listener).unwrap()
                     });
                     let server = runtime::Server::new(app).with_events(tx);
-                    server.tcp(listeners, std::future::pending()).await
+                    server.tcp(listeners, std::future::pending()).await.map(drop)
                 })
             } else {
                 let [first, second] = listeners;

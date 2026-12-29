@@ -211,8 +211,10 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
                 Stream {
                     read_slice: link.io.read_slice(),
                     link,
-                    read: Duration::MAX,
-                    write: Duration::MAX,
+                    timeouts: crate::tuning::StreamTimeouts {
+                        read: Duration::MAX,
+                        write: Duration::MAX,
+                    },
                     told: false,
                     waits: TransportWaits::default(),
                     outbox: None,
