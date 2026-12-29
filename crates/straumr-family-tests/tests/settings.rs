@@ -483,6 +483,7 @@ fn guide_server() {
         transport: _,
         exchange: _,
         admission: _,
+        worker_idle_timeout,
         collection_limit,
         body_timeout,
         cancel_on_disconnect: _,
@@ -516,7 +517,8 @@ fn guide_server() {
         min_length,
         worth_compressing: _,
     } = web::Compression::default();
-    let (worker_idle_timeout, poll_retry) = (sync.worker_idle_timeout, sync.poll_retry);
+    let poll_retry = sync.poll_retry;
+    assert_eq!(sync.worker_idle_timeout, worker_idle_timeout);
     let session_output = sync.session_output;
     assert_eq!(
         session_output as u64,
@@ -610,6 +612,7 @@ fn guide_server() {
                     ),
                     field!(web::Config, silence),
                     field!(web::Config, heartbeat.get()),
+                    field!(blocking::Config, worker_idle_timeout),
                     field!(web::blocking::Server, worker_idle_timeout),
                     field!(web::runtime::Server, worker_idle_timeout),
                     (

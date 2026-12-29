@@ -158,6 +158,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::Concurrency::with_queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
+| `blocking::Config::worker_idle_timeout` | 10 s | How long an idle connection worker remains available for reuse. |
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
