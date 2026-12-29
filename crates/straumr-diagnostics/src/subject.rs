@@ -211,7 +211,7 @@ impl Event {
                 let level = if op.is_transport() { Debug } else { Warn };
                 parts(Some(Other(SftpSession(session))), (level, None))
             }
-            Self::HttpAlternateAddress { connection }
+            Self::HttpAlternateAddress { connection, .. }
             | Self::HttpConnectionOpened { connection, .. }
             | Self::HttpConnectionRetired {
                 connection,
@@ -583,7 +583,12 @@ mod tests {
     fn whoever_counts_connections_learns_whose_they_are() {
         let connection = client(6);
         for event in [
-            Event::HttpAlternateAddress { connection },
+            Event::HttpAlternateAddress {
+                connection,
+                attempt: 2,
+                ipv6: false,
+                staggered: false,
+            },
             Event::HttpDecodeRejected {
                 connection,
                 coding: HttpCoding::Gzip,

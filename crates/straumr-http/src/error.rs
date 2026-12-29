@@ -1045,6 +1045,16 @@ impl Error {
     }
 }
 
+#[test]
+fn debug_bounds_lost_attempts() {
+    let mut error = Error::new(ErrorKind::ConnectionClosed);
+    error.lost = Some(Arc::new(vec![error.clone(); 1000]));
+    assert_eq!(error.lost_attempts().len(), 1000);
+    for text in [format!("{error:?}"), format!("{error:#?}")] {
+        assert!(text.len() < 512 && text.contains("996"));
+    }
+}
+
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("Error");
@@ -1062,7 +1072,12 @@ impl fmt::Debug for Error {
             out.field("evidence", evidence);
         }
         if let Some(lost) = &self.lost {
-            out.field("lost_attempts", lost);
+            let attempts = lost.iter().take(4).map(|error| &error.kind);
+            out.field(
+                "lost_attempts",
+                &std::fmt::from_fn(|f| f.debug_list().entries(attempts.clone()).finish()),
+            );
+            out.field("omitted_attempts", &lost.len().saturating_sub(4));
         }
         if let Some(cause) = &self.source {
             let error = cause.error();

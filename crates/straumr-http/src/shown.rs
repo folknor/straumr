@@ -42,6 +42,7 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
                 crate::InvalidSetting,
                 crate::InvalidRequest,
                 crate::BodyMismatch,
+                crate::TransportFailure,
                 crate::DecodeError,
                 crate::InvalidJson,
                 crate::ResumeError,

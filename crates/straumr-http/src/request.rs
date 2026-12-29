@@ -87,15 +87,37 @@ impl AsRef<[u8]> for Secret {
     }
 }
 
-/// The names, one for each field. A value can be or hold a secret under any
+/// A bounded preview of the field names. A value can be or hold a secret under any
 /// name: a token of the application's own, or a signed URL in `Location`.
 pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
 
 impl std::fmt::Debug for DebugHeaders<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list()
-            .entries(self.0.iter().map(|(name, _)| name))
-            .finish()
+        let mut list = f.debug_list();
+        for (name, value) in self.0.iter().take(8) {
+            if value.is_sensitive() || name.as_str().len() > 64 {
+                list.entry(&"..");
+            } else {
+                list.entry(name);
+            }
+        }
+        if self.0.len() > 8 {
+            list.entry(&format_args!("{} omitted", self.0.len() - 8));
+        }
+        list.finish()
+    }
+}
+
+#[test]
+fn debug_bounds_repeated_headers() {
+    let mut map = HeaderMap::new();
+    let key = http::HeaderName::from_bytes(&[b'x'; 1024]).unwrap();
+    for _ in 0..1000 {
+        map.append(key.clone(), HeaderValue::from_static("sentinel"));
+    }
+    let preview = DebugHeaders(&map);
+    for text in [format!("{preview:?}"), format!("{preview:#?}")] {
+        assert!(text.len() < 512 && text.contains("992 omitted") && !text.contains("sentinel"));
     }
 }
 

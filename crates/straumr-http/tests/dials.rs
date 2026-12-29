@@ -74,7 +74,10 @@ async fn every_address_refuses() {
         failed.subject(),
         Some(EventSubject::Connection(connection.id.get()))
     );
-    assert_eq!(told(), [Event::HttpAlternateAddress { connection }, failed]);
+    let events = told();
+    assert!(
+        matches!(events.as_slice(),[Event::HttpAlternateAddress {connection:id,attempt:2,ipv6,..},last] if *id==connection && *ipv6==two.address().is_ipv6() && *last==failed)
+    );
 }
 
 /// Fails once it is let go, and keeps the number that it was given.

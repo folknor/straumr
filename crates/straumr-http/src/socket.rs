@@ -120,15 +120,14 @@ impl DnsPool {
         // The network is waited on only once a thread makes that
         // call: until then the wait is on this side.
         observer.on(DialWait::Local);
-        let place = match self.0.try_take() {
-            Some(place) => place,
-            None => {
+        let place = self
+            .0
+            .take_reporting(|| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpLookupQueued {
                     connection
                 });
-                self.0.take().await
-            }
-        };
+            })
+            .await;
         let host = host.to_owned();
         Self::ask(place, observer.clone(), move || ask_system(&host, port)).await
     }
@@ -214,7 +213,7 @@ async fn race<T>(
     let mut waiting = interleave(list).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
-    let mut started = false;
+    let mut started = 0usize;
     let mut failed: Option<DialError> = None;
     let worse = |failed: &mut Option<DialError>, e| {
         if matches!(e, DialError::Local(_)) && !matches!(failed, Some(DialError::Local(_))) {
@@ -228,7 +227,7 @@ async fn race<T>(
     std::future::poll_fn(|cx| {
         // Each failure admits a replacement, including when several
         // attempts complete in the same poll. Poll each live attempt once.
-        let mut starts = usize::from(!started);
+        let mut starts = usize::from(started == 0);
         let mut i = 0;
         while i < running.len() {
             match running[i].poll(cx) {
@@ -242,7 +241,8 @@ async fn race<T>(
             }
         }
         loop {
-            if starts == 0 {
+            let staggered = starts == 0;
+            if staggered {
                 if stagger.as_mut().is_none_or(|s| s.poll(cx).is_pending()) {
                     return Poll::Pending;
                 }
@@ -259,10 +259,16 @@ async fn race<T>(
                 // the caller's own code least of all.
                 let mut attempt = connect(addr);
                 let dialled = attempt.poll(cx);
-                let first = !std::mem::replace(&mut started, true);
+                started += 1;
+                let first = started == 1;
                 if !first {
                     straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::HttpAlternateAddress { connection }
+                        straumr_diagnostics::Event::HttpAlternateAddress {
+                            connection,
+                            attempt: started,
+                            ipv6: addr.is_ipv6(),
+                            staggered
+                        }
                     );
                 }
                 let all_tried = waiting.len() == 0;
@@ -682,8 +688,9 @@ mod tests {
         let cause = std::error::Error::source(&error).unwrap();
         assert!(matches!(
             cause.downcast_ref::<DialError>(),
-            Some(DialError::Local(_))
+            Some(DialError::Local(error)) if error.get_ref().is_some_and(|cause| cause.is::<crate::TransportFailure>())
         ));
+        assert!(format!("{error:?}").contains("LookupPending"));
     }
 
     #[cfg(unix)]

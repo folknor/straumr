@@ -184,6 +184,7 @@ impl Places {
     }
 
     /// A place, if one is free.
+    #[cfg(test)]
     pub(crate) fn try_take(self: &Arc<Self>) -> Option<Place> {
         let mut queue = self.0.lock();
         queue.free = queue.free.checked_sub(1)?;
@@ -191,6 +192,10 @@ impl Places {
     }
 
     pub(crate) async fn take(self: &Arc<Self>) -> Place {
+        self.take_reporting(|| {}).await
+    }
+
+    pub(crate) async fn take_reporting(self: &Arc<Self>, queued: impl FnOnce()) -> Place {
         let mine = {
             let mut queue = self.0.lock();
             if let Some(free) = queue.free.checked_sub(1) {
@@ -202,6 +207,8 @@ impl Places {
             queue.waiting.push_back(Arc::downgrade(&mine));
             mine
         };
+        // Report only after admission and outside the queue lock.
+        queued();
         mine.wait(|place| place.take().expect("taken only here"))
             .await
     }
@@ -323,6 +330,18 @@ mod tests {
         }
         drop(held);
         assert_eq!(ran.load(SeqCst), TASKS);
+        assert!(places.try_take().is_some());
+    }
+
+    #[test]
+    fn queue_observation_runs_only_after_registration() {
+        let places = Places::new(1);
+        let held = futures_lite::future::block_on(places.take_reporting(|| panic!("free place")));
+        let next = futures_lite::future::block_on(places.take_reporting(|| {
+            drop(held);
+            assert!(places.try_take().is_none());
+        }));
+        drop(next);
         assert!(places.try_take().is_some());
     }
 

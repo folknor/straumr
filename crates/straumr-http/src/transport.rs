@@ -9,6 +9,24 @@ use std::{
 };
 use straumr_tls::tls::HandshakeInfo;
 
+/// A local failure at the transport boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransportFailure {
+    LookupPending,
+    UnexpectedAlpn,
+}
+
+impl std::fmt::Display for TransportFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LookupPending => "host lookup still waiting for a local permit or worker",
+            Self::UnexpectedAlpn => "TLS selected a protocol outside the HTTP offer",
+        })
+    }
+}
+impl std::error::Error for TransportFailure where Self: Send + Sync + 'static {}
+
 /// The version of HTTP that a connection speaks. What a client asks for is a
 /// [`ProtocolPolicy`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,7 +65,9 @@ impl Protocol {
             .iter()
             .copied()
             .find(|protocol| protocol.alpn() == selected)
-            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, TransportFailure::UnexpectedAlpn)
+            })
     }
 }
 
@@ -480,7 +500,7 @@ impl Connector for Direct {
 #[cfg(unix)]
 #[derive(Clone)]
 pub struct Unix {
-    path: std::path::PathBuf,
+    address: socket2::SockAddr,
     tls: TlsPolicy,
 }
 /// Without the path.
@@ -492,11 +512,13 @@ impl std::fmt::Debug for Unix {
 }
 #[cfg(unix)]
 impl Unix {
-    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            path: path.into(),
+    /// Prepare an absolute filesystem path or a Linux/Android abstract
+    /// address starting with a zero byte. The listener need not exist yet.
+    pub fn new(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Ok(Self {
+            address: socket::unix_address(path.as_ref()).map_err(Error::invalid)?,
             tls: TlsPolicy::default(),
-        }
+        })
     }
     /// The policy for `https` URLs over the socket.
     pub fn with_tls(self, tls: TlsPolicy) -> Self {
@@ -513,12 +535,9 @@ impl Connector for Unix {
 
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
-            // Settings first: one that cannot be used reaches nobody.
-            let address = socket::unix_address(&self.path)
-                .ok_or_else(|| Error::invalid(InvalidRequest::SocketPath))?;
             let session = target.session(&self.tls).await?;
             let dial = async {
-                socket::connect_unix(&address, target.driver)
+                socket::connect_unix(&self.address, target.driver)
                     .await
                     .map_err(|e| Error::from_dial(ConnectStage::Dial, e))
             };
@@ -580,7 +599,7 @@ impl Target {
                     if error.kind() == ErrorKind::ConnectTimeout && local.load(Ordering::Acquire) {
                         let cause = io::Error::new(
                             io::ErrorKind::TimedOut,
-                            "host lookup still waiting for a local permit or worker",
+                            TransportFailure::LookupPending,
                         );
                         Error::with_source(
                             ErrorKind::ConnectTimeout,
@@ -780,7 +799,12 @@ mod tests {
             for &offered in protocol.offers() {
                 assert_eq!(protocol.negotiated(Some(offered.alpn())).unwrap(), offered);
             }
-            assert!(protocol.negotiated(Some(b"h3")).is_err());
+            let e = protocol.negotiated(Some(b"h3")).unwrap_err();
+            assert_eq!(
+                e.get_ref().unwrap().downcast_ref::<TransportFailure>(),
+                Some(&TransportFailure::UnexpectedAlpn)
+            );
+            assert!(format!("{:?}", crate::SafeDebug(&e)).contains("UnexpectedAlpn"));
         }
         assert!(Protocol::Http1.negotiated(Some(b"h2")).is_err());
         assert_eq!(

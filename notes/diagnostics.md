@@ -99,13 +99,11 @@ Pass a small exchange identity from admission through progress to the decoder, i
 
 **Pool eviction has no client purpose.** `Pool::checkout` emits `HttpOriginEvicted { connections }`. `straumr-diagnostics/src/subject.rs` explicitly tests that it has no connection. That is appropriate for an origin-wide event, but it also has no purpose even though `Pool::new` receives one. Unlike connection events covered by 75be4664 the observer cannot segregate this count by application versus PAC client. Carry purpose independently of connection and check both purposes with synthetic pools. No host or path is needed. The current PAC fetcher disables reuse, so this is a gap in attribution, not a claim about observed PAC eviction volume.
 
-## DIAG-015 - A lookup can be told as queued that never was, and a second address says little
+## DIAG-015 - Multiple address races on one connection
 
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`HttpLookupQueued` is emitted after try_take fails and before take retries under a separate lock. A permit can return between the two, so a lookup reported as queued may never join the queue. Move the decision into one admission operation returning either a permit or a registered wait. Report after releasing the lock. Test permit return during reporting and reentrant observation. Alternatively name and document this as a contention observation.
-
-`HttpAlternateAddress` identifies the connection, including its purpose after 75be4664. It cannot distinguish a failed attempt from a stagger, the family, the ordinal, or multiple dials of different route legs on one connection. Port retries and self-connect rejection are invisible when a later try succeeds. Preserve privacy with a bounded summary by cause and family, or add a leg and attempt ordinal and a trigger. Test first success, stagger, synchronous failure, simultaneous replacements and local port retry using the existing dials event assertions. Keep ordinary progress at the existing diagnostic level. Avoid logging raw hostnames or one warning per endpoint.
+The address event now gives position, family and trigger within one race. Distinct
+route legs on the same connection still lack a race identifier. Local port retries
+and rejected self-connections inside one address attempt are not counted.
 
 ## DIAG-016 - Events on certificate paths leave out the subject
 
@@ -293,17 +291,4 @@ Two more distinctions matter for callers. `Sct::verify_signature` collapses unsu
 
 `DialError::Local` can mean socket creation, nonblocking setup, NODELAY, keepalive, registration, local address inspection or worker startup. The same OS error at different steps has the same display and diagnostic kind. `prepare` and the reactor macros know the operation. Preserve it as an enum alongside the original I/O cause. `check` deliberately discards the result of abortive linger on a self-connection. Keep the original port failure primary but retain a failed cleanup in the same summary. Inject the same error at two steps and a failed cleanup and assert distinct operations with unchanged classification. Keep connection identifiers at the event layer.
 
-## DIAG-046 - Two causes of the transport are free text
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-The queued DNS timeout constructs a string payload directly in `Target::dial`. SafeDebug treats it as foreign. Replace it with a typed local wait reason registered with shown.rs and test both safe formatting and source access. The impossible ALPN selection fallback also returns bare InvalidData. Give it a typed cause without protocol bytes and extend the existing selection unit test. I found no production stdout or stderr writes in scope and no competing event-level selection.
-
 # What Debug shows
-
-## DIAG-057 - Requests and errors of the client print every field name
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Debug output has no field-count bound.** `request::DebugHeaders` prints each name once per value. Request, builder and response Debug use it, even before admission. Error Debug prints the entire lost-attempt vector. Values, origins and bodies are intentionally omitted. A large set of repeated fields or a long history can still dominate a diagnostic line. Limit the summary by count and output bytes, state the omitted count and keep structured accessors complete. Test long individual names, repetitions and multiple losses with marker values. I found no direct stdout or stderr channel in the production scope. The absence of per-request refusal events follows the explicit caller-reporting rule in `docs/timeouts-and-errors.md`.
-

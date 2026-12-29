@@ -49,6 +49,11 @@ events! {
     /// A dial has begun to try another address of its host, beside the first or after it.
     HttpAlternateAddress {
         connection: ClientConnection,
+        /// One-based position within this address race.
+        attempt: usize,
+        ipv6: bool,
+        /// The delay expired while an earlier attempt was still pending.
+        staggered: bool,
     },
     /// An HTTP client has a connection to run HTTP on. No request need have begun on it. There
     /// is one [`HttpConnectionRetired`](Self::HttpConnectionRetired) with the same number when it

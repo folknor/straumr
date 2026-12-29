@@ -135,7 +135,7 @@ driver_items! {
     pub use transport::{
         Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
         OriginHost, OriginSession, PreparedForward, Protocol, RouteId, RouteRequirement, Routed,
-        Routing, Target, Tcp, Transport, TransportRoute, WeakRouteId,
+        Routing, Target, Tcp, Transport, TransportFailure, TransportRoute, WeakRouteId,
     };
     pub use url::Url;
     pub use error::{
