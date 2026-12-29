@@ -57,7 +57,7 @@ fn wired_with<E: Engine>(
         ping_timeout: NonZeroDuration::new(PING_TIMEOUT).unwrap(),
         ..Config::default()
     };
-    cfg.limits.h2_streams = 1;
+    cfg.limits.h2_streams.0 = 1;
     configure(&mut cfg);
     let cfg = Settings::new(cfg).unwrap();
     let wire = engine(&cfg, connection, now);
