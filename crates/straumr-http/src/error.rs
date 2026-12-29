@@ -854,7 +854,13 @@ impl Error {
         }
         let io = source.and_then(|source| source.downcast_ref::<io::Error>());
         match event {
-            EventRule::Local => HttpFailure::Local(io.map(io::Error::kind)),
+            EventRule::Local => match self.kind {
+                ErrorKind::Local(LocalKind::Thread) => {
+                    HttpFailure::WorkerRefused(io.map(io::Error::kind))
+                }
+                ErrorKind::Local(LocalKind::Task) => HttpFailure::TaskCancelled,
+                _ => HttpFailure::Local(io.map(io::Error::kind)),
+            },
             EventRule::Transport => HttpFailure::Transport(io.map(io::Error::kind)),
             EventRule::Tls(peer) => tls_event(
                 peer,

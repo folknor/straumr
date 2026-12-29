@@ -88,14 +88,6 @@ diagnostics/src/tls.rs CertificateFault is an optional static string and another
 
 **Make the event model a dependency leaf.** diagnostics/src/lib.rs mixes the family vocabulary, severity, global installation, feature selection and log adapter. Component files define payload fragments while subject.rs must know most of the event shapes again. Move events and their classification into component modules under a small model crate with no observer, logging, threads or child processes. Use a closed internal declaration per component and an open public boundary. Keep one outer Event for transport. Group TLS failure and judgement projections together. This also gives shared protocol values a home independent of the direction of logging dependencies. Today TLS derives an I/O error kind from a diagnostics type, and server reuses diagnostics types for its own listener API. Preserve those single decisions while removing the dependency on delivery machinery for pure classification.
 
-## DIAG-028 - Lost tasks, refused threads and bugs look alike
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`launch` reports opened before spawning. On blocking spawn refusal the unused pump drops, `Line::drop` supplies `LocalKind::Task`, the thread facility reports a refusal by name and kind, and the caller receives `LocalKind::Thread`. A cancelled Tokio task and a caught panic in `home::run_on` also reach the task-drop path. `Error::diagnostic` reduces local kinds to `HttpFailure::Local` with an optional I/O kind, usually absent for a lost task. `HttpFailure::level` assigns debug to all non-TLS failures. Invariants have a separate error event and thread refusal has a warning, but the detached task panic has no corresponding classification. A panic hook is outside the structured channel.
-
-Keep the opened/retired pairing, distinguish startup refusal, cancellation and caught panic at the task owner, and carry the local category and connection through retirement. Use the diagnostics level rule for panics and avoid logging payloads. Test the event sequence on refused spawn, runtime teardown and panic for both drivers. Keep normal cancellation distinct from a bug.
-
 # What an error keeps
 
 ## DIAG-039 - An error of a TLS limit has no number

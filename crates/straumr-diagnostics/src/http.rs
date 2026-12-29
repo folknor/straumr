@@ -131,6 +131,12 @@ pub enum HttpFailure {
     Limit(HttpLimit),
     /// This host failed, and what the system said, if it was that.
     Local(Option<std::io::ErrorKind>),
+    /// The OS refused to start the blocking connection worker.
+    WorkerRefused(Option<std::io::ErrorKind>),
+    /// The runtime dropped a connection task without completing it.
+    TaskCancelled,
+    /// A connection task unwound. No panic payload is included.
+    TaskPanicked,
     /// TLS with the origin of this connection, which is the server of the script if the connection
     /// is for [fetching one](crate::ClientPurpose::PacScript).
     OriginTls(TlsCause),
@@ -180,7 +186,9 @@ impl HttpFailure {
             Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => {
                 cause.diagnostic()
             }
-            Self::Local(_) | Self::TlsSetup => (Level::Warn, None),
+            Self::TaskPanicked => (Level::Error, None),
+            Self::TaskCancelled => (Level::Debug, None),
+            Self::Local(_) | Self::WorkerRefused(_) | Self::TlsSetup => (Level::Warn, None),
             Self::Limit(_)
             | Self::Proxy
             | Self::Unreachable(_)
@@ -217,4 +225,11 @@ pub struct HttpExchange {
     pub ordinal: u64,
     /// The peer-visible HTTP/2 stream number.
     pub stream: Option<u32>,
+}
+
+#[test]
+fn task_termination_has_three_distinct_levels() {
+    assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);
+    assert_eq!(HttpFailure::WorkerRefused(None).level(), Level::Warn);
+    assert_eq!(HttpFailure::TaskPanicked.level(), Level::Error);
 }
