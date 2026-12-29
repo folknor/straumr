@@ -36,7 +36,6 @@ impl From<Unanswered> for crate::FileFailure {
 ///
 /// Work of several steps has to look at `end` before each of them, since what
 /// held up one can let go hours later.
-#[cfg(any(not(windows), test))]
 pub(crate) fn aside<T: Send + 'static>(
     end: &Cutoff,
     places: &'static async_lock::Semaphore,
@@ -88,7 +87,6 @@ impl<T> Underway<T> {
         !self.0.is_empty() || self.0.is_closed()
     }
 
-    #[cfg(any(not(windows), test))]
     fn finish(self, end: &Cutoff) -> Result<T, Unanswered> {
         match self.wait(end) {
             Ok(Some(result)) => Ok(result),

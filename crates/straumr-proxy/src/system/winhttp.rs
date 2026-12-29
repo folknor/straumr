@@ -76,7 +76,9 @@ pub(super) fn read() -> Result<Option<SystemSettings>> {
             // The current account may lack settings. Service accounts that
             // do have them go through the same query as any other account.
             ERROR_FILE_NOT_FOUND => Ok(None),
-            code => Err(Error::WinHttpSettings(code)),
+            code => Err(Error::WinHttpSettings(crate::NativeSettingsFailure::Store(
+                code.into(),
+            ))),
         };
     }
     // SAFETY: success hands over three strings, each possibly null.

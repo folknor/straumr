@@ -151,8 +151,8 @@ pub(crate) mod files {
 pub(crate) const CF_EVALUATIONS: usize = 256;
 #[cfg(target_os = "macos")]
 const _: () = assert!(CF_EVALUATIONS > LOOKUP_CAPACITY);
-/// Reads of the settings of macOS. A resolver has one at a time.
-#[cfg(target_os = "macos")]
+/// Native settings reads, including any still running after timeout.
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) const SETTINGS_READERS: usize = BLOCKING_READERS;
 pub(crate) const CONNECT_MARGIN: Duration = Duration::from_secs(1);
 

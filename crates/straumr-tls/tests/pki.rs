@@ -29,7 +29,7 @@ use straumr_tls::{
 use dates::validity;
 
 fn now() -> Time {
-    Time::utc_checked(2027, 1, 1, 0, 0, 0).expect("valid fixture date")
+    Time::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
 }
 fn key() -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()

@@ -192,7 +192,8 @@ pub(super) fn stand_in(der: u8, issues: bool) -> Extra {
     } else {
         Ku::DIGITAL_SIGNATURE
     };
-    let real = root("stand-in", &key(), issues, usage);
+    let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[1]).unwrap();
+    let real = root("stand-in", &key, issues, usage);
     Extra {
         der: vec![der],
         ..Extra::parse(real.to_der().to_vec()).unwrap()
@@ -206,7 +207,7 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let chain = |chain| crate::tls::CertChain::new(chain).unwrap();
     let (good, long) = (chain(vec![vec![0]; 64]), chain(vec![vec![0]; 65]));
-    let (now, late) = (wall(), Time::from_unix(253_402_300_800));
+    let (now, late) = (Time::fixture(), Time::from_unix(253_402_300_800));
     let unavailable = |peer: &crate::tls::PeerCertificates<'_>| {
         let Err(VerifierError::Unavailable(cause)) = Server::of(peer).map(|_| ()) else {
             panic!("no fault of the certificate");
@@ -304,10 +305,7 @@ fn names() -> (alloc::string::String, alloc::string::String) {
 
 /// A minute ago, for clocks read in whole seconds.
 fn wall() -> Time {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    Time::from_unix(now.as_secs() - 60)
+    Time::from_unix(straumr_test_support::UnixValidity::recent_check())
 }
 
 /// The trust of a machine whose only installed root is one that nobody signs with here.

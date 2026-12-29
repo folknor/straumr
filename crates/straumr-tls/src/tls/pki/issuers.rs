@@ -212,7 +212,7 @@ mod tests {
     }
 
     fn judge(policy: &CertificatePolicy, sent: &[Vec<u8>]) -> Result<(), Error> {
-        policy.verify_server_path(sent, &Time::utc(2026, 1, 1, 0, 0, 0))
+        policy.verify_server_path(sent, &Time::fixture())
     }
 
     /// Whether they hold with P-256 issuers, and the verdict without.
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(strictly(&[large.root()], &[large.leaf(&leaf)]), Ok(()));
         // Clients are judged by the same rule.
         let clients = policy(IssuerPolicy::refuse_p256(), &[weak.root()]);
-        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let now = Time::fixture();
         assert_eq!(
             clients.verify_client_chain(&[weak.leaf(&leaf)], &now),
             issuer(None)
@@ -428,7 +428,7 @@ mod tests {
             crls.add_der(weak.crl(Some(serial))).unwrap();
         }
         let strict = policy(IssuerPolicy::refuse_p256(), &[weak.root()]).with_crls(crls);
-        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let now = Time::fixture();
         let said = Verifier::of(
             &strict.trust(),
             &now,

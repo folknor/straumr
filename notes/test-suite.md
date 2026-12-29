@@ -33,16 +33,6 @@ place is said in the hygiene accounts.
 
 **Loopback names and identities are rebuilt.** `conn/mod.rs::loopback` parses a literal that also appears in the RSA and P-384 helpers of `conn/tests/mod.rs`, both client test modules and the alerts, handshake, signing, authentication and records tests. The two RSA server helpers repeat key, common name, validity, SAN and DER setup. Share the name and a deterministic identity factory in `conn/tests/fixtures.rs` or a sibling accessible to all engine tests. Keep independent name bytes where the wire spelling itself is asserted and distinct identities where the test requires them. A text rule can require the fixture name outside those examples. Verify the common identity against the same reference name in both versions.
 
-## TST-010 - The dates of fixtures have several owners
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Fixture time has several owners.** Commit `75be4664` centralized validity dates. The two adapters in `src/test_dates.rs` and `tests/support/dates.rs` convert the same test-support seconds to TLS types across the unit/integration boundary. Keeping TLS types out of test support avoids a dependency back into the crate. The common instant in `test_support::now` is still written directly in `issuers.rs`, `store.rs`, `verify/tests`, `search/tests.rs`, constraint and revocation tests. `tests/pki.rs::now` chooses January 2027 instead of January 2026. Both fit the shared validity. Give ordinary checks one in-range second in test support and assert its relation to the validity endpoints. Flag repeated ordinary instants with a fixture exception for actual date cases. Keep the May 2026 OCSP check time tied to its own April-June window, currently repeated in good, revoked and delegated response builders in `revocation/ocsp_tests.rs`. A shared window fixture can enforce the ordering.
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/tests.rs::wall` reads the wall clock minus a minute independently of `recent_validity`. The latter is converted to X.509 dates both here and in `tests/system.rs`. `names` draws random names, and several pure report tests generate fresh keys. Keep unique names for native cache isolation and recent dates for OS tests. Hand pure decision tests a fixed instant and deterministic fixtures. Provide a common recent validity and verification instant from one reading. Enforce ambient calls only in designated host fixtures. The fixed 2026 verification instant in `a_named_file_is_all_that_is_trusted_on_every_system` should be tied to the shared validity interval or asserted to lie within it.
-
 ## TST-131 - Test trees hide unused helpers behind a blanket exemption
 
 *Found after the SFTP tests had become one binary, 2026-12-29.*

@@ -521,7 +521,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
     assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));
     let config = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap());
     let policy = config.build().unwrap().server_policy().unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let name = ReferenceName::parse("localhost").unwrap();
     for (cert, trusted) in [(&known, true), (&stranger, false)] {
         let chain = [cert.to_der().to_vec()];

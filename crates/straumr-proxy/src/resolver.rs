@@ -156,7 +156,7 @@ fn cache_settings_error(error: &Error, whole: bool) -> bool {
     match error {
         Error::SettingsProgram { cause, .. } => cause.says().lasts(whole),
         Error::KdeSettings(cause) => cause.says().lasts(whole),
-        Error::MacOsSettings(cause) => cause.says().lasts(whole),
+        Error::MacOsSettings(cause) | Error::WinHttpSettings(cause) => cause.says().lasts(whole),
         Error::SystemRead(inner) => cache_settings_error(inner, whole),
         // A custom reader can return any other error.
         _ => true,

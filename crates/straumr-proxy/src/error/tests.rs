@@ -130,9 +130,9 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         lookup(PacFailureCause::Fetch(PacFetchFailure::File(
             FileFailure::Worker(WorkerFailure::Start(foreign())),
         ))),
-        Error::MacOsSettings(MacOsSettingsFailure::Worker(
-            WorkerFailure::Start(foreign()),
-        )),
+        Error::MacOsSettings(NativeSettingsFailure::Worker(WorkerFailure::Start(
+            foreign(),
+        ))),
         Error::Script(ScriptFailure::WorkerStart(foreign())),
         lookup(PacFailureCause::Evaluate(ScriptFailure::WorkerStart(
             foreign(),
@@ -166,7 +166,7 @@ fn a_refused_thread_keeps_its_cause() {
     for error in [
         Error::KdeSettings(FileFailure::Worker(worker())),
         Error::SettingsThread(refused()),
-        Error::MacOsSettings(MacOsSettingsFailure::Worker(worker())),
+        Error::MacOsSettings(NativeSettingsFailure::Worker(worker())),
         Error::SettingsProgram {
             program: SettingsHelper::Gsettings,
             cause: SettingsProgramFailure::Worker(worker()),
@@ -226,7 +226,9 @@ fn a_message_does_not_repeat_its_source() {
     for error in [
         Error::InvalidConnect(UsageError::ReservedHeader),
         Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
-        Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
+        Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(
+            NativeSettingsFailure::Store(5),
+        ))),
         Error::KdeSettings(FileFailure::Read(io::ErrorKind::TimedOut.into())),
         Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
         lookup(PacFailureCause::Unreachable(PacUnreachable::WinHttp(12180))),

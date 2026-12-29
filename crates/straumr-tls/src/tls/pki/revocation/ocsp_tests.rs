@@ -11,6 +11,15 @@ use alloc::{vec, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rsa::RsaPrivateKey;
 
+/// OCSP fixtures carry their own freshness interval.
+fn window() -> (Time, Time) {
+    let start = Time::utc(2026, 4, 1, 0, 0, 0);
+    let end = Time::utc(2026, 6, 1, 0, 0, 0);
+    assert!(start.to_unix_checked().unwrap() < now().to_unix_checked().unwrap());
+    assert!(now().to_unix_checked().unwrap() < end.to_unix_checked().unwrap());
+    (start, end)
+}
+
 fn now() -> Time {
     Time::utc(2026, 5, 1, 0, 0, 0)
 }
@@ -43,17 +52,12 @@ fn check_with_crls(
 /// A `good` staple for `leaf`, with the `CertID` computed over `issuer`
 /// and signed by `signer`.
 fn good_staple(leaf: &Certificate, issuer: &Certificate, signer: &CertSigner<'_>) -> Vec<u8> {
-    OcspResponseBuilder::good(
-        leaf,
-        issuer,
-        Time::utc(2026, 4, 1, 0, 0, 0),
-        Some(Time::utc(2026, 6, 1, 0, 0, 0)),
-    )
-    .unwrap()
-    .sign(signer)
-    .unwrap()
-    .to_der()
-    .to_vec()
+    OcspResponseBuilder::good(leaf, issuer, window().0, Some(window().1))
+        .unwrap()
+        .sign(signer)
+        .unwrap()
+        .to_der()
+        .to_vec()
 }
 
 /// A `revoked` staple for `leaf`, over `issuer`, signed by `signer`.
@@ -61,8 +65,8 @@ fn revoked_staple(leaf: &Certificate, issuer: &Certificate, signer: &CertSigner<
     OcspResponseBuilder::revoked(
         leaf,
         issuer,
-        Time::utc(2026, 4, 1, 0, 0, 0),
-        Some(Time::utc(2026, 6, 1, 0, 0, 0)),
+        window().0,
+        Some(window().1),
         Time::utc(2026, 3, 1, 0, 0, 0),
         None,
     )
@@ -434,13 +438,8 @@ fn distrusted_delegated_responder_is_refused() {
     )
     .unwrap();
     let staple = |by_responder: bool, signer: &CertSigner<'_>| {
-        let builder = OcspResponseBuilder::good(
-            &p.leaf,
-            &p.root,
-            Time::utc(2026, 4, 1, 0, 0, 0),
-            Some(Time::utc(2026, 6, 1, 0, 0, 0)),
-        )
-        .unwrap();
+        let builder =
+            OcspResponseBuilder::good(&p.leaf, &p.root, window().0, Some(window().1)).unwrap();
         if by_responder {
             builder.delegated_responder_cert(der(&responder))
         } else {
@@ -641,13 +640,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
         value: vec![0x05, 0x00],
     };
     let staple = |responder: Option<&Certificate>| {
-        let b = OcspResponseBuilder::good(
-            &p.leaf,
-            &p.root,
-            Time::utc(2026, 4, 1, 0, 0, 0),
-            Some(Time::utc(2026, 6, 1, 0, 0, 0)),
-        )
-        .unwrap();
+        let b = OcspResponseBuilder::good(&p.leaf, &p.root, window().0, Some(window().1)).unwrap();
         match responder {
             Some(r) => b
                 .delegated_responder_cert(der(r))

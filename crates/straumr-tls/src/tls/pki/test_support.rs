@@ -5,7 +5,7 @@ use crate::x509::Time;
 
 /// Within [`validity`].
 pub(super) fn now() -> Time {
-    Time::utc(2026, 1, 1, 0, 0, 0)
+    Time::fixture()
 }
 
 /// The shipped default policy.

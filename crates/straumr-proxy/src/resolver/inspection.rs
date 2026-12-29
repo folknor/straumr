@@ -15,6 +15,7 @@ pub enum ConfigIssue {
     InvalidPacLocation,
     InlineScriptTooLong,
     MissingHelperPath,
+    UnsupportedDesktop,
     MissingPacEngine,
     ZeroTimeout(&'static str),
     Ignored(&'static str),
@@ -219,6 +220,9 @@ impl Resolver {
         let lookup = live || scripts.runs;
         // The desktop is read through them, and a lease for a search of our own.
         let desktop = o.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop;
+        if cfg!(not(any(unix, windows))) && live && desktop {
+            issues.push(UnsupportedDesktop);
+        }
         let helpers =
             cfg!(all(unix, not(target_os = "macos"))) && (live && desktop || scripts.helpers);
         if helpers && o.helpers.unavailable() {

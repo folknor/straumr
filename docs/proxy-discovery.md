@@ -313,7 +313,7 @@ its place after the caller gives up.
 - Helper programs, KDE settings, WPAD host files, local PAC files and macOS
   settings have separate pools of 64 readers each where supported. A full
   pool fails that operation with `Worker(WorkerFailure::Capacity)`, which `FileFailure`,
-  `SettingsProgramFailure` and `MacOsSettingsFailure` have alike, as they have a thread that the system
+  `SettingsProgramFailure` and `NativeSettingsFailure` have alike, as they have a thread that the system
   refused (`Start`) and one that is gone without a result (`Stopped`). A helper program that does not end when
   it is killed keeps its place for as long as it can be waited for, and no lookup waits
   for that. The events

@@ -3,7 +3,7 @@
 
 #[cfg(any(unix, windows, feature = "pac"))]
 mod answer;
-#[cfg(any(unix, feature = "pac"))]
+#[cfg(any(unix, windows, feature = "pac"))]
 mod aside;
 mod auth;
 mod board;
@@ -46,7 +46,7 @@ pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tu
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
     ConnectStep, DialStep, DialTarget, Error, FileFailure, HostFile, HttpViolation, InvalidInput,
-    Invariant, MacOsSettingsFailure, Misuse, NativeErrorDomain, NativePacFailure, NtlmViolation,
+    Invariant, Misuse, NativeErrorDomain, NativePacFailure, NativeSettingsFailure, NtlmViolation,
     PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault, ProxyViolation,
     Result, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure, SocksViolation,
     TimeLimit, UnsupportedFeature, WorkerFailure, WpadCandidate, WpadFailure,

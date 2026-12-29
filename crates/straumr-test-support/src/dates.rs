@@ -29,6 +29,14 @@ impl UnixValidity {
     pub fn new(from: u64, until: u64) -> Option<Self> {
         (from <= until && until < u64::MAX).then_some(Self { from, until })
     }
+    /// Ordinary verification, the first second of 2026.
+    pub const CHECK_AT: u64 = 1_767_225_600;
+
+    /// A minute before the single clock reading used for recent certificates.
+    pub fn recent_check() -> u64 {
+        recent_validity().from() + 86_400 - 60
+    }
+
     pub const fn from(self) -> u64 {
         self.from
     }
@@ -52,11 +60,17 @@ pub fn recent_at(now: SystemTime) -> Option<UnixValidity> {
 /// From yesterday on, for 90 days. For certificates that the system judges: macOS refuses one
 /// for a server that is valid for more than 825 days.
 pub fn recent_validity() -> UnixValidity {
-    recent_at(SystemTime::now()).expect("system time outside test certificate range")
+    static DATES: std::sync::OnceLock<UnixValidity> = std::sync::OnceLock::new();
+    *DATES.get_or_init(|| {
+        recent_at(SystemTime::now()).expect("system time outside test certificate range")
+    })
 }
 
 #[test]
 fn recent_certificates_span_ninety_days() {
+    assert!((FIXTURE.from()..=FIXTURE.until()).contains(&UnixValidity::CHECK_AT));
+    let recent = recent_validity();
+    assert!((recent.from()..=recent.until()).contains(&UnixValidity::recent_check()));
     let day = Duration::from_secs(86_400);
     assert_eq!(recent_at(SystemTime::UNIX_EPOCH), None);
     let dates = recent_at(SystemTime::UNIX_EPOCH + day).unwrap();

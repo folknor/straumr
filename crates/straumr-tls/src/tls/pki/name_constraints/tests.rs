@@ -119,7 +119,7 @@ fn verify_nc_chain(root: &Certificate, int: &Certificate, leaf: &Certificate) ->
     store
         .add_der(root.to_der().to_vec())
         .map_err(|_| Error::from(Fault::from(Reason::Malformed(None))))?;
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),

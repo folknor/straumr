@@ -47,14 +47,14 @@ pub enum Error {
     /// The `kioslaverc` files of KDE could not be read.
     KdeSettings(FileFailure),
     /// System Configuration of macOS did not give its proxy settings.
-    MacOsSettings(MacOsSettingsFailure),
+    MacOsSettings(NativeSettingsFailure),
     /// A shared system settings read failure.
     SystemRead(std::sync::Arc<Error>),
     /// The system refused the thread that would have read its settings. Nothing was read, and
     /// the next lookup tries again.
     SettingsThread(io::Error),
     /// WinHTTP could not return the current user's proxy configuration.
-    WinHttpSettings(u32),
+    WinHttpSettings(NativeSettingsFailure),
     /// The connection broke after it was made. Whatever kind of error that is, it
     /// is the end of this connection.
     Io(io::Error),
@@ -199,9 +199,9 @@ impl Error {
             | Self::SettingsProgram { .. }
             | Self::KdeSettings(_)
             | Self::MacOsSettings(_)
+            | Self::WinHttpSettings(_)
             | Self::SystemRead(_)
             | Self::SettingsThread(_)
-            | Self::WinHttpSettings(_)
             | Self::OriginTls(_)
             | Self::OriginTlsSetup(_)
             | Self::LoginProvider(_)
@@ -1076,11 +1076,11 @@ impl fmt::Display for SettingsProgramFailure {
     }
 }
 
-/// Why System Configuration of macOS gave no proxy settings.
+/// Why a native settings query failed.
 #[non_exhaustive]
-pub enum MacOsSettingsFailure {
-    /// They could not be asked for, with the status of `SCError`.
-    Store(i32),
+pub enum NativeSettingsFailure {
+    /// They could not be asked for, with the status of `SCError` or WinHTTP.
+    Store(i64),
     /// What it gave cannot be read.
     Unreadable,
     /// The time for the lookup was over.
@@ -1088,7 +1088,7 @@ pub enum MacOsSettingsFailure {
     /// That of the thread that read them.
     Worker(WorkerFailure),
 }
-impl MacOsSettingsFailure {
+impl NativeSettingsFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Worker(why) => why.source(),
@@ -1105,7 +1105,7 @@ impl MacOsSettingsFailure {
         }
     }
 }
-impl fmt::Debug for MacOsSettingsFailure {
+impl fmt::Debug for NativeSettingsFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Store(code) => return f.debug_tuple("Store").field(code).finish(),
@@ -1115,7 +1115,7 @@ impl fmt::Debug for MacOsSettingsFailure {
         })
     }
 }
-impl fmt::Display for MacOsSettingsFailure {
+impl fmt::Display for NativeSettingsFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Store(status) => {
@@ -1284,10 +1284,7 @@ impl fmt::Display for Error {
             }
             Self::KdeSettings(cause) => write!(f, "kioslaverc: {cause}"),
             Self::MacOsSettings(cause) => write!(f, "the proxy settings of macOS: {cause}"),
-            Self::WinHttpSettings(code) => write!(
-                f,
-                "WinHttpGetIEProxyConfigForCurrentUser failed with code {code}"
-            ),
+            Self::WinHttpSettings(cause) => write!(f, "Windows Internet Options: {cause}"),
             Self::InvalidSystemSettings(origin) => {
                 write!(f, "invalid system proxy settings ({origin:?})")
             }
@@ -1380,7 +1377,7 @@ where
             Self::PacLookup { cause, .. } => Some(cause.as_ref()),
             Self::SettingsProgram { cause, .. } => cause.source(),
             Self::KdeSettings(cause) => cause.source(),
-            Self::MacOsSettings(cause) => cause.source(),
+            Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.source(),
             Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
@@ -1394,7 +1391,6 @@ where
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
-            | Self::WinHttpSettings(_)
             | Self::Timeout { .. }
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
@@ -1436,9 +1432,9 @@ impl Error {
             Self::SettingsProgram { .. }
             | Self::KdeSettings(_)
             | Self::MacOsSettings(_)
+            | Self::WinHttpSettings(_)
             | Self::SystemRead(_)
             | Self::SettingsThread(_)
-            | Self::WinHttpSettings(_)
             | Self::ProxyTls { .. }
             | Self::ProxyTlsSetup(_)
             | Self::OriginTls(_)

@@ -199,7 +199,7 @@ fn fault(roots: &[&Party], crls: &CrlStore, policy: &SignaturePolicy, sent: &[&P
         store.add_der(root.der.clone()).unwrap();
     }
     let chain: Vec<_> = sent.iter().map(|party| party.der.clone()).collect();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(&store, crls, &now, policy, ChainPurpose::Server)
         .build_path(&chain)
         .unwrap_err()

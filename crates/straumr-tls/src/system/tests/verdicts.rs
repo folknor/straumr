@@ -246,7 +246,7 @@ fn system_filetime() {
     // 116444736000000000 ticks from 1601 to 1970.
     assert_eq!(words(&Time::from_unix(0)), (0xD53E_8000, 0x019D_B1DE));
     // 2026-01-01T00:00:00Z, 134116992000000000 ticks.
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(words(&now), (0x9281_0000, 0x01DC_7AB1));
     let (low, high) = words(&Time::utc(9999, 12, 31, 23, 59, 59));
     let ticks = u64::from(high) << 32 | u64::from(low);

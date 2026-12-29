@@ -11,3 +11,10 @@ pub(crate) fn validity() -> Validity {
 pub(crate) fn expired() -> Time {
     Time::from_unix(EXPIRED)
 }
+
+impl Time {
+    /// An ordinary verification instant inside the common certificate lifetime.
+    pub(crate) fn fixture() -> Self {
+        Self::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
+    }
+}

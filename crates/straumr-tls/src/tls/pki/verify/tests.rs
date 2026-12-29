@@ -122,7 +122,7 @@ fn two_cert_chain_to_root() {
     store.add_der(root.to_der().to_vec()).unwrap();
 
     // Within the validity window (exercises the expiry check positively).
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let policy = policy();
     // Chain with the leaf alone (root supplied by the store).
     Verifier::new(
@@ -553,7 +553,7 @@ fn rejects_expired_certificate() {
     let mut store = RootCertStore::new();
     store.add_der(cert.to_der().to_vec()).unwrap();
 
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let policy = policy();
     // Expired at `now`.
     assert_eq!(
@@ -658,7 +658,7 @@ fn build_chain_with_int_eku(
 }
 
 fn verify_chain_now(store: &RootCertStore, chain: &[alloc::vec::Vec<u8>]) -> Result<(), Error> {
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         store,
         &CrlStore::new(),

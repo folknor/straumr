@@ -135,16 +135,6 @@ proxy/src/system/posix.rs read_with singles out nmcli 10, active_proxy recognise
 
 **WPAD opens the display text of an error subject.** `pac/wpad.rs::read_name` calls File::open on `HostFile::to_string()`. The actual paths live in the reasons macro in `error.rs`. A wording change redirects I/O. Give HostFile a typed path in the host adapter and derive its label from that. Inject the opener into the production path and forbid opening formatted display text. Test the exact kernel, hostname and resolver paths, missing versus denied files and the BSD call. Outside the BSD list, lack of both Linux-style hostname sources yields no guesses. A short name also needs resolv.conf, ignores LOCALDOMAIN and selects only one domain. Distinguish missing host data from a completed empty search in diagnostics. The source comment promising never to reach a public suffix overstates the no-list length heuristic, as the guide acknowledges. Test the feature matrix and qualify that claim.
 
-## PXY-024 - Reading the settings of Windows ignores the time limit
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The Windows settings read ignores its cutoff.** `SystemSettings::read_now` calls WinHTTP synchronously even with an expired cutoff. A service account lacking Internet Options yields absence on ERROR_FILE_NOT_FOUND. Other errors return the OS code. macOS already uses bounded `aside` for the analogous wait. Give Windows a bounded worker pool and preflight expiry with the same retained-permit semantics. Test an injected blocked query, late completion, missing account settings and zero budget. On non-Unix, non-Windows targets the desktop branch returns successful absence unconditionally. Make unsupported discovery visible in validation and compile-test that branch.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`SystemSettings::read_now` explicitly ignores the cutoff on Windows for the synchronous settings call. The WinHTTP PAC callback wait is bounded separately. A custom reader also receives a cooperative deadline. A lookup allowance alone therefore supplies no hard wall-time guarantee for those reads. If a bounded caller wait is needed, use the existing aside pattern with permits retained through completion and distinct local failure reporting.
-
 ## PXY-025 - The script of a Mac is worked out twice, from two readings
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

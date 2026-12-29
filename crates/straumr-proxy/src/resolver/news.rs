@@ -1,6 +1,6 @@
 //! What there is to tell about the settings that a resolver reads again and again.
 use crate::{
-    Error, FileFailure, MacOsSettingsFailure, SettingsHelper, SettingsProgramFailure, WorkerFailure,
+    Error, FileFailure, NativeSettingsFailure, SettingsHelper, SettingsProgramFailure, WorkerFailure,
 };
 use crate::{Origin, SystemSettings};
 use async_lock::Mutex as Gate;
@@ -156,8 +156,8 @@ fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
             (origin, of_program(cause))
         }
         Error::KdeSettings(cause) => (Origin::Kde, of_file(cause)),
-        Error::MacOsSettings(cause) => (Origin::MacOs, of_macos(cause)),
-        Error::WinHttpSettings(code) => (Origin::Windows, Failure::System(i64::from(*code))),
+        Error::MacOsSettings(cause) => (Origin::MacOs, of_native(cause)),
+        Error::WinHttpSettings(cause) => (Origin::Windows, of_native(cause)),
         _ => (Origin::Application, Failure::Other),
     };
     (origin.into(), cause)
@@ -186,12 +186,12 @@ fn of_file(cause: &FileFailure) -> Failure {
         FileFailure::InvalidUtf8 => Failure::Unreadable,
     }
 }
-fn of_macos(cause: &MacOsSettingsFailure) -> Failure {
+fn of_native(cause: &NativeSettingsFailure) -> Failure {
     match cause {
-        MacOsSettingsFailure::Store(status) => Failure::System(i64::from(*status)),
-        MacOsSettingsFailure::Unreadable => Failure::Unreadable,
-        MacOsSettingsFailure::Deadline => Failure::Deadline,
-        MacOsSettingsFailure::Worker(why) => of_worker(why),
+        NativeSettingsFailure::Store(status) => Failure::System(*status),
+        NativeSettingsFailure::Unreadable => Failure::Unreadable,
+        NativeSettingsFailure::Deadline => Failure::Deadline,
+        NativeSettingsFailure::Worker(why) => of_worker(why),
     }
 }
 fn of_worker(why: &WorkerFailure) -> Failure {

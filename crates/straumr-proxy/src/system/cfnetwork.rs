@@ -6,7 +6,7 @@ use super::{
     native_pac::{self, Outcome},
 };
 use crate::{
-    Error, MacOsSettingsFailure, NativePacFailure, Proxy, Result, Route, Scheme, Target,
+    Error, NativePacFailure, NativeSettingsFailure, Proxy, Result, Route, Scheme, Target,
     aside::{Unanswered, aside},
     pac::{Pac, Source},
     proxy::Vocabulary,
@@ -362,7 +362,7 @@ unsafe fn value(value: Ref) -> Value {
 /// # Safety
 /// `dictionary` is a live CFDictionary of Core Foundation objects.
 unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
-    let unreadable = || Error::MacOsSettings(MacOsSettingsFailure::Unreadable);
+    let unreadable = || Error::MacOsSettings(NativeSettingsFailure::Unreadable);
     // SAFETY: the dictionary is live.
     let count = unsafe { CFDictionaryGetCount(dictionary.0) };
     let count = usize::try_from(count).map_err(|_| unreadable())?;
@@ -382,7 +382,7 @@ unsafe fn decode(dictionary: &Owned) -> Result<Settings> {
 /// process and can take as long as that does.
 pub(super) fn settings() -> Result<Settings> {
     let name =
-        string("straumr-proxy").ok_or(Error::MacOsSettings(MacOsSettingsFailure::Unreadable))?;
+        string("straumr-proxy").ok_or(Error::MacOsSettings(NativeSettingsFailure::Unreadable))?;
     // A session of its own. The one that a null store stands for is made once
     // in a process, and if that failed, every read after it finds no settings and
     // no error.
@@ -392,7 +392,8 @@ pub(super) fn settings() -> Result<Settings> {
     });
     // SAFETY: this reads a number that is kept for this thread.
     let status = || unsafe { SCError() };
-    let store = store.ok_or_else(|| Error::MacOsSettings(MacOsSettingsFailure::Store(status())))?;
+    let store =
+        store.ok_or_else(|| Error::MacOsSettings(NativeSettingsFailure::Store(status().into())))?;
     // SAFETY: the store is live.
     let proxies = unsafe { SCDynamicStoreCopyProxies(store.0) };
     // Before any other call, which could leave a status of its own.

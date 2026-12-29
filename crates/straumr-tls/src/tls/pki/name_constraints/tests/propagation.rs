@@ -121,7 +121,7 @@ fn name_constraints_reject_out_of_scope_intermediate() {
     let (root, sub1, sub2, leaf) = build_propagation_chain("evil.com", "host.example.com");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
         sub2.to_der().to_vec(),
@@ -147,7 +147,7 @@ fn name_constraints_accept_fully_in_scope_chain() {
     let (root, sub1, sub2, leaf) = build_propagation_chain("ca2.example.com", "host.example.com");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
         sub2.to_der().to_vec(),
@@ -172,7 +172,7 @@ fn name_constraints_reject_out_of_scope_leaf_below_in_scope_intermediate() {
     let (root, sub1, sub2, leaf) = build_propagation_chain("ca2.example.com", "host.evil.com");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
         sub2.to_der().to_vec(),
@@ -288,7 +288,7 @@ fn anchor_name_constraints_permitted_accepts_in_subtree_leaf() {
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -313,7 +313,7 @@ fn anchor_name_constraints_permitted_rejects_outside_leaf() {
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.evil.example");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -340,7 +340,7 @@ fn anchor_name_constraints_permitted_rejects_outside_intermediate() {
         build_anchor_nc_chain(Some(nc), "int.evil.example", "host.good.example");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -364,7 +364,7 @@ fn anchor_name_constraints_excluded_rejects_matching_leaf() {
     let (root, int, leaf) = build_anchor_nc_chain(Some(nc), "int.good.example", "host.bad.example");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -385,7 +385,7 @@ fn anchor_without_name_constraints_unaffected() {
     let (root, int, leaf) = build_anchor_nc_chain(None, "int.evil.example", "host.evil.example");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -415,7 +415,7 @@ fn add_der_accepts_anchor_with_rfc822_constraints() {
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
     assert_eq!(store.len(), 1);
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -577,7 +577,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     .unwrap();
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
         int2.to_der().to_vec(),

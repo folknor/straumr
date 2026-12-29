@@ -65,7 +65,7 @@ fn crl_revokes_leaf_serial() {
     Verifier::new(
         &store,
         &crls,
-        &Time::utc(2026, 1, 1, 0, 0, 0),
+        &Time::fixture(),
         &policy(),
         ChainPurpose::Server,
     )
@@ -76,7 +76,7 @@ fn crl_revokes_leaf_serial() {
         why(Verifier::new(
             &store,
             &crls,
-            &Time::utc(2026, 1, 1, 0, 0, 0),
+            &Time::fixture(),
             &policy(),
             ChainPurpose::Server
         )
@@ -88,7 +88,7 @@ fn crl_revokes_leaf_serial() {
     Verifier::new(
         &store,
         &CrlStore::new(),
-        &Time::utc(2026, 1, 1, 0, 0, 0),
+        &Time::fixture(),
         &policy(),
         ChainPurpose::Server,
     )
@@ -131,7 +131,7 @@ fn a_crl_counts_by_its_number() {
     let (listed, unlisted) = ([leaf(42)], [leaf(43)]);
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     // It lists 42, and is signed as it is, whatever its number.
     let list = |number: Option<&[u8]>, spoiled: bool| {
         let algorithm = signer.algorithm_identifier();
@@ -248,7 +248,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
     let chain = [leaf.to_der().to_vec()];
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let policy = policy();
     let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
     let at_leaf = |reason| Some(Fault::at(reason, 0));
@@ -304,7 +304,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
     let chain = [leaf.to_der().to_vec()];
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let later = Time::utc(2027, 1, 1, 0, 0, 0);
     let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
     let build = |serial: u8, from: &Time| {
@@ -397,7 +397,7 @@ fn expired_crl_fails_closed() {
     let mut crls = CrlStore::new();
     crls.add_der(crl.to_der().to_vec()).unwrap();
 
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why_err(
             Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
@@ -477,7 +477,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
             Verifier::new(
                 &store,
                 &crls,
-                &Time::utc(2026, 1, 1, 0, 0, 0),
+                &Time::fixture(),
                 &policy(),
                 ChainPurpose::Server
             )
@@ -578,7 +578,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
     let mut crls = CrlStore::new();
     crls.add_der(crl.to_der().to_vec()).unwrap();
 
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     assert_eq!(
         why_err(
@@ -689,7 +689,7 @@ fn crl_with_crlsign_issuer_revokes() {
     let mut crls = CrlStore::new();
     crls.add_der(crl.to_der().to_vec()).unwrap();
 
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     assert_eq!(
         why(Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain)),
@@ -745,7 +745,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let chain = alloc::vec![leaf.to_der().to_vec()];
 
     // Well-formed, fresh, correctly-issuer-named CRLs signed by the WRONG
@@ -974,7 +974,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
     body.extend_from_slice(&algid_sha1);
     body.extend_from_slice(&ca_name.to_der());
     body.extend_from_slice(
-        &Time::utc(2026, 1, 1, 0, 0, 0)
+        &Time::fixture()
             .to_der_choice(crate::x509::fault::TimeField::Time)
             .unwrap(),
     );
@@ -999,7 +999,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
             Verifier::new(
                 &store,
                 &crls,
-                &Time::utc(2026, 1, 1, 0, 0, 0),
+                &Time::fixture(),
                 &policy(),
                 ChainPurpose::Server
             )
@@ -1017,7 +1017,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
         why(Verifier::new(
             &store,
             &crls,
-            &Time::utc(2026, 1, 1, 0, 0, 0),
+            &Time::fixture(),
             &with_sha1,
             ChainPurpose::Server
         )

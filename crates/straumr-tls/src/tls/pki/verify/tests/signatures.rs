@@ -46,7 +46,7 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         cert.verify_signature_with_policy(&other, &modern),
         unsupported
     );
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let crl = CrlBuilder::new(&name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
         .unwrap()
         .sign(&signer)
@@ -350,7 +350,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let leaf_pub = Verifier::new(
         &store,
         &CrlStore::new(),
@@ -459,7 +459,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     let leaf_pub = Verifier::new(
         &store,
         &CrlStore::new(),

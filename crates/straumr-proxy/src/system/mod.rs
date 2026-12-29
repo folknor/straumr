@@ -151,8 +151,8 @@ impl SystemSettings {
     /// such a program killed. The events of the read are reported after it, which
     /// can delay the return. In a [`SettingsSource::reader`](crate::SettingsSource::reader)
     /// they are left to the resolver. Only so many reads and programs can be under way
-    /// in a process, these included. One more fails at once. The query on
-    /// Windows cannot be cut short.
+    /// in a process, these included. One more fails at once. A native
+    /// query can outlive the caller but holds its place until it finishes.
     ///
     /// On Unix desktops other than macOS this standalone read samples the
     /// desktop environment on each call. A resolver instead captures desktop
@@ -164,12 +164,13 @@ impl SystemSettings {
     fn read_now(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]
         {
-            let _ = end;
-            winhttp::read()
+            native_read(end, crate::Error::WinHttpSettings, winhttp::read)
         }
         #[cfg(target_os = "macos")]
         {
-            macos::read(end)
+            native_read(end, crate::Error::MacOsSettings, || {
+                cfnetwork::settings().map(|values| macos::settings(&values))
+            })
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -289,4 +290,41 @@ mod tests {
             Route::Proxy(_)
         ));
     }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn native_read(
+    end: &Cutoff,
+    error: fn(crate::NativeSettingsFailure) -> crate::Error,
+    query: impl FnOnce() -> Result<Option<SystemSettings>> + Send + 'static,
+) -> Result<Option<SystemSettings>> {
+    use crate::{
+        NativeSettingsFailure as Failure,
+        aside::{Unanswered, aside},
+    };
+    static READS: async_lock::Semaphore =
+        async_lock::Semaphore::new(crate::tuning::SETTINGS_READERS);
+    aside(end, &READS, move |_slot| query()).map_err(|why| {
+        error(match why {
+            Unanswered::Expired => Failure::Deadline,
+            Unanswered::Worker(why) => Failure::Worker(why),
+        })
+    })?
+}
+
+#[test]
+fn windows_read_checks_its_budget_before_calling_the_system() {
+    use crate::{Error::WinHttpSettings, NativeSettingsFailure::Deadline};
+    let clock = straumr_test_support::HandClock::new();
+    let end = Cutoff::after(clock.handle(), std::time::Duration::ZERO);
+    assert!(matches!(
+        native_read(&end, WinHttpSettings, || panic!("expired")),
+        Err(WinHttpSettings(Deadline))
+    ));
+    let end = Cutoff::after(clock.handle(), std::time::Duration::MAX);
+    assert!(
+        native_read(&end, WinHttpSettings, || Ok(None))
+            .unwrap()
+            .is_none()
+    );
 }

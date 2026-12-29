@@ -28,7 +28,7 @@ fn name_constraints_excluded_not_bypassed_by_wildcard_san() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -59,7 +59,7 @@ fn name_constraints_wildcard_san_outside_excluded_subtree_accepted() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -87,7 +87,7 @@ fn name_constraints_cn_ignored_when_ip_only_san_present() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -185,7 +185,7 @@ fn trailing_dot_san_cannot_escape_excluded_subtree() {
     // ...so the chain must be rejected by the excluded subtree.
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -211,7 +211,7 @@ fn empty_dns_name_constraint_matches_all_names() {
         let (root, int, leaf) = build_chain_with_nc(nc, "nc-leaf", sans);
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
-        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let now = Time::fixture();
         Verifier::new(
             &store,
             &CrlStore::new(),
@@ -384,7 +384,7 @@ fn name_constraints_permitted_dns_accepts_matching() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -408,7 +408,7 @@ fn name_constraints_permitted_dns_rejects_outside_subtree() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -433,7 +433,7 @@ fn name_constraints_excluded_dns_rejects_matching() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -464,7 +464,7 @@ fn name_constraints_chain_rejects_san_less_leaf() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -495,7 +495,7 @@ fn name_constraints_excluded_cn_fallback_rejected() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -522,7 +522,7 @@ fn permitted_cn_does_not_authenticate_a_host() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -549,7 +549,7 @@ fn name_constraints_cn_ignored_when_dns_san_present() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -578,7 +578,7 @@ fn name_constraints_ip_shaped_cn_not_dns_evaluated() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),
@@ -608,7 +608,7 @@ fn name_constraints_critical_rfc822_subtree_is_evaluated() {
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
-    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let now = Time::fixture();
     Verifier::new(
         &store,
         &CrlStore::new(),

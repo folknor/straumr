@@ -65,7 +65,7 @@ impl Settings {
         const NO_KEY: i32 = 1004;
         if self.0.is_empty() && !matches!(status, OK | NO_KEY) {
             return Err(crate::Error::MacOsSettings(
-                crate::MacOsSettingsFailure::Store(status),
+                crate::NativeSettingsFailure::Store(status.into()),
             ));
         }
         Ok(self)
@@ -155,26 +155,6 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
         Dialect::MacOs,
     );
     Some(s)
-}
-
-/// System Configuration asks another process, which nothing interrupts.
-#[cfg(target_os = "macos")]
-pub(super) fn read(end: &straumr_http::Cutoff) -> crate::Result<Option<SystemSettings>> {
-    use crate::{
-        Error, MacOsSettingsFailure as Failure,
-        aside::{Unanswered, aside},
-    };
-    static READS: async_lock::Semaphore =
-        async_lock::Semaphore::new(crate::tuning::SETTINGS_READERS);
-    aside(end, &READS, move |_slot| {
-        super::cfnetwork::settings().map(|values| settings(&values))
-    })
-    .map_err(|why| {
-        Error::MacOsSettings(match why {
-            Unanswered::Expired => Failure::Deadline,
-            Unanswered::Worker(why) => Failure::Worker(why),
-        })
-    })?
 }
 
 #[cfg(test)]
@@ -394,8 +374,8 @@ pub(super) mod tests {
             if let Err(error) = read {
                 assert!(matches!(
                     error,
-                    crate::Error::MacOsSettings(crate::MacOsSettingsFailure::Store(code))
-                        if code == status
+                    crate::Error::MacOsSettings(crate::NativeSettingsFailure::Store(code))
+                        if code == i64::from(status)
                 ));
             }
             // What was read is there, whatever is said besides.

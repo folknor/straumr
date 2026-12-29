@@ -414,7 +414,7 @@ mod tests {
         let leaf_key = CertSigner::Ecdsa(&leaf).public_key();
         let named = DistinguishedName::common_name;
         let valid = crate::test_dates::validity();
-        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let now = Time::fixture();
         let issuing = || {
             alloc::vec![
                 basic_constraints(true, None).unwrap(),
