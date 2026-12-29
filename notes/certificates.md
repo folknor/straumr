@@ -457,12 +457,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 **Delayed CRL number error.** The type comment on CertificateRevocationList promises all of it is checked when made. `read_crl_extensions` deliberately stores a bad number as an inner Result. Construction can succeed and `crl_number()` fail later. Explain the distinction on the type and constructor, and expose a checked admission operation for callers that need a usable numbered list at configuration time. Test malformed, missing and valid numbers through inspection and store admission separately. Preserve the inspection use case. OCSP's noncritical nonce has a similar deferred result, explicitly documented at its reader.
 
-## CERT-066 - A question whether a certificate is distrusted cannot fail
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**A distrust query loses whether it could answer.** `store::RootCertStore::is_distrusted` documents and tests false for malformed input. With an empty list it does no decoding, otherwise `is_ok_and` discards the decoder error. A caller inspecting a collection cannot distinguish unreadable from checked and unlisted. Take an already decoded object or return a fallible answer with consistent decoding regardless of store contents. Test malformed input in both states. The verifier itself uses the fallible decoding path.
-
 ## CERT-067 - Hashes of certificates, keys and encodings are one type, and a root is admitted by convention
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*

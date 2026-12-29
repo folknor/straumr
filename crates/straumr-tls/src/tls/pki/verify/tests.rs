@@ -745,9 +745,9 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
 
     // `is_distrusted` reports the same thing for a single certificate.
     let s = with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1]))));
-    assert!(s.is_distrusted(&chain[1]));
-    assert!(!s.is_distrusted(&chain[0]));
-    assert!(!store.is_distrusted(&chain[1]));
+    assert!(s.is_distrusted(&chain[1]).unwrap());
+    assert!(!s.is_distrusted(&chain[0]).unwrap());
+    assert!(!store.is_distrusted(&chain[1]).unwrap());
 }
 
 #[test]
@@ -786,7 +786,7 @@ fn distrust_ec_key_in_either_point_encoding() {
         assert_eq!(why(verify_chain_now(&listed, &chain)), fault);
         assert_eq!(listed.has_issuer(), spki != root.spki_der);
         assert_eq!(
-            listed.is_distrusted(&chain[0]),
+            listed.is_distrusted(&chain[0]).unwrap(),
             spki == leaf.spki_der().unwrap()
         );
     }
@@ -836,7 +836,7 @@ fn distrust_ec_key_in_either_point_encoding() {
     );
 
     listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&spki)));
-    assert!(listed.is_distrusted(&chain[0]));
+    assert!(listed.is_distrusted(&chain[0]).unwrap());
     assert_eq!(
         why(verify_chain_now(&listed, &chain)),
         Fault::at(Reason::Distrusted, 0)
@@ -920,7 +920,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     // Distrusted after it was added.
     let mut s = store.clone();
     s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
-    assert!(s.is_distrusted(&root_der));
+    assert!(s.is_distrusted(&root_der).unwrap());
     assert_eq!(
         why(verify_chain_now(&s, &chain)),
         Fault::from(Reason::Distrusted)

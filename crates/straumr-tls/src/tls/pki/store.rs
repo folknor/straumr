@@ -313,17 +313,16 @@ impl RootCertStore {
     }
 
     /// Whether the DER certificate `cert_der` is on this store's distrust
-    /// list, by its own fingerprint or by its public key. A certificate that
-    /// does not parse is reported as not distrusted (verification refuses
-    /// it anyway).
-    pub fn is_distrusted(&self, cert_der: &[u8]) -> bool {
+    /// list, by its own fingerprint or by its public key. Returns the
+    /// decoding error for an unreadable certificate even on an empty list.
+    pub fn is_distrusted(&self, cert_der: &[u8]) -> Result<bool, crate::x509::Error> {
+        let cert = Certificate::decode_checked(cert_der)?;
         if self.distrusted.is_empty() {
-            return false;
+            return Ok(false);
         }
-        Certificate::decode_checked(cert_der).is_ok_and(|cert| {
-            self.check_distrust(cert_der, cert.fields.spki, &IssuerKey::new(cert.key))
-                .is_err()
-        })
+        Ok(self
+            .check_distrust(cert_der, cert.fields.spki, &IssuerKey::new(cert.key))
+            .is_err())
     }
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
@@ -561,11 +560,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_certificate_never_matches_distrust() {
+    fn malformed_certificate_cannot_answer_distrust() {
         let mut store = RootCertStore::new();
         for _ in 0..2 {
             for der in [&[0x30, 0][..], &[0x30, 1]] {
-                assert!(!store.is_distrusted(der));
+                assert_eq!(
+                    store.is_distrusted(der).unwrap_err(),
+                    Certificate::parse_der(der).unwrap_err()
+                );
             }
             store.distrust_cert_sha256(crate::CertSha256([1; 32]));
             store.distrust_spki_sha256(crate::SpkiSha256([2; 32]));
