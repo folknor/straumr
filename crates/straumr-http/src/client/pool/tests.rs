@@ -1237,7 +1237,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                 let home = home();
                 let route = Wanted { key: RouteKey(Shared, home.id()), preferred: Protocol::Http2, after: None };
                 let entered = self.pool.enter(&self.key, route, None, &home, Instant::now(), &mut None);
-                matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.slot.granted())
+                matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.granted())
             });
         }
     }

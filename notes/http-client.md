@@ -163,32 +163,6 @@ Expose an explicit startup mode that prepares required trust before returning a 
 
 # Pool and dials
 
-## CLI-033 - The safety of a lock depends on the order of declarations
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**A lock invariant depends on parameter and local declaration order.** `Pool::take` explicitly relies on `origins` dropping before `spot` on early returns because Spot drop wakes callers. `enter` also declares the waiter before the guard. Ranked locks check executions but cannot enforce declaration order. Have the locked operation return a decision and let an outer owner of the spot and waiter handle it after the guard's scope. Exercise reentrant wake on reuse, both full limits, cancellation and failure with the debug lock checks. I found no explicit await across the origins guard.
-
-## CLI-034 - Who holds a turn is checked apart from its use
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Turn ownership is checked separately from its use.** `Spot::look` returns a tag. The caller then follows a convention about which spot can `sort_out`, `take_over` or `finish`. These operations themselves take a Spot without checking the turn. `CLEARING` is a synthetic caller ID, and the take-down sequence of reserving the turn, dropping outside the lock and passing it appears in both Attendant polling and Spot drop. Model clearing explicitly and issue a turn token required by handover operations. Have one cleanup guard finish clearing. Retain tests for late arrivals during teardown, parked callers, panicking drops and runtime loss.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Rewrite the dial handoff around ownership transitions.** The current graph runs from Pool to Gate to Finished to DialTicket back to Pool, and through a weak Driven to a Job with a ticket and optional Spot. The code breaks concrete cycles with weak links and type traversal with Driven and Pooled. `hand_over` must take the spot out before parking a ticket, and `admit` manually puts another back. Split a transferable connection lease from the turn guard. Park only the lease and transport together, never the guard. Represent clearing as a gate state instead of turn ID zero. Have a turn grant authorize finishing, failing or taking over. Make expiry and freshness part of the take operation, retaining early disposal before capacity checks.
-
-## CLI-035 - Two pollers of one dial have the same steps
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Dial completion policy is split by poller.** `Dial::help` and `Driven::poll` both take Stored work out, poll with the same bell, put it back on Pending and unpack the job on completion. The helper catches panics and uses discard, the caller propagates and drops directly. Those differences are intentional. Centralize ownership transitions and leave the panic and delivery choice explicit at the boundary. `Helping` currently has to be forgotten on Pending and calls lost even after normal settlement, where settlement suppresses the duplicate. Use a disarmable guard and test exactly one outcome and event through both pollers. Keep `Driven` and `Pooled` as boundaries for compiler Send traversal, as documented and guarded by `tests/send_depth.rs`.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**One transition for polling ownership.** `Dial::help` and `Driven::poll` both check out a stored job, clear readiness, poll it with Bell and return it on Pending. The caller can poll without a readiness signal and takes the result directly. The helper waits for the offer, catches unwinding and publishes a handoff. These differences are real. Factor exclusive checkout and completion into one state machine with a poller role. Keep wake-during-poll, cancellation while Out, panic delivery and destruction outside locks explicit. Preserve work-before-ticket, transport-before-slot and slot-before-turn release. The field order and `Spot::drop` are currently part of that protocol. Keep the Send boundary and `tests/send_depth.rs` until a replacement proves equivalent.
-
 ## CLI-036 - Routes, scheduling and transports of the pool are one piece
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*

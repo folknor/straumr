@@ -113,14 +113,52 @@ impl Wake for Bell {
 
 /// The attendant has the work. If it panics with it, outside the connector, the caller hears
 /// that nobody drives its dial any more.
-struct Helping<'a>(&'a Dial);
+struct Helping<'a>(Option<&'a Dial>);
 impl Drop for Helping<'_> {
     fn drop(&mut self) {
-        self.0.lost(Error::new(ErrorKind::Local(LocalKind::Task)));
+        if let Some(dial) = self.0 {
+            dial.lost(Error::new(ErrorKind::Local(LocalKind::Task)));
+        }
+    }
+}
+
+impl State {
+    /// Move the work out exactly once, before releasing the lock. A wake
+    /// during the poll then belongs to the next turn.
+    fn checkout(&mut self) -> Option<Box<Job>> {
+        if !matches!(self.stage, Stage::Stored(_)) {
+            return None;
+        }
+        let Stage::Stored(job) = std::mem::replace(&mut self.stage, Stage::Out) else {
+            unreachable!()
+        };
+        self.ready = false;
+        self.end = None;
+        Some(job)
     }
 }
 
 impl Dial {
+    fn poll_work(&self, job: &mut Job) -> Poll<Result<Transport>> {
+        job.work
+            .0
+            .as_mut()
+            .poll(&mut Context::from_waker(&self.waker))
+    }
+
+    fn complete_poll(
+        &self,
+        job: Box<Job>,
+        polled: Poll<Result<Transport>>,
+    ) -> Poll<(Result<Transport>, Work, DialTicket)> {
+        let Poll::Ready(result) = polled else {
+            self.put_back(job);
+            return Poll::Pending;
+        };
+        let Job { work, ticket } = *job;
+        Poll::Ready((result, work, ticket))
+    }
+
     fn call_attendant(&self) {
         if let Some(gate) = self.gate.upgrade() {
             gate.call();
@@ -203,26 +241,18 @@ impl Dial {
                 return Some(*end);
             }
         }
-        let Stage::Stored(mut job) = std::mem::replace(&mut state.stage, Stage::Out) else {
-            return Some(Deadline::NEVER);
-        };
-        state.ready = false;
-        state.end = None;
+        let mut job = state.checkout()?;
         state.absent = true;
         drop(state);
-        let helping = Helping(self);
-        let mut cx = Context::from_waker(&self.waker);
-        let poll = AssertUnwindSafe(|| job.work.0.as_mut().poll(&mut cx));
-        // panic: goes on in the caller, if it is polled again.
-        let polled = std::panic::catch_unwind(poll);
+        let mut helping = Helping(Some(self));
+        // Catch only the connector poll. Its panic belongs to the caller.
+        let polled = std::panic::catch_unwind(AssertUnwindSafe(|| self.poll_work(&mut job)));
         let outcome = match polled {
-            Ok(Poll::Pending) => {
-                std::mem::forget(helping);
-                self.put_back(job);
-                return None;
-            }
-            Ok(Poll::Ready(result)) => {
-                let Job { work, ticket } = *job;
+            Ok(polled) => {
+                let Poll::Ready((result, work, ticket)) = self.complete_poll(job, polled) else {
+                    helping.0 = None;
+                    return None;
+                };
                 discard(work);
                 match result {
                     Ok(transport) => {
@@ -238,8 +268,7 @@ impl Dial {
             }
         };
         self.settle(outcome);
-        // It has nothing more to say.
-        drop(helping);
+        helping.0 = None;
         None
     }
 }
@@ -259,14 +288,13 @@ impl Driven for Dial {
         std::mem::swap(&mut state.caller, &mut waker);
         state.absent = false;
         state.end = None;
-        let stage = match &state.stage {
-            Stage::Stored(_) => std::mem::replace(&mut state.stage, Stage::Out),
-            Stage::Over(_) => std::mem::replace(&mut state.stage, Stage::Closed),
-            Stage::Out | Stage::Closed => Stage::Out,
+        let stage = if let Some(job) = state.checkout() {
+            Stage::Stored(job)
+        } else if matches!(state.stage, Stage::Over(_)) {
+            std::mem::replace(&mut state.stage, Stage::Closed)
+        } else {
+            Stage::Out
         };
-        if matches!(stage, Stage::Stored(_)) {
-            state.ready = false;
-        }
         drop(state);
         discard(waker);
         let mut job = match stage {
@@ -274,18 +302,15 @@ impl Driven for Dial {
             Stage::Over(outcome) => return Self::ended(outcome),
             Stage::Out | Stage::Closed => return Poll::Pending,
         };
-        let mut cx = Context::from_waker(&self.waker);
-        let Poll::Ready(result) = job.work.0.as_mut().poll(&mut cx) else {
-            self.put_back(job);
-            return Poll::Pending;
-        };
+        let polled = self.poll_work(&mut job);
+        let (result, work, ticket) = std::task::ready!(self.complete_poll(job, polled));
         let before = std::mem::replace(&mut self.state.lock().stage, Stage::Closed);
         if let Stage::Over(outcome) = before {
             drop(result);
-            drop(job);
+            drop(work);
+            drop(ticket);
             return Self::ended(outcome);
         }
-        let Job { work, ticket } = *job;
         drop(work);
         Poll::Ready(match result {
             Ok(transport) => Ok(Dialed::Here(transport, ticket)),

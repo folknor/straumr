@@ -1,5 +1,5 @@
 //! Whose turn it is to dial, among the callers that can share a connection.
-use super::{dial::Driven, pool::DialTicket, *};
+use super::{dial::Driven, pool::DialLease, *};
 use crate::locks::GateLock;
 use std::{collections::BTreeMap, sync::Weak, task::Waker};
 use straumr_base::panics::{CallerWaker, discard, wake_all};
@@ -44,11 +44,15 @@ struct State {
 }
 
 struct Turn {
-    id: u64,
+    id: Owner,
     hold: Hold,
 }
 /// Nobody has the turn while what nobody took over is dropped: its room is not free before.
-const CLEARING: u64 = 0;
+#[derive(PartialEq, Eq)]
+enum Owner {
+    Clearing,
+    Caller(u64),
+}
 
 enum Hold {
     /// Until then, or it goes to the next. The attendant sets the end when it first sees it.
@@ -64,7 +68,7 @@ enum Hold {
 struct Finished {
     // Before the ticket, which gives back its room.
     transport: Transport,
-    ticket: DialTicket,
+    ticket: DialLease,
     /// When it was finished, in the order of the pool.
     number: Stamp,
     end: Deadline,
@@ -75,14 +79,16 @@ impl State {
     fn pass(&mut self) -> Option<CallerWaker> {
         let next = self.queue.pop_first();
         self.turn = next.as_ref().map(|(id, _)| Turn {
-            id: *id,
+            id: Owner::Caller(*id),
             hold: Hold::Open(None),
         });
         next.and_then(|(_, waker)| waker)
     }
 
     fn holds(&self, id: u64) -> bool {
-        self.turn.as_ref().is_some_and(|turn| turn.id == id)
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.id == Owner::Caller(id))
     }
 
     fn all(&mut self) -> Vec<CallerWaker> {
@@ -93,10 +99,10 @@ impl State {
 }
 
 /// What a caller finds at the gate.
-pub(super) enum Look {
+pub(super) enum Look<'a> {
     Waits,
     /// It has the turn, and nobody takes that from it before the end of this poll.
-    Mine,
+    Mine(Grant<'a>),
     /// The dial that it waited for has failed.
     Failed(Error),
 }
@@ -154,12 +160,12 @@ impl Gate {
         // work, that one sees to it.
         if open && kept.is_some_and(|end| end.passed(now)) {
             let before = state.turn.replace(Turn {
-                id: CLEARING,
+                id: Owner::Clearing,
                 hold: Hold::Working,
             });
             // Its turn is not up, so it is in line again. It was woken for it already.
             if let Some(Turn {
-                id,
+                id: Owner::Caller(id),
                 hold: Hold::Open(end),
             }) = before
                 && !end.is_some_and(|end| end.passed(now))
@@ -230,7 +236,7 @@ impl Spot {
             return false;
         }
         state.turn = Some(Turn {
-            id: self.id,
+            id: Owner::Caller(self.id),
             hold: Hold::Working,
         });
         true
@@ -238,17 +244,17 @@ impl Spot {
 
     /// Whoever waits is woken for the next look. Whoever has the turn either goes on to dial
     /// or [`leaves it open`](Self::leave_open).
-    pub fn look(&self, waker: &Waker) -> Look {
+    pub fn look(&self, waker: &Waker) -> Look<'_> {
         let mut waker = Some(CallerWaker::new(waker));
         let mut state = self.gate.0.lock();
         let found = if let Some(failure) = &state.failure {
             Look::Failed(failure.clone())
         } else if state.turn.is_none() || state.holds(self.id) {
             state.turn = Some(Turn {
-                id: self.id,
+                id: Owner::Caller(self.id),
                 hold: Hold::Working,
             });
-            Look::Mine
+            Look::Mine(Grant(self))
         } else {
             let kept = state.queue.entry(self.id).or_default();
             std::mem::swap(kept, &mut waker);
@@ -262,7 +268,11 @@ impl Spot {
     /// The poll ends, and the caller has the turn and did not dial.
     pub fn leave_open(&self) {
         let mut state = self.gate.0.lock();
-        if let Some(turn) = state.turn.as_mut().filter(|turn| turn.id == self.id) {
+        if let Some(turn) = state
+            .turn
+            .as_mut()
+            .filter(|turn| turn.id == Owner::Caller(self.id))
+        {
             turn.hold = Hold::Open(None);
         }
         drop(state);
@@ -273,7 +283,11 @@ impl Spot {
     /// nobody would.
     pub fn dials(&self, dial: Weak<dyn Driven>) -> Option<Error> {
         let mut state = self.gate.0.lock();
-        if let Some(turn) = state.turn.as_mut().filter(|turn| turn.id == self.id) {
+        if let Some(turn) = state
+            .turn
+            .as_mut()
+            .filter(|turn| turn.id == Owner::Caller(self.id))
+        {
             turn.hold = Hold::Dialing(dial);
         }
         state.failure.clone()
@@ -287,11 +301,20 @@ impl Spot {
         std::ptr::eq(gate.as_ptr(), Arc::as_ptr(&self.gate))
     }
 
+    pub fn has_finished(&self) -> bool {
+        self.gate.0.lock().finished.is_some()
+    }
+}
+pub(super) struct Grant<'a>(&'a Spot);
+impl Grant<'_> {
     /// With the turn. Takes down a finished dial that this caller cannot use, so that its
     /// room is there for a new one. Call it without the lock of the pool. This is where the
     /// end is judged, as of `now`: what is left is this caller's as long as it has the turn.
     pub fn sort_out(&self, after: Option<Stamp>, now: Instant) {
-        let mut state = self.gate.0.lock();
+        let mut state = self.0.gate.0.lock();
+        if !state.holds(self.0.id) {
+            return;
+        }
         let useless = state
             .finished
             .take_if(|finished| !finished.number.newer_than(after) || finished.end.passed(now));
@@ -299,25 +322,33 @@ impl Spot {
         discard(useless);
     }
 
-    pub fn has_finished(&self) -> bool {
-        self.gate.0.lock().finished.is_some()
-    }
-
-    /// With the turn, after [`Self::sort_out`].
-    pub fn take_over(&self) -> Option<(Transport, DialTicket)> {
-        let finished = self.gate.0.lock().finished.take()?;
+    pub fn take_over(&self, after: Option<Stamp>, now: Instant) -> Option<(Transport, DialLease)> {
+        let mut state = self.0.gate.0.lock();
+        if !state.holds(self.0.id) {
+            return None;
+        }
+        let finished = state
+            .finished
+            .take_if(|f| f.number.newer_than(after) && !f.end.passed(now))?;
         Some((finished.transport, finished.ticket))
     }
-
+}
+impl Spot {
     /// The attendant leaves its caller's dial to the next in line.
-    pub fn finish(self, transport: Transport, ticket: DialTicket, number: Stamp, end: Deadline) {
+    pub fn finish(self, transport: Transport, ticket: DialLease, number: Stamp, end: Deadline) {
         let finished = Finished {
             transport,
             ticket,
             number,
             end,
         };
-        let before = self.gate.0.lock().finished.replace(finished);
+        let mut state = self.gate.0.lock();
+        let before = if state.holds(self.id) {
+            state.finished.replace(finished)
+        } else {
+            Some(finished)
+        };
+        drop(state);
         discard(before);
         // The turn goes on with this spot.
         drop(self);
@@ -326,6 +357,9 @@ impl Spot {
     /// All that have a spot get this answer, whenever they look. Returns whom to wake.
     pub fn fail(&self, error: Error) -> Vec<CallerWaker> {
         let mut state = self.gate.0.lock();
+        if !state.holds(self.id) {
+            return Vec::new();
+        }
         // There is none but that of an attendant that is gone, which has no cause.
         state.failure = Some(error);
         state.all()
@@ -371,7 +405,7 @@ impl Drop for Spot {
         let clears = finished.is_some();
         let next = if clears {
             state.turn = Some(Turn {
-                id: CLEARING,
+                id: Owner::Clearing,
                 hold: Hold::Working,
             });
             None
@@ -383,16 +417,30 @@ impl Drop for Spot {
         let attendant = state.attendant.take().map(CallerWaker::from);
         drop(state);
         discard(own);
-        discard(finished);
         wake_all(next.into_iter().chain(attendant));
         if clears {
-            // Somebody can have come meanwhile, and an attendant that has seen nothing to do.
-            let mut state = self.gate.0.lock();
-            let next = state.pass();
-            let attendant = state.attendant.take().map(CallerWaker::from);
-            drop(state);
-            wake_all(next.into_iter().chain(attendant));
+            self.gate.clear(finished);
         }
+    }
+}
+impl Gate {
+    /// The slot must be free before a caller arriving during teardown can dial.
+    fn clear(&self, finished: Option<Finished>) {
+        discard(finished);
+        let mut state = self.0.lock();
+        if !matches!(
+            state.turn,
+            Some(Turn {
+                id: Owner::Clearing,
+                ..
+            })
+        ) {
+            return;
+        }
+        let next = state.pass();
+        let attendant = state.attendant.take().map(CallerWaker::from);
+        drop(state);
+        wake_all(next.into_iter().chain(attendant));
     }
 }
 
@@ -433,9 +481,7 @@ impl Future for Attendant {
                     continue;
                 }
                 Duty::TakeDown(finished) => {
-                    discard(finished);
-                    let next = gate.0.lock().pass();
-                    wake_all(next);
+                    gate.clear(finished);
                     continue;
                 }
                 Duty::Wait(end) => end,
