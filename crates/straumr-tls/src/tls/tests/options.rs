@@ -101,7 +101,7 @@ pub(super) fn unverifying_client(
     .server_name(HOST)
 }
 
-use crate::tls::pair::run;
+use crate::tls::pair::{self, End, Endpoint, run};
 
 /// A 1024-bit RSA server certificate is refused under the default 2048-bit
 /// floor, and accepted once the client opts in with `min_rsa_key_bits` -

@@ -55,7 +55,6 @@ fn tls13_server_honours_cipher_suites_preference() {
         .unwrap();
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
-    drop(client.drive());
     let ch = client.pop();
     assert_eq!(
         server.feed(&ch),
@@ -296,7 +295,8 @@ fn default_peers_agree_on_the_best_group() {
     let mut client = offering(&[Secp256r1]);
     let mut server = Connection::server(&tls12_server_cfg());
     assert_eq!(
-        drive_until_error(&mut client, &mut server),
+        pair::run(&mut client, &mut server)
+            .refused_by(End::Server, AlertDescription::HandshakeFailure),
         Error::NothingInCommon(Negotiated::Group)
     );
 }

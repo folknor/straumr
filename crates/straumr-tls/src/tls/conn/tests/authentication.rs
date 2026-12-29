@@ -43,8 +43,6 @@ fn rsa_pss_spki_server_negotiates_rsa_pss_pss_schemes() {
         );
         let mut server = ServerConnection::new(server_config, srng);
         drive_pair(&mut client, &mut server);
-        assert!(!client.is_handshaking(), "{want:?}: client did not finish");
-        assert!(!server.is_handshaking(), "{want:?}: server did not finish");
         assert_eq!(
             server.negotiated_signature_scheme(),
             Some(want),
@@ -72,7 +70,10 @@ fn rejects_wrong_hostname() {
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
-        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(
+            pair::run(&mut client, &mut server)
+                .refused_by(End::Client, AlertDescription::BadCertificate)
+        ),
         Fault::at(Reason::NameMismatch, 0)
     );
 }
@@ -94,7 +95,10 @@ fn rejects_expired_certificate() {
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
-        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(
+            pair::run(&mut client, &mut server)
+                .refused_by(End::Client, AlertDescription::CertificateExpired)
+        ),
         Fault::at(Reason::Expired, 0)
     );
 }
@@ -132,8 +136,6 @@ fn stapled_crl_no_revocation() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking(), "client did not finish");
-    assert!(!server.is_handshaking(), "server did not finish");
     assert_eq!(client.peer_stapled_crl(), Some(crl.to_der()));
 }
 
@@ -173,7 +175,10 @@ fn stapled_crl_revokes_leaf() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
-        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(
+            pair::run(&mut client, &mut server)
+                .refused_by(End::Client, AlertDescription::CertificateRevoked)
+        ),
         Fault::at(Reason::Revoked, 0)
     );
 }
@@ -192,8 +197,6 @@ fn no_staple_handshake_unchanged() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
-    assert!(!server.is_handshaking());
 }
 
 /// With `chain_status = crate::tls::config::ChainStatus::Unchecked` the stapled CRL is ignored
@@ -228,8 +231,6 @@ fn stapled_crl_skipped_when_verification_disabled() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
-    assert!(!server.is_handshaking());
     // It did arrive.
     assert_eq!(client.peer_stapled_crl(), Some(crl.to_der()));
 }
@@ -310,8 +311,6 @@ fn stapled_ocsp_good() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking(), "client did not finish");
-    assert!(!server.is_handshaking(), "server did not finish");
     assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
     assert_eq!(client.peer_ocsp_responses()[0], Some(der));
 }
@@ -350,7 +349,10 @@ fn stapled_ocsp_revoked() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
-        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(
+            pair::run(&mut client, &mut server)
+                .refused_by(End::Client, AlertDescription::CertificateRevoked)
+        ),
         why_err(stapled(Reason::Revoked, 0, 0))
     );
 }
@@ -389,7 +391,10 @@ fn stapled_ocsp_expired_rejected() {
     let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
-        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(
+            pair::run(&mut client, &mut server)
+                .refused_by(End::Client, AlertDescription::BadCertificateStatusResponse)
+        ),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::Stale)),
             0,
@@ -463,8 +468,6 @@ fn tls12_stapled_ocsp_good() {
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking(), "client did not finish");
-    assert!(!server.is_handshaking(), "server did not finish");
     // The verifier ran after CertificateStatus, so it saw the staple.
     assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
     assert_eq!(client.peer_ocsp_responses()[0], Some(der));
@@ -504,7 +507,10 @@ fn tls12_stapled_ocsp_revoked() {
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     assert_eq!(
-        why_err(drive_until_client_error(&mut client, &mut server)),
+        why_err(
+            pair::run(&mut client, &mut server)
+                .refused_by(End::Client, AlertDescription::CertificateRevoked)
+        ),
         why_err(stapled(Reason::Revoked, 0, 0))
     );
 }

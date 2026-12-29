@@ -75,7 +75,10 @@ fn injected_close_notify_before_handshake_never_completes() {
     // The version-spanning server never even resolves an engine: it must
     // report neither completion nor progress.
     let mut auto = Connection::server(&auto_server_cfg());
-    drop(auto.feed(CLOSE_NOTIFY));
+    assert_eq!(
+        auto.feed(CLOSE_NOTIFY),
+        Err(Error::AlertReceived(AlertDescription::CloseNotify))
+    );
     assert!(!auto.is_handshake_complete());
     assert!(auto.send(b"secret").is_err());
 }
@@ -87,7 +90,6 @@ fn close_notify_mid_handshake_is_fatal() {
     const CLOSE_NOTIFY: &[u8] = &[21, 0x03, 0x03, 0, 2, 1, 0];
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&tls12_server_cfg());
-    drop(client.drive());
     let ch = client.pop();
     server.feed(&ch).unwrap();
     let flight = server.pop();

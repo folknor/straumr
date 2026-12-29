@@ -183,7 +183,6 @@ fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
 fn auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg());
-    drop(client.drive());
     let ch = client.pop();
     let wire = refragment_handshake_record(&ch, 1);
     assert!(wire.len() > 6 * 1000, "a fragmented CH of >1,000 records");

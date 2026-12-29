@@ -51,7 +51,6 @@ fn rsa_client_certificates_under_mtls() {
         );
         let mut server = ServerConnection::new(server_config, srng);
         drive_pair(&mut client, &mut server);
-        assert!(!client.is_handshaking() && !server.is_handshaking());
         assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
         client.send_application_data(b"mtls-rsa-ping").unwrap();
         let c = client.write_tls();
@@ -113,7 +112,6 @@ fn mtls_required_round_trip() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 
     // The server has the client's leaf cert in its peer-certificates view.
     assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
@@ -190,29 +188,9 @@ fn mtls_rejects_untrusted_client() {
     );
     let mut server = ServerConnection::new(server_config, srng);
 
-    let mut server_err: Option<crate::tls::Error> = None;
-    for _ in 0..16 {
-        let c = client.write_tls();
-        if !c.is_empty() {
-            server.read_tls(&c);
-            if let Err(e) = server.process_new_packets() {
-                server_err = Some(e);
-                break;
-            }
-        }
-        let s = server.write_tls();
-        if !s.is_empty() {
-            client.read_tls(&s);
-            drop(client.process_new_packets());
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    assert_eq!(
-        why_err(server_err.unwrap()),
-        Fault::at(Reason::SelfSigned, 0)
-    );
+    let error =
+        pair::run(&mut client, &mut server).refused_by(End::Server, AlertDescription::UnknownCa);
+    assert_eq!(why_err(error), Fault::at(Reason::SelfSigned, 0));
 }
 
 /// mTLS optional: server's policy allows an empty client Certificate
@@ -244,7 +222,6 @@ fn mtls_optional_no_cert() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     assert!(server.peer_certificates().is_none());
 }
 
@@ -301,7 +278,6 @@ fn tls12_mtls_required_roundtrip() {
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     // Server learned the client's leaf cert.
     assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 
@@ -366,8 +342,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     let srng = crate::test_util::drbg(b"pkcs1-cv-s", b"nonce");
     let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
-    pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
-    assert!(!client.is_handshaking() && !server.is_handshaking());
+    drive_pair(&mut client, &mut server);
     assert_eq!(
         server.peer_signature_scheme(),
         Some(crate::signature_registry::SignatureScheme::RSA_PKCS1_SHA256)
@@ -420,7 +395,6 @@ fn tls12_mtls_optional_with_cert() {
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     assert_eq!(server.peer_certificates().unwrap().as_slice().len(), 1);
 }
 
@@ -450,12 +424,11 @@ fn tls12_mtls_optional_without_cert() {
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     assert!(server.peer_certificates().is_none());
 }
 
 /// mTLS with `required = true`: client has no cert, sends an empty
-/// Certificate, server rejects with `certificate_required`.
+/// Certificate, server rejects with `CertificateRequired`.
 #[test]
 fn tls12_mtls_required_no_cert_rejected() {
     let (server_config, server_cert_der) = rsa_server12();
@@ -478,28 +451,11 @@ fn tls12_mtls_required_no_cert_rejected() {
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
-    let mut server_err: Option<crate::tls::Error> = None;
-    for _ in 0..16 {
-        let c = client.write_tls();
-        if !c.is_empty() {
-            server.read_tls(&c);
-            if let Err(e) = server.process_new_packets() {
-                server_err = Some(e);
-                break;
-            }
-        }
-        let s = server.write_tls();
-        if !s.is_empty() {
-            client.read_tls(&s);
-            drop(client.process_new_packets());
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    assert!(
-        matches!(server_err, Some(crate::tls::Error::CertificateRequired)),
-        "expected CertificateRequired, got {server_err:?}",
+    // TLS 1.2 has no `certificate_required`.
+    assert_eq!(
+        pair::run(&mut client, &mut server)
+            .refused_by(End::Server, AlertDescription::HandshakeFailure),
+        Error::CertificateRequired
     );
 }
 

@@ -1,4 +1,4 @@
-//! Engine loopbacks share deterministic identities and a bounded flight pump.
+//! Engine loopbacks share deterministic identities and the flights of `pair`.
 use super::*;
 use crate::test_dates::validity;
 use crate::test_util::rsa_test_key_a;
@@ -6,9 +6,9 @@ use crate::tls::codec::{
     CipherSuite, ClientHello, NamedGroup, ServerHello, extension as ext, handshake12::HelloRequest,
     hs_type, read_handshake, read_record,
 };
-use crate::tls::pair::{drive_pair, drive_until_client_error};
+use crate::tls::pair::{self, End, drive_pair};
 use crate::tls::{
-    ContentType, Error, ExtensionRule, FormRule, HandshakeField as Field,
+    AlertDescription, ContentType, Error, ExtensionRule, FormRule, HandshakeField as Field,
     HandshakeMessage as Message, KeyShareRule, ProtocolFault, ProtocolVersion, RecordRule,
     RootCertStore, VersionFault,
 };
@@ -97,9 +97,6 @@ fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[N
 
     drive_pair(&mut client, &mut server);
 
-    assert!(!client.is_handshaking(), "client did not finish");
-    assert!(!server.is_handshaking(), "server did not finish");
-
     // Application data, client -> server.
     client.send_application_data(b"ping from client").unwrap();
     let c = client.write_tls();
@@ -175,9 +172,6 @@ fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups:
 
     drive_pair(&mut client, &mut server);
 
-    assert!(!client.is_handshaking(), "client did not finish");
-    assert!(!server.is_handshaking(), "server did not finish");
-
     // Suite agreement.
     assert_eq!(
         client.negotiated_cipher_suite(),
@@ -198,35 +192,6 @@ fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups:
     client.read_tls(&s);
     client.process_new_packets().unwrap();
     assert_eq!(client.take_received_plaintext(), b"pong from server");
-}
-
-/// Drives `client` and `server` to completion, `tamper` seeing every
-/// flight before it is delivered (`true`: the flight is from the
-/// server). The first error either side reports ends the exchange, as
-/// `(client_side, error)`.
-fn pump12_with(
-    client: &mut ClientConnection12,
-    server: &mut ServerConnection12<HmacDrbg<Sha256>>,
-    mut tamper: impl FnMut(bool, &mut Vec<u8>),
-) -> Result<(), (bool, crate::tls::Error)> {
-    for _ in 0..16 {
-        let mut c = client.write_tls();
-        if !c.is_empty() {
-            tamper(false, &mut c);
-            server.read_tls(&c);
-            server.process_new_packets().map_err(|e| (false, e))?;
-        }
-        let mut s = server.write_tls();
-        if !s.is_empty() {
-            tamper(true, &mut s);
-            client.read_tls(&s);
-            client.process_new_packets().map_err(|e| (true, e))?;
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    Ok(())
 }
 
 /// Rewrites the `SignatureAndHashAlgorithm` of the first handshake
@@ -301,7 +266,6 @@ fn drive_ems_handshake() -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     (client, server)
 }
 
@@ -323,7 +287,6 @@ fn connected_pair_with_identity(
     );
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     (client, server)
 }
 

@@ -149,7 +149,6 @@ fn auto_server_completes_with_tls12_client() {
 fn pinned_tls13_server_rejects_tls12_client() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&tls13_server_cfg());
-    drop(client.drive());
     let ch = client.pop();
     assert!(!ch.is_empty());
     // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
@@ -169,7 +168,6 @@ fn pinned_tls13_server_rejects_tls12_client() {
 fn auto_server_resolves_on_fragmented_client_hello() {
     let mut client = Connection::client(&tls12_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg());
-    drop(client.drive());
     let ch = client.pop();
     assert!(ch.len() > 8);
     // Feed all but the last byte one at a time: must never resolve early.
@@ -193,7 +191,6 @@ fn auto_server_resolves_on_fragmented_client_hello() {
 fn auto_server_rejects_zero_length_handshake_fragment() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&auto_server_cfg());
-    drop(client.drive());
     let ch = client.pop();
     let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
     wire.extend_from_slice(&ch);
@@ -244,35 +241,15 @@ fn auto_client_auto_server_prefers_tls13() {
 }
 
 /// A client pinned to TLS 1.3 (`min == max == 1.3`) cannot complete with a
-/// 1.2-only server - it offers no 1.2 suites, so there's no overlap.
+/// 1.2-only server, which finds no TLS 1.2 among the versions it offers.
 #[test]
 fn pinned_tls13_client_rejects_tls12_server() {
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     let mut server = Connection::server(&tls12_server_cfg());
-    // The pure-1.3 ClientHello offers no 1.2 suite, so the 1.2-only server
-    // (or the client, on the server's alert) MUST error out - they cannot
-    // negotiate. Drive a bounded loop and require that a feed fails.
-    let mut errored = false;
-    for _ in 0..16 {
-        drop(client.drive());
-        let c = client.pop();
-        if !c.is_empty() && server.feed(&c).is_err() {
-            errored = true;
-            break;
-        }
-        let s = server.pop();
-        if !s.is_empty() && client.feed(&s).is_err() {
-            errored = true;
-            break;
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    assert!(
-        errored,
-        "a pinned TLS 1.3 client and a 1.2-only server must fail to negotiate"
-    );
+    let error = pair::run(&mut client, &mut server)
+        .refused_by(End::Server, AlertDescription::ProtocolVersion);
+    assert_eq!(error, crate::tls::VersionFault::NoTls12Offered.into());
+    assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
 }
 
 /// RFC 8446 §4.1.3 downgrade-attack guard: an auto client that offered 1.3
@@ -286,7 +263,6 @@ fn auto_client_aborts_on_downgrade_sentinel() {
     // it negotiates 1.2 and sets the sentinel.
     let mut server = Connection::server(&auto_server_cfg());
     let mut stripped = Connection::client(&tls12_client_cfg()).unwrap();
-    drop(stripped.drive());
     let ch12 = stripped.pop();
     server.feed(&ch12).unwrap();
     let sh_flight = server.pop();

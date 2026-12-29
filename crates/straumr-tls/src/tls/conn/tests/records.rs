@@ -27,24 +27,18 @@ fn record_size_limit_bounds_handshake_records() {
     let mut server = ServerConnection::new(server_config, srng);
 
     let mut protected_records = 0;
-    for _ in 0..16 {
-        let c = client.write_tls();
-        if !c.is_empty() {
-            server.read_tls(&c);
-            server.process_new_packets().unwrap();
-        }
-        let s = server.write_tls();
-        let mut off = 0;
-        while off < s.len() {
+    let out = pair::run_watched(&mut client, &mut server, |from, flight| {
+        let mut rest = &flight[..];
+        while from == End::Server && !rest.is_empty() {
             let ParsedRecord {
                 content_type,
                 fragment,
                 len,
                 ..
-            } = read_record(&s[off..]).unwrap().expect("whole records");
+            } = read_record(rest).unwrap().expect("whole records");
             // Only protected records are subject to the limit: the
             // ServerHello and the middlebox CCS go out in the clear.
-            if content_type == crate::tls::ContentType::ApplicationData {
+            if content_type == ContentType::ApplicationData {
                 assert!(
                     fragment.len() <= 64 + 16,
                     "protected handshake record carries {} bytes",
@@ -52,17 +46,10 @@ fn record_size_limit_bounds_handshake_records() {
                 );
                 protected_records += 1;
             }
-            off += len;
+            rest = &rest[len..];
         }
-        if !s.is_empty() {
-            client.read_tls(&s);
-            client.process_new_packets().unwrap();
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    assert!(!client.is_handshaking() && !server.is_handshaking());
+    });
+    out.completed();
     // An RSA certificate alone is several hundred bytes, so the flight
     // had to split many times over.
     assert!(
@@ -107,7 +94,6 @@ fn record_size_limit_fragments_writes() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 
     // Server writes 500 bytes; the client's record_size_limit caps each
     // server record's plaintext fragment at 63 (64 minus one byte for the
@@ -141,8 +127,6 @@ fn record_size_limit_fragments_writes() {
     assert_eq!(client.take_received_plaintext(), payload);
 }
 
-/// ALPN: both sides negotiate `h2` when the server's preference also
-/// includes it.
 /// RFC 8449 §4: a client may advertise a `record_size_limit` above the
 /// TLS 1.3 maximum (a future extension could enable it) and "a server
 /// MUST NOT enforce this restriction". The server used to abort with
@@ -168,24 +152,7 @@ fn server_clamps_record_size_limit_above_protocol_max() {
         &[NamedGroup::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
-    for _ in 0..16 {
-        let c = client.write_tls();
-        if !c.is_empty() {
-            server.read_tls(&c);
-            server
-                .process_new_packets()
-                .expect("an over-max record_size_limit must not abort the server");
-        }
-        let s = server.write_tls();
-        if !s.is_empty() {
-            client.read_tls(&s);
-            client.process_new_packets().unwrap();
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    assert!(!client.is_handshaking() && !server.is_handshaking());
+    drive_pair(&mut client, &mut server);
 
     // The clamped limit still bounds the server's records at the
     // protocol maximum: 40,000 bytes must go out as several records of
@@ -337,7 +304,6 @@ fn rejects_ccs_after_handshake() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
 
     // Inject a CCS record after the handshake.
     let mut bad = Vec::new();
@@ -414,7 +380,6 @@ fn tls12_aead_records_keep_the_tight_bound() {
         );
         let mut server = ServerConnection12::new(server_config, srng);
         drive_pair(&mut client, &mut server);
-        assert!(!client.is_handshaking() && !server.is_handshaking());
         (client, server)
     }
 
@@ -491,7 +456,6 @@ fn tls12_rejects_duplicate_ccs() {
     );
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
 
     // Post-Connected, the CCS window is closed - any CCS arriving now
     // (legitimate or duplicate) is rejected. This covers the
@@ -731,7 +695,7 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
     // Control: the regrouped flight is a valid handshake.
     let (client, r) = run(b"fin-trail-ok", &[]);
     r.unwrap();
-    assert!(!client.is_handshaking());
+    assert!(client.is_handshake_complete());
 
     let nst = NewSessionTicket {
         ticket_lifetime: 7200,
@@ -943,7 +907,6 @@ fn rsl_loopback(
     let mut client = ClientConnection::new(client_config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     (client, server)
 }
 
@@ -1024,7 +987,6 @@ fn rsl_loopback_12(
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     (client, server)
 }
 

@@ -156,7 +156,6 @@ fn tls12_application_data_both_directions() {
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 
     // Send two messages each way to exercise sequence-number progression.
     for msg in [b"hello-1".as_ref(), b"hello-2".as_ref()] {
@@ -189,18 +188,19 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
     ));
     let unoffered = Error::from(ProtocolFault::UnofferedScheme(Message::ServerKeyExchange));
     let misfit = ProtocolFault::SchemeKey(Message::ServerKeyExchange).into();
-    let cases: [(bool, u16, bool, Error); 7] = [
-        // (server key is P-384 and not P-256, scheme, tamper signature, expected)
+    use AlertDescription::{DecryptError, IllegalParameter};
+    let cases: [(bool, u16, bool, Error, AlertDescription); 7] = [
+        // (server key is P-384 and not P-256, scheme, tamper signature, expected, alert)
         // rsa_pkcs1_sha512: a TLS 1.2 pair, but not one we offer.
-        (true, 0x0601, false, unoffered.clone()),
-        (true, 0x0905, false, unoffered.clone()),
-        (true, 0x081a, false, unoffered.clone()),
-        (true, 0x0804, false, misfit),
-        (false, 0x0807, false, unoffered),
-        (true, 0x0503, true, wrong.clone()),
-        (false, 0x0403, true, wrong),
+        (true, 0x0601, false, unoffered.clone(), IllegalParameter),
+        (true, 0x0905, false, unoffered.clone(), IllegalParameter),
+        (true, 0x081a, false, unoffered.clone(), IllegalParameter),
+        (true, 0x0804, false, misfit, IllegalParameter),
+        (false, 0x0807, false, unoffered, IllegalParameter),
+        (true, 0x0503, true, wrong.clone(), DecryptError),
+        (false, 0x0403, true, wrong, DecryptError),
     ];
-    for (p384, scheme, tamper, expected) in cases {
+    for (p384, scheme, tamper, expected, alert) in cases {
         let (server_config, server_cert_der) = if p384 {
             p384_server12()
         } else {
@@ -214,16 +214,14 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
             ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let mut patched = false;
-        let r = pump12_with(&mut client, &mut server, |from_server, flight| {
-            if from_server && !patched {
+        let out = pair::run_watched(&mut client, &mut server, |from, flight| {
+            if from == End::Server && !patched {
                 patched = patch_signature(flight, 12, scheme, tamper);
             }
         });
         assert!(patched);
-        match r {
-            Err((true, e)) => assert_eq!(e, expected, "scheme {scheme:#06x}"),
-            other => panic!("scheme {scheme:#06x}: {other:?}"),
-        }
+        let error = out.refused_by(End::Client, alert);
+        assert_eq!(error, expected, "scheme {scheme:#06x}");
         assert!(!client.is_handshake_complete());
     }
 }
@@ -280,15 +278,13 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
         let srng = crate::test_util::drbg(b"unsuitable-s", b"nonce");
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
-        let r = pump12_with(&mut client, &mut server, |_, _| {});
+        let out = pair::run(&mut client, &mut server);
         if required {
-            assert!(
-                matches!(r, Err((false, Error::CertificateRequired))),
-                "{r:?}"
-            );
+            let alert = AlertDescription::HandshakeFailure;
+            let error = out.refused_by(End::Server, alert);
+            assert_eq!(error, Error::CertificateRequired);
         } else {
-            r.unwrap();
-            assert!(!client.is_handshaking() && !server.is_handshaking());
+            out.completed();
             assert!(server.peer_certificates().is_none());
             assert_eq!(server.peer_signature_scheme(), None);
         }
@@ -348,9 +344,9 @@ fn tls12_finished_mismatch_is_decrypt_error() {
     server.force_no_ems_for_test();
 
     let mut renamed = false;
-    let result = pump12_with(&mut client, &mut server, |from_server, flight| {
+    let out = pair::run_watched(&mut client, &mut server, |from, flight| {
         let name = b"loopback.example";
-        if !from_server
+        if from == End::Client
             && !renamed
             && let Some(at) = flight.windows(name.len()).position(|w| w == name)
         {
@@ -359,8 +355,11 @@ fn tls12_finished_mismatch_is_decrypt_error() {
         }
     });
     assert!(renamed);
-    assert_eq!(result, Err((false, Error::FinishedInvalid)));
-    assert_eq!(server.write_tls(), [21, 3, 3, 0, 2, 2, 51]);
+    assert_eq!(
+        out.refused_by(End::Server, AlertDescription::DecryptError),
+        Error::FinishedInvalid
+    );
+    assert_eq!(out.last_words, [21, 3, 3, 0, 2, 2, 51]);
     assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
 }
 

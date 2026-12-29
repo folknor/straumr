@@ -496,10 +496,12 @@ fn client12_compacts_the_inbound_buffer_once_per_call() {
     let mut wire = sh.clone();
     wire.extend_from_slice(&partial);
     c.read_tls(&wire);
-    // The SH is processed (and fails verification later in the flight);
-    // whatever the outcome, the consumed prefix is dropped and the
-    // partial record is kept for the next call.
-    drop(c.process_new_packets());
+    // The SH is refused, as it leaves out the extended master secret. The
+    // consumed prefix is dropped all the same and the partial record is kept.
+    assert_eq!(
+        c.process_new_packets(),
+        Err(Error::ExtendedMasterSecretRequired)
+    );
     assert_eq!(
         c.records.io.in_off, 0,
         "the read cursor is reset by compaction"

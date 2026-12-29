@@ -591,11 +591,64 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
     }
 }
 
+/// An end that takes each record by itself and is asked after each, also after the one that it
+/// refuses and those behind it, what its peer presented.
+struct Reporting<'a> {
+    conn: Connection,
+    /// The leaf and the staple of the peer.
+    presented: (&'a [u8], Option<&'a [u8]>),
+    case: (ProtocolVersion, &'static str),
+}
+
+impl Endpoint for Reporting<'_> {
+    fn outgoing(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        self.conn.outgoing()
+    }
+    fn drain(&mut self) -> Vec<u8> {
+        self.conn.drain()
+    }
+    fn incoming(&mut self, mut wire: &[u8]) -> Result<(), Error> {
+        let (case, mut first) = (self.case, Ok(()));
+        while !wire.is_empty() {
+            let Ok(Some(record)) = crate::tls::codec::read_record(wire) else {
+                panic!("a flight is whole records");
+            };
+            let (record, rest) = wire.split_at(record.len);
+            wire = rest;
+            let fed = self.conn.feed(record).map(drop);
+            if first.is_ok() {
+                first = fed;
+            } else {
+                assert_eq!(fed, Err(Error::InappropriateState), "{case:?}");
+            }
+            let done = self.conn.is_handshake_complete();
+            let (leaf, staple) = self.presented;
+            assert_eq!(
+                self.conn
+                    .peer_certificates()
+                    .map(crate::tls::CertChain::leaf),
+                done.then_some(leaf),
+                "{case:?}"
+            );
+            let response = self.conn.peer_ocsp_response(0);
+            assert_eq!(response, staple.filter(|_| done), "{case:?}");
+            // Not even its engine tells of one before.
+            let report = self.conn.session.seen().negotiated();
+            assert_eq!(report.peer_certificates.is_some(), done, "{case:?}");
+        }
+        first
+    }
+    fn complete(&self) -> bool {
+        self.conn.complete()
+    }
+}
+
 /// What a peer presented, certificates and staple, is reported once the
 /// handshake has completed and not at any record before that, in either role.
 /// After a refusal it never is, whoever refused and however late.
 #[test]
 fn what_a_peer_presented_is_reported_only_after_completion() {
+    use AlertDescription::{AccessDenied, BadRecordMac, UnknownCa};
     let denied = || by_alert(AlertDescription::AccessDenied);
     let ca = CaFixture::new(b"report-ca");
     let (server_leaf, server_key) = ca.issue(b"report-server", HOST, 2, &validity());
@@ -613,13 +666,25 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
     .to_vec();
     let refusal = || Recorder::new(Err(AlertDescription::AccessDenied));
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
-        // The end that refuses first, if any: 0 is the client.
+        // The end that refuses first, if any, and what the other one hears.
         for (case, refused) in [
             ("accepted", None),
-            ("unknown issuer", Some((0, refused(Reason::UnknownIssuer)))),
-            ("client verifier", Some((0, denied()))),
-            ("server verifier", Some((1, denied()))),
-            ("client's last record", Some((1, Error::BadRecordMac))),
+            (
+                "unknown issuer",
+                Some((End::Client, refused(Reason::UnknownIssuer), UnknownCa)),
+            ),
+            (
+                "client verifier",
+                Some((End::Client, denied(), AccessDenied)),
+            ),
+            (
+                "server verifier",
+                Some((End::Server, denied(), AccessDenied)),
+            ),
+            (
+                "client's last record",
+                Some((End::Server, Error::BadRecordMac, BadRecordMac)),
+            ),
         ] {
             let mut server_cfg =
                 server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
@@ -639,50 +704,33 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
             if case == "client verifier" {
                 client_cfg = client_cfg.certificate_verifier(refusal());
             }
-            let mut ends = [
-                Connection::client(&client_cfg.build().unwrap()).unwrap(),
-                Connection::server(&server_cfg.build().unwrap()),
-            ];
-            let mut first_error = None;
-            for flight in 0..5 {
-                let (from, to) = (flight % 2, (flight + 1) % 2);
-                drop(ends[from].drive());
-                let mut wire = ends[from].pop();
-                if case == "client's last record" && flight == 2 {
-                    *wire.last_mut().unwrap() ^= 1;
+            let mut client = Reporting {
+                conn: Connection::client(&client_cfg.build().unwrap()).unwrap(),
+                presented: (&server_leaf, Some(&staple)),
+                case: (v, case),
+            };
+            let mut server = Reporting {
+                conn: Connection::server(&server_cfg.build().unwrap()),
+                presented: (&client_leaf, None),
+                case: (v, case),
+            };
+            let mut from_client = 0;
+            let out = pair::run_watched(&mut client, &mut server, |from, flight| {
+                from_client += usize::from(from == End::Client);
+                if case == "client's last record" && (from, from_client) == (End::Client, 2) {
+                    *flight.last_mut().unwrap() ^= 1;
                 }
-                while !wire.is_empty() {
-                    let len = crate::tls::codec::read_record(&wire).unwrap().unwrap().len;
-                    let record: Vec<u8> = wire.drain(..len).collect();
-                    if let Err(e) = ends[to].feed(&record) {
-                        first_error.get_or_insert((to, e));
-                    }
-                    let end = &ends[to];
-                    let done = end.is_handshake_complete();
-                    let (leaf, response) = [
-                        (&server_leaf, Some(staple.as_slice())),
-                        (&client_leaf, None),
-                    ][to];
-                    assert_eq!(
-                        end.peer_certificates().map(crate::tls::CertChain::leaf),
-                        done.then_some(leaf.as_slice()),
-                        "{v:?}: {case}"
-                    );
-                    assert_eq!(
-                        end.peer_ocsp_response(0),
-                        response.filter(|_| done),
-                        "{v:?}: {case}"
-                    );
-                    // Not even its engine tells of one before.
-                    let report = end.session.seen().negotiated();
-                    assert_eq!(report.peer_certificates.is_some(), done, "{v:?}: {case}");
+            });
+            match &refused {
+                None => out.completed(),
+                Some((end, error, alert)) => {
+                    assert_eq!(out.refused_by(*end, *alert), *error, "{v:?}: {case}");
                 }
             }
-            assert_eq!(first_error, refused, "{v:?}: {case}");
             // Only a TLS 1.3 client is done before the server judges it.
-            let server_refused = refused.is_some_and(|(end, _)| end == 1);
+            let server_refused = refused.is_some_and(|(end, ..)| end == End::Server);
             assert_eq!(
-                ends.map(|end| end.is_handshake_complete()),
+                [client.complete(), server.complete()],
                 [
                     case == "accepted" || (server_refused && v == ProtocolVersion::TLSv1_3),
                     case == "accepted"

@@ -24,7 +24,6 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg);
 
-    drop(client.drive());
     let ch1 = client.pop();
     // One plaintext handshake record: 5-byte record header, then the
     // 4-byte handshake header, then the ClientHello structure.

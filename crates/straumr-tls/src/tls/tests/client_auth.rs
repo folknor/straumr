@@ -50,32 +50,18 @@ fn client_mtls_external_signing_round_trips() {
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut signed = false;
-    for _ in 0..32 {
-        loop {
-            let out = client.pop();
-            if out.is_empty() {
-                break;
-            }
-            server.feed(&out).unwrap();
-        }
-        loop {
-            let out = server.pop();
-            if out.is_empty() {
-                break;
-            }
-            client.feed(&out).unwrap();
-        }
-        // The client suspends to sign its own CertificateVerify.
+    // The client suspends to sign its own CertificateVerify.
+    let drive = |client: &mut Connection| {
         if let Some(req) = client.signature_request() {
             assert_eq!(req.scheme, ECDSA_SECP256R1_SHA256);
             let sig = client_key.sign::<Sha256>(&req.message).unwrap().to_der();
             client.provide_signature(sig).unwrap();
             signed = true;
         }
-        if client.is_handshake_complete() && server.is_handshake_complete() {
-            break;
-        }
-    }
+        client.drive()
+    };
+    let conn = &mut client;
+    drive_pair(&mut Driven { conn, drive }, &mut server);
     assert!(
         signed,
         "the client must have requested an external signature"

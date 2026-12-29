@@ -1,22 +1,55 @@
-//! In-memory flights for the connection facade and both pairs of engines.
-//! Failure tests may inspect both the local error and the delivered alert.
-use super::conn::{ClientConnection, ClientConnection12, ServerConnection, ServerConnection12};
-use super::{Connection, Error};
+//! The one way to run two ends in memory against each other, engines or connections, and to say
+//! how it went. No test has a loop of its own for that: what one has to see or change on the way
+//! goes into the hook for flights, or into an [`Endpoint`] around the real one.
+use super::conn::{Engine, Side};
+use super::{AlertDescription, Connection, Error, Step};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use straumr_crypto::{hash::Sha256, rng::HmacDrbg};
 
-pub(super) trait Endpoint {
-    const ROUNDS: usize = 16;
-    fn outgoing(&mut self) -> Result<Vec<u8>, Error>;
+/// Far more than any handshake needs, a busy signer included. It only ends what would never
+/// end, so it says nothing about how many flights there should be. Count those in the hook.
+const ROUNDS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum End {
+    Client,
+    Server,
+}
+
+pub(crate) trait Endpoint {
+    /// What it has to say now, nothing if it waits for the peer, and `None` while it waits for
+    /// a signer.
+    fn outgoing(&mut self) -> Result<Option<Vec<u8>>, Error>;
+    /// What it still had to say when it failed.
+    fn drain(&mut self) -> Vec<u8>;
     fn incoming(&mut self, wire: &[u8]) -> Result<(), Error>;
+    /// Whether its handshake was ever completed, also if it has failed since.
     fn complete(&self) -> bool;
 }
 
+impl<S: Side> Endpoint for Engine<S> {
+    fn outgoing(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        Ok(Some(self.write_tls()))
+    }
+    fn drain(&mut self) -> Vec<u8> {
+        self.write_tls()
+    }
+    fn incoming(&mut self, wire: &[u8]) -> Result<(), Error> {
+        self.read_tls(wire);
+        self.process_new_packets()
+    }
+    fn complete(&self) -> bool {
+        self.is_handshake_complete()
+    }
+}
+
 impl Endpoint for Connection {
-    const ROUNDS: usize = 64;
-    fn outgoing(&mut self) -> Result<Vec<u8>, Error> {
-        self.drive()?;
-        Ok(self.pop())
+    fn outgoing(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let step = self.drive();
+        obey(self, step)
+    }
+    fn drain(&mut self) -> Vec<u8> {
+        self.pop()
     }
     fn incoming(&mut self, wire: &[u8]) -> Result<(), Error> {
         self.feed(wire).map(drop)
@@ -26,120 +59,228 @@ impl Endpoint for Connection {
     }
 }
 
-macro_rules! endpoints {
-    ($($ty:ty),*) => { $(
-        impl Endpoint for $ty {
-            fn outgoing(&mut self) -> Result<Vec<u8>, Error> { Ok(self.write_tls()) }
-            fn incoming(&mut self, wire: &[u8]) -> Result<(), Error> {
-                self.read_tls(wire);
-                self.process_new_packets()
-            }
-            fn complete(&self) -> bool { self.is_handshake_complete() }
-        }
-    )* };
+/// A connection whose [`drive`](Connection::drive) is called by the test, which can sign before
+/// it, look at the step or wait for a device.
+pub(crate) struct Driven<'a, D> {
+    pub(crate) conn: &'a mut Connection,
+    pub(crate) drive: D,
 }
-endpoints!(
-    ClientConnection,
-    ClientConnection12,
-    ServerConnection<HmacDrbg<Sha256>>,
-    ServerConnection12<HmacDrbg<Sha256>>
-);
 
-pub(super) fn try_drive_pair<C: Endpoint>(
-    client: &mut C,
-    server: &mut impl Endpoint,
-) -> Result<(), Error> {
-    for _ in 0..C::ROUNDS {
-        let c = client.outgoing()?;
-        if !c.is_empty() {
-            server.incoming(&c)?;
-        }
-        let s = server.outgoing()?;
-        if !s.is_empty() {
-            client.incoming(&s)?;
-        }
-        if c.is_empty() && s.is_empty() && client.complete() && server.complete() {
-            return Ok(());
-        }
+impl<D: FnMut(&mut Connection) -> Result<Step, Error>> Endpoint for Driven<'_, D> {
+    fn outgoing(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let step = (self.drive)(self.conn);
+        obey(self.conn, step)
     }
-    panic!("handshake stalled");
-}
-
-pub(super) fn drive_pair(client: &mut impl Endpoint, server: &mut impl Endpoint) {
-    try_drive_pair(client, server).unwrap();
-}
-
-pub(super) fn drive_until_error(client: &mut impl Endpoint, server: &mut impl Endpoint) -> Error {
-    try_drive_pair(client, server).unwrap_err()
-}
-
-/// Require the client specifically to reject the flight.
-pub(super) fn drive_until_client_error(
-    client: &mut impl Endpoint,
-    server: &mut impl Endpoint,
-) -> Error {
-    for _ in 0..16 {
-        let c = client.outgoing().unwrap();
-        if !c.is_empty() {
-            server.incoming(&c).unwrap();
-        }
-        let s = server.outgoing().unwrap();
-        if !s.is_empty()
-            && let Err(e) = client.incoming(&s)
-        {
-            return e;
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
+    fn drain(&mut self) -> Vec<u8> {
+        self.conn.drain()
     }
-    panic!("client accepted the server flight");
+    fn incoming(&mut self, wire: &[u8]) -> Result<(), Error> {
+        self.conn.incoming(wire)
+    }
+    fn complete(&self) -> bool {
+        self.conn.complete()
+    }
 }
 
-/// The outcome of [`run`]: each side's first error, if any.
+/// Does what a step of `drive` asks for and nothing else, as a driver would. One that asks for
+/// the wrong thing would leave a real driver waiting.
+fn obey(conn: &mut Connection, step: Result<Step, Error>) -> Result<Option<Vec<u8>>, Error> {
+    let state = (conn.pending_output() > 0, conn.is_handshake_complete());
+    match step {
+        Ok(Step::WantWrite) => {
+            assert!(state.0, "there is nothing to write");
+            Ok(Some(conn.pop()))
+        }
+        Ok(Step::WantSigner(_)) => Ok(None),
+        Ok(Step::WantRead) => {
+            assert_eq!(state, (false, false), "output waits, or it is complete");
+            Ok(Some(Vec::new()))
+        }
+        Ok(Step::Complete) => {
+            assert_eq!(state, (false, true), "output waits, or it is not complete");
+            Ok(Some(Vec::new()))
+        }
+        // That is no end of the connection, but the test has to sign.
+        Err(Error::ManualSignatureRequired) => panic!("nobody signs for this end"),
+        Err(error) => Err(error),
+    }
+}
+
+/// How an exchange went that came to an end: both ends are quiet, and either both are complete
+/// or one has failed.
+#[derive(Debug)]
 pub(crate) struct Outcome {
+    /// The first error of each end. That it is `Ok` after a failure of the other says only that
+    /// it knows of none.
     pub(crate) client: Result<(), Error>,
     pub(crate) server: Result<(), Error>,
+    /// Which end failed first.
+    pub(crate) first: Option<End>,
+    /// All that this one had to say from then on, before the hook saw it. The alert is the last
+    /// of it, and there can be messages in front.
+    pub(crate) last_words: Vec<u8>,
 }
 
-/// Drives `client` and `server` against each other until both complete or
-/// one fails. Bytes a failing side queued (its fatal alert) are still
-/// delivered to the peer, the way a host that flushes before closing would.
-pub(crate) fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
+impl Outcome {
+    fn of(&mut self, end: End) -> &mut Result<(), Error> {
+        match end {
+            End::Client => &mut self.client,
+            End::Server => &mut self.server,
+        }
+    }
+
+    fn fail(&mut self, end: End, error: Error) {
+        *self.of(end) = Err(error);
+        self.first.get_or_insert(end);
+    }
+
+    /// Neither end has an error, and so both are complete.
+    #[track_caller]
+    pub(crate) fn completed(&self) {
+        assert!(self.first.is_none(), "the handshake failed: {self:?}");
+    }
+
+    /// The error over which `end` refused the handshake: its own, before the other one had any,
+    /// and which that one heard of by `alert` and not by an error of its own.
+    pub(crate) fn refusal_by(&self, end: End, alert: AlertDescription) -> Option<&Error> {
+        let (own, other) = match end {
+            End::Client => (&self.client, &self.server),
+            End::Server => (&self.server, &self.client),
+        };
+        match (own, other) {
+            (Err(error), Err(heard))
+                if self.first == Some(end)
+                    && error.peer_alert().is_none()
+                    && heard.peer_alert() == Some(alert) =>
+            {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`refusal_by`](Self::refusal_by), where anything else is a panic.
+    #[track_caller]
+    pub(crate) fn refused_by(&self, end: End, alert: AlertDescription) -> Error {
+        let refusal = self.refusal_by(end, alert).cloned();
+        refusal.unwrap_or_else(|| panic!("not refused by the {end:?} with {alert:?}: {self:?}"))
+    }
+}
+
+/// An exchange that came to no end, with what is known of it.
+#[derive(Debug)]
+pub(crate) enum Stall {
+    /// Each end waits for the other.
+    Silent(Box<Outcome>),
+    /// They still had something to say or to wait for after all rounds.
+    Endless(Box<Outcome>),
+}
+
+/// Carries flights until there are none, `watch` seeing each before it is delivered. It may
+/// change it, and an empty one is not delivered. An end that has failed only says what it still
+/// had to, the way a host flushes before it closes.
+pub(crate) fn attempt(
+    client: &mut impl Endpoint,
+    server: &mut impl Endpoint,
+    mut watch: impl FnMut(End, &mut Vec<u8>),
+) -> Result<Outcome, Stall> {
     let mut out = Outcome {
         client: Ok(()),
         server: Ok(()),
+        first: None,
+        last_words: Vec::new(),
     };
-    for _ in 0..64 {
-        if out.client.is_ok()
-            && let Err(e) = client.drive()
-        {
-            out.client = Err(e);
+    for _ in 0..ROUNDS {
+        let there = turn(
+            (End::Client, client),
+            (End::Server, server),
+            &mut out,
+            &mut watch,
+        );
+        let back = turn(
+            (End::Server, server),
+            (End::Client, client),
+            &mut out,
+            &mut watch,
+        );
+        if there || back {
+            continue;
         }
-        let c = client.pop();
-        if !c.is_empty()
-            && out.server.is_ok()
-            && let Err(e) = server.feed(&c)
-        {
-            out.server = Err(e);
+        if out.first.is_some() || (client.complete() && server.complete()) {
+            return Ok(out);
         }
-        if out.server.is_ok()
-            && let Err(e) = server.drive()
-        {
-            out.server = Err(e);
-        }
-        let s = server.pop();
-        if !s.is_empty()
-            && out.client.is_ok()
-            && let Err(e) = client.feed(&s)
-        {
-            out.client = Err(e);
-        }
-        let done = client.is_handshake_complete() && server.is_handshake_complete();
-        let failed = out.client.is_err() || out.server.is_err();
-        if (done || failed) && c.is_empty() && s.is_empty() {
-            return out;
-        }
+        return Err(Stall::Silent(Box::new(out)));
     }
-    panic!("handshake stalled");
+    Err(Stall::Endless(Box::new(out)))
+}
+
+/// Whether `from` had something to say or waits for its signer. A flight that the hook empties
+/// was said all the same.
+fn turn(
+    (from, sender): (End, &mut impl Endpoint),
+    (to, receiver): (End, &mut impl Endpoint),
+    out: &mut Outcome,
+    watch: &mut impl FnMut(End, &mut Vec<u8>),
+) -> bool {
+    let said = if out.of(from).is_ok() {
+        sender.outgoing()
+    } else {
+        Ok(Some(sender.drain()))
+    };
+    // The alert goes out in the same turn, or a failure after a wait would pass for silence.
+    let said = said.unwrap_or_else(|error| {
+        out.fail(from, error);
+        Some(sender.drain())
+    });
+    let Some(mut flight) = said else {
+        return true;
+    };
+    if flight.is_empty() {
+        return false;
+    }
+    if out.first == Some(from) {
+        out.last_words.extend_from_slice(&flight);
+    }
+    watch(from, &mut flight);
+    if !flight.is_empty()
+        && out.of(to).is_ok()
+        && let Err(error) = receiver.incoming(&flight)
+    {
+        out.fail(to, error);
+    }
+    true
+}
+
+/// [`run`] with a hook for the flights, as in [`attempt`].
+#[track_caller]
+pub(crate) fn run_watched(
+    client: &mut impl Endpoint,
+    server: &mut impl Endpoint,
+    watch: impl FnMut(End, &mut Vec<u8>),
+) -> Outcome {
+    match attempt(client, server, watch) {
+        Ok(out) => {
+            assert_eq!(
+                out.client.is_ok(),
+                out.server.is_ok(),
+                "one end does not know that the other failed: {out:?}"
+            );
+            out
+        }
+        Err(stall) => panic!("the handshake stalled: {stall:?}"),
+    }
+}
+
+/// Runs a handshake until both ends are complete or both have an error, and anything else is a
+/// panic. So an `Ok` of one end alone says that both are complete. That both have an error does
+/// not say that they have the same one: see [`Outcome::refused_by`].
+#[track_caller]
+pub(crate) fn run(client: &mut impl Endpoint, server: &mut impl Endpoint) -> Outcome {
+    run_watched(client, server, |_, _| {})
+}
+
+/// Runs a handshake that both ends complete.
+#[track_caller]
+pub(crate) fn drive_pair(client: &mut impl Endpoint, server: &mut impl Endpoint) {
+    run(client, server).completed();
 }

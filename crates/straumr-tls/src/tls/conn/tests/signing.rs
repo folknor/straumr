@@ -43,8 +43,7 @@ fn tls12_p384_identities_both_ends() {
     let srng = crate::test_util::drbg(b"p384-both-ends-s", b"nonce");
     let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
-    pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
-    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    drive_pair(&mut client, &mut server);
     // Every suite offered: the first of the default order, an ECDSA one.
     let suite = client.negotiated_cipher_suite().unwrap();
     assert_eq!(
@@ -75,13 +74,15 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
     ));
     const VERIFY: Message = Message::CertificateVerify;
     let unoffered = Error::from(ProtocolFault::UnofferedScheme(VERIFY));
-    let cases: [(u16, bool, Error); 4] = [
-        (0x0905, false, unoffered.clone()),
-        (0x0807, false, unoffered),
-        (0x0804, false, ProtocolFault::SchemeKey(VERIFY).into()),
-        (0x0503, true, wrong),
+    let misfit = ProtocolFault::SchemeKey(VERIFY).into();
+    use AlertDescription::{DecryptError, IllegalParameter};
+    let cases: [(u16, bool, Error, AlertDescription); 4] = [
+        (0x0905, false, unoffered.clone(), IllegalParameter),
+        (0x0807, false, unoffered, IllegalParameter),
+        (0x0804, false, misfit, IllegalParameter),
+        (0x0503, true, wrong, DecryptError),
     ];
-    for (scheme, tamper, expected) in cases {
+    for (scheme, tamper, expected, alert) in cases {
         let (server_config, server_cert_der) = ecdsa_server12();
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
@@ -112,16 +113,14 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let mut patched = false;
-        let r = pump12_with(&mut client, &mut server, |from_server, flight| {
-            if !from_server && !patched {
+        let out = pair::run_watched(&mut client, &mut server, |from, flight| {
+            if from == End::Client && !patched {
                 patched = patch_signature(flight, 15, scheme, tamper);
             }
         });
         assert!(patched);
-        match r {
-            Err((false, e)) => assert_eq!(e, expected, "scheme {scheme:#06x}"),
-            other => panic!("scheme {scheme:#06x}: {other:?}"),
-        }
+        let error = out.refused_by(End::Server, alert);
+        assert_eq!(error, expected, "scheme {scheme:#06x}");
         assert!(!server.is_handshake_complete());
         assert_eq!(server.peer_signature_scheme(), None);
     }
@@ -157,11 +156,10 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
         let srng = crate::test_util::drbg(b"pkcs1-fallback-s", b"nonce");
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
-        let r = pump12_with(&mut client, &mut server, |_, _| {});
+        let out = pair::run(&mut client, &mut server);
         match expected {
             Some(scheme) => {
-                r.unwrap();
-                assert!(!client.is_handshaking() && !server.is_handshaking());
+                out.completed();
                 assert_eq!(
                     client.peer_signature_scheme(),
                     Some(SignatureScheme::numbered(scheme))
@@ -174,7 +172,8 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
             }
             None => {
                 let expected = Error::NothingInCommon(crate::tls::Negotiated::SignatureScheme);
-                assert_eq!(r.unwrap_err(), (false, expected));
+                let alert = AlertDescription::HandshakeFailure;
+                assert_eq!(out.refused_by(End::Server, alert), expected);
             }
         }
     }
@@ -212,8 +211,8 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
     let invalid = Error::PeerSignatureInvalid(X509Error::Ec(straumr_crypto::ec::Error::Der(
         straumr_crypto::der::Error::Truncated,
     )));
-    for by_server in [true, false] {
-        let from = if by_server {
+    for by in [End::Server, End::Client] {
+        let from = if by == End::Server {
             Message::ServerKeyExchange
         } else {
             Message::CertificateVerify
@@ -250,20 +249,20 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
             let mut client = ClientConnection12::new(client_config, loopback(), &mut crng).unwrap();
             let mut server = ServerConnection12::new(server_config, srng);
             let mut replaced = false;
-            let result = pump12_with(&mut client, &mut server, |from_server, flight| {
-                if from_server == by_server && !replaced {
-                    let message = if by_server { 12 } else { 15 };
+            let out = pair::run_watched(&mut client, &mut server, |from, flight| {
+                if from == by && !replaced {
+                    let message = if by == End::Server { 12 } else { 15 };
                     replaced = replace_signature(flight, message, vector);
                 }
             });
             assert!(replaced);
-            assert_eq!(result, Err((by_server, expected.clone())), "{vector:?}");
-            let sent = if by_server {
-                client.write_tls()
-            } else {
-                server.write_tls()
+            let judge = match by {
+                End::Server => End::Client,
+                End::Client => End::Server,
             };
-            assert_eq!(sent, [21, 3, 3, 0, 2, 2, *alert]);
+            let error = out.refused_by(judge, AlertDescription::from_u8(*alert));
+            assert_eq!(error, *expected, "{vector:?}");
+            assert_eq!(out.last_words, [21, 3, 3, 0, 2, 2, *alert]);
         }
     }
 }

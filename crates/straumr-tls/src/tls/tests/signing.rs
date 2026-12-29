@@ -16,7 +16,8 @@ fn tls12_group_policy_covers_exchange_and_signing_curve() {
     // The first leaves out the curve of the certificate, the second that of the server.
     for (offer, accept) in [(&[X25519][..], X25519), (&[X25519, Secp256r1], Secp384r1)] {
         assert_eq!(
-            drive_until_error(&mut offering(offer), &mut accepting(accept)),
+            pair::run(&mut offering(offer), &mut accepting(accept))
+                .refused_by(End::Server, AlertDescription::HandshakeFailure),
             Error::NothingInCommon(Negotiated::Group)
         );
     }
@@ -102,33 +103,19 @@ fn server_external_signing_round_trips() {
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut signed = false;
-    for _ in 0..32 {
-        loop {
-            let out = client.pop();
-            if out.is_empty() {
-                break;
-            }
-            server.feed(&out).unwrap();
-        }
-        // Fulfil a pending external signature: sign exactly as the in-process
-        // ECDSA path would (P-256 → ECDSA-SHA256, DER-encoded).
+    // Fulfil a pending external signature: sign exactly as the in-process
+    // ECDSA path would (P-256 → ECDSA-SHA256, DER-encoded).
+    let drive = |server: &mut Connection| {
         if let Some(req) = server.signature_request() {
             assert_eq!(req.scheme, ECDSA_SECP256R1_SHA256);
             let sig = key.sign::<Sha256>(&req.message).unwrap().to_der();
             server.provide_signature(sig).unwrap();
             signed = true;
         }
-        loop {
-            let out = server.pop();
-            if out.is_empty() {
-                break;
-            }
-            client.feed(&out).unwrap();
-        }
-        if client.is_handshake_complete() && server.is_handshake_complete() {
-            break;
-        }
-    }
+        server.drive()
+    };
+    let conn = &mut server;
+    drive_pair(&mut client, &mut Driven { conn, drive });
     assert!(
         signed,
         "the server must have requested an external signature"
@@ -219,34 +206,14 @@ fn drive_with_local_signer_completes_without_signer_step() {
     let mut server = Connection::server(&server_cfg);
     let mut client = Connection::client(&client_cfg).unwrap();
 
-    // Drive the server via drive(); the client via the plain loop.
     let mut saw_signer_step = false;
-    for _ in 0..32 {
-        loop {
-            let out = client.pop();
-            if out.is_empty() {
-                break;
-            }
-            server.feed(&out).unwrap();
-        }
-        // Pump the server with drive() until it needs peer bytes / is done.
-        loop {
-            match server.drive().unwrap() {
-                Step::WantWrite => {
-                    let out = server.pop();
-                    if out.is_empty() {
-                        break;
-                    }
-                    client.feed(&out).unwrap();
-                }
-                Step::WantSigner(_) => saw_signer_step = true,
-                Step::WantRead | Step::Complete => break,
-            }
-        }
-        if client.is_handshake_complete() && server.is_handshake_complete() {
-            break;
-        }
-    }
+    let drive = |server: &mut Connection| {
+        let step = server.drive();
+        saw_signer_step |= matches!(step, Ok(Step::WantSigner(_)));
+        step
+    };
+    let conn = &mut server;
+    drive_pair(&mut client, &mut Driven { conn, drive });
     assert!(
         !saw_signer_step,
         "an in-process LocalSigner must never yield WantSigner"
@@ -394,42 +361,22 @@ fn drive_with_device_signer_round_trips() {
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut waited = false;
-    for _ in 0..32 {
-        loop {
-            let out = client.pop();
-            if out.is_empty() {
-                break;
-            }
-            server.feed(&out).unwrap();
+    let drive = |server: &mut Connection| {
+        let step = server.drive();
+        if let Ok(Step::WantSigner(Some(r))) = &step {
+            // Exercise the async-facing seam too: the std fd
+            // traits must yield the same valid descriptor an
+            // `AsyncFd`/`SourceFd` would register.
+            assert!(r.as_raw_fd() >= 0);
+            assert_eq!(r.as_fd().as_raw_fd(), r.as_raw_fd());
+            // Then the sync path: block until readable.
+            r.wait().unwrap();
+            waited = true;
         }
-        loop {
-            match server.drive().unwrap() {
-                Step::WantWrite => {
-                    let out = server.pop();
-                    if out.is_empty() {
-                        break;
-                    }
-                    client.feed(&out).unwrap();
-                }
-                Step::WantSigner(r) => {
-                    if let Some(r) = r {
-                        // Exercise the async-facing seam too: the std fd
-                        // traits must yield the same valid descriptor an
-                        // `AsyncFd`/`SourceFd` would register.
-                        assert!(r.as_raw_fd() >= 0);
-                        assert_eq!(r.as_fd().as_raw_fd(), r.as_raw_fd());
-                        // Then the sync path: block until readable.
-                        r.wait().unwrap();
-                        waited = true;
-                    }
-                }
-                Step::WantRead | Step::Complete => break,
-            }
-        }
-        if client.is_handshake_complete() && server.is_handshake_complete() {
-            break;
-        }
-    }
+        step
+    };
+    let conn = &mut server;
+    drive_pair(&mut client, &mut Driven { conn, drive });
     assert!(waited, "the device SignOp must have suspended on its fd");
     assert!(
         client.is_handshake_complete() && server.is_handshake_complete(),

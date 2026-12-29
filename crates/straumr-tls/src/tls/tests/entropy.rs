@@ -200,32 +200,12 @@ fn server_drives_handshake_from_injected_entropy_source() {
     let mut client = Connection::client(&client_cfg).unwrap();
 
     let mut sent = alloc::vec::Vec::new();
-    // Pump client <-> server until both sides finish (TLS 1.3 is 1-RTT, so
-    // a handful of iterations is plenty).
-    for _ in 0..16 {
-        loop {
-            let out = client.pop();
-            if out.is_empty() {
-                break;
-            }
-            server.feed(&out).unwrap();
+    pair::run_watched(&mut client, &mut server, |from, flight| {
+        if from == End::Server {
+            sent.extend_from_slice(flight);
         }
-        loop {
-            let out = server.pop();
-            if out.is_empty() {
-                break;
-            }
-            sent.extend_from_slice(&out);
-            client.feed(&out).unwrap();
-        }
-        if client.is_handshake_complete() && server.is_handshake_complete() {
-            break;
-        }
-    }
-    assert!(
-        client.is_handshake_complete() && server.is_handshake_complete(),
-        "TLS 1.3 handshake must complete using the injected EntropySource"
-    );
+    })
+    .completed();
     // A HelloRetryRequest has a fixed value in the place of the random.
     assert!(!server.hello_retry_request_used());
     // After the record header, the handshake header and the legacy version.

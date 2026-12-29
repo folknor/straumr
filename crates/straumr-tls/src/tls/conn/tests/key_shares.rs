@@ -2,7 +2,7 @@
 use super::*;
 use crate::tls::crypto::kex::forged;
 use crate::tls::pair::Endpoint;
-use alloc::boxed::Box;
+use alloc::{boxed::Box, rc::Rc};
 
 /// The part of a share that is a point or an X25519 key. The rest is of ML-KEM.
 fn classical(group: NamedGroup, share: &mut [u8]) -> &mut [u8] {
@@ -76,46 +76,83 @@ fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, KeyShar
     all
 }
 
+/// An end whose shares are changed as it sends them.
+struct Forging<E> {
+    end: E,
+    forge: Rc<Forge>,
+    sent: usize,
+}
+
+impl<E> Forging<E> {
+    /// The first share of a TLS 1.3 client is sent as the client is made.
+    fn new(forge: Forge, end: impl FnOnce() -> E) -> Self {
+        let forge = Rc::new(forge);
+        let (end, sent) = forging(&forge, end);
+        Self { end, forge, sent }
+    }
+
+    fn step<T>(&mut self, step: impl FnOnce(&mut E) -> T) -> T {
+        let (done, sent) = forging(&self.forge, || step(&mut self.end));
+        self.sent += sent;
+        done
+    }
+}
+
+fn forging<T>(forge: &Rc<Forge>, step: impl FnOnce() -> T) -> (T, usize) {
+    let forge = Rc::clone(forge);
+    forged::sending(move |share| forge(share), step)
+}
+
+impl<E: Endpoint> Endpoint for Forging<E> {
+    fn outgoing(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        self.step(E::outgoing)
+    }
+    fn drain(&mut self) -> Vec<u8> {
+        self.step(E::drain)
+    }
+    fn incoming(&mut self, wire: &[u8]) -> Result<(), Error> {
+        self.step(|end| end.incoming(wire))
+    }
+    fn complete(&self) -> bool {
+        self.end.complete()
+    }
+}
+
 /// Has one side send a bad share, and says how the other ends it: with which error
-/// and alert.
-fn meet<C: Endpoint>(
+/// and what it sends.
+fn meet<C: Endpoint, S: Endpoint>(
     client: impl FnOnce() -> C,
-    mut server: impl Endpoint,
+    mut server: S,
     from_client: bool,
     forge: Forge,
 ) -> (Error, Vec<u8>) {
-    let forge = alloc::rc::Rc::new(forge);
-    let mut sent = 0;
-    // Runs a step of one side, with its shares changed if it is the bad one.
-    macro_rules! step {
-        ($is_client:expr, $step:expr) => {
-            if $is_client == from_client {
-                let forge = alloc::rc::Rc::clone(&forge);
-                let (done, count) = forged::sending(move |share| forge(share), || $step);
-                sent += count;
-                done
-            } else {
-                $step
-            }
-        };
-    }
-    let mut client = step!(true, client());
-    for _ in 0..8 {
-        let flight = client.outgoing().unwrap();
-        if let Err(error) = step!(false, server.incoming(&flight)) {
-            assert!(from_client, "the bad peer gave up: {error:?}");
-            assert_eq!(sent, 1);
-            return (error, server.outgoing().unwrap());
-        }
-        let flight = server.outgoing().unwrap();
-        if let Err(error) = step!(true, client.incoming(&flight)) {
-            assert!(!from_client, "the bad peer gave up: {error:?}");
-            assert_eq!(sent, 1);
-            return (error, client.outgoing().unwrap());
-        }
-        assert!(!client.complete() && !server.complete());
-    }
-    panic!("nobody objected");
+    let alert = AlertDescription::IllegalParameter;
+    let (error, out, sent, complete) = if from_client {
+        let mut client = Forging::new(forge, client);
+        let out = pair::run(&mut client, &mut server);
+        let complete = client.complete() || server.complete();
+        (
+            out.refused_by(End::Server, alert),
+            out,
+            client.sent,
+            complete,
+        )
+    } else {
+        let mut client = client();
+        let mut server = Forging::new(forge, || server);
+        let out = pair::run(&mut client, &mut server);
+        let complete = client.complete() || server.complete();
+        (
+            out.refused_by(End::Client, alert),
+            out,
+            server.sent,
+            complete,
+        )
+    };
+    assert_eq!(sent, 1);
+    // An end that was complete stays so, also behind a failure.
+    assert!(!complete);
+    (error, out.last_words)
 }
 
 /// `illegal_parameter`: the length and the form are wrong for the group that is named

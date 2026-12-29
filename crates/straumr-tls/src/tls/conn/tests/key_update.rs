@@ -20,8 +20,6 @@ fn key_update_client_initiated_round_trip() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
-    assert!(!server.is_handshaking());
 
     // App data under the original keys.
     client.send_application_data(b"before").unwrap();
@@ -151,7 +149,6 @@ fn rejects_illegal_key_update_byte() {
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
 
     // Hand-craft a KeyUpdate with body byte 0x02 (illegal).
     // Wire: type ‖ u24 length ‖ body.
@@ -464,7 +461,6 @@ fn connected_pair(label: &[u8]) -> (ClientConnection, ServerConnection<HmacDrbg<
     let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     (client, server)
 }
 

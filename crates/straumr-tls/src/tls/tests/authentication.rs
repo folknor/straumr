@@ -93,41 +93,23 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         .unwrap();
         let mut server = Connection::server(&server_cfg);
         let mut client = Connection::client(&client_cfg).unwrap();
-        // The server side goes through `drive()`, which brokers the
-        // signer; the client through the plain loop.
         let mut observed_signature = false;
-        for _ in 0..32 {
-            loop {
-                let out = client.pop();
-                if out.is_empty() {
-                    break;
-                }
-                server.feed(&out).unwrap();
+        let drive = |server: &mut Connection| {
+            let signing = server.signature_request().is_some();
+            let before = entropy.0.load(Ordering::Relaxed);
+            let step = server.drive();
+            if signing {
+                observed_signature = true;
+                assert!(entropy.0.load(Ordering::Relaxed) > before);
             }
-            loop {
-                let signing = server.signature_request().is_some();
-                let before = entropy.0.load(Ordering::Relaxed);
-                let step = server.drive().unwrap();
-                if signing {
-                    observed_signature = true;
-                    assert!(entropy.0.load(Ordering::Relaxed) > before);
-                }
-                match step {
-                    Step::WantWrite => {
-                        let out = server.pop();
-                        if out.is_empty() {
-                            break;
-                        }
-                        client.feed(&out).unwrap();
-                    }
-                    Step::WantSigner(_) => panic!("LocalSigner never yields WantSigner"),
-                    Step::WantRead | Step::Complete => break,
-                }
-            }
-            if client.is_handshake_complete() && server.is_handshake_complete() {
-                break;
-            }
-        }
+            assert!(
+                !matches!(step, Ok(Step::WantSigner(_))),
+                "LocalSigner never yields WantSigner"
+            );
+            step
+        };
+        let conn = &mut server;
+        drive_pair(&mut client, &mut Driven { conn, drive });
         assert!(observed_signature);
         assert_eq!(
             client.peer_signature_scheme(),
@@ -180,7 +162,9 @@ fn platform_verifier_requires_a_name() {
                 } else {
                     by_alert(AlertDescription::BadCertificate)
                 };
-                assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
+                let error = pair::run(&mut client, &mut peer)
+                    .refused_by(End::Client, AlertDescription::BadCertificate);
+                assert_eq!(error, expected);
             }
         }
         // Another setting that decides trust is refused, whether it came before the verifier
@@ -235,7 +219,7 @@ fn platform_verifier_hostname_exemption() {
             let config = builder.build().unwrap();
             let mut client = Connection::client(&config).unwrap();
             let mut peer = Connection::server(&server);
-            let result = try_drive_pair(&mut client, &mut peer).err();
+            let result = pair::run(&mut client, &mut peer).client.err();
             (
                 result,
                 peer.peer_server_name().map(alloc::string::String::from),

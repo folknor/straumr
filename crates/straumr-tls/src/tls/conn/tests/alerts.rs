@@ -20,7 +20,6 @@ fn close_notify_sets_received_flag() {
     );
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 
     // An EOF here would be a truncation: no close_notify seen yet.
     assert!(!client.received_close_notify());
@@ -62,7 +61,6 @@ fn close_notify_sets_received_flag_12() {
     );
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 
     assert!(!client.received_close_notify());
     assert!(!server.received_close_notify());
@@ -103,7 +101,6 @@ fn tls12_send_after_own_close_notify_is_refused() {
     );
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
 
     client.send_close_notify().unwrap();
     assert!(matches!(
@@ -410,8 +407,8 @@ fn tls12_server_closes_on_fatal_alert() {
     )
     .unwrap();
     server.read_tls(&client.write_tls());
-    assert!(server.process_new_packets().is_err());
-    assert!(server.write_tls().is_empty() || !server.is_handshaking());
+    assert_eq!(server.process_new_packets(), Err(Error::InappropriateState));
+    assert!(server.write_tls().is_empty());
 }
 
 /// RFC 5246 §7.2.1: whoever has said goodbye during the handshake answers no message of it

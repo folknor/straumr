@@ -32,7 +32,6 @@ fn alpn_negotiates_h2() {
     let mut server = ServerConnection::awaiting(server_config.into(), protocols, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     assert_eq!(client.alpn_protocol(), Some(&b"h2"[..]));
     assert_eq!(server.alpn_protocol(), Some(&b"h2"[..]));
 }
@@ -56,26 +55,11 @@ fn alpn_no_overlap_rejected() {
     let protocols = AlpnList::of(&[b"h3"]);
     let mut server = ServerConnection::awaiting(server_config.into(), protocols, srng);
 
-    for _ in 0..16 {
-        let c = client.write_tls();
-        if !c.is_empty() {
-            server.read_tls(&c);
-            let r = server.process_new_packets();
-            if let Err(e) = r {
-                assert!(matches!(e, crate::tls::Error::NoApplicationProtocol));
-                return;
-            }
-        }
-        let s = server.write_tls();
-        if !s.is_empty() {
-            client.read_tls(&s);
-            client.process_new_packets().unwrap();
-        }
-        if c.is_empty() && s.is_empty() {
-            break;
-        }
-    }
-    panic!("server should have rejected with NoApplicationProtocol");
+    assert_eq!(
+        pair::run(&mut client, &mut server)
+            .refused_by(End::Server, AlertDescription::NoApplicationProtocol),
+        Error::NoApplicationProtocol
+    );
 }
 
 /// Duplicate extensions in a ServerHello are rejected per RFC 8446 §4.2.
@@ -486,7 +470,6 @@ fn tls12_cipher_suite_restriction_is_honoured() {
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking());
     assert_eq!(client.negotiated_cipher_suite(), Some(only));
 }
 

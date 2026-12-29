@@ -160,8 +160,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     .unwrap();
     client1.read_tls(&rec);
     client1.process_new_packets().unwrap();
-    pump12_with(&mut client1, &mut server1, |_, _| {}).unwrap();
-    assert!(client1.is_handshake_complete() && server1.is_handshake_complete());
+    drive_pair(&mut client1, &mut server1);
 
     // ---- Phase 2: post-Connected encrypted HR ----
     let (server_config2, server_cert_der2) = rsa_server12();
@@ -178,7 +177,6 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     );
     let mut server2 = ServerConnection12::new(server_config2, srng);
     drive_pair(&mut client2, &mut server2);
-    assert!(!client2.is_handshaking() && !server2.is_handshaking());
     // Have the server emit an AEAD-encrypted HelloRequest under its
     // outbound crypter. The client ignores it (RFC 5246 §7.4.1.1 "MAY
     // ignore") and answers with a warning `no_renegotiation` alert
@@ -190,7 +188,6 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     let s = server2.write_tls();
     client2.read_tls(&s);
     client2.process_new_packets().unwrap();
-    assert!(!client2.is_handshaking(), "the connection stays open");
     assert!(!client2.received_close_notify());
 
     // Exactly one alert record went out: content type `alert`, carrying
@@ -334,7 +331,6 @@ fn tls12_legacy_fallback_when_server_omits_ems() {
     server.force_no_ems_for_test();
 
     drive_pair(&mut client, &mut server);
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     assert!(!client.extended_master_secret().unwrap());
     assert!(!server.extended_master_secret().unwrap());
     // Both peers used the same legacy PRF inputs.
@@ -366,7 +362,6 @@ fn tls12_no_ems_carries_data_and_exports_nothing() {
     server.force_no_ems_for_test();
     drive_pair(&mut client, &mut server);
     assert!(!client.extended_master_secret().unwrap() && !server.extended_master_secret().unwrap());
-    assert!(!client.is_handshaking() && !server.is_handshaking());
     let mut out = [0; 32];
     assert!(client.tls_exporter(b"test", b"", &mut out).is_err());
     assert!(server.tls_exporter(b"test", b"", &mut out).is_err());
