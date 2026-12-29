@@ -29,12 +29,6 @@ place is said in the hygiene accounts.
 
 # Transfers
 
-## SFT-017 - What a refusal names depends on the way through the client
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-Refusals now preserve operands and partial reads include the delivered count. Changed, SizeMismatch, listing budget and unsafe-name errors still omit the remote subject.
-
 ## SFT-029 - The driver of a connection and the operations on it are one module
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

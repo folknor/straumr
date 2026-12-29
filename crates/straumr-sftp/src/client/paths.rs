@@ -199,31 +199,39 @@ impl<T: Transport> Client<T> {
             };
             seen = seen.saturating_add(names.len());
             if seen > self.options.max_entries.saturating_add(2) {
-                return Err(self.too_many_entries());
+                return Err(self.too_many_entries(path));
             }
             for name in names {
                 if name.filename == b"." || name.filename == b".." {
                     continue;
                 }
                 let entry = DirEntry {
-                    name: RemoteName::from_server(name.filename)?,
+                    name: RemoteName::from_server(path, name.filename)?,
                     attrs: name.attrs,
                 };
-                remaining = remaining
-                    .checked_sub(entry.retained_bytes())
-                    .ok_or(Error::LimitExceeded(Limit::ListingBytes { limit }))?;
+                remaining =
+                    remaining
+                        .checked_sub(entry.retained_bytes())
+                        .ok_or(Error::LimitExceeded(Limit::ListingBytes {
+                            path: path.clone(),
+                            limit,
+                        }))?;
                 if entries.len() >= self.options.max_entries {
-                    return Err(self.too_many_entries());
+                    return Err(self.too_many_entries(path));
                 }
                 crate::transport::reserve(&mut entries, 1)
-                    .map_err(|_| Error::LimitExceeded(Limit::Collection))?;
+                    .map_err(|_| Error::LimitExceeded(Limit::Collection(path.clone())))?;
                 entries.push(entry);
             }
         }
     }
 
-    fn too_many_entries(&self) -> Fault {
+    fn too_many_entries(&self, path: &RemotePath) -> Fault {
         let limit = self.options.max_entries;
-        Error::LimitExceeded(Limit::MaxEntries { limit }).into()
+        Error::LimitExceeded(Limit::MaxEntries {
+            path: path.clone(),
+            limit,
+        })
+        .into()
     }
 }

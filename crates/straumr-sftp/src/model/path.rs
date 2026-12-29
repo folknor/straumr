@@ -203,9 +203,13 @@ impl RemoteName {
         Ok(Self(name.to_vec()))
     }
 
-    pub(crate) fn from_server(name: Vec<u8>) -> Result<Self> {
+    pub(crate) fn from_server(path: &RemotePath, name: Vec<u8>) -> Result<Self> {
         if let Err(reason) = Self::validate(&name) {
-            return Err(Error::UnsafeName(ForeignText::new(name), reason));
+            return Err(Error::UnsafeName(
+                path.clone(),
+                ForeignText::new(name),
+                reason,
+            ));
         }
         Ok(Self(name))
     }

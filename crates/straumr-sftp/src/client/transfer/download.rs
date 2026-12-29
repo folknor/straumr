@@ -112,7 +112,7 @@ impl<T: Transport> Client<T> {
             return Err(Error::LimitExceeded(Limit::MaxSize { limit }).into());
         }
         if end.is_some_and(|end| checkpoint.offset > end) {
-            return Err(Error::Changed(Change::ShorterThanCheckpoint).into());
+            return Err(Error::Changed(path.clone(), Change::ShorterThanCheckpoint).into());
         }
 
         let mut reads = Reads {
@@ -147,7 +147,7 @@ impl<T: Transport> Client<T> {
                 (_, Ok(Some(data))) => data,
                 (_, Ok(None)) => {
                     if end.is_some() && options.changes == crate::ChangePolicy::Verify {
-                        return Err(Error::Changed(Change::EarlyEof).into());
+                        return Err(Error::Changed(path.clone(), Change::EarlyEof).into());
                     }
                     break;
                 }
@@ -207,7 +207,7 @@ impl<T: Transport> Client<T> {
         };
         let now = Snapshot::reported(&attrs);
         if known.differs(now) {
-            return Err(Error::Changed(change).into());
+            return Err(Error::Changed(path.clone(), change).into());
         }
         // It can say one thing for the first time and leave out another.
         checkpoint.snapshot.learn(now);

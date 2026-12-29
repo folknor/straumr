@@ -247,7 +247,7 @@ impl fmt::Display for Change {
 }
 
 /// A transfer, session or encoding bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
     /// File size allowed by the caller.
@@ -257,16 +257,20 @@ pub enum Limit {
     },
     /// Directory entry count allowed by the caller.
     MaxEntries {
+        /// The directory being listed.
+        path: RemotePath,
         /// Maximum entries, excluding dot entries.
         limit: usize,
     },
     /// Byte budget for directory listings.
     ListingBytes {
+        /// The directory being listed.
+        path: RemotePath,
         /// Maximum accounted bytes.
         limit: usize,
     },
     /// The listing cannot fit in local memory.
-    Collection,
+    Collection(RemotePath),
     /// Decoded replies waiting for collection.
     ReplyBytes,
     /// Open handles, including those waiting for cleanup.
@@ -287,13 +291,13 @@ impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MaxSize { limit } => write!(f, "the file exceeds {limit} bytes"),
-            Self::MaxEntries { limit } => {
-                write!(f, "too many entries in a directory (limit {limit})")
+            Self::MaxEntries { path, limit } => {
+                write!(f, "too many entries in {path} (limit {limit})")
             }
-            Self::ListingBytes { limit } => {
-                write!(f, "directory listing exceeds {limit} bytes")
+            Self::ListingBytes { path, limit } => {
+                write!(f, "listing of {path} exceeds {limit} bytes")
             }
-            Self::Collection => f.write_str("cannot allocate the directory listing"),
+            Self::Collection(path) => write!(f, "cannot allocate the listing of {path}"),
             Self::ReplyBytes => f.write_str("decoded replies exceed the session byte budget"),
             Self::OpenFiles => f.write_str("too many open files"),
             Self::DirectoryDepth => f.write_str("too many directory ancestors or path bytes"),
@@ -976,7 +980,7 @@ pub enum Error {
         session: Option<u64>,
     },
     /// A directory listing contained an unsafe name.
-    UnsafeName(ForeignText, PathFault),
+    UnsafeName(RemotePath, ForeignText, PathFault),
     /// The server refused a request.
     Status {
         /// The server's outcome code.
@@ -1042,12 +1046,14 @@ pub enum Error {
     LimitExceeded(Limit),
     /// The remote file is not the one the transfer began with. Bytes already
     /// delivered must be discarded. Resumable transfers reset the checkpoint.
-    Changed(Change),
+    Changed(RemotePath, Change),
     /// After an upload the remote file does not have the expected size.
     /// Resumable uploads reset the checkpoint: see
     /// [`UploadCheckpoint`](crate::UploadCheckpoint) for what that means for an
     /// exclusive one.
     SizeMismatch {
+        /// Remote file checked after writing.
+        path: RemotePath,
         /// Bytes sent.
         expected: u64,
         /// Size the server reports.
@@ -1142,7 +1148,7 @@ impl Error {
     /// itself when it returns this error. An exclusive upload then no longer
     /// counts the file as its own: see [`UploadCheckpoint`](crate::UploadCheckpoint).
     pub fn invalidates_checkpoint(&self) -> bool {
-        matches!(self, Self::Changed(_) | Self::SizeMismatch { .. })
+        matches!(self, Self::Changed(..) | Self::SizeMismatch { .. })
     }
 
     pub(crate) fn target_error(source: io::Error, path: &std::path::Path) -> Self {
@@ -1333,8 +1339,8 @@ impl fmt::Display for Error {
             }
             Error::Closed(failure) => write!(f, "the SFTP connection closed: {failure}"),
             Error::Disconnected => f.write_str("the SFTP session has already ended"),
-            Error::UnsafeName(name, _) => {
-                write!(f, "a directory listing holds the unsafe name \"{name}\"")
+            Error::UnsafeName(path, name, _) => {
+                write!(f, "the listing of {path} holds the unsafe name \"{name}\"")
             }
             Error::Protocol { violation, .. } => write!(f, "SFTP protocol error: {violation}"),
             Error::Status {
@@ -1404,9 +1410,13 @@ impl fmt::Display for Error {
                 write!(f, "the server does not support {what}")
             }
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
-            Error::Changed(text) => write!(f, "the remote file changed: {text}"),
-            Error::SizeMismatch { expected, actual } => {
-                write!(f, "sent {expected} bytes but the remote file has {actual}")
+            Error::Changed(path, text) => write!(f, "the remote file {path} changed: {text}"),
+            Error::SizeMismatch {
+                path,
+                expected,
+                actual,
+            } => {
+                write!(f, "sent {expected} bytes but {path} has {actual}")
             }
             Error::Local { operation, .. } => write!(f, "{operation} failed"),
             Error::LocalFile {
@@ -1476,7 +1486,7 @@ impl From<Error> for io::Error {
             Error::Disconnected => io::ErrorKind::NotConnected,
             Error::Protocol { .. }
             | Error::UnsafeName(..)
-            | Error::Changed(_)
+            | Error::Changed(..)
             | Error::SizeMismatch { .. } => io::ErrorKind::InvalidData,
             Error::Status { code, .. } => code.io_kind(),
             Error::NotADirectory { .. } => io::ErrorKind::NotADirectory,

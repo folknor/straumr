@@ -415,6 +415,6 @@ fn a_checkpoint_learns_from_an_incomplete_answer() {
         let result = sftp
             .download_with(remote("/a"), &mut got, &options, &mut checkpoint)
             .await;
-        assert!(matches!(result, Err(Error::Changed(_))), "{result:?}");
+        assert!(matches!(result, Err(Error::Changed(_, _))), "{result:?}");
     });
 }

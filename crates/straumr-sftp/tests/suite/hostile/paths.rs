@@ -37,7 +37,7 @@ fn listing_budget_includes_the_filename() {
     });
     assert!(matches!(
         sftp.read_dir(common::remote("/")),
-        Err(Error::LimitExceeded(Limit::ListingBytes { limit: n })) if n == limit
+        Err(Error::LimitExceeded(Limit::ListingBytes { limit: n, path })) if n == limit && path.as_bytes() == b"/"
     ));
     assert!(sftp.is_usable());
 }
@@ -61,7 +61,7 @@ fn an_endless_listing_is_cut_off() {
         assert!(
             matches!(
                 error,
-                Error::LimitExceeded(Limit::MaxEntries { limit: 1000 })
+                Error::LimitExceeded(Limit::MaxEntries { limit: 1000, .. })
             ),
             "{error}"
         );

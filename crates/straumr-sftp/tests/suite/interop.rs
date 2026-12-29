@@ -533,7 +533,7 @@ fn a_download_does_not_resume_onto_another_version() {
     assert!(
         matches!(
             error,
-            Error::Changed(straumr_sftp::Change::CheckpointMismatch)
+            Error::Changed(_, straumr_sftp::Change::CheckpointMismatch)
         ),
         "{error}"
     );

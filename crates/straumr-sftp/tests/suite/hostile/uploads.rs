@@ -82,7 +82,7 @@ fn an_upload_resumes_only_onto_a_long_enough_file() {
         .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
         .unwrap_err();
     assert!(
-        matches!(error, Error::Changed(Change::ShorterThanCheckpoint)),
+        matches!(error, Error::Changed(_, Change::ShorterThanCheckpoint)),
         "{error}"
     );
     assert_eq!(checkpoint, UploadCheckpoint::default());
@@ -116,6 +116,7 @@ fn a_failed_close_or_wrong_size_fails_the_upload() {
             Error::SizeMismatch {
                 expected: 5,
                 actual: 4,
+                ..
             } => assert_eq!(size, 4),
             error => assert_eq!((error.status(), size), (Some(StatusCode::Failure), 5)),
         }
@@ -225,7 +226,7 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
         .upload_with(common::remote("/a"), data, &options, &mut longer)
         .unwrap_err();
     assert!(
-        matches!(error, Error::Changed(Change::ShorterThanCheckpoint)),
+        matches!(error, Error::Changed(_, Change::ShorterThanCheckpoint)),
         "{error}"
     );
     assert_eq!(longer, UploadCheckpoint::default());

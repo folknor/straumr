@@ -151,7 +151,10 @@ fn a_file_that_shrinks_or_changes_is_reported() {
     let error = sftp
         .download_with(common::remote("/a"), io::sink(), &options, &mut checkpoint)
         .unwrap_err();
-    assert!(matches!(error, Error::Changed(Change::EarlyEof)), "{error}");
+    assert!(
+        matches!(error, Error::Changed(_, Change::EarlyEof)),
+        "{error}"
+    );
     assert_eq!(checkpoint, DownloadCheckpoint::default());
 
     // Gets a new modification time during the transfer.
@@ -168,7 +171,7 @@ fn a_file_that_shrinks_or_changes_is_reported() {
     };
     assert!(matches!(
         changing().download(common::remote("/a"), io::sink()),
-        Err(Error::Changed(Change::DuringTransfer))
+        Err(Error::Changed(_, Change::DuringTransfer))
     ));
     let options = DownloadOptions {
         changes: straumr_sftp::ChangePolicy::Allow,
@@ -251,7 +254,7 @@ fn an_empty_file_that_grows_does_not_empty_the_local_one() {
             &mut DownloadCheckpoint::default(),
         )
         .unwrap_err();
-    assert!(matches!(error, Error::Changed(_)), "{error}");
+    assert!(matches!(error, Error::Changed(_, _)), "{error}");
     assert_eq!(std::fs::read(&local).unwrap(), b"precious");
 }
 

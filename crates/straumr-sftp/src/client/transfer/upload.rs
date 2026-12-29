@@ -149,7 +149,7 @@ impl<T: Transport> Client<T> {
             .size
             .ok_or(unsupported)?;
         if size < offset {
-            return Err(Error::Changed(Change::ShorterThanCheckpoint).into());
+            return Err(Error::Changed(path.clone(), Change::ShorterThanCheckpoint).into());
         }
         self.set_handle_attrs(path, handle, AttrPatch::with_size(offset))
             .await
@@ -197,6 +197,7 @@ impl<T: Transport> Client<T> {
             && actual != next
         {
             return Err(Error::SizeMismatch {
+                path: path.clone(),
                 expected: next,
                 actual,
             }
