@@ -255,18 +255,6 @@ The Rust writer, captured protocol witness and JUnit reader now check the skip c
 
 The build's lock, thread, process and panic ownership rules intentionally exclude much of this tooling. A blanket application of production diagnostics would interfere with tests of observers and measured allocation windows. Add narrower rules for subprocess guards, scratch creation, control output and callbacks under locks in these directories. Use negative examples in script tests for each rule. Protocol-specific expected answers, measurement validity on a new host and the usefulness of operator prose still require human review.
 
-## KIT-063 - The comparison with the compiler assumes one
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**The compiler comparison assumes a compiler and a target.** `cpu.rs::implied_features_match_the_compiler` chooses runtime RUSTC or rustc on PATH and queries Linux GNU x86 or Linux musl Arm regardless of build target. Its baseline subtraction means only differences visible above that target's baseline are checked. A different toolchain can give a misleading pass or failure. A launch error omits the executable, and an unsuccessful query omits the target and requested feature from the assertion. Have the build runner pass the compiler identity and target, record both with the feature on failure, and retain the synthetic targets as explicit additional controls. Check command construction with injected paths and targets and compare compiler identities in CI.
-
-## KIT-064 - The guard of the baseline has a list of its own
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**The baseline guard has a second feature inventory.** The generated COMPILED_IN covers the dispatch table. `build_stays_within_sandy_bridge` adds a hand list of unprobed features. The source and `CPU.md` acknowledge the limit. A newly enabled compiler feature outside both lists escapes this test. A native binary can execute unsupported instructions before any dispatch decision. Keep the unit test and have the distributable build check the compiler's full target-feature cfg under the effective build flags against an approved baseline for that target. Exercise the check with an extra feature outside the token table. A runtime mask cannot enforce build flags.
-
 ## KIT-068 - The full gate runs over its runtime budget
 
 *Found when the tree was brought to green, 2026-12-29.*

@@ -741,6 +741,9 @@ mod tests {
     #[test]
     fn build_stays_within_sandy_bridge() {
         let native = process::settings().native;
+        if !native {
+            straumr_test_support::compiler::check_sandy_bridge();
+        }
         let beyond = compiled_beyond_sandy_bridge();
         assert!(
             beyond.is_empty() || native,
@@ -811,24 +814,26 @@ mod tests {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn implied_features_match_the_compiler() {
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let enabled = |extra: &str| -> Vec<std::string::String> {
-            let out = std::process::Command::new(&rustc)
-                .args(["--print", "cfg", "--target"])
-                .arg(if cfg!(target_arch = "x86_64") {
-                    "x86_64-unknown-linux-gnu"
-                } else {
-                    "aarch64-unknown-linux-musl"
-                })
-                .arg(std::format!("-Ctarget-feature={extra}"))
-                .output()
-                .expect("rustc is required to compare implied CPU features");
-            assert!(out.status.success(), "rustc --print cfg failed: {out:?}");
-            let text = std::string::String::from_utf8(out.stdout).unwrap();
-            text.lines()
-                .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"'))
-                .map(std::string::ToString::to_string)
-                .collect()
+        use straumr_test_support::compiler;
+        compiler::verify_identity();
+        let control = if cfg!(target_arch = "x86_64") {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-unknown-linux-musl"
+        };
+        compare(compiler::TARGET);
+        if control != compiler::TARGET {
+            compare(control);
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn compare(target: &str) {
+        let enabled = |extra: &str| {
+            straumr_test_support::compiler::features(
+                target,
+                &std::format!("-Ctarget-feature={extra}"),
+            )
         };
         let baseline = enabled("");
         for (name, _) in FEATURES {
@@ -843,7 +848,7 @@ mod tests {
                 .filter(|f| !baseline.contains(f))
                 .collect();
             table.sort();
-            assert_eq!(table, compiler, "what {name} implies");
+            assert_eq!(table, compiler, "what {name} implies on {target}");
         }
     }
 }

@@ -17,6 +17,7 @@ fn freed_memory_evidence_unavailable() {
 }
 
 mod clock;
+pub mod compiler;
 mod roles;
 pub use roles::ThreadRole;
 mod dates;
