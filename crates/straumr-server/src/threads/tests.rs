@@ -138,3 +138,30 @@ fn a_new_connection_leaves_a_thread_to_each_who_is_owed_one() {
     assert!(threads.reserve_new().is_err());
     assert!(threads.reserve_spare().is_some());
 }
+
+#[test]
+fn waiting_workers_keep_one_notice_and_room_for_work() {
+    let threads = Threads::new(Duration::MAX);
+    let (tx, rx) = mpsc::sync_channel(2);
+    let worker = Worker {
+        id: 1,
+        tx,
+        notified: Arc::default(),
+    };
+    drop(threads.holding(worker));
+    for _ in 0..1024 {
+        drop(threads.reserve_spare().unwrap());
+    }
+    let (sent, received) = mpsc::channel();
+    threads
+        .reserve_spare()
+        .unwrap()
+        .run(Box::new(move || sent.send(()).unwrap()));
+    assert!(matches!(rx.try_recv(), Ok(Message::Idle(_))));
+    let Ok(Message::Run(work)) = rx.try_recv() else {
+        panic!("missing job")
+    };
+    (work.job)();
+    received.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+}

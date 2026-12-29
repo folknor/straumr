@@ -8,7 +8,7 @@ use std::{
     io,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -79,7 +79,8 @@ impl Idle {
 /// thread has neither this nor the pool, so it ends when nobody else has.
 struct Worker {
     id: u64,
-    tx: mpsc::Sender<Message>,
+    tx: mpsc::SyncSender<Message>,
+    notified: Arc<AtomicBool>,
 }
 struct Spare {
     worker: Worker,
@@ -89,7 +90,7 @@ struct Spare {
 enum Message {
     Run(Work),
     /// A reservation was given back without a job.
-    Idle(Deadline),
+    Idle(Arc<AtomicBool>),
 }
 struct Work {
     job: Job,
@@ -164,9 +165,15 @@ impl Threads {
         let mut spare = self.spare();
         // real-time: servers with clocks of their own can share the threads.
         let until = Deadline::after(Instant::now(), self.0.idle_timeout);
-        // Send before listing it so the timer cannot arrive after its next job.
+        // The deadline lives here. One outstanding notice suffices until the
+        // receiver asks for the latest deadline under this same lock.
         if !self.0.idle_timeout.is_zero()
-            && (!notify || worker.tx.send(Message::Idle(until)).is_ok())
+            && (!notify
+                || worker.notified.swap(true, Ordering::Relaxed)
+                || worker
+                    .tx
+                    .try_send(Message::Idle(worker.notified.clone()))
+                    .is_ok())
         {
             spare.workers.push(Spare { worker, until });
         }
@@ -235,12 +242,17 @@ impl Threads {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
         let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
+        // One idle notice and one guaranteed slot for the unique reservation.
+        let (tx, rx) = mpsc::sync_channel(2);
         let pool = Arc::downgrade(&self.0);
         straumr_diagnostics::NamedThread::new("worker").spawn(move || {
             Self::work(&pool, id, &rx);
         })?;
-        Ok(Worker { id, tx })
+        Ok(Worker {
+            id,
+            tx,
+            notified: Arc::default(),
+        })
     }
     /// Hand `job` to an idle thread, or start one. When no thread can be
     /// started the job comes back unstarted with the error.
@@ -275,13 +287,16 @@ impl Threads {
                     job();
                     until = threads.rest(worker, false);
                 }
-                Ok(Message::Idle(end)) => until = end,
+
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+                notice @ (Ok(Message::Idle(_)) | Err(mpsc::RecvTimeoutError::Timeout)) => {
                     let Some(threads) = pool.upgrade().map(Self) else {
                         return;
                     };
                     let mut spare = threads.spare();
+                    if let Ok(Message::Idle(flag)) = notice {
+                        flag.store(false, Ordering::Relaxed);
+                    }
                     let listed = spare.workers.iter().position(|spare| spare.worker.id == id);
                     let Some(at) = listed else {
                         until = Deadline::NEVER;
@@ -327,7 +342,7 @@ impl Reserved {
             // It ends only while it is listed as idle, or by the panic of a
             // job it has.
             assert!(
-                tx.send(Message::Run(work)).is_ok(),
+                tx.try_send(Message::Run(work)).is_ok(),
                 "a reserved thread ended"
             );
         }

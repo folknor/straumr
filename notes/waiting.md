@@ -414,12 +414,6 @@ NamedThread accepts any static string, checks its length only in debug, and drop
 
 Desk::post checks the compile-time REPORTING flag after look_at_all has collected late processes and constructed events. A build with no observer still expresses that work. Separate scheduling from optional event collection so it can skip the late list and count when unused. I did not measure generated code or runtime cost.
 
-## WAIT-050 - Unused workers of the server queue messages without a limit
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Unused reservations can queue redundant messages without a bound.** In `src/threads.rs` a worker has an unbounded MPSC channel. A real job carries off the sole worker handle, which limits outstanding jobs. Returning an unused `Reserved` instead sends `Message::Idle(until)` and immediately makes the same worker reservable again. Repeated reserve/drop while the receiver is unscheduled can enqueue arbitrarily many obsolete deadlines. `web/concurrency.rs` deliberately reserves outside the lock and can give back an unnecessary reservation after rechecking. This is a queue of timer changes, not evidence of unlimited concurrent admitted jobs. Store the latest idle deadline in the pool and coalesce notifications, with a distinct guaranteed path for a reserved job. A test can hold the receiver at a barrier, repeatedly return reservations, then verify bounded pending state, latest deadline and eventual job delivery.
-
 ## WAIT-051 - Every limit with a queue has a thread and a clock of its own
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
