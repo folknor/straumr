@@ -150,42 +150,65 @@ mod tests {
     /// OpenSSL 3.5 `ecparam -param_enc explicit` output for curves without
     /// a `CurveId`, plus prime256v1 (P-256).
     macro_rules! params {
-        ($($name:literal),* $(,)?) => {
-            [$(($name, include_bytes!(concat!("../../testdata/ec-explicit/params-", $name, ".der")) as &[u8])),*]
+        ($name:literal) => {
+            (
+                $name,
+                include_bytes!(concat!("../../testdata/ec-explicit/params-", $name, ".der"))
+                    as &[u8],
+            )
         };
     }
-    const PARAMS: [(&str, &[u8]); 24] = params![
-        "secp112r1",
-        "secp112r2",
-        "secp128r1",
-        "secp128r2",
-        "prime192v2",
-        "prime192v3",
-        "prime239v1",
-        "prime239v2",
-        "prime239v3",
-        "wtls6",
-        "wtls7",
-        "wtls8",
-        "wtls9",
-        "wtls12",
-        "brainpoolP160r1",
-        "brainpoolP160t1",
-        "brainpoolP192r1",
-        "brainpoolP192t1",
-        "brainpoolP224t1",
-        "brainpoolP256t1",
-        "brainpoolP320t1",
-        "brainpoolP384t1",
-        "brainpoolP512t1",
-        "prime256v1",
+    const PRIME256V1: (&str, &[u8]) = params!("prime256v1");
+    const UNSUPPORTED: &[(&str, &[u8])] = &[
+        params!("secp112r1"),
+        params!("secp112r2"),
+        params!("secp128r1"),
+        params!("secp128r2"),
+        params!("prime192v2"),
+        params!("prime192v3"),
+        params!("prime239v1"),
+        params!("prime239v2"),
+        params!("prime239v3"),
+        params!("wtls6"),
+        params!("wtls7"),
+        params!("wtls8"),
+        params!("wtls9"),
+        params!("wtls12"),
+        params!("brainpoolP160r1"),
+        params!("brainpoolP160t1"),
+        params!("brainpoolP192r1"),
+        params!("brainpoolP192t1"),
+        params!("brainpoolP224t1"),
+        params!("brainpoolP256t1"),
+        params!("brainpoolP320t1"),
+        params!("brainpoolP384t1"),
+        params!("brainpoolP512t1"),
     ];
+
+    #[test]
+    fn explicit_parameter_inventory() {
+        // Compare sorted lists so a repeated fixture fails too.
+        let mut used = UNSUPPORTED
+            .iter()
+            .map(|&(name, _)| name)
+            .collect::<Vec<_>>();
+        used.push(PRIME256V1.0);
+        used.sort_unstable();
+        let mut pinned = include_str!("../../testdata/SHA256SUMS")
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .filter_map(|path| path.strip_prefix("ec-explicit/params-"))
+            .map(|file| file.strip_suffix(".der").unwrap())
+            .collect::<Vec<_>>();
+        pinned.sort_unstable();
+        assert_eq!(used, pinned);
+    }
 
     /// Explicit parameters equal to a named curve's map to that curve in
     /// this build.
     #[test]
     fn explicit_named_parameters_map_to_curve_id() {
-        let p256 = CurveId::from_ec_parameters_der(PARAMS[23].1).unwrap();
+        let p256 = CurveId::from_ec_parameters_der(PRIME256V1.1).unwrap();
         assert_eq!(p256, CurveId::P256);
         // A key OpenSSL wrote with explicit P-256 parameters loads as a
         // P-256 key, and re-encodes with the named-curve OID.
@@ -199,7 +222,7 @@ mod tests {
             EcdsaPrivateKey::from_sec1_der(&der).unwrap().curve(),
             CurveId::P256
         );
-        for (name, der) in &PARAMS[..23] {
+        for (name, der) in UNSUPPORTED {
             assert_eq!(
                 CurveId::from_ec_parameters_der(der),
                 Err(Error::UnsupportedCurve),
@@ -212,7 +235,7 @@ mod tests {
                 Ok(curve)
             );
         }
-        let mut bad = PARAMS[23].1.to_vec();
+        let mut bad = PRIME256V1.1.to_vec();
         assert!(bad.ends_with(&[2, 1, 1]));
         let mut omitted = bad.clone();
         omitted.truncate(omitted.len() - 3);
@@ -265,7 +288,7 @@ mod tests {
         };
         // The cofactor of such a curve is nobody's business either.
         let cofactor = specified_curve_raw(&[0x7f; 32], &[0x7f; 32], Some(&[4]));
-        let explicit = PARAMS[..23].iter().map(|(_, der)| *der);
+        let explicit = UNSUPPORTED.iter().map(|(_, der)| *der);
         let explicit = explicit.chain([&binary[..], &cofactor]);
         for parameters in named.iter().map(Vec::as_slice).chain(explicit) {
             let unsupported = Some(Error::UnsupportedCurve);
@@ -295,7 +318,7 @@ mod tests {
         );
         // In a public key even a curve that is known has to be named.
         assert_eq!(
-            public(PARAMS[23].1).err(),
+            public(PRIME256V1.1).err(),
             Some(PublicKeyError::UnsupportedAlgorithm)
         );
 

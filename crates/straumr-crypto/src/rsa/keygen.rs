@@ -33,6 +33,7 @@ const ROUNDS: usize = 64;
 /// one. Among 1024-bit numbers a window has about 46 primes, and about 11 among
 /// 4096-bit ones, the largest that a public key is made of.
 const WINDOW: u64 = 1 << 15;
+const _: () = assert!(WINDOW > 0 && WINDOW <= TrialDivision::DELTA_LIMIT);
 
 /// Windows without a prime before the source is given up. At 4096 bits a healthy
 /// one gets there with a probability of about `e^-92`, estimated from the density
@@ -208,6 +209,16 @@ mod tests {
     use crate::bignum::prime::is_prime;
     use crate::hash::Sha256;
     use crate::rng::{HmacDrbg, OsRng};
+
+    #[test]
+    fn sieve_matches_trial_division_at_window_end() {
+        // Visit the last 200 even offsets, including the final candidate.
+        let tail = (0..WINDOW)
+            .rev()
+            .filter(|delta| delta.is_multiple_of(2))
+            .take(200);
+        crate::bignum::prime::check_sieve_offsets(&tail);
+    }
 
     /// Gives `good` draws of a DRBG and then does what `then` says.
     struct Source {

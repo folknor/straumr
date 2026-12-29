@@ -89,8 +89,11 @@ impl TrialDivision {
         res
     }
 
+    /// Exclusive upper bound on the offset accepted by `passes`.
+    pub(crate) const DELTA_LIMIT: u64 = 1 << 31;
+
     /// Whether `n₀ + delta` has no prime factor in the table, from the
-    /// residues `res = residues(n₀)` and a `delta < 2^31`. Branch-free over
+    /// residues `res = residues(n₀)` and a `delta` below [`Self::DELTA_LIMIT`]. Branch-free over
     /// the table (the verdict is public: a rejected candidate is discarded).
     pub(crate) fn passes(&self, res: &[u32], delta: u64) -> bool {
         let mut any_zero: u64 = 0;
@@ -241,6 +244,11 @@ pub(crate) fn draw<T, R: RngCore>(
 /// never asks about, and Miller-Rabin above them.
 #[cfg(test)]
 pub(crate) fn is_prime<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds: usize) -> bool {
+    // Every composite below the square of the bound has a factor below it.
+    const EXACT_BITS: usize = {
+        assert!(TRIAL_DIVISION_BOUND.is_power_of_two());
+        2 * TRIAL_DIVISION_BOUND.ilog2() as usize
+    };
     let table = TrialDivision::new();
     if n.bit_len() <= 1 {
         return false;
@@ -251,7 +259,31 @@ pub(crate) fn is_prime<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds: usize) ->
     }
     n.is_odd()
         && table.passes(&table.residues(n.as_limbs()), 0)
-        && (n.bit_len() <= 28 || miller_rabin(n, rng, rounds).unwrap())
+        && (n.bit_len() <= EXACT_BITS || miller_rabin(n, rng, rounds).unwrap())
+}
+
+/// Compare both residues and incremental decisions with plain u128 arithmetic.
+#[cfg(test)]
+pub(crate) fn check_sieve_offsets(deltas: &(impl Iterator<Item = u64> + Clone)) {
+    let td = TrialDivision::new();
+    let primes = td.primes();
+    for start in [
+        0x9E37_79B9_7F4A_7C15u128,
+        0xD1B5_4A32_D192_ED03_FFFF_FFFF_FFFF_FFF1,
+    ] {
+        let limbs = [start as u64, (start >> 64) as u64];
+        let residues = td.residues(&limbs);
+        for (i, &p) in primes.iter().enumerate() {
+            assert_eq!(u128::from(residues[i]), start % u128::from(p));
+        }
+        for delta in deltas.clone() {
+            let n = start + u128::from(delta);
+            assert_eq!(
+                td.passes(&residues, delta),
+                primes.iter().all(|&p| !n.is_multiple_of(u128::from(p)))
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,25 +324,8 @@ mod tests {
         for &p in primes {
             assert!(is_prime_u64(p), "{p} in sieve output but composite");
         }
-        // Residues and the incremental sieve agree with plain arithmetic, up to the
-        // last offset of a window and with a carry between the limbs.
-        for start in [
-            0x9E37_79B9_7F4A_7C15u128,
-            0xD1B5_4A32_D192_ED03_FFFF_FFFF_FFFF_FFF1,
-        ] {
-            let limbs = [start as u64, (start >> 64) as u64];
-            let residues = td.residues(&limbs);
-            for (i, &p) in primes.iter().enumerate() {
-                assert_eq!(u128::from(residues[i]), start % u128::from(p));
-            }
-            for delta in (0..400).chain(32_400..32_768).step_by(2) {
-                let n = start + u128::from(delta);
-                assert_eq!(
-                    td.passes(&residues, delta),
-                    primes.iter().all(|&p| !n.is_multiple_of(u128::from(p)))
-                );
-            }
-        }
+        // The second start carries into the high limb at delta 16.
+        check_sieve_offsets(&(0..400).step_by(2));
         let expected = (3..TRIAL_DIVISION_BOUND)
             .filter(|&n| is_prime_u64(n))
             .count();
@@ -328,13 +343,15 @@ mod tests {
             );
         }
         // Around the sieve bound and above the exact-decision range.
+        let square = TRIAL_DIVISION_BOUND.pow(2);
         for n in [
             16381u64,
             16383,
             16411,
             16411 * 16417,
-            1 << 28,
-            (1 << 28) + 1,
+            square - 1,
+            square,
+            square + 1,
         ] {
             assert_eq!(
                 is_prime(&BoxedUint::from_u64(n), &mut r, 8),
