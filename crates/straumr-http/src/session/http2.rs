@@ -193,23 +193,23 @@ impl Engine for H2Engine {
         seen: &mut dyn FnMut(StreamId),
     ) -> Result<Step<'a, StreamId>> {
         let Some(event) = self.conn.poll_at(now).map_err(|e| {
-            let kind = match e.kind() {
-                conn::ConnErrorKind::HeaderBlockTooLarge => {
-                    ErrorKind::Limit(LimitKind::ResponseHeaderList)
-                }
-                // Each frame of these can be allowed. It is our limit that they are over.
-                conn::ConnErrorKind::ContinuationFlood => {
-                    ErrorKind::Limit(LimitKind::H2Continuations)
-                }
-                conn::ConnErrorKind::ControlFlood => ErrorKind::Limit(LimitKind::H2ControlFrames),
-                conn::ConnErrorKind::OutputBacklog { .. } => {
-                    ErrorKind::Limit(LimitKind::H2UnreadAnswers)
-                }
-                conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised) => {
-                    self.raised = true;
+            use conn::ConnectionBudget;
+            let kind = match e.budget() {
+                Some(budget) => ErrorKind::Limit(match budget {
+                    ConnectionBudget::BlockBytes { .. } => LimitKind::ResponseHeaderBlock,
+                    ConnectionBudget::Continuations { .. } => LimitKind::H2Continuations,
+                    ConnectionBudget::Control(_) => LimitKind::H2ControlFrames,
+                    ConnectionBudget::UnreadAnswers { .. } => LimitKind::H2UnreadAnswers,
+                }),
+                None => {
+                    if matches!(
+                        e.kind(),
+                        conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised)
+                    ) {
+                        self.raised = true;
+                    }
                     ErrorKind::Protocol
                 }
-                _ => ErrorKind::Protocol,
             };
             Error::with_source(kind, e)
         })?

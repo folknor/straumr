@@ -119,18 +119,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 Replace `send_data(..., end_stream: bool) -> Result<usize, SendError>` with a typed offer and outcome recording accepted bytes, whether the end was committed and whether to await writability. Zero today covers a blocked nonempty write, a no-op and a successfully queued empty end. For partial writes check the entire offer against the remaining length as today, then debit only the accepted prefix. Split SendError::Body into content forbidden, length exceeded, premature end and continuation expectation without a body. StreamError::BodyLength also loses whether the total exceeded or fell short. Most errors here already have typed causes. These distinctions are currently lost even by walking the source chain.
 
-## MSG-062 - Budgets lose their size and are listed several times, and two limits of the client become one
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Budget errors lose the effective budget.** `ConnErrorKind` uses four unit variants for block bytes, continuations, control credit and unread answers. The same four appear in `code`, `is_abuse` and the HTTP adapter's mapping, whose catch-all means a new budget can quietly become a protocol error. The stream-level `OverLimit` described in `reference/error-model.md` already carries the setting and value. Put a typed budget reason on the connection error with its effective maximum, rate where applicable, and stream when known. Derive classification and wire code from it. Test each with nondefault limits through the driver. An application closing with the same wire code must remain distinct.
-
-**The client merges encoded block bytes with decoded list size.** `straumr-http/src/session/http2.rs::poll` maps `HeaderBlockTooLarge` to `LimitKind::ResponseHeaderList`. The source still distinguishes them, as the error docs explain. The top-level display and `straumr-diagnostics::HttpLimit` do not. A small configured list can still have a 64 KiB block allowance, and the former refusal can leave other streams running while the latter ends the connection. Give block bytes a separate variant through the diagnostic boundary. Exercise both paths and assert the event, source and connection outcome. Separate public and diagnostic types can keep their dependency boundary with an exhaustive conversion test.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`ConnError::code` and `ConnError::is_abuse` each list ContinuationFlood, HeaderBlockTooLarge, ControlFlood and OutputBacklog. The client's H2Engine::poll separately enumerates the same group for limit reporting, with a protocol fallback. The four agree today. Introduce ConnErrorKind::Budget with those four reasons and derive the common classification and wire code there. Do not infer the classification from the numeric code, since an application close can supply that code too. Preserve the exact budget in the adapter. It currently merges compressed block bytes and decoded list size into ResponseHeaderList, distinguishable only via the source. Likewise the adapter treats any non-Interim over-limit response as a list limit. Use a response-specific limit type. Include actual limit and observed count where available, as OverLimit already does for the configured bound.
-
 ## MSG-064 - What a frame may do on a stream is worked out in different orders
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

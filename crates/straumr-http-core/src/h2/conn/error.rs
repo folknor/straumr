@@ -7,6 +7,24 @@ use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{FrameType, StreamId};
 use crate::h2::hpack::HpackError;
 
+/// The local budget exhausted by the peer, with the effective settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionBudget {
+    BlockBytes {
+        limit: u32,
+        stream: Option<StreamId>,
+    },
+    Continuations {
+        limit: u32,
+        stream: Option<StreamId>,
+    },
+    Control(super::ControlBudget),
+    UnreadAnswers {
+        queued: usize,
+        limit: u32,
+    },
+}
+
 /// The connection ended, through a fault of the peer or because this side
 /// closed it ([`ConnErrorKind::Closed`]). A `GOAWAY` carrying
 /// [`code`](Self::code) has been written to the output; flush it and close the
@@ -35,11 +53,48 @@ use crate::h2::hpack::HpackError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnError {
     kind: ConnErrorKind,
+    budget: Option<ConnectionBudget>,
 }
 
 impl ConnError {
-    pub(crate) const fn new(kind: ConnErrorKind) -> Self {
-        Self { kind }
+    #[cfg(test)]
+    pub(crate) fn new(kind: ConnErrorKind) -> Self {
+        Self::with_config(kind, &super::Config::new(), None)
+    }
+    pub(super) fn with_config(
+        kind: ConnErrorKind,
+        config: &super::Config,
+        stream: Option<StreamId>,
+    ) -> Self {
+        let budget = match kind {
+            ConnErrorKind::ContinuationFlood => Some(ConnectionBudget::Continuations {
+                limit: config.get_max_continuations(),
+                stream,
+            }),
+            ConnErrorKind::HeaderBlockTooLarge => Some(ConnectionBudget::BlockBytes {
+                limit: config.get_max_header_block(),
+                stream,
+            }),
+            ConnErrorKind::ControlFlood => {
+                Some(ConnectionBudget::Control(config.get_control_budget()))
+            }
+            ConnErrorKind::OutputBacklog { queued, limit } => {
+                Some(ConnectionBudget::UnreadAnswers { queued, limit })
+            }
+            ConnErrorKind::Frame(_)
+            | ConnErrorKind::Hpack(_)
+            | ConnErrorKind::Preface
+            | ConnErrorKind::Protocol(_)
+            | ConnErrorKind::FlowControl
+            | ConnErrorKind::StreamClosed { .. }
+            | ConnErrorKind::Closed { .. } => None,
+        };
+        Self { kind, budget }
+    }
+    /// The exhausted budget, independent of the wire error code.
+    #[must_use]
+    pub const fn budget(&self) -> Option<ConnectionBudget> {
+        self.budget
     }
 
     /// What went wrong.
@@ -68,13 +123,7 @@ impl ConnError {
     /// Whether a budget was crossed.
     #[must_use]
     pub const fn is_abuse(&self) -> bool {
-        matches!(
-            self.kind,
-            ConnErrorKind::ContinuationFlood
-                | ConnErrorKind::HeaderBlockTooLarge
-                | ConnErrorKind::ControlFlood
-                | ConnErrorKind::OutputBacklog { .. }
-        )
+        self.budget.is_some()
     }
 }
 

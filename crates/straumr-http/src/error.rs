@@ -85,10 +85,10 @@ pub enum LimitKind {
     ResponseLine,
     /// [`ClientLimits::h2_response_header_list_size`](crate::ClientLimits::h2_response_header_list_size).
     /// It is for each list of fields in a response, and for those of its interim heads
-    /// together. If the source is a `ConnError`, a field block was too large before it was
-    /// decoded. That ends the connection, for requests it had nothing to do with
-    /// too.
+    /// together.
     ResponseHeaderList,
+    /// The encoded HTTP/2 field block was too large. This ends the connection.
+    ResponseHeaderBlock,
     /// More `CONTINUATION` frames in one HTTP/2 field block than any response needs. Not a
     /// setting. This and the next two end the connection.
     H2Continuations,
@@ -122,6 +122,7 @@ impl LimitKind {
             Self::ResponseFields => HttpLimit::ResponseFields,
             Self::ResponseLine => HttpLimit::ResponseLine,
             Self::ResponseHeaderList => HttpLimit::ResponseHeaderList,
+            Self::ResponseHeaderBlock => HttpLimit::ResponseHeaderBlock,
             Self::H2Continuations => HttpLimit::H2Continuations,
             Self::H2ControlFrames => HttpLimit::H2ControlFrames,
             Self::H2UnreadAnswers => HttpLimit::H2UnreadAnswers,
@@ -1185,6 +1186,9 @@ impl fmt::Display for LimitKind {
             Self::ResponseHeadBytes => "the head of the response is over the byte limit",
             Self::ResponseFields => "the response has more header fields than the client allows",
             Self::ResponseLine => "a line in the head of the response is too long",
+            Self::ResponseHeaderBlock => {
+                "the encoded HTTP/2 response field block is over the limit"
+            }
             Self::ResponseHeaderList => {
                 "the header fields of an HTTP/2 response are over the limit"
             }

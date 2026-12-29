@@ -107,9 +107,10 @@ pub enum HttpLimit {
     ResponseHeadBytes,
     ResponseFields,
     ResponseLine,
-    /// The size of a list of fields in HTTP/2, which also sets how large a field block may be
-    /// before it is decoded. Only such a block ends a connection for it.
+    /// The decoded HTTP/2 field list.
     ResponseHeaderList,
+    /// The encoded HTTP/2 field block. This ends the connection.
+    ResponseHeaderBlock,
     /// `CONTINUATION` frames in one HTTP/2 field block.
     H2Continuations,
     /// HTTP/2 frames that carry no message, for the work done.

@@ -303,9 +303,18 @@ fn driver_each_limit_of_a_response_head_has_its_name() {
         blocks.extend(frame(9, 0, 1, &[0xbe; 16_000]));
     }
     let error = h2_result(blocks).unwrap_err();
-    assert_eq!(error.kind(), list);
-    let source = std::error::Error::source(&error).unwrap();
-    assert!(source.is::<h2::conn::ConnError>());
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Limit(LimitKind::ResponseHeaderBlock)
+    );
+    let source = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<h2::conn::ConnError>()
+        .unwrap();
+    assert!(matches!(
+        source.budget(),
+        Some(h2::conn::ConnectionBudget::BlockBytes { limit: 65536, .. })
+    ));
 
     // Each of these frames is allowed, so the server has broken no rule.
     let mut many = frame(1, 1, 1, b"\x88");

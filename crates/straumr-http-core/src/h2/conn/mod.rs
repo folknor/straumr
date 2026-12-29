@@ -106,7 +106,8 @@ use crate::{
 };
 use budget::{Bound, Ledger, Paid};
 pub use error::{
-    ConnError, ConnErrorKind, Malformed, PeerGoAway, Rejection, StreamError, Violation,
+    ConnError, ConnErrorKind, ConnectionBudget, Malformed, PeerGoAway, Rejection, StreamError,
+    Violation,
 };
 pub use event::{Event, ResetCause};
 use fields::ResponseFraming;
@@ -1958,7 +1959,11 @@ impl<R: Role> Connection<R> {
     /// answers. Those that have not begun to go out do not, so their callers can
     /// safely send them elsewhere. A server has answers there that are waited for.
     fn fail(&mut self, kind: ConnErrorKind, debug: &str) -> ConnError {
-        let error = ConnError::new(kind);
+        let error = ConnError::with_config(
+            kind,
+            &self.config,
+            self.collecting.as_ref().map(|b| b.stream),
+        );
         if self.state != State::Closed {
             if R::CLIENT {
                 self.out.truncate(self.begun);
