@@ -37,6 +37,7 @@
 //! What the crates here share about errors is in `straumr-base`.
 #![forbid(unsafe_code)]
 
+pub mod certificate;
 mod client;
 mod gather;
 mod http;
@@ -48,6 +49,7 @@ mod server;
 mod sftp;
 mod subject;
 mod thread;
+pub use certificate::CertificateFault;
 mod tls;
 mod tls_events;
 mod ws;
@@ -79,8 +81,8 @@ pub use thread::ThreadRole;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
 pub use tls::{
-    CertificateFault, TlsAlertCode, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit,
-    TlsGroupCode, TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode,
+    TlsAlertCode, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit, TlsGroupCode,
+    TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode,
 };
 pub use tls_events::{
     CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsSystemVerdict,

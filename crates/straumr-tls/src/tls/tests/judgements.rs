@@ -452,10 +452,9 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         let Event::TlsCertificateRejected { index, cause, .. } = *event else {
             panic!("{event:?}");
         };
-        let rule = straumr_diagnostics::CertificateFault {
-            field: None,
-            rule: "Der.Truncated",
-        };
+        let rule = straumr_diagnostics::CertificateFault::Der(
+            straumr_diagnostics::certificate::Der::Truncated,
+        );
         assert_eq!((index, cause), (at + 1, Cause::Malformed(rule)));
     }
 

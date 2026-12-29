@@ -64,12 +64,6 @@ and rejected self-connections inside one address attempt are not counted.
 
 # What an event says
 
-## DIAG-021 - A fault of a certificate becomes two strings
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-diagnostics/src/tls.rs CertificateFault is an optional static string and another static string. tls/src/tls/pki/rule.rs painstakingly deconstructs typed Fault::Time, Name, Extensions, Constraint and others into this pair. A consumer has to recognise strings such as `Time.Day`, and can receive a field from the wrong family. The name macro also makes a Rust rename an observable change. Move the small field and rule enums into a dependency leaf shared by X.509 and the event model. Use variants such as Time(TimeField, TimeRule), Der(DerRule), Unspecified and explicit other cases for open upstream families. Generate stable display names from the declarations. Keep the rich source error in TLS. No allocation or foreign text is needed to make this branchable.
-
 ## DIAG-026 - The model of events, their levels and their delivery are one module
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*

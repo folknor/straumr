@@ -291,16 +291,3 @@ impl TlsCause {
         }
     }
 }
-
-/// The rule that a certificate broke which cannot be read.
-///
-/// Both are the names that the source of the TLS crate has for them, so they can change from one
-/// version to the next. `x509::Fault` there has a sentence for each. The names of a rule that is
-/// one of a family begin with that, as `Name.Empty` and `Der.InvalidLength` do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CertificateFault {
-    /// Which part broke it, where the rule holds for several.
-    pub field: Option<&'static str>,
-    /// `Unspecified` if only the system knows.
-    pub rule: &'static str,
-}
