@@ -103,9 +103,15 @@ async fn portal_over_unix() {
         BodyLimit(0),
         |_| async {
             let (mut tx, reply) = runtime::sse();
-            tx.write_all(sse::event(Some("1"), None, "ready").unwrap().as_bytes())
-                .await
-                .unwrap();
+            tx.write_all(
+                sse::Event::new("ready")
+                    .id("1")
+                    .unwrap()
+                    .encode()
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
             reply
         },
     );

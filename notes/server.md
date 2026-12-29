@@ -376,11 +376,11 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 `headers::unique` collapses repeated fields and invalid text into InvalidData. `credential` and `cookie` erase still more into absence. Provide a typed singleton result for callers that need the distinction, with explicit projections for ignored conditions and rejected declarations. Return named, redacted Basic credentials in place of `(String, String)`. `session` takes two strings, a bool and optional seconds. Use checked cookie name/value, transport policy and a lifetime that distinguishes session, deletion and positive seconds. Preserve `cookie_pairs` as the common parser and the intentional difference between enumeration and unique lookup.
 
-## SRV-061 - Errors of cookies and events do not name the field
+## SRV-061 - Cookie errors do not name the field
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
-**Validation errors have no subject.** `headers::session` returns bare InvalidData for an invalid name, invalid value and a required secure flag. `sse::event` does the same for id and event name. Use small errors naming the field and rule, preserving only safe numeric context, register them with `failure::ours!` where appropriate and test Display, Debug and conversion with sentinel input. A typed constructor can also validate a fixed cookie policy at startup.
+**Validation errors have no subject.** `headers::session` returns bare InvalidData for an invalid name, invalid value and a required secure flag. Use small errors naming the field and rule, preserving only safe numeric context, register them with `failure::ours!` where appropriate and test Display, Debug and conversion with sentinel input. A typed constructor can also validate a fixed cookie policy at startup.
 
 ## SRV-062 - A broken multipart form does not say where or by which limit
 
@@ -403,12 +403,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
 `media::declared` accepts `Format::Query` and `Path` only to reject them. A body format should bind its declaration matcher, parsed parameter result, decoder and diagnostic format. JSON and form need no retained parameter collection, while multipart needs precisely one validated boundary. Model declared versus explicitly untyped input separately from coding. Keep `Format` for reporting across all sources. `ContentError` in `src/failure.rs` can encode a JSON position on a path or malformed query internally. Use format-specific detail with a named JSON position. Preserve the second JSON parse that distinguishes syntax from a type mismatch.
-
-## SRV-067 - Events have two strings that can be swapped, and two counters for one mark
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`sse::event` takes two interchangeable optional strings and reports InvalidData for either. Use named id and event-name fields with checked single-line values, distinct from multiline data. `Lines::bom` and `Events::held` independently count a prefix of the same three-byte mark. Model initial, passing a prefix, withholding a prefix after an early heartbeat, and ordinary text in one prefix machine. Track the event boundary and pending CR separately. Preserve the one-poll lifetime of a due heartbeat and replay of partial prefixes at EOF. The existing split-input tests make good transition specifications.
 
 ## SRV-068 - Decoding, declarations and header helpers are mixed
 

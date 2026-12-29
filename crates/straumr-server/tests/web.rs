@@ -281,10 +281,23 @@ fn session_auth_events() {
             .contains("Secure; Max-Age=0")
     );
     assert_eq!(
-        sse::event(Some("7"), Some("change"), "a\r\nb\rc").unwrap(),
+        sse::Event::new("a\r\nb\rc")
+            .id("7")
+            .unwrap()
+            .name("change")
+            .unwrap()
+            .encode(),
         "id: 7\nevent: change\ndata: a\ndata: b\ndata: c\n\n"
     );
-    assert!(sse::event(None, Some("x\ny"), "").is_err());
+    let event = || sse::Event::new("");
+    assert!(matches!(
+        event().name("sentinel\ny"),
+        Err(sse::InvalidField::Name)
+    ));
+    let error = event().id("sentinel\0").err().unwrap();
+    assert_eq!(error, sse::InvalidField::Id);
+    let converted = std::io::Error::from(error);
+    assert!(!format!("{converted} {converted:?}").contains("sentinel"));
 }
 #[cfg(all(feature = "json", feature = "form"))]
 #[test]

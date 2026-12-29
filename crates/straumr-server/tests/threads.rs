@@ -633,7 +633,7 @@ fn event_stream_ends_with_the_server() {
                         break;
                     }
                 }
-                out.write_all(sse::event(None, None, "bye")?.as_bytes())
+                out.write_all(sse::Event::new("bye").encode().as_bytes())
             })
         },
     );

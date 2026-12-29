@@ -1041,6 +1041,8 @@ ours! {
         #[cfg(feature = "web")]
         crate::web::InvalidReply,
         #[cfg(feature = "web")]
+        crate::web::sse::InvalidField,
+        #[cfg(feature = "web")]
         crate::web::RewriteError,
         #[cfg(feature = "compression")]
         crate::web::ZstdStalled,

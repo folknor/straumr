@@ -176,7 +176,7 @@ async fn idle_and_handshake_do_not_block_drain() {
             let (mut tx, reply) = runtime::sse();
             tokio::spawn(async move {
                 stop.stopped().await;
-                tx.write_all(sse::event(None, None, "bye").unwrap().as_bytes())
+                tx.write_all(sse::Event::new("bye").encode().as_bytes())
                     .await
                     .unwrap();
             });

@@ -22,24 +22,77 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-/// Encode one event, with the empty line that ends it.
-pub fn event(id: Option<&str>, name: Option<&str>, data: &str) -> io::Result<String> {
-    let mut out = String::new();
-    for (key, value) in [("id", id), ("event", name)] {
-        if let Some(v) = value {
-            if v.contains(['\r', '\n', '\0']) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            out.push_str(&format!("{key}: {v}\n"));
+/// A single-line field contained a CR, LF or NUL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidField {
+    Id,
+    Name,
+}
+impl std::fmt::Display for InvalidField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let field = match self {
+            Self::Id => "id",
+            Self::Name => "name",
+        };
+        write!(f, "event {field} contains CR, LF or NUL")
+    }
+}
+impl std::error::Error for InvalidField {}
+impl From<InvalidField> for io::Error {
+    fn from(error: InvalidField) -> Self {
+        Self::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
+/// One event with multiline data and optional single-line fields.
+pub struct Event<'a> {
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+    data: &'a str,
+}
+impl<'a> Event<'a> {
+    pub fn new(data: &'a str) -> Self {
+        Self {
+            id: None,
+            name: None,
+            data,
         }
     }
-    for line in data.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-        out.push_str("data: ");
-        out.push_str(line);
-        out.push('\n');
+    pub fn id(mut self, value: &'a str) -> Result<Self, InvalidField> {
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(InvalidField::Id);
+        }
+        self.id = Some(value);
+        Ok(self)
     }
-    out.push('\n');
-    Ok(out)
+    pub fn name(mut self, value: &'a str) -> Result<Self, InvalidField> {
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(InvalidField::Name);
+        }
+        self.name = Some(value);
+        Ok(self)
+    }
+    /// Include the empty line that ends the event.
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        for (key, value) in [("id", self.id), ("event", self.name)] {
+            if let Some(v) = value {
+                out.push_str(&format!("{key}: {v}\n"));
+            }
+        }
+        for line in self
+            .data
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+        {
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+        out
+    }
 }
 /// A comment, which clients ignore. Write it between two events only.
 pub const HEARTBEAT: &[u8] = b": keep-alive\n\n";
@@ -54,7 +107,7 @@ impl super::Config {
 
 impl Reply {
     /// An event stream written from a closure, as [`writer`](Self::writer).
-    /// Format events with [`event`] and `flush` after each. Between
+    /// Format events with [`Event::encode`] and `flush` after each. Between
     /// events, wait with [`super::ContextInfo::wait_stop`] and send
     /// [`HEARTBEAT`]. The server does not do that here: the closure has the
     /// thread.
@@ -68,7 +121,7 @@ impl Reply {
     ///     let info = req.info().clone();
     ///     Reply::events(move |out| {
     ///         while !info.wait_stop(Duration::from_secs(1)) {
-    ///             out.write_all(sse::event(None, None, "tick")?.as_bytes())?;
+    ///             out.write_all(sse::Event::new("tick").encode().as_bytes())?;
     ///             out.flush()?;
     ///         }
     ///         Ok(())
@@ -108,7 +161,7 @@ impl Reply {
     /// app.route(straumr_server::Method::GET, "/count", BodyLimit(0), |_| async {
     ///     Reply::sse_chunks(stream::unfold(0, |n| async move {
     ///         // This would wait for something to tell.
-    ///         (n < 3).then(|| (sse::event(None, None, &n.to_string()), n + 1))
+    ///         (n < 3).then(|| (Ok(sse::Event::new(&n.to_string()).encode()), n + 1))
     ///     }))
     /// });
     /// ```
@@ -130,6 +183,14 @@ fn event_stream() -> Response {
 /// Clients drop one at the very start.
 const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
 
+#[derive(Clone, Copy)]
+enum Prefix {
+    Initial,
+    Passing(usize),
+    Withholding(usize),
+    Text,
+}
+
 /// Where an event stream is, by the bytes that went by. A line ends with CR, LF
 /// or both.
 struct Lines {
@@ -139,18 +200,27 @@ struct Lines {
     /// An LF would belong to the line that has ended already.
     cr: bool,
     /// How much of a [`BOM`] there was, for as long as nothing else was.
-    bom: Option<usize>,
+    prefix: Prefix,
 }
 impl Lines {
     fn pass(&mut self, data: &[u8]) {
         for &byte in data {
-            if let Some(n) = self.bom {
+            if let Prefix::Initial | Prefix::Passing(_) = self.prefix {
+                let n = if let Prefix::Passing(n) = self.prefix {
+                    n
+                } else {
+                    0
+                };
                 if byte == BOM[n] {
-                    self.bom = (n < 2).then_some(n + 1);
-                    self.between = n == 2;
+                    self.prefix = if n + 1 == BOM.len() {
+                        Prefix::Text
+                    } else {
+                        Prefix::Passing(n + 1)
+                    };
+                    self.between = n + 1 == BOM.len();
                     continue;
                 }
-                self.bom = None;
+                self.prefix = Prefix::Text;
                 self.start = n == 0;
             }
             let after = std::mem::replace(&mut self.cr, byte == b'\r');
@@ -177,9 +247,6 @@ pub(crate) struct Events {
     due: bool,
     /// What goes out before anything else of the source.
     rest: Cursor<Vec<u8>>,
-    /// A heartbeat was ahead of the source, which may still begin with a
-    /// [`BOM`]. So much of one is held back.
-    held: Option<usize>,
     /// The source has ended, and is not asked again.
     ended: bool,
 }
@@ -191,11 +258,10 @@ impl Events {
                 start: true,
                 between: true,
                 cr: false,
-                bom: Some(0),
+                prefix: Prefix::Initial,
             },
             due: false,
             rest: Cursor::new(Vec::new()),
-            held: None,
             ended: false,
         })
     }
@@ -213,7 +279,7 @@ impl Events {
             return Poll::Ready(Ok(Some(0)));
         }
         let source = Pin::new(&mut self.source);
-        let Some(held) = self.held else {
+        let Prefix::Withholding(held) = self.lines.prefix else {
             let n = ready!(source.poll_read(cx, out))?;
             self.ended = n == 0;
             self.lines.pass(&out[..n]);
@@ -224,13 +290,14 @@ impl Events {
         let n = ready!(source.poll_read(cx, &mut byte))?;
         self.ended = n == 0;
         if n > 0 && byte[0] == BOM[held] {
-            self.held = (held < 2).then_some(held + 1);
-            if self.held.is_none() {
-                self.lines.bom = None;
-            }
+            self.lines.prefix = if held + 1 == BOM.len() {
+                Prefix::Text
+            } else {
+                Prefix::Withholding(held + 1)
+            };
             return Poll::Ready(Ok(None));
         }
-        self.held = None;
+        self.lines.prefix = Prefix::Text;
         let mut rest = BOM[..held].to_vec();
         rest.extend_from_slice(&byte[..n]);
         self.lines.pass(&rest);
@@ -259,8 +326,8 @@ impl AsyncRead for Events {
                 Poll::Ready(Ok(Some(n))) => return Poll::Ready(Ok(n)),
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending if due && this.lines.between => {
-                    if this.lines.bom == Some(0) {
-                        this.held.get_or_insert(0);
+                    if matches!(this.lines.prefix, Prefix::Initial) {
+                        this.lines.prefix = Prefix::Withholding(0);
                     }
                     this.rest = Cursor::new(HEARTBEAT.to_vec());
                 }
