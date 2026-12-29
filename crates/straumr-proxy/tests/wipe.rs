@@ -88,7 +88,7 @@ fn known() -> Vec<(String, Vec<u8>)> {
     add("NT hash", &nt, 16);
     let mut mac = Hmac::<Md5>::new(HmacKey::new(&nt));
     mac.update(&account);
-    add("NTLM key", &mac.finalize(), 16);
+    add("NTLM key", mac.finalize().as_ref(), 16);
     out
 }
 

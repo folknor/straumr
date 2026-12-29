@@ -26,22 +26,21 @@
 use super::schedule::{HashAlg, with_suite_hash};
 use crate::tls::Error;
 use crate::tls::secret::MasterSecret;
-use straumr_crypto::Zeroizing;
-use straumr_crypto::hash::{Digest, Hmac};
+use straumr_crypto::hash::{Digest, PreparedHmac};
 
 /// Runs `P_hash` for one digest `D`, writing exactly `out.len()` bytes.
 ///
 /// `P_hash(secret, seed) = HMAC(secret, A(1) || seed) || HMAC(secret,
 /// A(2) || seed) || ...` where `A(0) = seed`, `A(i) = HMAC(secret, A(i-1))`.
 fn p_hash_impl<D: Digest>(secret: &[u8], seed: &[u8], out: &mut [u8]) {
-    let mac = Hmac::<D>::new(straumr_crypto::hash::HmacKey::new(secret));
-    let mut a = Zeroizing::new(mac.mac_parts(&[seed]));
+    let mac = PreparedHmac::<D>::new(straumr_crypto::hash::HmacKey::new(secret));
+    let mut a = mac.mac_parts(&[seed]).into_secret();
     let mut chunks = out.chunks_mut(D::OUTPUT_LEN).peekable();
     while let Some(chunk) = chunks.next() {
-        let block = Zeroizing::new(mac.mac_parts(&[(*a).as_ref(), seed]));
+        let block = mac.mac_parts(&[(*a).as_ref(), seed]).into_secret();
         chunk.copy_from_slice(&(*block).as_ref()[..chunk.len()]);
         if chunks.peek().is_some() {
-            a = Zeroizing::new(mac.mac_parts(&[(*a).as_ref()]));
+            a = mac.mac_parts(&[(*a).as_ref()]).into_secret();
         }
     }
 }

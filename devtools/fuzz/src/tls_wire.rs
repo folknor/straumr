@@ -99,9 +99,13 @@ impl Hash {
 
     fn mac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
         match self {
-            Self::Sha256 => HmacSha256::new(HmacKey::new(key)).mac_parts(parts).to_vec(),
+            Self::Sha256 => HmacSha256::new(HmacKey::new(key))
+                .mac_parts(parts)
+                .as_ref()
+                .to_vec(),
             Self::Sha384 => straumr_crypto::hash::Hmac::<Sha384>::new(HmacKey::new(key))
                 .mac_parts(parts)
+                .as_ref()
                 .to_vec(),
         }
     }

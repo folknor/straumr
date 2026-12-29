@@ -83,18 +83,6 @@ Split the large inline ChaCha and Poly1305 architecture modules into files along
 
 Move the raw compression optimizations behind a prepared-MAC implementation. Today `hash/mod.rs::sealed::FastPaths` makes every digest participate in a PBKDF2-specific iteration interface, the SHA wrappers forward it to `MdBuffer`, and the buffer calls back into HMAC with callbacks for compression, output and length writing. The simpler direction is a prepared MAC using either ordinary digest operations or a block implementation with access to its own padding and compression. Keep PBKDF2 in charge of indexing, iteration counts and output truncation. Keep the existing fast-versus-generic HMAC tests across already-fed prefixes and fallback digests.
 
-## ALG-020 - A keyed HMAC and a message under way have one type
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Hmac<D>` represents both reusable keyed pads and an in-progress message. `mac_parts` intentionally extends an existing prefix, as the split-input tests demonstrate. `iterate_xor` is used only on fresh pads by PBKDF2. Give that operation to a prepared HMAC state that can also start a streaming message. Keep prefixed computation available explicitly. The TLS PRF, HKDF and `rng/hmac_drbg.rs` all reuse prepared states. This makes the distinction useful outside the fast path.
-
-## ALG-021 - A MAC is a bare array
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Hmac::finalize`, `mac` and `mac_parts` return the digest's raw array. `Prk<D>` and `HmacKey<D>` already carry identity, but a SHA-256 MAC and a SHA3-256 digest become interchangeable at this point. Give a MAC a digest-indexed result with verification and explicit byte access. Provide a consuming path into zeroizing storage for secret uses. Preserve length-strict verification. The Wycheproof prefix comparison in `wycheproof/mac_kdf.rs` implements a separate vector convention.
-
 ## ALG-026 - CPU detection, the choice of kernels and the evidence of tests share one module
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

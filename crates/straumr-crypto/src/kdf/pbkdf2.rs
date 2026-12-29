@@ -1,7 +1,7 @@
 //! PBKDF2 - Password-Based Key Derivation Function 2 (RFC 8018 §5.2).
 
 use super::Salt;
-use crate::hash::{Digest, Hmac};
+use crate::hash::{Digest, PreparedHmac};
 
 /// Error returned by [`pbkdf2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub fn pbkdf2<D: Digest>(
     // `clone()` of this keyed state, which skips re-deriving the ipad/opad
     // key schedule (two extra compressions) on every one of the `iterations`
     // rounds. `prf` holds password-derived state and is wiped on drop.
-    let prf = Hmac::<D>::new(crate::hash::HmacKey::new(password));
+    let prf = PreparedHmac::<D>::new(crate::hash::HmacKey::new(password));
 
     // The length check above bounds the chunk count by 2^32 - 1, the length
     // of `block_counters()`, so the zip never truncates `out`. (The previous
@@ -101,20 +101,14 @@ fn block_counters() -> core::ops::RangeInclusive<u32> {
 /// leading bytes into `out` (which is at most one digest long). `prf` is the
 /// HMAC already keyed with the password; each `U_j` clones it.
 fn derive_block<D: Digest>(
-    prf: &Hmac<D>,
+    prf: &PreparedHmac<D>,
     salt: &[u8],
     iterations: core::num::NonZeroU32,
     index: u32,
     out: &mut [u8],
 ) {
     // U_1 = PRF(password, salt || INT_32_BE(index))
-    use crate::zeroize::Zeroizing;
-    let mut u = Zeroizing::new(
-        prf.clone()
-            .chain(salt)
-            .chain(&index.to_be_bytes())
-            .finalize(),
-    );
+    let mut u = prf.mac_parts(&[salt, &index.to_be_bytes()]).into_secret();
 
     let mut acc = u.clone(); // running XOR, starts at U_1
     // U_j = PRF(password, U_{j-1}) for j = 2..=c, XORed into `acc` - on bare

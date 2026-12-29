@@ -21,7 +21,7 @@ fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
     for part in parts {
         mac.update(part);
     }
-    mac.finalize()
+    mac.finalize().into_bytes()
 }
 
 /// Logs in with NTLMv2 to the proxies its policy names, as the user in the

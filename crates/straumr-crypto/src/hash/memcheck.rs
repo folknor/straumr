@@ -24,7 +24,7 @@ fn macs<D: Digest>() {
                 let key = bytes(key_len, key);
                 let message = bytes(len, message);
                 let mac = Hmac::<D>::new(HmacKey::new(&key));
-                let mut tag = mac.mac_parts(&[&message]);
+                let mut tag = mac.mac_parts(&[&message]).into_bytes();
                 assert!(all_hidden(tag.as_ref()));
                 reveal(tag.as_mut());
                 assert!(

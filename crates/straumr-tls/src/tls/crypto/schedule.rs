@@ -123,7 +123,7 @@ impl Secret {
     /// The MAC of `message` under this secret.
     fn hmac(&self, message: &[u8]) -> Self {
         with_secret!(self, |D, secret| {
-            Self::from(Hmac::<D>::mac(HmacKey::new(&secret[..]), message))
+            Self::from(Hmac::<D>::mac(HmacKey::new(&secret[..]), message).into_bytes())
         })
     }
 

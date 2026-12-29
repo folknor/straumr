@@ -2,7 +2,7 @@
 //! over any [`Digest`].
 
 use super::{CryptoRng, RngCore, RngError};
-use crate::hash::{Digest, Hmac};
+use crate::hash::{Digest, PreparedHmac};
 use crate::zeroize::Zeroizing;
 
 /// HMAC-DRBG instantiated with hash function `D`.
@@ -56,7 +56,7 @@ pub struct HmacDrbg<D: Digest> {
     /// once per key, cloned for every HMAC under that key. `K` itself is
     /// never needed again (every SP 800-90A use of `K` is as an HMAC key).
     /// `Hmac` wipes its state on drop.
-    keyed: Hmac<D>,
+    keyed: PreparedHmac<D>,
     /// Internal value updated on each output block.
     v: Zeroizing<D::Output>,
     reseed_counter: u64,
@@ -91,7 +91,7 @@ impl<D: Digest> HmacDrbg<D> {
             *b = 0x01;
         }
         let mut drbg = HmacDrbg {
-            keyed: Hmac::new(crate::hash::HmacKey::new((*k).as_ref())),
+            keyed: PreparedHmac::new(crate::hash::HmacKey::new((*k).as_ref())),
             v,
             reseed_counter: 1,
         };
@@ -103,7 +103,7 @@ impl<D: Digest> HmacDrbg<D> {
     /// keyed state's raw-compression short path for the SHA-2 family.
     #[inline]
     fn mac_v(&self) -> D::Output {
-        self.keyed.mac_parts(&[(*self.v).as_ref()])
+        self.keyed.mac_parts(&[(*self.v).as_ref()]).into_bytes()
     }
 
     /// Re-keys to `K = HMAC(K, V || sep || provided)` and then sets
@@ -119,8 +119,8 @@ impl<D: Digest> HmacDrbg<D> {
         parts[1] = &sep;
         let end = 2 + provided.len();
         parts[2..end].copy_from_slice(provided);
-        let k = Zeroizing::new(self.keyed.mac_parts(&parts[..end]));
-        self.keyed = Hmac::new(crate::hash::HmacKey::new((*k).as_ref()));
+        let k = self.keyed.mac_parts(&parts[..end]).into_secret();
+        self.keyed = PreparedHmac::new(crate::hash::HmacKey::new((*k).as_ref()));
         *self.v = self.mac_v();
     }
 
@@ -340,11 +340,11 @@ mod tests {
     }
     impl<D: Digest> Ref<D> {
         fn hmac(&self, parts: &[&[u8]]) -> D::Output {
-            let mut m = Hmac::<D>::new(crate::hash::HmacKey::new(self.k.as_ref()));
+            let mut m = crate::hash::Hmac::<D>::new(crate::hash::HmacKey::new(self.k.as_ref()));
             for p in parts {
                 m.update(p);
             }
-            m.finalize()
+            m.finalize().into_bytes()
         }
         fn update(&mut self, provided: &[&[u8]]) {
             let mut parts = alloc::vec![self.v.as_ref(), &[0x00][..]];

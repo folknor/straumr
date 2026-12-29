@@ -1,7 +1,7 @@
 //! HKDF - HMAC-based Extract-and-Expand KDF (RFC 5869).
 
 use super::Salt;
-use crate::hash::{Digest, Hmac};
+use crate::hash::{Digest, Hmac, PreparedHmac};
 use crate::zeroize::Zeroizing;
 
 /// Error returned by the fallible HKDF entry point [`hkdf_expand`].
@@ -52,10 +52,7 @@ impl<D: Digest> Prk<D> {
 /// and an optional `salt`. HMAC's key padding makes an empty salt equivalent
 /// to the `HashLen` zero bytes specified by RFC 5869.
 pub fn hkdf_extract<D: Digest>(Salt(salt): Salt<'_>, ikm: &[u8]) -> Prk<D> {
-    Prk(Zeroizing::new(Hmac::<D>::mac(
-        crate::hash::HmacKey::new(salt),
-        ikm,
-    )))
+    Prk(Hmac::<D>::mac(crate::hash::HmacKey::new(salt), ikm).into_secret())
 }
 
 /// HKDF-Expand: expands a pseudorandom key `prk` into output keying material of
@@ -72,7 +69,7 @@ pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Resu
     // Key the HMAC with `prk` once; each T(i) block clones this keyed state
     // rather than re-deriving the ipad/opad key schedule. `prf` holds
     // key-derived state and is wiped on drop.
-    let prf = Hmac::<D>::new(crate::hash::HmacKey::new(prk.as_bytes()));
+    let prf = PreparedHmac::<D>::new(crate::hash::HmacKey::new(prk.as_bytes()));
 
     let mut prev = Zeroizing::new(D::zeroed_output());
     let mut has_prev = false;
@@ -83,7 +80,9 @@ pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Resu
         // T(i) = HMAC(PRK, T(i-1) ‖ info ‖ i), on the keyed state's
         // short-message path when it fits one block.
         let ctr = [counter];
-        *prev = prf.mac_parts(&[if has_prev { (*prev).as_ref() } else { &[] }, info, &ctr]);
+        prev = prf
+            .mac_parts(&[if has_prev { (*prev).as_ref() } else { &[] }, info, &ctr])
+            .into_secret();
         has_prev = true;
 
         let block = (*prev).as_ref();

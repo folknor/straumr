@@ -406,9 +406,11 @@ pub(super) fn derive_blinder(
     debug_assert!(cap >= reserved);
     let mut counter: u32 = 0;
     // Key the HMAC once; each chunk continues from a clone of that state.
-    let keyed = HmacSha256::new(crate::hash::HmacKey::new(blinding_seed));
+    let keyed = crate::hash::PreparedHmac::<crate::hash::Sha256>::new(crate::hash::HmacKey::new(
+        blinding_seed,
+    ));
     while blinder_bytes.len() < k_bytes {
-        let mut m = keyed.clone();
+        let mut m = keyed.start();
         m.update(b"r");
         m.update(&counter.to_be_bytes());
         m.update(&nonce.to_be_bytes());
@@ -417,7 +419,7 @@ pub(super) fn derive_blinder(
         // does not make the blinder sequence unpredictable.
         m.update(salt);
         m.update(&c_bytes);
-        let tag = Zeroizing::new(m.finalize());
+        let tag = m.finalize().into_secret();
         blinder_bytes.extend_from_slice(&tag[..]);
         counter += 1;
     }
@@ -541,7 +543,7 @@ fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &[u8; 16]) -> us
     m.update(b"t");
     m.update(&nonce.to_be_bytes());
     m.update(salt);
-    let tag = Zeroizing::new(m.finalize());
+    let tag = m.finalize().into_secret();
     (tag[0] & 0x0f) as usize
 }
 

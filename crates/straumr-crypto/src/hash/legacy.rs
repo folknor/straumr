@@ -207,7 +207,7 @@ mod tests {
         for part in parts {
             mac.update(part);
         }
-        mac.finalize()
+        mac.finalize().into_bytes()
     }
 
     #[test]
