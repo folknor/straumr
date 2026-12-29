@@ -72,14 +72,24 @@ fn tls13_server_honours_cipher_suites_preference() {
 }
 
 /// What cannot be put into a hello fails before there is one. The most that is accepted can be
-/// sent with the longest name. What it leaves for a cookie is not looked at here.
+/// sent with the longest name, the widest share offer and a maximum retry cookie.
 #[test]
 fn a_hello_has_room_for_every_accepted_alpn_list() {
     let name =
         "a".repeat(63) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
-    let most = usize::from(u16::MAX) - crate::tls::limits::MAX_HRR_COOKIE_LEN.max() - 8 * 1024;
-    let mut full = alloc::vec![alloc::vec![b'a'; 255]; most / 256];
-    full.push(alloc::vec![b'a'; most % 256 - 1]);
+    use crate::tls::limits::{MAX_ALPN_BYTES, MAX_CLIENT_HELLO, MAX_HRR_COOKIE_LEN};
+    let most = MAX_ALPN_BYTES;
+    let names = |mut bytes: usize| {
+        let mut names = Vec::new();
+        while bytes > 0 {
+            // A one-byte tail has no room for a nonempty name and its length.
+            let take = if bytes == 257 { 255 } else { bytes.min(256) };
+            names.push(alloc::vec![b'a'; take - 1]);
+            bytes -= take;
+        }
+        names
+    };
+    let full = names(most);
     for versions in [
         &[ProtocolVersion::TLSv1_2][..],
         &[ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3],
@@ -97,8 +107,43 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
         let config = build(full.clone()).unwrap();
         let hello = Connection::client(&config).unwrap().pop();
         assert!(hello.len() > most);
-        let mut over = full.clone();
-        over.last_mut().unwrap().push(b'a');
+        if versions.contains(&ProtocolVersion::TLSv1_3) {
+            use crate::tls::codec::{self, ClientHello, ExtensionType, extension};
+            let config = ClientConfig::builder(
+                ClientPolicy::public()
+                    .versions(versions)
+                    .with_groups(&NamedGroup::ALL),
+                Trust::dangerously_accept_invalid_certificates(),
+            )
+            .server_name(name.as_str())
+            .alpn(full.clone())
+            .build()
+            .unwrap();
+            let mut client = Connection::client(&config).unwrap();
+            let cookie = alloc::vec![7; MAX_HRR_COOKIE_LEN.max()];
+            let retry = crate::tls::pair::synthetic_cookie_only_hrr_record(&cookie);
+            client.pop();
+            client.feed(&retry).unwrap();
+            let second = client.pop();
+            let mut wire = second.as_slice();
+            let mut handshake = Vec::new();
+            while !wire.is_empty() {
+                let record = codec::read_record(wire).unwrap().unwrap();
+                assert_eq!(record.content_type, crate::tls::ContentType::Handshake);
+                handshake.extend_from_slice(record.fragment);
+                wire = &wire[record.len..];
+            }
+            let (kind, body) = codec::read_handshake(&handshake).unwrap();
+            assert_eq!(kind, codec::hs_type::CLIENT_HELLO);
+            assert!(body.len() <= MAX_CLIENT_HELLO.max());
+            let hello = ClientHello::decode(body).unwrap();
+            let get = |ty| extension::find(&hello.extensions, ty).unwrap();
+            assert_eq!(&get(ExtensionType::COOKIE)[2..], cookie.as_slice());
+            let shares = extension::parse_client_key_shares(get(ExtensionType::KEY_SHARE)).unwrap();
+            assert_eq!(shares.len(), config.offer().first_shares.len());
+            assert_eq!(get(ExtensionType::ALPN).len(), most + 2);
+        }
+        let over = names(most + 1);
         assert_eq!(
             build(over.clone()).err(),
             Some(ConfigError::AlpnOffer {

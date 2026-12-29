@@ -608,35 +608,7 @@ pub(super) fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGrou
     out
 }
 
-/// A HelloRetryRequest carrying only a `cookie` (RFC 8446 §4.2.2).
-pub(super) fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
-    use crate::tls::codec::{ExtensionType, ServerHello, write_record};
-    let hrr_random: [u8; 32] = [
-        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
-        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
-        0x33, 0x9c,
-    ];
-    let mut cookie_body = Vec::new();
-    crate::tls::codec::with_len_u16(&mut cookie_body, |b| b.extend_from_slice(cookie));
-    let sh = ServerHello {
-        random: hrr_random,
-        session_id: Vec::new(),
-        cipher_suite: CipherSuite::AES_128_GCM_SHA256,
-        extensions: alloc::vec![
-            (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
-            (ExtensionType::numbered(0x002c), cookie_body),
-        ],
-    };
-    let mut out = Vec::new();
-    write_record(
-        &mut out,
-        crate::tls::ContentType::Handshake,
-        crate::tls::ProtocolVersion::TLSv1_2,
-        &sh.encode(),
-    )
-    .unwrap();
-    out
-}
+pub(super) use crate::tls::pair::synthetic_cookie_only_hrr_record;
 
 /// The `key_share` entries of a plaintext ClientHello record.
 fn client_hello_shares(record: &[u8]) -> Vec<(NamedGroup, Vec<u8>)> {

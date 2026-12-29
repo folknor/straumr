@@ -168,12 +168,6 @@ In `memcheck.rs`, `RELEASED` is a rolling pair of counts. `ec/memcheck.rs` inter
 
 **Some test literals are useful independent contracts, others are setup.** `conn/tests/conformance.rs` pins 64/65 certificates, 32 empty records and 1024 quiet events, including the expression 1024 minus 32. The test named `chain_limit_matches_path_builder` compares to a literal, never to the path builder's value. `crypto/aead.rs` pins 23,726,566 and also uses it to position a test writer. `conn/tests/key_update.rs` instead derives its run size from the owner. Keep explicit contract assertions and independent wire fixtures. Derive setup and neighboring cases from the relevant bound, including `pki::MAX_CERTIFICATE_ENTRIES`, and check the relationship to the path budget directly. Tests can enforce equality. A blanket ban on test literals would lose independent evidence.
 
-## TST-042 - The room for ALPN is computed again in a test
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**The ALPN reserve has a second formula.** `tests/negotiation.rs::a_hello_has_room_for_every_accepted_alpn_list` subtracts the cookie allowance and a literal 8 KiB from the u16 maximum just as `limits.rs::MAX_ALPN_BYTES` does. The test uses the result to construct input, and explicitly leaves the cookie out. Its remainder minus one also assumes a particular shape of the limit. Use the owner to size the fixture, partition into valid names even at remainders zero and one, and independently assert the published value if it is a contract. Exercise a retry with the largest supported cookie, longest name and largest supported share offer together. Check the encoded length against the actual outer limits. `tls-limits-owner` skips tests and misses inline arithmetic. A narrow check for the reserve computation outside limits would work.
-
 ## TST-043 - The tests of the engines are not arranged by what they show
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
