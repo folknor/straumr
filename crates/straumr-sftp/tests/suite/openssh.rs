@@ -500,7 +500,7 @@ fn unknown_and_changed_host_keys_are_refused() {
     drop(events());
     let ended = |error: &Error, reason| {
         let session = error.session().unwrap();
-        assert_ne!(session, 0);
+        assert_ne!(session.get(), 0);
         assert_eq!(count(Event::SftpEnded { session, reason }), 1);
     };
     let world = World::new();
