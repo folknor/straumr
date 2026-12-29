@@ -49,9 +49,18 @@ pub enum ServerWaitsFor {
 #[non_exhaustive]
 pub enum ServerStreak {
     /// Accepting on this listener.
-    Accept { listener: usize },
+    Accept {
+        listener: usize,
+    },
     /// Waiting for these.
     Wait(ServerWaitsFor),
+    Poller,
+    Worker,
+    Registration {
+        listener: usize,
+        kind: std::io::ErrorKind,
+        failures: u64,
+    },
 }
 
 /// Where a certificate is in its time.

@@ -205,8 +205,8 @@ struct Table {
     done: bool,
     /// It has taken along whoever was there, and sees to nobody else.
     closed: bool,
-    /// The system took none of the last sockets that it was given for watching.
-    refusing: bool,
+    /// One entry per affected listener and OS error kind, independent of connection count.
+    refusing: HashMap<usize, HashMap<io::ErrorKind, (Failing, u64)>>,
 }
 impl Table {
     fn claim(&mut self, key: u64) -> Option<Parked> {
@@ -381,12 +381,27 @@ impl Poller {
             return 0;
         }
         let later = interest == Interest::Later;
+        let mut recovered = None;
         let refused = if later || !interest.watches() {
             None
         } else {
             let refused = self.sys.add(&socket, key, interest).err();
-            let before = std::mem::replace(&mut table.refusing, refused.is_some());
-            refused.map(|error| (error, !before))
+            match refused {
+                Some(error) => {
+                    let (streak, total) = table
+                        .refusing
+                        .entry(listener)
+                        .or_default()
+                        .entry(error.kind())
+                        .or_default();
+                    *total = total.saturating_add(1);
+                    Some((error, streak.failed()))
+                }
+                None => {
+                    recovered = table.refusing.remove(&listener);
+                    None
+                }
+            }
         };
         // An immediate retry could just park again. Keep the key so a
         // notification or stop can still find a refused registration.
@@ -427,11 +442,20 @@ impl Poller {
         }
         let old = table.parked.insert(key, parked);
         // Somebody else may run the connection to its end once the table is free.
-        let report =
-            refused.and_then(|(error, first)| first.then(|| (error, self.events().hold())));
+        let report = refused.and_then(|(error, first)| first.then_some(error));
+        let _open = (report.is_some() || recovered.is_some()).then(|| self.events().hold());
         drop(table);
         debug_assert!(old.is_none(), "parked twice");
-        if let Some((error, _open)) = report {
+        for (kind, (mut streak, failures)) in recovered.into_iter().flatten() {
+            if let Some(event) = streak.succeeded(Streak::Registration {
+                listener,
+                kind,
+                failures,
+            }) {
+                self.events().emit(event);
+            }
+        }
+        if let Some(error) = report {
             let event = ListenerEvent::PollRegistrationFailed {
                 id: key,
                 listener,
@@ -657,8 +681,16 @@ impl Poller {
     fn run(self: &Arc<Self>, clock: Arc<dyn Clock>, closed: mpsc::Sender<()>) {
         // Out here, since a streak goes on whatever has panicked.
         let (mut keys, mut waits) = (Vec::new(), Failing::default());
+        let mut panics = Failing::default();
         while !self.table().done {
-            contain(|| self.watch(&clock, &mut keys, &mut waits));
+            let mut returned = false;
+            contain(|| {
+                self.watch(&clock, &mut keys, &mut waits, &mut panics);
+                returned = true;
+            });
+            if !returned && panics.failed() {
+                contain(|| self.events().emit(ListenerEvent::PollPanicked));
+            }
             self.pause();
         }
         self.close(closed);
@@ -722,7 +754,13 @@ impl Poller {
 
     /// Until the poller is done. The `keys` of a round that panics are kept: the
     /// system names each only once. The sleep of the clock is not: it may be what has panicked.
-    fn watch(self: &Arc<Self>, clock: &Arc<dyn Clock>, keys: &mut Vec<u64>, waits: &mut Failing) {
+    fn watch(
+        self: &Arc<Self>,
+        clock: &Arc<dyn Clock>,
+        keys: &mut Vec<u64>,
+        waits: &mut Failing,
+        panics: &mut Failing,
+    ) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
         let mut timer = Timer::new(Arc::clone(clock), waker);
         let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
@@ -732,6 +770,7 @@ impl Poller {
             // so appending to the batch while the clock fails would grow it without bound.
             if !keys.is_empty() {
                 self.run_ready(clock.as_ref(), keys);
+                self.progress(panics);
                 continue;
             }
             let timeout = left(next);
@@ -762,6 +801,13 @@ impl Poller {
                 }
             }
             self.run_ready(clock.as_ref(), keys);
+            self.progress(panics);
+        }
+    }
+
+    fn progress(&self, panics: &mut Failing) {
+        if let Some(event) = panics.succeeded(Streak::Poller) {
+            self.events().emit(event);
         }
     }
 

@@ -637,7 +637,7 @@ fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
     let mut keys = vec![7];
     let mut waits = Failing::default();
     for _ in 0..3 {
-        contain(|| poller.watch(&clock, &mut keys, &mut waits));
+        contain(|| poller.watch(&clock, &mut keys, &mut waits, &mut Failing::default()));
         assert_eq!(keys, [7]);
     }
     poller.forget(7);
@@ -653,12 +653,11 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         let panics = || PANICS.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         assert!(!watches || panics().is_err(), "test clock panic");
     });
-    let (poller, watcher) = Poller::start(
-        clock,
-        Threads::default(),
-        crate::tuning::web::DEFAULT_POLL_RETRY,
-    )
-    .unwrap();
+    let (events, heard) = mpsc::sync_channel(16);
+    let sink = crate::EventSink::new(events);
+    let threads = Threads::of_server(Duration::ZERO, sink.weak());
+    let (poller, watcher) =
+        Poller::start(clock, threads, crate::tuning::web::DEFAULT_POLL_RETRY).unwrap();
     let (tx, rx) = mpsc::channel();
     let (mut client, socket) = pair();
     for panics in 1..=3 {
@@ -670,6 +669,17 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         assert_eq!(rx.recv_timeout(patience()), Ok(Reason::Ready));
         std::io::Read::read_exact(&mut tcp(&socket), &mut [0]).unwrap();
         assert_eq!(PANICS.load(SeqCst), 0, "poller missed injected panics");
+        assert!(matches!(
+            heard.recv_timeout(patience()).unwrap(),
+            ListenerEvent::PollPanicked
+        ));
+        assert!(matches!(
+            heard.recv_timeout(patience()).unwrap(),
+            ListenerEvent::Recovered {
+                from: Streak::Poller,
+                ..
+            }
+        ));
     }
     drop(watcher);
 }
@@ -825,24 +835,38 @@ fn refused_sockets_are_told_once_per_streak() {
         let task = Box::new(drop);
         let key = Key {
             id: key,
-            listener: 9,
+            listener: if key == 7 { 10 } else { 9 },
         };
         poller.park(key, socket.clone(), interest, Times::default(), task);
     };
     park(1, &refused, Interest::Input);
     park(2, &taken, Interest::Called);
     park(3, &taken, Interest::Later);
+    park(7, &refused, Interest::Input);
     park(4, &refused, Interest::Input);
     park(5, &taken, Interest::Input);
     park(6, &refused, Interest::Input);
-    for expected in [1, 6] {
+    for expected in [1, 7, 6] {
+        if expected == 6 {
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                ListenerEvent::Recovered {
+                    from: Streak::Registration {
+                        listener: 9,
+                        kind: io::ErrorKind::AlreadyExists,
+                        failures: 2
+                    },
+                    ..
+                }
+            ));
+        }
         match events.try_recv().unwrap() {
             ListenerEvent::PollRegistrationFailed {
                 id,
                 listener,
                 error,
             } => {
-                assert_eq!((id, listener), (expected, 9));
+                assert_eq!((id, listener), (expected, if expected == 7 { 10 } else { 9 }));
                 assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             }
             other => panic!("{other:?}"),

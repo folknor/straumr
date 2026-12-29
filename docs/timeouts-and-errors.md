@@ -1224,8 +1224,8 @@ reported in redacted form to `straumr-diagnostics` (`ServerListening`, one for e
 `ServerPanicked`, `ServerLingerLimit`, `ServerRefused`, `ServerPollWaitFailed`,
 `ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping`,
 `ServerDrained`, `ServerTaskPanicked`). An `Evicted` has the connections that were chosen at once, and
-there is a `ServerEvicted` for each of them. The one exception is `NoThread`, since
-`ThreadStartFailed` has said so there already. Use `straumr-diagnostics` for unified
+there is a `ServerEvicted` for each of them. `ServerNoThread` identifies the pool by server once per streak.
+`ThreadStartFailed` still reports individual failed starts. Use `straumr-diagnostics` for unified
 stack-wide metrics and logs, and `with_events` when you need the server's
 `Peer`, `FailureCause`, or full `io::Error` cause chain.
 
@@ -1273,15 +1273,14 @@ With `PollWaitFatal` the system cannot wait for the listeners at all, and a bloc
 ends with that error. After a `PollWaitFailed` it tries again: `waits_for` says whether it could
 not wait for new connections (`WaitsFor::Listeners`) or for those that are parked without a thread
 (`WaitsFor::Connections`). `PollRegistrationFailed` says that the system does not watch the socket
-of a parked connection, which is then looked at now and then instead. These two are told once
-per streak, in the diagnostics too: the next one comes only after a wait has succeeded, or a socket
-was taken, in between. `AcceptRetry` is as well, for each listener: it cannot accept, for want of
-file descriptors for one, and tries again until it can.
+of a parked connection, which is then looked at now and then instead. The first failure of each kind is reported
+per listener until the next successful registration there. A wait failure is reported once until
+a wait succeeds. A contained panic of the poller produces `PollPanicked` once until it makes progress.
+Each listener reports the first `AcceptRetry` until it accepts again.
 
-The end of a streak of `AcceptRetry` or `PollWaitFailed` is a `Recovered`, which says `from` what. In the
-diagnostics it is a warning too, so that whoever hears of the one hears of the other. Its
-`since_first_failure` is no measure of an outage: a listener has a success to show only once
-somebody connects. The end of a `NoThread` or of a `PollRegistrationFailed` is not told.
+`Recovered` identifies the streak that ended, including a pool that can start workers again and
+the number of failed registrations for each listener and error kind. Diagnostics reports recovery
+at warning level. Elapsed time includes any interval without an attempt to use the resource.
 
 `ServerFailed.cause` preserves the failure category without payloads.
 Application and internal failures log at Warn, a failure of TLS as said above, and other connection

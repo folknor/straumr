@@ -85,6 +85,10 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
     let told: Vec<_> = events
         .try_iter()
         .map(|event| match event {
+            ListenerEvent::Recovered {
+                from: crate::Streak::Worker,
+                ..
+            } => u64::MAX,
             ListenerEvent::NoThread { kind } => {
                 assert_eq!(kind, io::ErrorKind::OutOfMemory);
                 0
@@ -97,7 +101,7 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
             other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(told, [0, 1, 2, 0, 3]);
+    assert_eq!(told, [0, 1, 2, u64::MAX, 0, 3]);
     assert_eq!(sink.refused(), 3);
 }
 

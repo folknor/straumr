@@ -49,7 +49,7 @@ struct Pool {
     /// Those of the server whose threads these are. The process-wide default has none.
     events: WeakSink,
     /// The last thread that was asked for did not start.
-    refusing: RefusingLock<bool>,
+    refusing: RefusingLock<crate::events::Failing>,
     /// No thread can be started, as on a system that has run out of them.
     #[cfg(test)]
     barren: std::sync::atomic::AtomicBool,
@@ -224,15 +224,19 @@ impl Threads {
     }
     fn start(&self) -> io::Result<Worker> {
         let started = self.spawn();
-        let loss = {
+        let report = {
             let mut refusing = self.0.refusing.lock();
-            let before = std::mem::replace(&mut *refusing, started.is_err());
-            // Under the lock, so that the events are in the order of the streaks.
-            let refused = started.as_ref().err().filter(|_| !before);
-            refused.and_then(|error| self.0.events.no_thread(error.kind()))
+            let event = match &started {
+                Err(error) if refusing.failed() => {
+                    Some(crate::ListenerEvent::NoThread { kind: error.kind() })
+                }
+                Err(_) => None,
+                Ok(_) => refusing.succeeded(crate::Streak::Worker),
+            };
+            event.map(|event| self.0.events.defer(event))
         };
-        if let Some(loss) = loss {
-            loss.report();
+        if let Some(report) = report {
+            report();
         }
         started
     }

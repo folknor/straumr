@@ -258,11 +258,14 @@ impl Event {
             Self::ServerPollRegistrationFailed { connection, .. } => {
                 parts(Some(Other(Connection(connection.id))), (Warn, None))
             }
-            Self::ServerAcceptFailed { server, .. } | Self::ServerPollWaitFatal { server, .. } => {
+            Self::ServerPollPanicked { server }
+            | Self::ServerAcceptFailed { server, .. }
+            | Self::ServerPollWaitFatal { server, .. } => {
                 parts(Some(Other(Server(server))), (Error, None))
             }
             Self::ServerHandlerSampling { server, .. }
             | Self::ServerStubWaiting { server, .. }
+            | Self::ServerNoThread { server, .. }
             | Self::ServerAcceptRetry { server, .. }
             | Self::ServerEventsDropped { server, .. }
             | Self::ServerPollWaitFailed { server, .. }

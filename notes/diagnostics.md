@@ -185,24 +185,6 @@ Use a shared inventory in the lower crate or a build check comparing both varian
 
 Keep the opened/retired pairing, distinguish startup refusal, cancellation and caught panic at the task owner, and carry the local category and connection through retirement. Use the diagnostics level rule for panics and avoid logging payloads. Test the event sequence on refused spawn, runtime teardown and panic for both drivers. Keep normal cancellation distinct from a bug.
 
-## DIAG-029 - A panic of the poller is not reported
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Poller panics are contained without a server event.** `Poller::run` calls `panics::contain` around watch and pauses before retry. A repeatedly failing clock can stop useful progress while the poller stays alive. A panic hook is the only incidental indication here. Wait errors already have streak reporting. Emit a distinct first-panic and recovery event through the same sink, without formatting the payload. Verify one report per streak and retained readiness using the existing panicking-clock tests.
-
-## DIAG-030 - Refused registrations of all listeners share one flag
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Registration reporting is global to the poller.** `Table::refusing` is one bit for all sockets. A success on another socket resets it, while failures on different listeners with different causes can be hidden behind the first. This is the current streak policy, not a missing call to emit. Keep suppression bounded, count failures by listener and kind, and report the count at recovery. Test alternating successes and failures on two listeners. No per-connection history is needed.
-
-## DIAG-031 - Shortage of threads is reported in a way of its own
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Thread shortage streaks have a special reporting implementation.** `threads.rs::start` records a boolean and sends `NoThread` under the refusal lock. `events.rs::Failing` tracks time and emits recovery for accept and poll failures. The thread case deliberately omits recovery, and process-wide `ThreadStartFailed` names the generic worker on every failed spawn. For multiple servers that event alone does not identify the pool. A failed connection spawn has a separate identified failure, but a single pool recovery summary is unavailable. Use a common streak transition with an explicit reporting policy and pool/server identity. Preserve the order of local sends and defer external observers until unlocked. Test two pools failing and recovering independently, including simultaneous attempts. This is a documented discrepancy in observability, not a missing event for every spawn.
-
 ## DIAG-032 - Refused verifiers are counted until the next refusal
 
 *Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*

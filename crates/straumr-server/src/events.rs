@@ -47,8 +47,8 @@ pub fn next_connection_id() -> u64 {
 /// Best-effort reports. The `id` of a connection is from [`next_connection_id`], or
 /// whatever the caller of a `serve_connection` gave it.
 ///
-/// Debug output includes peer addresses, which may be personal data. The
-/// process-wide diagnostics omit these addresses.
+/// Only the structured local channel includes peer addresses. Debug and the
+/// process-wide diagnostics omit them.
 #[non_exhaustive]
 pub enum ListenerEvent {
     Rejected {
@@ -120,7 +120,7 @@ pub enum ListenerEvent {
     },
     /// The system gives this server no thread for its connections and its synchronous
     /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
-    /// until a thread has started again, which is not told.
+    /// until a thread has started again, reported as Recovered.
     NoThread { kind: io::ErrorKind },
     /// The first fallback to periodic disconnect checks in a streak.
     HandlerSampling {
@@ -136,13 +136,14 @@ pub enum ListenerEvent {
         waits_for: WaitsFor,
         error: io::Error,
     },
+    /// A panic interrupted the poller. Once until a complete iteration succeeds.
+    PollPanicked,
     /// The system cannot wait for the listeners, and never will. The server ends with
     /// this error.
     PollWaitFatal { kind: io::ErrorKind },
     /// The system does not watch the sockets of parked connections. Such a connection is
-    /// looked at now and then instead. Once per streak, until a socket was taken
-    /// again, which is not told: `id` is the connection that began it, and others can be
-    /// affected.
+    /// looked at now and then instead. Once per listener and error kind until
+    /// the same listener succeeds. Recovery gives the number of failures.
     #[cfg(feature = "web")]
     PollRegistrationFailed {
         id: u64,
@@ -300,6 +301,7 @@ impl fmt::Debug for ListenerEvent {
                 .finish(),
             Self::HandlerRecovered => f.write_str("HandlerRecovered"),
             Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
+            Self::PollPanicked => f.write_str("PollPanicked"),
             Self::PollWaitFailed { waits_for, error } => f
                 .debug_struct("PollWaitFailed")
                 .field("waits_for", waits_for)
@@ -363,8 +365,11 @@ impl ListenerEvent {
             Self::Listening { .. } => return None,
             // One for each connection, see `EventSink::evicted`.
             Self::Evicted { .. } => return None,
-            // Whatever has tried to start it has reported that, every time.
-            Self::NoThread { .. } => return None,
+            Self::NoThread { kind } => Event::ServerNoThread {
+                server,
+                kind: *kind,
+            },
+            Self::PollPanicked => Event::ServerPollPanicked { server },
             Self::HandlerSampling { reason, total } => Event::ServerHandlerSampling {
                 server,
                 reason: *reason,
@@ -783,11 +788,21 @@ impl WeakSink {
     fn send(&self, event: ListenerEvent) -> Option<Loss> {
         send(&*self.channel()?, self.counts.as_deref(), event)
     }
-    /// For the channel alone: the diagnostics hear of each thread that is refused, from
-    /// whatever has tried to start it. This runs nobody else's code, so it can be called
-    /// under a lock. What it gives has to be reported outside of that.
-    pub fn no_thread(&self, kind: io::ErrorKind) -> Option<Loss> {
-        self.send(ListenerEvent::NoThread { kind })
+    /// Serialize local sends with the streak transition. Invoke callbacks only afterwards.
+    pub fn defer(&self, event: ListenerEvent) -> impl FnOnce() + use<> {
+        let diagnostic = self
+            .counts
+            .as_ref()
+            .and_then(|counts| event.diagnostic(counts.server));
+        let loss = self.send(event);
+        move || {
+            if let Some(event) = diagnostic {
+                straumr_diagnostics::report!(event);
+            }
+            if let Some(loss) = loss {
+                loss.report();
+            }
+        }
     }
 }
 

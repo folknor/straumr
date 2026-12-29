@@ -401,6 +401,10 @@ events! {
         transport: ServerTransport,
         security: ServerSecurity,
     },
+    /// A panic interrupted the poller. The server retries with the same pending batch.
+    ServerPollPanicked { server: u64, },
+    /// The server's worker pool could not start a thread. Once per streak.
+    ServerNoThread { server: u64, kind: std::io::ErrorKind, },
     /// The system does not watch the socket of a parked connection. Once per streak: this is the
     /// connection that began it.
     ServerPollRegistrationFailed {
