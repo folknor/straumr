@@ -71,18 +71,6 @@ Split the large inline ChaCha and Poly1305 architecture modules into files along
 
 # Digests, key derivation and CPU paths
 
-## ALG-014 - The dimensions of a digest are written several times, and the raw compression reaches back into HMAC
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Digest dimensions and the drop test have independent lists.** SHA-1, SHA-256, legacy digests and the SHA-512 family repeat some array dimensions as Digest constants. SHA-3 already derives both from macro arguments. HMAC and the KDFs use constants for sizing and associated arrays for storage. Derive lengths from a sealed byte-array trait or one declaration, and check zeroed buffer lengths for every implementation. `hash/mod.rs::unfinished_hashes_and_keyed_states_have_drop_glue` omits feature-gated Md4 and Md5 even though both implement Digest and use the shared buffer. Generate this check from digest declarations including feature-gated rows. Drop glue alone does not establish what was wiped.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Digest` asks each implementation for block and output types, two length constants and two zero constructors. SHA-1 and SHA-256 independently spell the array widths in `Digest`, the compression buffer and fast-path signatures. The SHA-512 family, SHA-3 and legacy macros already reduce some repetition. Use a sealed byte-array trait implemented for arrays with a length and zero constructor, derive both from the associated types and bind the compression descriptor to the same shape. The KDF chunk sizes and HMAC key normalization then cannot consult different descriptions of one digest.
-
-Move the raw compression optimizations behind a prepared-MAC implementation. Today `hash/mod.rs::sealed::FastPaths` makes every digest participate in a PBKDF2-specific iteration interface, the SHA wrappers forward it to `MdBuffer`, and the buffer calls back into HMAC with callbacks for compression, output and length writing. The simpler direction is a prepared MAC using either ordinary digest operations or a block implementation with access to its own padding and compression. Keep PBKDF2 in charge of indexing, iteration counts and output truncation. Keep the existing fast-versus-generic HMAC tests across already-fed prefixes and fallback digests.
-
 ## ALG-026 - CPU detection, the choice of kernels and the evidence of tests share one module
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

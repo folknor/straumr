@@ -158,21 +158,15 @@ macro_rules! digest {
         #[doc = $doc]
         #[derive(Clone)]
         pub struct $name(MdBuffer<64, $compression>);
-        impl super::sealed::FastPaths<[u8; 16]> for $name {}
+        impl super::sealed::Implementation<<Self as Digest>::Output> for $name {
+            type Mac = super::hmac::Streaming;
+        }
 
         impl Digest for $name {
             type Output = [u8; 16];
             type Block = [u8; 64];
-            const OUTPUT_LEN: usize = 16;
-            const BLOCK_LEN: usize = 64;
             fn new() -> Self {
                 Self(MdBuffer::new(IV))
-            }
-            fn zeroed_block() -> [u8; 64] {
-                [0; 64]
-            }
-            fn zeroed_output() -> [u8; 16] {
-                [0; 16]
             }
             fn update(&mut self, data: &[u8]) {
                 self.0.update(data)

@@ -142,40 +142,22 @@ fn registered_sha2_identifiers() {
     assert_eq!(HashId::from_oid(crate::algorithm_oid::ID_SHA1), None);
 }
 
-// Only digest implementations whose state wipes itself on drop may
-// supply the keyed compression paths.
 mod sealed {
-    pub trait FastPaths<O> {
-        /// Crate-internal fast path for iterated HMAC (the PBKDF2 inner loop);
-        /// not part of the stable API. Given the HMAC `inner`/`outer` hashers
-        /// right after their pad blocks, runs `rounds` times
-        /// `u = HMAC(K, u); acc ^= u` on bare compressions and returns `true`, or
-        /// returns `false` without touching anything when the digest has no such
-        /// path (the default) or the states are not in the expected shape.
-        #[inline]
-        fn hmac_iterate(inner: &Self, outer: &Self, u: &mut O, acc: &mut O, rounds: u32) -> bool {
-            let _ = (inner, outer, u, acc, rounds);
-            false
-        }
+    pub trait Array: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize {
+        const LEN: usize;
+        const ZERO: Self;
+    }
+    impl<const N: usize> Array for [u8; N] {
+        const LEN: usize = N;
+        const ZERO: Self = [0; N];
+    }
 
-        /// Crate-internal fast path for a short HMAC; not part of the stable
-        /// API. Given the HMAC `inner`/`outer` hashers (the inner one right after
-        /// its pad block or with a short message buffered behind it, the outer
-        /// one right after its pad block), returns the tag over the buffered
-        /// message followed by `parts`, computed as exactly two bare
-        /// compressions of one pre-padded block template - when the whole
-        /// message fits a single padded block (`BLOCK_LEN - 9` bytes for the
-        /// 64-byte-block hashes, `BLOCK_LEN - 17` for SHA-512). Returns `None`
-        /// without touching anything when the digest has no such path (the
-        /// default), the states are not in that shape, or the message is too
-        /// long; the caller then takes the streaming route.
-        #[inline]
-        fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<O> {
-            let _ = (inner, outer, parts);
-            None
-        }
+    // Only digests whose state wipes itself on drop can select a keyed engine.
+    pub trait Implementation<O>: Sized {
+        type Mac: super::hmac::Engine<Self, O>;
     }
 }
+use sealed::Array;
 
 /// A cryptographic hash function with an incremental (streaming) interface.
 ///
@@ -184,32 +166,36 @@ mod sealed {
 /// is identical regardless of how the input is chunked across `update` calls.
 ///
 /// Sealed to hashers that wipe their state on drop.
-pub trait Digest: Clone + sealed::FastPaths<<Self as Digest>::Output> {
+pub trait Digest: Clone + sealed::Implementation<<Self as Digest>::Output> {
     /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256. Hold one that is
     /// secret, such as a derived key, in [`Zeroizing`](crate::Zeroizing), which wipes it.
-    type Output: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize;
+    type Output: Array;
 
     /// A block-sized byte buffer (`[u8; BLOCK_LEN]`), used by block-oriented
     /// constructions such as HMAC that cannot name `[u8; BLOCK_LEN]` directly
     /// in generic code on stable Rust.
-    type Block: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize;
+    type Block: Array;
 
     /// Digest output length, in bytes.
-    const OUTPUT_LEN: usize;
+    const OUTPUT_LEN: usize = Self::Output::LEN;
 
     /// Internal block length, in bytes (the unit the compression function
     /// consumes).
-    const BLOCK_LEN: usize;
+    const BLOCK_LEN: usize = Self::Block::LEN;
 
     /// Creates a hasher in its initial state.
     fn new() -> Self;
 
     /// Returns a zeroed [block buffer](Digest::Block).
-    fn zeroed_block() -> Self::Block;
+    fn zeroed_block() -> Self::Block {
+        Self::Block::ZERO
+    }
 
     /// Returns a zeroed [output buffer](Digest::Output). Useful to seed
     /// fixed-size state generically (e.g. HMAC-DRBG's `K`/`V`).
-    fn zeroed_output() -> Self::Output;
+    fn zeroed_output() -> Self::Output {
+        Self::Output::ZERO
+    }
 
     /// Feeds `data` into the hasher. Across all calls, keep SHA-1 and SHA-256
     /// inputs below 2^61 bytes and SHA-384 and SHA-512 inputs below 2^125
@@ -284,14 +270,22 @@ mod drop_tests {
     #[test]
     fn unfinished_hashes_and_keyed_states_have_drop_glue() {
         fn check<D: Digest>() {
+            assert_eq!(D::zeroed_output().as_ref(), &alloc::vec![0; D::OUTPUT_LEN]);
+            assert_eq!(D::zeroed_block().as_ref(), &alloc::vec![0; D::BLOCK_LEN]);
+            assert!(core::mem::needs_drop::<PreparedHmac<D>>());
             assert!(core::mem::needs_drop::<D>());
             assert!(core::mem::needs_drop::<Hmac<D>>());
         }
 
         check::<Sha1>();
-        check::<Sha256>();
-        check::<Sha384>();
-        check::<Sha512>();
+        for &id in HashId::ALL {
+            with_digest!(id, D => check::<D>());
+        }
+        #[cfg(feature = "legacy-digests")]
+        {
+            check::<legacy::Md4>();
+            check::<legacy::Md5>();
+        }
         check::<Sha3_256>();
         check::<Sha3_512>();
         assert!(core::mem::needs_drop::<Shake128>());

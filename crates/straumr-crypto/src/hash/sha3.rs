@@ -16,27 +16,19 @@ macro_rules! keccak_hash {
             keccak: Keccak,
         }
 
-        impl super::sealed::FastPaths<[u8; $out]> for $name {}
+        impl super::sealed::Implementation<<Self as Digest>::Output> for $name {
+            type Mac = super::hmac::Streaming;
+        }
 
         impl Digest for $name {
             type Output = [u8; $out];
             type Block = [u8; $rate];
-            const OUTPUT_LEN: usize = $out;
-            const BLOCK_LEN: usize = $rate;
 
             #[inline]
             fn new() -> Self {
                 $name {
                     keccak: Keccak::new($rate),
                 }
-            }
-            #[inline]
-            fn zeroed_block() -> [u8; $rate] {
-                [0u8; $rate]
-            }
-            #[inline]
-            fn zeroed_output() -> [u8; $out] {
-                [0u8; $out]
             }
             #[inline]
             fn update(&mut self, data: &[u8]) {

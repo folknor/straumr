@@ -13,6 +13,50 @@ use super::Digest;
 use crate::Zeroizing;
 use crate::ct::{Choice, ConstantTimeEq};
 
+/// Keyed compression lives here so a digest only selects an implementation.
+pub trait Engine<D, O> {
+    fn iterate(inner: &D, outer: &D, u: &mut O, acc: &mut O, rounds: u32) -> bool;
+    fn short(inner: &D, outer: &D, parts: &[&[u8]]) -> Option<O>;
+}
+
+pub struct Streaming;
+impl<D, O> Engine<D, O> for Streaming {
+    fn iterate(_: &D, _: &D, _: &mut O, _: &mut O, _: u32) -> bool {
+        false
+    }
+    fn short(_: &D, _: &D, _: &[&[u8]]) -> Option<O> {
+        None
+    }
+}
+
+pub struct Blocks;
+macro_rules! block_mac {
+    ($name:ident) => {
+        impl super::sealed::Implementation<<Self as Digest>::Output> for $name {
+            type Mac = super::hmac::Blocks;
+        }
+        impl super::hmac::Engine<$name, <$name as Digest>::Output> for super::hmac::Blocks {
+            fn iterate(
+                inner: &$name,
+                outer: &$name,
+                u: &mut <$name as Digest>::Output,
+                acc: &mut <$name as Digest>::Output,
+                rounds: u32,
+            ) -> bool {
+                inner.state.hmac_iterate(&outer.state, u, acc, rounds)
+            }
+            fn short(
+                inner: &$name,
+                outer: &$name,
+                parts: &[&[u8]],
+            ) -> Option<<$name as Digest>::Output> {
+                inner.state.hmac_short(&outer.state, parts)
+            }
+        }
+    };
+}
+pub(super) use block_mac;
+
 const IPAD: u8 = 0x36;
 const OPAD: u8 = 0x5c;
 
@@ -127,7 +171,7 @@ impl<D: Digest> Hmac<D> {
         // bare compressions of one block template, no fresh hashers, no
         // padding logic and one wipe (`self` is still dropped, which wipes
         // the keyed states as usual).
-        if let Some(tag) = D::hmac_short(&self.inner, &self.outer, &[]) {
+        if let Some(tag) = D::Mac::short(&self.inner, &self.outer, &[]) {
             return MacTag(tag);
         }
         let inner = Zeroizing::new(self.inner.finalize());
@@ -161,7 +205,7 @@ impl<D: Digest> Hmac<D> {
     pub fn mac_parts(&self, parts: &[&[u8]]) -> MacTag<D> {
         // A message that fits one padded block takes the digest's bare compressions,
         // which also saves cloning and wiping a second pair of hashers.
-        if let Some(tag) = D::hmac_short(&self.inner, &self.outer, parts) {
+        if let Some(tag) = D::Mac::short(&self.inner, &self.outer, parts) {
             return MacTag(tag);
         }
         let mut mac = self.clone();
@@ -193,7 +237,7 @@ impl<D: Digest> PreparedHmac<D> {
     /// raw-compression fast path (`hmac_iterate`) when it has one,
     /// else clones the keyed state per round.
     pub(crate) fn iterate_xor(&self, u: &mut D::Output, acc: &mut D::Output, rounds: u32) {
-        if D::hmac_iterate(&self.0.inner, &self.0.outer, u, acc, rounds) {
+        if D::Mac::iterate(&self.0.inner, &self.0.outer, u, acc, rounds) {
             return;
         }
         for _ in 0..rounds {
@@ -227,7 +271,7 @@ mod tests {
                     let mut acc = u;
                     let (mut raw, mut sum) = (u, acc);
                     let taken =
-                        D::hmac_iterate(&mac.0.inner, &mac.0.outer, &mut raw, &mut sum, rounds);
+                        D::Mac::iterate(&mac.0.inner, &mac.0.outer, &mut raw, &mut sum, rounds);
                     assert_eq!(taken, has_fast_path);
                     let (mut u_ref, mut acc_ref) = (u, acc);
                     for _ in 0..rounds {
@@ -254,7 +298,7 @@ mod tests {
             let mut mac = Hmac::<D>::new(HmacKey::new(b"k"));
             mac.update(b"x");
             let (mut u, mut acc) = (D::zeroed_output(), D::zeroed_output());
-            assert!(!D::hmac_iterate(
+            assert!(!D::Mac::iterate(
                 &mac.inner, &mac.outer, &mut u, &mut acc, 1
             ));
         }
@@ -328,7 +372,7 @@ mod tests {
                             "{} len {len} cut {cut} mac_parts",
                             D::OUTPUT_LEN
                         );
-                        let direct = D::hmac_short(&fed.inner, &fed.outer, &[rest]);
+                        let direct = D::Mac::short(&fed.inner, &fed.outer, &[rest]);
                         assert_eq!(
                             direct.is_some(),
                             has_fast_path && len <= max,

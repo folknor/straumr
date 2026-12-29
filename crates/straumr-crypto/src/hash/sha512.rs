@@ -684,28 +684,11 @@ macro_rules! sha512_variant {
             state: MdBuffer<128, Sha512Compression>,
         }
 
-        impl super::sealed::FastPaths<[u8; $out]> for $name {
-            #[inline]
-            fn hmac_iterate(
-                inner: &Self,
-                outer: &Self,
-                u: &mut [u8; $out],
-                acc: &mut [u8; $out],
-                rounds: u32,
-            ) -> bool {
-                inner.state.hmac_iterate(&outer.state, u, acc, rounds)
-            }
-            #[inline]
-            fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; $out]> {
-                inner.state.hmac_short(&outer.state, parts)
-            }
-        }
+        super::hmac::block_mac!($name);
 
         impl Digest for $name {
             type Output = [u8; $out];
             type Block = [u8; 128];
-            const OUTPUT_LEN: usize = $out;
-            const BLOCK_LEN: usize = 128;
 
             #[inline]
             fn new() -> Self {
@@ -714,15 +697,7 @@ macro_rules! sha512_variant {
                 }
             }
 
-            #[inline]
-            fn zeroed_block() -> [u8; 128] {
-                [0u8; 128]
-            }
 
-            #[inline]
-            fn zeroed_output() -> [u8; $out] {
-                [0u8; $out]
-            }
 
             #[inline]
             fn update(&mut self, data: &[u8]) {
