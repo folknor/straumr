@@ -861,6 +861,7 @@ mod tests {
     #[test]
     fn lookup_samples_the_budget_once() {
         struct Tick(Instant, std::sync::atomic::AtomicUsize);
+        // own clock: every reading advances by one second, including the first cap.
         impl Clock for Tick {
             fn now(&self) -> Instant {
                 self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)

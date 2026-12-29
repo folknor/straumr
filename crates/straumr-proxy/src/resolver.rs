@@ -15,19 +15,7 @@ use straumr_crypto::Zeroizing;
 use straumr_diagnostics::ProxyBypassList;
 use straumr_http::Cutoff;
 
-const VARIABLE_BYTES: usize = {
-    let mut max = 0;
-    let mut i = 0;
-    while i < RouteSlot::ALL.len() {
-        if let Some(name) = RouteSlot::ALL[i].variable() {
-            if name.len() > max {
-                max = name.len();
-            }
-        }
-        i += 1;
-    }
-    max
-};
+use crate::tuning::VARIABLE_BYTES;
 
 /// An environment variable that selects a proxy, in the spelling that was found.
 /// Padded with zeros to the longest of the names, so that it can be copied.

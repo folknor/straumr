@@ -2,6 +2,21 @@
 //! process-wide pools that other resolvers are already using.
 use std::time::Duration;
 
+pub(crate) const VARIABLE_BYTES: usize = {
+    use crate::target::RouteSlot;
+    let mut max = 0;
+    let mut i = 0;
+    while i < RouteSlot::ALL.len() {
+        if let Some(name) = RouteSlot::ALL[i].variable() {
+            if name.len() > max {
+                max = name.len();
+            }
+        }
+        i += 1;
+    }
+    max
+};
+
 pub(crate) const HEAD_BYTES: usize = 16 << 10;
 pub(crate) const HANDSHAKE_BYTES: usize = 128 << 10;
 pub(crate) const LOGIN_REQUESTS: usize = 6;
