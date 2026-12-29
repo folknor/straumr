@@ -8,13 +8,19 @@ use super::limits::{INTEGER_OCTETS, MAGNITUDE_OCTETS};
 
 // Certificates bound the magnitude. External CRLs, OCSP and platform paths
 // can carry wider values, so the common representation must not truncate them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Magnitude {
     Inline {
         bytes: [u8; MAGNITUDE_OCTETS],
         len: u8,
     },
     Wide(Box<[u8]>),
+}
+
+impl core::fmt::Debug for Magnitude {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "<{} bytes>", self.bytes().len())
+    }
 }
 
 impl Magnitude {
@@ -203,4 +209,11 @@ mod tests {
             assert_eq!(number(2, 0xff).successor().magnitude().len(), width);
         }
     }
+}
+
+#[test]
+fn debug_omits_payloads() {
+    let number = SerialNumber::from_magnitude(&[219; 4096]);
+    let text = alloc::format!("{number:?} {number:#?}");
+    assert!(text.len() < 256 && !text.contains("219"));
 }

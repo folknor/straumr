@@ -59,7 +59,7 @@ impl FromIterator<GeneralNameForm> for GeneralNameForms {
 }
 
 /// A dNSName constraint includes the apex unless it starts with a dot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DnsSubtree {
     /// The empty constraint, which every DNS name is within.
     Any,
@@ -70,6 +70,12 @@ pub enum DnsSubtree {
     /// known. As a permitted subtree it admits no DNS name, as an excluded one
     /// it refuses them all.
     Invalid,
+}
+
+impl core::fmt::Debug for DnsSubtree {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DnsSubtree(..)")
+    }
 }
 
 /// Whether a constraint, its trailing dot stripped, is a host or a domain.
@@ -93,7 +99,7 @@ impl From<&str> for DnsSubtree {
 }
 
 /// URI and mailbox host constraints without a leading dot are exact.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HostSubtree {
     Exact(String),
     /// The suffix includes its leading label separator.
@@ -102,6 +108,12 @@ pub enum HostSubtree {
     /// so what the CA meant is not known. As a permitted subtree it admits no
     /// name of its form, as an excluded one it refuses them all.
     Invalid,
+}
+
+impl core::fmt::Debug for HostSubtree {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HostSubtree(..)")
+    }
 }
 
 impl From<&str> for HostSubtree {
@@ -119,10 +131,16 @@ impl From<&str> for HostSubtree {
 
 /// What is neither a mailbox nor a host or domain, such as `@example.com`, is
 /// `Host(HostSubtree::Invalid)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum EmailSubtree {
     Mailbox { local: String, domain: String },
     Host(HostSubtree),
+}
+
+impl core::fmt::Debug for EmailSubtree {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EmailSubtree(..)")
+    }
 }
 
 impl From<&str> for EmailSubtree {
@@ -143,10 +161,16 @@ impl From<&str> for EmailSubtree {
 
 /// A network with a contiguous mask. The address retains any host bits
 /// present in the encoding. Only the prefix participates in matching.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IpSubtree {
     address: IpAddr,
     prefix: u8,
+}
+
+impl core::fmt::Debug for IpSubtree {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("IpSubtree(..)")
+    }
 }
 
 impl IpSubtree {
@@ -250,7 +274,7 @@ impl NameConstraints {
 
 /// One `GeneralSubtrees` list of a [`NameConstraints`] extension, split by
 /// `GeneralName` form.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct NameSubtrees {
     pub dns: Vec<DnsSubtree>,
     pub ip: Vec<IpSubtree>,
@@ -266,6 +290,19 @@ pub struct NameSubtrees {
     pub directory: Vec<Name>,
     /// Forms whose presence in a subordinate certificate causes refusal.
     pub unsupported_forms: GeneralNameForms,
+}
+
+impl core::fmt::Debug for NameSubtrees {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NameSubtrees")
+            .field("dns", &self.dns.len())
+            .field("ip", &self.ip.len())
+            .field("email", &self.email.len())
+            .field("uri", &self.uri.len())
+            .field("directory", &self.directory.len())
+            .field("unsupported_forms", &self.unsupported_forms)
+            .finish()
+    }
 }
 
 /// Parses a `nameConstraints` extension body (the inner SEQUENCE of
@@ -413,4 +450,22 @@ pub(super) fn parse_subtrees(
         }
     }
     Ok(())
+}
+
+#[test]
+fn debug_omits_payloads() {
+    let mail = EmailSubtree::from("secret@private.example");
+    let dns = DnsSubtree::from("private.example");
+    let ip = IpSubtree::new("192.0.2.34".parse().unwrap(), 32).unwrap();
+    let tree = NameSubtrees {
+        email: alloc::vec![mail.clone();1000],
+        ..Default::default()
+    };
+    let text = alloc::format!("{mail:?} {dns:#?} {ip:?} {tree:#?}");
+    assert!(
+        text.len() < 512
+            && !text.contains("secret")
+            && !text.contains("private.example")
+            && !text.contains("192.0.2.34")
+    );
 }

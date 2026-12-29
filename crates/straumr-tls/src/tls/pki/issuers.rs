@@ -30,12 +30,22 @@ use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuerPolicy(P256);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum P256 {
     Accepted,
     /// Only below the anchors with these fingerprints.
     Private(BTreeSet<[u8; 32]>),
     Refused,
+}
+
+impl core::fmt::Debug for P256 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Accepted => f.write_str("Accepted"),
+            Self::Refused => f.write_str("Refused"),
+            Self::Private(set) => f.debug_tuple("Private").field(&set.len()).finish(),
+        }
+    }
 }
 
 impl IssuerPolicy {

@@ -274,7 +274,7 @@ fn read_hello_extensions(c: &mut Cursor<'_>, message: Message) -> Result<Vec<Raw
 }
 
 /// A `ClientHello` handshake message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ClientHello {
     /// `legacy_version` from the wire (typically `0x0303`). A TLS 1.3 client's
     /// CH still carries `0x0303` here, with the *real* offered versions in
@@ -285,6 +285,16 @@ pub(crate) struct ClientHello {
     pub(crate) session_id: Vec<u8>,
     pub(crate) cipher_suites: Vec<CipherSuite>,
     pub(crate) extensions: Vec<RawExtension>,
+}
+
+impl core::fmt::Debug for ClientHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientHello")
+            .field("session_id_bytes", &self.session_id.len())
+            .field("extensions", &self.extensions.len())
+            .field("suites", &self.cipher_suites.len())
+            .finish()
+    }
 }
 
 impl ClientHello {
@@ -373,12 +383,22 @@ impl ClientHello {
 }
 
 /// A `ServerHello` handshake message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ServerHello {
     pub(crate) random: Random,
     pub(crate) session_id: Vec<u8>,
     pub(crate) cipher_suite: CipherSuite,
     pub(crate) extensions: Vec<RawExtension>,
+}
+
+impl core::fmt::Debug for ServerHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ServerHello")
+            .field("session_id_bytes", &self.session_id.len())
+            .field("extensions", &self.extensions.len())
+            .field("suites", &self.cipher_suite)
+            .finish()
+    }
 }
 
 impl ServerHello {
@@ -798,4 +818,16 @@ mod tests {
             assert_eq!(validate_new_session_ticket(&message[4..]), expected);
         }
     }
+}
+
+#[test]
+fn debug_omits_payloads() {
+    let hello = ClientHello {
+        legacy_version: 0x0303,
+        random: [219; 32],
+        session_id: alloc::vec![219;32],
+        cipher_suites: Vec::new(),
+        extensions: Vec::new(),
+    };
+    assert!(!alloc::format!("{hello:?} {hello:#?}").contains("219"));
 }

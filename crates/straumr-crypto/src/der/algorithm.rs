@@ -12,11 +12,20 @@ use alloc::vec::Vec;
 ///
 /// DER has one encoding of each, so two are equal exactly if their encodings are. Absent
 /// parameters and `NULL` are not the same.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AlgorithmIdentifier<'a> {
     oid: Oid<'a>,
     /// One element with its tag and length.
     parameters: Option<&'a [u8]>,
+}
+
+impl core::fmt::Debug for AlgorithmIdentifier<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AlgorithmIdentifier")
+            .field("oid", &self.oid)
+            .field("parameter_bytes", &self.parameters.map(<[u8]>::len))
+            .finish()
+    }
 }
 
 impl<'a> AlgorithmIdentifier<'a> {

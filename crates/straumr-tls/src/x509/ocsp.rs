@@ -141,7 +141,7 @@ pub enum OcspCertStatus {
 }
 
 /// One row of the BasicOCSPResponse `responses` list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OcspSingleResponse {
     /// OID of the `CertID.hashAlgorithm` (typically `id-sha1`).
@@ -170,6 +170,16 @@ pub struct OcspSingleResponse {
     /// Optional `nextUpdate` - the time after which the status may not be
     /// authoritative any longer.
     pub next_update: Option<Time>,
+}
+
+impl core::fmt::Debug for OcspSingleResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OcspSingleResponse")
+            .field("hash", &self.hash_alg_oid)
+            .field("serial", &self.serial)
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 /// A signed, DER-encoded RFC 6960 `OCSPResponse`, always a successful one. Its structure is
@@ -1246,7 +1256,7 @@ fn nonce_extension(bytes: &[u8]) -> Extension {
 
 /// Builds a signed `OCSPResponse` carrying a single response for one
 /// `(issuer, leaf)` pair. The response can be signed locally or with an external key.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OcspResponseBuilder {
     id: CertId,
     status: OcspCertStatus,
@@ -1261,6 +1271,16 @@ pub struct OcspResponseBuilder {
     #[cfg(test)]
     extra_certs: Vec<Vec<u8>>,
     nonce: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for OcspResponseBuilder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OcspResponseBuilder")
+            .field("nonce_bytes", &self.nonce.as_ref().map(Vec::len))
+            .field("hash", &self.id.hash)
+            .field("delegated", &self.responder.is_some())
+            .finish()
+    }
 }
 
 impl OcspResponseBuilder {
@@ -1581,18 +1601,36 @@ impl PreparedOcsp {
 ///     reqCert                     CertID,
 ///     singleRequestExtensions [0] EXPLICIT Extensions OPTIONAL }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OcspRequest {
     der: Vec<u8>,
     nonce: Option<Vec<u8>>,
 }
 
+impl core::fmt::Debug for OcspRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OcspRequest")
+            .field("nonce_bytes", &self.nonce.as_ref().map(Vec::len))
+            .field("der_bytes", &self.der.len())
+            .finish()
+    }
+}
+
 /// Builder for an [`OcspRequest`]. Configure the hash algorithm and the
 /// nonce (if any), then call [`build`](Self::build).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OcspRequestBuilder {
     id: CertId,
     nonce: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for OcspRequestBuilder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OcspRequestBuilder")
+            .field("nonce_bytes", &self.nonce.as_ref().map(Vec::len))
+            .field("hash", &self.id.hash)
+            .finish()
+    }
 }
 
 impl OcspRequestBuilder {
@@ -1685,3 +1723,13 @@ impl OcspRequest {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn debug_omits_payloads() {
+    let request = OcspRequest {
+        der: alloc::vec![219;4096],
+        nonce: Some(alloc::vec![219;16]),
+    };
+    let text = alloc::format!("{request:?} {request:#?}");
+    assert!(text.len() < 512 && !text.contains("219"));
+}

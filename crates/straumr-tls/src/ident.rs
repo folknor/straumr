@@ -3,7 +3,7 @@ use alloc::string::String;
 use core::net::IpAddr;
 
 /// A validated TLS reference identity, independent of URL and SNI syntax.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ReferenceName {
     /// A literal address, matched only against an iPAddress SAN.
     Ip(IpAddr),
@@ -11,9 +11,24 @@ pub enum ReferenceName {
     Dns(DnsName),
 }
 
+impl core::fmt::Debug for ReferenceName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Ip(_) => "Ip(..)",
+            Self::Dns(_) => "Dns(..)",
+        })
+    }
+}
+
 /// An ASCII DNS reference name with no trailing root dot.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct DnsName(String);
+
+impl core::fmt::Debug for DnsName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DnsName(..)")
+    }
+}
 
 impl DnsName {
     /// The name as sent in the ClientHello.
@@ -170,5 +185,13 @@ mod tests {
             let parsed = ReferenceName::parse(host).map(|name| name.to_string());
             assert_eq!(parsed.as_deref(), expected, "{host}");
         }
+    }
+}
+
+#[test]
+fn debug_omits_payloads() {
+    for host in ["private.example", "192.0.2.34"] {
+        let name = ReferenceName::parse(host).unwrap();
+        assert!(!alloc::format!("{name:?} {name:#?}").contains(host));
     }
 }

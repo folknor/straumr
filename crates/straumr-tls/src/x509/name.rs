@@ -109,6 +109,12 @@ impl Name {
 /// The attributes by relative distinguished name, with their types as numbers.
 impl core::fmt::Debug for Name {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.der.len() > 128 {
+            return f
+                .debug_struct("Name")
+                .field("der_bytes", &self.der.len())
+                .finish_non_exhaustive();
+        }
         f.debug_list().entries(self.rdns()).finish()
     }
 }

@@ -76,7 +76,7 @@ pub enum ListedSct {
 /// One parsed Signed Certificate Timestamp of version 1 (RFC 6962 §3.2). The
 /// `digitally-signed` blob is kept in its TLS-serialized parts so verification
 /// can reconstruct the exact bytes the log signed.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Sct {
     /// `LogID`: the SHA-256 of the issuing log's `SubjectPublicKeyInfo`.
@@ -92,6 +92,17 @@ pub struct Sct {
     /// The raw signature bytes (for ECDSA, a DER `Ecdsa-Sig-Value`; for RSA,
     /// the PKCS#1 v1.5 signature octets).
     pub signature: Vec<u8>,
+}
+
+impl core::fmt::Debug for Sct {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sct")
+            .field("sig_hash", &self.sig_hash)
+            .field("sig_alg", &self.sig_alg)
+            .field("extension_bytes", &self.extensions.len())
+            .field("signature_bytes", &self.signature.len())
+            .finish()
+    }
 }
 
 /// A trusted Certificate-Transparency log, as supplied by the relying party.
@@ -581,3 +592,17 @@ fn check_all(scts: &[ListedSct], verify: impl Fn(&Sct) -> SctVerification) -> Ch
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn debug_omits_payloads() {
+    let item = ListedSct::V1(Sct {
+        log_id: [219; 32],
+        timestamp: 42,
+        extensions: alloc::vec![219;4096],
+        signature: alloc::vec![219;4096],
+        sig_hash: 4,
+        sig_alg: 3,
+    });
+    let text = alloc::format!("{item:?} {item:#?}");
+    assert!(text.len() < 512 && !text.contains("219"));
+}

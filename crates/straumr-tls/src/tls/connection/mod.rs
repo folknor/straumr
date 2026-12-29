@@ -102,7 +102,7 @@ pub enum Step {
 /// algorithm identified by `scheme` (the signature operation applies the
 /// scheme's own hashing/padding) and resumes via
 /// [`Connection::provide_signature`].
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SignatureRequest {
     /// IANA `SignatureScheme` code point (RFC 8446 §4.2.3) negotiated for this
     /// handshake - the algorithm the returned signature must use.
@@ -110,6 +110,15 @@ pub struct SignatureRequest {
     /// The exact bytes to sign: the TLS 1.3 `CertificateVerify` signature input
     /// (the 64-octet pad, context string, `0x00`, and transcript hash).
     pub message: Vec<u8>,
+}
+
+impl core::fmt::Debug for SignatureRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignatureRequest")
+            .field("scheme", &self.scheme)
+            .field("message_bytes", &self.message.len())
+            .finish()
+    }
 }
 
 /// What a completed handshake settled, from [`Connection::handshake_info`].
@@ -888,4 +897,14 @@ fn feed_engine(
             return (engine, Ok(()));
         }
     }
+}
+
+#[test]
+fn debug_omits_payloads() {
+    let request = SignatureRequest {
+        scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
+        message: alloc::vec![219;4096],
+    };
+    let text = alloc::format!("{request:?} {request:#?}");
+    assert!(text.len() < 512 && !text.contains("219"));
 }

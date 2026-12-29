@@ -167,9 +167,12 @@ impl core::fmt::Display for Oid<'_> {
     }
 }
 
-/// As it is displayed.
+/// Short identifiers use dotted notation. Longer ones show only the size.
 impl core::fmt::Debug for Oid<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.len() > 32 {
+            return write!(f, "Oid({} bytes)", self.0.len());
+        }
         core::fmt::Display::fmt(self, f)
     }
 }
@@ -231,7 +234,7 @@ impl core::fmt::Display for OidBuf {
 /// As the [`Oid`] is.
 impl core::fmt::Debug for OidBuf {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&self.as_oid(), f)
+        core::fmt::Debug::fmt(&self.as_oid(), f)
     }
 }
 

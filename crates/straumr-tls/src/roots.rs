@@ -440,12 +440,19 @@ pub struct WebpkiRoots {
 /// A root of the bundle that this crate cannot use. It prints as the SHA-256
 /// fingerprint of the certificate, by which it can be looked up, and the reason.
 #[cfg(feature = "webpki-roots")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct SkippedRoot {
     /// The certificate as it is in the bundle.
     pub der: &'static [u8],
     pub reason: crate::tls::StoreError,
+}
+
+#[cfg(feature = "webpki-roots")]
+impl core::fmt::Debug for SkippedRoot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
 }
 
 #[cfg(feature = "webpki-roots")]
@@ -462,7 +469,7 @@ impl core::fmt::Display for SkippedRoot {
 
 /// What [`RootCertStore::add_native_roots_reporting`] did.
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 #[must_use = "check outcome() even when zero new roots were added"]
 pub struct NativeRoots {
@@ -481,9 +488,23 @@ pub struct NativeRoots {
     source_error: Option<(RootSetting, usize, alloc::sync::Arc<std::io::Error>)>,
 }
 
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Debug for NativeRoots {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NativeRoots")
+            .field("loaded", &self.loaded)
+            .field("accepted", &self.accepted)
+            .field("rolled_back", &self.rolled_back)
+            .field("sources", &self.sources.len())
+            .field("skipped", &self.skipped.len())
+            .field("source_error", &self.source_error.is_some())
+            .finish()
+    }
+}
+
 /// A file or a certificate in it that [`NativeRoots`] left out.
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Skipped {
     pub path: std::path::PathBuf,
@@ -491,6 +512,16 @@ pub struct Skipped {
     /// `None` when the whole file was left out.
     pub index: Option<usize>,
     pub reason: SkipReason,
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Debug for Skipped {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Skipped")
+            .field("index", &self.index)
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 /// Why something was left out of [`NativeRoots`]. Quotes nothing from the file.
@@ -761,13 +792,38 @@ where
     }
 }
 
-/// With the path: this is the report the caller asked for, not an error.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl Skipped {
+    /// Include the escaped path for a trusted destination.
+    pub fn with_path(&self) -> impl core::fmt::Display + '_ {
+        core::fmt::from_fn(move |f| write!(f, "{:?}: {self}", self.path))
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[test]
+fn debug_omits_root_paths() {
+    let skip = Skipped {
+        path: "private-user\nfile".into(),
+        index: Some(4),
+        reason: SkipReason::NotAFile,
+    };
+    let report = NativeRoots {
+        skipped: alloc::vec![skip.clone();1000],
+        ..Default::default()
+    };
+    let text = alloc::format!("{skip} {skip:?} {report:#?}");
+    assert!(text.len() < 512 && !text.contains("private-user"));
+    let detail = alloc::format!("{}", skip.with_path());
+    assert!(detail.contains("private-user") && !detail.contains('\n'));
+}
+
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl core::fmt::Display for Skipped {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.index {
-            Some(i) => write!(f, "{} #{i}: {}", self.path.display(), self.reason),
-            None => write!(f, "{}: {}", self.path.display(), self.reason),
+            Some(i) => write!(f, "certificate #{i}: {}", self.reason),
+            None => write!(f, "source: {}", self.reason),
         }
     }
 }

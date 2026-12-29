@@ -301,58 +301,6 @@ The queued DNS timeout constructs a string payload directly in `Target::dial`. S
 
 # What Debug shows
 
-## DIAG-047 - Keys and identifiers print whole fields
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`der/algorithm.rs::AlgorithmIdentifier` derives Debug over arbitrary parameter bytes. `keys/mod.rs::SubjectPublicKeyInfo` derives it over that identifier and the full key slice. Only framing is established. Even ordinary public keys make long lines. `der/oid.rs` implements Debug via Display, which first materializes a vector of u128 arcs and may print the whole body in hex. Compare the deliberately opaque Debug of `Reader`, PEM blocks, `Choice`, private keys and secret buffers. I found no production log call here emitting these structures or evidence of an actual secret in a log.
-
-Use bounded Debug with known names and lengths, and keep full encodings available by explicit request. Stream OID display if full rendering is needed. Test a sentinel byte sequence and a long field for bounded output. A lint can reject derived Debug on the borrowed input types. It cannot determine the sensitivity of arbitrary bytes a caller formats separately.
-
-## DIAG-048 - A hello prints names and protocols as numbers
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Internal debug derives give a different answer from the public peeker.** `peek.rs::ClientHelloInfo` deliberately prints presence and count. `codec/handshake.rs` derives Debug for ClientHello and ServerHello including raw extension bodies, session ID and random. A debug print of the internal hello can therefore include the same name and protocol bytes as integer lists. I found no production event printing those structs. Restrict detailed derives to tests or share count-only formatting, and use a lint on raw handshake types plus a sentinel test for both textual and byte-list renderings. Keep the existing peeker and Stapled formatting tests.
-
-## DIAG-049 - A request to sign prints all its bytes
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`connection/mod.rs::SignatureRequest` derives Debug for a public, freely constructible message vector. Normal requests contain padding, context and a transcript digest. This is neither a private key nor a raw transcript. It is still a connection-specific value and a long byte dump, and callers may supply arbitrary contents. I found no automatic event printing it. Follow `CertChain` and print the scheme and length only. Test a sentinel vector in both Debug formats.
-
-## DIAG-050 - Reference names and issuer policies print names and fingerprints
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Debug deserves a separate privacy check.** `CertChain` and `CertFields` already conceal the contents. Derived Debug for `ReferenceName` and `DnsName` includes the complete DNS name or address, and `IssuerPolicy` includes every private anchor fingerprint. The latter also grows with the entire configured set. I found no production PKI event emitting those values. Keep deliberate name rendering via Display, use variant and count summaries for incidental Debug, and test with sentinel names, addresses and fingerprints. Whether a caller deliberately prints a name cannot be enforced inside TLS.
-
-## DIAG-051 - OCSP requests and responses print what they hold
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**OCSP formatting depends on which stage is printed.** `OcspResponse` prints a length. Derived Debug on `OcspRequest` prints all DER and its nonce again. Both builders print the nested CertId including issuer Name TLV, key bits and serial. The response builder also prints the issuer subject, optional responder certificate and nonce. This can expose names and correlate requests. These are public data structures with private fields. Use manual bounded summaries giving the stage, hash choice, nonce presence and lengths. Require a formatting test with distinctive bytes in both compact and pretty Debug, including delegated responses. A rule against derived Debug on these owners would catch regressions.
-
-## DIAG-052 - Name constraints print mailboxes and addresses
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Names lose their formatting protection in constraints.** `extension::GeneralName` hides every value and `cert/parse/checked.rs::SubjectAltNames` hides its contents. `name_constraints.rs` derives Debug for DnsSubtree, HostSubtree, EmailSubtree and IpSubtree. `Certificate::name_constraints()` therefore yields a printable tree with mailbox local parts, domains and IP addresses. Hide payloads at each leaf and summarize NameSubtrees by count and form. Test the leaves separately as well as both lists. This follows the name convention in `reference/error-model.md`.
-
-## DIAG-053 - Serial numbers, SCTs and names print without a bound
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Rows and opaque fields.** `serial.rs` derives Debug down through Magnitude, exposing the padded inline array or the entire wide number. That propagates into RevokedCertificate and OcspSingleResponse, which also prints both issuer hashes. `sct.rs` prints opaque extensions and signatures through Sct and ListedSct. These can identify certificates or create large diagnostic records. They are not private signing keys. Use length or presence summaries with explicit accessors for deliberate inspection. Add tests for wide numbers and long opaque values. `name.rs::Name::fmt` already hides attribute values but walks and prints every RDN and attribute OID. Limit the preview and report omissions, with a length test for a large name. I found no direct production logging of these objects. The exposure occurs when a caller formats them.
-
-## DIAG-054 - Reports on roots print paths and whole certificates
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`Skipped::Display` uses `path.display()` directly. A filename containing a line break can split an operator's line. Derived `Debug` on `Skipped` and `NativeRoots` shows full paths, including home directories, and expands every entry. The marker test protects file contents only. `SkippedRoot::Display` already uses a fingerprint, but its derived `Debug` expands the entire public DER byte array. This concerns callers formatting reports. The process events themselves contain counts.
-
-Use bounded default formatting, explicit path access and an escaped opt-in detailed renderer. Give `SkippedRoot` the same fingerprint in both forms. Add marker tests for a username, newline, long path, large skip list and DER. A lint can reject derived Debug on these report types.
-
 ## DIAG-057 - Requests and errors of the client print every field name
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
