@@ -63,7 +63,7 @@ use std::{
 };
 use straumr_base::panics::discard;
 use straumr_http_core::{
-    OwnedRequestHead,
+    HeaderField, OwnedRequestHead,
     h2::{
         ErrorCode,
         conn::{
@@ -71,7 +71,6 @@ use straumr_http_core::{
             ResponseHead, ResponsePlan, SendError, ServerConn, Urgency,
         },
         frame::StreamId,
-        hpack::HeaderField,
     },
 };
 

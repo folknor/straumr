@@ -1,8 +1,5 @@
 //! Conversion between borrowed wire fields and the owned HTTP API.
-use crate::{
-    Headers, Status,
-    h2::hpack::{HeaderField, HeaderList},
-};
+use crate::{HeaderField, Headers, Status, h2::hpack::HeaderList};
 use http::{
     HeaderMap, HeaderName, HeaderValue,
     header::{InvalidHeaderName, InvalidHeaderValue},

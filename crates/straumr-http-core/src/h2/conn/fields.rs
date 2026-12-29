@@ -14,14 +14,14 @@
 //! decoded section with it.
 
 use crate::{
-    Limits, OverLimit, OwnedRequestHead, PeerError,
+    HeaderField, Limits, OverLimit, OwnedRequestHead, PeerError,
     method::Kind,
     status::{ResponseKind, response_kind},
 };
 
 use super::error::{Malformed, Rejection};
 use crate::h2::{
-    hpack::{CompleteSection, HeaderField, HeaderList},
+    hpack::{CompleteSection, HeaderList},
     request_meta::Measured,
 };
 

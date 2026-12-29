@@ -63,7 +63,9 @@ mod http_types;
 pub use http_types::HeaderMapError;
 mod limits;
 mod memchr;
+mod message;
 mod method;
+pub use message::{HeaderField, OutgoingBody};
 mod out;
 mod parse;
 mod preface;
@@ -117,7 +119,7 @@ pub use raw::{
 pub use scheme::{Transport, WebScheme};
 pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};
 pub use status::{FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass};
-pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
+pub use write::{BodyPlan, Output, ResponseHeadRef};
 
 /// Drivers move these between threads.
 #[cfg(test)]

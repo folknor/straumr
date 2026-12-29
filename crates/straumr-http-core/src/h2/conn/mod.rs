@@ -31,7 +31,7 @@
 //! ```
 //! use straumr_http_core::h2::conn::{Config, Event, ResponsePlan, ServerConn};
 //! use straumr_http_core::h2::frame::{self, Frame, StreamId};
-//! use straumr_http_core::h2::hpack::{Encoder, HeaderField};
+//! use straumr_http_core::{HeaderField,h2::hpack::{Encoder}};
 //!
 //! // What a client sends: the preface, its SETTINGS, and one request.
 //! let mut wire = straumr_http_core::H2_PREFACE.to_vec();
@@ -152,7 +152,10 @@ use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{
     self, Decoded, Frame, FrameHeader, FrameType, MAX_WINDOW, SettingId, SettingValues, StreamId,
 };
-use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
+use crate::{
+    HeaderField,
+    h2::hpack::{Decoder, Encoder, HeaderList},
+};
 
 /// The connection's limits and budgets. Every value has a secure default;
 /// each setter documents what the value costs. One whose name begins with `try_`

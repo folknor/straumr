@@ -15,12 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_http_core::{
-    Authority, OriginForm,
+    Authority, HeaderField, OriginForm,
     h2::{
         ErrorCode,
         conn::{self, ClientConn, Event, RequestMarks, RequestParts, ResetCause, Scheme},
         frame::StreamId,
-        hpack::{HeaderField, HeaderList},
+        hpack::HeaderList,
     },
 };
 use straumr_server::{

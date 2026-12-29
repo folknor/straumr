@@ -13,12 +13,12 @@
 use straumr_http_core::h2::{
     conn::{self, Event, RequestMarks, RequestParts, Scheme},
     frame::{self, Frame, FrameType, StreamId},
-    hpack::{Decoder, Encoder, HeaderField, HeaderList},
+    hpack::{Decoder, Encoder, HeaderList},
 };
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, FinalStatus, Limits, Method, OriginForm, OutgoingBody,
-    Request, Response, ResponseHeadRef, ServerConn, ServerEvent, h2::ErrorCode, parse_request_head,
-    parse_response_head,
+    ClientConn, ClientEvent, FieldSpan, FinalStatus, HeaderField, Limits, Method, OriginForm,
+    OutgoingBody, Request, Response, ResponseHeadRef, ServerConn, ServerEvent, h2::ErrorCode,
+    parse_request_head, parse_response_head,
 };
 
 /// The same letters, so that Huffman coding gives them one length as well.

@@ -231,7 +231,7 @@ impl RequestPolicy {
         let left = headers
             .iter()
             .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
-                left.checked_sub(h2::hpack::HeaderField::from((k, v)).size())
+                left.checked_sub(straumr_http_core::HeaderField::from((k, v)).size())
             });
         if left.is_none() {
             return Err(AdmissionFailure::Limit(LimitKind::RequestFieldBytes));

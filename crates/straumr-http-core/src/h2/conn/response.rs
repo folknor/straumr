@@ -3,10 +3,10 @@
 use super::{ResponsePlan, SendError, ServerConn};
 use crate::h2::frame::StreamId;
 use crate::headers::LowercaseFields;
+use crate::message::Announced;
 use crate::method::Kind;
 use crate::status::{ResponseKind, response_kind};
 use crate::wire::{Digits, decimal};
-use crate::write::Announced;
 use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 
 /// A [`Response`] that has been checked, as an HTTP/2 head.
@@ -248,7 +248,7 @@ mod tests {
     fn a_response_to_the_get_of_an_extended_connect_opens_no_tunnel() {
         use super::super::{Config, Event};
         use crate::h2::frame::{self, Frame};
-        use crate::h2::hpack::{Encoder, HeaderField};
+        use crate::{HeaderField, h2::hpack::Encoder};
 
         let stream = crate::h2::tests::sid(1);
         let mut block = Vec::new();

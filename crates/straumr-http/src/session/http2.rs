@@ -1,9 +1,9 @@
 //! Multiplexed HTTP/2 adapter. The connection owns framing and flow control.
 use super::*;
+use straumr_http_core::HeaderField;
 use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, Event, PeerGoAway, Receiving, ResetCause},
-    hpack::HeaderField,
 };
 
 pub(super) struct H2Engine {

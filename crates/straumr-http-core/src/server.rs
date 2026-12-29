@@ -7,6 +7,7 @@ use crate::{
     buffer::Buffer,
     fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
     memchr::find_byte,
+    message::{Announced, OutgoingBody},
     method::Kind,
     out::OutBody,
     parse::{
@@ -16,7 +17,7 @@ use crate::{
     preface::is_h2_preface,
     status::{HandOff, ResponseKind, response_kind, write_status_line},
     wire::{push_framing, write_field},
-    write::{Announced, BodyPlan, OutgoingBody, Output, ResponseHeadRef},
+    write::{BodyPlan, Output, ResponseHeadRef},
 };
 
 /// What a [`ServerConn`] has for the caller after [`poll`](ServerConn::poll).

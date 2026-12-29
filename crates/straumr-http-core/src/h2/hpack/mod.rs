@@ -27,7 +27,7 @@
 //! # Examples
 //!
 //! ```
-//! use straumr_http_core::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
+//! use straumr_http_core::{HeaderField,h2::hpack::{Decoder, Encoder, HeaderList}};
 //!
 //! let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 //! let mut block = Vec::new();
@@ -81,8 +81,8 @@ impl TableSize {
 }
 
 use super::request_meta::Summary;
+use crate::HeaderField;
 use crate::h2::error::ErrorCode;
-use crate::redact::{Hidden, Name};
 
 /// The size RFC 7541 and RFC 9113 count for each field on top of its name
 /// and value.
@@ -154,58 +154,11 @@ impl fmt::Display for HpackError {
 
 impl std::error::Error for HpackError where Self: Send + Sync + 'static {}
 
-/// One field: a name, a value, and whether it must never be put in a
-/// dynamic table (the never-indexed representation, RFC 7541 section
-/// 6.2.3, which a proxy must keep when it forwards the field).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct HeaderField<'a> {
-    /// The name, as sent (HTTP/2 requires lowercase; the connection checks).
-    pub name: &'a [u8],
-    /// The value.
-    pub value: &'a [u8],
-    /// Never indexed.
-    pub sensitive: bool,
-}
-
-impl<'a> HeaderField<'a> {
-    /// A field that may be indexed.
-    #[must_use]
-    pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
-        Self {
-            name,
-            value,
-            sensitive: false,
-        }
-    }
-
-    /// A field that must never be indexed.
-    #[must_use]
-    pub const fn sensitive(name: &'a [u8], value: &'a [u8]) -> Self {
-        Self {
-            name,
-            value,
-            sensitive: true,
-        }
-    }
-
+impl HeaderField<'_> {
     /// The size RFC 9113 counts for this field: name, value, and 32.
     #[must_use]
     pub const fn size(&self) -> usize {
         field_size(self.name.len(), self.value.len())
-    }
-}
-
-impl fmt::Debug for HeaderField<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match Name(self.name).text().filter(|_| !self.sensitive) {
-            Some(name) => f.write_str(name)?,
-            None => Hidden(self.name).fmt(f)?,
-        }
-        write!(f, ": {:?}", Hidden(self.value))?;
-        if self.sensitive {
-            f.write_str(" (never indexed)")?;
-        }
-        Ok(())
     }
 }
 

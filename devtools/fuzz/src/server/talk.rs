@@ -9,10 +9,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use straumr_fuzz_engine::{Marks, Seed};
-use straumr_http_core::{
-    H2_PREFACE,
-    h2::hpack::{Encoder, HeaderField},
-};
+use straumr_http_core::{H2_PREFACE, HeaderField, h2::hpack::Encoder};
 use straumr_server::FailureCause;
 
 use super::{Act, Entry, Got, Mute, Outcome, Peer, SETUP, Setup, UPGRADE, h1, h2, long, run};

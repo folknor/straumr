@@ -33,14 +33,6 @@ place is said in the hygiene accounts.
 
 # Writing and state of HTTP/1.1
 
-## MSG-044 - What a message means depends on modules of one protocol
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`status::response_kind`, `must_be_empty` and `OutgoingBody::announce` are a good nucleus. Both protocols already call them. Keep 205 sender emptiness separate from receiver framing, as `tests/connection_control.rs` explicitly verifies. Likewise the 304 framing fields allowed by ResponseKind and the narrower capabilities of the high-level builder are different questions. The single scanner's fast and resumed field paths both use `field_line`. These are examples to preserve.
-
-Move method, target, field roles, status, announcement and common head views into a message layer within http-core. Keep HTTP/1 line framing, connection persistence, preface recognition and transfer coding below it. At present HTTP/2 imports `write::Announced` from a module implementing ServerConn methods, `http_types.rs` routes generic map collection through HTTP/2 HeaderField, and `limits.rs` depends on frame and HPACK constants while estimating HTTP/2 list room from HTTP/1 line costs. Move the shared borrowed field including sensitivity above both protocols. Put protocol-specific bounds with the protocol and the conversion budget with the mapper that incurs it. Preserve a common public configuration error vocabulary.
-
 ## MSG-046 - Storage, preparation and state of an exchange share modules
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*

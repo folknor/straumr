@@ -60,7 +60,7 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::h2::hpack::{Encoder, HeaderField};
+/// use straumr_http_core::{HeaderField,h2::hpack::{Encoder}};
 ///
 /// let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 /// let mut block = Vec::new();

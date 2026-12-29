@@ -9,7 +9,7 @@
 use super::error::Malformed;
 use super::fields::{self, ResponseFraming};
 use super::{RequestParts, SendError, StatusField};
-use crate::h2::hpack::{Encoder, HeaderField};
+use crate::{HeaderField, h2::hpack::Encoder};
 use crate::{
     headers::LowercaseFields,
     method::Kind,
@@ -87,10 +87,14 @@ impl<'a> Section<'a> {
         let kind = Kind::from(&request.method);
         let connect =
             fields::Form::of(request.method.as_str().as_bytes(), false) == fields::Form::Connect;
-        let target=match request.target.origin{
-            None if connect=>None,
-            Some((scheme,path)) if !connect && crate::TargetForm::allows_path(kind,path.as_str().as_bytes())=>Some((scheme,path.as_str())),
-            _=>return Err(SendError::Field(Malformed::Path)),
+        let target = match request.target.origin {
+            None if connect => None,
+            Some((scheme, path))
+                if !connect && crate::TargetForm::allows_path(kind, path.as_str().as_bytes()) =>
+            {
+                Some((scheme, path.as_str()))
+            }
+            _ => return Err(SendError::Field(Malformed::Path)),
         };
         let marks = request.marks;
         let mut section = Self {

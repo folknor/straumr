@@ -231,7 +231,7 @@ impl<'a> RequestTarget<'a> {
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::h2::{conn::{RequestMarks, RequestParts, Scheme}, hpack::HeaderField};
+/// use straumr_http_core::{HeaderField,h2::conn::{RequestMarks,RequestParts,Scheme}};
 ///
 /// let head = RequestParts {
 ///     method: straumr_http_core::Method::GET,
