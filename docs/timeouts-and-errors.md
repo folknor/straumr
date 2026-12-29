@@ -1263,7 +1263,7 @@ A process can have several servers, also with one `App`. These numbers tell them
 
 - The `id` of a connection is unique in the process, in the events as in `ContextInfo::id`. So the log
   of an application and the diagnostics can be joined by it alone.
-- `server`, in the diagnostics, is the number of a server in the process. `ServerStats::server()` has it, and `ServerListening` says which ports it has. It is zero for a
+- `server`, in the diagnostics, is the number of a server in the process. `ServerStats::server()` has it, and `ServerListening` says which ports it has. It is `None` for a
   `serve_connection`, which has no server.
 - `listener` counts the listeners of one server, from the field `listener` of either web server, or is what
   `blocking::Server::with_listener` was given. It is zero otherwise, so set it if the listeners of

@@ -383,7 +383,7 @@ events! {
     /// ends with the last one.
     ///
     /// Events of a server have its number, which is unique in the process and counts from
-    /// one. [`ServerListening`](Self::ServerListening) says what it listens on. Zero is no
+    /// one. [`ServerListening`](Self::ServerListening) says what it listens on. `None` means no
     /// server of straumr's, as for a stream that the application has accepted itself.
     ServerAcceptFailed {
         server: Option<ServerId>,
@@ -510,7 +510,7 @@ events! {
         total: u64,
     },
     /// A request took longer than `App::request_timeout` gives it. It has the numbers of its
-    /// connection and listener, both zero for a request made in the process. The layer that
+    /// connection and listener. An in-process request can lack a connection number. The layer that
     /// found it out does not know the server.
     ServerRequestTimeout {
         stream: Option<u32>,

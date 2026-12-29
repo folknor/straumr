@@ -528,7 +528,10 @@ Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
 which embeds the Boa JavaScript engine. **The dependency on Boa is probably
 temporary.** Without `pac` on those platforms, a configured PAC script fails
 with `Error::MissingEngine`, and WPAD discovery counts as having found nothing,
-which `straumr-diagnostics` reports as `ProxyDiscoveryEngineMissing`.
+which `straumr-diagnostics` reports as `ProxyDiscovery` with cause `MissingEngine`.
+The event identifies the search stage, candidate position if available, and the
+fallback action. Cached results share one report. An empty search is debug-level,
+and a missing engine or an unreachable script produces a warning.
 
 A script given as text (`Resolver::pac_script`, `PacSource::Text`) is run by
 CFNetwork on macOS, also with the `pac` feature on. On every other platform,
