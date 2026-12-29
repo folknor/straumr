@@ -36,7 +36,7 @@ fn build_nc_chain(
     int_nc: Option<crate::x509::Extension>,
     int_subject: &DistinguishedName,
     int_sans: &[crate::x509::GeneralName],
-    leaf_subject: &DistinguishedName,
+    leaf_subject: &dyn crate::x509::ToName,
     leaf_sans: &[crate::x509::GeneralName],
     leaf_extra: &[crate::x509::Extension],
 ) -> (Certificate, Certificate, Certificate) {
@@ -95,7 +95,7 @@ fn build_nc_chain(
     ];
     if !leaf_sans.is_empty() {
         let mut san = subject_alt_name(leaf_sans).unwrap();
-        san.critical = leaf_subject == &DistinguishedName::new();
+        san.critical = leaf_subject.to_name().unwrap().is_empty();
         leaf_exts.push(san);
     }
     leaf_exts.extend_from_slice(leaf_extra);
@@ -186,7 +186,7 @@ fn raw_name(rdns: &[(Oid<'_>, u8, &str)]) -> Vec<u8> {
 /// an intermediate carrying `nc`.
 fn leaf_under(
     nc: crate::x509::Extension,
-    leaf_subject: &DistinguishedName,
+    leaf_subject: &dyn crate::x509::ToName,
     leaf_sans: &[crate::x509::GeneralName],
 ) -> Result<(), Error> {
     let (root, int, leaf) = build_nc_chain(
@@ -711,4 +711,21 @@ fn anchor_name_constraints_cover_every_form() {
         why(verify_nc_chain(&root, &int, &leaf)),
         Fault::at(Reason::NameConstraint(NameForm::Unsupported), 0)
     );
+}
+
+#[test]
+fn every_plausible_common_name_is_constrained_on_a_sanless_server_leaf() {
+    use crate::x509::{GeneralName::Dns, Name};
+    use straumr_crypto::der::tag::UTF8_STRING;
+    let inside = (oid::COMMON_NAME, UTF8_STRING, "www.corp.example");
+    let outside = (oid::COMMON_NAME, UTF8_STRING, "www.other.example");
+    let nc = || nc_ext_raw(&[Dns("corp.example".into()).to_der()], &[], true);
+    for order in [[outside, inside], [inside, outside]] {
+        let subject = Name::from_der(&raw_name(&order)).unwrap();
+        assert_eq!(
+            why(leaf_under(nc(), &subject, &[])),
+            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        );
+        leaf_under(nc(), &subject, &[Dns("www.corp.example".into())]).unwrap();
+    }
 }

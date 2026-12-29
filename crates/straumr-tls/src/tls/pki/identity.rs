@@ -38,6 +38,18 @@ impl SubjectAltNames<'_> {
     }
 }
 
+pub(super) struct PresentedDns<'a>(&'a str);
+
+impl<'a> PresentedDns<'a> {
+    pub(super) fn new(name: &'a str) -> Self {
+        Self(strip_trailing_dot(name))
+    }
+
+    pub(super) fn wildcard_suffix(&self) -> Option<&'a str> {
+        self.0.strip_prefix("*.")
+    }
+}
+
 /// Whether one of the dNSNames `patterns` of a certificate is for `host`, whatever the case of
 /// its letters. A pattern may have a wildcard for the leftmost label (`*.example.com` matches
 /// `a.example.com` but not `example.com` or `a.b.example.com`), and one trailing dot
@@ -51,11 +63,11 @@ fn dns_names_match(patterns: &[&str], host: &DnsName) -> bool {
     let rest = name.split_once('.').map(|(_, rest)| rest);
     let mut wildcards_refused = false;
     patterns.iter().any(|pattern| {
-        let pattern = strip_trailing_dot(pattern);
+        let pattern = PresentedDns::new(pattern);
         // RFC 6125 §6.4.3: the wildcard is all of the leftmost label (`f*.example.com` is
         // none) and covers exactly one.
-        let Some(suffix) = pattern.strip_prefix("*.") else {
-            return pattern.eq_ignore_ascii_case(name);
+        let Some(suffix) = pattern.wildcard_suffix() else {
+            return pattern.0.eq_ignore_ascii_case(name);
         };
         let Some(rest) = rest.filter(|rest| rest.eq_ignore_ascii_case(suffix)) else {
             return false;

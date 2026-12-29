@@ -10,8 +10,8 @@ use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 
 /// Whether certificate authorities may certify a peer with P-256 keys.
 ///
-/// Chrome and Firefox stop accepting that in public chains on 2027-03-15. The
-/// default here still accepts it, and will change. Every issuer of the path is
+/// The default accepts P-256 issuers. See the TLS trust guide for the
+/// transition schedule. Every issuer of the path is
 /// judged, the trust anchor included even if the peer does not send it, whichever
 /// store it came from: a root does not become private by being added by hand. The
 /// peer's own key is not judged here, and neither is a certificate that is trusted
@@ -57,9 +57,12 @@ impl IssuerPolicy {
     /// trust list, which has a chain of its own with an anchor of its own. Both
     /// have to be named then.
     pub fn only_private_p256(anchors: impl IntoIterator<Item = crate::CertSha256>) -> Self {
-        Self(P256::Private(
-            anchors.into_iter().map(|hash| hash.0).collect(),
-        ))
+        let anchors: BTreeSet<_> = anchors.into_iter().map(|hash| hash.0).collect();
+        if anchors.is_empty() {
+            Self::refuse_p256()
+        } else {
+            Self(P256::Private(anchors))
+        }
     }
 
     /// Refuses them without exception.
@@ -74,11 +77,7 @@ impl IssuerPolicy {
 
     /// Whether no anchor makes a P-256 issuer acceptable.
     pub(crate) fn refuses_p256_always(&self) -> bool {
-        match &self.0 {
-            P256::Accepted => false,
-            P256::Private(anchors) => anchors.is_empty(),
-            P256::Refused => true,
-        }
+        matches!(self.0, P256::Refused)
     }
 
     /// Whether issuers of a path that ends at this certificate may have P-256
@@ -123,6 +122,15 @@ mod tests {
     struct Party {
         name: Name,
         key: EcdsaPrivateKey,
+    }
+
+    #[test]
+    fn an_empty_private_set_is_unconditional_refusal() {
+        let empty = IssuerPolicy::only_private_p256([]);
+        assert_eq!(empty, IssuerPolicy::refuse_p256());
+        assert!(empty.restricts() && empty.refuses_p256_always());
+        assert!(!empty.permits_p256_below(&[0; 32]));
+        assert_eq!(IssuerPolicy::default(), IssuerPolicy::accept_p256());
     }
 
     fn party(name: &str, curve: CurveId) -> Party {

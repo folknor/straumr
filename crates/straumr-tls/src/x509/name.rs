@@ -314,13 +314,11 @@ impl DistinguishedName {
     }
 }
 
-/// The last common name of the subject that comes next in `reader`, and every
+/// Every common name of the subject that comes next in `reader`, and every
 /// `emailAddress` in it: a name constraint applies to all of them.
-pub(crate) fn read_subject(
-    reader: &mut Reader<'_>,
-) -> Result<(Option<String>, Vec<String>), Error> {
+pub(crate) fn read_subject(reader: &mut Reader<'_>) -> Result<(Vec<String>, Vec<String>), Error> {
     let field = NameField::Subject;
-    let mut common_name = None;
+    let mut common_names = Vec::new();
     let mut emails = Vec::new();
     walk(field, reader, |_, attribute| {
         let text = || {
@@ -328,13 +326,13 @@ pub(crate) fn read_subject(
                 .map_err(|fault| field.breaks(fault.in_name()))
         };
         match attribute.oid {
-            oid::COMMON_NAME => common_name = Some(text()?),
+            oid::COMMON_NAME => common_names.push(text()?),
             oid::EMAIL_ADDRESS => emails.push(text()?),
             _ => {}
         }
         Ok(())
     })?;
-    Ok((common_name, emails))
+    Ok((common_names, emails))
 }
 
 /// Reads one `Name` and hands each attribute to `f` once it is checked, with the

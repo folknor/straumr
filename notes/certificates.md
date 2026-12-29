@@ -45,12 +45,6 @@ Give certificate extensions a closed set of known kinds plus an explicit unknown
 
 Have `walk_general_names` yield a framed entry with a single fallible conversion to a borrowed decoded name, including a framed unsupported variant. Use separate collectors for CSR, path and signing. Keep selective inspection lazy. The five public form accessors validate the requested form, and `check_structure` deliberately asks only about DNS. Preserve the walk's deferred unsupported result so a later malformed entry is still reported. Keep subtree interpretation separate from SAN interpretation.
 
-## CERT-009 - The last common name wins before anybody has decided that
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`name.rs::read_subject` additionally chooses the last common name by overwriting an Option, while retaining every subject email. That choice is made before `tls/pki/name_constraints.rs` decides whether to consider a plausible legacy DNS common name on a leaf without SAN. A different attribute order can therefore change which value is considered. The public `Name::attributes` exposes all occurrences. This is a surprising projection, not a claim that TLS authenticates a common name. Retain the ordered occurrences and put the choice and a multiple-CN test at the fallback policy.
-
 ## CERT-010 - A certificate that was read strictly is read again
 
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
@@ -457,18 +451,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 **Offline and live policy construction disagree about contradictory settings.** `verify::CertificatePolicy::new` selects modern signatures and the default issuer rule. Its two setters replace fields independently and always succeed. In `src/tls/policy.rs`, `Requested::resolved_issuers` derives a refusal rule when chain signatures exclude P-256 and rejects an explicit incompatible issuer rule. The offline API can represent that combination without warning. This is a difference in configuration feedback, not evidence that a signature check is skipped. Move resolution into a shared constructor for the pair, preserve the distinction between default and explicit, and require the resolved pair in `Trust`. Table-test both setter orders and both entry points, including an empty private set. Keep the ability to ask an offline policy about an empty store, which the integration tests use.
 
-## CERT-055 - Two empty issuer policies are not equal
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Equivalent issuer policies have different identities.** `issuers.rs` collects an empty private list as `P256::Private(empty)`. It and `Refused` agree in `restricts`, `refuses_p256_always` and `permits_p256_below`, but derived equality and Debug distinguish them. Canonicalize the empty set at construction and assert equality and decisions. The default change mentioned in the type documentation and `docs/tls-trust.md` is a maintenance decision, with the date repeated in both. Neither is a clock switch. Keep the timetable in one guide and test effective defaults across profiles. `search::Verifier::new` for tests explicitly pins acceptance even in tests described as unrelated to issuer policy. Use the default there or name acceptance in fixtures that depend on it. A test comparing the ordinary fixture with production defaults can hold that distinction.
-
-## CERT-056 - The empty name has an owner that one check does not use
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**A format constant already has an owner.** `name_constraints::enforce_constraints_on_cert` compares the subject with `[0x30, 0]`. `src/x509/name.rs` defines `EMPTY_NAME`, visible through `crate::x509` and used by strict decoding. They agree. Use that constant or a subject method and flag literal empty-name comparisons in production. The numeric declaration lint cannot see this expression.
-
 ## CERT-057 - An expired certificate and one that is not valid yet are the same answer
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
@@ -512,12 +494,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 `check_names` manually lists five subtree vectors and repeats the subject-email fallback from `enforce_constraints_on_cert`. The latter separately lists each form in excluded and permitted evaluation. `x509/name_constraints.rs` owns the form set and subtree decoding, and `SubjectAltNames::add` owns SAN projection. The five supported forms agree today. The charge is deliberately coarse, including a subject allowance. Give the projected names and subtree collections their own cost methods and require an exhaustive decision per `GeneralNameForm` for supported comparison or unsupported-form intersection. Preserve per-CA permitted sets, excluded precedence and the conservative accounting contract.
 
 `uri_names_host`, `uri_in_subtree` and `uri_excluded_hit` independently request both readings of a backslash and reparse per base. They agree on the readings. Construct a checked pair of hosts once when URI constraints apply. Require both for permission and either for exclusion. Likewise parse a constrained mailbox once. The preflight splits at the first at-sign and rules out another, while `email_in_subtree` splits at the last. They agree after preflight. The constraint grammar in `EmailSubtree::from` is a different input language.
-
-## CERT-063 - A leading wildcard is recognised in two places
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`identity::dns_names_match` and the excluded-DNS closure recognize a leading wildcard separately. They agree on its spelling. Put the split and single root-dot normalization on a borrowed presented DNS pattern. Keep the one-label and public-suffix rules in service matching, conservative overlap in exclusion, and the SAN-less CN fallback solely in constraints. `permitted_cn_does_not_authenticate_a_host` captures the distinction.
 
 ## CERT-064 - A directory name is walked by two pieces of code
 

@@ -28,7 +28,7 @@ pub(crate) struct CertFields<'a> {
     pub validity: Validity,
     pub subject: &'a [u8],
     pub self_issued: bool,
-    pub common_name: Option<String>,
+    pub common_names: Vec<String>,
     pub subject_emails: Vec<String>,
     pub spki: &'a [u8],
     pub usage: KeyUsage,
@@ -54,7 +54,7 @@ pub(super) struct Frame<'a> {
     issuer: &'a [u8],
     validity: Validity,
     subject: &'a [u8],
-    common_name: Option<String>,
+    common_names: Vec<String>,
     subject_emails: Vec<String>,
     spki: &'a [u8],
     pub(super) extensions: Extensions<'a>,
@@ -84,7 +84,7 @@ impl<'a> Frame<'a> {
         if !validity.is_ordered() {
             return Err(Error::Malformed(Fault::ValidityOrder));
         }
-        let (common_name, subject_emails) = read_subject(&mut Reader::new(tbs.subject))?;
+        let (common_names, subject_emails) = read_subject(&mut Reader::new(tbs.subject))?;
         if SubjectPublicKeyInfo::from_der(tbs.spki)?.key.is_empty() {
             return Err(Error::Malformed(Fault::EmptyPublicKey));
         }
@@ -101,7 +101,7 @@ impl<'a> Frame<'a> {
             issuer: tbs.issuer,
             validity,
             subject: tbs.subject,
-            common_name,
+            common_names,
             subject_emails,
             spki: tbs.spki,
             extensions,
@@ -386,7 +386,7 @@ impl Certificate {
             issuer: frame.issuer,
             validity: frame.validity,
             subject: frame.subject,
-            common_name: frame.common_name,
+            common_names: frame.common_names,
             subject_emails: frame.subject_emails,
             spki: frame.spki,
             usage: contents.usage,

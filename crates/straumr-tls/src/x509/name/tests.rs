@@ -62,7 +62,7 @@ fn the_readers_agree() {
         assert_eq!(d.is_ok(), s.is_ok(), "name {der:02x?}");
         assert_eq!(subject.as_ref().err(), s.as_ref().err());
         if let (Ok(d), Ok((common_name, emails))) = (d, subject) {
-            assert_eq!(common_name, last(&d, oid::COMMON_NAME));
+            assert_eq!(common_name.last(), last(&d, oid::COMMON_NAME).as_ref());
             assert_eq!(emails.last(), last(&d, oid::EMAIL_ADDRESS).as_ref());
             assert_eq!(Name::from_der(d.to_der()).as_ref(), Ok(&d));
             assert_eq!(d.is_empty(), d.attributes().next().is_none());
@@ -430,7 +430,7 @@ fn a_blank_name_is_not_signed() {
     }
 }
 
-/// Every address of a subject counts, and of the common names the last.
+/// Every address and common name of a subject counts.
 #[test]
 fn a_subject_is_read_with_every_address() {
     let der = encode_sequence(
@@ -443,7 +443,7 @@ fn a_subject_is_read_with_every_address() {
         .concat(),
     );
     let (common_name, emails) = read_subject(&mut Reader::new(&der)).unwrap();
-    assert_eq!(common_name.as_deref(), Some("y"));
+    assert_eq!(common_name, ["x", "y"]);
     assert_eq!(emails, ["a@example.com", "b@example.org"]);
     // Malformed names are refused, not read as "no addresses".
     assert!(read_subject(&mut Reader::new(&[0x30, 0x02, 0x31, 0x00])).is_err());

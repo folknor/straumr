@@ -118,12 +118,13 @@ impl<'a> Verifier<'a> {
         policy: &'a SignaturePolicy,
         purpose: ChainPurpose,
     ) -> Self {
-        static ANY: IssuerPolicy = IssuerPolicy::accept_p256();
+        static DEFAULT: std::sync::LazyLock<IssuerPolicy> =
+            std::sync::LazyLock::new(IssuerPolicy::default);
         let trust = Trust {
             roots,
             crls,
             policy,
-            issuers: &ANY,
+            issuers: &DEFAULT,
         };
         Self::of(&trust, time, purpose, Judgement::begin())
     }

@@ -17,7 +17,12 @@ pub(super) fn check_names(
     if in_scope.is_empty() {
         return Ok(());
     }
+    // Charge the subject DN even when empty, plus every candidate CN
+    // before filtering for DNS syntax.
     let mut names = cert.san.count + 1;
+    if server_leaf && cert.san.count == 0 {
+        names += cert.common_names.len();
+    }
     if cert.san.emails.is_empty() {
         names += cert.subject_emails.len();
     }
@@ -91,7 +96,7 @@ pub(super) fn check_names(
 fn enforce_constraints_on_cert(
     cert: &CertFields<'_>,
     active: &[&crate::x509::NameConstraints],
-    is_leaf: bool,
+    server_leaf: bool,
 ) -> Result<(), CertificateReason> {
     let san = &cert.san;
     let has_san = san.count != 0;
@@ -100,11 +105,17 @@ fn enforce_constraints_on_cert(
     let forms = san.forms;
 
     // Conservatively constrain legacy CN assertions without authenticating them.
-    let cn = cert
-        .common_name
-        .as_deref()
-        .filter(|cn| is_leaf && !has_san && cn_is_plausible_dns_name(cn));
-    let dns = san.dns.iter().copied().chain(cn);
+    let candidates = if server_leaf && !has_san {
+        cert.common_names.as_slice()
+    } else {
+        &[]
+    };
+    let common_names: Vec<_> = candidates
+        .iter()
+        .map(String::as_str)
+        .filter(|cn| cn_is_plausible_dns_name(cn))
+        .collect();
+    let dns = san.dns.iter().copied().chain(common_names.iter().copied());
     // RFC 5280 §4.2.1.10 falls back to all subject emailAddress attributes
     // only in the absence of an rfc822Name.
     let fallback = if san.emails.is_empty() {
@@ -122,7 +133,7 @@ fn enforce_constraints_on_cert(
     let dir_names = core::cell::OnceCell::new();
     let directories = || {
         dir_names.get_or_init(|| {
-            (cert.subject != [0x30, 0])
+            (cert.subject != crate::x509::EMPTY_NAME)
                 .then_some(cert.subject)
                 .into_iter()
                 .chain(san.directory.iter().copied())
@@ -135,7 +146,7 @@ fn enforce_constraints_on_cert(
     // CN. A SAN holding only names of other forms is not nameless - those
     // names are simply of forms a dNSName / iPAddress subtree does not
     // restrict.
-    if is_leaf && !has_san && cn.is_none() {
+    if server_leaf && !has_san && common_names.is_empty() {
         let any_permitted_host = active
             .iter()
             .any(|nc| !nc.permitted.dns.is_empty() || !nc.permitted.ip.is_empty());
@@ -159,12 +170,14 @@ fn enforce_constraints_on_cert(
     let excluded_dns_hit = |name: &str, base: &DnsSubtree| {
         matches!(base, DnsSubtree::Invalid)
             || dns_in_subtree(name, base)
-            || name.strip_prefix("*.").is_some_and(|apex| match base {
-                DnsSubtree::Any | DnsSubtree::Invalid => true,
-                DnsSubtree::Domain(domain) | DnsSubtree::Subdomains(domain) => {
-                    domain_or_below(domain, strip_trailing_dot(apex))
-                }
-            })
+            || super::identity::PresentedDns::new(name)
+                .wildcard_suffix()
+                .is_some_and(|apex| match base {
+                    DnsSubtree::Any | DnsSubtree::Invalid => true,
+                    DnsSubtree::Domain(domain) | DnsSubtree::Subdomains(domain) => {
+                        domain_or_below(domain, apex)
+                    }
+                })
     };
 
     for nc in active {
