@@ -51,24 +51,6 @@ The registry is split between the root include list, family TOMLs, Lua paths and
 
 Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP client 60 s and its peer 30 s, WS wire 60 s, TLS connect 2/5/10 s, SFTP sessions 30 s and server idle 120 s. A day is independently used for effectively inactive deadlines in HTTP, server and SFTP. The SFTP idle holder starts its hold at connection, before the measured close window starts, and `started_late` has a separate two-second threshold. The holder can expire during setup even with a legal one-second hold. Preserve the evidence from `holders_alive`. Give each plan explicit setup, observation, shutdown and outer guard budgets, distinguish disabled from deliberately distant timers, and start holders on a barrier. Check the relationships with a fake clock and the Lua deadlines. Lint new literal guard sleeps outside these definitions.
 
-## KIT-007 - The phases of a measurement can be opened twice, and formatting falls into the window
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`common::Phases` uses independent options, permits repeated opens and closes, and panics for missing transitions. `alloc::Totals` has one global start and no exclusive window token. A second opener overwrites it. Size formatting after closing the allocator happens before WINDOW_END, so sidecar and elapsed windows differ by that work. Use consuming setup/window/teardown types and a unique allocation guard. Capture counts at the boundary and format afterwards. Test ordering with a marker recorder and rejected overlapping windows.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-**Window lifecycle.** `common.rs::Phases` uses independent options for opening, length, allocation totals and sizes. Closing leaves the opening present, so a second close works, and reopening can retain an old length. `finish` discovers some illegal sequences by panic. Use consuming transitions from setup through measuring and teardown to a completed measurement. Own the process-wide allocation window with an exclusive guard that disarms on early return. Return duration, totals and size snapshot together. Permit peer-only and fixture commands to complete without a window by construction.
-
-There are three clocks for the same interval. Opening emits WINDOW_START before enabling accounting and taking the instant. Closing samples elapsed, closes accounting, copies and formats the size list, then emits WINDOW_END. That formatting is in the sidecar window and in elapsed teardown, outside allocation counts. Move rendering past the marker and retain raw snapshots. Document the unavoidable boundary costs, and distinguish missing markers from a measured zero. `Markers::open` permits proceeding without a FIFO.
-
-## KIT-008 - The counting allocator relies on closures that do not allocate, and its table can overflow
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`alloc::Counting::with` relies on every closure avoiding allocation and unwinding. The spin flag is released only on normal return. The unit test for sizes allocates inside such a closure on a separate heap, which is safe only because that heap is not installed. Limit the locked API to fixed operations, use a release guard and test failure recovery on the private heap. The table's 4096 slots, 64 probes and 32 displayed sizes can combine sizes before the table is full and omit others from the display. OTHERS is weighted as usize::MAX before printing as size zero. Report overflow and omitted totals separately, test collisions and truncation, and keep these limits with the report definition.
-
 ## KIT-009 - Every instrument starts and ends its child in its own way
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
@@ -80,12 +62,6 @@ HTTP, HTTP client, WS, TLS idle, proxy, server idle and server load independentl
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
 Reading the HTTP or WS peer port and proxy counts can block indefinitely and grow a String until newline. WS finish reads everything to EOF. HTTP client's `map_while(Result::ok)` drops the read error, forwards to an unbounded channel, and reports timeout and disconnect alike. Give control records byte, queue and time limits, preserve the I/O cause and child status, and test truncated, oversized, delayed and missing lines. An outer brokkr deadline cannot explain which exchange failed.
-
-## KIT-013 - The markers can block or be lost without a word
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`common::Markers` opens a supplied path for blocking write before dispatch and before network re-exec. No reader can stall open, a slow reader can stall measurement, and failed or short writes are silently lost. Open failure gives a note but no recorded validity field. A regular file would also be opened for writing. Let the launcher own a verified FIFO, open once after re-exec with bounded I/O, and record whether a complete marker sequence was delivered. Test absent, empty, wrong-type, closed and full sinks. Keep wall-only results explicitly distinguishable.
 
 ## KIT-014 - The report of a bench is lines of text that lose their types
 

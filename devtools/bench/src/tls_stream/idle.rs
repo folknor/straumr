@@ -519,12 +519,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         measured.probe(tls).map_err(failed)?;
         live += 1;
     }
-    if alloc::COUNTING {
-        alloc::open_window();
-    }
+    let allocation = alloc::COUNTING.then(alloc::Window::open);
     held.iter_mut().for_each(|slot| *slot = None);
-    if alloc::COUNTING {
-        report.put("drop_retained_bytes", alloc::close_window().retained_bytes);
+    if let Some(window) = allocation {
+        report.put("drop_retained_bytes", window.close().0.retained_bytes);
     }
     let dropped = Resident::now()?;
     peer.end()?;

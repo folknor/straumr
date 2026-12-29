@@ -164,37 +164,71 @@ impl Report {
 /// Each marker is one whole line written with one `write`, or dropped:
 /// `<microseconds since this process started> <NAME>`.
 pub struct Markers {
-    fifo: Option<File>,
+    fifo: std::sync::OnceLock<Option<File>>,
+    path: Option<PathBuf>,
+    lost: std::sync::atomic::AtomicBool,
     start: Instant,
 }
 
 impl Markers {
-    /// Opens the FIFO brokkr names, if any. A FIFO that cannot be opened
-    /// costs the run its markers, never its result.
+    /// Delay opening until the first marker, after any namespace re-exec.
     pub fn open() -> Self {
-        let start = Instant::now();
-        let fifo =
-            std::env::var_os("BROKKR_MARKER_FIFO").and_then(
-                |path| match std::fs::OpenOptions::new().write(true).open(&path) {
-                    Ok(file) => Some(file),
-                    Err(e) => {
-                        eprintln!(
-                            "note: cannot open the marker FIFO ({e}); this run records no markers"
-                        );
-                        None
-                    }
-                },
-            );
-        Self { fifo, start }
+        Self::at(std::env::var_os("BROKKR_MARKER_FIFO").map(PathBuf::from))
     }
 
-    /// Writes one marker.
+    fn at(path: Option<PathBuf>) -> Self {
+        Self {
+            fifo: std::sync::OnceLock::new(),
+            path,
+            lost: std::sync::atomic::AtomicBool::new(false),
+            start: Instant::now(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn connect(path: &std::path::Path) -> std::io::Result<File> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::FileTypeExt;
+        if !path.symlink_metadata()?.file_type().is_fifo() {
+            return Err(std::io::Error::other("expected a marker FIFO"));
+        }
+        let file = File::from(rustix::fs::open(
+            path,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.file_type().is_fifo() {
+            return Err(std::io::Error::other("marker FIFO changed"));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    fn connect(_: &std::path::Path) -> std::io::Result<File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn complete(&self) -> bool {
+        matches!(self.fifo.get(), Some(Some(_)))
+            && !self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn mark(&self, name: &str) {
-        let Some(fifo) = &self.fifo else { return };
+        let Some(path) = &self.path else { return };
+        let Some(fifo) = self.fifo.get_or_init(|| {
+            Self::connect(path)
+                .map_err(|e| {
+                    eprintln!("note: cannot open marker FIFO {}: {e}", path.display());
+                })
+                .ok()
+        }) else {
+            return;
+        };
         let micros = self.start.elapsed().as_micros();
         let line = format!("{micros} {name}\n");
-        // One write, so the line arrives whole or not at all.
-        let _written = (&*fifo).write(line.as_bytes());
+        if !matches!((&*fifo).write(line.as_bytes()), Ok(n) if n == line.len()) {
+            self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -205,69 +239,69 @@ impl Markers {
 pub struct Phases<'a> {
     markers: &'a Markers,
     started: Instant,
-    window: Option<Instant>,
-    window_len: Option<Duration>,
-    /// What the window allocated, in a build that counts.
-    allocated: Option<Allocated>,
-    sizes: Option<String>,
+    phase: Phase,
+}
+
+// A workload may cross the boundary in a callback. Moving the phase out
+// of its slot lets the callback consume it exactly once.
+enum Phase {
+    Setup,
+    Measuring(Instant, Option<alloc::Window>),
+    Teardown(Instant, Duration, Option<(Allocated, alloc::Sizes)>),
+    Finished,
 }
 
 impl<'a> Phases<'a> {
-    /// Starts setup.
     pub fn start(markers: &'a Markers) -> Self {
         markers.mark("SETUP_START");
         Self {
             markers,
             started: Instant::now(),
-            window: None,
-            window_len: None,
-            allocated: None,
-            sizes: None,
+            phase: Phase::Setup,
         }
     }
 
-    /// Ends setup and opens the operation window.
     pub fn open_window(&mut self) {
+        assert!(matches!(self.phase, Phase::Setup), "window already opened");
         self.markers.mark("SETUP_END");
         self.markers.mark("WINDOW_START");
-        if alloc::COUNTING {
-            alloc::open_window();
-        }
-        self.window = Some(Instant::now());
+        let counters = alloc::COUNTING.then(alloc::Window::open);
+        self.phase = Phase::Measuring(Instant::now(), counters);
     }
 
-    /// Closes the operation window and starts teardown. Returns the window.
+    /// The sidecar includes switching accounting on and freezing its
+    /// counters. Rendering the size list waits until after teardown.
     pub fn close_window(&mut self) -> Duration {
-        let opened = self.window.expect("the window was opened");
+        let Phase::Measuring(opened, counters) =
+            std::mem::replace(&mut self.phase, Phase::Finished)
+        else {
+            panic!("window is not open")
+        };
         let len = opened.elapsed();
-        if alloc::COUNTING {
-            self.allocated = Some(alloc::close_window());
-            self.sizes = Some(alloc::sizes().made());
-        }
+        let sample = counters.map(alloc::Window::close);
         self.markers.mark("WINDOW_END");
         self.markers.mark("TEARDOWN_START");
-        self.window_len = Some(len);
+        self.phase = Phase::Teardown(opened, len, sample);
         len
     }
 
-    /// Ends teardown and puts `setup_ms`, `window_ms` and `teardown_ms` (with
-    /// microsecond fractions) into `report`, and in a build that counts them the
-    /// window's allocations.
     pub fn finish(self, report: &mut Report) {
-        let opened = self.window.expect("the window was opened");
-        let window = self.window_len.expect("the window was closed");
+        let Phase::Teardown(opened, window, sample) = self.phase else {
+            panic!("window was not completed")
+        };
         let teardown = (opened + window).elapsed();
         self.markers.mark("TEARDOWN_END");
+        report.put("markers_complete", u8::from(self.markers.complete()));
         report.put("setup_ms", millis(opened - self.started));
         report.put("window_ms", millis(window));
         report.put("teardown_ms", millis(teardown));
-        if let Some(allocated) = self.allocated {
+        if let Some((allocated, sizes)) = sample {
             report.put("window_allocations", allocated.allocations);
             report.put("window_reallocations", allocated.reallocations);
             report.put("window_allocated_bytes", allocated.bytes);
             report.put("window_peak_bytes", allocated.peak_bytes);
             report.put("window_retained_bytes", allocated.retained_bytes);
-            report.put("window_sizes", self.sizes.unwrap_or_default());
+            report.put("window_sizes", sizes.made());
         }
     }
 }
@@ -439,4 +473,53 @@ fn peer_cpu_and_memory_units() {
     assert!(parse_rate(&[]).is_err());
     assert!(kib("VmRSS: 42 B", "VmRSS:").is_err());
     assert_eq!(kib("VmRSS: 42 kB", "VmRSS:").unwrap(), 42);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn peer_markers_require_a_fifo_and_a_reader() {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+    use std::io::Read as _;
+    let scratch = straumr_test_support::Scratch::new("marker");
+    let path = scratch.path().join("markers");
+    std::fs::write(&path, b"keep").unwrap();
+    for target in [None, Some(PathBuf::new()), Some(path.clone())] {
+        let sink = Markers::at(target);
+        sink.mark("TEST");
+        assert!(!sink.complete());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(&path).unwrap();
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let absent = Markers::at(Some(path.clone()));
+    absent.mark("TEST");
+    assert!(!absent.complete());
+    let mut reader =
+        File::from(open(&path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap());
+    let sink = Markers::at(Some(path));
+    let mut phases = Phases::start(&sink);
+    phases.open_window();
+    phases.close_window();
+    phases.finish(&mut Report::default());
+    assert!(sink.complete());
+    let mut buf = [0; 512];
+    let n = reader.read(&mut buf).unwrap();
+    let lines = std::str::from_utf8(&buf[..n]).unwrap();
+    assert_eq!(
+        lines
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .collect::<Vec<_>>(),
+        [
+            "SETUP_START",
+            "SETUP_END",
+            "WINDOW_START",
+            "WINDOW_END",
+            "TEARDOWN_START",
+            "TEARDOWN_END"
+        ]
+    );
+    drop(reader);
+    sink.mark("TEST");
+    assert!(!sink.complete());
 }

@@ -15,29 +15,51 @@ pub const COUNTING: bool = cfg!(straumr_bench_allocations);
 #[cfg_attr(straumr_bench_allocations, global_allocator)]
 static ALLOCATOR: Counting = Counting::new();
 
-/// Starts a window on the allocations of the process.
-pub fn open_window() {
-    ALLOCATOR.with(Totals::open);
+/// Only the owner may reset the baseline. Dropping it also cancels an
+/// unfinished window on an early error.
+pub struct Window(&'static Counting);
+
+impl Window {
+    pub fn open() -> Self {
+        Self::begin(&ALLOCATOR).expect("overlapping allocation windows")
+    }
+
+    fn begin(heap: &'static Counting) -> Option<Self> {
+        heap.measuring
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        let owner = Self(heap);
+        heap.with(Totals::open);
+        Some(owner)
+    }
+
+    /// Repeated readings (server idle) share a baseline. Copy the frozen
+    /// buckets after sampling so the copy's storage is outside the reading.
+    pub fn sample(&self) -> (Allocated, Sizes) {
+        let totals = self.0.with(Totals::close);
+        let mut found = Vec::with_capacity(SIZES);
+        self.0
+            .with(|t| found.extend(t.sizes.iter().filter(|of| of.size > 0).copied()));
+        (totals, Sizes(found))
+    }
+
+    pub fn close(self) -> (Allocated, Sizes) {
+        self.sample()
+    }
 }
 
-/// What was allocated since [`open_window`]. The window ends here.
-pub fn close_window() -> Allocated {
-    ALLOCATOR.with(Totals::close)
-}
-
-/// The blocks of the window that was closed last, by size.
-pub fn sizes() -> Sizes {
-    let mut found = Vec::with_capacity(SIZES);
-    // It has room for all of them, so nothing is allocated under the lock.
-    ALLOCATOR.with(|totals| found.extend(totals.sizes.iter().filter(|of| of.size > 0).copied()));
-    Sizes(found)
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.0.measuring.store(false, Ordering::Release);
+    }
 }
 
 /// Blocks by size, as they were when a window was closed.
 pub struct Sizes(Vec<Size>);
 impl Sizes {
     /// What the window has made, with those that weigh most first: `SIZE*COUNT`, with commas.
-    /// Size `0` stands for all that there was no place to count apart.
+    /// Unclassified sizes and classified sizes beyond the display limit
+    /// have separate block counts and never participate in the ranking.
     pub fn made(&self) -> String {
         self.list(|of| of.closed.0)
     }
@@ -48,13 +70,25 @@ impl Sizes {
     }
     fn list(&self, count: impl Fn(&Size) -> i64) -> String {
         let weight = |of: &Size| signed(of.size).saturating_mul(count(of)).unsigned_abs();
-        let mut listed: Vec<_> = self.0.iter().filter(|of| count(of) != 0).collect();
+        let mut listed: Vec<_> = self
+            .0
+            .iter()
+            .filter(|of| of.size != OTHERS && count(of) != 0)
+            .collect();
         listed.sort_by_key(|of| std::cmp::Reverse((weight(of), of.size)));
-        let listed = listed.iter().take(LISTED).map(|of| {
-            let size = if of.size == OTHERS { 0 } else { of.size };
-            format!("{size}*{}", count(of))
-        });
-        listed.collect::<Vec<_>>().join(",")
+        let mut entries: Vec<_> = listed
+            .iter()
+            .take(LISTED)
+            .map(|of| format!("{}*{}", of.size, count(of)))
+            .collect();
+        if listed.len() > LISTED {
+            let omitted: i64 = listed.iter().skip(LISTED).map(|of| count(of)).sum();
+            entries.push(format!("omitted*{omitted}"));
+        }
+        if let Some(other) = self.0.iter().find(|of| of.size == OTHERS && count(of) != 0) {
+            entries.push(format!("overflow*{}", count(other)));
+        }
+        entries.join(",")
     }
 }
 
@@ -247,6 +281,7 @@ fn signed(size: usize) -> i64 {
 /// few additions and never while the system allocates.
 struct Counting {
     locked: AtomicBool,
+    measuring: AtomicBool,
     totals: UnsafeCell<Totals>,
 }
 
@@ -261,6 +296,7 @@ impl Counting {
     const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
+            measuring: AtomicBool::new(false),
             totals: UnsafeCell::new(Totals::new()),
         }
     }
@@ -274,10 +310,15 @@ impl Counting {
         {
             std::thread::yield_now();
         }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(&self.locked);
         // SAFETY: the lock is held, and nobody else has a reference without it.
-        let result = work(unsafe { &mut *self.totals.get() });
-        self.locked.store(false, Ordering::Release);
-        result
+        work(unsafe { &mut *self.totals.get() })
     }
 }
 
@@ -325,9 +366,9 @@ mod tests {
     #[cfg(straumr_bench_allocations)]
     #[test]
     fn installed_allocator_sees_a_known_block() {
-        open_window();
+        let window = Window::open();
         let block = std::hint::black_box(vec![0u8; 8192]);
-        let result = close_window();
+        let (result, _) = window.close();
         assert!(result.allocations >= 1 && result.bytes >= 8192);
         drop(block);
     }
@@ -376,43 +417,46 @@ mod tests {
     #[test]
     fn blocks_are_counted_by_size() {
         static HEAP: Counting = Counting::new();
-        let list = |totals: &mut Totals| {
-            totals.close();
-            let sizes = Sizes(
-                totals
-                    .sizes
-                    .iter()
-                    .filter(|of| of.size > 0)
-                    .copied()
-                    .collect(),
-            );
-            (sizes.made(), sizes.live())
-        };
+        HEAP.with(|totals| totals.added(100));
+        let window = Window::begin(&HEAP).unwrap();
         HEAP.with(|totals| {
-            totals.added(100);
-            totals.open();
             totals.added(16);
             totals.added(16);
             totals.resized(16, 4096);
             totals.freed(100);
-            assert_eq!(
-                list(totals),
-                ("4096*1,16*2".to_owned(), "4096*1,100*-1,16*1".to_owned())
-            );
-            for size in 1..=2 * SIZES {
-                totals.added(size);
-            }
-            totals.open();
+        });
+        let (_, sizes) = window.close();
+        assert_eq!(sizes.made(), "4096*1,16*2");
+        assert_eq!(sizes.live(), "4096*1,100*-1,16*1");
+        let window = Window::begin(&HEAP).unwrap();
+        HEAP.with(|totals| {
             for size in 1..=2 * SIZES {
                 totals.added(size);
                 totals.freed(size);
             }
-            totals.close();
-            let counted: i64 = totals.sizes.iter().map(|of| of.closed.0).sum();
-            assert_eq!(counted, signed(2 * SIZES));
-            assert!(totals.sizes.iter().all(|of| of.closed.1 == 0));
-            assert!(totals.sizes[SIZES - 1].closed.0 >= signed(SIZES));
         });
+        let (_, sizes) = window.close();
+        let listed = sizes.made();
+        assert!(listed.contains("omitted*") && listed.contains("overflow*"));
+        assert_eq!(listed.split(',').count(), LISTED + 2);
+        let counted: i64 = listed
+            .split(',')
+            .map(|pair| pair.split_once('*').unwrap().1.parse::<i64>().unwrap())
+            .sum();
+        assert_eq!(counted, signed(2 * SIZES));
+        assert_eq!(sizes.live(), "");
+    }
+
+    #[test]
+    fn peer_allocation_windows_release_on_unwind() {
+        static HEAP: Counting = Counting::new();
+        let failed = std::panic::catch_unwind(|| {
+            let _window = Window::begin(&HEAP).unwrap();
+            assert!(Window::begin(&HEAP).is_none());
+            HEAP.with(|_| panic!("private heap"));
+        });
+        assert!(failed.is_err());
+        assert!(Window::begin(&HEAP).is_some());
     }
 
     #[test]

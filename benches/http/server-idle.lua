@@ -45,7 +45,8 @@
 --       and what the instrument notes of each connection
 --   live_sizes, live_warm_sizes    the same by size of block, as SIZE*COUNT, those that
 --       weigh most first. One that comes about as often as there are connections is
---       part of each
+--       part of each. omitted and overflow give net counts beyond the top 32 and
+--       outside the size table respectively
 --   threads_*                    of the process, two of them the instrument's.
 --       threads_baseline is without any connection
 --   cpu_ticks                    CPU time over the window, in clock ticks

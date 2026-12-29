@@ -81,6 +81,7 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let mut child = Command::new(std::env::current_exe()?)
+        .env_remove("BROKKR_MARKER_FIFO")
         .args(["ws-client", "--address", &addr.to_string()])
         .args(["--connections", &count.to_string()])
         .stdout(Stdio::piped())

@@ -733,8 +733,8 @@ struct Sample {
 impl Sample {
     /// The memory first, before any of it is taken for this. The threads take time,
     /// so they are away from the window.
-    fn before(shared: &Shared) -> Result<Self, Failure> {
-        let (resident, live) = (resident_kib()?, live());
+    fn before(shared: &Shared, baseline: Option<&alloc::Window>) -> Result<Self, Failure> {
+        let (resident, live) = (resident_kib()?, live(baseline));
         let (at, switches) = (Instant::now(), switches()?);
         Ok(Self {
             at,
@@ -768,10 +768,11 @@ struct Live {
     sizes: String,
 }
 /// In the build that counts that. The window of the observation begins a new count.
-fn live() -> Option<Live> {
-    alloc::COUNTING.then(|| Live {
-        bytes: alloc::close_window().retained_bytes,
-        sizes: alloc::sizes().live(),
+fn live(baseline: Option<&alloc::Window>) -> Option<Live> {
+    let (totals, sizes) = baseline?.sample();
+    Some(Live {
+        bytes: totals.retained_bytes,
+        sizes: sizes.live(),
     })
 }
 
@@ -805,9 +806,7 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let threads_baseline = switches()?.len();
     let baseline = resident_kib()?;
-    if alloc::COUNTING {
-        alloc::open_window();
-    }
+    let allocation = alloc::COUNTING.then(alloc::Window::open);
 
     clients.order("open")?;
     let inside = if plan.state == State::Idle { 0 } else { n };
@@ -817,7 +816,7 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         clients.order("round-1")?;
         let took = start.elapsed();
         std::thread::sleep(HELD);
-        let warm = (resident_kib()?, live());
+        let warm = (resident_kib()?, live(allocation.as_ref()));
         Some((warm, switches()?.len(), took))
     } else {
         std::thread::sleep(HELD);
@@ -825,7 +824,8 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     std::thread::sleep(SETTLE);
 
-    let before = Sample::before(&shared)?;
+    let before = Sample::before(&shared, allocation.as_ref())?;
+    drop(allocation);
     phases.open_window();
     std::thread::sleep(observation);
     let window = phases.close_window();
