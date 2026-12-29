@@ -55,18 +55,6 @@ The public `PacSource` includes Unreadable. Internal `pac::Source` duplicates Te
 
 Use an ordered plan with optional discovery, optional configured script and a manual tail. Use distinct named and search outcomes. A named request returns routes, a typed unreachable reason or a hard error. A search returns routes, absence with evidence or a hard error. Keep missing-engine behavior specific to discovery. Only a configured system location gets the configurable unreachable policy. A direct PAC resolver has no successor. Make each transition exhaustive.
 
-## PXY-005 - Who adds the bypass for loopback depends on the order of steps
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Loopback policy depends on mutation order.** `Bypass::default` has loopback off, parsing an empty list turns it on, every dialect recognizes the removal marker, explicit configuration clears the bit, and `Inner::system` clears it again after the environment check. With NO_PROXY removing implicit loopback, public `SystemSettings::manual` on a fresh settings value can choose direct while the resolver uses its manual proxy. That distinction is intentional in composition but invisible in the argument list. Put implicit loopback at the outer selection boundary, distinguish explicit rules from implicit exceptions and test standalone, explicit, system, reversed KDE and environment overrides together.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Bypass::default` has loopback off, `from_entries` starts it on and recognizes the override, `Resolver::explicit` turns it off, `SystemSettings::new` obtains it by parsing an empty list, and `Inner::system` clears it on the cloned settings after applying the environment. `SystemSettings::manual` uses whatever flag it receives. An empty default list and an empty parsed list give opposite answers for localhost. Standalone manual selection can differ from the resolver with the same settings and an outer override. The latter is intentional and covered by `discovery_loopback_override_reaches_system_routes`.
-
-Separate explicit list matching from the implicit policy of the route source. Compile the override into the outer policy once, with distinct standalone, explicit and already-applied contexts. Leave explicit system exceptions after PAC. A reversed list with skipped entries must retain its special behavior. Move separator, apex, bare-name reach, local port support, glob scope and reversal out of scattered dialect predicates into an exhaustive Dialect description. Those predicates answer different questions, but a new dialect currently inherits answers from every negative test.
-
 ## PXY-008 - An invalid setting loses its reason and its place
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
@@ -108,12 +96,6 @@ The scheme vocabulary in `proxy.rs` already separates spellings by source. The o
 * `ProxyConnector::reach` identifies TLS by Https and identifies a target-independent greeting by excluding both SOCKS 5 variants from ProxyReady. `Socks5::new` actually emits that greeting. `LoginPolicy::allows` independently recognizes Https for its transport requirement. `Mode::tunnels` and `provider_for` already consume the family predicate.
 
 Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4 carrying its name encoding, and SOCKS 5 carrying its resolver choice. Derive the first message's scope, usable login kind and target preparation from those variants. Make a prepared SOCKS destination give both the encoded address and the family used for retry. Keep validation at the standalone handshake boundary. A wildcard treating any future scheme as SOCKS, plaintext, remote resolution or ready after TCP currently makes those answers too easy to inherit. The registry commit's useful property here is compiler-enforced coverage. The source-specific spelling table need not become a second protocol registry.
-
-## PXY-012 - Entries of a bypass list are kept in two lists
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Bypass` has parallel skipped and places vectors. Store one rejected entry with its nonempty-entry index, text and typed reason. Derive reporting, comparison and inspection from it. Preserve the opt-in raw text accessor and emit only safe metadata. Make HostPattern express exact literal or DNS suffix with an explicit apex mode. The current host plus Reach permits an IP suffix internally. Keep auth allow-list semantics in `auth/policy.rs` separate.
 
 ## PXY-015 - The identity of a proxy's address is written twice
 

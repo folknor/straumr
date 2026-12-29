@@ -61,6 +61,15 @@ fn discovery_environment_precedence() {
 fn discovery_loopback_override_reaches_system_routes() {
     let mut settings = SystemSettings::new(Origin::Application);
     settings.proxies.http = ProxySlot::from(Proxy::parse("p").unwrap());
+    let target = Target::new("http", "localhost", 80).unwrap();
+    assert_eq!(show(settings.manual(&target)), "direct");
+    assert!(Bypass::default().matches(&target));
+    let explicit = Resolver::explicit(&ProxyConfig {
+        http: "p".into(),
+        ..ProxyConfig::default()
+    })
+    .unwrap();
+    assert_eq!(show(explicit.lookup(&target)), "http://p:80");
     settings.bypass = Bypass::parse("localhost:81", Dialect::WinInet);
     let resolver = Resolver::builder()
         .environment([("NO_PROXY", "<-loopback>")])
@@ -568,7 +577,13 @@ fn explicit_config() {
     };
     assert!(!format!("{config:?}").contains('@'));
     let r = Resolver::explicit(&config).unwrap();
-    assert_eq!(r.skipped_bypass_entries(), ["10.0.0.0/33"]);
+    assert_eq!(
+        r.skipped_bypass_entries()
+            .iter()
+            .map(crate::SkippedBypass::text)
+            .collect::<Vec<_>>(),
+        ["10.0.0.0/33"]
+    );
     let go = |r: &Resolver, u| show(r.lookup(&Target::parse(u).unwrap()));
     assert_eq!(go(&r, "https://a.x/"), "http://p:1");
     assert_eq!(go(&r, "https://b.in.x/"), "direct");
@@ -672,7 +687,13 @@ fn system_settings_come_after_the_environment() {
     assert!(matches!(&routes[0], Route::Proxy(p) if p.has_credentials()));
     // NO_PROXY covers the system's proxies too.
     let r = build(&[("NO_PROXY", "a.x,10.0.0.0/33")]);
-    assert_eq!(r.skipped_bypass_entries(), ["10.0.0.0/33"]);
+    assert_eq!(
+        r.skipped_bypass_entries()
+            .iter()
+            .map(crate::SkippedBypass::text)
+            .collect::<Vec<_>>(),
+        ["10.0.0.0/33"]
+    );
     assert_eq!(r.skipped_bypass_source(), Some("NO_PROXY"));
     assert_eq!(show(r.lookup(&target)), "direct");
     // Any proxy variable makes the environment decide alone.

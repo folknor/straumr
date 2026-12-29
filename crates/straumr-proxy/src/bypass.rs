@@ -26,6 +26,91 @@ pub enum Dialect {
     KdeReversed,
 }
 
+#[derive(Clone, Copy)]
+struct Syntax {
+    separator: char,
+    reversed: bool,
+    apex: bool,
+    subdomains: bool,
+    local_port: bool,
+    name_globs_only: bool,
+}
+impl Dialect {
+    fn syntax(self) -> Syntax {
+        match self {
+            Self::NoProxy => Syntax {
+                separator: ',',
+                reversed: false,
+                apex: true,
+                subdomains: true,
+                local_port: true,
+                name_globs_only: true,
+            },
+            Self::WinInet | Self::MacOs => Syntax {
+                separator: if self == Self::WinInet { ';' } else { ',' },
+                reversed: false,
+                apex: false,
+                subdomains: false,
+                local_port: false,
+                name_globs_only: false,
+            },
+            Self::GSettings => Syntax {
+                separator: ',',
+                reversed: false,
+                apex: true,
+                subdomains: false,
+                local_port: false,
+                name_globs_only: false,
+            },
+            Self::Kde | Self::KdeReversed => Syntax {
+                separator: ',',
+                reversed: self == Self::KdeReversed,
+                apex: true,
+                subdomains: true,
+                local_port: false,
+                name_globs_only: false,
+            },
+        }
+    }
+}
+
+/// Whether this list owns the implicit loopback exception.
+#[derive(Clone, Copy)]
+pub(crate) enum Context {
+    Standalone,
+    Explicit,
+    AlreadyApplied,
+}
+
+/// Which part of a bypass entry was unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BypassProblem {
+    Scheme,
+    Network,
+    HostOrPort,
+}
+
+/// An unreadable rule. The original text can contain private names.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SkippedBypass {
+    pub index: usize,
+    pub reason: BypassProblem,
+    text: String,
+}
+impl SkippedBypass {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+impl std::fmt::Debug for SkippedBypass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkippedBypass")
+            .field("index", &self.index)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Rule {
     Everything,
@@ -59,11 +144,9 @@ fn same_protocol(a: &TargetScheme, b: &TargetScheme) -> bool {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Bypass {
     rules: Vec<Entry>,
-    skipped: Vec<String>,
-    /// Where those are among the entries that are not empty.
-    places: Vec<usize>,
+    skipped: Vec<SkippedBypass>,
     reversed: bool,
-    pub(crate) loopback: bool,
+    remove_loopback: bool,
 }
 
 impl std::fmt::Debug for Bypass {
@@ -72,41 +155,38 @@ impl std::fmt::Debug for Bypass {
             .field("rules", &self.rules.len())
             .field("skipped", &self.skipped.len())
             .field("reversed", &self.reversed)
-            .field("loopback", &self.loopback)
+            .field("loopback", &!self.remove_loopback)
             .finish()
     }
 }
 
 impl Bypass {
     pub fn parse(text: &str, dialect: Dialect) -> Self {
-        let comma = if dialect == Dialect::WinInet {
-            ';'
-        } else {
-            ','
-        };
+        let comma = dialect.syntax().separator;
         Self::from_entries(
             text.split(|c: char| c == comma || c.is_whitespace()),
             dialect,
         )
     }
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a str>, dialect: Dialect) -> Self {
+        let syntax = dialect.syntax();
         let mut list = Self {
-            reversed: dialect == Dialect::KdeReversed,
-            // Discovered settings keep loopback traffic on this machine, as
-            // browsers and Go do. An explicit configuration clears this.
-            // Localhost names are included for routing without consulting DNS.
-            loopback: true,
+            reversed: syntax.reversed,
             ..Self::default()
         };
         let entries = entries.into_iter().map(str::trim).filter(|e| !e.is_empty());
         for (index, entry) in entries.enumerate() {
             if entry.eq_ignore_ascii_case("<-loopback>") {
-                list.loopback = false;
-            } else if let Some(rule) = parse(entry, dialect) {
-                list.rules.push(rule);
+                list.remove_loopback = true;
             } else {
-                list.skipped.push(entry.into());
-                list.places.push(index);
+                match parse(entry, syntax) {
+                    Ok(rule) => list.rules.push(rule),
+                    Err(reason) => list.skipped.push(SkippedBypass {
+                        index,
+                        text: entry.into(),
+                        reason,
+                    }),
+                }
             }
         }
         list
@@ -114,26 +194,32 @@ impl Bypass {
     /// Entries that could not be read. Their hosts keep using the proxy. In a
     /// [`Dialect::KdeReversed`] list they could be any host, so with one of
     /// them every host uses it.
-    pub fn skipped(&self) -> &[String] {
+    pub fn skipped(&self) -> &[SkippedBypass] {
         &self.skipped
     }
     /// For whoever takes the list into use. Whoever only reads one has [`Self::skipped`].
     pub(crate) fn report_skipped(&self, list: straumr_diagnostics::ProxyBypassList) {
-        for index in &self.places {
+        for entry in &self.skipped {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyBypassEntrySkipped {
                 list,
                 reversed: self.reversed,
-                index: *index,
+                index: entry.index,
             });
         }
     }
     /// Whether the same is to be said of the entries of both that could not be read.
     pub(crate) fn skips_as(&self, other: &Self) -> bool {
-        (&self.skipped, &self.places) == (&other.skipped, &other.places)
-            && (self.places.is_empty() || self.reversed == other.reversed)
+        self.skipped == other.skipped
+            && (self.skipped.is_empty() || self.reversed == other.reversed)
     }
     pub fn matches(&self, target: &Target) -> bool {
-        if self.loopback && loopback(&target.host).is_some() {
+        self.in_context(target, Context::Standalone)
+    }
+    pub(crate) fn in_context(&self, target: &Target, context: Context) -> bool {
+        if matches!(context, Context::Standalone)
+            && !self.remove_loopback
+            && loopback(&target.host).is_some()
+        {
             return true;
         }
         let ip = target.ip();
@@ -162,18 +248,22 @@ impl Bypass {
 }
 
 /// `[scheme://]place`. An entry for one protocol says nothing of the others.
-fn parse(entry: &str, dialect: Dialect) -> Option<Entry> {
+fn parse(entry: &str, syntax: Syntax) -> Result<Entry, BypassProblem> {
     let (scheme, place) = match entry.split_once("://") {
         Some((scheme, place)) => (
-            Some(TargetScheme::parse(scheme).ok()?),
+            Some(TargetScheme::parse(scheme).map_err(|_| BypassProblem::Scheme)?),
             place.trim_end_matches('/'),
         ),
         None => (None, entry),
     };
-    let (rule, port) = parse_place(place, dialect)?;
-    Some(Entry { scheme, rule, port })
+    let (rule, port) = parse_place(place, syntax).ok_or(if place.contains('/') {
+        BypassProblem::Network
+    } else {
+        BypassProblem::HostOrPort
+    })?;
+    Ok(Entry { scheme, rule, port })
 }
-fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
+fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
     let entry = entry.to_ascii_lowercase();
     if let Some((address, rest)) = entry.split_once('/') {
         let (bits, port) = split_port(rest)?;
@@ -184,7 +274,7 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     let host = written.strip_suffix('.').unwrap_or(written);
     match written {
         "*" | "*." => return Some((Rule::Everything, port)),
-        "<local>" if port.is_none() || dialect == Dialect::NoProxy => {
+        "<local>" if port.is_none() || syntax.local_port => {
             return Some((Rule::Local, port));
         }
         _ => {}
@@ -208,7 +298,7 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         // To Windows this is a wildcard before a dot like any other.
         // The CFNetwork that Apple published wants a label there too,
         // and a test in `system::cfnetwork` asks the present one.
-        let apex = !matches!(dialect, Dialect::WinInet | Dialect::MacOs);
+        let apex = syntax.apex;
         return Some((Rule::Host(HostPattern::below(name, apex)?), port));
     }
     if host.contains(['*', '?']) {
@@ -217,7 +307,7 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'*' | b'?'));
         let rule = if numeric && host.bytes().any(|b| b.is_ascii_digit()) {
             Rule::AddressGlob(host.into())
-        } else if dialect == Dialect::NoProxy {
+        } else if syntax.name_globs_only {
             Rule::NameGlob(host.into())
         } else {
             // Desktop lists keep their own matching against the written host.
@@ -226,11 +316,7 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         };
         return Some((rule, port));
     }
-    let covers = matches!(
-        dialect,
-        Dialect::NoProxy | Dialect::Kde | Dialect::KdeReversed
-    );
-    let pattern = if covers {
+    let pattern = if syntax.subdomains {
         HostPattern::below(written, true)
     } else {
         HostPattern::exact(written)
@@ -707,14 +793,23 @@ mod tests {
     fn unreadable_entries_are_reported() {
         let list = Bypass::parse("ok.x,[bad,10.0.0.0/99,h:port,<subnet>", Dialect::NoProxy);
         assert_eq!(
-            list.skipped(),
+            list.skipped()
+                .iter()
+                .map(SkippedBypass::text)
+                .collect::<Vec<_>>(),
             ["[bad", "10.0.0.0/99", "h:port", "<subnet>"]
         );
         // Empty entries do not count, and those that are no rule do.
         let list = Bypass::parse(",ok.x, <-loopback> ,, [bad;h:port", Dialect::NoProxy);
-        assert_eq!(list.places, [2]);
+        assert_eq!(
+            list.skipped().iter().map(|e| e.index).collect::<Vec<_>>(),
+            [2]
+        );
         let list = Bypass::parse(";a.x;;[bad; b.x;h:port", Dialect::WinInet);
-        assert_eq!(list.places, [1, 3]);
+        assert_eq!(
+            list.skipped().iter().map(|e| e.index).collect::<Vec<_>>(),
+            [1, 3]
+        );
     }
     /// A reversed list names the hosts that have to use the proxy. One that is
     /// lost must not take its host past it.
@@ -725,7 +820,9 @@ mod tests {
         assert!(list("a.x").matches(&target));
         assert!(!list("a.x,10.0.0.0/8").matches(&target));
         let lost = list("a.x,10.0.0.0/99");
-        assert_eq!(lost.skipped(), ["10.0.0.0/99"]);
+        assert_eq!(lost.skipped()[0].text(), "10.0.0.0/99");
+        assert_eq!(lost.skipped()[0].reason, BypassProblem::Network);
+        assert!(!format!("{:?}", lost.skipped()).contains("10.0.0.0"));
         assert!(!lost.matches(&target));
     }
     proptest::proptest! {

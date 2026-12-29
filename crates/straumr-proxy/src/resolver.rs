@@ -343,7 +343,6 @@ impl Resolver {
             table.proxies.set(key, proxy);
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
-        table.bypass.loopback = false;
         table.bypass.report_skipped(ProxyBypassList::Config);
         Ok(Self::plain(Kind::Table(Box::new(table))))
     }
@@ -482,10 +481,19 @@ impl Resolver {
         let mut time = self.allowance();
         let routes = match &inner.kind {
             Kind::Fixed(routes) => routes.clone(),
-            Kind::Table(table) => table.proxies.routes(&table.bypass, target, |slot| {
-                let selected = table.invalid.iter().find(|(key, _)| *key == slot);
-                Error::InvalidEnvironment(selected.expect("invalid slot").1)
-            })?,
+            Kind::Table(table) => table.proxies.routes(
+                &table.bypass,
+                if table.explicit {
+                    crate::bypass::Context::Explicit
+                } else {
+                    crate::bypass::Context::Standalone
+                },
+                target,
+                |slot| {
+                    let selected = table.invalid.iter().find(|(key, _)| *key == slot);
+                    Error::InvalidEnvironment(selected.expect("invalid slot").1)
+                },
+            )?,
             Kind::Pac(source) => inner
                 .named(source, target, runner, &mut time)
                 .await?
@@ -529,7 +537,7 @@ impl Resolver {
 
     /// Entries ignored while parsing the explicit or environment bypass list.
     /// The entries may contain private host names.
-    pub fn skipped_bypass_entries(&self) -> &[String] {
+    pub fn skipped_bypass_entries(&self) -> &[crate::SkippedBypass] {
         match &self.0.kind {
             Kind::Table(table) => table.bypass.skipped(),
             Kind::System(system) => system.bypass.skipped(),
@@ -693,8 +701,7 @@ impl Inner {
         }
         // The environment bypass was already applied, including its
         // loopback policy. Only explicit system exceptions remain.
-        s.bypass.loopback = false;
-        s.manual(target)
+        s.manual_in(target, crate::bypass::Context::AlreadyApplied)
     }
 }
 

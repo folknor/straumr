@@ -432,10 +432,11 @@ impl ManualProxies {
     pub(crate) fn routes(
         &self,
         bypass: &crate::Bypass,
+        context: crate::bypass::Context,
         target: &Target,
         unreadable: impl FnOnce(RouteSlot) -> Error,
     ) -> Result<Vec<Route>> {
-        if bypass.matches(target) {
+        if bypass.in_context(target, context) {
             return Ok(vec![Route::Direct]);
         }
         let mut slot = target.scheme().slot();
@@ -467,10 +468,15 @@ mod tests {
         };
         let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
             let target = Target::new(scheme, host, 81).unwrap();
-            table.routes(&bypass, &target, |slot| {
-                assert_eq!(slot, target.scheme().slot());
-                Error::InvalidSystemSettings(crate::Origin::Application)
-            })
+            table.routes(
+                &bypass,
+                crate::bypass::Context::Standalone,
+                &target,
+                |slot| {
+                    assert_eq!(slot, target.scheme().slot());
+                    Error::InvalidSystemSettings(crate::Origin::Application)
+                },
+            )
         };
         for (scheme, expected) in [
             ("http", None),

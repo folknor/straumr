@@ -76,49 +76,35 @@ pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
 /// the hosts it is compared with have gone through too: any others, and an entry could
 /// be one that never matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostPattern {
-    host: Host<String>,
-    reach: Reach,
+pub(crate) enum HostPattern {
+    Exact(Host<String>),
+    Below { domain: String, apex: bool },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reach {
-    Itself,
-    Below { apex: bool },
-}
-
 impl HostPattern {
-    /// This host alone. None if it is none.
     pub(crate) fn exact(text: &str) -> Option<Self> {
-        Some(Self {
-            host: literal(text)?,
-            reach: Reach::Itself,
-        })
+        literal(text).map(Self::Exact)
     }
-    /// Every host below this domain, and with `apex` the domain itself. None for an
-    /// address, which has nothing below it.
     pub(crate) fn below(text: &str, apex: bool) -> Option<Self> {
-        let host = literal(text)?;
-        matches!(host, Host::Domain(_)).then_some(Self {
-            host,
-            reach: Reach::Below { apex },
-        })
+        let Host::Domain(domain) = literal(text)? else {
+            return None;
+        };
+        Some(Self::Below { domain, apex })
     }
     pub(crate) fn is_name(&self) -> bool {
-        matches!(self.host, Host::Domain(_))
+        matches!(self, Self::Below { .. } | Self::Exact(Host::Domain(_)))
     }
-    /// Addresses are compared as peers, so a mapped one is its IPv4 address.
     pub(crate) fn matches(&self, host: &Host<String>) -> bool {
-        let (Host::Domain(name), Host::Domain(host)) = (&self.host, host) else {
-            return ip(&self.host).is_some_and(|own| Some(own) == ip(host));
-        };
-        match self.reach {
-            Reach::Itself => host == name,
-            Reach::Below { apex } => {
-                (apex && host == name)
+        match (self, host) {
+            (Self::Exact(own), host) => {
+                own == host || ip(own).is_some_and(|own| Some(own) == ip(host))
+            }
+            (Self::Below { domain, apex }, Host::Domain(host)) => {
+                (*apex && host == domain)
                     || host
-                        .strip_suffix(name.as_str())
+                        .strip_suffix(domain.as_str())
                         .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
             }
+            (Self::Below { .. }, _) => false,
         }
     }
 }

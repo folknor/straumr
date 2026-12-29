@@ -41,7 +41,7 @@ pub use crate::auth::{
 };
 #[cfg(windows)]
 pub use crate::auth::{Sspi, SspiFailure, SspiOperation};
-pub use crate::bypass::{Bypass, Dialect};
+pub use crate::bypass::{Bypass, BypassProblem, Dialect, SkippedBypass};
 pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{

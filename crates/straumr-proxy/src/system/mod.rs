@@ -124,7 +124,7 @@ impl SystemSettings {
             auto_detect: false,
             pac: None,
             proxies: ManualProxies::default(),
-            bypass: Bypass::parse("", crate::Dialect::NoProxy),
+            bypass: Bypass::default(),
         }
     }
     /// Something is chosen here and what it is cannot be read, so every
@@ -199,7 +199,14 @@ impl SystemSettings {
     }
     /// The answer of the manual proxies.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {
-        self.proxies.routes(&self.bypass, target, |_| {
+        self.manual_in(target, crate::bypass::Context::Standalone)
+    }
+    pub(crate) fn manual_in(
+        &self,
+        target: &Target,
+        context: crate::bypass::Context,
+    ) -> Result<Vec<Route>> {
+        self.proxies.routes(&self.bypass, context, target, |_| {
             crate::Error::InvalidSystemSettings(self.origin)
         })
     }
