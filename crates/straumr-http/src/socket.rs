@@ -14,6 +14,7 @@ pub(crate) use connect::{connect_unix, unix_address};
 pub use options::{DialContext, DialOptions, Resolve, Resolver, known_addresses, known_host};
 #[cfg(feature = "blocking")]
 pub use reactor::{AsyncIoStream, SharedSocket};
+use tuning::{ANSWERS, LIVE, STARTS};
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
 #[cfg(all(unix, feature = "blocking"))]
 pub use unix::AsyncIoUnixStream;
@@ -223,9 +224,6 @@ fn short_of(said: io::Error, left: io::Error) -> io::Error {
     }
 }
 
-const ANSWERS: usize = 256;
-const LIVE: usize = 8;
-const STARTS: usize = 8;
 fn excess() -> DialError {
     DialError::Local(io::ErrorKind::QuotaExceeded.into())
 }

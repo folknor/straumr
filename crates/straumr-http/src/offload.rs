@@ -12,6 +12,7 @@
 //! called with no lock held and only after everything is up to date that a task could look
 //! at: the result, and the place, which is free or already the next caller's.
 use crate::locks::{LaterLock, PlacesLock};
+use crate::socket::tuning::WAITERS;
 use std::{
     collections::BTreeMap,
     io, mem,
@@ -69,9 +70,6 @@ pub(crate) async fn run<T: Send + 'static>(
     // panic: goes on in the task that asked.
     Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
 }
-
-/// Per running service queue and per shared load, independent of worker capacity.
-const WAITERS: usize = 1024;
 
 /// A value that is not there yet.
 pub(crate) struct Later<T>(LaterLock<Held<T>>);
