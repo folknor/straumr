@@ -180,7 +180,7 @@ are enforced, on every platform (see
 - **Mutual TLS on `straumr-server`:** with the `tls` feature, pass a
   `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, required)?` to
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
-  certificates from `request.info.tls` or `Context::tls()`. Without a certificate in
+  certificates from `request.info().tls` or `Context::tls()`. Without a certificate in
   `roots` it is `ConfigError::NoTrust`, also where clients may stay anonymous.
   `Acceptor::replace` installs newer CRLs or other roots while the server runs. They count
   for handshakes that start later: existing TLS connections are not checked again or closed.
@@ -358,6 +358,15 @@ Limits on what is read:
 A path that Windows or macOS has chosen is held to the limits on the peer pool as well, with the
 certificates in it that the peer did not send. Encrypted private keys have limits of their own,
 `Pbes2Limits` in `straumr-crypto`.
+
+| PBES2 profile | PBKDF2 iterations | Salt bytes | Ciphers |
+|---|---|---|---|
+| Default reader | 1,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |
+| Writer | 10,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |
+
+The writer defaults to HMAC-SHA-256, 600,000 iterations, a 16-byte salt and
+AES-256-GCM. Both profiles also support HMAC-SHA-512. CBC provides no
+authentication. Use `Pbes2Limits::gcm_only` to refuse CBC envelopes.
 
 Certificate policies are worked out as in RFC 5280 section 6.1: where an anchor, an issuer or the
 peer's own certificate demands one with `policyConstraints`, the path has to be valid for some policy.

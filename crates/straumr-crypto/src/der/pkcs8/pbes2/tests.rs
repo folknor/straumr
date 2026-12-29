@@ -48,20 +48,14 @@ fn encrypt_reports_partial_entropy_failure() {
     }
 }
 
-/// `encrypt` refuses a short salt and a zero iteration count as
+/// The writer profile refuses a short salt and a zero iteration count as
 /// `WeakKdfParameters` or `IterationsOutOfRange` and leaves the RNG untouched.
 #[test]
 fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
     let inner = synthetic_pkcs8();
-    let short_salt = Pbes2Params {
-        salt_len: 7,
-        ..Pbes2Params::default()
-    };
+    let short_salt = Pbes2Params::new(Prf::Sha256, 600_000, CipherChoice::Aes256Gcm, 7);
     let mut rng = test_rng(b"seed");
-    assert_eq!(
-        encrypt(&inner, b"pass", &short_salt, &mut rng),
-        Err(Error::WeakKdfParameters)
-    );
+    assert_eq!(short_salt, Err(Error::WeakKdfParameters));
     let min = Pbes2Params::MIN_ITERATIONS;
     let max = Pbes2Limits::DEFAULT.max_iterations;
     // Also what may be read, and what OpenSSL would write.
@@ -72,12 +66,8 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
         min - 1,
         max + 1,
     ] {
-        let params = Pbes2Params {
-            kdf: KdfChoice::Pbkdf2HmacSha512 { iterations },
-            ..Pbes2Params::default()
-        };
         assert_eq!(
-            encrypt(&inner, b"pass", &params, &mut rng),
+            Pbes2Params::new(Prf::Sha512, iterations, CipherChoice::Aes256Gcm, 16),
             Err(Error::IterationsOutOfRange {
                 iterations,
                 min,
@@ -93,16 +83,44 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
     assert_eq!(*decrypt(&after, b"pass").unwrap(), inner);
 }
 
+#[test]
+fn checked_envelope_profiles() {
+    for (salt, min, max) in [(0, 1, 1), (1025, 1, 1), (1, 0, 1), (1, 2, 1)] {
+        assert_eq!(
+            Pbes2Limits::new(salt, min, max, false),
+            Err(Error::InvalidLimits)
+        );
+    }
+    assert!(Pbes2Limits::new(1024, 1, 1, false).is_ok());
+    let docs = include_str!("../../../../../../docs/tls-trust.md");
+    assert!(
+        docs.contains(
+            "| Default reader | 1,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |"
+        )
+    );
+    assert!(
+        docs.contains("| Writer | 10,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |")
+    );
+    let write = Pbes2Limits::WRITE;
+    let read = Pbes2Limits::DEFAULT;
+    for count in [write.min_iterations(), write.max_iterations()] {
+        for salt in [write.min_salt_len(), Pbes2Params::MAX_SALT_LEN] {
+            for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
+                let params = Pbes2Params::new(Prf::Sha256, count, cipher, salt).unwrap();
+                assert!(read.validate_salt_len(params.salt_len()).is_ok());
+                assert!(read.validate_iterations(params.iterations()).is_ok());
+                assert!(params.cipher() != CipherChoice::Aes256Cbc || read.allow_cbc());
+            }
+        }
+    }
+}
+
 /// Pin the policy independently of the parameters used for round trips.
 #[test]
 fn envelope_defaults_and_boundaries() {
     let params = Pbes2Params::default();
-    assert_eq!(
-        params.kdf,
-        KdfChoice::Pbkdf2HmacSha256 {
-            iterations: 600_000
-        }
-    );
+    assert_eq!(params.prf(), Prf::Sha256);
+    assert_eq!(params.iterations(), 600_000);
     assert_eq!(params.cipher, CipherChoice::Aes256Gcm);
     assert_eq!(params.salt_len, 16);
     assert_eq!(Pbes2Params::DEFAULT_ITERATIONS, 600_000);
@@ -140,12 +158,13 @@ fn the_reader_accepts_every_count_the_writer_does() {
 
 #[test]
 fn encrypt_rejects_oversized_salt() {
-    let params = Pbes2Params {
-        salt_len: Pbes2Params::MAX_SALT_LEN + 1,
-        ..Pbes2Params::default()
-    };
     assert_eq!(
-        encrypt(&synthetic_pkcs8(), b"pass", &params, &mut test_rng(b"seed")),
+        Pbes2Params::new(
+            Prf::Sha256,
+            600_000,
+            CipherChoice::Aes256Gcm,
+            Pbes2Params::MAX_SALT_LEN + 1
+        ),
         Err(Error::ExcessiveKdfParameters)
     );
 }
@@ -176,12 +195,13 @@ fn roundtrip_aes256_cbc_aligned_input() {
     // "append a full pad block" branch.
     let mut rng = test_rng(b"cbc-aligned");
     let inner = alloc::vec![0xaau8; 32];
-    let params = Pbes2Params {
-        kdf: KdfChoice::Pbkdf2HmacSha512 {
-            iterations: Pbes2Params::MIN_ITERATIONS,
-        },
-        ..test_params(CipherChoice::Aes256Cbc)
-    };
+    let params = Pbes2Params::new(
+        Prf::Sha512,
+        Pbes2Params::MIN_ITERATIONS,
+        CipherChoice::Aes256Cbc,
+        16,
+    )
+    .unwrap();
     let blob = encrypt(&inner, b"hunter2", &params, &mut rng).unwrap();
     let out = decrypt(&blob, b"hunter2").unwrap();
     assert_eq!(*out, inner);
@@ -683,11 +703,7 @@ fn overlong_key_length_is_bad_encoding() {
 fn roundtrip_iterations_with_high_bit_encoding() {
     let mut rng = test_rng(b"high-bit-iter");
     let inner = synthetic_pkcs8();
-    let params = Pbes2Params {
-        kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 40_000 },
-        cipher: CipherChoice::Aes256Gcm,
-        salt_len: 16,
-    };
+    let params = Pbes2Params::new(Prf::Sha256, 40_000, CipherChoice::Aes256Gcm, 16).unwrap();
     let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
     let out = decrypt(&blob, b"swordfish").unwrap();
     assert_eq!(*out, inner);

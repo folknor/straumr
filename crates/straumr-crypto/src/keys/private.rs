@@ -638,10 +638,7 @@ x2dqVh/sT12MnE=\n\
         }
 
         // Whoever wants better files says so.
-        let strict = Pbes2Limits {
-            min_iterations: 10_000,
-            ..Pbes2Limits::DEFAULT
-        };
+        let strict = Pbes2Limits::new(8, 10_000, 10_000_000, true).unwrap();
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&der, opts().limits(strict)),
             Err(PrivateKeyError::Decryption(
@@ -652,10 +649,7 @@ x2dqVh/sT12MnE=\n\
                 }
             ))
         ));
-        let gcm_only = Pbes2Limits {
-            allow_cbc: false,
-            ..Pbes2Limits::DEFAULT
-        };
+        let gcm_only = Pbes2Limits::DEFAULT.gcm_only();
         for (pem, expected) in [(DEFAULT, false), (PLAIN, true)] {
             let read = AnyPrivateKey::from_pem(pem, opts().limits(gcm_only));
             assert_eq!(read.is_ok(), expected);

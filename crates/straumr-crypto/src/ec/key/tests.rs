@@ -462,11 +462,13 @@ x2dqVh/sT12MnE=\n\
 fn ec_encrypted_pkcs8_roundtrip() {
     let mut rng = crate::test_util::drbg(b"ec-pbes2", b"nonce");
     let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let params = crate::der::pkcs8::pbes2::Pbes2Params {
-        kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-        cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
-        salt_len: 16,
-    };
+    let params = crate::der::pkcs8::pbes2::Pbes2Params::new(
+        crate::der::pkcs8::pbes2::Prf::Sha256,
+        10_000,
+        crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
+        16,
+    )
+    .unwrap();
     // PEM round-trip.
     let pem = sk
         .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng)

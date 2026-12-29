@@ -69,11 +69,13 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
             pbes2::encrypt_pem(
                 der,
                 b"password",
-                &pbes2::Pbes2Params {
-                    kdf: pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-                    cipher: pbes2::CipherChoice::Aes256Gcm,
-                    salt_len: 16,
-                },
+                &pbes2::Pbes2Params::new(
+                    pbes2::Prf::Sha256,
+                    10_000,
+                    pbes2::CipherChoice::Aes256Gcm,
+                    16,
+                )
+                .unwrap(),
                 &mut source,
             )
             .unwrap()

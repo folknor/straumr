@@ -185,12 +185,13 @@ fn rsa_private_key_pkcs8_pem_roundtrip() {
 fn rsa_encrypted_pkcs8_pem_roundtrip() {
     let sk = gen_small_key(b"rsa-pkcs8-pem-enc");
     let mut rng = crate::test_util::drbg(b"pbes2-enc", b"nonce");
-    let params = crate::der::pkcs8::pbes2::Pbes2Params {
-        // Tests run with a tiny iteration count for speed.
-        kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-        cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
-        salt_len: 16,
-    };
+    let params = crate::der::pkcs8::pbes2::Pbes2Params::new(
+        crate::der::pkcs8::pbes2::Prf::Sha256,
+        10_000,
+        crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
+        16,
+    )
+    .unwrap();
     let pem = sk
         .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng)
         .unwrap();
@@ -227,11 +228,13 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
 fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
     let sk = gen_small_key(b"rsa-pkcs8-der-cbc");
     let mut rng = crate::test_util::drbg(b"pbes2-cbc", b"nonce");
-    let params = crate::der::pkcs8::pbes2::Pbes2Params {
-        kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha512 { iterations: 10_000 },
-        cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Cbc,
-        salt_len: 16,
-    };
+    let params = crate::der::pkcs8::pbes2::Pbes2Params::new(
+        crate::der::pkcs8::pbes2::Prf::Sha512,
+        10_000,
+        crate::der::pkcs8::pbes2::CipherChoice::Aes256Cbc,
+        16,
+    )
+    .unwrap();
     let der = sk
         .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
         .unwrap();

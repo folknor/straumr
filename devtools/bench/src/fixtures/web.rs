@@ -33,7 +33,7 @@ use super::{
 use crate::common::{Failure, read_fixture};
 use std::collections::BTreeSet;
 use std::path::Path;
-use straumr_crypto::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
+use straumr_crypto::der::pkcs8::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::der::{
     Oid, encode_integer, encode_null, encode_oid, encode_sequence, encode_string, encode_tlv, tag,
 };
@@ -533,13 +533,13 @@ pub fn bundled_roots() -> (usize, String) {
 
 fn encrypted_key(out: &Path, name: &str) -> Result<u64, Failure> {
     let plain = read_fixture(&out.join(format!("tls/{name}/leaf-key.p8")))?;
-    let params = Pbes2Params {
-        kdf: KdfChoice::Pbkdf2HmacSha256 {
-            iterations: Pbes2Params::MIN_ITERATIONS,
-        },
-        cipher: CipherChoice::Aes256Cbc,
-        salt_len: 16,
-    };
+    let params = Pbes2Params::new(
+        Prf::Sha256,
+        Pbes2Params::MIN_ITERATIONS,
+        CipherChoice::Aes256Cbc,
+        16,
+    )
+    .unwrap();
     let mut rng = drbg(&format!("straumr-bench/pki/keys/{name}"));
     let encrypted = pbes2::encrypt(&plain, PASSWORD.as_bytes(), &params, &mut rng)
         .map_err(failed("key encryption"))?;

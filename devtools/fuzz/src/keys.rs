@@ -374,11 +374,9 @@ fn signer(der: Option<Ps256Signer>, pem: &str, marks: &mut Marks) {
 }
 
 /// Envelopes here ask for next to no work, or there would be a handful of runs in a second.
-const LIMITS: Pbes2Limits = Pbes2Limits {
-    min_salt_len: 1,
-    min_iterations: 1,
-    max_iterations: 4096,
-    allow_cbc: true,
+const LIMITS: Pbes2Limits = match Pbes2Limits::new(1, 1, 4096, true) {
+    Ok(limits) => limits,
+    Err(_) => panic!("invalid fuzz limits"),
 };
 
 /// What is in the envelope, if this password opens it.

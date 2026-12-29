@@ -250,28 +250,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # Private keys and their envelopes
 
-## ALG-060 - An impossible policy for envelopes looks like a bad file
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`der/pkcs8/pbes2.rs` exposes all four fields of `Pbes2Limits`. Both minimum checks silently raise zero to one. An iteration maximum below the effective minimum is representable, as is a salt minimum above `Pbes2Params::MAX_SALT_LEN`. The former can produce an error quoting an empty accepted interval. The latter can call a salt weak even when it exceeds the absolute maximum. `PrivateKeyReadOptions::limits` stores those settings unchanged. A plaintext load never exercises them. This library has no application startup event. The point to refuse is when the caller builds the policy.
-
-Make the effective bounds private, construct them fallibly, and distinguish an impossible configuration from a refusal of an envelope. If zero means the smallest legal value, give that choice a name and return the effective value from the getter. Give writers a checked parameter type too. Today even the key export macro in `der/pkcs8.rs` serializes the key before `encrypt` checks the settings. Enforce by signature, with construction tests for zero, reversed intervals, equality at both endpoints and the absolute salt cap. Keep the current checks before drawing entropy.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-Make checked limits and write parameters constructible through validation. A reversed iteration interval, zero counts and a salt floor above the hard ceiling are all expressible. A checked PBKDF2 plan should contain one iteration count and a PRF, plus the validated salt or generation length. Keep the deliberately different read and write floors. Keep validation before entropy draws and expensive work.
-
-## ALG-061 - The defaults for reading also configure the writer, in part
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-In `encrypt`, struct update from `Pbes2Limits::DEFAULT` imports the read salt floor and iteration ceiling, overrides the iteration floor, and imports an unused `allow_cbc`. The cipher match never consults that flag. The documented promise that default reading accepts everything written currently holds for the parameter choices. A change to the default cipher policy would break it silently. The different iteration floors are deliberate.
-
-The inventory today is spread across `Pbes2Params` constants, its `Default`, `Pbes2Limits::DEFAULT`, two validators and `encrypt`. Writes default to SHA-256, 600,000 iterations, 16 salt bytes and GCM. They require at least 10,000 iterations. Reads default to at least 1,000 iterations and permit CBC. The shared default ceiling is 10,000,000 iterations, the shared default salt floor is 8 bytes and the absolute salt cap is 1,024 bytes. `docs/tls-trust.md` points only to the reader type. JOSE has a separate policy in `jose.rs` and RSA bounds live in `rsa/mod.rs`.
-
-Give the envelope module one policy table with explicit read and write profiles and a shared range type. Publish the table with the key loading API. As in 75be4664, check the documentation against the code. Assert containment of the write intervals and cipher set in the default read profile without doing millions of iterations. Keep actual round trips for each combination. Keep JOSE's independent 2,048-bit requirement even though generation currently starts there too. Its upper bound follows the parser default, so check the 16,384 in the signer documentation against that default.
-
 ## ALG-062 - The ways to open an encrypted key offer different controls
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
