@@ -21,7 +21,7 @@ use straumr_sftp::proto::kinds::{
     self as kind, CLOSE, EXTENDED, FSTAT, MKDIR, OPEN, OPENDIR, READ, READDIR, REMOVE, STAT, WRITE,
 };
 use straumr_sftp::{
-    Attrs, DownloadCheckpoint, DownloadOptions, Error, Leftover, Length, Publication,
+    AttrPatch, DownloadCheckpoint, DownloadOptions, Error, Leftover, Length, Publication,
     SessionOptions, UploadCheckpoint, UploadOptions,
 };
 

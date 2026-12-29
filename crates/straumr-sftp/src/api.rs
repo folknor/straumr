@@ -131,7 +131,7 @@ macro_rules! shared_methods {
         pub $($async)? fn set_attrs(
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
-            attrs: &$crate::Attrs,
+            attrs: &$crate::AttrPatch,
         ) -> $crate::Result<()> {
             $run!(self.client, set_attrs(path.borrow(), attrs))
         }
@@ -142,7 +142,7 @@ macro_rules! shared_methods {
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             mode: $crate::Mode,
         ) -> $crate::Result<()> {
-            let attrs = $crate::Attrs::with_permissions(mode);
+            let attrs = $crate::AttrPatch::with_permissions(mode);
             $run!(self.client, set_attrs(path.borrow(), &attrs))
         }
 
@@ -231,7 +231,7 @@ macro_rules! shared_methods {
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             options: $crate::OpenOptions,
-            attrs: &$crate::Attrs,
+            attrs: &$crate::AttrPatch,
         ) -> $crate::Result<$crate::RemoteFile> {
             $run!(self.client, open(path.borrow(), options, attrs))
         }
@@ -245,7 +245,7 @@ macro_rules! shared_methods {
         pub $($async)? fn set_file_attrs(
             &mut self,
             file: &$crate::RemoteFile,
-            attrs: &$crate::Attrs,
+            attrs: &$crate::AttrPatch,
         ) -> $crate::Result<()> {
             $run!(self.client, set_file_attrs(file, attrs))
         }

@@ -5,7 +5,7 @@ fn a_dropped_open_closes_its_file_once() {
     with_peers(async |peers| {
         let (mut sftp, stage) = staged(peers, Act::Answer).await;
         let new = OpenOptions::write().create_new();
-        let file = Attrs::default();
+        let file = AttrPatch::default();
         drop_at_request(&stage, sftp.open(remote("/a"), new, &file)).await;
         stage.go.notify_one();
         stat(&mut sftp).await.unwrap();
@@ -168,7 +168,7 @@ fn an_outcome_survives_until_its_call_has_returned() {
 }
 
 async fn open_named(sftp: &mut Sftp, path: &str) -> RemoteFile {
-    let none = Attrs::default();
+    let none = AttrPatch::default();
     let file = sftp.open(remote(path), OpenOptions::write(), &none).await;
     file.unwrap()
 }
@@ -302,7 +302,7 @@ fn file_capacity_returns_after_queued_closes_settle() {
             files.push(open_named(&mut sftp, "/held").await);
         }
         assert!(matches!(
-            sftp.open(remote("/more"), OpenOptions::write(), &Attrs::default())
+            sftp.open(remote("/more"), OpenOptions::write(), &AttrPatch::default())
                 .await,
             Err(Error::LimitExceeded(straumr_sftp::Limit::OpenFiles))
         ));

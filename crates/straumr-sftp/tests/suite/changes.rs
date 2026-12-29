@@ -31,7 +31,7 @@ use straumr_sftp::proto::kinds::{
 use straumr_sftp::session::{Session, calls};
 use straumr_sftp::tokio::Sftp;
 use straumr_sftp::{
-    Attrs, DownloadCheckpoint, DownloadOptions, DroppedChange, DroppedChanges, Error, Leftover,
+    AttrPatch, DownloadCheckpoint, DownloadOptions, DroppedChange, DroppedChanges, Error, Leftover,
     LocalOp, Mode, Mutation, Op, OpenOptions, Outcome, PathPair, Publication, RemoteFile, Result,
     SessionOptions, SymlinkTarget, Timeout, UploadCheckpoint, UploadMode, UploadOptions, Violation,
 };
@@ -134,7 +134,7 @@ const OPS: [Op; 13] = [
 
 async fn open_for_writing(sftp: &mut Sftp) -> RemoteFile {
     // This changes nothing by itself.
-    sftp.open(remote("/a"), OpenOptions::write(), &Attrs::default())
+    sftp.open(remote("/a"), OpenOptions::write(), &AttrPatch::default())
         .await
         .unwrap()
 }
@@ -143,7 +143,7 @@ async fn perform(sftp: &mut Sftp, op: Op, file: RemoteFile) -> Result<()> {
     let (a, b) = (remote("/a"), remote("/b"));
     let paths = PathPair { from: &a, to: &b };
     let mode = Mode::new(0o600);
-    let some = Attrs::with_permissions(mode);
+    let some = AttrPatch::with_permissions(mode);
     match op {
         Op::Remove => sftp.remove_file(&a).await,
         Op::Rmdir => sftp.remove_dir(&a).await,

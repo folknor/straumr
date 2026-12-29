@@ -5,7 +5,7 @@ use super::{Extension, Request, kinds};
 macro_rules! operations {
     ($emit:ident) => { $emit! {
         /// Build the open operation.
-        fn open<'a>(path: &'a RemotePath, options: OpenOptions, attrs: &'a Attrs) -> Call<'a, Handle>;
+        fn open<'a>(path: &'a RemotePath, options: OpenOptions, attrs: &'a AttrPatch) -> Call<'a, Handle>;
             Open { path, options, attrs } => Handle, "open", Standard(OPEN);
 
         /// Build the close operation.
@@ -29,11 +29,11 @@ macro_rules! operations {
             Fstat { handle } => Attrs, "fstat", Standard(FSTAT);
 
         /// Build the set stat operation.
-        fn set_stat<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
+        fn set_stat<'a>(path: &'a RemotePath, attrs: &'a AttrPatch) -> Call<'a, ()>;
             SetStat { path, attrs } => Status, "setstat", Standard(SETSTAT);
 
         /// Build the fset stat operation.
-        fn fset_stat<'a>(handle: &'a Handle, attrs: &'a Attrs) -> Call<'a, ()>;
+        fn fset_stat<'a>(handle: &'a Handle, attrs: &'a AttrPatch) -> Call<'a, ()>;
             FsetStat { handle, attrs } => Status, "fsetstat", Standard(FSETSTAT);
 
         /// Build the open dir operation.
@@ -49,7 +49,7 @@ macro_rules! operations {
             Remove { path } => Status, "remove", Standard(REMOVE);
 
         /// Build the mkdir operation.
-        fn mkdir<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
+        fn mkdir<'a>(path: &'a RemotePath, attrs: &'a AttrPatch) -> Call<'a, ()>;
             Mkdir { path, attrs } => Status, "mkdir", Standard(MKDIR);
 
         /// Build the rmdir operation.

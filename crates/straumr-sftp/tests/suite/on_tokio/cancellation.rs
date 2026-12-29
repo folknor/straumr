@@ -258,7 +258,7 @@ fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
     ] {
         paused::run(move || async move {
             let (mut sftp, mut wire) = Wire::connected(CLOSE_BYTES - 1).await;
-            let (path, none) = (common::remote("/a"), Attrs::default());
+            let (path, none) = (common::remote("/a"), AttrPatch::default());
             let (file, ()) = straumr_test_support::join_woken!(
                 sftp.open(path, straumr_sftp::OpenOptions::read(), &none),
                 async {

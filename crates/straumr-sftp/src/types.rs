@@ -10,7 +10,7 @@ use crate::RemotePath;
 use crate::change::{CreationCell, DroppedFile, DroppedFiles};
 use crate::error::{Error, Result, Setting, SettingFault};
 use crate::limits::{self, MAX_TIMEOUT};
-use crate::model::{Attrs, Handle, Mode, OpenOptions, RemoteName};
+use crate::model::{AttrPatch, Attrs, Handle, Mode, OpenOptions, RemoteName};
 
 /// A session timeout, positive and at most one day. One that ends past what the
 /// clock can represent ends at its last instant.
@@ -256,19 +256,19 @@ pub enum UploadMode {
 
 impl UploadMode {
     /// What to ask for with an open that can create the file.
-    pub(crate) fn creation_attrs(self) -> Attrs {
+    pub(crate) fn creation_attrs(self) -> AttrPatch {
         match self {
-            Self::ServerDefault => Attrs::default(),
-            Self::OnCreate(mode) => Attrs::with_permissions(mode),
-            Self::Exact(_) => Attrs::with_permissions(Mode::new(0o600)),
+            Self::ServerDefault => AttrPatch::default(),
+            Self::OnCreate(mode) => AttrPatch::with_permissions(mode),
+            Self::Exact(_) => AttrPatch::with_permissions(Mode::new(0o600)),
         }
     }
 
     /// What to set on the complete file.
-    pub(crate) fn final_attrs(self) -> Option<Attrs> {
+    pub(crate) fn final_attrs(self) -> Option<AttrPatch> {
         match self {
             Self::ServerDefault | Self::OnCreate(_) => None,
-            Self::Exact(mode) => Some(Attrs::with_permissions(mode)),
+            Self::Exact(mode) => Some(AttrPatch::with_permissions(mode)),
         }
     }
 }

@@ -9,7 +9,7 @@
 use crate::error::protocol;
 use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
 pub use crate::limits::{MAX_OPEN_FILES, MAX_OUTSTANDING, REPLY_BYTES};
-use crate::model::{Attrs, Handle, HandleKind, Limits, StatVfs};
+use crate::model::{AttrPatch, Attrs, Handle, HandleKind, Limits, StatVfs};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 

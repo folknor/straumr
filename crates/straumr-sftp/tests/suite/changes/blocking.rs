@@ -262,7 +262,7 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     let reader = TellsEnd(reader, reader_gone);
     let mut sftp = straumr_sftp::Sftp::from_io(reader, writer, None, options).unwrap();
     let file = sftp
-        .open(remote("/a"), OpenOptions::write(), &Attrs::default())
+        .open(remote("/a"), OpenOptions::write(), &AttrPatch::default())
         .unwrap();
     assert!(sftp.is_usable());
     *clock.gate.lock().unwrap() = Some((waits, ended));

@@ -11,7 +11,9 @@ use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
 use crate::error::{Error, Result, Violation, protocol};
 use crate::limits::SPARE_DATA;
 pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
-use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
+use crate::model::{
+    AttrPatch, Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times,
+};
 use crate::{ForeignText, Limit, PathPair, RemotePath, SymlinkTarget};
 use std::fmt;
 
@@ -40,7 +42,7 @@ pub enum Request<'a> {
     Open {
         path: &'a RemotePath,
         options: OpenOptions,
-        attrs: &'a Attrs,
+        attrs: &'a AttrPatch,
     },
     Close {
         handle: &'a Handle,
@@ -63,11 +65,11 @@ pub enum Request<'a> {
     },
     SetStat {
         path: &'a RemotePath,
-        attrs: &'a Attrs,
+        attrs: &'a AttrPatch,
     },
     FsetStat {
         handle: &'a Handle,
-        attrs: &'a Attrs,
+        attrs: &'a AttrPatch,
     },
     OpenDir {
         path: &'a RemotePath,
@@ -80,7 +82,7 @@ pub enum Request<'a> {
     },
     Mkdir {
         path: &'a RemotePath,
-        attrs: &'a Attrs,
+        attrs: &'a AttrPatch,
     },
     Rmdir {
         path: &'a RemotePath,

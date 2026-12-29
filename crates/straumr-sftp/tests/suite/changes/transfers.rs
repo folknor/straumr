@@ -93,7 +93,7 @@ fn a_dropped_write_stops_where_it_was() {
     with_peers(async |peers| {
         let (mut sftp, stage) = third_write(peers, |id| Some(status(id, 0))).await;
         let append = OpenOptions::write().append();
-        let file = sftp.open(remote("/a"), append, &Attrs::default()).await;
+        let file = sftp.open(remote("/a"), append, &AttrPatch::default()).await;
         let file = file.unwrap();
         tokio::select! {
             biased;

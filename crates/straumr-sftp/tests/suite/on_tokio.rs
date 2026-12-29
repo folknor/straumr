@@ -24,7 +24,7 @@ use common::{
     scripted_async_with as scripted_with, sftp_server, status, version, with_peers,
     with_peers_paused,
 };
-use straumr_sftp::Attrs;
+use straumr_sftp::AttrPatch;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
 use straumr_sftp::tokio::{Sftp, local_file_at_rest};
 use straumr_sftp::{

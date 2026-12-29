@@ -23,7 +23,7 @@ fn read_at_accepts_only_eof_at_the_largest_file_size() {
             .open(
                 remote("/a"),
                 straumr_sftp::OpenOptions::read(),
-                &Attrs::default(),
+                &AttrPatch::default(),
             )
             .unwrap();
         let mut buf = [0; 2];
@@ -65,7 +65,7 @@ fn write_at_checks_the_whole_range_before_sending_any_chunk() {
         .open(
             remote("/a"),
             straumr_sftp::OpenOptions::write(),
-            &Attrs::default(),
+            &AttrPatch::default(),
         )
         .unwrap();
     sftp.write_at(&file, u64::MAX - 1, b"a").unwrap();
@@ -99,7 +99,7 @@ fn a_dropped_file_is_closed_before_the_next_operation() {
         .open(
             remote("/a"),
             straumr_sftp::OpenOptions::read(),
-            &Attrs::default(),
+            &AttrPatch::default(),
         )
         .unwrap();
     drop(file);
@@ -124,7 +124,9 @@ fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
                 kind => panic!("request {kind}"),
             })
         });
-        let file = sftp.open(remote("/a"), options, &Attrs::default()).unwrap();
+        let file = sftp
+            .open(remote("/a"), options, &AttrPatch::default())
+            .unwrap();
         drop(file);
         match sftp.close() {
             Ok(()) => assert_eq!(options, OpenOptions::read()),
@@ -150,7 +152,7 @@ fn a_file_from_another_session_is_refused() {
         .open(
             common::remote("/a"),
             straumr_sftp::OpenOptions::read(),
-            &Attrs::default(),
+            &AttrPatch::default(),
         )
         .unwrap();
     assert!(matches!(two.file_attrs(&file), Err(Error::ForeignHandle)));

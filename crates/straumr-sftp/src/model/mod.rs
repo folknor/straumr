@@ -1,5 +1,5 @@
 //! SFTP paths, handles and file metadata.
-use crate::proto::Extensions;
+use crate::proto::ExtensionRecord;
 use std::time::{Duration, SystemTime};
 mod path;
 pub use path::{PathPair, RemoteName, RemotePath, SymlinkTarget};
@@ -244,24 +244,22 @@ impl FileType {
     }
 }
 
-/// A file's attributes. The server may leave out any of them.
+/// Attributes that may be set when creating or updating a file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Attrs {
+pub struct AttrPatch {
     /// Size in bytes.
     pub size: Option<u64>,
     /// Numeric owner and group.
     pub owner: Option<Owner>,
     /// Permission and special bits.
     pub permissions: Option<Mode>,
-    /// File type returned by the server. Ignored when encoding requests.
-    pub file_type: Option<FileType>,
     /// Access and modification time in seconds since the Unix epoch.
     pub times: Option<Times>,
     /// Attributes named by extensions.
-    pub extended: Extensions,
+    pub extended: Vec<ExtensionRecord>,
 }
 
-impl Attrs {
+impl AttrPatch {
     pub(crate) fn extended_bytes(&self) -> usize {
         self.extended
             .iter()
@@ -283,6 +281,51 @@ impl Attrs {
             size: Some(size),
             ..Self::default()
         }
+    }
+}
+impl From<Attrs> for AttrPatch {
+    fn from(attrs: Attrs) -> Self {
+        let Attrs {
+            size,
+            owner,
+            permissions,
+            times,
+            extended,
+            file_type: _,
+        } = attrs;
+        Self {
+            size,
+            owner,
+            permissions,
+            times,
+            extended,
+        }
+    }
+}
+
+/// A file's attributes. The server may leave out any of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attrs {
+    /// Size in bytes.
+    pub size: Option<u64>,
+    /// Numeric owner and group.
+    pub owner: Option<Owner>,
+    /// Permission and special bits.
+    pub permissions: Option<Mode>,
+    /// File type, absent when the server supplied no type bits.
+    pub file_type: Option<FileType>,
+    /// Access and modification time in seconds since the Unix epoch.
+    pub times: Option<Times>,
+    /// Attributes named by extensions.
+    pub extended: Vec<ExtensionRecord>,
+}
+
+impl Attrs {
+    pub(crate) fn extended_bytes(&self) -> usize {
+        self.extended
+            .iter()
+            .map(|record| size_of_val(record) + record.name.len() + record.data.len())
+            .sum()
     }
 
     /// Modification time in seconds since the Unix epoch.

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use straumr_sftp::proto::{StatusCode, kinds};
 use straumr_sftp::{
-    Attrs, DroppedChanges, Error, Mode, Mutation, OpenOptions, PathPair, RemotePath,
+    AttrPatch, DroppedChanges, Error, Mode, Mutation, OpenOptions, PathPair, RemotePath,
 };
 
 use super::open::{Driver, Opener, Transport, put_live, runtime, say};
@@ -344,7 +344,7 @@ macro_rules! loops {
             report: &mut Report,
             phases: &mut Phases<'_>,
         ) -> Outcome {
-            let none = Attrs::default();
+            let none = AttrPatch::default();
             let mut told = Told::default();
             let mut listing = Vec::new();
             phases.open_window();
@@ -412,7 +412,7 @@ macro_rules! loops {
             mut sftp: $sftp,
             path: &RemotePath,
         ) -> Result<Result<(), Error>, Failure> {
-            let file = sftp.open(path, OpenOptions::write(), &Attrs::default()) $($wait)*;
+            let file = sftp.open(path, OpenOptions::write(), &AttrPatch::default()) $($wait)*;
             drop(file.map_err(say)?);
             Ok(sftp.close() $($wait)*)
         }

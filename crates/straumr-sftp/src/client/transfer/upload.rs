@@ -122,7 +122,7 @@ impl<T: Transport> Client<T> {
         let access = OpenOptions::write();
         if resumed {
             // It creates nothing that attributes could be for.
-            let none = Attrs::default();
+            let none = AttrPatch::default();
             match self.call(calls::open(path, access, &none)).await? {
                 (_, Ok(handle)) => self.transient.push(handle),
                 (op, Err(status)) => return Err(refused(op, status, path)),
@@ -154,7 +154,7 @@ impl<T: Transport> Client<T> {
         if size < offset {
             return Err(Error::Changed(Change::ShorterThanCheckpoint).into());
         }
-        self.set_handle_attrs(path, handle, Attrs::with_size(offset))
+        self.set_handle_attrs(path, handle, AttrPatch::with_size(offset))
             .await
     }
 
@@ -162,7 +162,7 @@ impl<T: Transport> Client<T> {
         &mut self,
         path: &RemotePath,
         handle: &Handle,
-        attrs: Attrs,
+        attrs: AttrPatch,
     ) -> Res<()> {
         self.change(Prepared::fset_stat(path, handle, &attrs)).await
     }

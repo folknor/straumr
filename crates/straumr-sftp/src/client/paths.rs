@@ -56,7 +56,7 @@ impl<T: Transport> Client<T> {
             .map(SymlinkTarget::from_path)
     }
 
-    pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &Attrs) -> Res<()> {
+    pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &AttrPatch) -> Res<()> {
         self.simple(Prepared::set_stat(path, attrs)).await
     }
 
@@ -69,7 +69,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) async fn create_dir(&mut self, path: &RemotePath, mode: Option<Mode>) -> Res<()> {
-        let attrs = mode.map(Attrs::with_permissions).unwrap_or_default();
+        let attrs = mode.map(AttrPatch::with_permissions).unwrap_or_default();
         self.simple(Prepared::mkdir(path, &attrs)).await
     }
 
@@ -153,7 +153,7 @@ impl<T: Transport> Client<T> {
             // The draft asks for permission bits only, so none for the type say
             // nothing about it.
             Ok(attrs) => match attrs.file_type {
-                None | Some(FileType::Other(0)) => self.probe_directory(path).await,
+                None => self.probe_directory(path).await,
                 Some(_) => return Ok(Some(attrs.is_dir())),
             },
             Err(fault) => Err(fault),

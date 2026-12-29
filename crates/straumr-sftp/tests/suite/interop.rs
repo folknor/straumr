@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick, sftp_server};
 use straumr_sftp::{
-    Attrs, ChunkSize, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp,
+    AttrPatch, ChunkSize, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp,
     Times, TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
 };
 use straumr_sftp::{Extension, Mode, OpenOptions, Owner, PathPair, SymlinkTarget};
@@ -146,12 +146,12 @@ fn metadata_and_names() {
     sftp.upload(&file, &b"12345"[..]).unwrap();
 
     sftp.set_permissions(&file, Mode::new(0o640)).unwrap();
-    let times = Attrs {
+    let times = AttrPatch {
         times: Some(Times {
             accessed: 1_000_000_000,
             modified: 1_100_000_000,
         }),
-        ..Attrs::default()
+        ..AttrPatch::default()
     };
     sftp.set_attrs(&file, &times).unwrap();
     let attrs = sftp.stat(&file).unwrap();
@@ -291,7 +291,7 @@ fn open_files_are_read_and_written_in_place() {
     let dir = Scratch::new();
     let mut sftp = connect();
     let flags = OpenOptions::read_write().create_new();
-    let mode = Attrs::with_permissions(Mode::new(0o600));
+    let mode = AttrPatch::with_permissions(Mode::new(0o600));
     let file = sftp.open(dir.remote("f"), flags, &mode).unwrap();
     assert!(sftp.open(dir.remote("f"), flags, &mode).is_err());
     let content = pattern(100_000);
@@ -300,7 +300,8 @@ fn open_files_are_read_and_written_in_place() {
     let mut buf = vec![0; 100_000];
     assert_eq!(sftp.read_at(&file, 10, &mut buf).unwrap(), 100_000);
     assert!(buf == content);
-    sftp.set_file_attrs(&file, &Attrs::with_size(12)).unwrap();
+    sftp.set_file_attrs(&file, &AttrPatch::with_size(12))
+        .unwrap();
     assert_eq!(sftp.file_attrs(&file).unwrap().size, Some(12));
     assert_eq!(sftp.read_at(&file, 10, &mut buf).unwrap(), 2);
     sftp.close_file(file).unwrap();
@@ -685,7 +686,7 @@ fn write_at_respects_append_even_at_the_largest_offset() {
         .open(
             dir.remote("file"),
             OpenOptions::write().append(),
-            &Attrs::default(),
+            &AttrPatch::default(),
         )
         .unwrap();
     sftp.write_at(&file, u64::MAX, b"second").unwrap();

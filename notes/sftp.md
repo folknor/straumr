@@ -27,14 +27,6 @@ place is said in the hygiene accounts.
 
 # Protocol and session
 
-## SFT-010 - Attributes that were read and those to set are one type
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `model::Attrs`, `Extensions`
-
-Representation and proposed invariant: Split reported attributes from a settable patch. A returned mode should yield permissions and optional file kind together. Decode absent type bits as unknown once instead of teaching `is_directory` that Other(0) also means unknown. Replace its Option<bool> with Missing, Directory or Other. Give VERSION advertisements and extended file attributes distinct wrappers over ordered records. Only the former should answer supports. First-record lookup and any-exact-version support deliberately differ, as the duplicate-extension test shows.
-
 ## SFT-011 - Units of owners, times, limits and space are plain numbers
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

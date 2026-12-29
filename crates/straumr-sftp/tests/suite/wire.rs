@@ -16,8 +16,8 @@ use proptest::prelude::*;
 use straumr_sftp::proto::{Decoder, Extension, MAX_PACKET, Message, Reply, Request, init};
 use straumr_sftp::session::{Answer, Call, Session, calls};
 use straumr_sftp::{
-    Attrs, Capability, Error, ExtensionRecord, Extensions, FileType, Handle, Limit, Limits, Mode,
-    OpenOptions, Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
+    AttrPatch, Attrs, Capability, Error, ExtensionRecord, Extensions, FileType, Handle, Limit,
+    Limits, Mode, OpenOptions, Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
 };
 
 fn decoded(bytes: &[u8]) -> Handle {
@@ -114,16 +114,21 @@ impl WireAttrs {
                 assert_eq!(typed.bits(), mode & 0o7777);
                 typed
             }),
-            file_type: self.mode.map(|mode| match mode & 0o170_000 {
-                0o100_000 => FileType::Regular,
-                0o040_000 => FileType::Directory,
-                0o120_000 => FileType::Symlink,
-                other => FileType::Other(other),
+            file_type: self.mode.filter(|mode| mode & 0o170_000 != 0).map(|mode| {
+                match mode & 0o170_000 {
+                    0o100_000 => FileType::Regular,
+                    0o040_000 => FileType::Directory,
+                    0o120_000 => FileType::Symlink,
+                    other => FileType::Other(other),
+                }
             }),
             times: self
                 .times
                 .map(|(accessed, modified)| Times { accessed, modified }),
-            extended: records(self.extended.as_deref().unwrap_or_default()),
+            extended: records(self.extended.as_deref().unwrap_or_default())
+                .iter()
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -167,10 +172,10 @@ fn check_requests(operands: &Operands) {
     let handle = &decoded(&operands.handle);
     let (offset, len, data) = (operands.offset, operands.len, operands.data.as_slice());
     let (options, flags) = operands.options;
-    let attrs = &Attrs {
+    let attrs = &AttrPatch::from(Attrs {
         file_type: operands.file_type,
         ..operands.attrs.typed()
-    };
+    });
     let pair = PathPair { from: path, to };
 
     let id = || fields().u32(operands.id);
@@ -857,7 +862,7 @@ proptest! {
 #[test]
 fn open_options_supply_the_required_access_and_creation_bits() {
     let path = common::remote("f");
-    let attrs = Attrs::with_permissions(Mode::new(0o047755));
+    let attrs = AttrPatch::with_permissions(Mode::new(0o047755));
     assert_eq!(attrs.permissions.unwrap().bits(), 0o7755);
     for (options, flags) in [
         (OpenOptions::read(), 0x01),

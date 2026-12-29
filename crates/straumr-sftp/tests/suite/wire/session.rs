@@ -12,7 +12,7 @@ fn opened(session: &mut Session, dir: bool, bytes: &[u8]) -> Handle {
     let ticket = if dir {
         session.request(calls::open_dir(&p))
     } else {
-        session.request(calls::open(&p, OpenOptions::read(), &Attrs::default()))
+        session.request(calls::open(&p, OpenOptions::read(), &AttrPatch::default()))
     }
     .unwrap();
     let request = session.take_output();
@@ -166,7 +166,7 @@ fn every_typed_call_takes_its_wire_reply() {
     let target = SymlinkTarget::new("t").unwrap();
     let file = opened(&mut session, false, b"h");
     let directory = opened(&mut session, true, b"h");
-    let a = Attrs::default();
+    let a = AttrPatch::default();
     for call in [
         calls::open(&p, OpenOptions::read(), &a),
         calls::open_dir(&p),

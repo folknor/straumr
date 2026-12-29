@@ -6,13 +6,6 @@ pub(super) struct Prepared<'a> {
     receipt: Mutation,
 }
 
-fn sent(attrs: &Attrs) -> Box<Attrs> {
-    Box::new(Attrs {
-        file_type: None,
-        ..attrs.clone()
-    })
-}
-
 impl<'a> Prepared<'a> {
     fn new<R>(call: Call<'a, R>, receipt: Mutation) -> Self {
         Self {
@@ -28,33 +21,33 @@ impl<'a> Prepared<'a> {
         self.receipt
     }
 
-    pub(super) fn open(path: &'a RemotePath, options: OpenOptions, attrs: &'a Attrs) -> Self {
+    pub(super) fn open(path: &'a RemotePath, options: OpenOptions, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::open(path, options, attrs),
             Mutation::Open {
                 path: path.clone(),
                 options,
-                attrs: sent(attrs),
+                attrs: Box::new(attrs.clone()),
             },
         )
     }
 
-    pub(super) fn set_stat(path: &'a RemotePath, attrs: &'a Attrs) -> Self {
+    pub(super) fn set_stat(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::set_stat(path, attrs),
             Mutation::SetAttrs {
                 path: path.clone(),
-                attrs: sent(attrs),
+                attrs: Box::new(attrs.clone()),
             },
         )
     }
 
-    pub(super) fn fset_stat(path: &RemotePath, handle: &'a Handle, attrs: &'a Attrs) -> Self {
+    pub(super) fn fset_stat(path: &RemotePath, handle: &'a Handle, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::fset_stat(handle, attrs),
             Mutation::SetFileAttrs {
                 path: path.clone(),
-                attrs: sent(attrs),
+                attrs: Box::new(attrs.clone()),
             },
         )
     }
@@ -87,7 +80,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn mkdir(path: &'a RemotePath, attrs: &'a Attrs) -> Self {
+    pub(super) fn mkdir(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::mkdir(path, attrs),
             Mutation::CreateDir {
@@ -157,17 +150,18 @@ impl<'a> Prepared<'a> {
 #[test]
 fn a_receipt_keeps_only_settable_attributes() {
     let path = RemotePath::new("x").unwrap();
-    let attrs = Attrs {
-        file_type: Some(FileType::Other(0)),
-        ..Attrs::with_size(7)
-    };
+    let attrs = AttrPatch::from(Attrs {
+        file_type: Some(crate::FileType::Directory),
+        size: Some(7),
+        ..Attrs::default()
+    });
     for prepared in [
         Prepared::open(&path, OpenOptions::write().truncate(), &attrs),
         Prepared::set_stat(&path, &attrs),
     ] {
         match prepared.receipt() {
             Mutation::Open { attrs, .. } | Mutation::SetAttrs { attrs, .. } => {
-                assert_eq!(*attrs, Attrs::with_size(7))
+                assert_eq!(*attrs, AttrPatch::with_size(7))
             }
             other => panic!("{other:?}"),
         }

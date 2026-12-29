@@ -37,7 +37,9 @@ pub use error::{
 };
 pub use local::LocalPath;
 pub use login::LoginMarks;
-pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
+pub use model::{
+    AttrPatch, Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times,
+};
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{

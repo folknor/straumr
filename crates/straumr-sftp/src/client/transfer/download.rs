@@ -76,7 +76,7 @@ impl<T: Transport> Client<T> {
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Res<u64> {
-        let attrs = Attrs::default();
+        let attrs = AttrPatch::default();
         let request = calls::open(path, OpenOptions::read(), &attrs);
         let handle = match self.call(request).await? {
             (_, Ok(handle)) => handle,

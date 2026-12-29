@@ -1,6 +1,6 @@
 //! Attribute and extension payloads.
 use super::*;
-impl Attrs {
+impl AttrPatch {
     pub(super) fn encode(&self, out: &mut RequestBody<'_>) -> Result<()> {
         let mut flags = 0;
         for (present, flag) in [
@@ -38,7 +38,8 @@ impl Attrs {
         }
         Ok(())
     }
-
+}
+impl Attrs {
     pub(super) fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let flags = r.u32()?;
         if flags & !ATTR_KNOWN != 0 {
@@ -57,7 +58,10 @@ impl Attrs {
         if flags & ATTR_PERMISSIONS != 0 {
             let mode = r.u32()?;
             attrs.permissions = Some(Mode::new(mode));
-            attrs.file_type = Some(FileType::from_mode(mode));
+            attrs.file_type = match FileType::from_mode(mode) {
+                FileType::Other(0) => None,
+                kind => Some(kind),
+            };
         }
         if flags & ATTR_ACMODTIME != 0 {
             attrs.times = Some(Times {

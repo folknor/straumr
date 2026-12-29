@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Op, Result};
 use crate::limits::MOST_KEPT;
-use crate::model::{Attrs, Handle, Mode, OpenOptions};
+use crate::model::{AttrPatch, Handle, Mode, OpenOptions};
 use crate::proto::{Status, StatusCode};
 use crate::session::{Answer, Ticket};
 use crate::text::ForeignText;
@@ -75,7 +75,7 @@ pub enum Mutation {
         /// Among others, whether it had to be new.
         options: OpenOptions,
         /// The attributes for a file this creates.
-        attrs: Box<Attrs>,
+        attrs: Box<AttrPatch>,
     },
     /// Write to an open file with `write_at`.
     Write {
@@ -91,14 +91,14 @@ pub enum Mutation {
         /// The file.
         path: RemotePath,
         /// The attributes to set.
-        attrs: Box<Attrs>,
+        attrs: Box<AttrPatch>,
     },
     /// Set attributes of an open file.
     SetFileAttrs {
         /// The path the file was opened by.
         path: RemotePath,
         /// The attributes to set.
-        attrs: Box<Attrs>,
+        attrs: Box<AttrPatch>,
     },
     /// Flush an open file to storage.
     SyncFile {
@@ -425,7 +425,9 @@ impl Entry {
         let extra = match &self.change {
             Mutation::Open { attrs, .. }
             | Mutation::SetAttrs { attrs, .. }
-            | Mutation::SetFileAttrs { attrs, .. } => size_of::<Attrs>() + attrs.extended_bytes(),
+            | Mutation::SetFileAttrs { attrs, .. } => {
+                size_of::<AttrPatch>() + attrs.extended_bytes()
+            }
             Mutation::Rename { to, .. }
             | Mutation::PosixRename { to, .. }
             | Mutation::HardLink { to, .. } => to.storage(),

@@ -36,7 +36,7 @@ use crate::error::{
 };
 use crate::limits::{MAX_OUTSTANDING, OVERHEAD, UNSTATED_LIMIT};
 use crate::login::Verdict;
-use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
+use crate::model::{AttrPatch, Attrs, Handle, Limits, Mode, OpenOptions, StatVfs};
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
 use crate::session::{Answer, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
@@ -985,7 +985,7 @@ impl<T: Transport> Client<T> {
         &mut self,
         path: &RemotePath,
         options: OpenOptions,
-        attrs: &Attrs,
+        attrs: &AttrPatch,
     ) -> Res<RemoteFile> {
         self.settle().await?;
         // Settlement above drains previously surrendered permits before
@@ -1019,7 +1019,7 @@ impl<T: Transport> Client<T> {
         &mut self,
         path: &RemotePath,
         options: OpenOptions,
-        attrs: &Attrs,
+        attrs: &AttrPatch,
         creates_for: Option<&mut UploadCheckpoint>,
     ) -> Res<()> {
         let cell = creates_for.as_deref().map(UploadCheckpoint::witness);
@@ -1060,7 +1060,7 @@ impl<T: Transport> Client<T> {
         self.change(prepared).await
     }
 
-    pub(crate) async fn set_file_attrs(&mut self, file: &RemoteFile, attrs: &Attrs) -> Res<()> {
+    pub(crate) async fn set_file_attrs(&mut self, file: &RemoteFile, attrs: &AttrPatch) -> Res<()> {
         self.simple_file(file, Prepared::fset_stat(&file.path, &file.handle, attrs))
             .await
     }
