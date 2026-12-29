@@ -7,7 +7,7 @@ use crate::{
     pac::wpad::{self, Candidate},
 };
 use std::{sync::Arc, time::Duration};
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 // File reads retain their permit even if the lookup gives up.
 static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fetch::READERS);
@@ -165,7 +165,7 @@ impl straumr_http::Connector for Unchecked {
     fn route<'a>(
         &'a self,
         origin: &'a straumr_http::OriginHost,
-        deadline: &'a straumr_http::Cutoff,
+        deadline: &'a straumr_time::Cutoff,
     ) -> Option<straumr_http::Routing<'a>> {
         self.0.route(origin, deadline)
     }

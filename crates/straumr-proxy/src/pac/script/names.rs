@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_diagnostics::ProxyPacShortage as Shortage;
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 pub(super) mod system;
 use system::{Found, Unresolved};

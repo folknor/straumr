@@ -21,7 +21,7 @@ use straumr_diagnostics::{
     process::{Capacity, Lease, Reaper, is_gone},
     report,
 };
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 #[cfg(test)]
 use straumr_diagnostics::ProxyHelperQuery;
@@ -236,8 +236,8 @@ fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &
 mod tests {
     use super::*;
     use std::{thread, time::Duration};
-    use straumr_http::SystemClock;
     use straumr_test_support::{HandClock, eventually};
+    use straumr_time::SystemClock;
 
     /// Real time does not end a helper that has begun. That of the caller does,
     /// also where the helper has closed its output.

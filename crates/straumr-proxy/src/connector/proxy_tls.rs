@@ -242,7 +242,7 @@ mod tests {
         let clock = straumr_test_support::HandClock::asked(move |_| {
             reached.lock().unwrap().push(looks.get());
         });
-        let end = straumr_http::Cutoff::after(clock.handle(), Duration::from_secs(1));
+        let end = straumr_time::Cutoff::after(clock.handle(), Duration::from_secs(1));
         let attempt = Arc::new(Attempt::new(Plan {
             end,
             limit: TimeLimit::Connector,

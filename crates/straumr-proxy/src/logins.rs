@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::panics::contain;
-use straumr_http::{Clock, Cutoff, Deadline};
+use straumr_time::{Clock, Cutoff, Deadline};
 
 #[derive(PartialEq, Eq)]
 struct Key {
@@ -524,7 +524,7 @@ mod tests {
     use futures_lite::future::{block_on, poll_once};
 
     fn system() -> Logins {
-        Logins::new(Arc::new(straumr_http::SystemClock))
+        Logins::new(Arc::new(straumr_time::SystemClock))
     }
     impl Logins {
         async fn ask(&self, proxy: &Proxy) -> Result<Option<Permit>> {

@@ -9,7 +9,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
     // Friday, 31 December 2021 at 17:59:59 UTC. Local time is Saturday.
     let now = Arc::new(Mutex::new(1_640_973_599_000_i64));
     let wall = Arc::clone(&now);
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let script = PacScript::with_date_sources(
         "var loaded = Date.now();
          function FindProxyForURL() {
@@ -170,7 +170,7 @@ fn script_limits_can_be_off_or_huge() {
             quarantine: long,
             ..Default::default()
         };
-        let clock = Arc::new(straumr_http::SystemClock);
+        let clock = Arc::new(straumr_time::SystemClock);
         let timeout = Duration::from_secs(1);
         let script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
         // A worker that hangs. A script that loops can reach its iteration
@@ -213,7 +213,7 @@ fn discovery_full_dns_cache_still_resolves_new_names() {
 
 #[test]
 fn host_function_budget() {
-    let soon = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::from_secs(5));
+    let soon = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(5));
     arm(soon, false);
     // Address literals and cached names cost no lookup.
     BUDGET.with_borrow_mut(|b| b.as_mut().unwrap().lookups = 0);
@@ -226,7 +226,7 @@ fn host_function_budget() {
     assert!(resolve("cached.x").unwrap().is_empty());
     // A spent budget throws before asking the resolver.
     assert!(resolve("never.asked.invalid").is_err());
-    let soon = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::from_secs(5));
+    let soon = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(5));
     arm(soon, false);
     let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.meter())).unwrap();
     assert!(ok);
@@ -236,7 +236,7 @@ fn host_function_budget() {
         limits::GLOB_STEPS - 1
     );
     // Past the deadline nothing is spent.
-    let past = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::ZERO);
+    let past = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::ZERO);
     arm(past, false);
     assert!(spend(|_| Some(())).is_err());
 }
@@ -293,7 +293,7 @@ fn a_pathological_glob_throws_promptly() {
 #[test]
 fn a_loop_at_load_hits_a_cacheable_execution_limit() {
     arm(
-        Cutoff::after(Arc::new(straumr_http::SystemClock), SCRIPT_TIME),
+        Cutoff::after(Arc::new(straumr_time::SystemClock), SCRIPT_TIME),
         false,
     );
     let Err(why) = load("while (true) {}") else {

@@ -10,6 +10,8 @@ mod locks;
 mod loss;
 mod over;
 mod sleeper;
+mod socks;
+pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
 #[cfg(feature = "socket")]
 mod socket;
 #[cfg(feature = "socket")]

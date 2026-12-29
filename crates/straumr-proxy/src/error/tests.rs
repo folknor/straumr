@@ -66,7 +66,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
         ),
         (
             Error::Socks(SocksReply::V5(
-                straumr_http::Socks5Reply::decode(3).unwrap_err(),
+                straumr_time::Socks5Reply::decode(3).unwrap_err(),
             )),
             false,
         ),

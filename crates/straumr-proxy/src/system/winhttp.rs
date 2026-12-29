@@ -225,7 +225,7 @@ impl Session {
         source: &Source,
         target: &Target,
         auto_logon: bool,
-        budget: &straumr_http::Cutoff,
+        budget: &straumr_time::Cutoff,
     ) -> Result<Pac> {
         let url = match source {
             // WinHTTP takes a terminated string. A prefix can name a

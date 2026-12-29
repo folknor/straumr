@@ -284,7 +284,7 @@ unsafe fn run(
     execute: Execute,
     script: &Owned,
     target: &Owned,
-    budget: &straumr_http::Cutoff,
+    budget: &straumr_time::Cutoff,
 ) -> Outcome {
     if budget.expired() {
         return Outcome::Expired;
@@ -425,7 +425,7 @@ fn prepare(target: &Owned) {
 pub(crate) fn evaluate(
     source: &Source,
     target: &Target,
-    budget: &straumr_http::Cutoff,
+    budget: &straumr_time::Cutoff,
 ) -> Result<Pac> {
     native_pac::judge(execute(source, target, budget)?, source)
 }
@@ -438,7 +438,7 @@ static EVALUATIONS: async_lock::Semaphore =
 /// Nothing says that CFNetwork comes back to the run loop while a script runs, so
 /// this happens on a thread that may be left behind. As a thread of its own it has
 /// no other run loop sources either.
-fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> Result<Outcome> {
+fn execute(source: &Source, target: &Target, budget: &straumr_time::Cutoff) -> Result<Outcome> {
     let (script_source, asked, until) = (source.clone(), target.native_pac_url(), budget.clone());
     let asked = aside(budget, &EVALUATIONS, move |_slot| {
         let failed = |why| script_source.native_failure(why);
@@ -482,8 +482,8 @@ mod tests {
         io::{BufRead, BufReader, Write},
         time::Duration,
     };
-    use straumr_http::{Cutoff, SystemClock};
     use straumr_test_support::Server;
+    use straumr_time::{Cutoff, SystemClock};
 
     /// What CFNetwork said, and what is made of it.
     fn ask(script: &str, target: &str, time: Duration) -> (String, Result<Pac>) {

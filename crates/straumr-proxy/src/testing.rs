@@ -7,7 +7,7 @@ use std::{
 use straumr_test_support::{Peer, Server};
 
 pub(crate) fn monotonic_now() -> Instant {
-    straumr_http::Clock::now(&straumr_http::SystemClock)
+    straumr_time::Clock::now(&straumr_time::SystemClock)
 }
 
 /// A server on a port of its own, for one connection after another.
@@ -34,14 +34,14 @@ impl Late {
     }
 }
 // own clock: it counts a reading and gives the time in one step, whatever thread asks.
-impl straumr_http::Clock for Late {
+impl straumr_time::Clock for Late {
     fn now(&self) -> Instant {
         let mut readings = self.readings.lock().unwrap();
         *readings += 1;
         let late = *readings > self.in_time;
         self.start + Duration::from_secs(if late { 3600 } else { 0 })
     }
-    fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+    fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
         Box::pin(std::future::pending())
     }
 }

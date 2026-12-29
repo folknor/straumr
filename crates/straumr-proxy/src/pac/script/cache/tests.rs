@@ -111,7 +111,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
 
 #[test]
 fn script_cache_distinguishes_sources_and_bounds_entries() {
-    let cache = cache(Arc::new(straumr_http::SystemClock));
+    let cache = cache(Arc::new(straumr_time::SystemClock));
     let target = Target::parse("https://example.test/").unwrap();
     let timeout = SCRIPT_TIME;
     let ask = |source: &Source| {
@@ -139,7 +139,7 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
 /// other scripts out.
 #[test]
 fn abandoned_loads_do_not_fill_the_cache() {
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let cache = cache(Arc::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
     let none = Runner::with_places(0);
@@ -168,7 +168,7 @@ fn abandoned_loads_do_not_fill_the_cache() {
 fn an_abandoned_caller_leaves_the_queue() {
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
     let script = PacScript::new(text, Duration::from_secs(5)).unwrap();
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
     let target = Target::parse("https://example.test/").unwrap();
     let pool = Runner::apart();
@@ -195,7 +195,7 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
     let limit = Duration::from_secs(5);
     let script = PacScript::new(text, limit).unwrap();
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), limit);
     let target = Target::parse("https://example.test/").unwrap();
     let pool = Runner::apart();
@@ -421,7 +421,7 @@ fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
     load_source(source, budget, runtime, &helpers, &tls).loaded
 }
 
-fn cache(clock: Arc<dyn straumr_http::Clock>) -> Cache {
+fn cache(clock: Arc<dyn straumr_time::Clock>) -> Cache {
     Cache::new(
         clock,
         crate::PacTuning::default(),
@@ -650,7 +650,7 @@ fn a_panic_ends_one_question() {
         "var asked = 0;
          function FindProxyForURL(u, h) { if (h == 'bad.x') Date.now(); return 'n' + ++asked; }",
         SCRIPT_TIME,
-        Arc::new(straumr_http::SystemClock),
+        Arc::new(straumr_time::SystemClock),
         crate::PacScriptTuning::default(),
         move || {
             let broken = *now.lock().unwrap();
@@ -692,11 +692,11 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     let target = Target::parse("http://a.x/").unwrap();
     struct Broken;
     // own clock: whoever would sleep on it panics.
-    impl straumr_http::Clock for Broken {
+    impl straumr_time::Clock for Broken {
         fn now(&self) -> Instant {
             crate::testing::monotonic_now()
         }
-        fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             panic!("a clock of a test")
         }
     }

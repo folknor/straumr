@@ -97,7 +97,7 @@ fn leased(output: &str) -> Vec<String> {
         .collect()
 }
 fn leases(
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
     helpers: &HelperEnvironment,
 ) -> Result<Vec<String>, WpadFailure> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
@@ -226,7 +226,7 @@ fn system_name(bytes: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> {
+fn host_name(end: &straumr_time::Cutoff) -> Result<Option<String>, WpadFailure> {
     #[cfg(any(
         target_os = "freebsd",
         target_os = "openbsd",
@@ -247,7 +247,7 @@ fn host_name(end: &straumr_http::Cutoff) -> Result<Option<String>, WpadFailure> 
 type Query = fn(&mut [u8]) -> io::Result<()>;
 
 fn read_name(
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
     query: Option<Query>,
     places: &'static async_lock::Semaphore,
 ) -> Result<Option<String>, WpadFailure> {
@@ -355,9 +355,9 @@ pub(super) type Found = Result<Candidate, WpadFailure>;
 /// Where to look, the nearest first. Nothing is read before the search gets to
 /// it, so that a source that fails does not matter behind a script.
 pub(super) fn discover(
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
     helpers: &HelperEnvironment,
-    host: Option<&(dyn Fn(&straumr_http::Cutoff) -> io::Result<Option<String>> + Send + Sync)>,
+    host: Option<&(dyn Fn(&straumr_time::Cutoff) -> io::Result<Option<String>> + Send + Sync)>,
 ) -> impl Iterator<Item = Found> {
     let domain = move || {
         match host {
@@ -536,9 +536,9 @@ mod tests {
     #[test]
     fn a_system_name_needs_a_reader_only_for_the_search_domain() {
         static FULL: async_lock::Semaphore = async_lock::Semaphore::new(0);
-        let clock = std::sync::Arc::new(straumr_http::SystemClock);
-        let end = straumr_http::Cutoff::after(
-            std::sync::Arc::<straumr_http::SystemClock>::clone(&clock),
+        let clock = std::sync::Arc::new(straumr_time::SystemClock);
+        let end = straumr_time::Cutoff::after(
+            std::sync::Arc::<straumr_time::SystemClock>::clone(&clock),
             std::time::Duration::MAX,
         );
         let ask = |query| read_name(&end, Some(query), &FULL);
@@ -590,7 +590,7 @@ mod tests {
             ));
             assert!(std::error::Error::source(&cause).unwrap().is::<io::Error>());
         }
-        let none = straumr_http::Cutoff::after(clock, std::time::Duration::ZERO);
+        let none = straumr_time::Cutoff::after(clock, std::time::Duration::ZERO);
         assert!(matches!(
             read_name(&none, Some(|_| panic!()), &FULL),
             Err(WpadFailure::Domain {
@@ -602,8 +602,8 @@ mod tests {
 
     #[test]
     fn a_host_name_is_not_read_out_of_time() {
-        let clock = std::sync::Arc::new(straumr_http::SystemClock);
-        let none = straumr_http::Cutoff::after(clock, std::time::Duration::ZERO);
+        let clock = std::sync::Arc::new(straumr_time::SystemClock);
+        let none = straumr_time::Cutoff::after(clock, std::time::Duration::ZERO);
         assert!(matches!(
             host_name(&none),
             Err(WpadFailure::Domain {

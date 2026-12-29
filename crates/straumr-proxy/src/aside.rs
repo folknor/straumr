@@ -4,7 +4,7 @@ use crate::{
     WorkerFailure,
     answer::{NoAnswer, answer},
 };
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 /// Why there is no result.
 #[derive(Debug)]
@@ -206,7 +206,7 @@ mod tests {
         sync::{Arc, mpsc},
         time::Duration,
     };
-    use straumr_http::SystemClock;
+    use straumr_time::SystemClock;
 
     const BUDGET: Duration = Duration::from_secs(10);
 

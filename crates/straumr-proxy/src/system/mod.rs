@@ -3,7 +3,7 @@
 use crate::{Bypass, ManualProxies, Result, Route, Target};
 #[cfg(any(unix, test))]
 use crate::{Proxy, ProxySlot, RouteSlot, Scheme, proxy::Vocabulary};
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod cfnetwork;

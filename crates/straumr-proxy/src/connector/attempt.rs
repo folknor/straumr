@@ -19,7 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_diagnostics::{Event, ProxyRoute, report};
-use straumr_http::{Cutoff, socket::known_host};
+use straumr_http::socket::known_host;
+use straumr_time::Cutoff;
 
 pub(crate) struct Plan {
     pub end: Cutoff,
@@ -555,7 +556,7 @@ mod tests {
         *,
     };
     use futures_lite::future;
-    use straumr_http::Clock;
+    use straumr_time::Clock;
 
     fn attempt_until(end: Cutoff) -> Attempt {
         Attempt::new(Plan {
@@ -594,7 +595,7 @@ mod tests {
     /// What is named is the last step that began in time, not one that could not.
     #[test]
     fn the_step_that_took_the_time_is_named() {
-        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
         let step = |error| match error {
             Error::Timeout { step, .. } => step,
             error => panic!("{error:?}"),
@@ -719,7 +720,7 @@ mod tests {
     /// tried and says nothing about the proxy. A local failure outweighs it.
     #[test]
     fn a_partial_dial_is_no_evidence_against_the_proxy() {
-        let clock = Arc::new(straumr_http::SystemClock);
+        let clock = Arc::new(straumr_time::SystemClock);
         let attempt = Arc::new(attempt_until(Cutoff::after(clock, Duration::from_secs(60))));
         let waits = |wait: Option<bool>| match wait {
             Some(all_tried) => attempt.peer(all_tried, Duration::MAX),

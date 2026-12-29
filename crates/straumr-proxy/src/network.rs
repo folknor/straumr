@@ -13,9 +13,10 @@ use std::{
     time::Duration,
 };
 use straumr_http::{
-    Cutoff, DialContext, Driver,
+    DialContext, Driver,
     socket::{DialWait, DialWaitObserver, Socket},
 };
+use straumr_time::Cutoff;
 
 /// What [`Network::lookup`] returns.
 pub type Looking = Pin<Box<dyn Future<Output = Result<Found, DialError>> + Send>>;

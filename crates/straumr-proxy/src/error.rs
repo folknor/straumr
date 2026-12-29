@@ -1,6 +1,7 @@
 use std::{fmt, io, sync::Arc};
-use straumr_http::{SafeDebug, SocksReply, TlsPeer, socket::DialError};
+use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
+use straumr_time::SocksReply;
 #[cfg(any(unix, windows, feature = "pac"))]
 use straumr_time::tcp::exhausted;
 

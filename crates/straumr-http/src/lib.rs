@@ -39,8 +39,6 @@ mod shown;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod socket;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-mod socks;
-#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod tls;
 
 #[cfg(all(
@@ -111,7 +109,6 @@ driver_items! {
     pub use shown::SafeDebug;
     #[doc(hidden)]
     pub use shown::known;
-    pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
     pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
     #[cfg(feature = "blocking")]
     pub use straumr_time::SystemClock;

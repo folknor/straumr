@@ -314,7 +314,7 @@ impl Engine {
     pub fn new(
         timeout: Duration,
         auto_logon: bool,
-        #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_http::Clock>,
+        #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_time::Clock>,
         #[cfg(feature = "pac")] tuning: crate::PacTuning,
         #[cfg(feature = "pac")] tls: crate::TlsPolicy,
         helpers: &HelperEnvironment,
@@ -375,7 +375,7 @@ impl Engine {
         if backend == Backend::WinHttp {
             let asked = source.clone();
             let (this, target) = (Arc::clone(self), target.clone());
-            let ask = move |_: &mut (), budget: &straumr_http::Cutoff| {
+            let ask = move |_: &mut (), budget: &straumr_time::Cutoff| {
                 let session = match this.session.get() {
                     Some(session) => session,
                     None => {

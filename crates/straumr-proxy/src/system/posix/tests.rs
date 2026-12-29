@@ -10,7 +10,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
         time::Duration,
     };
     let end =
-        straumr_http::Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::from_secs(5));
+        straumr_time::Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(5));
     let env = DesktopEnvironment::from_vars(vec![("XDG_CURRENT_DESKTOP".into(), "GNOME".into())]);
     let gnome = ["list-recursively", SCHEMA];
     let active = ["-g", "UUID", "connection", "show", "--active"];
@@ -333,8 +333,8 @@ fn kde_files_share_one_limit() {
     use crate::{FileFailure as Failure, tuning::files};
     let scratch = straumr_test_support::Scratch::new("kde-limit");
     let dirs = ["a", "b", "missing"].map(|dir| scratch.path().join(dir));
-    let end = straumr_http::Cutoff::after(
-        std::sync::Arc::new(straumr_http::SystemClock),
+    let end = straumr_time::Cutoff::after(
+        std::sync::Arc::new(straumr_time::SystemClock),
         std::time::Duration::from_secs(10),
     );
     let write = |dir: usize, bytes: &[u8]| {

@@ -20,7 +20,8 @@ use std::{
     sync::{Arc, OnceLock, Weak, atomic::Ordering::Relaxed},
     time::Duration,
 };
-use straumr_http::{Clock, Cutoff, DialContext, DialOptions, Socks5Reply, SocksReply};
+use straumr_http::{DialContext, DialOptions};
+use straumr_time::{Clock, Cutoff, Socks5Reply, SocksReply};
 
 mod attempt;
 mod destinations;
@@ -759,7 +760,7 @@ mod tests {
             fn now(&self) -> Instant {
                 self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)
             }
-            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+            fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
                 unreachable!()
             }
         }
@@ -815,7 +816,7 @@ mod tests {
                 let passed = if *reads > self.at { 11 } else { 0 };
                 self.start + Duration::from_secs(passed)
             }
-            fn sleep_until(&self, end: Instant) -> straumr_http::Sleep {
+            fn sleep_until(&self, end: Instant) -> straumr_time::Sleep {
                 if self.now() >= end {
                     Box::pin(std::future::ready(()))
                 } else {

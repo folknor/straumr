@@ -12,7 +12,7 @@ use crate::{
     work::{Allowance, Budget, Flight, Retention, Runner},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 /// What became of a source, and at which candidate if it was searched for.
 struct Judged {
@@ -133,7 +133,7 @@ pub(in crate::pac) struct Cache {
 }
 impl Cache {
     pub fn new(
-        clock: Arc<dyn straumr_http::Clock>,
+        clock: Arc<dyn straumr_time::Clock>,
         tuning: crate::PacTuning,
         helpers: HelperEnvironment,
         tls: TlsPolicy,

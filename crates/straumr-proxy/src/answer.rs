@@ -13,7 +13,7 @@ pub(crate) enum NoAnswer {
 /// counts, late or not. Only the clock of `end` says when the time is up, so
 /// the channel does no waiting of its own.
 pub(crate) fn answer<T>(
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
     from: &async_channel::Receiver<T>,
 ) -> Result<T, NoAnswer> {
     use std::task::Poll;
@@ -36,8 +36,8 @@ mod tests {
     use crate::testing::monotonic_now;
     use std::sync::Arc;
     use std::time::Duration;
-    use straumr_http::{Cutoff, SystemClock};
     use straumr_test_support::{HandClock, eventually, patience, watched};
+    use straumr_time::{Cutoff, SystemClock};
 
     /// Real time neither ends a wait nor holds one up: the clock is moved a while after the
     /// wait has begun, and its timers with it.

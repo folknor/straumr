@@ -12,7 +12,7 @@ use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
 use straumr_crypto::Zeroizing;
 use straumr_diagnostics::ProxyBypassList;
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 use crate::tuning::VARIABLE_BYTES;
 
@@ -361,7 +361,7 @@ impl std::ops::Deref for Inner {
 struct Selection {
     /// Of the caches, which outlive every lookup and are filled on threads
     /// of their own.
-    clock: Arc<dyn straumr_http::Clock>,
+    clock: Arc<dyn straumr_time::Clock>,
     options: Options,
     kind: Kind,
     scripts: Scripts,
@@ -392,10 +392,10 @@ impl Resolver {
             options: Options::default(),
         }
     }
-    pub(crate) fn clock(&self) -> &Arc<dyn straumr_http::Clock> {
+    pub(crate) fn clock(&self) -> &Arc<dyn straumr_time::Clock> {
         &self.0.clock
     }
-    pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_http::Clock>> {
+    pub(crate) fn given_clock(&self) -> Option<&Arc<dyn straumr_time::Clock>> {
         self.0.options.clock.as_ref()
     }
 
@@ -862,7 +862,7 @@ struct Options {
     refresh: Option<Duration>,
     failure_ttl: Option<Duration>,
     failure: Option<PacFailure>,
-    clock: Option<Arc<dyn straumr_http::Clock>>,
+    clock: Option<Arc<dyn straumr_time::Clock>>,
     lookup_timeout: Option<Duration>,
     auto_logon: Option<bool>,
     helpers: HelperEnvironment,
@@ -912,7 +912,7 @@ impl Options {
     }
     fn engine(
         &self,
-        #[cfg(feature = "pac")] clock: Arc<dyn straumr_http::Clock>,
+        #[cfg(feature = "pac")] clock: Arc<dyn straumr_time::Clock>,
         #[cfg(feature = "pac")] tls: crate::TlsPolicy,
     ) -> Engine {
         Engine::new(
@@ -1004,7 +1004,7 @@ impl ResolverBuilder {
     /// this resolver. All of these outlive a connection, and a lookup can
     /// block the thread that asked, so a clock whose timers need that thread
     /// will not do.
-    pub fn clock(mut self, clock: Arc<dyn straumr_http::Clock>) -> Self {
+    pub fn clock(mut self, clock: Arc<dyn straumr_time::Clock>) -> Self {
         self.options.clock = Some(clock);
         self
     }

@@ -13,10 +13,11 @@ use crate::{
 };
 use straumr_diagnostics::{Event, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report};
 use straumr_http::{
-    Connect, ConnectStage, Connector, Cutoff, Deadline, Duplex, Error as HttpError, ErrorKind,
-    LocalKind, OriginHost, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
-    TransportRoute, WeakRouteId,
+    Connect, ConnectStage, Connector, Duplex, Error as HttpError, ErrorKind, LocalKind, OriginHost,
+    OriginSession, RouteId, Routed, Routing, TlsPeer, Transport, TransportRoute, WeakRouteId,
 };
+use straumr_time::Cutoff;
+use straumr_time::Deadline;
 use straumr_tls::failure_cause;
 
 use std::{sync::Arc, time::Duration};
@@ -554,8 +555,8 @@ mod tests {
             assert_eq!(error.connect_stage(), Some(stage), "{step:?}");
         }
         for reply in [
-            SocksReply::V4(straumr_http::Socks4Reply::decode(91).unwrap_err()),
-            SocksReply::V5(straumr_http::Socks5Reply::decode(5).unwrap_err()),
+            SocksReply::V4(straumr_time::Socks4Reply::decode(91).unwrap_err()),
+            SocksReply::V5(straumr_time::Socks5Reply::decode(5).unwrap_err()),
         ] {
             let error = ConnectError::without_route(Error::Socks(reply));
             let error = connector_error(error, Deadline::NEVER);

@@ -20,7 +20,7 @@ use std::{
 };
 use straumr_base::{RankedGuard, panics::Contained};
 use straumr_diagnostics::NamedThread;
-use straumr_http::{Clock, Cutoff};
+use straumr_time::{Clock, Cutoff};
 
 /// Runs `work` and lets go of all that it has, and only then reports what happened. A logger
 /// can ask for the very thing that `work` holds, and would wait for itself.
@@ -586,7 +586,7 @@ mod tests {
         let (started_tx, started) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         let hold = Arc::new(Mutex::new(hold));
-        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
         let time = Allowance::new(clock, Duration::MAX);
         let work = || {
             let (runs, started, hold) = (Arc::clone(&runs), started_tx.clone(), Arc::clone(&hold));
@@ -628,7 +628,7 @@ mod tests {
     fn work_without_a_result_is_run_for_the_next() {
         let runner = Runner::apart();
         let free = places(&runner);
-        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
         let time = Allowance::new(clock, Duration::MAX);
         let flight = Arc::new(Flight::default());
         block_on(async {
@@ -955,7 +955,7 @@ mod tests {
     fn work_on_a_callers_thread_takes_no_place() {
         let runner = Runner::apart();
         let free = places(&runner);
-        let clock: Arc<dyn Clock> = Arc::new(straumr_http::SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
         let time = Allowance::new(clock, Duration::MAX);
         let flight = Arc::new(Flight::default());
         let (started_tx, started) = mpsc::channel();

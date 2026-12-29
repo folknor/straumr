@@ -219,7 +219,7 @@ fn an_answer_that_was_read_contradicts_the_load() {
 fn a_reply_that_is_too_late_is_drained() {
     use super::super::{deliver, receive};
     let (to, from) = async_channel::bounded(1);
-    let past = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::ZERO);
+    let past = Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::ZERO);
     let (answer, events) = gather(|| receive::<()>(&past, &from));
     assert!(matches!(answer, Err(crate::answer::NoAnswer::Expired)) && events.is_empty());
     let event = Event::ProxyPacShortage {

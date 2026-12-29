@@ -12,9 +12,11 @@ use std::{
 };
 use straumr_diagnostics::{Event, report};
 use straumr_http::{
-    Cutoff, Deadline, Dispatch, Error as HttpError, ForwardExchange, ForwardProxy, ForwardRequest,
-    OriginHost, PreparedForward,
+    Dispatch, Error as HttpError, ForwardExchange, ForwardProxy, ForwardRequest, OriginHost,
+    PreparedForward,
 };
+use straumr_time::Cutoff;
+use straumr_time::Deadline;
 /// What a forwarded request is reported with.
 #[derive(Clone)]
 pub(crate) struct Call {

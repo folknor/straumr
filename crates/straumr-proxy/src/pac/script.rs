@@ -34,7 +34,7 @@ use crate::answer::{NoAnswer, answer};
 use crate::tuning::pac as limits;
 use names::{NAMES, Names, Told, resolve, system::Found};
 use straumr_diagnostics::{Event, ProxyPacShortage as Shortage, gather, report};
-use straumr_http::Cutoff;
+use straumr_time::Cutoff;
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -74,7 +74,7 @@ impl Capacity {
 #[derive(Clone)]
 struct Runtime {
     dates: Option<Arc<DateSources>>,
-    clock: Arc<dyn straumr_http::Clock>,
+    clock: Arc<dyn straumr_time::Clock>,
     tuning: crate::PacScriptTuning,
     /// The system's, but in tests. It has no time limit.
     resolver: Arc<Resolve>,
@@ -87,7 +87,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             dates: None,
-            clock: Arc::new(straumr_http::SystemClock),
+            clock: Arc::new(straumr_time::SystemClock),
             tuning: crate::PacScriptTuning::default(),
             resolver: Arc::new(names::system::lookup),
             capacity: Capacity::of_runtime(),
@@ -167,7 +167,7 @@ impl PacInputs {
 }
 
 impl Runtime {
-    fn configured(clock: Arc<dyn straumr_http::Clock>, tuning: crate::PacScriptTuning) -> Self {
+    fn configured(clock: Arc<dyn straumr_time::Clock>, tuning: crate::PacScriptTuning) -> Self {
         Self {
             clock,
             dates: tuning.inputs.dates.clone(),
@@ -343,7 +343,7 @@ impl Worker {
 pub struct PacScript {
     callers: crate::work::Callers,
     timeout: Duration,
-    clock: Arc<dyn straumr_http::Clock>,
+    clock: Arc<dyn straumr_time::Clock>,
     shared: Shared,
 }
 struct Shared {
@@ -369,7 +369,7 @@ impl PacScript {
     pub fn with_runtime(
         text: &str,
         timeout: Duration,
-        clock: Arc<dyn straumr_http::Clock>,
+        clock: Arc<dyn straumr_time::Clock>,
         tuning: crate::PacScriptTuning,
     ) -> Result<Self> {
         Self::load_inline(text, timeout, Runtime::configured(clock, tuning))
@@ -387,7 +387,7 @@ impl PacScript {
     pub fn with_date_sources(
         text: &str,
         timeout: Duration,
-        clock: Arc<dyn straumr_http::Clock>,
+        clock: Arc<dyn straumr_time::Clock>,
         tuning: crate::PacScriptTuning,
         unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
         offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,

@@ -505,7 +505,7 @@ static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuni
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_kde(
     dirs: &[(crate::DesktopRoot, std::path::PathBuf)],
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
 ) -> Result<Option<KdeValues>> {
     use crate::{
         FileFailure as Failure,
@@ -557,7 +557,7 @@ fn read_kde(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read(
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
     env: &DesktopEnvironment,
     helpers: &super::HelperEnvironment,
 ) -> Result<Option<SystemSettings>> {
@@ -568,13 +568,13 @@ pub(crate) fn read(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_with(
-    end: &straumr_http::Cutoff,
+    end: &straumr_time::Cutoff,
     env: &DesktopEnvironment,
     execute: impl Fn(
         straumr_diagnostics::HelperInvocation,
         crate::SettingsHelper,
         &[&str],
-        &straumr_http::Cutoff,
+        &straumr_time::Cutoff,
     ) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
     let last = std::cell::Cell::new(None);

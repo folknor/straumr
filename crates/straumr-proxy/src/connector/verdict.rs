@@ -125,7 +125,7 @@ pub(super) fn told(error: Error, refusal: Option<Error>) -> Error {
 pub(super) mod cases {
     use super::*;
     use crate::{ConnectStep, DialStep, DialTarget, TimeLimit};
-    use straumr_http::SocksReply;
+    use straumr_time::SocksReply;
 
     pub const WAITED: Duration = Duration::from_millis(700);
     pub fn timed_out() -> Error {
@@ -150,7 +150,7 @@ pub(super) mod cases {
     }
     pub fn socks(code: u8) -> Error {
         Error::Socks(SocksReply::V5(
-            straumr_http::Socks5Reply::decode(code).unwrap_err(),
+            straumr_time::Socks5Reply::decode(code).unwrap_err(),
         ))
     }
     pub fn at(reach: Reach, phase: Phase) -> Standing {

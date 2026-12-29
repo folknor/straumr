@@ -1,9 +1,10 @@
-use crate::{SocksReply, StatusCode, socket::DialError, tls::TlsPeer};
+use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
 use straumr_diagnostics::{ClientConnection, HttpDialStage, HttpFailure, HttpLimit, TlsCause};
 use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
+use straumr_time::SocksReply;
 use straumr_tls::tls;
 
 /// The phase in which a connection attempt failed.

@@ -206,7 +206,7 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
         plain("200 OK", "", "function FindProxyForURL() { throw 1; }"),
     )]);
     let url = format!("http://{}/script", server.address());
-    let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let cache = cache(Arc::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
     let at = WpadCandidate::Guess { index: 2 };

@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_http::Clock;
+use straumr_time::Clock;
 use url::Host;
 
 /// On the list's own clock: the attempts that report and ask need not be on the same one.
