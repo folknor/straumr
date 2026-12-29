@@ -398,11 +398,11 @@ pub(crate) struct ApplicationSecrets {
 impl KeySchedule {
     pub(crate) fn handshake(
         suite: SupportedCipherSuite,
-        shared: &[u8],
+        shared: super::kex::tls13::Shared,
         transcript: &Secret,
     ) -> (Self, HandshakeSecrets) {
         let mut chain = Chain::new(suite);
-        chain.enter_handshake(shared);
+        chain.enter_handshake(shared.bytes());
         let secrets = HandshakeSecrets {
             client: chain.client_handshake_traffic_secret(transcript),
             server: chain.server_handshake_traffic_secret(transcript),

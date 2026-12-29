@@ -43,12 +43,6 @@ In `refusal.rs`, certificate position, OCSP entry and judgement are interchangea
 
 Generate the known identity and exhaustive placement match from one registry. Give each accepted response context a closed set of decoded cases, including an explicit ignored case where appropriate. Keep the unasked-cookie exception, private CRL handling, unknown request extensions and the ordered raw bytes needed for retry. A universal eager decoder would change which error wins and what peeking requires.
 
-## HND-043 - A key share is a pair of a group and bytes, and a second retry is not ruled out by a type
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-A key share is repeatedly a pair of a wire group and bytes. `codec/offer.rs::KeyExchange` exposes two vectors after checking their relationship. `crypto/kex/tls13.rs` stores group tags beside `Reserved` and `Sent` values that already imply a group, and returns a pair of vectors from the server. Keep unknown wire groups through ordering checks, then select a supported group with its associated share or a typed request for a missing share. Derive the local tag from the key. Use separate client and server share types and an opaque shared input consumable by the schedule. `ClientExchange::retry(&mut self, Option<Group>)` currently relies on the caller's round to forbid a second retry. Make the first exchange consumable into a retry exchange.
-
 # Handshake messages and keys
 
 ## HND-053 - A TLS 1.2 suite and a TLS 1.3 suite have one type

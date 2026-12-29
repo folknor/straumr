@@ -623,17 +623,21 @@ fn encode_key_share_entry(out: &mut Vec<u8>, group: NamedGroup, public_key: &[u8
 }
 
 /// Parses a ServerHello `key_share` (a single `KeyShareEntry`).
-pub(crate) fn parse_server_key_share(body: &[u8]) -> Result<(NamedGroup, Vec<u8>), Error> {
+pub(crate) struct ServerShare<'a> {
+    pub(crate) group: NamedGroup,
+    pub(crate) bytes: &'a [u8],
+}
+pub(crate) fn parse_server_key_share(body: &[u8]) -> Result<ServerShare<'_>, Error> {
     let place = Message::ServerHello.extension(ExtensionType::KEY_SHARE);
     let mut c = Cursor::new(body);
     let group = NamedGroup::from_wire(c.u16(place)?);
-    let key = c.vec_u16(place)?.to_vec();
+    let key = c.vec_u16(place)?;
     if key.is_empty() {
         let share = Message::ServerHello.field(Field::KeyShare);
         return Err(share.breaks(FormRule::Empty));
     }
     c.end(place)?;
-    Ok((group, key))
+    Ok(ServerShare { group, bytes: key })
 }
 
 /// Parses a HelloRetryRequest `key_share` (just a `selected_group` u16).

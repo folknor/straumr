@@ -50,7 +50,7 @@ impl ClientConnection {
         let ClientState::ServerHello(offered) = *now else {
             panic!("the hello was answered");
         };
-        let Round::First(transcript) = offered.round else {
+        let Round::First(transcript, _) = offered.round else {
             panic!("there was a retry");
         };
         let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
@@ -61,7 +61,12 @@ impl ClientConnection {
             random: offered.offer.random(),
             extensions: offered.offer.extensions(),
             server: Box::new(ServerKeys {
-                schedule: KeySchedule::handshake(suite.id, &[0; 32], &Secret::from([0; 32])).0,
+                schedule: KeySchedule::handshake(
+                    suite.id,
+                    crate::tls::crypto::kex::tls13::Shared::fixture(&[0; 32]),
+                    &Secret::from([0; 32]),
+                )
+                .0,
                 secret: TrafficSecret::aes128([0x55; 32]),
             }),
             client: Box::new(TrafficSecret::aes128(CLIENT_HANDSHAKE)),
@@ -105,7 +110,7 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     let config = ClientConfig::trusting(RootCertStore::new()).spanning();
     let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
     assert!(client.take_handoff().is_none());
-    let Round::First(transcript) = &client.offered().round else {
+    let Round::First(transcript, _) = &client.offered().round else {
         panic!("there was no retry");
     };
     let original = transcript.buffered_bytes().as_ptr();

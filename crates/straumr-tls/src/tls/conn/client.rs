@@ -22,7 +22,7 @@ use crate::tls::codec::{
     ExtensionType, NamedGroup, Random, RawExtension, ServerHello, SignatureScheme, hs_type,
     validate_new_session_ticket,
 };
-use crate::tls::crypto::kex::tls13::ClientExchange;
+use crate::tls::crypto::kex::tls13::{ClientExchange, Shares};
 use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content,
@@ -150,8 +150,6 @@ impl ClientState {
 
 /// Our hello is out.
 pub(crate) struct Offered {
-    /// Every ephemeral key there is, including unused reservations for a retry.
-    exchange: ClientExchange,
     prepared_signer: Option<PreparedSigner>,
     offer: Advertisement,
     pub(super) round: Round,
@@ -159,9 +157,9 @@ pub(crate) struct Offered {
 
 /// Which hello the server has to answer.
 pub(super) enum Round {
-    First(Transcript<()>),
+    First(Transcript<()>, ClientExchange),
     /// RFC 8446 section 4.1.4 pins the suite even on a cookie-only retry.
-    Retried(Transcript, SuiteParams),
+    Retried(Transcript, SuiteParams, Shares),
 }
 
 /// The ServerHello fixed the keys of the handshake.
@@ -302,10 +300,9 @@ impl ClientConnection {
         transcript.update(&hello);
         records.emit_handshake(&hello)?;
         let offered = Offered {
-            exchange,
             prepared_signer,
             offer,
-            round: Round::First(transcript),
+            round: Round::First(transcript, exchange),
         };
         let state = ClientState::ServerHello(Box::new(offered));
         Ok(Engine::at(side, records, state))
@@ -456,7 +453,7 @@ fn on_server_hello(
             // 1.3, so a TLS 1.2 ServerHello after it is a downgrade, not a
             // legitimate 1.2 selection.
             Round::Retried(..) => Err(Fault::VersionAfterRetry.into()),
-            Round::First(transcript)
+            Round::First(transcript, _)
                 if offered.offer.offered(ExtensionType::EXTENDED_MASTER_SECRET) =>
             {
                 Ok(Progress::HandOff(SentHello {
@@ -465,7 +462,7 @@ fn on_server_hello(
                     prepared_signer: offered.prepared_signer,
                 }))
             }
-            Round::First(_) => Err(VersionFault::Tls13NotSelected.into()),
+            Round::First(..) => Err(VersionFault::Tls13NotSelected.into()),
         };
     }
 
@@ -493,15 +490,15 @@ fn on_server_hello(
     // carry the same cipher_suite the HRR selected - the HRR pinned the
     // transcript hash to that suite, so a switch here is a protocol
     // violation even if the new suite was offered.
-    let (suite, mut transcript) = match offered.round {
-        Round::Retried(_, pinned) if pinned.suite != sh.cipher_suite => {
+    let (suite, mut transcript, shares) = match offered.round {
+        Round::Retried(_, pinned, _) if pinned.suite != sh.cipher_suite => {
             return Err(Fault::SuiteAfterRetry.into());
         }
-        Round::Retried(transcript, pinned) => (pinned, transcript),
-        Round::First(transcript) => {
+        Round::Retried(transcript, pinned, shares) => (pinned, transcript, shares),
+        Round::First(transcript, exchange) => {
             let suite =
                 lookup_suite(sh.cipher_suite).ok_or(Fault::SuiteOfTls12(Message::ServerHello))?;
-            (suite, transcript.with_alg(suite.hash))
+            (suite, transcript.with_alg(suite.hash), exchange.sent())
         }
     };
 
@@ -512,15 +509,15 @@ fn on_server_hello(
         ExtensionType::KEY_SHARE,
         ExtensionRule::Missing,
     ))?;
-    let (group, server_pub) = ext::parse_server_key_share(ks_ext)?;
+    let share = ext::parse_server_key_share(ks_ext)?;
+    let group = share.group;
     // Only keys in the last ClientHello can complete the exchange.
-    let shared = offered.exchange.agree(group, &server_pub)?;
-    drop(offered.exchange);
+    let shared = shares.agree(share)?;
     cx.observed.group = Some(group);
 
     transcript.update(message.raw());
     let th = transcript.current_hash();
-    let (schedule, secrets) = KeySchedule::handshake(suite.id, &shared, &th);
+    let (schedule, secrets) = KeySchedule::handshake(suite.id, shared, &th);
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
         log.log_handshake_secrets(&offered.offer.random(), &secrets);
     }
@@ -560,7 +557,7 @@ fn on_hello_retry_request(
     const THIS: Message = Message::HelloRetryRequest;
     // Only one HRR per handshake (RFC §4.1.4: the client MUST abort with
     // unexpected_message if a second one arrives).
-    let Round::First(transcript) = offered.round else {
+    let Round::First(transcript, exchange) = offered.round else {
         return Err(Fault::Repeated(THIS).into());
     };
 
@@ -594,15 +591,11 @@ fn on_hello_retry_request(
     // change and per RFC §4.1.4 the client MUST abort with
     // illegal_parameter (otherwise we'd loop).
     let cookie = ext::retry_cookie(&hrr.extensions)?;
-    let mut exchange = offered.exchange;
+    let exchange = exchange.retry(selected_group)?;
     let request = match (selected_group, cookie.is_some()) {
         (None, false) => return Err(Fault::EmptyRetry.into()),
-        (None, true) => {
-            exchange.retry(None)?;
-            RetryRequest::Cookie
-        }
+        (None, true) => RetryRequest::Cookie,
         (Some(wire), cookie) => {
-            exchange.retry(Some(wire))?;
             let group = crate::tls::NamedGroup::from_wire(wire).ok_or(Fault::RetryUnoffered)?;
             RetryRequest::Group { group, cookie }
         }
@@ -618,10 +611,9 @@ fn on_hello_retry_request(
     cx.records.settle_version();
     cx.observed.retry = Some(Retry::Received(request));
     let offered = Offered {
-        exchange,
         prepared_signer: offered.prepared_signer,
         offer,
-        round: Round::Retried(transcript, suite),
+        round: Round::Retried(transcript, suite, exchange),
     };
     Ok(Progress::Continue(ClientState::ServerHello(Box::new(
         offered,

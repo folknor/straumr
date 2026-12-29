@@ -15,7 +15,7 @@ use super::records::RecordBuffers;
 #[cfg(test)]
 use crate::tls::codec::CipherSuite;
 use crate::tls::codec::extension as ext;
-use crate::tls::codec::offer::{DecodedHello, OfferedHello};
+use crate::tls::codec::offer::{Choice, ClientShare, DecodedHello, OfferedHello};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
     ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ServerHello, SignatureScheme,
@@ -556,27 +556,17 @@ fn on_client_hello<R: RngCore + CryptoRng>(
 
     // The group: the best of ours that the client supports, shared or not
     // (RFC 8446 §4.1.1). After a retry it is the one we asked for.
-    let shares = exchange.shares;
-    let (group, mut transcript, retried) = match asked {
-        // CH2 MUST carry exactly one share, for that group (RFC 8446
-        // §4.2.8).
-        Some(asked) => {
-            let [(group, _)] = &shares[..] else {
-                return Err(Fault::RetryShareCount.into());
-            };
-            if *group != asked.group {
-                return Err(Fault::RetryShareGroup.into());
-            }
-            (*group, asked.transcript, true)
-        }
-        None => {
-            let supported = exchange.groups;
-            let mut ours = config.groups.iter().copied();
-            let group = ours
-                .find(|g| supported.contains(g))
-                .ok_or(Error::NothingInCommon(Negotiated::Group))?;
-            (group, Transcript::new().with_alg(suite.hash), false)
-        }
+    let (choice, mut transcript, retried) = match asked {
+        Some(asked) => (
+            Choice::Share(exchange.after_retry(asked.group)?),
+            asked.transcript,
+            true,
+        ),
+        None => (
+            exchange.select(&config.groups)?,
+            Transcript::new().with_alg(suite.hash),
+            false,
+        ),
     };
     transcript.update(message.raw());
     // In answer to CH1: CH2 cannot offer early data (see above).
@@ -589,11 +579,13 @@ fn on_client_hello<R: RngCore + CryptoRng>(
         cx.records
             .skip_rejected_early_data(REJECTED_EARLY_DATA_BUDGET);
     }
-    let Some((_, share)) = shares.iter().find(|(g, _)| *g == group) else {
-        let first = Ch1Immutable::from_ch(offer.hello, identities);
-        return ask_again(cx, transcript, first, suite, group, protocols);
+    let share = match choice {
+        Choice::Share(share) => share,
+        Choice::Retry(group) => {
+            let first = Ch1Immutable::from_ch(offer.hello, identities);
+            return ask_again(cx, transcript, first, suite, group.to_wire(), protocols);
+        }
     };
-    let share = (group, &share[..]);
     let signing = start_flight(cx, ch, transcript, suite, share, retried, &wants)?;
 
     // The signature input is the transcript hash
@@ -673,7 +665,7 @@ fn start_flight<R: RngCore + CryptoRng>(
     ch: &ClientHello,
     mut transcript: Transcript,
     suite: SuiteParams,
-    (group, share): (NamedGroup, &[u8]),
+    share: ClientShare<'_>,
     retried: bool,
     wants: &Wanted,
 ) -> Result<Signing, Error> {
@@ -683,17 +675,15 @@ fn start_flight<R: RngCore + CryptoRng>(
         .rng
         .try_fill_bytes(&mut random)
         .map_err(Error::Entropy)?;
-    let (server_pub, shared) = kex::tls13::server(group, share, &mut cx.side.rng)?;
+    let group = share.group.to_wire();
+    let answer = kex::tls13::server(share, &mut cx.side.rng)?;
 
     // ServerHello with the selected suite and key share.
     let server_hello = ServerHello {
         random,
         session_id: ch.session_id.clone(),
         cipher_suite: suite.suite,
-        extensions: alloc::vec![
-            ext::server_key_share(group, &server_pub),
-            ext::server_supported_versions(),
-        ],
+        extensions: alloc::vec![answer.share, ext::server_supported_versions(),],
     }
     .encode();
 
@@ -705,7 +695,7 @@ fn start_flight<R: RngCore + CryptoRng>(
     cx.observed.suite = Some(suite.id);
 
     let th = transcript.current_hash();
-    let (schedule, secrets) = KeySchedule::handshake(suite.id, &shared, &th);
+    let (schedule, secrets) = KeySchedule::handshake(suite.id, answer.shared, &th);
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
         log.log_handshake_secrets(&ch.random, &secrets);
     }

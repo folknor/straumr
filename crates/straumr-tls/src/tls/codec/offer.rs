@@ -110,10 +110,43 @@ pub(crate) struct OfferedHello<'a> {
 }
 
 pub(crate) struct KeyExchange {
-    pub(crate) groups: Vec<NamedGroup>,
-    pub(crate) shares: Vec<(NamedGroup, Vec<u8>)>,
+    groups: Vec<NamedGroup>,
+    shares: Vec<(NamedGroup, Vec<u8>)>,
 }
-
+pub(crate) struct ClientShare<'a> {
+    pub(crate) group: crate::tls::NamedGroup,
+    pub(crate) bytes: &'a [u8],
+}
+pub(crate) enum Choice<'a> {
+    Share(ClientShare<'a>),
+    Retry(crate::tls::NamedGroup),
+}
+impl KeyExchange {
+    pub(crate) fn select(&self, ours: &[NamedGroup]) -> Result<Choice<'_>, Error> {
+        let group = ours
+            .iter()
+            .copied()
+            .find(|g| self.groups.contains(g))
+            .ok_or(Error::NothingInCommon(crate::tls::Negotiated::Group))?;
+        let group = crate::tls::NamedGroup::from_wire(group)
+            .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
+        Ok(match self.shares.iter().find(|s| s.0 == group.to_wire()) {
+            Some((_, bytes)) => Choice::Share(ClientShare { group, bytes }),
+            None => Choice::Retry(group),
+        })
+    }
+    pub(crate) fn after_retry(&self, expected: NamedGroup) -> Result<ClientShare<'_>, Error> {
+        let [(wire, bytes)] = self.shares.as_slice() else {
+            return Err(ProtocolFault::RetryShareCount.into());
+        };
+        if *wire != expected {
+            return Err(ProtocolFault::RetryShareGroup.into());
+        }
+        let group = crate::tls::NamedGroup::from_wire(expected)
+            .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
+        Ok(ClientShare { group, bytes })
+    }
+}
 impl<'a> OfferedHello<'a> {
     pub(crate) fn parse(ch: &'a ClientHello) -> Self {
         let mut fields = Self::default();
