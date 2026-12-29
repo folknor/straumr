@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Admission and shutdown
 
-## SRV-003 - A handler falls back to sampling without a word
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**The handler quietly changes how it waits.** In `src/blocking/rest.rs`, `Borrowed::from` discards the bell creation error with `.ok()?`. A failed poll other than interruption, a bad descriptor or a broken drain also loses its reason. `Context::rounds` falls back to sleeping and sampling the client every `disconnect_poll_interval` for the rest of the wait. This fallback is useful and documented. A server short of descriptors or unable to use the host facility can incur recurring wakeups and later disconnect detection with no counter or event. Pass a typed reason to the fallback, count it and report the first occurrence and recovery per server outside locks. Test a failed allocation and a broken existing bell separately, checking continued delivery and cancellation. Compare the explicit reporting of poll registration failures for parked connections.
-
 ## SRV-004 - One delay serves three purposes
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*

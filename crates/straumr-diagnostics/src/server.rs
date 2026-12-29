@@ -128,3 +128,12 @@ pub enum StubPhase {
     Join,
     Callbacks,
 }
+
+/// Why the blocking handler must sample its client until this wait ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandlerWaitFailure {
+    Open(std::io::ErrorKind),
+    Poll(std::io::ErrorKind),
+    Descriptor,
+    Drain(std::io::ErrorKind),
+}

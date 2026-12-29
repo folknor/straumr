@@ -257,14 +257,16 @@ impl Event {
             Self::ServerAcceptFailed { server, .. } | Self::ServerPollWaitFatal { server, .. } => {
                 parts(Some(Other(Server(server))), (Error, None))
             }
-            Self::ServerStubWaiting { server, .. }
+            Self::ServerHandlerSampling { server, .. }
+            | Self::ServerStubWaiting { server, .. }
             | Self::ServerAcceptRetry { server, .. }
             | Self::ServerEventsDropped { server, .. }
             | Self::ServerPollWaitFailed { server, .. }
             | Self::ServerRecovered { server, .. } => {
                 parts(Some(Other(Server(server))), (Warn, None))
             }
-            Self::ServerDrained { server, .. }
+            Self::ServerHandlerRecovered { server }
+            | Self::ServerDrained { server, .. }
             | Self::ServerListening { server, .. }
             | Self::ServerStopping { server, .. } => {
                 parts(Some(Other(Server(server))), (Debug, None))

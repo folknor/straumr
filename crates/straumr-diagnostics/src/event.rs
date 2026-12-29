@@ -455,6 +455,14 @@ events! {
         server: u64,
         forced: bool,
     },
+    ServerHandlerSampling {
+        server: u64,
+        reason: HandlerWaitFailure,
+        total: u64,
+    },
+    ServerHandlerRecovered {
+        server: u64,
+    },
     ServerStubWaiting {
         server: u64,
         phase: StubPhase,

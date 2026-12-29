@@ -62,8 +62,8 @@ pub use proxy::{
     ProxySettingsOrigin,
 };
 pub use server::{
-    ServerCause, ServerConnection, ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity,
-    ServerStreak, ServerTransport, ServerWaitsFor, StubPhase,
+    HandlerWaitFailure, ServerCause, ServerConnection, ServerIdentityStage, ServerPhase,
+    ServerRefusal, ServerSecurity, ServerStreak, ServerTransport, ServerWaitsFor, StubPhase,
 };
 pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]

@@ -375,7 +375,7 @@ impl Events {
 pub(crate) struct Slot {
     pub whose: Whose,
     /// Keeps the channel open that `whose` only knows of.
-    events: Events,
+    pub(super) events: Events,
     socket: Endpoint,
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.

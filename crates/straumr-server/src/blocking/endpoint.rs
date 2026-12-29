@@ -458,8 +458,12 @@ impl Bell {
     /// is broken: it could be rung for good, or never again.
     #[must_use]
     pub(crate) fn drain(&self) -> bool {
+        self.try_drain().is_ok()
+    }
+
+    pub(super) fn try_drain(&self) -> io::Result<()> {
         let mut buf = [0; crate::tuning::WAKE_READ];
-        let mut sound = true;
+        let mut sound = Ok(());
         for _ in 0..crate::tuning::WAKE_READS {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let event = rustix::io::read(&self.0, &mut buf).map_err(io::Error::from);
@@ -471,8 +475,12 @@ impl Bell {
                 Ok(n) if n > 0 => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                _ => {
-                    sound = false;
+                Ok(_) => {
+                    sound = Err(io::ErrorKind::UnexpectedEof.into());
+                    break;
+                }
+                Err(error) => {
+                    sound = Err(error);
                     break;
                 }
             }

@@ -122,6 +122,13 @@ pub enum ListenerEvent {
     /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
     /// until a thread has started again, which is not told.
     NoThread { kind: io::ErrorKind },
+    /// The first fallback to periodic disconnect checks in a streak.
+    HandlerSampling {
+        reason: straumr_diagnostics::HandlerWaitFailure,
+        total: u64,
+    },
+    /// Another handler wait successfully used its wake descriptor.
+    HandlerRecovered,
     /// The system could not wait for these, and the server tries again after a pause.
     /// Once per streak, until a wait has succeeded, which is told as
     /// [`Recovered`](Self::Recovered).
@@ -286,6 +293,12 @@ impl fmt::Debug for ListenerEvent {
                 .field("refusal", refusal)
                 .field("total", total)
                 .finish(),
+            Self::HandlerSampling { reason, total } => f
+                .debug_struct("HandlerSampling")
+                .field("reason", reason)
+                .field("total", total)
+                .finish(),
+            Self::HandlerRecovered => f.write_str("HandlerRecovered"),
             Self::NoThread { kind } => f.debug_struct("NoThread").field("kind", kind).finish(),
             Self::PollWaitFailed { waits_for, error } => f
                 .debug_struct("PollWaitFailed")
@@ -352,6 +365,12 @@ impl ListenerEvent {
             Self::Evicted { .. } => return None,
             // Whatever has tried to start it has reported that, every time.
             Self::NoThread { .. } => return None,
+            Self::HandlerSampling { reason, total } => Event::ServerHandlerSampling {
+                server,
+                reason: *reason,
+                total: *total,
+            },
+            Self::HandlerRecovered => Event::ServerHandlerRecovered { server },
             Self::Rejected {
                 id,
                 listener,
@@ -477,6 +496,8 @@ impl Failing {
 pub(crate) struct Counts {
     server: u64,
     pub rejected: AtomicU64,
+    sampled: AtomicU64,
+    sampling: std::sync::atomic::AtomicBool,
     #[cfg(feature = "web")]
     pub refused: AtomicU64,
     /// Events that got nowhere, for whatever reason.
@@ -550,6 +571,10 @@ impl ServerStats {
     /// How many connections there are now. This waits for nobody.
     pub fn connections(&self) -> Connections {
         self.0.connections()
+    }
+    /// Handler waits that fell back to periodic disconnect checks.
+    pub fn sampled_waits(&self) -> u64 {
+        self.0.sampled.load(Ordering::Relaxed)
     }
     /// Accepted sockets that got no place, with those that still waited for one at a stop.
     pub fn rejected(&self) -> u64 {
@@ -657,6 +682,17 @@ impl EventSink {
     #[cfg(feature = "web")]
     pub fn refused(&self) -> u64 {
         self.counts.refused.load(Ordering::Relaxed)
+    }
+    pub(crate) fn sampling(&self, reason: straumr_diagnostics::HandlerWaitFailure) {
+        let total = count(&self.counts.sampled);
+        if !self.counts.sampling.swap(true, Ordering::AcqRel) {
+            self.emit(ListenerEvent::HandlerSampling { reason, total });
+        }
+    }
+    pub(crate) fn handler_recovered(&self) {
+        if self.counts.sampling.swap(false, Ordering::AcqRel) {
+            self.emit(ListenerEvent::HandlerRecovered);
+        }
     }
     pub(crate) fn emit(&self, event: ListenerEvent) {
         event.report(self.counts.server);
