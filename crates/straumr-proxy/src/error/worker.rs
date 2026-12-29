@@ -67,7 +67,6 @@ impl FileFailure {
         }
     }
 
-    #[cfg(any(unix, windows, feature = "pac"))]
     pub(crate) fn says(&self) -> Says {
         match self {
             Self::Worker(_) => Says::Here,

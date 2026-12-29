@@ -3,7 +3,6 @@ use super::*;
 use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_oid};
 use crate::test_util::FixtureDrbg;
 use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, StoreError};
-use ocsp::OcspCheckError;
 use straumr_crypto::der::{
     encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
     pem_encode,
@@ -314,24 +313,23 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
     let key = PrivateKey::from_seed(ParameterSet::MlDsa44, &[4; 32]);
     let issuer = CertSigner::MlDsa(&key);
     let name = DistinguishedName::common_name("issuer");
-    let certificate = |usage| {
-        Certificate::self_signed_with_extensions(
-            &issuer,
-            &name,
-            &validity(),
-            1,
-            &[
-                extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-                extension::key_usage(usage).unwrap(),
-            ],
-        )
-        .unwrap()
-        .to_der()
-        .to_vec()
+    let extensions = |usage| {
+        [
+            extension::basic_constraints(DeclaredRole::Ca { path_len: None }),
+            extension::key_usage(usage).unwrap(),
+        ]
     };
     let legal = Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN;
+    let root = Certificate::self_signed_with_extensions(
+        &issuer,
+        &name,
+        &validity(),
+        1,
+        &extensions(legal),
+    )
+    .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(certificate(legal)).unwrap();
+    roots.add_der(root.to_der()).unwrap();
     let policy = SignaturePolicy::empty().permit(AlgorithmId::MlDsa44);
     let verify = CertificatePolicy::new(roots)
         .with_signature_policy(policy)
@@ -343,7 +341,35 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         (Ku::ENCIPHER_ONLY, EncipherOnly),
         (Ku::DECIPHER_ONLY, DecipherOnly),
     ] {
-        let bad = certificate(legal | bits);
+        let exts = extensions(legal | bits);
+        let expected = Error::Malformed(Fault::MlDsaKeyUsage);
+        assert_eq!(
+            Certificate::self_signed_with_extensions(&issuer, &name, &validity(), 1, &exts),
+            Err(expected)
+        );
+        // The subject key governs this even when the issuer uses ECDSA.
+        let public = issuer.public_key();
+        let prepared = Certificate::prepare(
+            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+            &name,
+            &name,
+            &public,
+            &validity(),
+            1,
+            &exts,
+        );
+        assert_eq!(prepared.err(), Some(expected));
+        let bad = Certificate::fixture_with_extensions(
+            &issuer,
+            &name,
+            &name,
+            &public,
+            &validity(),
+            1,
+            &exts,
+        )
+        .to_der()
+        .to_vec();
         assert_eq!(
             RootCertStore::new().add_der(bad.clone()),
             Err(StoreError::ForbiddenKeyUsage(bit))
@@ -380,14 +406,20 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
         (CertSigner::Ecdsa(&ec), false),
         (CertSigner::MlDsa(&ml), true),
     ] {
-        let root = Certificate::self_signed_with_extensions(
+        let extensions = core::slice::from_ref(&unreadable);
+        assert_eq!(
+            Certificate::self_signed_with_extensions(&issuer, &ca, &validity(), 1, extensions),
+            Err(Error::Malformed(Fault::KeyUsageBits))
+        );
+        let root = Certificate::fixture_with_extensions(
             &issuer,
             &ca,
+            &ca,
+            &issuer.public_key(),
             &validity(),
             1,
-            core::slice::from_ref(&unreadable),
-        )
-        .unwrap();
+            extensions,
+        );
         assert_eq!(root.key_usage(), Err(Error::Malformed(Fault::KeyUsageBits)));
         let public = AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf =

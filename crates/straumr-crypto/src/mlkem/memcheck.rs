@@ -12,7 +12,7 @@ fn secret(byte: u8) -> [u8; 32] {
 
 macro_rules! round_trip {
     ($set:ident, $dk:ident, $ct:ident) => {{
-        let (dk, ek) = $dk::from_seeds(KeySeeds::import(SeedMaterial {
+        let (dk, ek) = $dk::from_seeds(&KeySeeds::import(SeedMaterial {
             d: &secret(1),
             z: &secret(2),
         }));
@@ -69,14 +69,14 @@ fn each_seed_of_a_key() {
         refused[0] = 0;
         let refused = MlKem768Ciphertext::from_bytes(refused);
         // The selection between the two secrets depends on ŝ, and so do both results.
-        let (dk, ek) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+        let (dk, ek) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
             d: &secret(1),
             z: &[2; 32],
         }));
         let (ct, _) = ek.encapsulate_deterministic(EncapsulationRandomness(&[3; 32]));
         assert!(all_hidden(&dk.decapsulate(&ct)[..]));
         assert!(all_hidden(&dk.decapsulate(&refused)[..]));
-        let (dk, _) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+        let (dk, _) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
             d: &[1; 32],
             z: &secret(2),
         }));

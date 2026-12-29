@@ -220,6 +220,7 @@ pub(super) enum ReplyBody {
 /// A response and its producer or handoff disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidReply {
+    ConflictingBodies,
     MissingProducer,
     InvalidHandoff,
     SwitchingStream,
@@ -228,6 +229,7 @@ pub enum InvalidReply {
 impl std::fmt::Display for InvalidReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::ConflictingBodies => "a stream cannot replace buffered content",
             Self::MissingProducer => "a stream or upgrade needs a producer or handoff",
             Self::InvalidHandoff => "a handoff needs a bodyless 101 or CONNECT success",
             Self::SettledErrorTooLarge => "filtered upload error exceeds the settlement limit",
@@ -267,6 +269,7 @@ struct Beside {
     /// Filters were put around a response that says nothing of a body. The
     /// length they announce does not tell what `GET` would be sent either.
     undeclared: bool,
+    head_only: bool,
 }
 pub(super) type Pending = Pin<Box<dyn Future<Output = io::Result<Trailers>> + Send>>;
 /// The fields of [`Reply::trailers`]. As on a [`Response`], the first field that
@@ -376,7 +379,19 @@ pub struct Reply {
 const _: () = assert!(size_of::<Reply>() < 128);
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
-        if response.body_bytes().is_none() || response.status().switches_protocols() {
+        if response.status().switches_protocols() {
+            return Self::invalid(InvalidReply::MissingProducer);
+        }
+        if let OutgoingBody::Length(len) = response.outgoing_body() {
+            // Only HEAD can use this metadata alone. A layer pulling the
+            // representation before dispatch finishes must also see an error.
+            let error = io::Error::new(io::ErrorKind::InvalidInput, InvalidReply::MissingProducer);
+            let source = futures_lite::stream::once(Err::<Bytes, _>(error));
+            let mut reply = Self::chunks(response, Some(len), source);
+            reply.beside().head_only = true;
+            return reply;
+        }
+        if response.body_bytes().is_none() {
             return Self::invalid(InvalidReply::MissingProducer);
         }
         Self::new(response, ReplyBody::Buffered)
@@ -508,10 +523,20 @@ impl Reply {
     pub(super) fn has_trailers(&self) -> bool {
         self.beside.as_ref().is_some_and(|b| b.trailers.is_some())
     }
+    pub(super) fn require_producer(&mut self, method: &Method) {
+        if *method != Method::HEAD && self.beside.as_ref().is_some_and(|b| b.head_only) {
+            self.replace(crate::invalid_response());
+            self.trouble().error = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                InvalidReply::MissingProducer,
+            ));
+        }
+    }
     /// The last thing before it is sent in answer to a request with this
     /// method. [`Response::new`] tells `HEAD` no length that was not declared,
     /// and neither does a layer that has filtered such a response.
     pub(super) fn answers(&mut self, method: &Method) {
+        self.require_producer(method);
         let undeclared = self.beside.as_ref().is_some_and(|b| b.undeclared);
         if undeclared && *method == Method::HEAD {
             let response = std::mem::replace(&mut self.response, crate::invalid_response());
@@ -772,6 +797,7 @@ impl Reply {
         if let Some(beside) = &mut self.beside {
             beside.trailers = None;
             beside.undeclared = false;
+            beside.head_only = false;
         }
     }
     /// It could not be made ready to be sent, by no fault of the handler's.
@@ -784,12 +810,16 @@ impl Reply {
         if head.status().switches_protocols() {
             return Self::invalid(InvalidReply::SwitchingStream);
         }
+        if head.body_bytes().is_some_and(|bytes| !bytes.is_empty()) {
+            return Self::invalid(InvalidReply::ConflictingBodies);
+        }
         let response = match len {
             Some(n) => head.content_length(n),
             None => head.chunked(),
         };
         Self::new(response, ReplyBody::Stream(Streamed::new(source, None)))
     }
+    /// Supply a head without buffered content. Nonempty content gives a 500.
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
     /// source error leaves the download incomplete. HEAD never reads the source.
@@ -1394,4 +1424,20 @@ impl Reply {
             .body(serde_json::to_vec(value)?)
             .into())
     }
+}
+
+#[test]
+fn stream_rejects_buffered_content_before_starting() {
+    let head = Response::text(crate::FinalStatus::OK, "held");
+    let reply = Reply::writer(head, None, |_| panic!("conflicting producer ran"));
+    assert_eq!(reply.response().status(), 500);
+    assert_eq!(
+        reply
+            .error()
+            .unwrap()
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<InvalidReply>(),
+        Some(&InvalidReply::ConflictingBodies)
+    );
 }

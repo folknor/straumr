@@ -321,8 +321,10 @@ impl CertificateReason {
             Self::SelfSigned => 2,
             Self::Expired | Self::NotYetValid | Self::OutsideValidity => 4,
             Self::OcspResponse(_) | Self::P256Issuer => 5,
-            Self::Revoked => 6,
-            Self::Limit(_) => 7,
+            // A limit stops the search even when a verified revocation
+            // already tells us more about the refusal.
+            Self::Limit(_) => 6,
+            Self::Revoked => 7,
             Self::Malformed(_)
             | Self::InvalidSerial
             | Self::DisallowedKey
@@ -660,8 +662,8 @@ mod tests {
             Distrusted,
             Expired,
             OcspResponse(OcspRefusal::StatusUnknown),
-            Revoked,
             Limit(PathLimit::Signatures),
+            Revoked,
         ]
         .windows(2)
         {

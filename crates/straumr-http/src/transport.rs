@@ -82,6 +82,13 @@ pub trait Connector: Send + Sync {
         Ok(())
     }
 
+    /// Whether the HTTP client may bypass this connector for direct TCP
+    /// under `HttpsOrLoopback`. Return false for a fixed transport such as a
+    /// Unix socket. Wrappers should delegate this decision to their connector.
+    fn allows_loopback_bypass(&self) -> bool {
+        true
+    }
+
     /// Select routing once per request from its origin alone. None permits reuse
     /// across paths. The router sees a path only when the pool cannot reuse a
     /// remembered connection. Wrappers can preserve identity with [Routed::wrap].
@@ -171,6 +178,10 @@ impl Unix {
 }
 #[cfg(unix)]
 impl Connector for Unix {
+    fn allows_loopback_bypass(&self) -> bool {
+        false
+    }
+
     fn check(&self) -> Result<()> {
         check_policy(&self.tls)
     }

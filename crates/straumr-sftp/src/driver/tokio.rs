@@ -132,6 +132,7 @@ struct Pipes {
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Writer,
     process: Option<Process>,
+    messages: Option<Arc<KnownLock<ProcessFailure>>>,
     buf: Vec<u8>,
     written: u64,
     /// What `written` was when `poll_step` last returned.
@@ -482,10 +483,10 @@ impl Sftp {
     /// Snapshot the bounded tail of process stderr collected so far. It may
     /// contain server-controlled text. An external stderr file yields empty text.
     pub fn messages(&self) -> crate::ForeignText {
-        let Some(process) = &self.client.connection.transport.process else {
+        let Some(messages) = &self.client.connection.transport.messages else {
             return crate::ForeignText::default();
         };
-        let state = process.stderr.lock();
+        let state = messages.lock();
         state.failure().message
     }
 
@@ -747,6 +748,7 @@ impl Sftp {
                 stream: write,
                 dirty: false,
             },
+            messages: process.as_ref().map(|child| Arc::clone(&child.stderr)),
             process,
             buf: vec![0; crate::limits::IO_BUFFER],
             written: 0,
@@ -861,6 +863,7 @@ mod tests {
                 dirty: false,
             },
             process: None,
+            messages: None,
             buf: Vec::new(),
             written: 0,
             reported: 0,

@@ -2,7 +2,6 @@
 use super::{Runtime, Shared};
 use crate::{
     Error, PacFailureCause as Cause, ScriptFailure, TlsPolicy,
-    error::Says,
     pac::Source,
     system::HelperEnvironment,
     work::{Budget, Retention},
@@ -28,73 +27,6 @@ pub(super) enum Loaded {
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     Unreachable(crate::PacUnreachable),
     Failed(Arc<Cause>),
-}
-impl Cause {
-    pub(super) fn says(&self) -> Says {
-        use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
-        match self {
-            Self::Discovery(Discovery::Hostname(e)) if straumr_time::tcp::exhausted(e) => {
-                Says::Here
-            }
-            Self::Discovery(Discovery::Hostname(_)) => Says::Source,
-            Self::Discovery(Discovery::Lease(why)) => why.says(),
-            Self::Discovery(Discovery::Domain { cause, .. }) | Self::Fetch(Fetch::File(cause)) => {
-                cause.says()
-            }
-            Self::Fetch(Fetch::Deadline) | Self::Evaluate(ScriptFailure::LoadTimeout) => Says::Time,
-            Self::Fetch(Fetch::Http(error)) if ran_out(error) => Says::Time,
-            // A TLS policy that cannot be used, or a host that lacks something. The server
-            // of the script has no part in either.
-            Self::Fetch(Fetch::Http(error))
-                if matches!(
-                    error.kind(),
-                    straumr_http::ErrorKind::TlsSetup | straumr_http::ErrorKind::Local(_)
-                ) =>
-            {
-                Says::Here
-            }
-            Self::Evaluate(
-                // A worker can panic during the initial load too.
-                ScriptFailure::Engine
-                | ScriptFailure::WorkerCapacity
-                | ScriptFailure::WorkerStart(_)
-                | ScriptFailure::Limit
-                | ScriptFailure::BudgetSpent
-                | ScriptFailure::CacheCapacity,
-            ) => Says::Here,
-            Self::Fetch(
-                Fetch::Location
-                | Fetch::Status(_)
-                | Fetch::Redirect { .. }
-                | Fetch::ContentCoding
-                | Fetch::TooLong
-                | Fetch::Http(_),
-            )
-            | Self::Evaluate(
-                ScriptFailure::TooLong
-                | ScriptFailure::Quarantined
-                | ScriptFailure::NoAnswer
-                | ScriptFailure::ExecutionLimit
-                | ScriptFailure::DoesNotLoad { .. }
-                | ScriptFailure::Threw { .. }
-                | ScriptFailure::NotText
-                | ScriptFailure::UnusableAnswer,
-            )
-            | Self::Native(_)
-            | Self::Unreachable(_) => Says::Source,
-        }
-    }
-}
-
-pub(super) fn ran_out(error: &straumr_http::Error) -> bool {
-    use straumr_http::{ErrorKind, socket::DialError};
-    matches!(
-        error.kind(),
-        ErrorKind::TotalTimeout | ErrorKind::ConnectTimeout
-    ) || matches!(dial(error), Some(DialError::Silent(_) | DialError::Expired))
-}
-pub(super) fn dial(error: &straumr_http::Error) -> Option<&straumr_http::socket::DialError> {
-    std::error::Error::source(error)?.downcast_ref()
 }
 impl Loaded {
     pub(super) fn failed(why: Cause) -> Self {

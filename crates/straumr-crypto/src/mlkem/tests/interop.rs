@@ -13,7 +13,7 @@ fn openssl_ciphertext() -> [u8; MlKem768Ciphertext::BYTES] {
 /// select) to a value nothing in this crate produced.
 #[test]
 fn implicit_rejection_matches_openssl_768() {
-    let (dk, _ek) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+    let (dk, _ek) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
         d: &[0u8; 32],
         z: &[0u8; 32],
     }));
@@ -50,7 +50,7 @@ fn implicit_rejection_matches_openssl_768() {
 /// `d = z = 0³²`). The refactor must produce identical bytes.
 #[test]
 fn openssl_interop_768_unchanged_after_refactor() {
-    let (dk, ek) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+    let (dk, ek) = MlKem768DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
         d: &[0u8; 32],
         z: &[0u8; 32],
     }));
@@ -94,7 +94,7 @@ fn acvp_seed() -> ([u8; 32], [u8; 32]) {
 #[test]
 fn mlkem1024_openssl_answers() {
     let (d, z) = acvp_seed();
-    let (dk, ek) = MlKem1024DecapsKey::from_seeds(KeySeeds::import(SeedMaterial { d: &d, z: &z }));
+    let (dk, ek) = MlKem1024DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial { d: &d, z: &z }));
     let (ct, k) =
         ek.encapsulate_deterministic(EncapsulationRandomness(&core::array::from_fn(|i| i as u8)));
     equal(
@@ -153,7 +153,7 @@ fn mlkem1024_openssl_both_directions() {
     let dir = scratch.path();
     let run = |args: &[&str]| openssl.checked(dir, args, 0);
     let (d, z) = acvp_seed();
-    let (dk, ek) = MlKem1024DecapsKey::from_seeds(KeySeeds::import(SeedMaterial { d: &d, z: &z }));
+    let (dk, ek) = MlKem1024DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial { d: &d, z: &z }));
     // Seed-only PKCS#8 and SubjectPublicKeyInfo for id-alg-ml-kem-1024.
     let mut key = from_hex_vec("3054020100300b060960864801650304040304428040");
     key.extend_from_slice(&d);

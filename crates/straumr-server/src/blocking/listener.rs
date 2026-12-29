@@ -256,6 +256,7 @@ impl ShutdownHandle {
 
     /// Whether the server stops or wants this connection's place for another.
     /// A connection that reads a head has been woken for that.
+    #[cfg(feature = "web")]
     pub(crate) fn woken(&self, id: u64) -> bool {
         let state = self.lock();
         state.woken(id)
@@ -523,7 +524,7 @@ impl Slot {
     /// Whether the server stops or wants the place for another peer. If it
     /// reads a head, it has been woken for that.
     pub fn woken(&self) -> bool {
-        self.stop().woken(self.whose.id)
+        self.seat.woken()
     }
     /// The same for one that reads a head, whose socket may be shut then.
     /// Whoever sees what came of that is told so here: both happen under the
@@ -859,9 +860,8 @@ impl Ready {
             Entry::new,
         );
         let waited = starter.accept(&mut door, &wake);
-        let result = waited.and(door.close());
         drop(stop.0.driver.accept_wake.lock().take());
-        term.stop();
+        let result = waited.and(term.close(door));
         drop(behind);
         let over = stop.drained(&term);
         drop(bells);

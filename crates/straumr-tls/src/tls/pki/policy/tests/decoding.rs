@@ -53,15 +53,23 @@ fn policy_extension_entry_caps() {
 
     // Boundary of the parse caps, on a self-signed cert.
     let key = rsa_test_key_a();
+    let name = DistinguishedName::common_name("Cap Test");
+    let signer = CertSigner::Rsa(&key);
     let build = |exts: &[Extension]| {
-        Certificate::self_signed_with_extensions(
-            &CertSigner::Rsa(&key),
-            &DistinguishedName::common_name("Cap Test"),
+        let cert = Certificate::fixture_with_extensions(
+            &signer,
+            &name,
+            &name,
+            &signer.public_key(),
             &validity(),
             1,
             exts,
-        )
-        .unwrap()
+        );
+        // Issuance refuses what a strict reader does.
+        let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, exts);
+        let read = Certificate::parse_der(cert.to_der());
+        assert_eq!(issued.err(), read.err());
+        cert
     };
     let many = policy_set((cap + 1) as u128);
     let many_refs: Vec<&PolicyOid> = many.iter().collect();

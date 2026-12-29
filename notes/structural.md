@@ -1831,7 +1831,7 @@ a list of `(TlsVersion, IdentityExclusion)`.
 - `certificate_verify_content(sender, digest: &Secret)` would sign over a secret.
 - `TrafficSecret::finished_verify_data(transcript: &Secret)`
 - `KeySchedule::handshake` and `KeySchedule::application`
-- `tls_exporter(exporter_master_secret: &Secret, …)` would export from a public hash.
+- `tls_exporter(exporter_master_secret: &Secret, ...)` would export from a public hash.
 - The exporter secret is a bare `Box<Secret>` in `Tail`, `Flown` and `Exporter::Tls13`.
 
 In TLS 1.2 the arguments are slices: `extended_master_secret(hash, premaster: &[u8], session_hash: &[u8])` has two neighbours that can be swapped. The PRF functions take the master secret as `&[u8; 48]`, although `MasterSecret` exists.
@@ -1854,8 +1854,8 @@ Pass a typed permission, such as `Slot::Ordinary` or `Slot::Closing`, from `Reco
 - `ClientState12::Certificate(Box<Running12>, bool)`: whether a status was promised.
 - `Inbound { handshake: bool, complete: bool }`, and `complete: bool` through `process_record`, `dispatch_inner`, `receive_alert`, `alerts` and `ReceiveBudget::alert`.
 - `KeyUpdate.request_update` and `emit_key_update(request_peer_update: bool)`. An enum with the two names from the RFC reads itself.
-- `choose_suite(…, client_order: bool)`.
-- `start_flight(…, retried: bool, …)`, see CON-059.
+- `choose_suite(..., client_order: bool)`.
+- `start_flight(..., retried: bool, ...)`, see CON-059.
 - `certificate_list(body, format, role)`: `CertificateFormat::Tls13Client` already implies the role, so the arguments can contradict each other.
 
 ## STR-086 - Record size limits: ours and the peer's are one type
@@ -1876,7 +1876,7 @@ away. Two newtypes over one range check settle it.
 - **Message kinds.** `Received::kind()` is a `u8` compared with `hs_type::*`, beside `Received::name()`, which is a `HandshakeMessage`. Both are used for dispatch.
 - **Client certificate types.** `Request12.certificate_types`, `CertificateRequest12.cert_types` and `SigKind::certificate_type()` are `u8`.
 - **Protocol names.** `AlpnName` exists and only the server's answer uses it. `check_alpn` returns `Vec<u8>`, offers are `Vec<Vec<u8>>`, and `Observations.alpn` is `Vec<u8>`.
-- **Randoms.** `Random` is an alias for `[u8; 32]`, for both sides. `prf::Randoms` guards the pair in one place. `log_handshake_secrets(random, …)` and `Hello12` do not have that. `ClientRandom` and `ServerRandom` would.
+- **Randoms.** `Random` is an alias for `[u8; 32]`, for both sides. `prf::Randoms` guards the pair in one place. `log_handshake_secrets(random, ...)` and `Hello12` do not have that. `ClientRandom` and `ServerRandom` would.
 - **Certificate chains.** `CertificateList::encode` takes `&[Vec<u8>]` though `CertChain` is there.
 
 ## STR-088 - Five names for a role
@@ -4153,7 +4153,7 @@ Split `Admission` into what admission is (`max_connections`, `max_pending`, the 
 keep-alive. Hence `Mode { ContextListener, SimpleListener, Standalone }`, `Config::validate_for`,
 `simple()`, and two `InvalidSetting` variants. `Server::bind` accepts such a configuration, and
 `Server::serve` refuses it after the port is bound. Make it an argument of the entry point that can use it:
-`serve_with_context(Monitoring::…, handler)`, or a `ContextServer` that has the field and no
+`serve_with_context(Monitoring::..., handler)`, or a `ContextServer` that has the field and no
 keep-alive. All of `Mode` goes.
 
 ## STR-194 - `Endpoint` should not know about TLS

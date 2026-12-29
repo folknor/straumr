@@ -2,6 +2,7 @@
 //! from the input so signature checks and name linking never re-encode them.
 use super::*;
 use crate::x509::extension::ExtensionRef;
+use crate::x509::fault::ExtensionsRule;
 use crate::x509::read_subject;
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -92,6 +93,26 @@ impl<'a> Frame<'a> {
         ))
     }
 
+    /// Strict reading and issuance interpret the same extensions, including
+    /// the authority rules for an empty subject. `faulty` decides what becomes of one
+    /// that cannot be read.
+    fn contents(
+        &self,
+        faulty: impl Fn(Kind<'_>, Error) -> Result<(), Error>,
+    ) -> Result<(Contents<'a>, CaStatus), Error> {
+        let mut contents = Contents::default();
+        for extension in self.extensions.iter() {
+            contents
+                .extension(extension)
+                .or_else(|error| faulty(Kind::of(extension.id), error))?;
+        }
+        let status = contents.status.unwrap_or_else(|| self.version.unstated());
+        if self.subject == EMPTY_NAME {
+            check_empty_subject(status, contents.usage)?;
+        }
+        Ok((contents, status))
+    }
+
     /// Reads a `TBSCertificate` that is signed, or is to be, under `algorithm`.
     fn read_tbs(tbs: &'a [u8], algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, Error> {
         let tbs = Tbs::read(tbs)?;
@@ -131,9 +152,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Refuses, for whoever signs, a `TBSCertificate` that [`Certificate::parse_der`] would
-/// refuse in a certificate. What an extension holds is left out, except that beside an
-/// empty subject `basicConstraints` and `keyUsage` say whether it can be empty.
+/// Check the assembled bytes before a local or external signer sees them.
 pub(in crate::x509::cert) fn check_tbs_for_signing(
     tbs: &[u8],
     sig_algid: &[u8],
@@ -141,17 +160,26 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
     let algorithm = AlgorithmIdentifier::from_der(sig_algid)?;
     let frame = Frame::read_tbs(tbs, &algorithm)?;
     SignatureAlgorithmIdentifier::read(&algorithm)?;
-    read_subject_key(frame.spki)?;
-    if frame.subject == EMPTY_NAME {
-        let value = |id| frame.extensions.get(id).map(|extension| extension.value);
-        let status = value(BASIC_CONSTRAINTS.kind.oid())
-            .map(BASIC_CONSTRAINTS.decode)
-            .transpose()?
-            .unwrap_or(CaStatus::EndEntity);
-        let usage = value(KEY_USAGE.kind.oid())
-            .map(KEY_USAGE.decode)
-            .transpose()?;
-        check_empty_subject(status, usage.unwrap_or_default())?;
+    let key = read_subject_key(frame.spki)?;
+    // An alternative name that only this crate cannot read is no fault of the certificate, and
+    // others can. `SubjectAltNames::check_for_signing` has looked at all the names beside it.
+    let (contents, _) = frame.contents(|kind, error| match (kind, error) {
+        (Kind::San, Error::UnsupportedName) => Ok(()),
+        (_, error) => Err(error),
+    })?;
+    if contents.usage.forbidden_for(&key).is_some() {
+        return Err(Error::Malformed(Fault::MlDsaKeyUsage));
+    }
+    // RFC 5280 §§4.2.1.1-2 require both key identifiers to be non-critical.
+    // A relying party's role is not an issuance profile. Private critical
+    // extensions and the deliberate poison of a precertificate remain possible.
+    for extension in contents.critical {
+        if matches!(
+            Kind::of(extension.id),
+            Kind::SubjectKey | Kind::AuthorityKey
+        ) {
+            return Err(ExtensionsField::Certificate.breaks(ExtensionsRule::Critical));
+        }
     }
     Ok(())
 }
@@ -382,16 +410,8 @@ impl Certificate {
     pub(crate) fn decode_fields(der: &[u8]) -> Result<CertFields<'_>, Error> {
         #[cfg(test)]
         STRICT_READS.set(STRICT_READS.get() + 1);
-        let mut contents = Contents::default();
         let (frame, signed) = Frame::read(der)?;
-        for extension in frame.extensions.iter() {
-            contents.extension(extension)?;
-        }
-        let unstated = frame.version.unstated();
-        let status = contents.status.unwrap_or(unstated);
-        if frame.subject == EMPTY_NAME {
-            check_empty_subject(status, contents.usage)?;
-        }
+        let (contents, status) = frame.contents(|_, error| Err(error))?;
         Ok(CertFields {
             der,
             tbs: signed.tbs(),

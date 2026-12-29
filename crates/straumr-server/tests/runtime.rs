@@ -1161,7 +1161,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
-async fn local_listener_removes_its_path_before_drain() {
+async fn local_listener_removes_its_path_while_it_drains() {
     let scratch = straumr_test_support::Scratch::new("drain");
     let path = scratch.path().join("s.sock");
     let local = runtime::Local::bind(&path).await.unwrap();
@@ -1178,8 +1178,12 @@ async fn local_listener_removes_its_path_before_drain() {
     let signal = woken_within(patience(), rx.recv()).await.unwrap().unwrap();
     stop.send(()).unwrap();
     woken_within(patience(), signal.stopped()).await.unwrap();
+    // The stop does not wait for the path, whose lock another process can have.
+    straumr_test_support::eventually_async("the end of the path", async || {
+        !path.try_exists().unwrap()
+    })
+    .await;
     assert!(!task.is_finished());
-    assert!(!path.try_exists().unwrap());
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }

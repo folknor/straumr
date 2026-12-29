@@ -213,6 +213,7 @@ described! {
         Empty = "is empty",
         Duplicate = "has an extension twice",
         Unexpected = "has something else in its place",
+        Critical = "marks an extension as critical that must not be",
         CriticalFalse = "spells out that an extension is not critical",
     }
 }

@@ -68,14 +68,32 @@ fn anchor_with(extra: &[Extension]) -> Vec<u8> {
         crate::x509::DeclaredRole::Ca { path_len: None },
     )];
     extensions.extend_from_slice(extra);
-    Certificate::self_signed_with_extensions(
-        &CertSigner::Rsa(&rsa_test_key_a()),
-        &DistinguishedName::common_name("Policy Root"),
+    let key = rsa_test_key_a();
+    let name = DistinguishedName::common_name("Policy Root");
+    certify(&key, &name, &name, &key, 1, &extensions)
+}
+
+/// Issuance refuses some of the policy extensions that a verifier has to deal with, so these
+/// certificates are signed without its checks.
+fn certify(
+    signer: &RsaPrivateKey,
+    issuer: &DistinguishedName,
+    subject: &DistinguishedName,
+    key: &RsaPrivateKey,
+    serial: u64,
+    extensions: &[Extension],
+) -> Vec<u8> {
+    let key = straumr_crypto::keys::AnyPublicKey::Rsa(key.public_key().clone());
+    let signer = CertSigner::Rsa(signer);
+    Certificate::fixture_with_extensions(
+        &signer,
+        issuer,
+        subject,
+        &key,
         &validity(),
-        1,
-        &extensions,
+        serial,
+        extensions,
     )
-    .unwrap()
     .to_der()
     .to_vec()
 }
@@ -443,17 +461,14 @@ fn build_deep_chain(
     let mut signer: &RsaPrivateKey = &root_k;
     for i in 0..intermediates {
         let name = DistinguishedName::common_name(&alloc::format!("Policy Intermediate {i}"));
-        let cert = Certificate::issue_with_extensions(
-            &CertSigner::Rsa(signer),
+        top_down.push(certify(
+            signer,
             &issuer_name,
             &name,
-            &straumr_crypto::keys::AnyPublicKey::Rsa(ca_b.public_key().clone()),
-            &validity(),
+            &ca_b,
             2 + i as u64,
             &int_all,
-        )
-        .unwrap();
-        top_down.push(cert.to_der().to_vec());
+        ));
         issuer_name = name;
         signer = &ca_b;
     }
@@ -464,18 +479,10 @@ fn build_deep_chain(
             .unwrap(),
     ];
     leaf_all.extend_from_slice(leaf_exts);
-    let leaf = Certificate::issue_with_extensions(
-        &CertSigner::Rsa(signer),
-        &issuer_name,
-        &DistinguishedName::common_name("leaf.example"),
-        &straumr_crypto::keys::AnyPublicKey::Rsa(ca_b.public_key().clone()),
-        &validity(),
-        100,
-        &leaf_all,
-    )
-    .unwrap();
+    let leaf_name = DistinguishedName::common_name("leaf.example");
+    let leaf = certify(signer, &issuer_name, &leaf_name, &ca_b, 100, &leaf_all);
 
-    let mut chain = vec![leaf.to_der().to_vec()];
+    let mut chain = vec![leaf];
     chain.extend(top_down.into_iter().rev());
     chain
 }

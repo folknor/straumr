@@ -724,9 +724,14 @@ impl Verifier<'_> {
             }
         }
         self.check_completed(&state, leaf, &mut work)
-            .map_err(|error| match error {
-                CompletionError::Path(fault) => fault,
-                CompletionError::Edge(_, _, fault) => *fault,
+            .map_err(|error| {
+                // A chosen path has no search loop to combine the limit
+                // with what an earlier staple already proved.
+                work.failure.remember(match error {
+                    CompletionError::Path(fault) => fault,
+                    CompletionError::Edge(_, _, fault) => *fault,
+                });
+                work.failure
             })
     }
 }
@@ -1155,7 +1160,9 @@ impl Verifier<'_> {
             // that a CA issued says nothing about that CA. A response cannot
             // be judged then, and RFC 6066 section 8 has a client refuse one
             // that does not satisfy it. A path through the CA may still judge
-            // it. (Against the pin itself, the leaf's own key could sign one.)
+            // it. Ignoring the response here would let the pin rescue a
+            // leaf after its CA proved it revoked. Even a readable status
+            // needs authentication, and the leaf could sign its own.
             let issuer_unknown = state.grant == Grant::ExternalPin;
             match child.staples.first() {
                 Some(staple) if issuer_unknown => Err(Fault::stapled(

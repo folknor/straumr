@@ -328,10 +328,11 @@ impl AttrPatch {
         }
     }
 }
+/// Copy metadata without resizing the destination. Set size explicitly to resize.
 impl From<Attrs> for AttrPatch {
     fn from(attrs: Attrs) -> Self {
         let Attrs {
-            size,
+            size: _,
             owner,
             permissions,
             times,
@@ -339,7 +340,7 @@ impl From<Attrs> for AttrPatch {
             file_type: _,
         } = attrs;
         Self {
-            size,
+            size: None,
             owner,
             permissions,
             times,

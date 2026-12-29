@@ -187,8 +187,10 @@ impl DownloadCheckpoint {
 /// or puts another in its place, and, after a lost connection, that the server
 /// is done with the old one.
 ///
-/// It is bound to one path and one [`UploadOptions::exclusive`] by its first
-/// use. Anything else is [`Error::CheckpointMismatch`] until it is reset. It does not
+/// It is bound to one path and one [`UploadOptions::exclusive`] by the first
+/// upload that begins. One that is refused before that, since the server lacks what
+/// the options ask for or the local file cannot be opened, leaves it as it is.
+/// Anything else is [`Error::CheckpointMismatch`] until it is reset. It does not
 /// hold the permissions: a later attempt with another [`UploadMode`] changes only
 /// what that attempt asks for.
 ///

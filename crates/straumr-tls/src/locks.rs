@@ -5,10 +5,9 @@
 //! with one held that is not named here, and [`nothing_locked`](straumr_base::nothing_locked) where
 //! code of others is about to run with any held.
 straumr_base::lock_classes! {
-    /// The threads without work.
-    Crew: CrewLock under [];
     /// What a thread has for a task.
     Promised: PromisedLock under [];
-    /// How many checks there are. A task gives its place back with its promise.
-    Checks: ChecksLock under [Promised];
+    /// Which threads there are, for what they work, and how many checks nobody waits for.
+    /// A task gives the place of its check back with its promise.
+    Crew: CrewLock under [Promised];
 }

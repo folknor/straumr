@@ -438,6 +438,10 @@ impl<D: Driver> Seat<D> {
 }
 /// What the connection does, for every driver. False if the place is another's: the connection has to close.
 impl<D: Driver> Seat<D> {
+    /// A stop or an eviction, including one whose notification is still on its way.
+    pub fn woken(&self) -> bool {
+        self.hall.lock().woken(self.id)
+    }
     pub fn begin_head(&self) -> bool {
         let now = self.hall.now();
         self.enter(|state| (!state.stopped()).then(|| state.places.head(now)))
@@ -534,10 +538,13 @@ impl<D: Driver> Term<D> {
         term.sink.emit(ListenerEvent::Listening { listeners });
         term
     }
-    /// The [`Door`](super::Door) is closed, or somebody has stopped the server already.
-    pub fn stop(&self) {
+    /// Close admission and start the drain together. Waiting for retired listener
+    /// paths comes afterwards, even when the last listener failed.
+    pub fn close<L, S>(&self, door: super::Door<L, S, D>) -> std::io::Result<()> {
+        let result = door.close();
         self.hall.shutdown();
         self.tell();
+        result
     }
     /// How it goes with the connections that are left after that, at `now`.
     pub fn drain(&self, now: Instant) -> Drain {

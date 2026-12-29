@@ -156,8 +156,9 @@ bytes after the reported end of the hello.
 
 With `tokio` or `futures-io`, `TlsStream::new_async` and
 `TlsStream::new_futures` run blocking verifiers off the executor. A handshake that is
-given up leaves such a check behind, which nothing can stop, so the process has a limit on
-them (`VerifierLimit`). The blocking
+given up leaves such a check behind, which nothing can stop, so the process has limits on
+them (`VerifierLimit`, `VerifierStats`). Waits for a signer with a descriptor take threads from the same
+supply, and fail with `Error::Worker` if there is none. The blocking
 driver and the asynchronous ones all cut off a peer that sends 1 MiB without
 application data. If a peer sends non-TLS bytes
 (such as plain HTTP), a session of either role fails at the first of them with

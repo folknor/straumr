@@ -202,8 +202,7 @@ impl Ephemerals {
     }
 }
 
-// Both a fresh offer and a handoff keep the recognized suites in wire
-// order. Membership then supplies the parameters for the chosen suite.
+// Keep the recognized TLS 1.2 suites in wire order for a fresh offer.
 fn suites_for_tls12(
     suites: impl IntoIterator<Item = CipherSuite>,
 ) -> Vec<crate::tls::SupportedCipherSuite> {

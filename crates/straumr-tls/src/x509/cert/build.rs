@@ -333,9 +333,10 @@ impl PreparedCertificate {
         self.finish(&signature)
     }
 
-    /// Every certificate that is issued is made here. Nobody gets to sign what this
-    /// crate and other strict readers refuse: the assembled `TBSCertificate` goes
-    /// through the rules of the reader ([`check_tbs_for_signing`]). A reader lets
+    /// Every certificate that is issued is made here. The assembled
+    /// `TBSCertificate` goes through the structural and extension checks
+    /// of the reader ([`check_tbs_for_signing`]), but for an alternative name that only this
+    /// crate cannot read. A reader lets
     /// some things pass that are not signed all the same: a zero or overlong serial
     /// (RFC 5280 §4.1.2.2), a name that is blank or has a character that it cannot
     /// hold, and what [`check_extensions`] finds in a `subjectAltName`.
@@ -396,6 +397,32 @@ impl PreparedCertificate {
 }
 
 impl Certificate {
+    /// A signed fixture for readers of extensions that issuance refuses.
+    #[cfg(test)]
+    pub(crate) fn fixture_with_extensions(
+        signer: &CertSigner,
+        issuer: &dyn ToName,
+        subject: &dyn ToName,
+        key: &AnyPublicKey,
+        validity: &Validity,
+        serial: u64,
+        extensions: &[Extension],
+    ) -> Self {
+        let algorithm = signer.algorithm_identifier();
+        let tbs = build_tbs_raw(
+            serial,
+            issuer.to_name().unwrap().to_der(),
+            subject.to_name().unwrap().to_der(),
+            validity,
+            &key.to_spki_der(),
+            &algorithm,
+            extensions,
+        )
+        .unwrap();
+        let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
+        Self::from_der(encode_sequence(&[tbs, algorithm, signature].concat())).unwrap()
+    }
+
     /// Issues a certificate for `subject_key`, signed by `issuer_key` under
     /// `issuer` (use the same key/name for a self-signed certificate). Uses
     /// SHA-256 with RSA PKCS#1 v1.5.
@@ -539,12 +566,9 @@ impl Certificate {
     /// the same with default extensions ([`issue_general`](Self::issue_general)
     /// makes them from `role` and `dns_names`) or a thin RSA-only convenience.
     ///
-    /// Nothing is signed, here as in the others and in [`prepare`](Self::prepare),
-    /// that [`parse_der`](Self::parse_der) refuses for anything but what an
-    /// extension holds. That is the error of the reader: [`Error::Malformed`] in most
-    /// cases, [`Error::LimitExceeded`] for too many extensions, or one of DER or of the
-    /// subject's key. Nor is a certificate that does not say who it is about as it
-    /// has to. Verifiers would refuse nearly all of these:
+    /// Here and in [`prepare`](Self::prepare), the assembled fields pass the
+    /// structural and extension checks of [`parse_der`](Self::parse_der) before
+    /// signing. Issuance refuses, among other things:
     ///
     /// - The validity ends before it begins.
     /// - There are more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows.
@@ -564,10 +588,12 @@ impl Certificate {
     ///   as a `dNSName`. Whether a mail address or a URI is well formed is not
     ///   looked at.
     /// - An extension is there twice.
+    /// - A key usage forbidden for the subject's ML-DSA key.
+    /// - A critical subject or authority key identifier.
     ///
-    /// The extensions are the caller's own affair otherwise, but beside an empty
-    /// subject `basicConstraints` and `keyUsage` have to be readable, since they
-    /// say whether it can be empty.
+    /// The caller chooses the certificate profile. In particular, a private
+    /// critical extension can be issued even if this crate cannot process it, and so can a
+    /// `directoryName` in the `subjectAltName` with an attribute that it does not support.
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_extensions(
         signer: &CertSigner,

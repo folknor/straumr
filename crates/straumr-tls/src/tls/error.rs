@@ -446,7 +446,7 @@ impl core::fmt::Display for ExporterFault {
     }
 }
 
-/// Errors produced by the TLS state machine.
+/// Errors produced by TLS and its drivers.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -487,6 +487,8 @@ pub enum Error {
     /// check the peer's certificate, which says nothing about it. The cause is
     /// the `source()`. Maps to `internal_error`.
     VerifierUnavailable(super::VerifierUnavailable),
+    /// A local failure of the asynchronous driver. Maps to `internal_error`.
+    Worker(straumr_diagnostics::TlsWorkerFailure),
     /// The peer signed the handshake under a scheme that is refused by this
     /// side's [`SignaturePolicy`](crate::signature_registry::SignaturePolicy).
     /// Nothing is said about its certificate. In TLS 1.2 an ECDSA scheme
@@ -597,6 +599,7 @@ impl core::fmt::Display for Error {
             Error::OfferRefused(refusal) => refusal.fmt(f),
             Error::UnsupportedVersion(fault) => fault.fmt(f),
             Error::Certificate(refusal) => refusal.fmt(f),
+            Error::Worker(failure) => failure.fmt(f),
             Error::VerifierUnavailable(cause) => cause.fmt(f),
             Error::DisallowedSignature { scheme, algorithm } => write!(
                 f,
@@ -654,6 +657,7 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate(refusal) => refusal.source(),
+            Self::Worker(failure) => Some(failure),
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
             Self::MlDsaSigning(cause) => Some(cause),
@@ -793,6 +797,7 @@ impl Error {
             Self::FinishedInvalid => TlsFailure::Finished,
             Self::Limit(limit) => TlsFailure::Limit(limit.diagnostic()),
             Self::Truncated => TlsFailure::Truncated,
+            Self::Worker(failure) => TlsFailure::Worker(*failure),
             Self::VerifierUnavailable(_) => TlsFailure::VerifierUnavailable,
             Self::NoVerificationTime => TlsFailure::NoTime,
             Self::Entropy(_) => TlsFailure::Entropy,
@@ -853,6 +858,7 @@ impl Error {
             | Self::OfferRefused(_)
             | Self::InappropriateState
             | Self::NoVerificationTime
+            | Self::Worker(_)
             | Self::VerifierUnavailable(_)
             | Self::MissingServerName
             | Self::Entropy(_)

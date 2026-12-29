@@ -273,7 +273,7 @@ fn a_handshake_that_waits_gives_no_turn_away() {
 }
 
 /// Ready once, and not to be polled after that.
-fn signer(result: io::Result<()>) -> impl Future<Output = io::Result<()>> {
+fn signer(result: Result<(), Error>) -> impl Future<Output = Result<(), Error>> {
     let mut result = Some(result);
     poll_fn(move |_| Poll::Ready(result.take().expect("it was ready")))
 }
@@ -331,28 +331,25 @@ fn an_alert_beside_a_signature_ends_the_handshake() {
 #[test]
 fn input_beside_a_signature_loses_neither() {
     for blocks in [false, true] {
-        for lost in [false, true] {
+        for result in [
+            Ok(()),
+            Err(Error::SignerFailed(SignerFailure::new(io::Error::from(
+                ErrorKind::TimedOut,
+            )))),
+            Err(Error::Worker(
+                straumr_diagnostics::TlsWorkerFailure::SignerWaits,
+            )),
+        ] {
             let (conn, pipe) = unsigned(Fault::Waits, false, blocks);
             let mut stream = parked(pipe, conn);
             stream.get_mut().go_on();
             stream.get_mut().piece = 100;
             let (heard, reads) = (stream.conn.wire_received(), stream.get_ref().reads);
-            let result = if lost {
-                Err(ErrorKind::TimedOut.into())
-            } else {
-                Ok(())
-            };
             let (turn, mut storage) = (Turn::default(), Vec::new());
-            let wait = stream.await_signer_async::<Lone>(signer(result), &turn, &mut storage);
+            let wait =
+                stream.await_signer_async::<Lone>(signer(result.clone()), &turn, &mut storage);
             let (stream, signed) = finish(wait, || ()).unwrap();
-            assert_eq!(
-                signed.map_err(|error| error.kind()),
-                if lost {
-                    Err(ErrorKind::TimedOut)
-                } else {
-                    Ok(())
-                }
-            );
+            assert_eq!(signed, result);
             assert_eq!(stream.conn.wire_received(), heard + 100);
             assert_eq!(stream.get_ref().reads, reads + 1);
         }

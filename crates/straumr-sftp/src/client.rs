@@ -461,9 +461,6 @@ impl<T: Transport> Client<T> {
         &mut self,
         poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Res<R> {
-        if !self.is_usable() {
-            return Err(self.ended().await);
-        }
         let operation = LocalOp::OpenSource;
         match self
             .guarded(LocalWait::BeforeSettlement, |_| false, poll)
@@ -806,8 +803,32 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut UploadCheckpoint,
     ) -> Res<u64> {
         self.settle().await?;
+        self.check_upload(path, options, checkpoint)?;
+        self.upload_ready(path, source, options, checkpoint).await
+    }
+
+    /// Everything that can refuse an upload before it begins. The checkpoint stays as it is.
+    fn check_upload(
+        &self,
+        path: &RemotePath,
+        options: &UploadOptions,
+        checkpoint: &UploadCheckpoint,
+    ) -> Result<()> {
+        checkpoint.check_binding(path, options.exclusive)?;
+        self.check_sync(options)
+    }
+
+    /// After [`Client::check_upload`] and [`Client::settle`]. The latter can bring the answer
+    /// to an open that was dropped, which decides whether the upload goes on in that file. So
+    /// the checkpoint is not bound before.
+    async fn upload_ready<S: Source>(
+        &mut self,
+        path: &RemotePath,
+        source: &mut S,
+        options: &UploadOptions,
+        checkpoint: &mut UploadCheckpoint,
+    ) -> Res<u64> {
         let start = checkpoint.bind(path, options.exclusive)?;
-        self.check_sync(options)?;
         let result = self
             .upload_inner(path, source, options, checkpoint, start)
             .await;
@@ -830,12 +851,13 @@ impl<T: Transport> Client<T> {
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Res<u64> {
-        if self.is_usable() {
-            checkpoint.check_binding(path, options.exclusive)?;
-            self.check_sync(options)?;
+        if !self.is_usable() {
+            return Err(self.ended().await);
         }
+        self.check_upload(path, options, checkpoint)?;
         let file = self.before_settling(open).await?;
-        self.upload(path, &mut source(file), options, checkpoint)
+        self.settle().await?;
+        self.upload_ready(path, &mut source(file), options, checkpoint)
             .await
     }
 

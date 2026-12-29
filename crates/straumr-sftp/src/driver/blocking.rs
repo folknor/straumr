@@ -499,6 +499,7 @@ struct Pipes {
     sleeper: Sleeper<Arc<Shared>>,
     shared: Arc<Shared>,
     process: Option<Process>,
+    messages: Option<Arc<KnownLock<ProcessFailure>>>,
     /// Tells the thread that has the caller's interrupt to call it.
     interrupt: Option<SyncSender<()>>,
     /// What `State::written` was when `step` last returned.
@@ -526,6 +527,7 @@ impl Pipes {
             ),
             shared,
             process: None,
+            messages: None,
             interrupt: None,
             written: 0,
             #[cfg(unix)]
@@ -951,10 +953,10 @@ impl Sftp {
     /// Snapshot the bounded tail of process stderr collected so far. It may
     /// contain server-controlled text. An external stderr file yields empty text.
     pub fn messages(&self) -> crate::ForeignText {
-        let Some(process) = &self.client.connection.transport.process else {
+        let Some(messages) = &self.client.connection.transport.messages else {
             return crate::ForeignText::default();
         };
-        let state = process.stderr.lock();
+        let state = messages.lock();
         state.failure().message
     }
 
@@ -1057,6 +1059,7 @@ impl Sftp {
         #[cfg(target_os = "linux")]
         let pid = child.id();
         // From here `pipes` owns the child: an error below stops it.
+        pipes.messages = Some(Arc::clone(&tail));
         let child = &mut pipes
             .process
             .insert(Process {

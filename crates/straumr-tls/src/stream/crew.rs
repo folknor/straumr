@@ -7,50 +7,166 @@
 //! and ends after a while without work.
 //!
 //! Work that begins cannot be stopped. A handshake that is given up leaves it behind, and a
-//! check that hangs keeps its thread and its session until it returns. So [`Checks`] counts
+//! check that hangs keeps its thread and its session until it returns. So the crew counts
 //! the checks, and refuses one more before it could be the next to hang.
 use super::reactorless::promise;
-use crate::locks::ChecksLock;
+use crate::locks::CrewLock;
 use crate::tls::limits::scheduling::{
-    ABANDONED_VERIFIER_THREADS, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS,
+    ABANDONED_VERIFIER_THREADS, CREW_IDLE, CREW_THREADS, GUARANTEED_THREADS, IDLE_THREAD,
+    WORKER_REFUSALS_QUIET,
 };
-use crate::tls::{Readiness, VerifierUnavailable};
+use crate::tls::{Error, Readiness, VerifierUnavailable};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-
+use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 use std::io;
-
 use std::time::Instant;
 use straumr_base::RankedGuard;
-use straumr_diagnostics::{Event, TlsVerifierLimit, report};
+use straumr_diagnostics::{Event, TlsVerifierLimit, TlsWorkerFailure, report};
 
 mod workers;
-use workers::{CREW, Hand};
+use workers::{Hand, Job};
 
-/// How many checks there may be in the process, whichever configurations they are for. A
-/// limit for each verifier would bound nothing for a caller that makes them as it goes.
-///
-/// A place is taken for whatever the engine is given to read, since nothing outside of it
-/// can tell which part leads to the verifier. It is held until the engine has returned, and
-/// what it left behind is gone or somebody's.
-struct Checks {
-    load: ChecksLock<Load>,
-    /// Waited for or not.
-    at_once: usize,
-    /// With this many that nobody waits for, no other gets a place. More can come of those
-    /// that have one, up to `at_once`.
+/// What a thread is given out for. Each purpose is sure of [`Crew::guaranteed`] threads, so a
+/// device that stalls cannot keep every peer from being verified, nor a verifier that hangs every
+/// signature from being noticed. The rest is for whoever comes first.
+#[derive(Clone, Copy)]
+enum Purpose {
+    Check,
+    SignerWait,
+}
+
+/// What there is of one [`Purpose`].
+struct Share {
+    /// Threads that work for it, through the wake of the task, or are reserved for it.
+    busy: usize,
+    refused: Refusals,
+}
+
+impl Share {
+    const fn new() -> Self {
+        Self {
+            busy: 0,
+            refused: Refusals::new(),
+        }
+    }
+}
+
+struct Crew {
+    load: CrewLock<Load>,
+    /// All that there may be, those without work included.
+    threads: usize,
+    /// So many of them are kept for each purpose.
+    guaranteed: usize,
+    /// With this many checks that nobody waits for, no other begins.
     abandoned: usize,
+    retain: usize,
+    patience: Duration,
 }
 
 struct Load {
+    checks: Share,
+    waits: Share,
+    /// Threads without work, newest last. Any of them can work for either purpose.
+    idle: Vec<Hand>,
+    /// All threads until they have ended.
+    live: usize,
+    // The check itself ends before its wake. Only checks still in progress
+    // can be abandoned, even when the executor polls again inside the wake.
     taken: usize,
-    /// Those of them that nobody waits for.
     abandoned: usize,
-    /// The refusals for each of the two.
-    refused_at_once: Refusals,
     refused_abandoned: Refusals,
+    start_failures: u64,
+}
+
+impl Load {
+    fn share(&mut self, purpose: Purpose) -> &mut Share {
+        match purpose {
+            Purpose::Check => &mut self.checks,
+            Purpose::SignerWait => &mut self.waits,
+        }
+    }
+}
+
+/// One of the threads that a purpose has, until the thread is idle again or gone.
+struct Busy {
+    crew: &'static Crew,
+    /// None once it was given back.
+    purpose: Option<Purpose>,
+}
+
+impl Busy {
+    fn new(crew: &'static Crew, purpose: Purpose, load: &mut Load) -> Self {
+        load.share(purpose).busy += 1;
+        Self {
+            crew,
+            purpose: Some(purpose),
+        }
+    }
+
+    /// Gives it back under a lock that is held already.
+    fn settle(mut self, load: &mut Load) {
+        if let Some(purpose) = self.purpose.take() {
+            load.share(purpose).busy -= 1;
+        }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if let Some(purpose) = self.purpose.take() {
+            self.crew.load().share(purpose).busy -= 1;
+        }
+    }
+}
+
+enum Refusal {
+    Check(VerifierLimit),
+    SignerWaits,
+    Start(io::Error),
+}
+
+impl Refusal {
+    /// Count under the admission lock, then release it before calling observers.
+    fn record(self, mut load: RankedGuard<'_, Load>, now: Instant) -> Error {
+        match self {
+            Self::Check(limit) => {
+                let refusals = match limit {
+                    VerifierLimit::Abandoned => &mut load.refused_abandoned,
+                    VerifierLimit::AtOnce => &mut load.checks.refused,
+                };
+                let tell = refusals.add(now);
+                drop(load);
+                if let Some((refused, since)) = tell {
+                    report!(Event::TlsVerifierLimitReached {
+                        limit: limit.into(),
+                        refused,
+                        since,
+                    });
+                }
+                Error::VerifierUnavailable(VerifierUnavailable::new(limit))
+            }
+            Self::SignerWaits => {
+                let tell = load.waits.refused.add(now);
+                drop(load);
+                if let Some((refused, since)) = tell {
+                    report!(Event::TlsSignerWaitLimitReached { refused, since });
+                }
+                Error::Worker(TlsWorkerFailure::SignerWaits)
+            }
+            Self::Start(error) => {
+                // NamedThread already reports ThreadStartFailed with the OS kind.
+                load.start_failures = load.start_failures.saturating_add(1);
+                drop(load);
+                Error::Worker(TlsWorkerFailure::Start {
+                    kind: error.kind(),
+                    code: error.raw_os_error(),
+                })
+            }
+        }
+    }
 }
 
 /// A warning says so much of the refusals for one limit: that they begin, and then once in a
@@ -78,7 +194,7 @@ impl Refusals {
         self.total = self.total.saturating_add(1);
         self.untold = self.untold.saturating_add(1);
         let since = self.told.map(|told| now.saturating_duration_since(told));
-        if since.is_some_and(|since| since < VERIFIER_REFUSALS_QUIET) {
+        if since.is_some_and(|since| since < WORKER_REFUSALS_QUIET) {
             return None;
         }
         self.told = Some(now);
@@ -86,98 +202,155 @@ impl Refusals {
     }
 }
 
-static CHECKS: Checks = Checks::new(VERIFIER_THREADS, ABANDONED_VERIFIER_THREADS);
+static CREW: Crew = Crew::new(CREW_THREADS, GUARANTEED_THREADS, ABANDONED_VERIFIER_THREADS);
 
-/// Process-wide verifier occupancy and cumulative saturating refusal counts.
-/// Abandoned checks are included in the number taken.
+/// Process-wide worker occupancy and cumulative saturating refusal counts.
+/// Abandoned checks are included in `taken`. A thread counts for the check or the signer wait that
+/// it works for until it is idle again or exits, including time spent waking a task.
+///
+/// Checks and signer waits share `thread_limit` threads. Each of the two is sure of `guaranteed`,
+/// and has more for as long as the other leaves them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifierStats {
+    /// Checks reserved or in progress, excluding completed checks inside wake.
     pub taken: usize,
     pub abandoned: usize,
+    /// Verifier threads unavailable for reuse, including starts and wakes.
+    pub busy: usize,
+    /// The threads that there may be, busy or idle.
+    pub thread_limit: usize,
+    /// The threads that checks and signer waits cannot take from each other.
+    pub guaranteed: usize,
+    /// The most that can be `busy`, which takes that no more than `guaranteed` threads wait
+    /// for signers.
     pub at_once_limit: usize,
     pub abandoned_limit: usize,
     pub refused_at_once: u64,
     pub refused_abandoned: u64,
+    /// Signer threads unavailable for reuse, including starts and wakes.
+    pub signer_busy: usize,
+    /// The most that can be `signer_busy`, as for `at_once_limit`.
+    pub signer_limit: usize,
+    pub refused_signer_waits: u64,
+    pub start_failures: u64,
 }
 
 impl VerifierStats {
     /// A consistent snapshot including refusals suppressed by rate limiting.
     pub fn current() -> Self {
-        CHECKS.stats()
+        CREW.stats()
     }
 }
 
-impl Checks {
+impl Crew {
     fn stats(&self) -> VerifierStats {
         let load = self.load();
         VerifierStats {
             taken: load.taken,
             abandoned: load.abandoned,
-            at_once_limit: self.at_once,
+            busy: load.checks.busy,
+            thread_limit: self.threads,
+            guaranteed: self.guaranteed,
+            at_once_limit: self.threads - self.guaranteed,
             abandoned_limit: self.abandoned,
-            refused_at_once: load.refused_at_once.total,
+            refused_at_once: load.checks.refused.total,
             refused_abandoned: load.refused_abandoned.total,
+            signer_busy: load.waits.busy,
+            signer_limit: self.threads - self.guaranteed,
+            refused_signer_waits: load.waits.refused.total,
+            start_failures: load.start_failures,
         }
     }
 
-    const fn new(at_once: usize, abandoned: usize) -> Self {
-        let load = Load {
-            taken: 0,
-            abandoned: 0,
-            refused_at_once: Refusals::new(),
-            refused_abandoned: Refusals::new(),
-        };
+    const fn new(threads: usize, guaranteed: usize, abandoned: usize) -> Self {
         Self {
-            load: ChecksLock::new(load),
-            at_once,
+            load: CrewLock::new(Load {
+                checks: Share::new(),
+                waits: Share::new(),
+                idle: Vec::new(),
+                live: 0,
+                taken: 0,
+                abandoned: 0,
+                refused_abandoned: Refusals::new(),
+                start_failures: 0,
+            }),
+            threads,
+            guaranteed,
             abandoned,
+            retain: CREW_IDLE,
+            patience: IDLE_THREAD,
         }
+    }
+
+    /// Whether one more thread for `purpose` leaves the other one what it is sure of.
+    fn admits(&self, load: &Load, purpose: Purpose) -> bool {
+        let (own, other) = match purpose {
+            Purpose::Check => (load.checks.busy, load.waits.busy),
+            Purpose::SignerWait => (load.waits.busy, load.checks.busy),
+        };
+        own + other.max(self.guaranteed) < self.threads
     }
 
     fn load(&self) -> RankedGuard<'_, Load> {
         self.load.lock()
     }
 
-    fn take(&'static self) -> Result<Place, VerifierLimit> {
-        // real-time: for how often a warning is repeated.
-        self.take_at(Instant::now())
+    fn reserve(&'static self, purpose: Purpose) -> Result<Reserved, Error> {
+        // real-time: rate limiting of warnings across all handshakes.
+        self.reserve_at(purpose, Instant::now())
     }
 
-    fn take_at(&'static self, now: Instant) -> Result<Place, VerifierLimit> {
+    fn reserve_at(&'static self, purpose: Purpose, now: Instant) -> Result<Reserved, Error> {
         let mut load = self.load();
-        // It says more than the other one: to wait a little will not help.
-        let (limit, refusals) = if load.abandoned >= self.abandoned {
-            let refusals = &mut load.refused_abandoned;
-            (VerifierLimit::Abandoned, refusals)
-        } else if load.taken >= self.at_once {
-            let refusals = &mut load.refused_at_once;
-            (VerifierLimit::AtOnce, refusals)
-        } else {
-            load.taken += 1;
-            return Ok(Place {
-                checks: self,
-                abandoned: false,
-            });
-        };
-        // Refusals::add saturates elapsed time if a later sample took the lock first.
-        let tell = refusals.add(now);
-        // Whoever hears of it can be a logger that has a handshake of its own.
-        drop(load);
-        if let Some((refused, since)) = tell {
-            report!(Event::TlsVerifierLimitReached {
-                limit: limit.into(),
-                refused,
-                since,
-            });
+        if matches!(purpose, Purpose::Check) && load.abandoned >= self.abandoned {
+            return Err(Refusal::Check(VerifierLimit::Abandoned).record(load, now));
         }
-        Err(limit)
+        let admitted = self.admits(&load, purpose);
+        let idle = if admitted { load.idle.pop() } else { None };
+        // A thread that is about to end counts still, so there are never more than the limit.
+        if !admitted || (idle.is_none() && load.live >= self.threads) {
+            let refusal = match purpose {
+                Purpose::Check => Refusal::Check(VerifierLimit::AtOnce),
+                Purpose::SignerWait => Refusal::SignerWaits,
+            };
+            return Err(refusal.record(load, now));
+        }
+        let busy = Busy::new(self, purpose, &mut load);
+        let hand = if let Some(hand) = idle {
+            hand
+        } else {
+            // Reserve before releasing the lock. Starting a thread may itself
+            // report an event. Only a successful start has a check to abandon.
+            load.live += 1;
+            drop(load);
+            let hand = match self.start() {
+                Ok(hand) => hand,
+                Err(error) => {
+                    drop(busy);
+                    return Err(Refusal::Start(error).record(self.load(), now));
+                }
+            };
+            load = self.load();
+            hand
+        };
+        let place = matches!(purpose, Purpose::Check).then(|| {
+            load.taken += 1;
+            Place {
+                crew: self,
+                abandoned: false,
+            }
+        });
+        Ok(Reserved {
+            place,
+            thread: Some((hand, busy)),
+        })
     }
 }
 
-/// One of the [`Checks`], for as long as this is there.
+/// A check that may still be abandoned.
 pub(super) struct Place {
-    checks: &'static Checks,
+    crew: &'static Crew,
     abandoned: bool,
 }
 
@@ -185,14 +358,14 @@ impl Place {
     /// Nobody waits for the check any more.
     pub(super) fn abandon(&mut self) {
         if !core::mem::replace(&mut self.abandoned, true) {
-            self.checks.load().abandoned += 1;
+            self.crew.load().abandoned += 1;
         }
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut load = self.checks.load();
+        let mut load = self.crew.load();
         load.taken -= 1;
         load.abandoned -= usize::from(self.abandoned);
     }
@@ -210,10 +383,11 @@ impl Drop for Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VerifierLimit {
-    /// 64 or more of these threads are at work for handshakes that were given up, as when a
-    /// verifier hangs. There is room again once they are fewer.
+    /// [`VerifierStats::abandoned_limit`] was reached.
     Abandoned,
-    /// 1024 are at work or about to be, for whomever.
+    /// No thread is left for a check. As many verify peers as [`VerifierStats::at_once_limit`]
+    /// allows, or fewer beside signer waits that have more than their guaranteed threads. Some may
+    /// still be waking tasks whose checks have already returned.
     AtOnce,
 }
 
@@ -232,7 +406,7 @@ impl fmt::Display for VerifierLimit {
             Self::Abandoned => {
                 "too many threads are still verifying peers for handshakes that were given up"
             }
-            Self::AtOnce => "too many threads are verifying peers",
+            Self::AtOnce => "no TLS worker thread is free to verify a peer",
         })
     }
 }
@@ -241,72 +415,75 @@ impl core::error::Error for VerifierLimit where Self: Send + Sync + 'static {}
 
 /// A thread for one piece of work.
 pub(super) struct Reserved {
-    hand: Hand,
     place: Option<Place>,
+    /// None once it has the work.
+    thread: Option<(Hand, Busy)>,
+}
+
+/// Without work for it the thread is idle again.
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.give(Box::new(|| ()));
+    }
 }
 
 impl Reserved {
     /// For the engine, which may ask a verifier that blocks. Whatever keeps it from being
     /// asked says nothing about the peer.
-    pub(super) fn for_a_check() -> Result<Self, VerifierUnavailable> {
-        Self::under(&CHECKS)
-    }
-
-    fn under(checks: &'static Checks) -> Result<Self, VerifierUnavailable> {
-        let place = checks.take().map_err(VerifierUnavailable::new)?;
-        let hand = CREW.reserve().map_err(VerifierUnavailable::new)?;
-        Ok(Self {
-            hand,
-            place: Some(place),
-        })
+    pub(super) fn for_a_check() -> Result<Self, Error> {
+        CREW.reserve(Purpose::Check)
     }
 
     /// Runs `work` there, and waits for it without blocking the executor. If it panics,
     /// that goes on here, as if it had run in place. Given up, it does not begin any
     /// more, or goes on for nobody.
     pub(super) async fn run<T: Send + 'static>(
-        self,
+        mut self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<T> {
-        let (promise, outcome) = promise(self.place);
+    ) -> Result<T, Error> {
+        let (promise, outcome) = promise(self.place.take());
         // The thread is anybody's. Only this job has its events where the handshake has them.
         let job = straumr_diagnostics::carry(move || promise.fulfil(work));
-        self.hand.give(Box::new(job));
+        self.give(Box::new(job));
         outcome.wait().await
+    }
+
+    fn give(&mut self, job: Job) {
+        if let Some((hand, busy)) = self.thread.take() {
+            hand.give(job, busy);
+        }
     }
 }
 
 /// Waits until `readiness` is ready, without blocking the executor, in slices of `slice`. A
 /// dropped or cancelled handshake frees the thread and its copy of the descriptor within one
-/// (scheduling aside). These waits share the process worker cap with verifiers.
-pub(super) async fn wait_ready(readiness: Readiness, slice: Duration) -> io::Result<()> {
+/// (scheduling aside). These waits share the threads of the process with the checks.
+pub(super) async fn wait_ready(readiness: Readiness, slice: Duration) -> Result<(), Error> {
     // real-time: after each slice it looks whether anybody still waits.
     in_slices(move || readiness.wait_timeout(slice)).await
 }
 
 /// Calls `wait` on a thread until it says that the wait is over, and no more once this future
 /// is gone.
-async fn in_slices(mut wait: impl FnMut() -> io::Result<bool> + Send + 'static) -> io::Result<()> {
-    let reserved = Reserved {
-        hand: CREW.reserve()?,
-        place: None,
-    };
+async fn in_slices(
+    mut wait: impl FnMut() -> io::Result<bool> + Send + 'static,
+) -> Result<(), Error> {
+    let reserved = CREW.reserve(Purpose::SignerWait)?;
     let alive = Arc::new(());
     let watch = Arc::downgrade(&alive);
     let result = reserved.run(move || {
         // The upgrade is a check only: nothing strong is held across the wait.
         while watch.upgrade().is_some() && !wait()? {}
-        Ok(())
+        Ok::<(), io::Error>(())
     });
     let result = result.await;
     drop(alive);
-    result?
+    result?.map_err(|error| Error::SignerFailed(crate::tls::SignerFailure::new(error)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::reactorless::tests::*;
-    use super::workers::Crew;
     use super::*;
     use alloc::sync::Weak;
     use alloc::vec::Vec;
@@ -323,40 +500,39 @@ mod tests {
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-    /// Limits of the test's own, which nothing else in this process takes from.
-    fn checks(at_once: usize, abandoned: usize) -> &'static Checks {
-        Box::leak(Box::new(Checks::new(at_once, abandoned)))
+    /// Limits of the test's own, which nothing else in this process takes from. One more thread is
+    /// kept for signer waits.
+    fn checks(at_once: usize, abandoned: usize) -> &'static Crew {
+        Box::leak(Box::new(Crew::new(at_once + 1, 1, abandoned)))
     }
 
-    fn counts(checks: &Checks) -> (usize, usize) {
+    fn counts(checks: &Crew) -> (usize, usize) {
         let load = checks.load();
         (load.taken, load.abandoned)
     }
 
-    fn limit(refused: Result<Reserved, VerifierUnavailable>) -> Option<VerifierLimit> {
-        source_of(&refused.err()?).downcast_ref().copied()
-    }
-
-    fn source_of(refused: &VerifierUnavailable) -> &(dyn std::error::Error + 'static) {
-        refused.source().unwrap()
+    fn limit(refused: Result<Reserved, Error>) -> Option<VerifierLimit> {
+        let error = refused.err()?;
+        assert!(matches!(error, Error::VerifierUnavailable(_)));
+        error.source()?.downcast_ref().copied()
     }
 
     fn run<T: Send + 'static>(
-        checks: &'static Checks,
+        checks: &'static Crew,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> impl Future<Output = T> {
-        let run = Reserved::under(checks).unwrap().run(work);
+        let run = checks.reserve(Purpose::Check).unwrap().run(work);
         async move { run.await.unwrap() }
     }
 
     /// Checks that have begun, wait to be let go, and are polled no more.
     struct Hanging {
-        checks: &'static Checks,
+        checks: &'static Crew,
         runs: Vec<Pin<Box<dyn Future<Output = ()>>>>,
         gates: Vec<mpsc::Sender<()>>,
     }
     impl Hanging {
-        fn new(checks: &'static Checks) -> Self {
+        fn new(checks: &'static Crew) -> Self {
             Self {
                 checks,
                 runs: Vec::new(),
@@ -392,7 +568,7 @@ mod tests {
             }
             assert_eq!(counts(checks), (3, 3));
             for _ in 0..5 {
-                let refused = limit(Reserved::under(checks));
+                let refused = limit(checks.reserve(Purpose::Check));
                 assert_eq!(refused, Some(VerifierLimit::Abandoned));
             }
             // One returns, and one more may begin.
@@ -401,7 +577,7 @@ mod tests {
             hanging.begin();
             assert_eq!(counts(checks), (3, 2));
             hanging.runs.clear();
-            let refused = limit(Reserved::under(checks));
+            let refused = limit(checks.reserve(Purpose::Check));
             assert_eq!(refused, Some(VerifierLimit::Abandoned));
             hanging.gates.clear();
             eventually("the end of all", || counts(checks) == (0, 0));
@@ -419,16 +595,17 @@ mod tests {
                 hanging.begin();
             }
             assert_eq!(counts(checks), (5, 0));
-            let refused = limit(Reserved::under(checks));
+            let refused = limit(checks.reserve(Purpose::Check));
             assert_eq!(refused, Some(VerifierLimit::AtOnce));
             hanging.runs.clear();
             assert_eq!(counts(checks), (5, 5));
-            let refused = limit(Reserved::under(checks));
+            let refused = limit(checks.reserve(Purpose::Check));
             assert_eq!(refused, Some(VerifierLimit::Abandoned));
             hanging.gates.truncate(2);
             eventually("room", || counts(checks) == (2, 2));
             hanging.gates.truncate(1);
             eventually("room under both", || counts(checks) == (1, 1));
+            eventually("a reusable worker", || checks.stats().busy < 5);
             assert_eq!(block_on(run(checks, || 7)), 7);
             hanging.gates.clear();
             eventually("the end of all", || counts(checks) == (0, 0));
@@ -464,13 +641,14 @@ mod tests {
             let checks = checks(3, 2);
             let begun = Instant::now();
             let ((), events) = observed(|| {
-                let mut places: Vec<_> = (0..3).map(|_| checks.take().unwrap()).collect();
-                let refused = || checks.take_at(begun).err().unwrap();
+                let reserve = |_| checks.reserve(Purpose::Check).unwrap();
+                let mut places: Vec<_> = (0..3).map(reserve).collect();
+                let refused = || limit(checks.reserve_at(Purpose::Check, begun)).unwrap();
                 for _ in 0..3 {
                     assert_eq!(refused(), VerifierLimit::AtOnce);
                 }
                 for place in &mut places[..2] {
-                    place.abandon();
+                    place.place.as_mut().unwrap().abandon();
                 }
                 for _ in 0..3 {
                     assert_eq!(refused(), VerifierLimit::Abandoned);
@@ -478,11 +656,13 @@ mod tests {
                 let snapshot = checks.stats();
                 assert_eq!((snapshot.taken, snapshot.abandoned), (3, 2));
                 places.clear();
-                places.extend((0..3).map(|_| checks.take().unwrap()));
+                eventually("workers released", || checks.stats().busy == 0);
+                places.extend((0..3).map(reserve));
                 assert_eq!(refused(), VerifierLimit::AtOnce);
-                let boundary = begun + VERIFIER_REFUSALS_QUIET;
+                let boundary = begun + WORKER_REFUSALS_QUIET;
                 for now in [boundary - Duration::from_nanos(1), begun, boundary] {
-                    assert_eq!(checks.take_at(now).err(), Some(VerifierLimit::AtOnce));
+                    let refused = limit(checks.reserve_at(Purpose::Check, now));
+                    assert_eq!(refused, Some(VerifierLimit::AtOnce));
                 }
             });
             let snapshot = checks.stats();
@@ -505,7 +685,7 @@ mod tests {
                     Event::TlsVerifierLimitReached {
                         limit: at_once,
                         refused: 6,
-                        since: Some(VERIFIER_REFUSALS_QUIET),
+                        since: Some(WORKER_REFUSALS_QUIET),
                     }
                 ]
             );
@@ -517,7 +697,7 @@ mod tests {
     fn a_check_within_a_check_is_refused_and_does_not_hang() {
         watched(patience(), || {
             let checks = checks(1, 1);
-            let inner = block_on(run(checks, move || limit(Reserved::under(checks))));
+            let inner = block_on(run(checks, move || limit(checks.reserve(Purpose::Check))));
             assert_eq!(inner, Some(VerifierLimit::AtOnce));
             assert_eq!(counts(checks), (0, 0));
         });
@@ -528,13 +708,15 @@ mod tests {
     fn work_that_nobody_waits_for_does_not_begin() {
         watched(patience(), || {
             let checks = checks(1, 1);
-            drop(Reserved::under(checks).unwrap());
+            drop(checks.reserve(Purpose::Check).unwrap());
             assert_eq!(counts(checks), (0, 0));
+            eventually("unused reservation released", || checks.stats().busy == 0);
             drop(run::<()>(checks, || panic!("nobody polled it")));
             assert_eq!(counts(checks), (0, 0));
 
-            let place = checks.take().unwrap();
-            let (promise, outcome) = promise(Some(place));
+            eventually("unpolled reservation released", || checks.stats().busy == 0);
+            let mut reserved = checks.reserve(Purpose::Check).unwrap();
+            let (promise, outcome) = promise(reserved.place.take());
             drop(outcome);
             assert_eq!(counts(checks), (1, 1));
             let (gone, ends) = mpsc::channel();
@@ -635,7 +817,7 @@ mod tests {
     #[test]
     fn an_executor_that_polls_inside_wake_gets_its_outcomes() {
         watched(patience(), || {
-            let checks = checks(1, 1);
+            let checks = checks(2, 1);
             let (go, gate) = mpsc::channel::<()>();
             let (done, seen) = mpsc::channel();
             let executor = Arc::new_cyclic(|executor: &Weak<Inline>| {
@@ -644,6 +826,8 @@ mod tests {
                     let here = || thread::current().id();
                     let first = run(checks, move || (gate.recv().unwrap(), here()).1).await;
                     let inside = here();
+                    let stats = checks.stats();
+                    assert_eq!((stats.taken, stats.busy), (0, 1));
                     let second = move || {
                         drop(executor.upgrade().unwrap().0.lock().unwrap());
                         here()
@@ -692,17 +876,14 @@ mod tests {
     fn a_job_tells_where_its_handshake_does() {
         use straumr_diagnostics::gather;
         watched(patience(), || {
-            let crew: &'static Crew = Box::leak(Box::new(Crew::new(patience())));
+            let crew = checks(1, 1);
             let run = |index| {
-                let reserved = Reserved {
-                    hand: crew.reserve().unwrap(),
-                    place: None,
-                };
+                let reserved = crew.reserve(Purpose::Check).unwrap();
                 let job = move || report!(Event::TlsBundledRootsSkipped { count: index });
                 let ((), events) = gather(|| block_on(reserved.run(job)).unwrap());
                 assert_eq!(events, [Event::TlsBundledRootsSkipped { count: index }]);
-                eventually("an idle thread", || crew.idle().len() == 1);
-                crew.idle()[0].thread
+                eventually("an idle thread", || crew.load().idle.len() == 1);
+                crew.load().idle[0].thread
             };
             assert_eq!(run(1), run(2));
         });
@@ -713,17 +894,13 @@ mod tests {
     #[test]
     fn panics_that_are_nobodys_leave_the_thread_and_the_place() {
         watched(patience(), || {
-            let crew: &'static Crew = Box::leak(Box::new(Crew::new(patience())));
-            let checks = checks(1, 1);
-            let on = |place| Reserved {
-                hand: crew.reserve().unwrap(),
-                place: Some(place),
-            };
+            let crew = checks(1, 1);
+            let on = || crew.reserve(Purpose::Check).unwrap();
             let thread = || {
-                eventually("an idle thread", || crew.idle().len() == 1);
-                crew.idle()[0].thread
+                eventually("an idle thread", || crew.load().idle.len() == 1);
+                crew.load().idle[0].thread
             };
-            assert_eq!(block_on(on(checks.take().unwrap()).run(|| 1)).unwrap(), 1);
+            assert_eq!(block_on(on().run(|| 1)).unwrap(), 1);
             let only = thread();
             let (called, calls) = mpsc::channel();
             let panics = Arc::new(Panics(called.clone())).into();
@@ -731,13 +908,13 @@ mod tests {
                 let (go, gate) = mpsc::channel::<()>();
                 let (begun, begins) = mpsc::channel();
                 let bomb = Bomb(called.clone());
-                let mut run = Box::pin(on(checks.take().unwrap()).run(move || {
+                let mut run = Box::pin(on().run(move || {
                     begun.send(()).unwrap();
                     gate.recv().unwrap();
                     std::panic::panic_any(bomb)
                 }));
                 let polled = run.as_mut().poll(&mut Context::from_waker(waker));
-                assert!(matches!(polled, Poll::<io::Result<()>>::Pending));
+                assert!(matches!(polled, Poll::<Result<(), Error>>::Pending));
                 begins.recv().unwrap();
                 if late {
                     drop(run);
@@ -751,21 +928,147 @@ mod tests {
                 }
                 calls.recv().unwrap();
                 assert_eq!(thread(), only);
-                eventually("the place", || counts(checks) == (0, 0));
+                eventually("the place", || counts(crew) == (0, 0));
             }
         });
     }
 
     #[test]
-    fn a_limit_has_the_numbers_it_says() {
-        let source = include_str!("crew.rs");
-        assert!(source.contains(&format!("/// {} or more of these", CHECKS.abandoned)));
-        assert!(source.contains(&format!("/// {} are at work", CHECKS.at_once)));
+    fn capacity_is_reserved_in_both_directions() {
+        let crew = checks(1, 1);
+        let ((), events) = observed(|| {
+            let wait = crew.reserve(Purpose::SignerWait).unwrap();
+            let check = crew.reserve(Purpose::Check).unwrap();
+            let now = Instant::now();
+            for _ in 0..2 {
+                assert_eq!(
+                    crew.reserve_at(Purpose::SignerWait, now).err(),
+                    Some(Error::Worker(TlsWorkerFailure::SignerWaits))
+                );
+                assert_eq!(
+                    limit(crew.reserve_at(Purpose::Check, now)),
+                    Some(VerifierLimit::AtOnce)
+                );
+            }
+            let stats = crew.stats();
+            assert_eq!((stats.busy, stats.signer_busy), (1, 1));
+            assert_eq!((stats.refused_at_once, stats.refused_signer_waits), (2, 2));
+            drop(wait);
+            eventually("wait released", || crew.stats().signer_busy == 0);
+            drop(crew.reserve(Purpose::SignerWait).unwrap());
+            drop(check);
+        });
+        assert_eq!(
+            events,
+            [
+                Event::TlsSignerWaitLimitReached {
+                    refused: 1,
+                    since: None,
+                },
+                Event::TlsVerifierLimitReached {
+                    limit: TlsVerifierLimit::AtOnce,
+                    refused: 1,
+                    since: None,
+                },
+            ]
+        );
+    }
+
+    /// Beyond the threads that are kept for the other purpose, either can have them all.
+    #[test]
+    fn the_rest_goes_to_whoever_comes_first() {
+        use Purpose::{Check, SignerWait};
+        watched(patience(), || {
+            for (first, second) in [(Check, SignerWait), (SignerWait, Check)] {
+                let crew: &'static Crew = Box::leak(Box::new(Crew::new(6, 2, 1)));
+                let take = |purpose| crew.reserve(purpose).ok();
+                let mut most: Vec<_> = (0..4).map(|_| take(first).unwrap()).collect();
+                assert!(take(first).is_none());
+                let mut kept: Vec<_> = (0..2).map(|_| take(second).unwrap()).collect();
+                assert!(take(second).is_none());
+                // One that is given back beyond the guarantee is for either.
+                drop(most.pop());
+                eventually("a free thread", || crew.load().idle.len() == 1);
+                kept.push(take(second).unwrap());
+                assert!(take(first).is_none());
+                assert_eq!(crew.load().live, 6);
+                let stats = crew.stats();
+                assert_eq!(stats.busy + stats.signer_busy, stats.thread_limit);
+            }
+        });
+    }
+
+    /// Its end is not to be seen from outside, and there may be no more of them meanwhile.
+    #[test]
+    fn a_thread_that_is_about_to_end_takes_up_its_place() {
+        let crew = checks(1, 1);
+        crew.load().live = 2;
+        assert_eq!(
+            limit(crew.reserve(Purpose::Check)),
+            Some(VerifierLimit::AtOnce)
+        );
+        crew.load().live = 1;
+        drop(crew.reserve(Purpose::Check).unwrap());
+    }
+
+    #[test]
+    fn a_wake_at_capacity_refuses_a_check_with_its_limit() {
+        watched(patience(), || {
+            let crew = checks(1, 1);
+            let (go, gate) = mpsc::channel();
+            let (done, seen) = mpsc::channel();
+            let task = async move {
+                run(crew, move || gate.recv().unwrap()).await;
+                let refused = limit(crew.reserve(Purpose::Check));
+                done.send((refused, crew.stats())).unwrap();
+            };
+            let executor = Arc::new(Inline(std::sync::Mutex::new(Some(Box::pin(task)))));
+            Arc::clone(&executor).wake();
+            go.send(()).unwrap();
+            let (refused, stats) = seen.recv().unwrap();
+            assert_eq!(refused, Some(VerifierLimit::AtOnce));
+            assert_eq!((stats.taken, stats.busy, stats.refused_at_once), (0, 1, 1));
+            eventually("worker reusable", || crew.stats().busy == 0);
+            drop(crew.reserve(Purpose::Check).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_start_failure_preserves_the_os_code_and_counts_once() {
+        let crew = checks(1, 1);
+        let error = io::Error::from_raw_os_error(11);
+        let kind = error.kind();
+        let failure = Refusal::Start(error).record(crew.load(), Instant::now());
+        assert_eq!(
+            failure,
+            Error::Worker(TlsWorkerFailure::Start {
+                kind,
+                code: Some(11),
+            })
+        );
+        assert_eq!(crew.stats().start_failures, 1);
+    }
+
+    #[test]
+    fn an_unavailable_verifier_and_its_limit_have_distinct_messages() {
         let unavailable = VerifierUnavailable::new(VerifierLimit::AtOnce);
         assert_ne!(
             unavailable.to_string(),
             unavailable.source().unwrap().to_string()
         );
+    }
+
+    #[test]
+    fn a_descriptor_error_still_belongs_to_the_signer() {
+        let kind = io::ErrorKind::TimedOut;
+        let failure = block_on(in_slices(move || Err(kind.into()))).unwrap_err();
+        assert!(matches!(failure, Error::SignerFailed(_)));
+        let source = failure
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert_eq!(source.kind(), kind);
     }
 
     #[cfg(unix)]

@@ -32,8 +32,8 @@ impl Initial {
         GcmCounter(self.0).advance(1)
     }
 }
-#[derive(Clone, Copy)]
-struct Mask(u128);
+struct Mask(crate::Zeroizing<u128>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LengthBlock(u128);
 
@@ -147,14 +147,14 @@ impl Gcm {
     /// Finish the ciphertext field after zero or more fused blocks.
     fn finish_tag(
         &self,
-        mask: Mask,
+        mask: &Mask,
         x: Accumulator,
         tail: &[u8],
         lengths: LengthBlock,
     ) -> [u8; 16] {
         let x = self.ghash.padded_field(x, tail);
         let digest = self.ghash.mul_h(x.0 ^ lengths.0);
-        (mask.0 ^ digest).to_be_bytes()
+        (*mask.0 ^ digest).to_be_bytes()
     }
 
     /// XORs the GCTR keystream (counter increments only its low 32 bits) into
@@ -186,7 +186,7 @@ impl Gcm {
     /// Computes the authentication tag `E_K(J0) ⊕ GHASH(aad, ct)`.
     fn tag(&self, j0: Initial, lengths: LengthBlock, aad: &[u8], ct: &[u8]) -> [u8; 16] {
         self.finish_tag(
-            self.tag_mask(j0),
+            &self.tag_mask(j0),
             self.ghash.padded_field(Accumulator::default(), aad),
             ct,
             lengths,
@@ -258,9 +258,9 @@ impl Gcm {
     fn tag_mask(&self, j0: Initial) -> Mask {
         let mut ej0 = j0.0.to_be_bytes();
         self.cipher.encrypt_block(&mut ej0);
-        let mask = u128::from_be_bytes(ej0);
+        let mask = Mask(crate::Zeroizing::new(u128::from_be_bytes(ej0)));
         crate::zeroize::Zeroize::zeroize(&mut ej0);
-        Mask(mask)
+        mask
     }
 
     /// Fused seal: the stitched bulk, then the tail (aarch64: < 8 blocks;
@@ -277,7 +277,7 @@ impl Gcm {
         let ctr0 = j0.payload();
         let (x, Progress { tail, next, .. }) = self.fused_bulk(ctr0, aad, buffer, Seal)?;
         self.gctr(next, tail);
-        Some(self.finish_tag(self.tag_mask(j0), x, tail, lengths))
+        Some(self.finish_tag(&self.tag_mask(j0), x, tail, lengths))
     }
 
     /// Fused open. The stitched bulk decrypts while it hashes, so the bulk
@@ -308,7 +308,7 @@ impl Gcm {
                 next,
             },
         ) = self.fused_bulk(ctr0, aad, buffer, Open(restore))?;
-        let expected = self.finish_tag(mask, x, tail, lengths);
+        let expected = self.finish_tag(&mask, x, tail, lengths);
         if let Err(mismatch) = rollback.verify(tag, &expected) {
             return Some(Err(mismatch.into()));
         }

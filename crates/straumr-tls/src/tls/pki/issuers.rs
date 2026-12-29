@@ -510,17 +510,60 @@ mod tests {
         for serial in 100..162 {
             crls.add_der(weak.crl(Some(serial))).unwrap();
         }
-        let strict = policy(IssuerPolicy::refuse_p256(), &[weak.root()]).with_crls(crls);
+        // One leaf signature and 62 CRLs leave room for just the first
+        // response. With a good first response the limit itself must show.
         let now = Time::fixture();
-        let said = Verifier::of(
-            &strict.trust(),
-            &now,
-            ChainPurpose::Server,
-            super::super::Judgement::begin(),
-        )
-        .presented(&crate::tls::pki::Presentation::new(&sent, &staples).unwrap())
-        .map(|_| ());
-        assert_eq!(said, Err(stapled(Reason::Revoked, 0, 0)));
+        let judge_staples = |issuers, responses: &[Option<Vec<u8>>]| {
+            let rules = policy(issuers, &[weak.root()]).with_crls(crls.clone());
+            Verifier::of(
+                &rules.trust(),
+                &now,
+                ChainPurpose::Server,
+                super::super::Judgement::begin(),
+            )
+            .presented(&crate::tls::pki::Presentation::new(&sent, responses).unwrap())
+            .map(|_| ())
+        };
+        for issuers in [IssuerPolicy::accept_p256(), IssuerPolicy::refuse_p256()] {
+            assert_eq!(
+                judge_staples(issuers, &staples),
+                Err(stapled(Reason::Revoked, 0, 0))
+            );
+        }
+        let good = OcspResponseBuilder::good(&of(&sent[0]), &of(&weak.root()), now, None)
+            .unwrap()
+            .sign(&CertSigner::Ecdsa(&weak.key))
+            .unwrap();
+        let control = [Some(good.to_der().to_vec()), staples[1].clone()];
+        assert_eq!(
+            judge_staples(IssuerPolicy::accept_p256(), &control),
+            Err(refused(Reason::Limit(PathLimit::Signatures)))
+        );
+
+        #[cfg(feature = "system-trust")]
+        {
+            // The platform chose a path to a supplied root. There are no
+            // CRLs here, so spend the allowance on separate chain entries.
+            use crate::tls::pki::{Judgement, Presentation};
+            let path = [sent[0].clone(), weak.root()];
+            let rules = policy(IssuerPolicy::accept_p256(), &path[1..]);
+            let trust = rules.trust();
+            let anchor = trust
+                .roots
+                .anchors_with_subject(&weak.name.to_der())
+                .next()
+                .unwrap();
+            let chain = vec![sent[0].clone(); 64];
+            let mut responses = vec![control[0].clone(); 64];
+            responses[62] = staples[0].clone();
+            let shown = Presentation::new(&chain, &responses).unwrap();
+            let chosen = shown.supplied(&path, anchor).unwrap().unwrap();
+            let verifier = Verifier::of(&trust, &now, ChainPurpose::Server, Judgement::begin());
+            assert_eq!(
+                verifier.verify_chosen(chosen),
+                Err(Fault::stapled(Reason::Revoked, 0, 62))
+            );
+        }
     }
 
     /// Naming a private authority must not cost what holds without it.

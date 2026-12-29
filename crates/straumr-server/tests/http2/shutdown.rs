@@ -622,3 +622,54 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
         drop(client);
     });
 }
+
+/// A reset on the first quiet stream proves the server has seen EOF before
+/// either of the other handlers is released.
+#[test]
+fn a_half_close_under_end_reply_leaves_each_handler_its_answer() {
+    for kind in [Kind::Threads, Kind::Tokio] {
+        let (release, gate) = tokio::sync::watch::channel(false);
+        let mut app = App::default();
+        for path in ["/early", "/late", "/answer"] {
+            let gate = gate.clone();
+            app.route(Method::GET, path, BodyLimit(0), move |_| {
+                let mut gate = gate.clone();
+                async move {
+                    if path != "/early" {
+                        gate.wait_for(|open| *open).await.unwrap();
+                    }
+                    if path == "/answer" {
+                        return Reply::from(Response::text(FinalStatus::OK, "done"));
+                    }
+                    let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
+                    Reply::chunks(ok(), None, quiet)
+                }
+            });
+        }
+        let server = start_with((kind, false), app, |setup| {
+            setup.config.on_disconnect = OnDisconnect::EndReply;
+            setup.config.silence = Duration::MAX;
+        });
+        let socket = Peer::loopback(server.addr);
+        let peer = Box::new(socket.try_clone().unwrap());
+        let mut client = Client::new(peer, conn::Config::default());
+        let early = client.get("/early");
+        let late = client.get("/late");
+        let answer = client.get("/answer");
+        client.until(|client| client.on(early).status == 200);
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let reset = Some(ResetCause::Peer(ErrorCode::CANCEL));
+        assert_eq!(client.wait(early).reset, reset);
+        release.send_replace(true);
+        assert_eq!(client.wait(answer).body, b"done");
+        assert!(client.on(answer).ended);
+        assert_eq!(client.wait(late).reset, reset);
+        client.over();
+        server.emptied();
+        let failed = (
+            Phase::Response,
+            FailureCause::Cancelled(Cancelled::InputEnded),
+        );
+        assert_eq!(failures(&server.finish()), [failed, failed]);
+    }
+}

@@ -116,8 +116,7 @@ fn an_authority_has_a_subject() {
         assert_eq!(issue(&cn("named"), &extensions), Ok(()));
         assert_eq!(read(&cn("named"), &extensions), Ok(()));
     }
-    // Nobody can tell what this one may do. It is the caller's affair as long
-    // as the answer does not matter.
+    // The same decoder judges a named subject and an empty one.
     for oid in [oid::BASIC_CONSTRAINTS, oid::KEY_USAGE] {
         let unreadable = Extension {
             oid: oid.into(),
@@ -125,8 +124,11 @@ fn an_authority_has_a_subject() {
             value: straumr_crypto::der::encode_null(),
         };
         let extensions = [unreadable, san.clone()];
-        assert!(issue(&empty, &extensions).is_err());
-        assert_eq!(issue(&cn("named"), &extensions), Ok(()));
+        for subject in [&empty, &cn("named")] {
+            let expected = read(subject, &extensions);
+            assert!(expected.is_err());
+            assert_eq!(issue(subject, &extensions), expected);
+        }
     }
 
     let hosts = ["host.example"];
@@ -675,9 +677,23 @@ fn an_unreadable_extension_hides_nothing() {
                 ..sound.clone()
             },
         ] {
-            let issued = issue(&order).unwrap();
-            assert_eq!(issued.check_well_formed(), Ok(()));
-            assert_eq!(Certificate::parse_der(issued.to_der()).is_ok(), readable);
+            let issued = issue(&order);
+            assert_eq!(issued.is_ok(), readable);
+            let cert = issued.unwrap_or_else(|error| {
+                let fixture = Certificate::fixture_with_extensions(
+                    &signer,
+                    &order.issuer,
+                    &subject,
+                    &order.public,
+                    &order.validity,
+                    order.serial,
+                    &order.extensions,
+                );
+                assert_eq!(Certificate::parse_der(fixture.to_der()).unwrap_err(), error);
+                fixture
+            });
+            assert_eq!(cert.check_well_formed(), Ok(()));
+            assert_eq!(Certificate::parse_der(cert.to_der()).is_ok(), readable);
         }
 
         let twice = [&sound.extensions[..], &sound.extensions].concat();
@@ -744,6 +760,9 @@ fn an_unreadable_extension_hides_nothing() {
             assert_eq!(issue(&order).err(), Some(expected));
         }
 
+        if !readable {
+            continue;
+        }
         // One that never got a signature is none.
         let prepared = Certificate::prepare(
             SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
@@ -1075,6 +1094,69 @@ fn a_san_in_place_of_the_subject_is_critical() {
         .err(),
         Some(Error::Malformed(Fault::EmptySubject))
     );
+}
+
+#[test]
+fn extension_rules_apply_before_local_and_external_signing() {
+    use crate::x509::fault::ExtensionsRule;
+    let key = crate::test_util::p384_key(b"extensions");
+    let signer = CertSigner::Ecdsa(&key);
+    let public = signer.public_key();
+    let name = DistinguishedName::common_name("named");
+    let dates = validity();
+    let refuse = |ext: Extension, expected| {
+        let extensions = &[ext];
+        let issued = Certificate::issue_with_extensions(
+            &signer, &name, &name, &public, &dates, 1, extensions,
+        );
+        let prepared = Certificate::prepare(
+            signer.algorithm(),
+            &name,
+            &name,
+            &public,
+            &dates,
+            1,
+            extensions,
+        );
+        assert_eq!(issued.unwrap_err(), expected);
+        assert_eq!(prepared.err(), Some(expected));
+    };
+    for (id, fault) in [
+        (oid::EXT_KEY_USAGE, Fault::EmptyExtendedKeyUsage),
+        (oid::CERTIFICATE_POLICIES, Fault::EmptyPolicies),
+        (oid::NAME_CONSTRAINTS, Fault::EmptyNameConstraints),
+        (oid::POLICY_MAPPINGS, Fault::EmptyPolicyMappings),
+        (oid::POLICY_CONSTRAINTS, Fault::EmptyPolicyConstraints),
+    ] {
+        for critical in [false, true] {
+            refuse(
+                Extension {
+                    oid: id.into(),
+                    critical,
+                    value: encode_sequence(&[]),
+                },
+                Error::Malformed(fault),
+            );
+        }
+    }
+    for mut ext in [
+        extension::subject_key_identifier_raw(&[1]),
+        extension::authority_key_identifier(&[1]),
+    ] {
+        Certificate::self_signed_with_extensions(
+            &signer,
+            &name,
+            &dates,
+            1,
+            core::slice::from_ref(&ext),
+        )
+        .unwrap();
+        ext.critical = true;
+        refuse(
+            ext,
+            ExtensionsField::Certificate.breaks(ExtensionsRule::Critical),
+        );
+    }
 }
 
 mod views;

@@ -358,6 +358,8 @@ fn sign_client_certificate_verify(
         SigningMode::External => return Err(Error::InappropriateState),
         SigningMode::Deterministic => None,
         SigningMode::Seeded(seed) => {
+            // Personalize the client signing DRBG (HMAC-SHA256) with the
+            // purpose followed by the wire version and signature scheme.
             let mut context = b"TLS client CertificateVerify".to_vec();
             context.extend_from_slice(&version.as_u16().to_be_bytes());
             context.extend_from_slice(&scheme.codepoint().to_be_bytes());

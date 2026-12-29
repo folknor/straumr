@@ -123,7 +123,7 @@ fn memory_sources_ignore_silence_on_both_protocols() {
     assert!(wire.ends_with(b"\r\n\r\nx"));
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     client.send_request(&parts(Method::GET), true).unwrap();
-    let wire = block_on(app.exchange(client.output(), cfg)).unwrap();
+    let wire = block_on(app.exchange(&said(&mut client), cfg)).unwrap();
     assert_eq!(client.feed(&wire), wire.len());
     let mut body = Vec::new();
     while let Some(event) = client.poll().unwrap() {
@@ -439,6 +439,9 @@ impl Wire for Script {
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())
     }
+    fn woken(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst) || self.evicted.load(Ordering::SeqCst)
+    }
     fn head(&mut self, head: bool) -> bool {
         self.told.push(if head { "head" } else { "busy" });
         self.kept
@@ -643,8 +646,10 @@ fn answer(conn: &mut Conn<'_>, link: &mut impl Link, input: &[u8]) {
     conn.write(link, &mut cx).unwrap();
 }
 
-/// Everything that has been said, as the client reads it: the statuses and resets.
+/// Everything that has been said, as the client reads it: the statuses and resets. What
+/// it answers can only be to what the client has sent by then.
 fn read(client: &mut ClientConn, mut wire: &[u8]) -> Vec<(u32, Result<u16, ErrorCode>)> {
+    client.consume_output(usize::MAX);
     let mut seen = Vec::new();
     while !wire.is_empty() {
         wire = &wire[client.feed(wire)..];

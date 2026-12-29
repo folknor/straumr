@@ -796,6 +796,12 @@ events! {
         /// The time since that event, if there was one.
         since: Option<std::time::Duration>,
     },
+    /// A handshake found no thread to wait for its signer. Told as often as
+    /// [`TlsVerifierLimitReached`](Self::TlsVerifierLimitReached), and with the same numbers.
+    TlsSignerWaitLimitReached {
+        refused: u64,
+        since: Option<std::time::Duration>,
+    },
     /// An optional keepalive Ping could not be allocated. The connection stays open.
     WsPingAllocationFailed { connection: ConnectionId, },
     /// The original failure or refusal still determines the caller's result.

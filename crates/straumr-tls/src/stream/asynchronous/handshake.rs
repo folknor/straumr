@@ -1,5 +1,7 @@
 //! Handshake polling and verifier jobs.
 use super::*;
+use straumr_diagnostics::TlsWorkerFailure;
+
 /// The share of a turn that one poll of a handshake may take: how many steps it has begun or gone
 /// on with. Every poll has all of it, whatever the one before was waiting for.
 ///
@@ -37,12 +39,12 @@ impl Turn {
 
 /// Waits as a signer has it: a pause if it gives nothing to wait on, or for its
 /// descriptor, which takes a thread for as long.
-async fn wait_for_signer(schedule: Schedule, clock: &dyn Clock) -> io::Result<()> {
+async fn wait_for_signer(schedule: Schedule, clock: &dyn Clock) -> Result<(), Error> {
     match schedule {
         Schedule::RetryAt(next) => {
             let end = straumr_time::Deadline::at(next);
             let mut arm = straumr_time::Arm::new(clock, end, straumr_time::now(clock))
-                .ok_or_else(|| io::Error::other("missing signer deadline"))?;
+                .ok_or(Error::Worker(TlsWorkerFailure::MissingDeadline))?;
             poll_fn(|cx| arm.poll(cx)).await;
             arm.retire();
             Ok(())
@@ -120,7 +122,7 @@ impl<S> TlsStream<S> {
                         .await_signer_async::<W>(wait, turn, &mut shaking.storage)
                         .await?;
                     if let Err(error) = signed {
-                        let error = stream.signer_lost(error);
+                        stream.conn.abort_with_alert(error.alert());
                         return Err(at_once::<W, _>(|port| {
                             stream.unsigned(port, StreamStop::send(error))
                         })
@@ -141,10 +143,10 @@ impl<S> TlsStream<S> {
     /// before would keep its thread for the rest of a slice beside a new one.
     pub(in crate::stream) async fn await_signer_async<W: Wire<S>>(
         mut self,
-        wait: impl Future<Output = io::Result<()>>,
+        wait: impl Future<Output = Result<(), Error>>,
         turn: &Turn,
         storage: &mut Vec<u8>,
-    ) -> io::Result<(Self, io::Result<()>)> {
+    ) -> io::Result<(Self, Result<(), Error>)> {
         let mut wait = core::pin::pin!(wait);
         let mut signed = None;
         loop {
@@ -225,15 +227,15 @@ impl<S> TlsStream<S> {
                                 result,
                             }
                         })
-                        .await?;
+                        .await
+                        .map_err(Error::into_io)?;
                     self.conn = done.conn;
                     *storage = done.storage;
                     result = done.result;
                 }
-                Err(unavailable) => {
-                    self.conn
-                        .abort_with_alert(crate::tls::AlertDescription::InternalError);
-                    result = Err(StreamStop::send(Error::VerifierUnavailable(unavailable)));
+                Err(error) => {
+                    self.conn.abort_with_alert(error.alert());
+                    result = Err(StreamStop::send(error));
                 }
             }
         } else {

@@ -596,7 +596,7 @@ macro_rules! mlkem_set {
     ($name:ident, $key:ident) => {
         fn $name(op: &str, count: u64, report: &mut Report, markers: &Markers) -> Outcome {
             let mut phases = Phases::start(markers);
-            let (dk, ek) = $key::from_seeds(straumr_crypto::mlkem::KeySeeds::import(
+            let (dk, ek) = $key::from_seeds(&straumr_crypto::mlkem::KeySeeds::import(
                 straumr_crypto::mlkem::SeedMaterial {
                     d: &[1; 32],
                     z: &[2; 32],
@@ -618,7 +618,7 @@ macro_rules! mlkem_set {
             match op {
                 "keygen" => {
                     for i in 0..count {
-                        let (dk, ek) = $key::from_seeds(straumr_crypto::mlkem::KeySeeds::import(
+                        let (dk, ek) = $key::from_seeds(&straumr_crypto::mlkem::KeySeeds::import(
                             straumr_crypto::mlkem::SeedMaterial {
                                 d: &seed(1, i),
                                 z: &[2; 32],

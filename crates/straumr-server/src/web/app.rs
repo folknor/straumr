@@ -3,6 +3,7 @@ use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
 /// Preserve repeated lines and the spelling of existing list members.
+#[cfg(feature = "compression")]
 pub(super) fn vary(response: Response, name: &'static str) -> Response {
     if response
         .header_list("vary")
@@ -26,9 +27,6 @@ fn nested_cors_respects_existing_variation() {
         let fields: Vec<_> = reply.response.header_list("vary").collect();
         let mut expected = vec![b"Accept-Encoding".as_slice()];
         expected.extend(existing.split(", ").map(str::as_bytes));
-        if existing == "Accept" {
-            expected.push(b"Origin");
-        }
         assert_eq!(fields, expected);
     }
 }
@@ -383,6 +381,7 @@ impl App {
             let matched = refusal.map_or_else(|| self.dispatch(&req), Err);
             #[cfg(feature = "compression")]
             let reporter = compression.as_ref().map(|_| req.whose());
+            let method = head.method();
             let next = Next::new(
                 self.routes.layers.clone(),
                 matched,
@@ -399,7 +398,8 @@ impl App {
                 },
                 &mut req,
             );
-            let reply = next.run(req).await;
+            let mut reply = next.run(req).await;
+            reply.require_producer(&method);
             // Everything below, and the driver after it, goes by the upload as it is
             // now, whoever still holds the body.
             let failure = upload.answer();
@@ -421,7 +421,7 @@ impl App {
     }
     pub(super) fn decorate(&self, mut reply: Reply) -> Reply {
         if self.cors {
-            reply.response = vary(cors::permissive_origin(reply.response), "Origin");
+            reply.response = cors::permissive_origin(reply.response);
         }
         reply
     }
@@ -436,5 +436,33 @@ impl App {
             params: Params::from_captures(matched.params),
             route: matched.value.clone(),
         })
+    }
+}
+
+#[test]
+fn declared_length_alone_answers_only_head() {
+    use crate::{FinalStatus, Method};
+    use futures_lite::future::block_on;
+
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK).content_length(37)
+    });
+    for (method, status) in [(Method::HEAD, 200), (Method::GET, 500)] {
+        let request = Request::build(method, "/")
+            .header("host", "localhost")
+            .body("")
+            .unwrap();
+        let reply = block_on(app.call(request));
+        assert_eq!(reply.response().status(), status);
+        if status == 200 {
+            assert_eq!(
+                reply.response().outgoing_body(),
+                crate::OutgoingBody::Length(37)
+            );
+            assert!(reply.error().is_none());
+        } else {
+            assert!(reply.error().is_some());
+        }
     }
 }

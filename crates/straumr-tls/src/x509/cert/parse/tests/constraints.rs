@@ -105,13 +105,44 @@ fn an_ip_subtree_has_a_mask_as_wide_as_the_address() {
     );
 }
 
+#[test]
+fn an_excluded_mapped_network_prevents_anchor_admission() {
+    use crate::tls::{RootCertStore, StoreError};
+    use straumr_crypto::der::encode_tlv;
+
+    let address = core::net::Ipv4Addr::new(10, 0, 0, 0)
+        .to_ipv6_mapped()
+        .octets();
+    let network = [&address[..], &[0xff; 13], &[0; 3]].concat();
+    let subtree = subtree_of(&encode_tlv(0x87, &network), &[]);
+    let excluded = Extension {
+        oid: oid::NAME_CONSTRAINTS.into(),
+        critical: false,
+        value: encode_sequence(&encode_tlv(0xa1, &subtree)),
+    };
+    let ca = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
+    let cert = forge_cert_with_version_and_exts(2, &[ca, excluded]);
+    let error = ConstraintList::Excluded.breaks(ConstraintRule::MappedAddress);
+    assert_eq!(cert.name_constraints(), Err(error));
+    assert_eq!(Certificate::parse_der(cert.to_der()), Err(error));
+    let mut roots = RootCertStore::new();
+    assert_eq!(
+        roots.add_der(cert.to_der()),
+        Err(StoreError::Certificate(error))
+    );
+    assert!(roots.is_empty());
+}
+
 /// What is wrong with a subtree is told of the list that it is in.
 #[test]
 fn a_broken_subtree_says_in_which_list_it_is() {
     use straumr_crypto::der::encode_tlv;
     let good = subtree_of(&encode_tlv(0x82, b"a.example"), &[]);
-    let mapped = core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
-    let mapped = [&mapped[..], &[0xff; 16]].concat();
+    let mapped = core::net::Ipv4Addr::new(10, 0, 0, 0)
+        .to_ipv6_mapped()
+        .octets();
+    let host = [&mapped[..], &[0xff; 16]].concat();
+    let network = [&mapped[..], &[0xff; 13], &[0; 3]].concat();
     for (number, list, field) in [
         (0, ConstraintList::Permitted, NameField::PermittedSubtree),
         (1, ConstraintList::Excluded, NameField::ExcludedSubtree),
@@ -143,6 +174,12 @@ fn a_broken_subtree_says_in_which_list_it_is() {
                 &[],
                 ConstraintRule::Mask,
             ),
+            (encode_tlv(0x87, &host), &[], ConstraintRule::MappedAddress),
+            (
+                encode_tlv(0x87, &network),
+                &[],
+                ConstraintRule::MappedAddress,
+            ),
             // A minimum, spelled out, and a maximum.
             (
                 encode_tlv(0x82, b"a"),
@@ -165,8 +202,6 @@ fn a_broken_subtree_says_in_which_list_it_is() {
             read(&subtree_of(&encode_tlv(0xa4, &name), &[])),
             Some(field.breaks(NameRule::Control))
         );
-        // A reader takes it, and nobody here writes it.
-        assert_eq!(read(&subtree_of(&encode_tlv(0x87, &mapped), &[])), None);
     }
     assert_eq!(
         IpSubtree::new([10, 0, 0, 0].into(), 33),

@@ -33,6 +33,13 @@ fn close_notify_sets_received_flag() {
     assert!(client.received_close_notify());
     assert!(!server.received_close_notify());
 
+    // The server can still read until the client closes its own direction.
+    assert!(!client.records().reply_required());
+    client.send_application_data(b"last words").unwrap();
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    assert_eq!(server.take_received_plaintext(), b"last words");
+
     // Client responds in kind.
     client.send_close_notify().unwrap();
     let c = client.write_tls();
@@ -71,6 +78,11 @@ fn close_notify_sets_received_flag_12() {
     client.process_new_packets().unwrap();
     assert!(client.received_close_notify());
     assert!(!server.received_close_notify());
+    assert!(client.records().reply_required());
+    assert!(matches!(
+        client.send_application_data(b"too late"),
+        Err(Error::InappropriateState)
+    ));
 
     client.send_close_notify().unwrap();
     let c = client.write_tls();

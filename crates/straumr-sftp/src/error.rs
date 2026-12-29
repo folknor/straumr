@@ -781,6 +781,8 @@ pub enum PathFault {
     MissingFileName,
     /// The name is `.` or `..` or contains a slash.
     InvalidComponent,
+    /// The server returned more than two dot entries in a directory.
+    ExcessDotEntries,
 }
 
 impl fmt::Display for PathFault {
@@ -788,6 +790,7 @@ impl fmt::Display for PathFault {
         f.write_str(match self {
             Self::Empty => "it is empty",
             Self::Nul => "it holds a NUL byte",
+            Self::ExcessDotEntries => "the server returned more than two dot entries",
             Self::InvalidComponent => "the name is . or .. or contains a slash",
             Self::MissingFileName => "it does not name a file",
         })
@@ -1329,6 +1332,12 @@ impl fmt::Display for Error {
             }
             Error::Closed(failure) => write!(f, "the SFTP connection closed: {failure}"),
             Error::Disconnected => f.write_str("the SFTP session has already ended"),
+            Error::UnsafeName(path, _, PathFault::ExcessDotEntries) => {
+                write!(
+                    f,
+                    "the listing of {path} contains more than two dot entries"
+                )
+            }
             Error::UnsafeName(path, name, _) => {
                 write!(f, "the listing of {path} holds the unsafe name \"{name}\"")
             }

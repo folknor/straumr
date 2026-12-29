@@ -33,8 +33,7 @@ fn critical_values_survive_assembly_and_inspection() {
             &dates,
             7,
             &extensions,
-        )
-        .unwrap();
+        );
         let prepared = Certificate::prepare(
             signer.algorithm(),
             &issuer,
@@ -43,11 +42,29 @@ fn critical_values_survive_assembly_and_inspection() {
             &dates,
             7,
             &extensions,
-        )
-        .unwrap();
-        let signature = signer.sign(prepared.tbs()).unwrap();
-        let assembled = prepared.finish(&signature).unwrap();
-        assert_eq!(assembled, local);
+        );
+        let assembled = if readable {
+            let prepared = prepared.unwrap();
+            let signature = signer.sign(prepared.tbs()).unwrap();
+            let assembled = prepared.finish(&signature).unwrap();
+            assert_eq!(assembled, local.unwrap());
+            assembled
+        } else {
+            let error = local.unwrap_err();
+            assert_eq!(prepared.err(), Some(error));
+            // Keep testing inspection of malformed input independently of issuance.
+            let cert = Certificate::fixture_with_extensions(
+                &signer,
+                &issuer,
+                &subject,
+                &public,
+                &dates,
+                7,
+                &extensions,
+            );
+            assert_eq!(Certificate::parse_der(cert.to_der()).unwrap_err(), error);
+            cert
+        };
         let der = assembled.to_der();
         #[cfg(feature = "system-trust")]
         {

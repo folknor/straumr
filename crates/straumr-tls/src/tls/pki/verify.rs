@@ -259,6 +259,10 @@ pub(super) fn check_leaf_profile(
         return Err(CertificateReason::CaExtensionOnLeaf);
     }
     let role = CaRole::Leaf;
+    // An exact pin cannot cure keyCertSign without CA status. For a
+    // declared CA that bit is legitimate. Only the trust decision can
+    // say whether this particular CA may authenticate as the peer, so
+    // return ExactAnchor below and leave ExactAnchorRequired to the path.
     if !ca.permits(usage, role) {
         return Err(CertificateReason::ForbiddenKeyUsage(
             KeyUsageBit::KeyCertSign,

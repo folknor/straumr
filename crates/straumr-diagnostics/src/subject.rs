@@ -380,6 +380,7 @@ impl Event {
             | Self::TlsBundledRootsSkipped { .. }
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }
+            | Self::TlsSignerWaitLimitReached { .. }
             | Self::TlsVerifierLimitReached { .. } => parts(None, (Warn, None)),
             Self::ServerPathLockUnavailable { binding, .. }
             | Self::ServerSocketCleanupFailed { binding, .. } => parts(
@@ -587,6 +588,24 @@ mod tests {
             check(TlsFailure::Limit(limit), Level::Debug, None);
         }
         check(TlsFailure::Internal, Level::Error, None);
+        check(
+            TlsFailure::Worker(crate::TlsWorkerFailure::Lost),
+            Level::Error,
+            None,
+        );
+        check(
+            TlsFailure::Worker(crate::TlsWorkerFailure::SignerWaits),
+            Level::Warn,
+            None,
+        );
+        assert_eq!(
+            Event::TlsSignerWaitLimitReached {
+                refused: 1,
+                since: None,
+            }
+            .level(),
+            Level::Warn
+        );
         let id = crate::JudgementId::next();
         check(
             TlsFailure::Certificate {

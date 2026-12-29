@@ -88,11 +88,12 @@ fn what_goes_out_in_place_of_a_reply_has_the_cors_headers() {
         let fields = [
             "access-control-allow-origin: *\r\n",
             "access-control-expose-headers: *\r\n",
-            "vary: Origin\r\n",
         ];
         let seen = fields.map(|field| out.matches(field).count());
-        assert!(seen == [1; 3] || seen == [0; 3], "{out}");
-        seen == [1; 3]
+        assert!(seen == [1; 2] || seen == [0; 2], "{out}");
+        // Every origin gets the same.
+        assert!(!out.contains("vary: "), "{out}");
+        seen == [1; 2]
     };
     for cors in [false, true] {
         let mut app = App::default();

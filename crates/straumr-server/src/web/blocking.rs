@@ -1122,8 +1122,8 @@ impl Wire for Direct<'_> {
     fn phase(&mut self, phase: Phase) {
         self.link.io.phase(phase);
     }
-    fn stopping(&self) -> bool {
-        self.slot().woken()
+    fn woken(&self) -> bool {
+        self.link.io.woken()
     }
     fn head(&mut self, head: bool) -> bool {
         self.slot().transition(head)

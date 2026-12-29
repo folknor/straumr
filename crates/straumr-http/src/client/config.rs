@@ -16,6 +16,10 @@ pub enum RedirectRefusal {
     CrossOrigin,
     /// Following to a different origin would forward the request body.
     CrossOriginBody,
+    /// Preserving an unsafe method would strip an HTTP condition or Idempotency-Key.
+    CrossOriginPrecondition,
+    /// The redirect would repeat an unsafe method at another origin, even with no body.
+    CrossOriginMethod,
     /// Following requires replaying a body that can only be sent once.
     UnreplayableBody,
     /// As many redirects were followed as [`Redirect`] allows.
@@ -74,7 +78,9 @@ pub enum SchemePolicy {
     #[default]
     Any,
     HttpsOnly,
-    /// Require HTTPS except for direct loopback HTTP.
+    /// Require HTTPS except for direct loopback HTTP. These HTTP requests use
+    /// TCP directly, bypassing the configured connector. Validation rejects
+    /// connectors that forbid this, including the Unix socket connector.
     HttpsOrLoopback,
 }
 
@@ -257,8 +263,9 @@ impl std::fmt::Debug for Config {
     }
 }
 impl Config {
-    /// Check client settings before constructing a client. A client limit or pin refusal is
-    /// [`ErrorKind::Invalid`] and has an [`InvalidSetting`] as its source.
+    /// Check client settings before constructing a client. A rejected limit,
+    /// pin or combination of scheme policy and connector gives
+    /// [`ErrorKind::Invalid`] with an [`InvalidSetting`] as its source.
     ///
     /// After those checks, any error from [`Connector::check`] is returned
     /// unchanged, including [`ErrorKind::TlsSetup`]. A successful check
@@ -385,6 +392,11 @@ impl Config {
             connection_window,
             H2ConnectionWindow
         )?;
+        if self.scheme_policy == crate::SchemePolicy::HttpsOrLoopback
+            && !self.connector.allows_loopback_bypass()
+        {
+            return Err(invalid(ClientSetting::SchemePolicy));
+        }
         self.connector.check()?;
         Ok((h1, h2))
     }

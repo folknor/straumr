@@ -99,8 +99,11 @@ limits.
   downgrades, refuses cross-origin request bodies unless rewritten, and strips
   credentials and custom headers across origins. Only values of `Accept`,
   `Accept-Language`, `Accept-Encoding`, and `User-Agent` that are not marked
-  sensitive can carry over. `SchemePolicy` can restrict cleartext (`HttpsOnly`,
-  `HttpsOrLoopback`). The client limits response body bytes before content
+  sensitive can carry over. A redirect that keeps the method, as 307 and 308 do, is followed to another
+  origin only if the method is safe. So a `DELETE` never reaches a server that it was not
+  addressed to, least of all without the `If-Match` that it was sent with. One that turns the
+  request into a `GET` is followed. `SchemePolicy` can
+  [restrict cleartext](#known-trade-offs). The client limits response body bytes before content
   decoding (`Config::wire_limit`) and after it (`Config::decoded_limit`) to
   2 GiB each by default. `Request::decoded_limit` overrides the latter.
   Helpers that buffer a body collect no more than
@@ -274,6 +277,8 @@ defaults for the others.
   requests that the client resets before their response is complete, and those
   that it refuses or resets itself for a fault of the client, such as a request
   that is malformed, whose head is too large, or more than may be open at once.
+  Until the client has acknowledged the server's first `SETTINGS` it need not know how many
+  that is, and a request over it costs a control frame (below) and no reset.
   Each counts once, and the `414` or `431` to a head that is too large allows no
   more resets. The client
   counts responses that it gives up for a fault of the server, and sends further
@@ -287,7 +292,7 @@ defaults for the others.
   or only of the error if the same frame breaks the connection as well.
   If you count what an address does, count these too, though one alone proves nothing.
 - **Control frames** (`control_budget`), such as `PING` and `SETTINGS`, cost work
-  but bring no request or body. By default 1000 in a row are allowed. Every
+  but bring no request or body. Requests over the limit that a client may not know yet count as such. By default 1000 in a row are allowed. Every
   request that the server accepts or the client sends allows ten more, and so
   does every body frame that is not empty, in either direction, but never more
   than 1000 are left over. One more ends the connection. Not counted is what
@@ -529,8 +534,12 @@ These stay as they are:
   with every signature that comes through a `HandshakeSigner`. A signature that
   verifies does not show that the intended nonce was used.
 - **Cleartext HTTP by default (`straumr-http`):** `Config::scheme_policy`
-  defaults to `SchemePolicy::Any`. Set `SchemePolicy::HttpsOnly` or
-  `SchemePolicy::HttpsOrLoopback` if cleartext HTTP should be refused.
+  defaults to `SchemePolicy::Any`. Set `SchemePolicy::HttpsOnly` to refuse all
+  cleartext HTTP. `SchemePolicy::HttpsOrLoopback` refuses it too, except to `localhost` and
+  loopback addresses. The client dials those over TCP itself and past the configured
+  connector, so that no proxy sees such a request. A connector for one fixed
+  transport, such as `Unix`, cannot be passed over like that, and a configuration
+  with both is refused.
 - **Static file trees (`straumr-server`):** the `files` feature expects a
   trusted publisher directory (replace files atomically and refresh
   precompressed siblings together).

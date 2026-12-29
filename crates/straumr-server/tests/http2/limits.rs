@@ -316,7 +316,7 @@ fn both_versions_refuse_a_head_with_the_same_answer() {
                         let open = permissive.then_some("*");
                         assert_eq!(get("access-control-allow-origin"), open);
                         assert_eq!(get("access-control-expose-headers"), open);
-                        assert_eq!(get("vary"), permissive.then_some("Origin"));
+                        assert_eq!(get("vary"), None);
                     }
                     let next = client.get("/");
                     assert_eq!(client.wait(next).status, 200);

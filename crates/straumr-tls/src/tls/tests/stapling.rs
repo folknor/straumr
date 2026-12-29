@@ -486,6 +486,8 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     let pin = roots_of(&der);
     let mut both = pin.clone();
     both.add_der(ca.der()).unwrap();
+    let mut unrelated = pin.clone();
+    unrelated.add_der(Ca::root("unrelated root").der()).unwrap();
     let SigningKey::Ecdsa(own) = &key else {
         unreachable!()
     };
@@ -499,6 +501,19 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
         let reason = Reason::OcspResponse(OcspRefusal::NoIssuer);
         Err(stapled(reason, 0, 0))
     };
+    // The same server sends its response only when asked. Adding the
+    // unrelated root changes the request before the leaf is known.
+    for version in [ProtocolVersion::TLSv1_2, V13] {
+        let staple = ca.says(&leaf, Says::Good).unwrap();
+        let server = server_builder(version, version, vec![der.clone()], key.clone())
+            .staple(|own| own.stapled_ocsp_response(staple))
+            .build()
+            .unwrap();
+        for (roots, expected) in [(&pin, Ok(())), (&unrelated, nobody())] {
+            let client = verifying_client(version, version, roots.clone());
+            assert_eq!(connect(client, &server).0, expected, "{version:?}");
+        }
+    }
     let unusable = |error| {
         let reason = Reason::OcspResponse(OcspRefusal::Response(error));
         Err(stapled(reason, 0, 0))
@@ -533,6 +548,9 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     ] {
         let server = server(vec![der.clone()], &key, vec![staple]);
         assert_eq!(judged(&pin, &server), pinned);
+        // An unrelated issuer causes the built-in client to ask too,
+        // but gives it no way to authenticate this leaf's response.
+        assert_eq!(verdict(&unrelated, &server), pinned);
         assert_eq!(verdict(&both, &server), through_ca);
     }
 

@@ -231,6 +231,10 @@ pub struct Routed {
 }
 struct Selected(Arc<dyn Connector>);
 impl Connector for Selected {
+    fn allows_loopback_bypass(&self) -> bool {
+        self.0.allows_loopback_bypass()
+    }
+
     fn connect(&self, target: Target) -> Connect<'_> {
         self.0.connect(target)
     }

@@ -192,9 +192,15 @@ impl<T: Transport> Client<T> {
             };
             for name in names {
                 if name.filename == b"." || name.filename == b".." {
-                    dots = dots
-                        .checked_sub(1)
-                        .ok_or_else(|| self.too_many_entries(path))?;
+                    let Some(left) = dots.checked_sub(1) else {
+                        return Err(Error::UnsafeName(
+                            path.clone(),
+                            crate::ForeignText::new(name.filename),
+                            crate::PathFault::ExcessDotEntries,
+                        )
+                        .into());
+                    };
+                    dots = left;
                     continue;
                 }
                 let entry = DirEntry {

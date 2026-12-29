@@ -109,14 +109,7 @@ const TOO_LARGE: &str = "the server's answer is larger than this client reads";
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => f.write_str(match e.operation {
-                IoOperation::Read => "reading the WebSocket stream failed",
-                IoOperation::Write => "writing the WebSocket stream failed",
-                IoOperation::Flush => "flushing the WebSocket stream failed",
-                IoOperation::Shutdown => "ending WebSocket output failed",
-                IoOperation::Opening => "opening the WebSocket stream failed",
-                IoOperation::Other => "the stream of the WebSocket failed",
-            }),
+            Self::Io(e) => f.write_str(e.operation.failure()),
             Self::Protocol(e) if e.close_code().is_none() => {
                 f.write_str("the WebSocket refused the call")
             }
@@ -266,4 +259,17 @@ fn subprotocol_errors_identify_the_handshake_stage() {
     assert_ne!(offer, selection);
     assert_ne!(offer, config);
     assert_ne!(selection, config);
+}
+
+impl IoOperation {
+    pub(crate) fn failure(self) -> &'static str {
+        match self {
+            IoOperation::Read => "reading the WebSocket stream failed",
+            IoOperation::Write => "writing the WebSocket stream failed",
+            IoOperation::Flush => "flushing the WebSocket stream failed",
+            IoOperation::Shutdown => "ending WebSocket output failed",
+            IoOperation::Opening => "opening the WebSocket stream failed",
+            IoOperation::Other => "the stream of the WebSocket failed",
+        }
+    }
 }

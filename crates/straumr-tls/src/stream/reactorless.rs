@@ -6,6 +6,7 @@
 //! a lock held, nor where its panic would take one of the threads along.
 use super::crew::Place;
 use crate::locks::PromisedLock;
+use crate::tls::Error;
 use alloc::sync::Arc;
 use core::future::poll_fn;
 use core::task::Poll;
@@ -15,6 +16,7 @@ use straumr_base::{
     panics::discard,
     wakers::{CallerWaker, wake_all},
 };
+use straumr_diagnostics::TlsWorkerFailure;
 
 /// What a thread has for a task, or a panic on its way there.
 type Outcome<T> = std::thread::Result<T>;
@@ -105,7 +107,7 @@ impl<T> Drop for Promise<T> {
 
 impl<T> Awaited<T> {
     /// A panic goes on here. Worker loss has no result to resume.
-    pub(super) async fn wait(self) -> std::io::Result<T> {
+    pub(super) async fn wait(self) -> Result<T, Error> {
         let outcome = poll_fn(|cx| {
             let waker = CallerWaker::new(cx.waker());
             let mut held = self.0.lock();
@@ -124,8 +126,8 @@ impl<T> Awaited<T> {
         match outcome {
             // panic: goes on in the task.
             State::Ready(result) => Ok(result.unwrap_or_else(|panic| resume_unwind(panic))),
-            State::Lost => Err(std::io::Error::other("TLS worker ended without a result")),
-            _ => Err(std::io::Error::other("TLS worker result already taken")),
+            State::Lost => Err(Error::Worker(TlsWorkerFailure::Lost)),
+            _ => Err(Error::Worker(TlsWorkerFailure::AlreadyTaken)),
         }
     }
 }
@@ -239,7 +241,32 @@ pub(super) mod tests {
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         drop(sender);
         rx.try_recv().unwrap();
-        assert!(matches!(wait.poll(&mut cx), Poll::Ready(Err(_))));
+        let Poll::Ready(Err(error)) = wait.poll(&mut cx) else {
+            panic!("worker loss must end the wait");
+        };
+        assert_worker(error, TlsWorkerFailure::Lost);
+    }
+
+    fn assert_worker(error: Error, expected: TlsWorkerFailure) {
+        use straumr_diagnostics::{TlsCause, TlsFailure, TlsFailureClass};
+        assert_eq!(error.alert(), crate::tls::AlertDescription::InternalError);
+        let error = error.into_io();
+        assert_eq!(Error::of(&error), Some(&Error::Worker(expected)));
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        let failure = TlsFailure::Worker(expected);
+        assert_eq!(failure.class(), TlsFailureClass::Local);
+        assert_eq!(crate::failure_cause(&error), TlsCause::Tls(failure));
+    }
+
+    #[test]
+    fn a_consumed_slot_is_a_local_failure() {
+        let (sender, task) = promise::<()>(None);
+        task.0.lock().state = State::Gone;
+        assert_worker(
+            block_on(task.wait()).unwrap_err(),
+            TlsWorkerFailure::AlreadyTaken,
+        );
+        drop(sender);
     }
 
     /// Nobody else has it, so that it goes with the wake.
@@ -262,7 +289,7 @@ pub(super) mod tests {
     #[test]
     fn a_wait_keeps_one_waker_and_lets_go_of_it() {
         let (_kept, over) = promise::<()>(None);
-        let mut wait: Pin<Box<dyn Future<Output = std::io::Result<()>>>> = Box::pin(over.wait());
+        let mut wait: Pin<Box<dyn Future<Output = Result<(), Error>>>> = Box::pin(over.wait());
         let tasks = [(); 2].map(|()| Arc::new(Again(mpsc::sync_channel(1).0)));
         for task in &tasks {
             let waker = Arc::clone(task).into();

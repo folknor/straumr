@@ -13,6 +13,7 @@ use crate::{
     web::{body::Feed, reply::CheckedTrailers},
 };
 use std::{
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
@@ -77,6 +78,8 @@ pub(super) enum End {
 pub(super) struct Look {
     /// Whoever works on the request is to be polled.
     pub due: bool,
+    /// The input has ended and a watched reply has nothing to send.
+    pub end_reply: bool,
     /// Bytes that the application has taken.
     pub taken: usize,
     /// Bytes that nobody will take any more.
@@ -105,6 +108,8 @@ struct Inner {
     /// The connection wakes nobody before this unless it is told to.
     armed: Deadline,
     phase: Phase,
+    waiting_for_source: bool,
+    end_on_wait: bool,
     /// The stream is over: nothing comes in, and nothing goes out.
     over: bool,
 
@@ -171,6 +176,8 @@ impl Mail {
                 done: false,
                 armed: Deadline::NEVER,
                 phase: Phase::Handler,
+                waiting_for_source: false,
+                end_on_wait: false,
                 over: false,
                 data: Vec::new(),
                 at: 0,
@@ -211,6 +218,7 @@ impl Mail {
         inner.armed = inner.until();
         Look {
             due: std::mem::take(&mut inner.due),
+            end_reply: inner.end_on_wait && inner.waiting_for_source,
             taken: std::mem::take(&mut inner.taken),
             dropped: std::mem::take(&mut inner.dropped),
             parks: inner.parks.take(),
@@ -364,6 +372,44 @@ impl Mail {
     }
     pub fn phase(&self) -> Phase {
         self.inner.lock().phase
+    }
+
+    /// A half-close leaves the handler and any ready output alone. If the
+    /// source is already waiting, end it now. Otherwise its next wait rings
+    /// the connection, even if the handler has yet to produce a reply.
+    pub fn end_on_wait(&self) -> bool {
+        let mut inner = self.inner.lock();
+        inner.end_on_wait = true;
+        inner.waiting_for_source
+    }
+
+    /// Watch only waits for application output. Publishing a ready block or
+    /// waiting for the peer's window is the connection's business. The work comes pinned,
+    /// or the task of each request would have room for all of it twice.
+    pub async fn source<T>(&self, mut work: Pin<&mut impl Future<Output = T>>) -> T {
+        let mut waiting = false;
+        std::future::poll_fn(|cx| {
+            if waiting {
+                let mut inner = self.inner.lock();
+                // If EOF won the race, only the connection can end the
+                // stream. A concurrent wake cannot take that decision back.
+                if inner.end_on_wait {
+                    return Poll::Pending;
+                }
+                inner.waiting_for_source = false;
+            }
+            let result = work.as_mut().poll(cx);
+            if result.is_pending() {
+                waiting = true;
+                let mut inner = self.inner.lock();
+                inner.waiting_for_source = true;
+                if inner.end_on_wait {
+                    self.ring(inner);
+                }
+            }
+            result
+        })
+        .await
     }
 
     // The request's side.

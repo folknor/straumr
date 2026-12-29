@@ -197,7 +197,9 @@ invalid UTF-8 is replaced with U+FFFD before the individual entries are parsed.
 - **Wildcards and `<local>`**: `*` matches everything; `<local>` matches
   single-label hostnames without a dot (never IP literals); `*` and `?` globs
   match hostnames, except numeric-only globs (such as `10.*`) match IP literals
-  only.
+  only. Labels without a wildcard are normalized with IDNA. A label that has both a wildcard and
+  letters outside ASCII (such as `pø*.example`) has no form that a hostname could match, so its
+  entry is skipped and reported.
 - **Scheme prefixes**: prefixing an entry with a scheme (such as
   `http://example.com` or `imap://mail.example:143`) restricts it to that
   scheme. `http` and `ws` match each other; `https` and `wss` match each other.

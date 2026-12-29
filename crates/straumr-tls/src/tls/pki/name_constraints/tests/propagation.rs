@@ -239,14 +239,16 @@ fn build_anchor_nc_chain(
     if let Some(nc) = root_nc {
         root_exts.push(nc);
     }
-    let root = Certificate::self_signed_with_extensions(
+    // Issuance refuses constraints that cannot be read.
+    let root = Certificate::fixture_with_extensions(
         &root_signer,
         &root_name,
+        &root_name,
+        &root_signer.public_key(),
         &validity(),
         1,
         &root_exts,
-    )
-    .unwrap();
+    );
 
     let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
     let int = Certificate::issue_with_extensions(

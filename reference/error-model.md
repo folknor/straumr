@@ -343,6 +343,12 @@ Positions are evidence from one attempted path. A verifier that could not check 
 alert alone does not tell the two apart: a refusal that chose a closure alert is sent as
 `internal_error` too, and stays a refusal.
 
+The asynchronous driver does blocking work on threads of its own. What goes wrong with these is
+`Error::Worker`, a failure of this side, and neither the transport's nor the signer's: no thread was free or
+could be started, or one ended without its result. The exception is a check that is refused for a limit, which stays a
+`VerifierUnavailable`, since to its caller that is one more verifier that could not check. An error of the wait
+itself, on the descriptor of the signer, is `SignerFailed`.
+
 What a peer did against TLS is `Error::Protocol`, and its `ProtocolFault` is the rule that it broke, with the
 message and the field where the rule holds for several. The alert goes by the rule, in one
 exhaustive match, so nothing is refused without a reason and no rule has two alerts. A reason claims only what the

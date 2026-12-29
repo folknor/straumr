@@ -124,7 +124,7 @@ macro_rules! acvp_mlkem_tests {
                 let (d, z, ek_exp, dk_exp) =
                     row.keygen::<{ <$ek_ty>::BYTES }, { <$dk_ty>::BYTES }>();
                 let (dk, ek) =
-                    <$dk_ty>::from_seeds(KeySeeds::import(SeedMaterial { d: &d, z: &z }));
+                    <$dk_ty>::from_seeds(&KeySeeds::import(SeedMaterial { d: &d, z: &z }));
                 equal(&row, "ek", &ek.to_bytes(), &ek_exp);
                 equal(&row, "dk", dk.as_bytes(), &dk_exp);
             }
@@ -422,7 +422,7 @@ fn mlkem1024_rng_errors() {
     let mut once = FailAfter(1);
     let seeds = KeySeeds::reserve(&mut once).unwrap();
     assert_eq!(once.0, 0);
-    let (_, reserved) = MlKem1024DecapsKey::from_seeds(*seeds);
+    let (_, reserved) = MlKem1024DecapsKey::from_seeds(&seeds);
     let (_, generated) = MlKem1024DecapsKey::try_generate(&mut FailAfter(2)).unwrap();
     assert_eq!(reserved, generated);
     for n in [0, 1] {
@@ -431,7 +431,7 @@ fn mlkem1024_rng_errors() {
             Err(RngError::Unavailable)
         ));
     }
-    let (_, ek) = MlKem1024DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+    let (_, ek) = MlKem1024DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
         d: &[0; 32],
         z: &[1; 32],
     }));

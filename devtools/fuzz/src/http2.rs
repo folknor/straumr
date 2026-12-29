@@ -244,12 +244,19 @@ fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// All of the frames at once, or as much of them as a script can say, with the output drained
-/// after each part.
+/// after each part. The first part is short: nobody can acknowledge a `SETTINGS` that has
+/// yet to leave.
 fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
     let settings = frame(4, 0, 0, &[]);
     let wire = [settings, frames.concat()].concat();
-    wire.chunks(1 + 255 * 7)
-        .flat_map(|part| [&[255, 0][..], part].concat())
+    let (first, rest) = wire.split_at(1 + 7);
+    let parts = rest
+        .chunks(1 + 255 * 7)
+        .flat_map(|part| [&[255, 0][..], part].concat());
+    [&[1, 0][..], first]
+        .concat()
+        .into_iter()
+        .chain(parts)
         .collect()
 }
 

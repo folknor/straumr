@@ -239,7 +239,8 @@ impl Config {
     /// it reads it, so the slot is held until that frame has left the
     /// [`output`](Connection::output): a client that never reads cannot make
     /// it grow by one response after another. A stream over the cap is reset
-    /// with `REFUSED_STREAM` (and counts as a reset).
+    /// with `REFUSED_STREAM`. It costs control credit until the peer acknowledges
+    /// the initial SETTINGS and reset credit thereafter.
     ///
     /// This also sizes reset history and the default reset, control and
     /// unread-answer budgets. On clients it only sizes these resources.
@@ -482,7 +483,8 @@ impl Config {
     /// is a request, which a server accepted or a client sent, and a `DATA`
     /// frame with at least one byte in it, received or sent.
     ///
-    /// These are counted: `PING`, every `SETTINGS` and `GOAWAY` but the first,
+    /// These are counted: requests over the stream cap before the first
+    /// SETTINGS acknowledgment, `PING`, every `SETTINGS` and `GOAWAY` but the first,
     /// `PRIORITY`, `PRIORITY_UPDATE`, frames of unknown type, `DATA` with
     /// neither bytes nor `END_STREAM`, and frames for streams that are over. An
     /// idle peer that sends a `PING` every ten seconds gets through the default
@@ -1505,7 +1507,8 @@ pub struct Connection<R: Role> {
     closing: Ordered<(), OutputEnd>,
     last_peer_stream: Option<ClientId>,
     peer: SettingValues,
-    settings_unacked: u32,
+    settings_unacked: VecDeque<OutputEnd>,
+    initial_settings_acked: bool,
     recv_window: i64,
     unreleased: u32,
     send_window: i64,
@@ -1556,9 +1559,6 @@ impl<R: Role> std::fmt::Debug for Connection<R> {
     }
 }
 
-/// An event that owns all it reports, so it can wait. One that lends a part
-/// of the connection is a [`Step`] instead, and comes before all that its frame
-/// has queued.
 #[derive(Debug)]
 enum ResetOutcome {
     Other(ResetCause),
@@ -1569,6 +1569,9 @@ enum ResetOutcome {
     },
 }
 
+/// An event that owns all it reports, so it can wait. One that lends a part
+/// of the connection is a [`Step`] instead, and comes before all that its frame
+/// has queued.
 #[derive(Debug)]
 enum Queued {
     ResetsSpent,
@@ -1656,7 +1659,8 @@ impl<R: Role> Connection<R> {
             closing: Ordered::new(),
             last_peer_stream: None,
             peer: SettingValues::default(),
-            settings_unacked: 0,
+            settings_unacked: VecDeque::new(),
+            initial_settings_acked: false,
             recv_window: i64::from(frame::INITIAL_WINDOW_SIZE),
             unreleased: 0,
             send_window: i64::from(frame::INITIAL_WINDOW_SIZE),
@@ -1711,7 +1715,7 @@ impl<R: Role> Connection<R> {
         let result =
             frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out.bytes);
         result.expect("internally constructed HTTP/2 frame must fit");
-        self.settings_unacked += 1;
+        self.settings_unacked.push_back(self.written());
         if c.connection_window > frame::INITIAL_WINDOW_SIZE {
             self.write_frame(&Frame::WindowUpdate {
                 stream: StreamId::ZERO,
@@ -1743,7 +1747,7 @@ impl<R: Role> Connection<R> {
             if R::CLIENT {
                 self.out.boundary();
             }
-            self.settings_unacked += 1;
+            self.settings_unacked.push_back(self.written());
         }
         if window > self.windows.connection_window {
             let increment = window - self.windows.connection_window;
@@ -1922,8 +1926,8 @@ impl<R: Role> Connection<R> {
     /// that wants `SETTINGS_TIMEOUT` closes the connection when this stays
     /// false past its deadline.
     #[must_use]
-    pub const fn settings_acked(&self) -> bool {
-        self.settings_unacked == 0
+    pub fn settings_acked(&self) -> bool {
+        self.settings_unacked.is_empty()
     }
 
     /// Queue one probe, unless one is outstanding or the connection is over.
@@ -2723,10 +2727,15 @@ impl<R: Role> Connection<R> {
             }
             Frame::Settings(s) => {
                 if s.is_ack() {
-                    if self.settings_unacked == 0 {
+                    if self
+                        .settings_unacked
+                        .front()
+                        .is_none_or(|end| *end > self.out.consumed)
+                    {
                         return Err(ConnErrorKind::Protocol(Violation::UnsolicitedSettingsAck));
                     }
-                    self.settings_unacked -= 1;
+                    self.settings_unacked.pop_front();
+                    self.initial_settings_acked = true;
                     self.decoder.set_max_size(
                         crate::h2::hpack::TableSize::new(self.config.header_table_size as usize)
                             .expect("valid HPACK table size"),
@@ -2924,6 +2933,10 @@ impl<R: Role> Connection<R> {
             )
             .map_err(ConnErrorKind::Hpack)?;
         let identity = self.identity(stream);
+        // Above the final GOAWAY cutoff even an even ID is harmless: the
+        // block has kept HPACK in sync and costs control credit, but cannot
+        // open a stream or reach the application. Check parity only for
+        // requests we could still process.
         if identity == Identity::Excluded {
             return Ok((Step::Nothing, self.ledger.control()?));
         }

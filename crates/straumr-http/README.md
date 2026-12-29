@@ -182,9 +182,12 @@ check settings at construction. Invalid settings return an error.
   redirect that cannot be followed is returned with `Response::redirect_refused`.
   A redirect that preserves the body requires a byte source. A reader is
   single-use even when its declared length is zero. Across origins the
-  preserved body must also be empty.
+  preserved body must also be empty and the method safe. A redirect
+  rewritten to GET can cross origins. A cross-origin GET drops `Range`
+  along with other fields outside the forwarding list.
   Use `SchemePolicy::HttpsOnly` or `SchemePolicy::HttpsOrLoopback` to restrict
-  cleartext HTTP.
+  cleartext HTTP. The latter always uses direct TCP for loopback HTTP,
+  so validation rejects it with the Unix socket connector.
 - **Reserved headers**: The client owns framing, hop-by-hop headers, `Host`,
   `Expect`, and `Proxy-Authorization`; supplying them fails with
   `ErrorKind::Invalid` (`ReservedHeader`).

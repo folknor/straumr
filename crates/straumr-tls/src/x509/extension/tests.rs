@@ -474,3 +474,59 @@ fn subtrees_issue_network_prefixes_and_only_uri_hosts() {
         .is_err()
     );
 }
+
+#[test]
+fn uri_names_constrain_only_their_exact_dns_host() {
+    use crate::x509::{HostSubtree, name_constraints::parse_name_constraints};
+    let constraint = |uri: &str| {
+        name_constraints(ConstraintSet {
+            permitted: &[],
+            excluded: &Subtree::from_names(&[GeneralName::Uri(uri.into())]),
+        })
+    };
+    for uri in [
+        "https://example.org",
+        "ldap://user:password@example.org.:389/path?query#fragment",
+        "https://example.org?next=other.org",
+    ] {
+        let ext = constraint(uri).unwrap();
+        let read = parse_name_constraints(&ext.value).unwrap();
+        assert_eq!(
+            read.excluded.uri,
+            [HostSubtree::Exact("example.org".into())]
+        );
+    }
+    for uri in [
+        "mailto:user@example.org",
+        "https:///path",
+        "https://192.0.2.1/",
+        "https://[::1]/",
+        "https://.example.org/",
+        "https://example.org:bad/",
+        "https://a%2eb.example/",
+        r"https://other.org\@example.org/",
+        r"https://example.org\path",
+        "https://other.org@user@example.org/",
+    ] {
+        assert_eq!(
+            constraint(uri),
+            Err(ConstraintList::Excluded.breaks(ConstraintRule::InvalidBase)),
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        constraint("https://example.org/\n"),
+        Err(ConstraintList::Excluded.breaks(ConstraintRule::Text(TextName::Uri)))
+    );
+}
+
+#[test]
+fn a_single_dot_is_an_invalid_dns_base() {
+    assert_eq!(
+        name_constraints(ConstraintSet {
+            permitted: &[Subtree::Dns(".".into())],
+            excluded: &[],
+        }),
+        Err(ConstraintList::Permitted.breaks(ConstraintRule::InvalidBase))
+    );
+}

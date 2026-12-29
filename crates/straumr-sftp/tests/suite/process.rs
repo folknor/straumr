@@ -96,3 +96,29 @@ fn confirmed_answers_survive_an_unsuccessful_child_exit() {
         assert_eq!(report.message, "final");
     }
 }
+
+#[test]
+fn messages_survive_a_closed_session() {
+    for driver in DRIVERS {
+        let command = common::process(
+            "take 1 >/dev/null; echo final >&2; exit 7",
+            std::path::Path::new("."),
+        );
+        let path = common::remote("/x");
+        match driver {
+            Driver::Blocking => {
+                let mut sftp = Sftp::from_command(command, quick()).unwrap();
+                assert!(matches!(sftp.stat(path), Err(Error::Closed(_))));
+                assert_eq!(sftp.messages(), "final");
+            }
+            #[cfg(feature = "tokio")]
+            Driver::Tokio => crate::on_tokio::run(async {
+                let mut sftp = straumr_sftp::tokio::Sftp::from_command(command, quick())
+                    .await
+                    .unwrap();
+                assert!(matches!(sftp.stat(path).await, Err(Error::Closed(_))));
+                assert_eq!(sftp.messages(), "final");
+            }),
+        }
+    }
+}

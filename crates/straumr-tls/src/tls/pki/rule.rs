@@ -54,7 +54,7 @@ fn of_fault(fault: Fault) -> C {
                 project!(rule, TimeRule [Missing Type Length UtcSuffix Digits Year Month Day TimeOfDay BeforeEpoch] )),
             Fault::Extensions(field, rule) => C::Extensions(
                 project!(field, ExtensionsField [Certificate Request Crl CrlEntry OcspResponse OcspSingleResponse]),
-                project!(rule, ExtensionsRule [Empty Duplicate Unexpected CriticalFalse] )),
+                project!(rule, ExtensionsRule [Empty Duplicate Unexpected Critical CriticalFalse] )),
             Fault::Constraint(field, rule) => C::Constraint(
                 project!(field, ConstraintList [Permitted Excluded]),
                 project!(rule, ConstraintRule [Empty Form AddressLength Mask InvalidBase MappedAddress Trailing] ConstraintRule::Text(form) => match form {TextName::Email => model::ConstraintRule::TextEmail, TextName::Uri => model::ConstraintRule::TextUri, TextName::Dns => model::ConstraintRule::TextDns},)),

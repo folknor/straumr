@@ -199,7 +199,18 @@ impl IpSubtree {
         let address = ip_address(address).ok_or(ConstraintRule::AddressLength)?;
         // The address has 16 octets at most, and so has the mask.
         let prefix = mask.iter().map(|byte| ones(*byte)).sum();
-        Ok(Self { address, prefix })
+        let network = Self { address, prefix };
+        network.check_base()?;
+        Ok(network)
+    }
+
+    // SANs cannot carry mapped addresses and matching never crosses families.
+    // An excluded mapped base could silently leave its IPv4 hosts unconstrained.
+    pub(super) fn check_base(self) -> Result<(), ConstraintRule> {
+        if matches!(self.address, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()) {
+            return Err(ConstraintRule::MappedAddress);
+        }
+        Ok(())
     }
 
     /// The original address.

@@ -38,7 +38,7 @@ pub enum TlsSystemVerdict {
 pub enum TlsVerifierLimit {
     /// On those at work for handshakes that were given up, as when a verifier hangs.
     Abandoned,
-    /// On all that are at work, for whomever.
+    /// On all that are at work, for whomever. A few threads are kept for waits for signers.
     AtOnce,
 }
 

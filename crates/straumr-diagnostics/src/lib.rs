@@ -92,7 +92,7 @@ pub use subject::EventSubject;
 pub use thread::{NamedThread, ThreadHandle};
 pub use tls::{
     TlsAlertCode, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit, TlsGroupCode,
-    TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode,
+    TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode, TlsWorkerFailure,
 };
 pub use tls_events::{
     CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsRootLoad,

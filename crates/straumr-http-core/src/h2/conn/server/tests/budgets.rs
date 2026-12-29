@@ -358,6 +358,48 @@ fn the_end_of_reset_credit_is_told_though_its_request_is_gone() {
     assert!(matches!(conn.poll(), Ok(None)));
 }
 
+#[test]
+fn first_flight_refusals_use_control_credit_until_the_first_ack() {
+    let config = Config::new()
+        .try_max_concurrent_streams(1)
+        .unwrap()
+        .reset_budget(0, 0)
+        .control_budget(1, 0);
+    for acknowledge in [false, true] {
+        let (mut conn, _) = open(config);
+        let mut c = Client::bare();
+        assert_eq!(run(&mut conn, &c.get(1, "/").take()).len(), 1);
+        assert_eq!(
+            run(&mut conn, &c.get(3, "/").take()),
+            [Ev::Rejected {
+                stream: 3,
+                reason: Rejection::TooManyStreams,
+            }]
+        );
+        if acknowledge {
+            run_ok(
+                &mut conn,
+                &c.frame(&Frame::Settings(Settings::ack())).take(),
+            );
+            assert_eq!(
+                run(&mut conn, &c.get(5, "/").take()),
+                [
+                    Ev::ResetsSpent,
+                    Ev::Rejected {
+                        stream: 5,
+                        reason: Rejection::TooManyStreams,
+                    }
+                ]
+            );
+        } else {
+            assert_eq!(
+                run(&mut conn, &c.get(5, "/").take()).last(),
+                Some(&Ev::Error(ConnErrorKind::ControlFlood))
+            );
+        }
+    }
+}
+
 /// It comes before the rejection that it was spent on, also where that was found
 /// first.
 #[test]
@@ -368,6 +410,10 @@ fn the_end_of_reset_credit_comes_before_a_stream_too_many() {
         .reset_budget(0, 4);
     let (mut conn, _) = open(config);
     let mut c = Client::bare();
+    run_ok(
+        &mut conn,
+        &c.frame(&Frame::Settings(Settings::ack())).take(),
+    );
     assert_eq!(run(&mut conn, &c.get(1, "/").take()).len(), 1);
     let rejected = Ev::Rejected {
         stream: 3,
@@ -754,6 +800,11 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
         for (name, open_body, frames) in &cases {
             let (mut conn, _) = open(config);
             let mut c = Client::bare();
+            // Before that a refusal for the number of streams costs control credit.
+            run_ok(
+                &mut conn,
+                &c.frame(&Frame::Settings(Settings::ack())).take(),
+            );
             let request = if *open_body {
                 c.post(1, &[]).take()
             } else {

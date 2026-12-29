@@ -157,8 +157,9 @@ fn system_extra_roots_are_what_a_store_takes() {
             extensions.extend(more);
             let name = Name::common_name("extra");
             let valid = validity();
-            Certificate::self_signed_with_extensions(signer, &name, &valid, 1, &extensions)
-                .unwrap()
+            // Issuance refuses the forbidden key usage below itself.
+            let key = signer.public_key();
+            Certificate::fixture_with_extensions(signer, &name, &name, &key, &valid, 1, &extensions)
                 .to_der()
                 .to_vec()
         };

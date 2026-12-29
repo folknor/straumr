@@ -387,3 +387,24 @@ fn source_failure_does_not_hide_a_refused_cleanup_close() {
         }
     ));
 }
+
+#[test]
+fn unsupported_sync_leaves_both_upload_sources_unbound() {
+    let mut sftp = answering(quick(), &[], |_| panic!("unexpected request"));
+    let options = UploadOptions {
+        fsync: true,
+        ..UploadOptions::default()
+    };
+    let path = common::remote("/a");
+    let mut checkpoint = UploadCheckpoint::default();
+    assert!(matches!(
+        sftp.upload_with(&path, io::empty(), &options, &mut checkpoint),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(checkpoint.path(), None);
+    assert!(matches!(
+        sftp.upload_file("", &path, &options, &mut checkpoint),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(checkpoint.path(), None);
+}

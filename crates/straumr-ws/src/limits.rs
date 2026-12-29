@@ -337,9 +337,9 @@ impl Limits {
 
     /// Sets the pending-output budget: a send that would take the bytes
     /// waiting for the transport over it is refused with
-    /// [`WsError::OutputFull`](crate::WsError::OutputFull). Frames
-    /// the connection queues by itself (Pongs, keepalive Pings) and the Close
-    /// may use [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes, so a connection whose peer stopped reading can
+    /// [`WsError::OutputFull`](crate::WsError::OutputFull). Keepalive Pings also have to fit this budget,
+    /// counting all pending bytes, because they can wait for the next interval.
+    /// Automatic Pongs and the Close may use [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes, so a connection whose peer stopped reading can
     /// still answer and close. `u64::MAX`
     /// lifts the budget.
     ///

@@ -250,6 +250,21 @@ fn environment_validation_and_loopback_defaults() {
 
 #[test]
 fn a_short_deadline_is_only_shared_with_the_current_readers() {
+    for error in [
+        Error::LookupCapacity,
+        Error::SettingsThread(std::io::ErrorKind::WouldBlock.into()),
+        Error::Io(std::io::ErrorKind::OutOfMemory.into()),
+        Error::ProxyTlsSetup(std::io::ErrorKind::NotFound.into()),
+        Error::PacLookup {
+            discovery: crate::PacDiscovery::Inline,
+            cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::WorkerCapacity).into(),
+        },
+    ] {
+        let nested = Error::SystemRead(error.into());
+        for budget in [Budget::Shortened, Budget::Whole] {
+            assert_eq!(cache_settings_error(&nested, budget), Retention::Retry);
+        }
+    }
     let late = Error::MacOsSettings(crate::NativeSettingsFailure::Deadline);
     assert_eq!(
         cache_settings_error(&late, Budget::Shortened),

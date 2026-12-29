@@ -54,19 +54,19 @@ impl Ghash {
     pub(super) fn new(cipher: &AesKey) -> Self {
         let mut block = [0; 16];
         cipher.encrypt_block(&mut block);
-        let h = u128::from_be_bytes(block);
+        let h = crate::Zeroizing::new(u128::from_be_bytes(block));
         block.zeroize();
         #[cfg(target_arch = "x86_64")]
         if let super::Plan::Clmul(tier) = cipher.plan() {
-            let table = Box::new(hw::ghash_table(tier.xmm(), h));
-            return Self(Engine::Clmul { h, tier, table });
+            let table = Box::new(hw::ghash_table(tier.xmm(), *h));
+            return Self(Engine::Clmul { h: *h, tier, table });
         }
         #[cfg(target_arch = "aarch64")]
         if let super::Plan::Pmull(isa) = cipher.plan() {
-            let table = hw::ghash_table(isa, h);
+            let table = hw::ghash_table(isa, *h);
             return Self(Engine::Pmull { isa, table });
         }
-        Self(Engine::Soft(h))
+        Self(Engine::Soft(*h))
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -917,8 +917,12 @@ fn key_usage_rejects_invalid_unused_bits() {
         critical: true,
         value: bad_bs,
     };
-    let cert =
-        Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]).unwrap();
+    let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
+    let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+    assert_eq!(
+        issued.unwrap_err(),
+        Certificate::parse_der(cert.to_der()).unwrap_err()
+    );
     assert!(matches!(
         cert.key_usage(),
         Err(Error::Malformed(Fault::KeyUsageBits))
@@ -948,8 +952,12 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
         critical: true,
         value: bad_bs,
     };
-    let cert =
-        Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]).unwrap();
+    let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
+    let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+    assert_eq!(
+        issued.unwrap_err(),
+        Certificate::parse_der(cert.to_der()).unwrap_err()
+    );
     assert!(matches!(
         cert.key_usage(),
         Err(Error::Malformed(Fault::KeyUsageBits))
@@ -1459,8 +1467,12 @@ fn basic_constraints_rejects_explicit_default_false() {
         critical: true,
         value: encode_sequence(&encode_boolean(false)),
     };
-    let cert =
-        Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]).unwrap();
+    let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
+    let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+    assert_eq!(
+        issued.unwrap_err(),
+        Certificate::parse_der(cert.to_der()).unwrap_err()
+    );
     assert!(matches!(
         cert.ca_status(),
         Err(Error::Malformed(Fault::CaFalse))
@@ -1539,9 +1551,12 @@ fn key_usage_rejects_non_minimal_bit_string() {
             critical: true,
             value: encode_tlv(tag::BIT_STRING, content),
         };
-        Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
-            .unwrap()
-            .key_usage()
+        let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
+        let issued =
+            Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+        let usage = cert.key_usage();
+        assert_eq!(issued.err(), usage.as_ref().err().copied());
+        usage
     };
     // Trailing zero octet.
     assert!(matches!(

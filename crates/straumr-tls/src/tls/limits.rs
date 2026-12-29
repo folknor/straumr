@@ -101,28 +101,33 @@ pub(crate) mod scheduling {
     /// more questions: about nine and not six while a signer works for a millisecond.
     pub(crate) const SIGNER_PAUSE_PART: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
-    /// The threads of the process that may be at work for verifiers that block, waited for or
-    /// not. It bounds the damage if every check hangs at the same moment and all the
-    /// handshakes are given up together. It is not to be met in good times, since whoever comes
-    /// next is refused and does not queue: a verifier that makes a handshake of its own would
-    /// wait for a place that only it can free.
+    /// The threads of the process for verifiers that block, waited for or not, and for waits
+    /// for the descriptor of a signer, with their wakes and the threads without work. It bounds
+    /// the damage if every check hangs at the same moment and all the handshakes are given up
+    /// together. It is not to be met in good times, since whoever comes next is refused and does
+    /// not queue: a verifier that makes a handshake of its own would wait for a place that only it
+    /// can free.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    pub(crate) const VERIFIER_THREADS: usize = 1024;
+    pub(crate) const CREW_THREADS: usize = 1024;
+
+    /// So many of [`CREW_THREADS`] are kept for checks, and as many for signer waits, so that a
+    /// device that stalls leaves room to verify peers and a verifier that hangs leaves room to
+    /// wait for signatures. Either can have all the others: a server with a slow device has a
+    /// wait for each handshake, and nothing else for these threads to do.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    pub(crate) const GUARANTEED_THREADS: usize = 64;
 
     /// With this many of them at work for handshakes that were given up, no other begins, which
-    /// ends a row of attempts much sooner. More can come of those that have begun, up to
-    /// [`VERIFIER_THREADS`].
+    /// ends a row of attempts much sooner. More can come of those that have begun, up to all
+    /// that are not kept for signer waits.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     pub(crate) const ABANDONED_VERIFIER_THREADS: usize = 64;
 
-    /// After a refusal for one of these two limits that was told, how long the next ones are
+    /// After a refusal for a worker limit that was told, how long the next ones are
     /// only counted.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    pub(crate) const VERIFIER_REFUSALS_QUIET: Duration = Duration::from_secs(60);
+    pub(crate) const WORKER_REFUSALS_QUIET: Duration = Duration::from_secs(60);
 
-    /// Includes signer waits, callbacks and idle threads as well as verifiers.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    pub(crate) const CREW_THREADS: usize = 1024;
     /// Keep only a small reserve after a burst of handshakes.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     pub(crate) const CREW_IDLE: usize = 32;
@@ -411,7 +416,11 @@ const _: () = {
 };
 // Checks that nobody waits for are refused before all the threads are taken by them.
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-const _: () = assert!(ABANDONED_VERIFIER_THREADS < VERIFIER_THREADS);
+const _: () = {
+    assert!(GUARANTEED_THREADS > 0);
+    assert!(2 * GUARANTEED_THREADS <= CREW_THREADS);
+    assert!(ABANDONED_VERIFIER_THREADS < CREW_THREADS - GUARANTEED_THREADS);
+};
 // A whole handshake flight (several messages, each up to the cap)
 // fits inside the driver's quiet budget.
 const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_MESSAGE.max());
@@ -508,38 +517,6 @@ fn published_limits_match_the_engines() {
     let events = MAX_QUIET_MESSAGES.max();
     assert!(handbook.contains(&format!("{},{:03}-event", events / 1000, events % 1000)));
     assert!(handbook.contains(&format!("{} key", MAX_CONSECUTIVE_KEY_UPDATES.max())));
-
-    // The two limits on verifiers that block, each in its sentence.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    {
-        let (abandoned, all) = (ABANDONED_VERIFIER_THREADS, VERIFIER_THREADS);
-        for (text, claims) in [
-            (
-                handbook,
-                [
-                    format!("While {abandoned} of them work for handshakes that were given up"),
-                    format!("At most {all} are at work at all"),
-                ],
-            ),
-            (
-                include_str!("../stream/asynchronous/tokio_io.rs"),
-                [
-                    format!(
-                        "While {abandoned} of these threads work for handshakes that /// were given up"
-                    ),
-                    format!("or {all} of them work at all"),
-                ],
-            ),
-        ] {
-            let flat = text
-                .split_whitespace()
-                .collect::<alloc::vec::Vec<_>>()
-                .join(" ");
-            for claim in claims {
-                assert_eq!(flat.matches(&claim).count(), 1, "{claim}");
-            }
-        }
-    }
 
     let connection = include_str!("connection/mod.rs");
     let errors = include_str!("error.rs");

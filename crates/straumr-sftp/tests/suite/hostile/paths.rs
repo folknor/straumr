@@ -62,13 +62,17 @@ fn an_endless_listing_is_cut_off() {
             })
         });
         let error = sftp.read_dir(common::remote("/")).unwrap_err();
-        assert!(
-            matches!(
+        if entries == &ENTRIES[1] {
+            assert!(matches!(
+                error,
+                Error::UnsafeName(_, _, PathFault::ExcessDotEntries)
+            ));
+        } else {
+            assert!(matches!(
                 error,
                 Error::LimitExceeded(Limit::MaxEntries { limit: n, .. }) if n == limit
-            ),
-            "{error}"
-        );
+            ));
+        }
         assert!(sftp.is_usable(), "the server kept to the protocol");
     }
 }

@@ -2,7 +2,6 @@ use std::{fmt, io, sync::Arc};
 use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 use straumr_time::SocksReply;
-#[cfg(any(unix, windows, feature = "pac"))]
 use straumr_time::tcp::exhausted;
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
@@ -239,8 +238,130 @@ impl Error {
     }
 }
 
+// A settings reader can forward any error from another resolver.
+impl Error {
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            Self::SystemRead(inner) => inner.says(),
+            Self::SettingsProgram { cause, .. } => cause.says(),
+            Self::KdeSettings { cause, .. } => cause.says(),
+            Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.says(),
+            Self::Io(e) if exhausted(e) => Says::Here,
+            // What this host or this process lacks, and policies that cannot be used.
+            Self::SettingsThread(_)
+            | Self::LookupCapacity
+            | Self::LoginCapacity
+            | Self::Entropy(_)
+            | Self::BlockingSetup(_)
+            | Self::ProxyTlsSetup(_)
+            | Self::OriginTlsSetup(_)
+            | Self::Dial {
+                source: DialError::Local(_),
+                ..
+            } => Says::Here,
+            Self::PacLookup { cause, .. } => cause.says(),
+            Self::Script(cause) => cause.says(),
+            Self::Timeout { .. } => Says::Time,
+            Self::Closed
+            | Self::Io(_)
+            | Self::Dial { .. }
+            | Self::ProxyTls { .. }
+            | Self::NotReady(_)
+            | Self::Invalid(_)
+            | Self::InvalidConnect(_)
+            | Self::InvalidLimit(_)
+            | Self::Unsupported(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_)
+            | Self::OriginTls(_)
+            | Self::LoginProvider(_)
+            | Self::AuthenticationRequired
+            | Self::AuthenticationRejected { .. }
+            | Self::LoginDenied(_)
+            | Self::DigestRenewalExhausted { .. }
+            | Self::DigestCountExhausted
+            | Self::Refused { .. }
+            | Self::Socks(_)
+            | Self::Protocol(_)
+            | Self::Misuse(_)
+            | Self::Internal(_)
+            | Self::MissingEngine => Says::Source,
+        }
+    }
+}
+
+impl ScriptFailure {
+    fn says(&self) -> Says {
+        match self {
+            Self::LoadTimeout => Says::Time,
+            // A worker can panic during the initial load too.
+            Self::Engine
+            | Self::WorkerCapacity
+            | Self::WorkerStart(_)
+            | Self::Limit
+            | Self::BudgetSpent
+            | Self::CacheCapacity => Says::Here,
+            Self::TooLong
+            | Self::Quarantined
+            | Self::NoAnswer
+            | Self::ExecutionLimit
+            | Self::DoesNotLoad { .. }
+            | Self::Threw { .. }
+            | Self::NotText
+            | Self::UnusableAnswer => Says::Source,
+        }
+    }
+}
+
+impl PacFailureCause {
+    pub(crate) fn says(&self) -> Says {
+        use crate::{PacFetchFailure as Fetch, WpadFailure as Discovery};
+        match self {
+            Self::Discovery(Discovery::Hostname(e)) if exhausted(e) => Says::Here,
+            Self::Discovery(Discovery::Hostname(_)) => Says::Source,
+            Self::Discovery(Discovery::Lease(why)) => why.says(),
+            Self::Discovery(Discovery::Domain { cause, .. }) | Self::Fetch(Fetch::File(cause)) => {
+                cause.says()
+            }
+            Self::Fetch(Fetch::Deadline) => Says::Time,
+            #[cfg(feature = "pac")]
+            Self::Fetch(Fetch::Http(error)) if ran_out(error) => Says::Time,
+            // A TLS policy that cannot be used, or a host that lacks something. The server
+            // of the script has no part in either.
+            #[cfg(feature = "pac")]
+            Self::Fetch(Fetch::Http(error))
+                if matches!(
+                    error.kind(),
+                    straumr_http::ErrorKind::TlsSetup | straumr_http::ErrorKind::Local(_)
+                ) =>
+            {
+                Says::Here
+            }
+            #[cfg(feature = "pac")]
+            Self::Fetch(Fetch::Http(_) | Fetch::Redirect { .. }) => Says::Source,
+            Self::Evaluate(why) => why.says(),
+            Self::Fetch(
+                Fetch::Location | Fetch::Status(_) | Fetch::ContentCoding | Fetch::TooLong,
+            )
+            | Self::Native(_)
+            | Self::Unreachable(_) => Says::Source,
+        }
+    }
+}
+
+#[cfg(feature = "pac")]
+pub(crate) fn ran_out(error: &straumr_http::Error) -> bool {
+    use straumr_http::{ErrorKind, socket::DialError};
+    matches!(
+        error.kind(),
+        ErrorKind::TotalTimeout | ErrorKind::ConnectTimeout
+    ) || matches!(dial(error), Some(DialError::Silent(_) | DialError::Expired))
+}
+#[cfg(feature = "pac")]
+pub(crate) fn dial(error: &straumr_http::Error) -> Option<&straumr_http::socket::DialError> {
+    std::error::Error::source(error)?.downcast_ref()
+}
 /// What a failure to read something says, and so for how long it is remembered.
-#[cfg(any(unix, windows, feature = "pac"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Says {
     /// Something of what was read. The next one would find the same.
@@ -251,7 +372,6 @@ pub(crate) enum Says {
     /// Something of this process or this host alone, such as that it is out of descriptors.
     Here,
 }
-#[cfg(any(unix, windows, feature = "pac"))]
 impl Says {
     pub(crate) fn retention(self, budget: crate::work::Budget) -> crate::work::Retention {
         use crate::work::{Budget, Retention::*};

@@ -252,6 +252,9 @@ impl Directory {
     /// the device names of Windows, and those of the form it gives its
     /// short ones, such as `REPORT~1.PDF`.
     ///
+    /// `mime` is that of this file, so one directory can have files of several types. Make
+    /// the [`ContentType`]s at setup.
+    ///
     /// `now` is the wall time of the driver, `req.info().clocks.time()`, as for
     /// [`conditional::plan`]. It also bounds the Last-Modified date when
     /// the file's timestamp is ahead of that clock.
@@ -259,7 +262,7 @@ impl Directory {
         &self,
         h: &RequestHead<'_>,
         raw: crate::web::RawPath<'_>,
-        mime: &str,
+        mime: ContentType<'_>,
         now: Option<SystemTime>,
     ) -> Reply {
         match self.find(h, raw, mime, now) {
@@ -272,7 +275,7 @@ impl Directory {
         &self,
         h: &RequestHead<'_>,
         raw: crate::web::RawPath<'_>,
-        mime: &str,
+        mime: ContentType<'_>,
         now: Option<SystemTime>,
     ) -> io::Result<Option<Reply>> {
         let root = Attempt {

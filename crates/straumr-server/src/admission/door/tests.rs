@@ -444,8 +444,9 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
         let (server, mut door) = server(clock.handle(), 1, (1, 0));
         let term = server.begin();
         let first = door.accepted(Position(0), Ok(("first", PEER)));
-        assert!(door.close().is_ok());
-        term.stop();
+        term.close(door).unwrap();
+        assert_eq!(server.closed.get(), 1);
+        assert!(server.hall.token().stopping());
         let end = Deadline::at(clock.time() + STEP * 5);
         let Drain::Wait { until, count: 1 } = term.drain(clock.time()) else {
             panic!("there is one, and time")

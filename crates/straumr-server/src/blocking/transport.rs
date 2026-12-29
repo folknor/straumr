@@ -97,11 +97,11 @@ impl Conn {
     #[cfg(feature = "web")]
     pub(crate) fn reads_head(&self, head: bool) -> bool {
         self.head.set(head);
-        !self.stopping()
+        !self.woken()
     }
     /// Whether the connection has to end: the server stops or wants the place, or there is none
     /// and the caller stops it.
-    pub(crate) fn stopping(&self) -> bool {
+    pub(crate) fn woken(&self) -> bool {
         match self.slot() {
             Some(slot) => slot.woken(),
             None => self.stop.stopping(),
@@ -284,7 +284,7 @@ impl Conn {
         buf: &mut [u8],
     ) -> io::Result<usize> {
         let heeds = self.heeds_stop() || self.slot().is_some_and(Slot::reading_head);
-        let woken = || self.stopping().then(|| crate::failure::CutShort.into());
+        let woken = || self.woken().then(|| crate::failure::CutShort.into());
         let stop: Option<&dyn Fn() -> Option<io::Error>> = if heeds { Some(&woken) } else { None };
         // Whoever ends one with a slot shuts its socket, and where that ends no wait, the wait is
         // made in steps. Without a slot whoever could stop it may be gone before the read is over.
@@ -423,7 +423,11 @@ impl<S: Stream> Closes for Closing<'_, S> {
         (unread || self.0.discarded.get()) && !self.0.ended.get()
     }
     fn is_stopping(&self) -> bool {
-        self.0.stopping()
+        // leave_place has already dealt with any eviction.
+        match self.0.slot() {
+            Some(slot) => slot.stopping(),
+            None => self.0.stop.stopping(),
+        }
     }
     /// Goes by its own time, since a stream of the application's can say anything.
     fn over(&self, _: &io::Error) -> Option<Cancelled> {

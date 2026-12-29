@@ -10,7 +10,7 @@ fn embedded_rejects_invalid_or_ambiguous_metadata() {
         encoding: Identity,
         etag: "\"plain\"",
     };
-    for mime in ["", "  ", "text/plain\r\nx: y"] {
+    for mime in ["", "  ", "text", "text/plain\r\nx: y"] {
         assert_eq!(
             Embedded::new(mime, &[plain]).err(),
             Some(InvalidContentType)
@@ -161,6 +161,11 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
 const NOW: Option<std::time::SystemTime> = Some(std::time::SystemTime::UNIX_EPOCH);
 
 #[cfg(all(feature = "files", any(unix, windows)))]
+fn text() -> files::ContentType<'static> {
+    files::ContentType::new("text/plain").unwrap()
+}
+
+#[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
 fn disk_variants_and_traversal() {
     use files::*;
@@ -220,7 +225,7 @@ fn disk_variants_and_traversal() {
     let dir = Directory::open(&root).unwrap();
     let expected = if root.join("A").exists() { 200 } else { 404 };
     assert_eq!(
-        dir.serve(&head("").view(), RawPath::new("A"), "text/plain", NOW)
+        dir.serve(&head("").view(), RawPath::new("A"), text(), NOW)
             .response()
             .status(),
         expected
@@ -241,7 +246,7 @@ fn disk_variants_and_traversal() {
     .chain(linked_paths)
     {
         assert_eq!(
-            dir.serve(&head("").view(), RawPath::new(path), "text/plain", NOW)
+            dir.serve(&head("").view(), RawPath::new(path), text(), NOW)
                 .response()
                 .status(),
             404
@@ -251,7 +256,7 @@ fn disk_variants_and_traversal() {
     let published = release.serve(
         &head("Accept-Encoding: br\r\n").view(),
         RawPath::new("a"),
-        "text/plain",
+        text(),
         NOW,
     );
     assert_eq!(
@@ -266,7 +271,7 @@ fn disk_variants_and_traversal() {
             .modified()
             .unwrap(),
     );
-    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", now);
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), text(), now);
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
     assert_eq!(reply.response().status(), 206);
     assert_eq!(
@@ -300,7 +305,7 @@ fn file_date_and_preconditions_follow_the_driver_clock() {
     let root = straumr_test_support::Scratch::new("file-date");
     std::fs::write(root.path().join("a"), b"original").unwrap();
     let dir = files::Directory::open(root.path()).unwrap();
-    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), "text/plain", NOW);
+    let serve = |s: &str| dir.serve(&head(s).view(), RawPath::new("a"), text(), NOW);
     let date = "Thu, 01 Jan 1970 00:00:00 GMT";
     for (fields, status) in [
         (String::new(), 200),
@@ -350,7 +355,7 @@ fn web_contract_file_method_precedes_negotiation() {
         let root = straumr_test_support::Scratch::new("file-method");
         std::fs::write(root.path().join("item"), b"file").unwrap();
         let dir = files::Directory::open(root.path()).unwrap();
-        check(dir.serve(&h, RawPath::new("item"), "text/plain", NOW));
+        check(dir.serve(&h, RawPath::new("item"), text(), NOW));
     }
 }
 
@@ -361,7 +366,7 @@ fn short_names_and_what_is_no_file_are_not_found() {
     let root = straumr_test_support::Scratch::new("short");
     let dir = files::Directory::open(root.path()).unwrap();
     let status = |name: &str| {
-        let reply = dir.serve(&head("").view(), RawPath::new(name), "text/plain", NOW);
+        let reply = dir.serve(&head("").view(), RawPath::new(name), text(), NOW);
         assert!(reply.error().is_none(), "{name}: {:?}", reply.error());
         reply.response().status().as_u16()
     };
@@ -438,7 +443,7 @@ fn web_contract_file_names_at_the_filesystem_limit() {
     let dir = files::Directory::open(root.path()).unwrap();
     for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 406)] {
         let h = head(&format!("Accept-Encoding: {offer}\r\n"));
-        let reply = dir.serve(&h.view(), RawPath::new(&name), "text/plain", NOW);
+        let reply = dir.serve(&h.view(), RawPath::new(&name), text(), NOW);
         assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
     }
 }

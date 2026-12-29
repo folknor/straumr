@@ -163,18 +163,6 @@ fn pkcs7_pad(msg: &[u8]) -> Vec<u8> {
     out
 }
 
-fn pkcs7_unpad(buf: &[u8]) -> Option<&[u8]> {
-    let pad = *buf.last()? as usize;
-    if pad == 0
-        || pad > 16
-        || pad > buf.len()
-        || !buf[buf.len() - pad..].iter().all(|&b| b as usize == pad)
-    {
-        return None;
-    }
-    Some(&buf[..buf.len() - pad])
-}
-
 /// One `PbeTest` case: derive an `N`-byte AES key with PBKDF2-HMAC-`D`,
 /// then decrypt `ct` (must unpad to `msg`) and re-encrypt `msg` (must give
 /// `ct`).
@@ -202,9 +190,9 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
     if Cbc::new(new(&key), &iv).decrypt(&mut buf).is_err() {
         return Outcome::Rejected;
     }
-    match pkcs7_unpad(&buf) {
+    match crate::cipher::pkcs7_unpad(&buf) {
         None => return Outcome::Rejected,
-        Some(pt) if pt != msg => return Outcome::Wrong("plaintext"),
+        Some(len) if buf[..len] != msg[..] => return Outcome::Wrong("plaintext"),
         Some(_) => {}
     }
     let mut buf = pkcs7_pad(&msg);
@@ -304,9 +292,9 @@ fn cbc_case(cipher: AesKey, _: &Fields, case: &Fields) -> Outcome {
     if buf.is_empty() || Cbc::new(cipher.clone(), &iv).decrypt(&mut buf).is_err() {
         return Outcome::Rejected;
     }
-    match pkcs7_unpad(&buf) {
+    match crate::cipher::pkcs7_unpad(&buf) {
         None => return Outcome::Rejected,
-        Some(pt) if pt != msg => return Outcome::Wrong("decrypted plaintext"),
+        Some(len) if buf[..len] != msg[..] => return Outcome::Wrong("decrypted plaintext"),
         Some(_) => {}
     }
     let mut buf = pkcs7_pad(&msg);

@@ -19,12 +19,51 @@ pub enum TlsRetry {
     Group { group: TlsGroupCode, cookie: bool },
 }
 
+/// A local failure while scheduling or retrieving asynchronous TLS work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsWorkerFailure {
+    /// No worker was free to wait for a signer.
+    SignerWaits,
+    /// The OS refused a thread. Keep the code when the error has one.
+    Start {
+        kind: std::io::ErrorKind,
+        code: Option<i32>,
+    },
+    /// The job ended before publishing its result.
+    Lost,
+    /// The result slot had already been consumed.
+    AlreadyTaken,
+    /// The clock could not arm a finite retry deadline.
+    MissingDeadline,
+}
+
+impl core::fmt::Display for TlsWorkerFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SignerWaits => f.write_str("no TLS worker thread is free to wait for a signer"),
+            Self::Start { kind, code } => {
+                write!(f, "could not start a TLS worker ({kind})")?;
+                if let Some(code) = code {
+                    write!(f, " (OS error {code})")?;
+                }
+                Ok(())
+            }
+            Self::Lost => f.write_str("TLS worker ended without a result"),
+            Self::AlreadyTaken => f.write_str("TLS worker result already taken"),
+            Self::MissingDeadline => f.write_str("finite TLS signer deadline could not be armed"),
+        }
+    }
+}
+
+impl core::error::Error for TlsWorkerFailure where Self: Send + Sync + 'static {}
+
 /// How TLS failed, on whichever side and in whichever version, in the handshake or later.
 ///
 /// The TLS crate tells no event for a failure as such. It returns the error, and whoever runs
-/// the connection tells of it once, together with which one it was. Only a refused certificate
-/// has an event of its own as well, [`Event::TlsPeerRefused`](crate::Event::TlsPeerRefused), and
-/// [`Certificate`](Self::Certificate) leads to it.
+/// the connection tells of it once, together with which one it was. A refused certificate
+/// also has [`Event::TlsPeerRefused`](crate::Event::TlsPeerRefused), and worker limits
+/// have rate-limited warnings across connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TlsFailure {
@@ -72,6 +111,8 @@ pub enum TlsFailure {
     Truncated,
     /// Nobody could check the certificate of the peer. That says nothing about it.
     VerifierUnavailable,
+    /// The asynchronous driver could not schedule work or retrieve its result.
+    Worker(TlsWorkerFailure),
     /// This side has no time to check the certificate of the peer at.
     NoTime,
     /// There was no usable randomness.
@@ -96,6 +137,12 @@ impl TlsFailure {
     pub const fn level(self) -> Level {
         match self {
             Self::OwnSignature | Self::Internal => Level::Error,
+            Self::Worker(failure) => match failure {
+                TlsWorkerFailure::SignerWaits | TlsWorkerFailure::Start { .. } => Level::Warn,
+                TlsWorkerFailure::Lost
+                | TlsWorkerFailure::AlreadyTaken
+                | TlsWorkerFailure::MissingDeadline => Level::Error,
+            },
             Self::Limit(limit) => match limit.class() {
                 TlsFailureClass::Local => Level::Warn,
                 TlsFailureClass::Peer | TlsFailureClass::Truncated => Level::Debug,
@@ -141,6 +188,7 @@ impl TlsFailure {
             | Self::PeerSignatureDisallowed
             | Self::Finished => TlsFailureClass::Peer,
             Self::VerifierUnavailable
+            | Self::Worker(_)
             | Self::NoTime
             | Self::Entropy
             | Self::Signer

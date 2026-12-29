@@ -194,6 +194,61 @@ impl<'a> ComparableHost<'a> {
     }
 }
 
+/// The authority of a URI (`scheme://[userinfo@]host[:port]/...`) that names a host. Issuance
+/// makes a constraint of the host, and verification holds the host against one, so
+/// both have to find the same. How much of the rest has to be sound is up to each.
+#[derive(Clone, Copy)]
+pub(crate) struct UriAuthority<'a> {
+    pub(crate) userinfo: Option<&'a str>,
+    /// Not empty, and not shaped like an address.
+    pub(crate) host: &'a str,
+    /// What follows the colon, which need not be a number.
+    pub(crate) port: Option<&'a str>,
+}
+
+impl<'a> UriAuthority<'a> {
+    /// `None` when the URI has no authority (`mailto:`, `urn:`, ...), an empty
+    /// host, or an IP-literal host (`[::1]`, `10.0.0.1`).
+    ///
+    /// `backslash_ends_authority` picks how a `\` in the authority is read:
+    /// RFC 3986 does not allow it there (so a lenient parser keeps it in the
+    /// userinfo/host), while WHATWG URL parsing treats it as `/` for the special
+    /// schemes (`https://evil.example\@victim.example/` is a request to
+    /// `evil.example`).
+    pub(crate) fn parse(uri: &'a str, backslash_ends_authority: bool) -> Option<Self> {
+        let (scheme, rest) = uri.split_once(':')?;
+        // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+        let mut scheme = scheme.bytes();
+        if !scheme.next()?.is_ascii_alphabetic()
+            || !scheme.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return None;
+        }
+        let rest = rest.strip_prefix("//")?;
+        let end =
+            rest.find(|c| matches!(c, '/' | '?' | '#') || (backslash_ends_authority && c == '\\'));
+        let authority = &rest[..end.unwrap_or(rest.len())];
+        let (userinfo, host_port) = match authority.rsplit_once('@') {
+            Some((userinfo, host_port)) => (Some(userinfo), host_port),
+            None => (None, authority),
+        };
+        // `[...]` is an IP-literal (IPv6 or IPvFuture); a bare host never contains
+        // ':' so the split is unambiguous for the reg-name case.
+        if host_port.starts_with('[') {
+            return None;
+        }
+        let (host, port) = match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        };
+        (!host.is_empty() && !looks_like_ip_literal(host)).then_some(Self {
+            userinfo,
+            host,
+            port,
+        })
+    }
+}
+
 fn label_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
 }

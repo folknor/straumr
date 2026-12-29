@@ -22,6 +22,7 @@ use std::{
     io,
     ops::Deref,
     panic::AssertUnwindSafe,
+    pin::pin,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -194,6 +195,7 @@ async fn answer(
     reply: &mut Reply,
     stage: &mut Stage<Infallible>,
 ) -> Result<(), Failed> {
+    let mail = page.mail;
     let clocks = &page.cfg.transport.clocks;
     let date = || clocks.date();
     let head = |reply: &Reply| ResponseHead::new(method, &reply.response, date().as_ref());
@@ -207,7 +209,8 @@ async fn answer(
             Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
             Ok(head) => match &mut reply.body {
                 ReplyBody::Stream(body) if head.takes_body() => {
-                    let furnished = furnish(page, whose, body, &reply.response, stage).await;
+                    let prepare = furnish(page, whose, body, &reply.response, stage);
+                    let furnished = mail.source(pin!(prepare)).await;
                     furnished.map(|()| head)
                 }
                 _ => Ok(head),
@@ -254,7 +257,11 @@ async fn answer(
     loop {
         let mut block = page.mail.buffer();
         block.resize(BLOCK, 0);
-        match blocks.next(page, &mut block).await? {
+        let next = {
+            let next = pin!(blocks.next(page, &mut block));
+            mail.source(next).await?
+        };
+        match next {
             Block::More(n) => {
                 block.truncate(n.get());
                 page.publish(Part {
@@ -288,7 +295,9 @@ async fn trailing(
     let Some(trailers) = trailers else {
         return Ok(None);
     };
-    let trailers = drive::ended(page, trailers).await?;
+    let mail = page.mail;
+    let trailers = pin!(drive::ended(page, trailers));
+    let trailers = mail.source(trailers).await?;
     Ok(trailers.nonempty())
 }
 

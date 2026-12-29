@@ -419,7 +419,7 @@ fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
             .to_vec(),
         _ => {
             let (_, key) = straumr_crypto::mlkem::MlKem768DecapsKey::from_seeds(
-                straumr_crypto::mlkem::KeySeeds::import(straumr_crypto::mlkem::SeedMaterial {
+                &straumr_crypto::mlkem::KeySeeds::import(straumr_crypto::mlkem::SeedMaterial {
                     d: &[1; 32],
                     z: &[2; 32],
                 }),

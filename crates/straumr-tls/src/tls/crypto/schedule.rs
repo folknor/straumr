@@ -27,10 +27,6 @@
 //! are for, and only the [`KeySchedule`] of a suite makes one. So nobody passes a hash or a
 //! suite beside a secret, and no length is left to check at run time but those that an
 //! application gives an exporter.
-//!
-//! The client signer in `crypto/sign.rs` also uses a local personalization
-//! string, `TLS client CertificateVerify`, followed by the wire version and
-//! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::aead::RecordCrypter;
 use super::suite::Suite13;
@@ -379,8 +375,9 @@ impl TrafficSecret {
     }
 }
 
-/// Only the handshake stage crosses the ServerHello boundary. Consuming
-/// it derives both application directions and the exporter exactly once.
+/// Only the handshake stage crosses the ServerHello boundary. Borrow it
+/// for the master stage so the flight's box wipes the handshake secret
+/// in place when dropped. Moving it out could leave a copy in freed memory.
 pub(crate) struct KeySchedule(Chain);
 
 pub(crate) struct HandshakeSecrets {
@@ -410,12 +407,12 @@ impl KeySchedule {
         (Self(chain), secrets)
     }
 
-    pub(crate) fn application(mut self, transcript: &Secret) -> ApplicationSecrets {
-        self.0.enter_master();
+    pub(crate) fn application(&self, transcript: &Secret) -> ApplicationSecrets {
+        let master = self.0.master();
         ApplicationSecrets {
-            client: self.0.client_application_traffic_secret(transcript),
-            server: self.0.server_application_traffic_secret(transcript),
-            exporter: self.0.exporter_master_secret(transcript),
+            client: master.client_application_traffic_secret(transcript),
+            server: master.server_application_traffic_secret(transcript),
+            exporter: master.exporter_master_secret(transcript),
         }
     }
 }
@@ -440,8 +437,11 @@ impl Chain {
     }
 
     /// Advances Handshake → Master Secret (extract with a zero IKM).
-    fn enter_master(&mut self) {
-        self.secret = self.salt_for_next().extract_nothing();
+    fn master(&self) -> Self {
+        Self {
+            aead: self.aead,
+            secret: self.salt_for_next().extract_nothing(),
+        }
     }
 
     /// `Derive-Secret(current, "derived", "")` - the chaining step between
@@ -615,7 +615,7 @@ mod tests {
         );
 
         // Master Secret.
-        ks.enter_master();
+        let ks = ks.master();
         assert_eq!(
             ks.secret.as_slice(),
             &from_hex::<32>("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")[..]

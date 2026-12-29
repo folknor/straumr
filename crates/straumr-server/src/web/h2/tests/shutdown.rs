@@ -361,3 +361,64 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
     let gone = Failed::wire(io::ErrorKind::BrokenPipe.into());
     assert!(conn.cut_off(&mut link, gone).result.is_ok());
 }
+
+/// The registry has decided, but the notification has yet to reach the link.
+#[test]
+fn an_idle_socket_failure_is_excused_as_soon_as_its_place_is_taken() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for evicted in [false, true] {
+        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+        let mut link = Script::open();
+        let mut client = ClientConn::new(crate::h2::conn::Config::default());
+        client.send_request(&parts(Method::GET), true).unwrap();
+        link.give(client.output());
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert!(!conn.busy_now());
+        link.evicted.store(evicted, Ordering::SeqCst);
+        link.reads
+            .push_back(Err(io::ErrorKind::PermissionDenied.into()));
+        let Poll::Ready(over) = run(&mut conn, &mut link) else {
+            panic!("the read failed");
+        };
+        assert_eq!(over.result.is_ok(), evicted);
+    }
+}
+
+/// Both streams have reached Response, but only one waits for the application.
+#[test]
+fn end_reply_preserves_a_buffered_answer_beside_a_waiting_source() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::text(FinalStatus::OK, "ready")
+    });
+    app.route(Method::POST, "/", BodyLimit(0), |_| async {
+        let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
+        crate::web::Reply::chunks(Response::new(FinalStatus::OK), None, quiet)
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.on_disconnect = OnDisconnect::EndReply;
+    let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let ready = client.send_request(&parts(Method::GET), true).unwrap();
+    let quiet = client.send_request(&parts(Method::POST), true).unwrap();
+    conn.input = said(&mut client).into();
+    digest(&mut conn, &mut link);
+    let cx = Context::from_waker(Waker::noop());
+    while conn.hear(&cx) {}
+    assert_eq!(conn.streams.len(), 2);
+    for stream in conn.streams.values() {
+        assert_eq!(stream.mail.phase(), Phase::Response);
+    }
+    conn.end_of_input();
+    assert!(matches!(
+        run(&mut conn, &mut link),
+        Poll::Ready(Over { result: Ok(()), .. })
+    ));
+    let seen = read(&mut client, &link.wrote);
+    assert!(seen.contains(&(ready.value(), Ok(200))));
+    assert!(seen.contains(&(quiet.value(), Err(ErrorCode::CANCEL))));
+    assert_eq!(conn.engine.open_streams(), 0);
+}

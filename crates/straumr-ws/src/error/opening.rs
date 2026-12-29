@@ -282,6 +282,8 @@ pub enum ConfigError {
     },
     /// Zero-based index of a bad Host allowlist entry.
     HostEntry(usize),
+    /// An Origin allowlist needs at least one entry.
+    EmptyOrigins,
     /// Zero-based index of a bad Origin allowlist entry.
     OriginEntry(usize),
     /// An extra header would override a managed field.
@@ -310,6 +312,7 @@ impl fmt::Display for ConfigError {
                 write!(f, "offered {count} subprotocols, maximum {limit}")
             }
             Self::HostEntry(i) => write!(f, "invalid host at index {i}"),
+            Self::EmptyOrigins => f.write_str("the origin allowlist is empty"),
             Self::OriginEntry(i) => write!(f, "invalid origin at index {i}"),
             Self::ReservedHeader => f.write_str("reserved handshake header"),
             Self::InvalidExtraHeader => f.write_str("malformed extra handshake header"),

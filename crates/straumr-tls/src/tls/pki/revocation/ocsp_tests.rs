@@ -231,7 +231,8 @@ fn mldsa_delegation_checks_both_certificates() {
             },
         )
         .unwrap();
-        let cert = Certificate::issue_with_extensions(
+        // Issuance refuses the forbidden key usage itself.
+        let cert = Certificate::fixture_with_extensions(
             &signer,
             &name,
             &DistinguishedName::common_name("delegate"),
@@ -242,8 +243,7 @@ fn mldsa_delegation_checks_both_certificates() {
                 extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
                 extension::key_usage(usage).unwrap(),
             ],
-        )
-        .unwrap();
+        );
         let response = OcspResponseBuilder::good(&leaf, &root, now(), None)
             .unwrap()
             .delegated_responder_cert(cert.to_der().to_vec())

@@ -3,6 +3,7 @@ mod defaults;
 mod dial;
 mod gate;
 mod policy;
+mod repeat;
 use straumr_http_core::{self as h1, h2};
 pub(crate) mod pool;
 
@@ -19,8 +20,9 @@ use dial::{Dialed, Dialing};
 use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::{AdmissionFailure, ReservedHeader};
-use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route, repeats};
+use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route};
 use pool::{Checkout, Pool, Recalled, RoutePartition, Way};
+use repeat::repeats;
 use std::{
     collections::HashMap,
     net::SocketAddr,

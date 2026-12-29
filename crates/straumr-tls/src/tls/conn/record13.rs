@@ -1090,10 +1090,7 @@ impl RecordLayer for ConnectionCore {
     /// including all required key updates, before emitting its first byte.
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         let open = |_: &UpdateState| self.write.installed().is_ok();
-        if self.sent_close_notify
-            || self.reply_required()
-            || !self.traffic.as_ref().is_some_and(open)
-        {
+        if self.sent_close_notify || !self.traffic.as_ref().is_some_and(open) {
             return Err(Error::InappropriateState);
         }
         self.check_write_error()?;
@@ -1178,10 +1175,12 @@ impl RecordLayer for ConnectionCore {
         self.sent_close_notify
     }
 
-    /// True once the peer's `close_notify` has been processed.
+    /// TLS 1.3 closes each direction independently (RFC 8446 §6.1).
     fn reply_required(&self) -> bool {
-        self.received_close_notify && self.alerts == InboundAlertPolicy::Unversioned
+        false
     }
+
+    /// True once the peer's `close_notify` has been processed.
     fn received_close_notify(&self) -> bool {
         self.received_close_notify
     }

@@ -171,6 +171,17 @@ pub(super) fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
         Error::KdeSettings { cause, .. } => (Origin::Kde, of_file(cause)),
         Error::MacOsSettings(cause) => (Origin::MacOs, of_native(cause)),
         Error::WinHttpSettings(cause) => (Origin::Windows, of_native(cause)),
+        Error::InvalidSystemSettings(problem) => {
+            let cause = match problem.cause {
+                crate::SettingCause::Encoding => Failure::Unreadable,
+                crate::SettingCause::Malformed
+                | crate::SettingCause::Invalid(_)
+                | crate::SettingCause::Unsupported(_) => Failure::Other,
+            };
+            (problem.origin, cause)
+        }
+        Error::SettingsThread(e) => (Origin::Application, Failure::WorkerStart(e.kind())),
+        Error::LookupCapacity => (Origin::Application, Failure::ReaderCapacity),
         _ => (Origin::Application, Failure::Other),
     };
     (origin.into(), cause)
@@ -218,6 +229,33 @@ fn of_worker(why: &WorkerFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_read_failures_keep_their_settings_summary() {
+        let kind = io::ErrorKind::PermissionDenied;
+        let windows = Error::InvalidSystemSettings(crate::SystemProblem {
+            origin: Origin::Windows,
+            field: crate::SettingField::Source,
+            cause: crate::SettingCause::Encoding,
+            index: None,
+        });
+        for (error, origin, cause) in [
+            (windows, Origin::Windows, Failure::Unreadable),
+            (
+                Error::SettingsThread(kind.into()),
+                Origin::Application,
+                Failure::WorkerStart(kind),
+            ),
+            (
+                Error::LookupCapacity,
+                Origin::Application,
+                Failure::ReaderCapacity,
+            ),
+        ] {
+            let nested = Error::SystemRead(error.into());
+            assert_eq!(nested.settings_summary(), (origin.into(), cause));
+        }
+    }
 
     /// The remedy is another one than for a pipe that failed: `SIGCHLD` is not to be ignored.
     #[test]

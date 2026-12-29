@@ -82,6 +82,7 @@ vocabulary! { ExtensionsRule {
     Empty => "Extensions.Empty",
     Duplicate => "Extensions.Duplicate",
     Unexpected => "Extensions.Unexpected",
+    Critical => "Extensions.Critical",
     CriticalFalse => "Extensions.CriticalFalse",
 }}
 vocabulary! { ConstraintList {

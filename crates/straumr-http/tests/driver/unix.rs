@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn a_fixed_unix_socket_cannot_be_bypassed_by_loopback_tcp() {
+    let mut cfg = Config {
+        connector: Arc::new(Unix::new("/daemon.sock").unwrap()),
+        scheme_policy: SchemePolicy::HttpsOrLoopback,
+        ..setup()
+    };
+    let error = cfg.validate().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Invalid);
+    let setting = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<InvalidSetting>()
+        .unwrap();
+    assert_eq!(setting.id(), ClientSetting::SchemePolicy);
+    assert_eq!(setting.setting(), "scheme_policy");
+    assert!(BlockingClient::try_new(cfg.clone()).is_err());
+    for policy in [SchemePolicy::Any, SchemePolicy::HttpsOnly] {
+        cfg.scheme_policy = policy;
+        cfg.validate().unwrap();
+    }
+}
+
 /// The request reaches the socket with the URL's host in `Host`, as kvakk's
 /// calls to tailscaled's LocalAPI need, and a silent peer runs into the head
 /// deadline exactly as over TCP.

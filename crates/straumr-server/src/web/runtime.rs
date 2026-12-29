@@ -118,6 +118,8 @@ pub(super) fn evict_idle_connection() {
     let (evicted, _) = held.seat.hall.evict(pending.demand(), 1, now);
     EventSink::default().evicted(&evicted);
     assert!(held.evicted());
+    assert!(held.woken(&held.seat.hall.token().stopped()));
+    assert!(!held.seat.hall.token().stopping());
 }
 
 /// The place of a connection, from its admission until this is dropped.
@@ -143,6 +145,11 @@ impl Held {
     /// It closes from here on. Whether it had to.
     fn close(&self) -> bool {
         self.seat.close(|_| ()).0
+    }
+
+    /// A caller without a listener can also stop its connection independently.
+    fn woken(&self, stop: &Stopped) -> bool {
+        stop.stopping() || self.seat.woken()
     }
 
     fn evicted(&self) -> bool {
@@ -272,7 +279,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
     /// A time that is up counts only if the server still waited.
     fn settle(&self, input: Input) -> io::Result<usize> {
         input.unwrap_or_else(|late| {
-            let called_back = self.head && (self.stop.stopping() || self.place.evicted());
+            let called_back = self.head && self.place.woken(&self.stop);
             Err(if called_back { CutShort.into() } else { late })
         })
     }
@@ -665,8 +672,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn phase(&mut self, phase: Phase) {
         *self.phase = phase;
     }
-    fn stopping(&self) -> bool {
-        self.stop.stopping()
+    fn woken(&self) -> bool {
+        self.place.woken(&self.stop)
     }
     fn idle(&mut self, since: Instant) -> bool {
         self.place.seat.idle(since)
@@ -677,7 +684,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
         // The stop of a caller's connection is known to nobody else.
-        !self.stopping()
+        !self.stop.stopping()
             && if head {
                 self.place.seat.begin_head()
             } else {
@@ -1378,7 +1385,7 @@ impl Server {
                         // the connection's. No request is served then.
                         if let Err(over) = connected(total, straumr_time::now(clock.as_ref())) {
                             // It may have been called back meanwhile.
-                            if stop.stopping() || place.evicted() {
+                            if place.seat.woken() {
                                 return Ok(Ended::Cut);
                             }
                             return Err(over.into());
@@ -1432,7 +1439,7 @@ impl Server {
                     Ok(Ok(_)) => {}
                     Ok(Err(Unfinished::Over)) if !matches!(running.ended, Ending::Active) => {}
                     Ok(Err(unfinished)) => {
-                        let called_back = stop.stopping() || place.evicted();
+                        let called_back = place.seat.woken();
                         if let Some(failed) = unfinished.failure(running.phase, called_back) {
                             running.whose.failure(running.phase, failed);
                         }
@@ -1444,14 +1451,7 @@ impl Server {
                 }
             });
         }
-        let result = door.close();
-        #[cfg(unix)]
-        for retired in retirements {
-            // Each owner starts cleanup independently when its listener drops.
-            // A closed channel also covers unwinding in the cleanup thread.
-            let _finished = retired.recv().await;
-        }
-        term.stop();
+        let result = term.close(door);
         drop(shutdown);
         let over = loop {
             match term.drain(hall.now()) {
@@ -1476,6 +1476,14 @@ impl Server {
         // for the server may take away what they use.
         drop(alive);
         let _closed = requests.recv().await;
+        // Path cleanup runs beside the drain. Waiting for it earlier could
+        // delay aborting tasks whose drain budget is already spent.
+        #[cfg(unix)]
+        for retired in retirements {
+            // Each owner starts cleanup independently when its listener drops.
+            // A closed channel also covers unwinding in the cleanup thread.
+            let _finished = retired.recv().await;
+        }
         // The application's, whose drop may panic. A server that has drained says so last, and
         // nothing can drop it from here on.
         drop((accept, threads, config, self, clock, hall));
@@ -1606,8 +1614,9 @@ impl Local {
 
     /// Requires a Tokio runtime with I/O enabled. Resolve a relative name
     /// at this call. One dedicated thread per listener binds and later cleans
-    /// up the path. Normal shutdown awaits cleanup before drain. Cancellation
-    /// releases the same owner without waiting for filesystem operations.
+    /// up the path. Normal shutdown starts the drain clock before waiting
+    /// for cleanup. Cancellation releases the same owner without waiting for
+    /// filesystem operations.
     pub fn bind(path: impl Into<std::path::PathBuf>) -> impl Future<Output = io::Result<Self>> {
         let path = std::path::absolute(path.into());
         async move {
@@ -1658,9 +1667,33 @@ impl Local {
         server: Server,
         stop: impl Future<Output = ()>,
     ) -> io::Result<crate::DrainReport> {
-        // Retire the path with the listener, before draining active requests.
+        // Dropping the listener releases the path owner as the drain begins.
         server.serve([Listener::Local(self)], stop).await
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_locked_path_does_not_delay_the_stop() {
+    let scratch = straumr_test_support::Scratch::new("stop-before-cleanup");
+    let path = scratch.path().join("s.sock");
+    let local = Local::bind(&path).await.unwrap();
+    let name = super::local::lock_name(&path).unwrap();
+    let lock = std::fs::OpenOptions::new().write(true).open(name).unwrap();
+    lock.try_lock().unwrap();
+    let (tx, events) = std::sync::mpsc::sync_channel(8);
+    let server = Server::new(App::default()).with_events(tx);
+    let mut serving = Box::pin(local.serve(server, async {}));
+    assert!(poll_once(serving.as_mut()).await.is_none());
+    assert!(
+        events
+            .try_iter()
+            .any(|event| matches!(event, ListenerEvent::Stopping { forced: false }))
+    );
+    assert!(path.exists());
+    drop(lock);
+    serving.await.unwrap();
+    assert!(!path.exists());
 }
 
 #[cfg(test)]

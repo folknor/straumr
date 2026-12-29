@@ -1,6 +1,6 @@
 //! RFC 5280 name constraint evaluation on the selected path.
 use super::error::{CertificateReason, NameForm};
-use crate::ident::{ComparableHost, ReferenceName, looks_like_ip_literal, strip_trailing_dot};
+use crate::ident::{ComparableHost, ReferenceName, UriAuthority, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
 use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, NameValue, cert::CertFields};
@@ -395,46 +395,13 @@ fn email_excluded_hit(mailbox: (&str, &str), base: &EmailSubtree) -> bool {
     matches!(base, EmailSubtree::Host(HostSubtree::Invalid)) || email_in_subtree(mailbox, base)
 }
 
-/// The host component of `uri` (`scheme://[userinfo@]host[:port]/...`), or
-/// `None` when the URI has no authority (`mailto:`, `urn:`, ...), an empty
-/// host, or an IP-literal host (`[::1]`, `10.0.0.1`). RFC 5280 §4.2.1.10:
+/// The host that `uri` names, for either reading of a `\` in its authority. RFC 5280 §4.2.1.10:
 /// "The constraint MUST be specified as a fully qualified domain name"; a
 /// URI whose host is an IP address can therefore match no host-name subtree.
-///
-/// `backslash_ends_authority` picks how a `\` in the authority is read:
-/// RFC 3986 does not allow it there (so a lenient parser keeps it in the
-/// userinfo/host), while WHATWG URL parsing treats it as `/` for the special
-/// schemes (`https://evil.example\@victim.example/` is a request to
-/// `evil.example`). Name-constraint checks evaluate both readings
-/// ([`uri_in_subtree`], [`uri_excluded_hit`]).
+/// Name-constraint checks evaluate both readings ([`uri_in_subtree`], [`uri_excluded_hit`]).
+/// Neither the userinfo nor the port matters here, whatever is in them.
 fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
-    let (scheme, rest) = uri.split_once(':')?;
-    // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
-    let mut scheme_bytes = scheme.bytes();
-    if !scheme_bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return None;
-    }
-    let rest = rest.strip_prefix("//")?;
-    let end = if backslash_ends_authority {
-        rest.find(['/', '?', '#', '\\'])
-    } else {
-        rest.find(['/', '?', '#'])
-    }
-    .unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    // `[...]` is an IP-literal (IPv6 or IPvFuture); a bare host never contains
-    // ':' so the split is unambiguous for the reg-name case.
-    if hostport.starts_with('[') {
-        return None;
-    }
-    let host = hostport.split_once(':').map_or(hostport, |(h, _)| h);
-    if host.is_empty() || looks_like_ip_literal(host) {
-        return None;
-    }
-    Some(host)
+    UriAuthority::parse(uri, backslash_ends_authority).map(|authority| authority.host)
 }
 
 type UriHosts<'a> = [ComparableHost<'a>; 2];

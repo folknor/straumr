@@ -15,11 +15,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
     /// session until it returns. If the verifier panics
     /// there, the panic goes on in this future, as if it had run in place.
     ///
-    /// The process has limits on that. While 64 of these threads work for handshakes that
-    /// were given up, or 1024 of them work at all, any handshake with such a verifier can fail
-    /// with [`Error::VerifierUnavailable`](crate::tls::Error::VerifierUnavailable), whose
-    /// source is a [`VerifierLimit`](crate::VerifierLimit). The threads are used again, so a
-    /// verifier has to put back whatever it changes for its thread.
+    /// Checks and signer waits share the threads that the [process](crate::VerifierStats) allows,
+    /// and each is sure of some. A check refused at capacity gives
+    /// [`Error::VerifierUnavailable`](crate::tls::Error::VerifierUnavailable) with a
+    /// [`VerifierLimit`](crate::VerifierLimit) source. A signer wait refused at capacity,
+    /// a thread start failure or a lost result gives [`Error::Worker`](crate::tls::Error::Worker).
+    /// Threads are reused, so a verifier must restore any thread state it changes.
     ///
     /// A single read may also contain application data and a fatal error after
     /// the last handshake message. In that case construction fails and drops

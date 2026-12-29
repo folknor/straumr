@@ -64,7 +64,7 @@ fn the_first_reason_survives_a_later_cut() {
         let hall = &server.hall;
         let term = server.begin();
         let _seat = door.accepted(Position(0), Ok(("busy", PEER))).unwrap();
-        term.stop();
+        term.close(door).unwrap();
         let late = clock.time() + STEP * 6;
         let reason = if forced {
             Cancelled::Forced

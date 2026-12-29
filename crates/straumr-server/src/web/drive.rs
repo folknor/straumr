@@ -79,8 +79,12 @@ pub enum OnDisconnect {
     Ignore,
     /// Drop the source of a streamed reply while it has nothing to send. An
     /// asynchronous source is dropped soon after. A synchronous one on a worker
-    /// is told so once it flushes or has filled a block. On [`blocking::Server`](super::blocking::Server)
-    /// it has the thread of the connection, and finds out by writing.
+    /// is told so once it flushes or has filled a block. On HTTP/1.1 with
+    /// [`blocking::Server`](super::blocking::Server) it has the thread of the
+    /// connection, and finds out by writing.
+    /// On HTTP/2 a half-close leaves handlers and ready replies alone. Each
+    /// source that waits, even later, loses only its own stream and reports
+    /// [`Cancelled::InputEnded`] for that stream.
     EndReply,
     /// Also drop the future of a handler, and of the layers around it, while it
     /// waits, for a place under a [`Concurrency`](super::Concurrency) limit too.
@@ -316,7 +320,8 @@ pub(crate) trait Wire: Runs + Sized {
     /// is returned, and reported or handed over with the last of these. One
     /// that the exchange answers itself it reports by itself, once.
     fn phase(&mut self, _phase: Phase) {}
-    fn stopping(&self) -> bool {
+    /// A stop or a demand for this connection's place, even before its wake arrives.
+    fn woken(&self) -> bool {
         false
     }
     /// False if the request just read must not be served.
@@ -657,8 +662,8 @@ impl<S: Stream> Wire for &mut Socket<S> {
     fn phase(&mut self, phase: Phase) {
         self.io.phase(phase);
     }
-    fn stopping(&self) -> bool {
-        self.io.stopping()
+    fn woken(&self) -> bool {
+        self.io.woken()
     }
     fn head(&mut self, head: bool) -> bool {
         self.io.reads_head(head)
@@ -1190,7 +1195,7 @@ async fn commit<W: Wire>(
     let date = site.cfg.transport.clocks.date();
     // The source may have taken its time, and the head must not promise what
     // can no longer be kept.
-    if w.stopping() || lost(w) {
+    if w.woken() || lost(w) {
         prepared.close();
     }
     Ok(prepared.commit(date.as_ref(), out))
@@ -1392,7 +1397,7 @@ async fn answer<W: Wire>(
         Err(unsent) => {
             let response = unsent.stand_in(app, whose)?;
             let date = clocks.date();
-            let last = w.stopping() || lost(w);
+            let last = w.woken() || lost(w);
             let response = if last { response.close() } else { response };
             let (plan, response) = instead(c, response, date.as_ref(), out)?;
             *outgoing = Outgoing::default();
@@ -1735,7 +1740,7 @@ fn http1<W: Wire>(
                 .is_some_and(|ahead| c.progress_with(ahead.rest()) == Progress::Head);
             if let Some(goodbye) = exchange.finish(&c, unread, begun.into(), || {
                 w.phase(Phase::Head);
-                !w.stopping() && !lost(&mut w) && w.head(true)
+                !w.woken() && !lost(&mut w) && w.head(true)
             }) {
                 close(&mut w, goodbye).await?;
                 return Ok(Next::Over);
@@ -1804,7 +1809,7 @@ fn request<W: Wire>(
             } else {
                 crate::exchange::UploadDisposition::Complete
             },
-            w.stopping(),
+            w.woken(),
         );
         let mut outgoing = Outgoing::default();
         let settle = Settle::new(&state, &whose, w.cut());

@@ -940,6 +940,10 @@ impl<'a> Conn<'a> {
                 continue;
             };
             let look = stream.mail.look();
+            if stream.open && look.end_reply {
+                self.give_up(number);
+                continue;
+            }
             stream.until = look.until;
             if stream.open {
                 self.engine.release(stream.id, look.taken);
@@ -1363,11 +1367,8 @@ impl<'a> Conn<'a> {
             let cut = HeadFailure::Parse(PeerError::UnexpectedEof).failed();
             self.whose.failure(Phase::Head, cut);
         }
-        if self
-            .cfg
-            .on_disconnect
-            .watches(super::drive::WorkPhase::Source)
-        {
+        let policy = self.cfg.on_disconnect;
+        if policy.watches(super::drive::WorkPhase::Handler) {
             let busy = self.streams.values().any(|stream| stream.open);
             let result = if busy {
                 Err(super::drive::gone())
@@ -1376,14 +1377,26 @@ impl<'a> Conn<'a> {
             };
             return self.finish(result);
         }
-        // EOF is not END_STREAM. The engine still has the upload open,
-        // so the reply must finish it with the usual NO_ERROR reset.
-        for stream in self.streams.values() {
-            if stream.open && !stream.complete {
+        let watch = policy.watches(super::drive::WorkPhase::Source);
+        let mut waiting = Vec::new();
+        for (&number, stream) in &self.streams {
+            if !stream.open {
+                continue;
+            }
+            // Response includes buffered replies too. Only a source that
+            // actually waits loses its stream, including after this turn.
+            if watch && stream.mail.end_on_wait() {
+                waiting.push(number);
+            } else if !stream.complete {
+                // EOF is not END_STREAM. The engine still has the upload open,
+                // so the reply must finish it with the usual NO_ERROR reset.
                 let cut = BodyError::Peer(PeerError::UnexpectedEof);
                 let _told = stream.mail.state.fail(cut);
                 stream.mail.stir();
             }
+        }
+        for number in waiting {
+            self.give_up(number);
         }
     }
 
@@ -1942,8 +1955,7 @@ impl<'a> Conn<'a> {
         self.told
             || self.evicted
             || self.farewell.is_some()
-            || (!self.busy_now()
-                && (self.draining || self.engine.is_done() || link.wire().stopping()))
+            || (!self.busy_now() && (self.draining || self.engine.is_done() || link.wire().woken()))
     }
 
     /// Wait for the work that goes on without its client.

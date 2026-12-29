@@ -245,9 +245,9 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Input during a signature | 512 KiB | After so much a driver that waits for a signer reads no more until it is done. No error. |
 | Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by an eighth up to 10 ms. |
 | Skipped early data | 32 KiB | Early data that a server has declined. |
-| TLS workers | 1024 | Shared by verifier jobs, signer waits and executor wakes across the process. At most 32 idle workers stay for up to five seconds. A reservation fails immediately at capacity. |
-| Verifier threads | 1024 | Checks by verifiers that block, on async drivers, in the whole process. More are refused with `Error::VerifierUnavailable`. |
-| Abandoned checks | 64 | With so many of these for handshakes that were given up no other begins. |
+| TLS workers | 1024 | On async drivers, in the whole process: threads for checks by verifiers that block, and for waits for the descriptor of a signer, each until the handshake is woken. At most 32 idle workers stay for up to five seconds. At capacity a check fails at once with `Error::VerifierUnavailable`, and a signer wait with `Error::Worker`. |
+| Guaranteed workers | 64 | So many TLS workers are kept for checks, and as many for signer waits. The rest is for whichever needs them first. |
+| Abandoned checks | 64 | With so many of these for handshakes that were given up no other begins. More is refused with `Error::VerifierUnavailable`. |
 
 ### `straumr-ws`
 
@@ -590,7 +590,8 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
     `peer_alert()` on the TLS error gives the alert, if one of the peer ended the connection.
     The kind of the `io::Error` is `UnexpectedEof` if the connection was cut, `InvalidData` if it did not work
     out with this peer, and `Other` if this side could not do its part: a signer that failed, no randomness, no
-    time, or a verifier that could not check. `tls::Error::into_io` makes the same of an error of
+    time, a verifier that could not check, or no thread for a verifier or a signer (`Error::Worker`, with a
+    `straumr_diagnostics::TlsWorkerFailure`). `tls::Error::into_io` makes the same of an error of
     your own `Connection`.
     Code that does not depend on `straumr-tls` can ask the payload with
     `straumr_base::SaidByPeer::marks`.
@@ -761,8 +762,11 @@ replies.
 
 Once the server sees the end of the client's sending side, it sends no more
 probes. With the default `OnDisconnect::Ignore`, it continues sending replies
-as far as the remaining flow-control windows allow. `OnDisconnect::EndReply`
-and `OnDisconnect::EndRequest` treat that same EOF as a disconnect.
+as far as the remaining flow-control windows allow. With `OnDisconnect::EndReply` handlers
+go on as well, and replies that are ready are sent. Only a stream whose reply waits for its
+source, then or later, is reset with `CANCEL`, and that stream alone is reported, as
+`Cancelled::InputEnded`. `OnDisconnect::EndRequest` treats the same EOF as a disconnect: the
+connection ends with all that is open on it.
 
 ## Telling a timeout from a lost connection
 
@@ -1175,6 +1179,8 @@ Some events say what no error does:
   refusal, and after that for the first that is a minute or more after the last event. `refused` counts
   all since then, this one included, and `since` says how long ago that was. The refusals after the last
   event of a bad time are only counted in the next one, which can be days later.
+- `TlsSignerWaitLimitReached`, at `Warn`: the same for a handshake that got no thread to wait for the
+  descriptor of its signer. The error of that handshake is `Error::Worker`.
 - `TlsKeyLogFailed` identifies a writer by an opaque number and gives both write and flush
   error kinds or reports budget exhaustion. A change in errors or a successful line enables
   reporting again.

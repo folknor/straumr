@@ -148,13 +148,15 @@ impl<'a> Prepared<'a> {
 }
 
 #[test]
-fn a_receipt_keeps_only_settable_attributes() {
+fn copying_metadata_requires_an_explicit_resize() {
     let path = RemotePath::new("x").unwrap();
     let attrs = AttrPatch::from(Attrs {
         file_type: Some(crate::FileType::Directory),
         size: Some(7),
         ..Attrs::default()
     });
+    assert_eq!(attrs, AttrPatch::default());
+    let attrs = AttrPatch::with_size(7);
     for prepared in [
         Prepared::open(&path, OpenOptions::write().truncate(), &attrs),
         Prepared::set_stat(&path, &attrs),

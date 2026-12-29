@@ -1,9 +1,12 @@
-//! What a request says its body is.
+//! Media types: what a request says its body is, and what the application says of a file.
+#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
 use super::{field::unique, is_coded};
+#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
 use crate::{BodyError, BodyFormat, DeclarationError, FieldError, RequestHead};
 use straumr_http_core::grammar::is_token;
 
 /// Nobody may take content in a coding for what it is before that.
+#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
 pub(super) fn uncoded(head: &RequestHead<'_>) -> Result<(), BodyError> {
     if is_coded(head) {
         return Err(BodyError::UnsupportedCoding);
@@ -16,6 +19,7 @@ pub(super) fn uncoded(head: &RequestHead<'_>) -> Result<(), BodyError> {
 /// than one field, or a field that is malformed anywhere or no UTF-8. Nobody then guesses which
 /// part of it was meant, as in `application/json; charset=utf-8, text/plain`. Content in a
 /// coding is refused for that first.
+#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
 pub(super) fn declared<'a>(
     head: &RequestHead<'a>,
     format: BodyFormat,
@@ -30,12 +34,7 @@ pub(super) fn declared<'a>(
     let field = unique(head, "content-type")
         .map_err(refused)?
         .ok_or_else(|| refused(FieldError::Missing))?;
-    let (essence, rest) = field.split_at(super::field::essence(field.as_bytes()).len());
-    let (kind, subtype) = essence
-        .trim_ascii()
-        .split_once('/')
-        .filter(|(a, b)| is_token(a.as_bytes()) && is_token(b.as_bytes()))
-        .ok_or_else(|| refused(FieldError::Malformed))?;
+    let (kind, subtype, rest) = split(field).ok_or_else(|| refused(FieldError::Malformed))?;
     let is = |a: &str, b: &str| kind.eq_ignore_ascii_case(a) && subtype.eq_ignore_ascii_case(b);
     let fits = match format {
         BodyFormat::Json => {
@@ -54,6 +53,20 @@ pub(super) fn declared<'a>(
         return Err(refused(FieldError::Unsupported));
     }
     Ok(parameters)
+}
+
+/// The type, the subtype, and the parameters from the first semicolon on, which nobody has
+/// looked at.
+fn split(field: &str) -> Option<(&str, &str, &str)> {
+    let (essence, rest) = field.split_at(super::field::essence(field.as_bytes()).len());
+    let (kind, subtype) = essence.trim_ascii().split_once('/')?;
+    (is_token(kind.as_bytes()) && is_token(subtype.as_bytes())).then_some((kind, subtype, rest))
+}
+
+/// Whether this is a media type (RFC 9110 section 8.3.1), its parameters included.
+#[cfg(feature = "files")]
+pub(super) fn is_media_type(field: &str) -> bool {
+    split(field).is_some_and(|(_, _, rest)| parse_params(rest, false).is_some())
 }
 
 /// The parameters behind a type or a disposition, from the first semicolon on. A name
@@ -107,7 +120,7 @@ fn parse_params(mut rest: &str, retain: bool) -> Option<Vec<(&str, String)>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "json", feature = "form", feature = "multipart")))]
 mod tests {
     use super::*;
     use crate::{ServerConn, ServerEvent};

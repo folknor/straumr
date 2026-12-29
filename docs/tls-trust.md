@@ -404,7 +404,9 @@ algorithm rules.
 `nameConstraints` extensions are enforced on both in-chain intermediates and
 trust anchors in `RootCertStore`, and on an extra root of `SystemTrust` where it
 provides the trust. A root whose `nameConstraints` cannot be
-parsed is rejected by `add_der` / `add_pem` and left out by `add_all_pem`.
+parsed is rejected by `add_der` / `add_pem` and left out by `add_all_pem`. That goes for
+an IPv4-mapped IPv6 network (below `::ffff:0:0/96`) too: such an address is refused in a certificate, so
+an exclusion of it would hold against nobody.
 
 - **Supported forms:** `dNSName`, `iPAddress`, `rfc822Name` (falling back to
   subject `emailAddress` when no `rfc822Name` SAN is present; requires an ASCII
@@ -460,9 +462,13 @@ whose `RootCertStore` holds no certificate that may issue others (only
 non-issuing pins) does not send `status_request`.
 
 If issuing roots are in the same `RootCertStore` alongside a pin, the client
-*does* request OCSP; a stapled response on the pinned leaf then refuses the
-server unless the store also trusts the leaf's CA. Keep exact pins in a
-`RootCertStore` of their own. A custom `CertificateVerifier` checking against a
+*does* request OCSP, since it cannot know yet which of them the server will need; a stapled
+response on the pinned leaf then refuses the
+server unless the store also trusts the leaf's CA. So a root that has nothing to do with a
+pinned server can turn it from accepted to refused. That is on purpose: a response that was
+asked for has to satisfy, and one that nobody here can verify can be the one by which the CA has
+revoked the certificate. Keep exact pins in a
+`RootCertStore` of their own, or add the CA of the pinned leaf. A custom `CertificateVerifier` checking against a
 store of pins hits the same issue if built-in verification is turned off,
 because an unchecked client always requests OCSP.
 
@@ -623,14 +629,26 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
 An OS call or a verifier of yours that blocks cannot be stopped. On an async
 driver, a handshake that is cancelled or runs into your timeout leaves the check
 running on its thread, which keeps the thread and the TLS session until the
-check returns. While 64 threads work for such handshakes, or 1024 for handshakes
-with a verifier that blocks in all, no other is given out: a handshake that needs one fails with
-`Error::VerifierUnavailable`, whose `source()` is a `straumr_tls::VerifierLimit`.
+check returns. While 64 threads work for such handshakes, no other check begins: a handshake
+that needs one fails with `Error::VerifierUnavailable`, whose `source()` is a
+`straumr_tls::VerifierLimit`.
+
+Checks and the waits for a [signer with a descriptor](timeouts-and-errors.md#straumr-tls) share
+1,024 threads in the whole process. 64 of them are kept for each, so neither can keep the other from
+all of its work, and the rest is for whoever comes first. A handshake that finds none is
+refused at once and does not queue: for a check with the same `Error::VerifierUnavailable` and
+`VerifierLimit::AtOnce`, and for a signer with `Error::Worker`. A thread counts until it has also
+woken its handshake. If the system gives no thread, or one ends without a result, that is
+`Error::Worker` too. The peer hears `internal_error` for all of these, and none says anything about its
+certificate.
+
 The limits are for the whole process, so a verifier of yours that hangs can keep
-`SystemTrust` from being asked, and the other way round. Both go away by
+`SystemTrust` from being asked, and the other way round. They go away by
 themselves as checks return. Give a verifier that waits for something a timeout
-of its own. `straumr-diagnostics` (if enabled) warns with `TlsVerifierLimitReached` when
-handshakes are refused for a limit, and at most once a minute for each of the two.
+of its own. `straumr-diagnostics` (if enabled) warns when handshakes are refused for a limit, at
+most once a minute for each: with `TlsVerifierLimitReached` for either limit on checks, and with
+`TlsSignerWaitLimitReached` for signers. `straumr_tls::VerifierStats::current()` has the limits, how
+many threads are busy with what, and every refusal.
 
 ### Custom checks with `CertificatePolicy`
 

@@ -112,12 +112,12 @@ impl Reserved {
         match self {
             Self::Ecdhe(key) => (key.share(), Sent::Ecdhe(key)),
             Self::X25519MlKem768(key, seed) => {
-                let (dk, ek) = MlKem768DecapsKey::from_seeds(*seed);
+                let (dk, ek) = MlKem768DecapsKey::from_seeds(&seed);
                 let share = Layout::X768.ordered(&key.share(), &ek.to_bytes()).concat();
                 (share, Sent::X25519MlKem768(key, Box::new(dk)))
             }
             Self::P384MlKem1024(key, seed) => {
-                let (dk, ek) = MlKem1024DecapsKey::from_seeds(*seed);
+                let (dk, ek) = MlKem1024DecapsKey::from_seeds(&seed);
                 let share = Layout::P1024.ordered(&key.share(), &ek.to_bytes()).concat();
                 (share, Sent::P384MlKem1024(key, Box::new(dk)))
             }

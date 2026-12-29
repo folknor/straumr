@@ -568,13 +568,16 @@ pub enum Subtree {
 
 impl Subtree {
     /// Interpret text as constraint bases and single addresses as host prefixes.
+    /// For a hierarchical URI, constrain its exact DNS host. Bare hosts and
+    /// leading-dot suffixes are already bases. [`name_constraints`] rejects a
+    /// URI without an unambiguous DNS host when it knows which list to report.
     pub fn from_names(names: &[GeneralName]) -> Vec<Self> {
         names
             .iter()
             .map(|name| match name {
                 GeneralName::Dns(text) => Self::Dns(text.clone()),
                 GeneralName::Email(text) => Self::Email(text.clone()),
-                GeneralName::Uri(text) => Self::UriHost(text.clone()),
+                GeneralName::Uri(text) => Self::UriHost(uri_dns_host(text).unwrap_or(text).into()),
                 GeneralName::DirectoryName(name) => Self::Directory(name.clone()),
                 GeneralName::Ip(ip) => Self::Ip(
                     super::IpSubtree::new(*ip, if ip.is_ipv4() { 32 } else { 128 })
@@ -583,6 +586,27 @@ impl Subtree {
             })
             .collect()
     }
+}
+
+/// The host to constrain for `uri`, by the reading that verification has of it. An issuer has to
+/// mean one host, so this refuses what verification reads around: text outside of printable
+/// ASCII, a backslash or a second `@` in the authority, by which readers find different hosts, and a
+/// port that is no number. A leading dot would make a suffix of the host. The URI then goes
+/// through the ordinary check of a base as it is, and its colon fails there.
+fn uri_dns_host(uri: &str) -> Option<&str> {
+    use crate::ident::{UriAuthority, is_plain_host, strip_trailing_dot};
+    if !uri.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let UriAuthority {
+        userinfo,
+        host,
+        port,
+    } = UriAuthority::parse(uri, false)?;
+    let ambiguous = userinfo.is_some_and(|text| text.contains(['\\', '@']));
+    let numeric = port.is_none_or(|port| port.bytes().all(|b| b.is_ascii_digit()));
+    let host = strip_trailing_dot(host);
+    (!ambiguous && numeric && is_plain_host(host)).then_some(host)
 }
 
 #[derive(Default)]
@@ -638,7 +662,7 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
                 s,
                 TextName::Dns,
                 GeneralNameForm::Dns,
-                s != "." && !matches!(DnsSubtree::from(s.as_str()), DnsSubtree::Invalid),
+                !matches!(DnsSubtree::from(s.as_str()), DnsSubtree::Invalid),
             )?,
             Subtree::Email(s) => text(
                 s,
@@ -657,11 +681,9 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
             )?,
             Subtree::Directory(name) => encode_tlv(GeneralNameForm::Directory as u8, name.to_der()),
             Subtree::Ip(network) => {
+                network.check_base().map_err(|rule| list.breaks(rule))?;
                 let mut bytes = match network.address() {
                     IpAddr::V4(ip) => ip.octets().to_vec(),
-                    IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => {
-                        return Err(list.breaks(ConstraintRule::MappedAddress));
-                    }
                     IpAddr::V6(ip) => ip.octets().to_vec(),
                 };
                 let prefix = usize::from(network.prefix_len());

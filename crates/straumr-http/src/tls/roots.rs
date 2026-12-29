@@ -123,40 +123,47 @@ impl Configured {
                 }
                 Turn::Begin(claim, retry) => {
                     let mut queued = false;
-                    // Acquire the narrower permit first so a group never reserves
-                    // the entire process budget while waiting for itself.
-                    let group = match &self.group {
-                        Some(pool) => Some(pool.0.take_reporting(|| queued = true).await?),
-                        None => None,
-                    };
-                    let place = self.places.take_reporting(|| queued = true).await?;
-                    let settle = move |outcome: Option<&Result<RootCertStore, RootsError>>| {
-                        if let Some(result) = outcome.cloned() {
-                            claim.put(Arc::new(result));
-                        }
-                        drop(group);
-                    };
-                    // Worker diagnostics are gathered until permits and the shared result
-                    // have settled, even if the initiating future has been dropped.
-                    let work = move || {
-                        // panic: Report the failure before resuming on the worker.
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load));
-                        let failure = match &outcome {
-                            Ok(result) => result
-                                .as_ref()
-                                .err()
-                                .map(|e| io::Error::from(e.clone()).kind()),
-                            Err(_) => Some(io::ErrorKind::Other),
+                    // On refusal, release the claim and any permit before reporting.
+                    // An observer can synchronously ask for these same roots.
+                    let attempt = async {
+                        // Acquire the narrower permit first so a group never reserves
+                        // the entire process budget while waiting for itself.
+                        let group = match &self.group {
+                            Some(pool) => Some(pool.0.take_reporting(|| queued = true).await?),
+                            None => None,
                         };
-                        report!(Event::HttpRootLoad {
-                            queued,
-                            retry,
-                            failure
-                        });
-                        // panic: The offload promise carries the payload to the caller.
-                        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                        let place = self.places.take_reporting(|| queued = true).await?;
+                        let waited = queued;
+                        let settle = move |outcome: Option<&Result<RootCertStore, RootsError>>| {
+                            if let Some(result) = outcome.cloned() {
+                                claim.put(Arc::new(result));
+                            }
+                            drop(group);
+                        };
+                        // Worker diagnostics are gathered until permits and the shared result
+                        // have settled, even if the initiating future has been dropped.
+                        let work = move || {
+                            let load = std::panic::AssertUnwindSafe(load);
+                            // panic: Report the failure before resuming on the worker.
+                            let outcome = std::panic::catch_unwind(load);
+                            let failure = match &outcome {
+                                Ok(result) => result
+                                    .as_ref()
+                                    .err()
+                                    .map(|e| io::Error::from(e.clone()).kind()),
+                                Err(_) => Some(io::ErrorKind::Other),
+                            };
+                            report!(Event::HttpRootLoad {
+                                queued: waited,
+                                retry,
+                                failure
+                            });
+                            // panic: The offload promise carries the payload to the caller.
+                            outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                        };
+                        offload::run(place, work, settle).await
                     };
-                    let outcome = offload::run(place, work, settle).await.inspect_err(|e| {
+                    let outcome = attempt.await.inspect_err(|e| {
                         report!(Event::HttpRootLoad {
                             queued,
                             retry,
@@ -191,6 +198,51 @@ mod tests {
             drop(held);
             load.await.unwrap();
         });
+    }
+
+    #[test]
+    fn full_queues_report_once_with_the_wait_and_retry_history() {
+        let group = RootPool(Places::bounded(1, 1));
+        let mut roots = Configured::within(Places::bounded(1, 0));
+        roots.group = Some(group.clone());
+        let _global = roots.places.try_take().unwrap();
+        let held = group.0.try_take().unwrap();
+        let mut waiter = Box::pin(group.0.take());
+        assert!(block_on(poll_once(&mut waiter)).is_none());
+
+        // The first attempt cannot even join the group queue.
+        let (result, events) = straumr_diagnostics::gather(|| block_on(roots.get(works)));
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            events,
+            [Event::HttpRootLoad {
+                queued: false,
+                retry: false,
+                failure: Some(io::ErrorKind::QuotaExceeded),
+            }]
+        );
+        drop(waiter);
+
+        // The retry waits in the group, then finds the process queue full.
+        let (result, events) = straumr_diagnostics::gather(|| {
+            block_on(async {
+                let mut retry = Box::pin(roots.get(works));
+                assert!(poll_once(&mut retry).await.is_none());
+                drop(held);
+                poll_once(&mut retry).await.expect("process queue is full")
+            })
+        });
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            events,
+            [Event::HttpRootLoad {
+                queued: true,
+                retry: true,
+                failure: Some(io::ErrorKind::QuotaExceeded),
+            }]
+        );
+        assert!(group.0.try_take().is_some());
+        assert!(matches!(roots.turn(), Turn::Begin(_, true)));
     }
 
     fn fails() -> Result<RootCertStore, RootsError> {

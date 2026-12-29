@@ -83,13 +83,27 @@ where
 /// ```
 #[derive(Clone)]
 pub struct Dialer {
-    connector: Arc<dyn Connector>,
-    custom_connector: bool,
+    route: Route,
     clock: Option<Arc<dyn Clock>>,
     entropy: Arc<dyn EntropySource>,
     timeout: Duration,
     options: DialOptions,
     address: Option<SocketAddr>,
+}
+
+#[derive(Clone)]
+enum Route {
+    Direct(Box<Direct>),
+    Custom(Arc<dyn Connector>),
+}
+
+impl Route {
+    fn connector(&self) -> &dyn Connector {
+        match self {
+            Self::Direct(direct) => direct.as_ref(),
+            Self::Custom(connector) => connector.as_ref(),
+        }
+    }
 }
 
 impl fmt::Debug for Dialer {
@@ -99,7 +113,7 @@ impl fmt::Debug for Dialer {
             .field("tcp_keepalive", &self.options.keepalive)
             .field("address_override", &self.address.is_some())
             .field("attempt_delay", &self.options.attempt_delay)
-            .field("custom_connector", &self.custom_connector)
+            .field("custom_connector", &matches!(self.route, Route::Custom(_)))
             .finish_non_exhaustive()
     }
 }
@@ -109,9 +123,21 @@ fn dialer_debug_hides_override() {
     let dialer = Dialer::new()
         .with_address(([192, 0, 2, 7], 29741).into())
         .with_connector(Arc::new(Direct::default()));
+    let direct = dialer
+        .clone()
+        .with_direct_tls(crate::TlsPolicy::default())
+        .unwrap();
+    assert!(format!("{direct:?}").contains("custom_connector: false"));
     let text = format!("{dialer:?} {dialer:#?}");
     assert!(text.contains("custom_connector: true") && text.contains("attempt_delay"));
     assert!(!text.contains("192.0.2.7") && !text.contains("29741"));
+}
+
+#[test]
+fn upgrade_io_names_the_failed_operation() {
+    let error = HttpError::with_source(ErrorKind::Transport, std::io::Error::other("peer"));
+    let failure = DialError::Io(crate::IoOperation::Read, error);
+    assert_eq!(failure.to_string(), "reading the WebSocket stream failed");
 }
 
 impl Default for Dialer {
@@ -133,8 +159,7 @@ impl Dialer {
     pub fn new() -> Self {
         Self {
             // budget: fixed
-            connector: Arc::new(Direct::default()),
-            custom_connector: false,
+            route: Route::Direct(Box::default()),
             clock: None,
             // budget: fixed
             entropy: Arc::new(OsRng),
@@ -193,18 +218,19 @@ impl Dialer {
     ///
     /// Returns the connector's configuration error, including TLS setup failures.
     pub fn check(&self) -> Result<(), DialError> {
-        self.connector.check().map_err(DialError::from)
+        self.route.connector().check().map_err(DialError::from)
     }
 
     /// Configure a direct route and require usable static TLS settings at
     /// startup. A per-host factory is checked for conflicting settings and
     /// runs only on a TLS request. Cleartext URLs remain usable.
-    pub fn with_direct_tls(self, policy: crate::TlsPolicy) -> Result<Self, DialError> {
+    pub fn with_direct_tls(mut self, policy: crate::TlsPolicy) -> Result<Self, DialError> {
         policy
             .check_required()
             .map_err(|e| DialError::TlsSetup(HttpError::with_source(ErrorKind::TlsSetup, e)))?;
         // budget: fixed
-        Ok(self.with_connector(Arc::new(Direct(policy))))
+        self.route = Route::Direct(Box::new(Direct(policy)));
+        Ok(self)
     }
 
     /// Opens streams through `connector`, such as the `HttpConnector` of
@@ -241,8 +267,7 @@ impl Dialer {
     /// ```
     #[must_use]
     pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Self {
-        self.connector = connector;
-        self.custom_connector = true;
+        self.route = Route::Custom(connector);
         self
     }
 
@@ -440,7 +465,7 @@ impl Dialer {
             tls_peer,
             origin_handshake: handshake,
             ..
-        } = target.connect(self.connector.as_ref()).await?.into_parts();
+        } = target.connect(self.route.connector()).await?.into_parts();
         let mut io = DialIo::new(io, deadline.clone(), connection);
         if !matches!(route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(
@@ -667,7 +692,7 @@ impl fmt::Display for DialError {
             Self::Connector(_) => f.write_str("the connector failed"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Response(e) => f.write_str(crate::error::unverified(e)),
-            Self::Io(operation, _) => write!(f, "the stream broke during upgrade {operation:?}"),
+            Self::Io(operation, _) => f.write_str(operation.failure()),
             Self::UpgradeTimeout => f.write_str("timed out waiting for the upgrade"),
             Self::ConnectorTimeout(error) => f.write_str(match error.connect_stage() {
                 Some(ConnectStage::Resolve) => "timed out looking up the host",

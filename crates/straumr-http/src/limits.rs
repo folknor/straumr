@@ -86,11 +86,12 @@ macro_rules! limits {
         /// The setting responsible for a configuration refusal.
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
         #[non_exhaustive]
-        pub enum ClientSetting { Addresses, MaxConnectionsPerHost, $($id,)+ }
+        pub enum ClientSetting { Addresses, MaxConnectionsPerHost, SchemePolicy, $($id,)+ }
         impl ClientSetting {
             pub fn path(self)->&'static str {
                 match self {
                     Self::Addresses=>"addresses",
+                    Self::SchemePolicy=>"scheme_policy",
                     Self::MaxConnectionsPerHost=>"max_connections_per_host",
                     $(Self::$id=>concat!("limits.",stringify!($field)),)+
                 }

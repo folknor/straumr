@@ -12,7 +12,7 @@ cpu::entry! { ArmAes =>
 }
 cpu::entry! { ArmAes =>
     /// GHASH of the whole blocks of `blocks` into the accumulator `x`.
-    pub(super) fn ghash_blocks(x: u128, hpow: &HTable, blocks: &[u8]) -> u128 = ghash_blocks_kernel;
+    pub(super) fn ghash_blocks(x: u128, hpow: &HTable, blocks: &[[u8; 16]]) -> u128 = ghash_blocks_kernel;
 }
 
 /// The eight powers H through H^8 in GCM order.
@@ -187,13 +187,13 @@ pub(in crate::cipher) fn ghash_group8(
 }
 
 /// Aggregated GHASH, the NEON analogue of the x86 kernels: folds
-/// whole 16-byte `blocks` (length a multiple of 16) into `x`, eight blocks
+/// whole 16-byte `blocks` into `x`, eight blocks
 /// per reduction using the precomputed powers `hpow[i] = H^{i+1}`; a
 /// `≥ 4`-block remainder folds as one four-block group and the final
 /// `< 4`-block tail folds serially. Returns the same value as repeated
 /// `gf_mul(x ⊕ bᵢ, h)`.
 #[target_feature(enable = "aes,neon")]
-fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[u8]) -> u128 {
+fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[[u8; 16]]) -> u128 {
     // `x` and the powers are `u128`, so their little-endian bytes
     // already are the reflected representation; the message blocks are
     // reversed by `load_rev` when they are big-endian GCM blocks.
@@ -205,7 +205,7 @@ fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[u8]) -> u128 {
 
     let xb = x.to_le_bytes();
     let mut acc = cpu::from_array(&xb);
-    let (groups, rest) = blocks.as_chunks::<16>().0.as_chunks::<8>();
+    let (groups, rest) = blocks.as_chunks::<8>();
     for group in groups {
         acc = ghash_group8(acc, &h, group);
     }

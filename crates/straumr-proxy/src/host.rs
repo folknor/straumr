@@ -90,6 +90,32 @@ impl HostPattern {
         };
         Some(Self::Below { domain, apex })
     }
+    /// A wildcard operates on ASCII bytes. IDNA encodes a whole label at once,
+    /// so a wildcard inside a Unicode label has no equivalent ASCII spelling.
+    pub(crate) fn glob(text: &str) -> Option<String> {
+        let mut pattern = String::new();
+        for label in text.split(['.', '。', '．', '｡']) {
+            if label.is_empty() {
+                return None;
+            }
+            if !pattern.is_empty() {
+                pattern.push('.');
+            }
+            if label.contains(['*', '?']) {
+                if !label.is_ascii() {
+                    return None;
+                }
+                pattern.push_str(label);
+            } else {
+                // A numeric label on its own would parse as an IPv4 address.
+                let Host::Domain(name) = literal(&format!("{label}.test"))? else {
+                    return None;
+                };
+                pattern.push_str(name.strip_suffix(".test")?);
+            }
+        }
+        Some(pattern)
+    }
     pub(crate) fn is_name(&self) -> bool {
         matches!(self, Self::Below { .. } | Self::Exact(Host::Domain(_)))
     }

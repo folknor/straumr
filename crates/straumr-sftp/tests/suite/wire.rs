@@ -95,9 +95,10 @@ impl WireAttrs {
         }
     }
 
-    /// What a client sends of these: no type bits and no empty list.
+    /// What a client sends of these: metadata conversion omits size, type bits and empty lists.
     fn sent_by_client(&self) -> Self {
         Self {
+            size: None,
             mode: self.mode.map(|mode| mode & 0o7777),
             extended: self.extended.clone().filter(|list| !list.is_empty()),
             ..self.clone()

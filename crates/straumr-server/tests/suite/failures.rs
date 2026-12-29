@@ -106,7 +106,7 @@ fn hung_up_on(addr: SocketAddr) {
     connect(addr).read_to_end(&mut out).unwrap();
     assert!(out.is_empty(), "{out:?}");
 }
-fn failures(events: Vec<ListenerEvent>)-> Vec<(Phase, FailureCause, io::Error)> {
+fn failures(events: Vec<ListenerEvent>) -> Vec<(Phase, FailureCause, io::Error)> {
     let failure = |event| match event {
         ListenerEvent::Failure {
             phase,

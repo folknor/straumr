@@ -339,11 +339,11 @@ fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
         let rule = if numeric && host.bytes().any(|b| b.is_ascii_digit()) {
             Rule::AddressGlob(host.into())
         } else if syntax.name_globs_only {
-            Rule::NameGlob(host.into())
+            Rule::NameGlob(HostPattern::glob(host)?)
         } else {
             // Desktop lists keep their own matching against the written host.
             // Narrowing a reversed KDE list would send more traffic direct.
-            Rule::Glob(host.into())
+            Rule::Glob(HostPattern::glob(host)?)
         };
         return Some((rule, port));
     }
@@ -644,6 +644,21 @@ mod tests {
         assert!(!format!("{:?}", lost.skipped()).contains("10.0.0.0"));
         assert!(!lost.matches(&target));
     }
+    #[test]
+    fn wildcard_names_use_the_same_ascii_labels_as_targets() {
+        let target = Target::parse("http://pc1.blå.office/").unwrap();
+        for dialect in [Dialect::NoProxy, Dialect::WinInet, Dialect::KdeReversed] {
+            let list = Bypass::parse("pc?.blå.office", dialect);
+            assert!(list.skipped().is_empty());
+            assert_eq!(list.matches(&target), dialect != Dialect::KdeReversed);
+            let lost = Bypass::parse("pø?.blå.office", dialect);
+            assert_eq!(lost.skipped()[0].text(), "pø?.blå.office");
+            assert!(!lost.matches(&target));
+        }
+        let other = Target::parse("http://elsewhere.test/").unwrap();
+        assert!(Bypass::parse("pc?.blå.office", Dialect::KdeReversed).matches(&other));
+    }
+
     proptest::proptest! {
         #[test]
         fn any_list_parses(text in ".{0,200}", host in "[a-z0-9.]{1,40}") {

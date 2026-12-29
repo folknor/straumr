@@ -3,10 +3,6 @@ use super::*;
 use crate::transport::http_scheme;
 use straumr_http_core::{Scheme, Status};
 
-fn can_forward_cross_origin(name: &HeaderName, value: &HeaderValue) -> bool {
-    [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT].contains(name) && !value.is_sensitive()
-}
-
 pub use straumr_http_core::fields::ReservedHeader;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,7 +203,7 @@ impl RequestPolicy {
         let decode = Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
-            && (!left_origin || can_forward_cross_origin(&USER_AGENT, agent))
+            && (!left_origin || repeat::can_forward_cross_origin(&USER_AGENT, agent))
             && !headers.contains_key(USER_AGENT)
         {
             headers
@@ -259,34 +255,6 @@ pub(super) struct Sent {
     pub decoded_limit: DecodedBytes,
     retry: Option<Body>,
     decode: Plan,
-}
-
-/// Whether a request that got `kind` for an answer, on a connection from the pool, is
-/// made again under [`Replay::StaleConnection`].
-///
-/// [`ErrorKind::ConnectionClosed`] is about a request that had not gone out at all, so
-/// it does not matter here what ended the connection for the others.
-pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> bool {
-    let gone = matches!(
-        kind,
-        ErrorKind::ConnectionClosed
-            | ErrorKind::Transport
-            | ErrorKind::Truncated
-            | ErrorKind::GoAway(_)
-            | ErrorKind::PingTimeout
-    );
-    // New methods recognized by http require a replay policy decision.
-    let repeatable = matches!(
-        *method,
-        Method::GET
-            | Method::HEAD
-            | Method::OPTIONS
-            | Method::TRACE
-            | Method::PUT
-            | Method::DELETE
-            | Method::QUERY
-    );
-    gone && loss.silent() && (loss.unprocessed() || repeatable)
 }
 
 impl Admitted {
@@ -407,7 +375,6 @@ impl RedirectPolicy {
             Redirect::Manual => return RedirectStep::Final,
             Redirect::SameOrigin(n) | Redirect::Follow(n) => n.get(),
         };
-        use straumr_http_core::status::RedirectKind;
         let Some(kind) = head.status.redirect() else {
             return RedirectStep::Final;
         };
@@ -426,27 +393,12 @@ impl RedirectPolicy {
         };
         let origin = url.origin();
         let cross_origin = origin != *from;
-        let rewrite = match kind {
-            RedirectKind::MayRewritePost => sent.head.method == Method::POST,
-            RedirectKind::SeeOther => sent.head.method != Method::HEAD,
-            RedirectKind::Preserve => false,
-        };
         if cross_origin && matches!(self.mode, Redirect::SameOrigin(_)) {
             return RedirectStep::Refused(RedirectRefusal::CrossOrigin);
         }
-        if cross_origin && !rewrite && !sent.retry.as_ref().is_some_and(Body::is_empty) {
-            return RedirectStep::Refused(RedirectRefusal::CrossOriginBody);
-        }
-        enum Transition {
-            Get,
-            Preserve(Body),
-        }
-        let transition = if rewrite {
-            Transition::Get
-        } else if let Some(body) = sent.retry.take() {
-            Transition::Preserve(body)
-        } else {
-            return RedirectStep::Refused(RedirectRefusal::UnreplayableBody);
+        let transition = match repeat::redirect(kind, cross_origin, &sent.head, &mut sent.retry) {
+            Ok(transition) => transition,
+            Err(reason) => return RedirectStep::Refused(reason),
         };
         if self.followed >= cap {
             return RedirectStep::Refused(RedirectRefusal::TooManyRedirects);
@@ -456,40 +408,8 @@ impl RedirectPolicy {
         {
             return RedirectStep::Refused(RedirectRefusal::Downgrade);
         }
-        let mut headers = sent.head.headers.clone();
-        if cross_origin {
-            // A list such as Accept can be split over several field lines.
-            // Keep their order and apply the policy to each value.
-            headers.retain(|name, value| can_forward_cross_origin(name, value));
-        }
-        let (method, body, expect_continue) = match transition {
-            Transition::Preserve(body) => (
-                sent.head.method.clone(),
-                body,
-                sent.head
-                    .upload
-                    .is_some_and(|plan| plan.expect == straumr_http_core::ContinueState::Waiting),
-            ),
-            Transition::Get => {
-                // The GET has no upload. Its fields must not describe or
-                // authenticate the bytes of the original request.
-                for name in [
-                    CONTENT_TYPE,
-                    CONTENT_DISPOSITION,
-                    CONTENT_ENCODING,
-                    CONTENT_RANGE,
-                    CONTENT_LANGUAGE,
-                    CONTENT_LOCATION,
-                    HeaderName::from_static("content-digest"),
-                    HeaderName::from_static("repr-digest"),
-                    HeaderName::from_static("content-md5"),
-                    HeaderName::from_static("digest"),
-                ] {
-                    headers.remove(name);
-                }
-                (Method::GET, Body::empty(), false)
-            }
-        };
+        let (method, body, expect_continue, mut headers) =
+            transition.apply(&sent.head, cross_origin);
         sent.decode.redirect(&mut headers);
         let request = Request {
             url,
@@ -651,6 +571,7 @@ mod tests {
                     for method in [
                         Method::POST,
                         Method::PATCH,
+                        Method::CONNECT,
                         "query".parse().unwrap(),
                         "CUSTOM".parse().unwrap(),
                     ] {
@@ -1098,6 +1019,73 @@ mod tests {
             };
             assert_eq!(next.request.never_index_target, expected);
             admitted = next;
+        }
+    }
+
+    #[test]
+    fn a_change_of_origin_cannot_turn_a_conditional_write_into_an_unconditional_one() {
+        let other = &["https://other.test/"];
+        for code in [307, 308] {
+            for (method, name, value) in [
+                (Method::DELETE, "If-Match", r#""v1""#),
+                (Method::PUT, "if-none-match", "*"),
+                (
+                    Method::PATCH,
+                    "if-unmodified-since",
+                    "Sun, 06 Nov 1994 08:49:37 GMT",
+                ),
+                (Method::POST, "idempotency-key", "once"),
+            ] {
+                let request = || {
+                    Request::new(method.clone(), URL)
+                        .unwrap()
+                        .header(name, value)
+                        .unwrap()
+                };
+                let mut policy = follow();
+                assert!(matches!(
+                    step(&mut policy, request(), code, other),
+                    Ok(RedirectStep::Refused(
+                        RedirectRefusal::CrossOriginPrecondition
+                    ))
+                ));
+                let RedirectStep::Follow { next, .. } =
+                    step(&mut policy, request(), code, &["/same"]).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(next.request.method, method);
+                assert_eq!(next.request.headers[name], value);
+            }
+        }
+    }
+
+    #[test]
+    fn only_safe_methods_can_be_preserved_across_origins() {
+        let other = &["https://other.test/"];
+        for method in [
+            Method::DELETE,
+            Method::POST,
+            Method::PUT,
+            "CUSTOM".parse().unwrap(),
+        ] {
+            let req = Request::new(method, URL).unwrap();
+            assert!(matches!(
+                step(&mut follow(), req, 307, other),
+                Ok(RedirectStep::Refused(RedirectRefusal::CrossOriginMethod))
+            ));
+        }
+        for code in [301, 302, 303] {
+            let req = Request::new(Method::POST, URL)
+                .unwrap()
+                .header("idempotency-key", "once")
+                .unwrap();
+            let RedirectStep::Follow { next, .. } = step(&mut follow(), req, code, other).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(next.request.method, Method::GET);
+            assert!(!next.request.headers.contains_key("idempotency-key"));
         }
     }
 

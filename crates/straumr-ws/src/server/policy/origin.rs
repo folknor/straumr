@@ -127,6 +127,7 @@ impl OriginPolicy {
     ///
     /// # Errors
     ///
+    /// [`ConfigError::EmptyOrigins`] for an empty list or
     /// [`ConfigError::OriginEntry`] for an entry that is not such an
     /// origin; nothing is built.
     ///
@@ -135,12 +136,16 @@ impl OriginPolicy {
     /// ```
     /// use straumr_ws::{ConfigError, OriginPolicy};
     ///
+    /// assert_eq!(OriginPolicy::allow(&[]), Err(ConfigError::EmptyOrigins));
     /// assert!(OriginPolicy::allow(&["https://a.example", "http://[::1]:8080"]).is_ok());
     /// for bad in ["https://a.example/", "a.example", "null", "ftp://a.example", "https://u@a.example"] {
     ///     assert_eq!(OriginPolicy::allow(&[bad]), Err(ConfigError::OriginEntry(0)), "{bad}");
     /// }
     /// ```
     pub fn allow(origins: &[&str]) -> Result<Self, ConfigError> {
+        if origins.is_empty() {
+            return Err(ConfigError::EmptyOrigins);
+        }
         // budget: caller
         let mut list = Vec::with_capacity(origins.len());
         for (index, entry) in origins.iter().enumerate() {

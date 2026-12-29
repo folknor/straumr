@@ -1,8 +1,6 @@
 //! Direct document transport for PAC. No resolver or proxy connector is constructed.
-use super::{
-    Runtime, limits,
-    load::{dial, ran_out},
-};
+use super::{Runtime, limits};
+use crate::error::{dial, ran_out};
 use crate::{
     FileFailure, PacFetchFailure, TlsPolicy,
     work::aside::{aside, bounded::read_within},

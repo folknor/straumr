@@ -443,7 +443,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
     // Copies of the moduli, which can be the primes of an RSA key: wiped below.
     let mut n: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].n));
     let mut rr: [Zv<V>; K] = core::array::from_fn(|k| zv_from(&ms[k].rr));
-    let k0: [u64; K] = core::array::from_fn(|k| *ms[k].k0);
+    let k0: Zeroizing<[u64; K]> = Zeroizing::new(core::array::from_fn(|k| *ms[k].k0));
     let mut one = Zv::<V>::ZERO;
     one.0[0][0] = 1;
     let ones = [&one; K];
@@ -452,7 +452,7 @@ fn ladder_kernel<const V: usize, const K: usize>(
         to_digits(x, &mut z.digits_mut()[..d]);
         z
     };
-    let mul = |a: [&Zv<V>; K], b: [&Zv<V>; K]| amm::<V, K>(a, b, &n, k0, d);
+    let mul = |a: [&Zv<V>; K], b: [&Zv<V>; K]| amm::<V, K>(a, b, &n, *k0, d);
 
     // The Montgomery one, R mod n (below 2n).
     let mut one_m = mul(core::array::from_fn(|k| &rr[k]), ones);

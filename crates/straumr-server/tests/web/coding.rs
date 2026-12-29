@@ -304,7 +304,7 @@ fn an_app_compresses_what_its_layers_have_let_through() {
     );
     assert_eq!(response.header_value("seen"), Some(&b"yes"[..]));
     let vary: Vec<_> = response.header_list("vary").collect();
-    assert_eq!(vary, [&b"Accept-Encoding"[..], b"Origin"]);
+    assert_eq!(vary, [&b"Accept-Encoding"[..]]);
     assert_eq!(gunzip(reply).1, text);
 
     let reply = ask(&app, "/private");

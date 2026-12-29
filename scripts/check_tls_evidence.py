@@ -51,7 +51,7 @@ WORDING = [
     ("ROOT_BUNDLE_BYTES", ROOTS, "Bundles must be regular files of at most {size}"),
     ("HASHED_ROOT_BYTES", ROOTS, "hashed files /// regular files of at most {size}."),
     ("ABANDONED_VERIFIER_THREADS", ABANDONED, "const LIMIT: usize = {plain};"),
-    ("VERIFIER_REFUSALS_QUIET", ABANDONED, "let quiet = Duration::from_secs({plain});"),
+    ("WORKER_REFUSALS_QUIET", ABANDONED, "let quiet = Duration::from_secs({plain});"),
     ("certificates", TRUST, "At most **{n} certificates** in the chain"),
     ("certificate_bytes", TRUST, "At most **{kib} KiB** per certificate"),
     ("chain_bytes", TRUST, "**{kib} KiB** total across the pool"),
@@ -74,7 +74,8 @@ WORDING = [
     ("REVOCATION_FETCH", TRUST, "with a {n}-second accumulative fetch timeout"),
     ("DETAILS", TIMEOUTS, "`TlsDetailOmitted` if there are more than {n}, since"),
     ("ABANDONED_VERIFIER_THREADS", TRUST, "While {plain} threads work for such handshakes"),
-    ("VERIFIER_THREADS", TRUST, "or {plain} for handshakes"),
+    ("CREW_THREADS", TRUST, "share {n} threads in the whole process"),
+    ("GUARANTEED_THREADS", TRUST, "{plain} of them are kept for each"),
     ("DEFAULT_CERTIFICATE_MESSAGE", TIMEOUTS, "`ClientAuth::max_certificate_message` | {size} |"),
     ("MIN_CERTIFICATE_MESSAGE", TIMEOUTS, "stapled to it. From {size} to"),
     ("MAX_CERTIFICATE_MESSAGE", TIMEOUTS, "to {size}. A longer one is `TlsLimit::CertificateMessage`"),
@@ -94,7 +95,9 @@ WORDING = [
      "An empty queue accepts one larger write. This limit does not apply to handshake output. |"),
     ("SIGNER_LISTEN_BYTES", TIMEOUTS, "| Input during a signature | {size} |"),
     ("REJECTED_EARLY_DATA_BUDGET", TIMEOUTS, "| Skipped early data | {size} |"),
-    ("VERIFIER_THREADS", TIMEOUTS, "| Verifier threads | {plain} |"),
+    ("CREW_THREADS", TIMEOUTS, "| TLS workers | {plain} |"),
+    ("GUARANTEED_THREADS", TIMEOUTS, "| Guaranteed workers | {plain} |"),
+    ("CREW_IDLE", TIMEOUTS, "At most {plain} idle workers stay"),
     ("ABANDONED_VERIFIER_THREADS", TIMEOUTS, "| Abandoned checks | {plain} |"),
 ]
 
@@ -162,9 +165,9 @@ def guide_errors():
              f"before, and never by more than {last} milliseconds")
     if pause not in " ".join(signing.replace("///", "").split()):
         yield f"SignerPause: expected {pause!r}"
-    if (limits["VERIFIER_REFUSALS_QUIET"] != "Duration::from_secs(60)"
+    if (limits["WORKER_REFUSALS_QUIET"] != "Duration::from_secs(60)"
             or any("a minute or more" not in guides[path] for path in (EVENTS, TIMEOUTS))):
-        yield "verifier refusal notices must agree on one minute"
+        yield "worker refusal notices must agree on one minute"
     for path in (TLS / "src/x509").rglob("*.rs"):
         if re.search(r"///.*\b\d+ extensions\b", path.read_text(encoding="utf-8")):
             yield f"{path}: refer to ParseLimit::Extensions"

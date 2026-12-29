@@ -168,11 +168,12 @@ macro_rules! keys {
             pub fn try_generate<R: RngCore + CryptoRng>(
                 rng: &mut R,
             ) -> Result<(Self, $ek), RngError> {
-                Ok(Self::from_seeds(KeySeeds::try_generate(rng)?))
+                Ok(Self::from_seeds(&KeySeeds::try_generate(rng)?))
             }
 
-            /// ML-KEM.KeyGen_internal for deterministic tests. Both seeds are secret.
-            pub fn from_seeds(seeds: KeySeeds) -> (Self, $ek) {
+            /// ML-KEM.KeyGen_internal. Borrow both secret seeds so a boxed
+            /// reservation is wiped in place when its owner drops it.
+            pub fn from_seeds(seeds: &KeySeeds) -> (Self, $ek) {
                 let [d, z] = &*seeds.0;
                 let mut dk = Self(Zeroizing::new([0; Self::BYTES]));
                 $set::keygen(d, z, &mut dk.0[..]);

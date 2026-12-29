@@ -58,7 +58,8 @@ pub(super) use crt::{RsaCrt, derive_crt};
 pub(super) fn crt_for_test(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> BoxedUint {
     raw_private_crt(key, c, pair)
 }
-#[cfg(test)]
+// For the memcheck of this module alone.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn full_for_test(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> BoxedUint {
     raw_private_full_width(key, c, pair)
 }

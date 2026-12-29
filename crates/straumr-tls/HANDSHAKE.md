@@ -57,12 +57,21 @@ can what was negotiated. Two goodbyes without a failure change nothing for an ex
 A certificate verifier that says it blocks, as `SystemTrust` does on Windows and macOS, is asked
 on another thread by the asynchronous driver. Nothing can stop such a check. A handshake that is
 given up leaves it behind, with its thread and its session, until the verifier returns. The process
-has two limits on such threads, for all verifiers together. While 64 of them work for handshakes that
+has limits on such threads, for all verifiers together, which `VerifierStats` tells. Once
+`abandoned_limit` of them work for handshakes that
 were given up, no other handshake gets one, so attempts that are repeated against a system that hangs
-do not pile up. At most 1024 are at work at all, so that is the worst that handshakes given up
+do not pile up. At most `at_once_limit` are at work at all, so that is the worst that handshakes given up
 together can leave.
-A handshake that needs one more fails with `Error::VerifierUnavailable`, whose source is a
-`VerifierLimit`, and the driver tries to tell the peer `internal_error`. It does not queue. The driver
+
+The driver also waits on such a thread for the descriptor of a signer. Checks and these waits share
+`thread_limit` threads, with those that have no work at the moment. `guaranteed` of them are kept for
+each of the two, and the rest is for whichever comes first. A thread counts for its work until it has also
+woken the task of the handshake.
+
+A handshake that needs one more thread for a check fails with `Error::VerifierUnavailable`, whose source is a
+`VerifierLimit`, and one that needs it for its signer with `Error::Worker`. So does one for which the system
+starts no thread, or whose thread ended without a result. In each case the driver tries to tell the peer
+`internal_error`, and nothing queues. The driver
 cannot tell which input of a handshake leads to the verifier, so each piece takes a place among these
 until the handshake is complete, and a handshake can be refused although its peer was verified. If a
 verifier never returns, its place is gone for as long as the process lives: a verifier that waits

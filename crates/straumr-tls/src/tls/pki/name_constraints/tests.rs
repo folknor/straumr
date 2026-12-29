@@ -28,7 +28,8 @@ mod propagation;
 /// "no subjectAltName extension at all" (the CN fallback keys off
 /// extension presence). `leaf_extra` is appended to the leaf's
 /// extensions verbatim (raw SAN encodings the typed builder cannot
-/// express). Returns `(root, int, leaf)`.
+/// express). They are signed without the checks of issuance, which refuses
+/// constraints that a verifier has to deal with. Returns `(root, int, leaf)`.
 #[allow(clippy::too_many_arguments)]
 fn build_nc_chain(
     root_nc: Option<crate::x509::Extension>,
@@ -58,14 +59,15 @@ fn build_nc_chain(
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     root_exts.extend(root_nc);
-    let root = Certificate::self_signed_with_extensions(
+    let root = Certificate::fixture_with_extensions(
         &root_signer,
         &root_name,
+        &root_name,
+        &root_signer.public_key(),
         &validity(),
         1,
         &root_exts,
-    )
-    .unwrap();
+    );
 
     let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
         basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
@@ -76,7 +78,7 @@ fn build_nc_chain(
         int_exts.push(subject_alt_name(int_sans).unwrap());
     }
     let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
-    let int = Certificate::issue_with_extensions(
+    let int = Certificate::fixture_with_extensions(
         &root_signer,
         &root_name,
         int_subject,
@@ -84,8 +86,7 @@ fn build_nc_chain(
         &validity(),
         2,
         &int_exts,
-    )
-    .unwrap();
+    );
 
     let mut leaf_exts = alloc::vec![
         basic_constraints(crate::x509::DeclaredRole::EndEntity),
@@ -99,7 +100,7 @@ fn build_nc_chain(
     }
     leaf_exts.extend_from_slice(leaf_extra);
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture_with_extensions(
         &int_signer,
         int_subject,
         leaf_subject,
@@ -107,8 +108,7 @@ fn build_nc_chain(
         &validity(),
         3,
         &leaf_exts,
-    )
-    .unwrap();
+    );
     (root, int, leaf)
 }
 
@@ -273,7 +273,11 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
     for (base, name, other, form) in cases {
         let encoded = [base.to_der()];
         let one = encoded.as_slice();
-        let bases = crate::x509::Subtree::from_names(core::slice::from_ref(&base));
+        // `from_names` would take the host out of a URL.
+        let bases = match &base {
+            Uri(text) => alloc::vec![crate::x509::Subtree::UriHost(text.clone())],
+            other => crate::x509::Subtree::from_names(core::slice::from_ref(other)),
+        };
         assert!(
             crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
                 permitted: &bases,

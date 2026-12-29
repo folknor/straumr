@@ -42,7 +42,7 @@ struct Meta<'a> {
     parsed: EntityTag<'a>,
     modified: Option<SystemTime>,
     encoding: ContentCoding,
-    mime: &'a str,
+    mime: ContentType<'a>,
 }
 impl Meta<'_> {
     fn plan(&self, h: &RequestHead<'_>, now: Option<SystemTime>) -> Delivery {
@@ -73,7 +73,7 @@ impl Meta<'_> {
         let content = |code| {
             let mut r = response(code)
                 .header("accept-ranges", "bytes")
-                .header("content-type", self.mime);
+                .header("content-type", self.mime.as_str());
             if self.encoding != ContentCoding::Identity {
                 r = r.header("content-encoding", self.encoding.token());
             }
@@ -111,7 +111,64 @@ pub struct Asset {
     pub encoding: ContentCoding,
     pub etag: &'static str,
 }
-/// Invalid metadata for an embedded resource.
+/// A media type for the `Content-Type` of a file, checked when it is made. So a mistake shows
+/// at setup, and not as a 500 for each request.
+///
+/// ```
+/// use straumr_server::web::files::{AssetError, ContentType};
+///
+/// assert!(ContentType::new("text/html; charset=utf-8").is_ok());
+/// for bad in ["", "html", "text/html; charset", "text/plain\r\nx: y"] {
+///     assert_eq!(ContentType::new(bad), Err(AssetError::InvalidContentType));
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentType<'a>(&'a str);
+impl<'a> ContentType<'a> {
+    /// `type/subtype`, with any parameters behind it (RFC 9110 section 8.3.1).
+    pub fn new(value: &'a str) -> Result<Self, AssetError> {
+        let field = straumr_http_core::grammar::is_field_value(value.as_bytes());
+        if !field || value.trim_ascii() != value || !super::media::is_media_type(value) {
+            return Err(AssetError::InvalidContentType);
+        }
+        Ok(Self(value))
+    }
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[test]
+fn a_content_type_is_one_well_formed_media_type() {
+    for value in [
+        "",
+        "  ",
+        "text",
+        "text/",
+        "/plain",
+        "text/plain ",
+        "text/plain, text/html",
+        "text/plain; charset",
+        "text/plain; x=\"open",
+        "text/plain\r\nx: y",
+        "text/plain; x=\"\0\"",
+    ] {
+        assert_eq!(
+            ContentType::new(value),
+            Err(AssetError::InvalidContentType),
+            "{value:?}"
+        );
+    }
+    for value in [
+        "text/plain",
+        "text/plain; charset=utf-8",
+        "a/b+c; d=\"e, f\"",
+    ] {
+        assert_eq!(ContentType::new(value).map(ContentType::as_str), Ok(value));
+    }
+}
+
+/// Invalid resource metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetError {
     InvalidContentType,
@@ -122,7 +179,7 @@ pub enum AssetError {
 impl std::fmt::Display for AssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::InvalidContentType => "invalid embedded Content-Type field",
+            Self::InvalidContentType => "invalid media type for Content-Type",
             Self::InvalidStrongTag => "expected a quoted strong entity tag",
             Self::DuplicateCoding => "duplicate embedded content coding",
             Self::DuplicateTag => "embedded variants share an entity tag",
@@ -134,17 +191,14 @@ impl std::error::Error for AssetError where Self: Send + Sync + 'static {}
 /// Immutable representations of one resource. The publisher must change
 /// a tag whenever the bytes it identifies change.
 pub struct Embedded<'a> {
-    mime: &'a str,
+    mime: ContentType<'a>,
     variants: Vec<(Asset, EntityTag<'static>)>,
 }
 impl<'a> Embedded<'a> {
-    /// Check the field value, codings and validators once before serving.
+    /// Check the [media type](ContentType), codings and validators once before serving.
     pub fn new(mime: &'a str, assets: &[Asset]) -> Result<Self, AssetError> {
-        if mime.trim().is_empty() || !straumr_http_core::grammar::is_field_value(mime.as_bytes()) {
-            return Err(AssetError::InvalidContentType);
-        }
         let mut set = Self {
-            mime,
+            mime: ContentType::new(mime)?,
             variants: Vec::new(),
         };
         for &asset in assets {

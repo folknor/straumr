@@ -293,7 +293,14 @@ impl Connection<Server> {
     fn refuse(&mut self, stream: StreamId, reason: Rejection, end_stream: bool) -> Handled {
         self.events.push_back(Queued::Rejected { stream, reason });
         let code = StreamError::Fields(reason).code();
-        let paid = self.pay_for_reset();
+        // Only the first ACK proves the client knows the cap. Later window
+        // increases cannot restore this allowance. A withheld ACK must
+        // still leave a bound on the work of refusing requests.
+        let paid = if reason == Rejection::TooManyStreams && !self.initial_settings_acked {
+            self.ledger.control()?
+        } else {
+            self.pay_for_reset()
+        };
         self.answer(&Frame::RstStream { stream, code })?;
         let window = self.windows.stream_window;
         self.remember_late(Late::unopened(stream, window, end_stream));

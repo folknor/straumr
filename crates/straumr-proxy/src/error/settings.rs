@@ -61,7 +61,6 @@ impl SettingsProgramFailure {
         }
     }
 
-    #[cfg(any(unix, windows, feature = "pac"))]
     pub(crate) fn says(&self) -> Says {
         match self {
             // The thread that read the output is gone, which says nothing of the program.
@@ -141,7 +140,6 @@ impl NativeSettingsFailure {
         }
     }
 
-    #[cfg(any(unix, windows, feature = "pac"))]
     pub(crate) fn says(&self) -> Says {
         match self {
             Self::Worker(_) => Says::Here,

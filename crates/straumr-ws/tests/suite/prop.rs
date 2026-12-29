@@ -544,7 +544,12 @@ proptest! {
         let web = |p: &(String, String, Option<u16>)| p.0.eq_ignore_ascii_case("http") || p.0.eq_ignore_ascii_case("https");
         let entries: Vec<String> = allowed.iter().filter(|p| web(p)).map(serialize).collect();
         let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let policy = straumr_ws::OriginPolicy::allow(&refs).unwrap();
+        let policy = straumr_ws::OriginPolicy::allow(&refs);
+        if refs.is_empty() {
+            prop_assert_eq!(policy, Err(straumr_ws::ConfigError::EmptyOrigins));
+            return Ok(());
+        }
+        let policy = policy.unwrap();
         let expect = web(&origin) && allowed.iter().filter(|p| web(p)).any(|a| reference_same(a, &origin));
         prop_assert_eq!(policy.permits(Some(&serialize(&origin)), "unused.example"), expect);
     }

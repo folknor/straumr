@@ -11,16 +11,7 @@ pub(super) struct Reading {
 }
 
 pub(super) fn cache_settings_error(error: &Error, budget: Budget) -> Retention {
-    match error {
-        Error::SettingsProgram { cause, .. } => cause.says().retention(budget),
-        Error::KdeSettings { cause, .. } => cause.says().retention(budget),
-        Error::MacOsSettings(cause) | Error::WinHttpSettings(cause) => {
-            cause.says().retention(budget)
-        }
-        Error::SystemRead(inner) => cache_settings_error(inner, budget),
-        // A custom reader can return any other error.
-        _ => Retention::Keep,
-    }
+    error.says().retention(budget)
 }
 
 impl Resolver {

@@ -284,7 +284,7 @@ pub const MAX_PAYLOAD_LEN: u64 = i64::MAX as u64;
 /// assert_eq!(len, 6);
 /// ```
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameHeader {
     /// Whether this is the final frame of its message.
     pub fin: bool,
@@ -296,6 +296,27 @@ pub struct FrameHeader {
     pub mask: Option<[u8; 4]>,
     /// The payload length.
     pub payload_len: u64,
+}
+
+impl core::fmt::Debug for FrameHeader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FrameHeader")
+            .field("fin", &self.fin)
+            .field("rsv", &self.rsv)
+            .field("opcode", &self.opcode)
+            .field("masked", &self.mask.is_some())
+            .field("payload_len", &self.payload_len)
+            .finish()
+    }
+}
+
+#[test]
+fn header_debug_hides_the_key() {
+    let header = FrameHeader::new(Opcode::Text, true, 5);
+    let a = header.with_mask([11; 4]);
+    let b = header.with_mask([22; 4]);
+    assert_eq!(format!("{a:?} {a:#?}"), format!("{b:?} {b:#?}"));
+    assert_ne!(format!("{header:?}"), format!("{a:?}"));
 }
 
 const SHORT: u8 = 126;

@@ -113,7 +113,12 @@ pub mod field;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod headers;
-#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+#[cfg(any(
+    feature = "json",
+    feature = "form",
+    feature = "multipart",
+    feature = "files"
+))]
 mod media;
 #[cfg(feature = "multipart")]
 pub mod multipart;

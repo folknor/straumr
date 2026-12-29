@@ -313,6 +313,19 @@ Bench: NONE - needs Windows; http-callers with TCP there would show it.
   Blocking and async drivers share one concept, "external work is outstanding", with
   `signer | verifier` as its two kinds, and `new_awaiting` can bound both. The engine side belongs to the
   reader of `src/tls/`; the need for it is visible only from here.
+- **Reading a private key for RSA-PSS.** `PrivateCodec` in `crates/straumr-crypto` calls `id-RSASSA-PSS` public-only.
+  RFC 4055 allows it in PKCS#8, and `openssl genpkey -algorithm RSA-PSS` writes it. The crates verify, certify and
+  serve such leaves, so people have to convert the key file. `AnyPrivateKey` has nowhere to keep the restriction that
+  the key carries.
+  Bench: N/A
+- **A policy for the signature of a CSR on itself.** Certificates, CRLs and OCSP responses have
+  `verify_signature_with_policy`. `CertificationRequest` has only `verify_self_signed`, which takes RSA with SHA-1, and
+  `RequestReview` does not show the algorithm, so a CA has to know to look.
+  Bench: N/A
+- **The debug data of a peer's `GOAWAY`.** The HTTP/2 engine drops it, and `PeerGoAway` has the code and the last
+  stream alone. An operator who is cut off with `ENHANCE_YOUR_CALM` cannot see the peer's reason. It would be a bounded
+  copy behind an accessor, shown as untrusted text.
+  Bench: N/A
 
 ## Settled: leave as it is
 

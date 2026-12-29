@@ -409,6 +409,12 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
     // alone in the store, and with the root there too.
     let not_itself = || Some(Fault::at(Reason::ExactAnchorRequired, 0));
     let unknown = || Some(Fault::at(Reason::UnknownIssuer, 0));
+    let forbidden = || {
+        Some(Fault::at(
+            Reason::ForbiddenKeyUsage(KeyUsageBit::KeyCertSign),
+            0,
+        ))
+    };
     let by_root = Some(&root);
     for (what, der, may_issue, alone, beside) in [
         ("own CA", v3(None, &own, true, issues), true, None, None),
@@ -438,6 +444,15 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
             None,
         ),
         ("pin", v3(by_root, &above, false, signs), false, None, None),
+        // Same usage as the CA above, but no CA status. Neither the
+        // exact pin nor the issuer can authorize that usage.
+        (
+            "end entity with keyCertSign",
+            v3(by_root, &above, false, issues),
+            false,
+            forbidden(),
+            forbidden(),
+        ),
     ] {
         let mut roots = RootCertStore::new();
         roots.add_der(der.clone()).unwrap();

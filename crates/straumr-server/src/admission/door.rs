@@ -378,7 +378,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
 
     /// Close the listeners, and turn away whoever waits. The error of the last listener if that
     /// had failed, also if a stop came before anybody has looked.
-    pub fn close(mut self) -> io::Result<()> {
+    pub(super) fn close(mut self) -> io::Result<()> {
         // Or the system goes on connecting peers for all of the drain time, whom nobody will ever
         // answer, and a successor cannot have the address.
         self.listeners.clear();

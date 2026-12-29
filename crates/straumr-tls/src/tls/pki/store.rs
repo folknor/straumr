@@ -333,6 +333,10 @@ impl RootCertStore {
     /// Whether anybody here may issue certificates and is not distrusted. All
     /// others are trusted as themselves or not at all. It stops at the first one,
     /// so a bundle of roots costs no more than a small store.
+    ///
+    /// At ClientHello the path is unknown. Suppressing status_request for
+    /// a mixed store would let adding one pin silence revocations on every
+    /// ordinary CA path, including those unrelated to the pin.
     pub(crate) fn has_issuer(&self) -> bool {
         self.anchors.list.iter().any(|anchor| {
             anchor.issues()

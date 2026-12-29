@@ -25,7 +25,7 @@ fn a_431_also_needs_confirmation() {
         info: &info,
         whose: Whose::default(),
         threads: &threads,
-        input: client.output().to_vec(),
+        input: said(&mut client),
         since: Instant::now(),
     });
     digest(&mut conn, &mut crate::web::drive::memory_link());

@@ -435,6 +435,51 @@ fn rst(stream: u32) -> Vec<u8> {
 }
 
 #[test]
+fn settings_ack_requires_the_last_byte_of_its_own_frame() {
+    for missing in [0, 1] {
+        let mut conn = ServerConn::new(Config::new());
+        let bytes = conn.output();
+        let end = 9 + usize::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+        conn.consume_output(end - missing);
+        let mut c = Client::new();
+        let events = run(
+            &mut conn,
+            &c.frame(&Frame::Settings(Settings::ack())).take(),
+        );
+        if missing == 0 {
+            assert!(events.is_empty());
+            assert!(conn.settings_acked());
+        } else {
+            assert_eq!(
+                events,
+                [Ev::Error(ConnErrorKind::Protocol(
+                    Violation::UnsolicitedSettingsAck
+                ))]
+            );
+            assert!(!conn.settings_acked());
+        }
+    }
+}
+
+#[test]
+fn a_second_settings_ack_needs_the_window_increase_to_have_left() {
+    let (mut conn, _) = open(Config::new().window_growth(WindowGrowth::DEFAULT));
+    conn.grow_window(512 * 1024);
+    assert!(!conn.output().is_empty());
+    let ack = Client::bare()
+        .frame(&Frame::Settings(Settings::ack()))
+        .take();
+    run_ok(&mut conn, &ack);
+    assert!(!conn.settings_acked());
+    assert_eq!(
+        run(&mut conn, &ack),
+        [Ev::Error(ConnErrorKind::Protocol(
+            Violation::UnsolicitedSettingsAck
+        ))]
+    );
+}
+
+#[test]
 fn test_server_preface_is_written_at_once() {
     let mut conn = ServerConn::new(Config::new());
     let out = Reader::new().read(&mut conn);
