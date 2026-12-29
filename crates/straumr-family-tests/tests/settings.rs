@@ -457,6 +457,8 @@ fn guide_server() {
         handshake_timeout,
         head_grace,
         accept_retry,
+        listener_poll_retry,
+        worker_retry,
         drain_timeout,
     } = a;
     let blocking::Config {
@@ -643,8 +645,9 @@ fn guide_server() {
                 "| Interval | Default | What it controls |",
                 &[
                     field!(TransportConfig, read_slice.get()),
-                    // Admission has a retry delay. Disconnect polling belongs to blocking::Config.
                     field!(Admission, accept_retry),
+                    field!(Admission, listener_poll_retry.get()),
+                    field!(Admission, worker_retry.get()),
                     field!(blocking::Config, disconnect_poll_interval.get()),
                     field!(web::blocking::Server, poll_retry.get()),
                 ],

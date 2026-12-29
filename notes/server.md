@@ -27,16 +27,6 @@ place is said in the hygiene accounts.
 
 # Admission and shutdown
 
-## SRV-004 - One delay serves three purposes
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**The accept delay does three jobs.** `Admission::accept_retry` and the interval table in `docs/timeouts-and-errors.md` describe failed accepts. `blocking/listener.rs::Starter` also pauses the entire loop after failure to poll listeners and after failure to reserve a worker. Changing a per-listener retry therefore changes two server-wide waits. `AcceptBackoff::fail` and `Starter::retry_at` independently add `wait_step(delay)` to system time. They agree today. The web blocking server's separate `poll_retry` is easy to mistake for the listener poll setting. Give the three operations explicit policy names, deriving any shared delay in one method. Use the existing nonzero duration type for positive pauses, as for `disconnect_poll_interval`. Check which listeners can progress for each failure with deliberately different delay values and check the maximum pause cap. Include all three effects in the guide.
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`admission.rs::AcceptBackoff::fail` and `blocking/listener.rs::Starter::retry_at` both make accept_retry a system-time pause capped by `straumr_time::wait_step`. The latter is used for poll and worker failures. They agree even for MAX, which here means one MAX_WAIT pause, unlike an unlimited admission deadline. Give the interval a nonzero type and a single method for the real retry instant. Keep per-listener failure streaks independent. `admission.rs::a_wait_without_a_limit_is_not_timed_but_a_pause_ends` fixes this distinction.
-
 ## SRV-006 - The state for a stop is kept twice and changed in order
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*

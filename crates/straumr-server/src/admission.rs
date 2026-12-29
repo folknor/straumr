@@ -17,10 +17,11 @@ impl Admission {
     /// expire immediately, and zero capacities refuse work. A retry pause
     /// must be positive so a persistent accept error cannot spin the listener.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
-        if self.accept_retry.is_zero() {
-            return Err(InvalidSetting::NoAcceptRetry);
-        }
-        Ok(())
+        self.accept_pause().map(drop)
+    }
+
+    fn accept_pause(&self) -> Result<crate::NonZeroDuration, InvalidSetting> {
+        crate::NonZeroDuration::new(self.accept_retry).ok_or(InvalidSetting::NoAcceptRetry)
     }
 
     #[cfg(feature = "web")]
@@ -37,6 +38,11 @@ impl Admission {
     }
 }
 
+/// A host pause always ends, even when the configured duration is MAX.
+pub(crate) fn retry_at(now: Instant, pause: crate::NonZeroDuration) -> Instant {
+    now + straumr_time::wait_step(pause.get())
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AcceptBackoff {
     /// Kept once it is over, until the next successful accept.
@@ -50,8 +56,8 @@ impl AcceptBackoff {
     }
 
     /// The delay is a pause and no timeout, so there is always another try.
-    pub(crate) fn fail(&mut self, now: Instant, delay: Duration) {
-        self.retry = Some(now + straumr_time::wait_step(delay));
+    pub(crate) fn fail(&mut self, now: Instant, delay: crate::NonZeroDuration) {
+        self.retry = Some(retry_at(now, delay));
     }
 }
 
@@ -455,6 +461,24 @@ mod tests {
     }
 
     #[test]
+    fn listener_and_worker_pauses_are_independent() {
+        let now = Instant::now();
+        let config = Admission {
+            accept_retry: STEP,
+            listener_poll_retry: crate::NonZeroDuration::new(STEP * 2).unwrap(),
+            worker_retry: crate::NonZeroDuration::new(STEP * 3).unwrap(),
+            ..Admission::default()
+        };
+        let mut first = AcceptBackoff::default();
+        let second = AcceptBackoff::default();
+        first.fail(now, config.accept_pause().unwrap());
+        assert_eq!(first.until(now), Some(now + STEP));
+        assert_eq!(second.until(now), None);
+        assert_eq!(retry_at(now, config.listener_poll_retry), now + STEP * 2);
+        assert_eq!(retry_at(now, config.worker_retry), now + STEP * 3);
+    }
+
+    #[test]
     fn a_wait_without_a_limit_is_not_timed_but_a_pause_ends() {
         let now = Instant::now();
         let almost = Duration::MAX - Duration::from_nanos(1);
@@ -469,7 +493,7 @@ mod tests {
             queue.expire(|| now + MAX_WAIT * 9, |_| panic!("expired early"));
         }
         let mut backoff = AcceptBackoff::default();
-        backoff.fail(now, Duration::MAX);
+        backoff.fail(now, crate::NonZeroDuration::MAX);
         assert_eq!(backoff.until(now), Some(now + MAX_WAIT));
         assert_eq!(backoff.until(now + MAX_WAIT), None);
     }

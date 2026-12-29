@@ -76,7 +76,7 @@ pub(crate) struct Door<L, S, D: Driver> {
     hall: Arc<Hall<D>>,
     sink: EventSink,
     limit: usize,
-    accept_retry: Duration,
+    accept_retry: crate::NonZeroDuration,
     /// The number of the first listener.
     first: usize,
     /// None for one that failed for good. It keeps its index.
@@ -112,7 +112,11 @@ impl<L, S, D: Driver> Door<L, S, D> {
             hall,
             sink,
             limit: admission.max_connections,
-            accept_retry: admission.accept_retry,
+            #[expect(
+                clippy::expect_used,
+                reason = "the listener validates admission before opening the door"
+            )]
+            accept_retry: admission.accept_pause().expect("validated admission"),
             first,
             listeners: listeners.collect(),
             cursor: 0,

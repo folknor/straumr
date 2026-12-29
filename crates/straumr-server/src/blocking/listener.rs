@@ -817,7 +817,8 @@ impl Ready {
             workers,
             events: events.clone(),
             transport,
-            accept_retry: admission.accept_retry,
+            listener_poll_retry: admission.listener_poll_retry,
+            worker_retry: admission.worker_retry,
         };
         let Events { stop, sink } = &events;
         let on = sources.iter().enumerate();
@@ -867,7 +868,8 @@ struct Starter<R> {
     workers: Threads,
     events: Events,
     transport: crate::TransportConfig,
-    accept_retry: Duration,
+    listener_poll_retry: crate::NonZeroDuration,
+    worker_retry: crate::NonZeroDuration,
 }
 
 impl<R, N> Starter<R>
@@ -941,7 +943,7 @@ where
                     }
                     // Without a wait nobody is accepted either, whatever a listener's own
                     // pause says.
-                    stop.pause(wait.until, self.retry_at());
+                    stop.pause(wait.until, Self::retry_at(self.listener_poll_retry));
                     continue;
                 }
             }
@@ -955,9 +957,9 @@ where
     }
 
     /// When to try again what the system has refused, by its own time.
-    fn retry_at(&self) -> Instant {
+    fn retry_at(pause: crate::NonZeroDuration) -> Instant {
         // real-time: a clock that stands still must not keep the server from it.
-        Instant::now() + straumr_time::wait_step(self.accept_retry)
+        crate::admission::retry_at(Instant::now(), pause)
     }
 
     /// Start a connection.
@@ -1016,7 +1018,7 @@ where
                 // The peer is not to wait for the end of the pause.
                 drop(slot);
                 // Not past the end of anybody's wait.
-                stop.pause(door.next_deadline(), self.retry_at());
+                stop.pause(door.next_deadline(), Self::retry_at(self.worker_retry));
             }
         }
     }

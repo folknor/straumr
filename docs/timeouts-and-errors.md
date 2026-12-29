@@ -168,8 +168,10 @@ These intervals control how often the server checks or retries something.
 | Interval | Default | What it controls |
 | --- | --- | --- |
 | `TransportConfig::read_slice` | 100 ms | Interval at which a blocking read looks for what cannot end its wait (capped at one day): a stop of your own on a connection that you drive yourself, the calls of a stream that was taken over, and a clock that does not keep the system's time. |
-| `Admission::accept_retry` | 25 ms | Positive pause before retrying a failed accept. Zero is rejected. |
-| `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. Otherwise the end wakes it at once. |
+| `Admission::accept_retry` | 25 ms | Pause on the affected listener after a failed accept. Other listeners can progress. Zero is rejected. |
+| `Admission::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
+| `Admission::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
+| `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` and `HandlerRecovered` report transitions. Otherwise the end wakes it at once. |
 | `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,

@@ -267,6 +267,10 @@ pub struct Admission {
     pub head_grace: Duration,
     /// Backoff after a recoverable accept failure, by the time of the system.
     pub accept_retry: Duration,
+    /// Server-wide pause when polling blocking listeners fails.
+    pub listener_poll_retry: NonZeroDuration,
+    /// Server-wide pause after failing to reserve a blocking worker.
+    pub worker_retry: NonZeroDuration,
     /// Time for admitted exchanges to finish after the listener stops.
     pub drain_timeout: Duration,
 }
@@ -279,6 +283,8 @@ impl Default for Admission {
             handshake_timeout: tuning::DEFAULT_HANDSHAKE_TIMEOUT,
             head_grace: tuning::DEFAULT_HEAD_GRACE,
             accept_retry: tuning::DEFAULT_ACCEPT_RETRY,
+            listener_poll_retry: const { NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap() },
+            worker_retry: const { NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap() },
             drain_timeout: tuning::DEFAULT_DRAIN_TIMEOUT,
         }
     }
