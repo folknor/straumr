@@ -101,7 +101,7 @@ fn an_upgraded_stream_hears_a_late_close_after_a_loss() {
                 let Message::Close(Some(close)) = ws.read().unwrap() else {
                     panic!("no Close")
                 };
-                assert_eq!(close.code, CloseCode::POLICY_VIOLATION);
+                assert_eq!(close.code(), CloseCode::POLICY_VIOLATION);
             }
             assert!(went(ws.read().unwrap_err()));
             let took = start.elapsed();
