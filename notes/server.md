@@ -398,12 +398,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 `multipart::find` recognizes CRLF, double dash and refused padding as boundary candidates, including partial lookahead. `scan` classifies the pair again. `advance` independently maps the first pair to Headers or Tail. They agree on accepted suffixes. Return a typed delimiter from one recognizer that can also say incomplete, ordinary content or refused padding. The first boundary requires a delimiter, while a near miss in data can be content. Preserve that context and the independent slow oracle in the cut tests.
 
-## SRV-064 - Faults of the application become general I/O errors
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Application faults can become generic I/O errors.** `Reply::invalid` stores static sentences in InvalidInput and `compress.rs::zstd` returns Other with "stalled encoder". The server's safe formatter in `../failure.rs` recognizes concrete registered payloads, including FileError and NoValue. It cannot grant these strings the same treatment as a known type. Give invalid reply construction and encoder progress failures typed reasons with safe Display and Debug, including the encoder operation. Test both direct replies and the listener's formatted failure. Keep foreign causes behind the existing formatter.
-
 ## SRV-065 - A body format allows declarations that are never right
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

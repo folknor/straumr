@@ -83,8 +83,8 @@ pub use concurrency::{Concurrency, NoPlace, Place};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
 pub use refusal::Refusal;
+pub use reply::{InvalidReply, Reply, Trailers};
 use reply::{Producer, Reader, ReplyBody, SyncReader, Upgrade};
-pub use reply::{Reply, Trailers};
 pub use routes::{CollectionLimits, Route, Routes};
 pub mod blocking;
 pub(crate) mod drive;
@@ -104,7 +104,7 @@ pub mod coding;
 #[cfg(feature = "compression")]
 mod compress;
 #[cfg(feature = "compression")]
-pub use compress::{Compression, ZstdLevel, worth_compressing};
+pub use compress::{Compression, EncoderOperation, ZstdLevel, ZstdStalled, worth_compressing};
 pub mod conditional;
 #[cfg(feature = "files")]
 pub mod files;

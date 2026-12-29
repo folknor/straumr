@@ -467,3 +467,26 @@ fn the_payload_of_a_shared_error_does_not_speak_for_another() {
     assert_eq!(unshared(&other).kind(), io::ErrorKind::InvalidData);
     assert!(goodbye(Err(other)).is_err());
 }
+
+#[cfg(feature = "web")]
+#[test]
+fn reply_faults_keep_their_reason_in_listener_diagnostics() {
+    use crate::web::{InvalidReply, Reply};
+    let reply = Reply::from(crate::FinalStatus::SWITCHING_PROTOCOLS);
+    let error = reply.error().unwrap();
+    let reason = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<InvalidReply>()
+        .unwrap();
+    assert_eq!(*reason, InvalidReply::MissingProducer);
+    let ended = Failed::application(io::Error::other(*reason)).ended(Phase::Response);
+    assert!(format!("{ended:?}").contains("MissingProducer"));
+    #[cfg(feature = "compression")]
+    {
+        use crate::web::{EncoderOperation, ZstdStalled};
+        let ended = Failed::application(io::Error::other(ZstdStalled(EncoderOperation::Flush)))
+            .ended(Phase::Response);
+        assert!(format!("{ended:?}").contains("Flush"));
+    }
+}

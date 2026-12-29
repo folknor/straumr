@@ -197,7 +197,13 @@ mod tests {
         })
         .take(2 << 20)
         .collect();
-        super::super::zstd(&mut enc, &data, super::super::Then::End, &mut Vec::new()).unwrap();
+        super::super::zstd(
+            &mut enc,
+            &data,
+            super::super::EncoderOperation::End,
+            &mut Vec::new(),
+        )
+        .unwrap();
         let used = Idle::Zstd(level, Box::new(enc.into_compressor()));
         let both = used.charge() + Idle::Gzip(Box::new(Deflater::new())).charge();
         assert!(both <= SPARE_ENCODERS, "{both}");

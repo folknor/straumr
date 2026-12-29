@@ -23,15 +23,15 @@ impl Codec {
             Self::Zstd(level, enc) => Idle::Zstd(level, Box::new(enc.into_compressor())),
         }
     }
-    fn run(&mut self, data: &[u8], then: Then, out: &mut Vec<u8>) -> io::Result<()> {
+    fn run(&mut self, data: &[u8], then: EncoderOperation, out: &mut Vec<u8>) -> io::Result<()> {
         match self {
             Self::Gzip(enc, crc) => {
                 crc.update(data);
                 enc.push(data, out);
                 match then {
-                    Then::More => {}
-                    Then::Flush => enc.flush(out),
-                    Then::End => {
+                    EncoderOperation::More => {}
+                    EncoderOperation::Flush => enc.flush(out),
+                    EncoderOperation::End => {
                         enc.finish(out);
                         out.extend_from_slice(&crc.clone().finalize().to_le_bytes());
                         out.extend_from_slice(&enc.len().to_le_bytes());
@@ -43,9 +43,19 @@ impl Codec {
         }
     }
 }
+/// The Zstandard encoder neither consumed input nor produced output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZstdStalled(pub EncoderOperation);
+impl std::fmt::Display for ZstdStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Zstandard encoder stalled during {:?}", self.0)
+    }
+}
+impl std::error::Error for ZstdStalled {}
+
 /// What comes behind the bytes that an encoder is given.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Then {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderOperation {
     More,
     /// Nothing for now, so all that there was has to come out.
     Flush,
@@ -109,7 +119,7 @@ impl Setup {
         match self {
             Self::Gzip { .. } => {
                 let mut out = Vec::new();
-                Encoder::new(self).run(data, Then::End, &mut out)?;
+                Encoder::new(self).run(data, EncoderOperation::End, &mut out)?;
                 Ok(out)
             }
             // It goes by the size, and needs none of the buffers of a stream.
@@ -138,7 +148,7 @@ impl Encoder {
             begun: false,
         }
     }
-    fn run(&mut self, data: &[u8], then: Then, out: &mut Vec<u8>) -> io::Result<()> {
+    fn run(&mut self, data: &[u8], then: EncoderOperation, out: &mut Vec<u8>) -> io::Result<()> {
         let mut codec = match self.codec.take() {
             Some(codec) => codec,
             None => self.setup.start()?,
@@ -155,7 +165,7 @@ impl Encoder {
         } else {
             self.begun = true;
         }
-        if then == Then::End {
+        if then == EncoderOperation::End {
             // The last output may take long to send, and the reply may be kept.
             spares::keep(codec.rest());
         } else {
@@ -174,13 +184,13 @@ impl Drop for Encoder {
 fn zstd(
     enc: &mut mzstd::EncoderSessionOwned,
     mut data: &[u8],
-    then: Then,
+    then: EncoderOperation,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let op = match then {
-        Then::More => mzstd::Operation::Continue,
-        Then::Flush => mzstd::Operation::Flush,
-        Then::End => mzstd::Operation::End,
+        EncoderOperation::More => mzstd::Operation::Continue,
+        EncoderOperation::Flush => mzstd::Operation::Flush,
+        EncoderOperation::End => mzstd::Operation::End,
     };
     let mut block = [0; BLOCK];
     loop {
@@ -191,26 +201,26 @@ fn zstd(
         data = &data[p.consumed..];
         let done = match p.status {
             mzstd::EncoderStatus::Finished => true,
-            mzstd::EncoderStatus::NeedsInput => then != Then::End,
+            mzstd::EncoderStatus::NeedsInput => then != EncoderOperation::End,
             mzstd::EncoderStatus::NeedsOutput => false,
         };
         if done && data.is_empty() {
             return Ok(());
         }
         if p.produced == 0 && p.consumed == 0 {
-            return Err(io::Error::other("stalled encoder"));
+            return Err(io::Error::other(ZstdStalled(then)));
         }
     }
 }
 impl BodyFilter for Encoder {
     fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        self.run(data, Then::More, out)
+        self.run(data, EncoderOperation::More, out)
     }
     fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        self.run(&[], Then::Flush, out)
+        self.run(&[], EncoderOperation::Flush, out)
     }
     fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        self.run(&[], Then::End, out)
+        self.run(&[], EncoderOperation::End, out)
     }
 }
 /// A zstd compression level.

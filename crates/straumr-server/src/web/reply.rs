@@ -243,6 +243,24 @@ pub(super) enum ReplyBody {
     Upgrade(Box<Upgrade>),
 }
 
+/// A response and its producer or handoff disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidReply {
+    MissingProducer,
+    InvalidHandoff,
+    SwitchingStream,
+}
+impl std::fmt::Display for InvalidReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingProducer => "a stream or upgrade needs a producer or handoff",
+            Self::InvalidHandoff => "a handoff needs a bodyless 101 or CONNECT success",
+            Self::SwitchingStream => "a switching response cannot carry a stream",
+        })
+    }
+}
+impl std::error::Error for InvalidReply {}
+
 /// What went wrong with a request, beside the reply that came of it.
 #[derive(Default)]
 pub(super) struct Trouble {
@@ -373,7 +391,7 @@ const _: () = assert!(size_of::<Reply>() < 128);
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
         if response.body_bytes().is_none() || response.status().switches_protocols() {
-            return Self::invalid("a stream or upgrade needs a producer or handoff");
+            return Self::invalid(InvalidReply::MissingProducer);
         }
         Self::new(response, ReplyBody::Buffered)
     }
@@ -604,7 +622,7 @@ impl Reply {
         }
         self
     }
-    fn invalid(message: &'static str) -> Self {
+    fn invalid(message: InvalidReply) -> Self {
         let mut reply = Self::new(crate::invalid_response(), ReplyBody::Buffered);
         reply.trouble().error = Some(io::Error::new(io::ErrorKind::InvalidInput, message));
         reply
@@ -613,7 +631,7 @@ impl Reply {
         if !matches!(response.body_bytes(), Some([]))
             || response.status().handoff_candidate().is_none()
         {
-            return Self::invalid("a handoff needs a bodyless 101 or CONNECT success");
+            return Self::invalid(InvalidReply::InvalidHandoff);
         }
         Self::new(response, ReplyBody::Upgrade(Box::new(upgrade)))
     }
@@ -775,7 +793,7 @@ impl Reply {
     }
     pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
         if head.status().switches_protocols() {
-            return Self::invalid("a switching response cannot carry a stream");
+            return Self::invalid(InvalidReply::SwitchingStream);
         }
         let response = match len {
             Some(n) => head.content_length(n),

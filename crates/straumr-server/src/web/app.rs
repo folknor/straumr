@@ -5,7 +5,7 @@ use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
 /// A rejected intermediate path or a request head that could not hold the final path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RewriteError {
     /// Zero-based position in registration order.
     pub step: usize,

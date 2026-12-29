@@ -1039,6 +1039,12 @@ ours! {
         #[cfg(feature = "web")]
         crate::web::NoValue,
         #[cfg(feature = "web")]
+        crate::web::InvalidReply,
+        #[cfg(feature = "web")]
+        crate::web::RewriteError,
+        #[cfg(feature = "compression")]
+        crate::web::ZstdStalled,
+        #[cfg(feature = "web")]
         crate::web::NoWorker,
         #[cfg(feature = "web")]
         crate::web::Refusal,
@@ -1094,11 +1100,12 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     if let Some(crate::web::outbox::Failure(source)) = error.downcast_ref() {
         return Some(Known::Around("Failure", source));
     }
-    let known = plain(error)
-        .or_else(|| straumr_http_core::known(error))
-        .or_else(|| straumr_time::known(error));
+    let known = plain(error).or_else(|| straumr_http_core::known(error));
+    // TLS already visits time.
     #[cfg(feature = "tls")]
     let known = known.or_else(|| straumr_tls::known(error));
+    #[cfg(not(feature = "tls"))]
+    let known = known.or_else(|| straumr_time::known(error));
     known
 }
 
