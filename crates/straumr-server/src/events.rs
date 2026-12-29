@@ -41,7 +41,7 @@ pub use straumr_diagnostics::ServerWaitsFor as WaitsFor;
 ///
 /// The first is one. Zero is for what has no connection.
 pub fn next_connection_id() -> u64 {
-    straumr_diagnostics::next_connection_id()
+    straumr_diagnostics::ConnectionId::next().get()
 }
 
 /// Best-effort reports. The `id` of a connection is from [`next_connection_id`], or
@@ -210,7 +210,10 @@ impl ListenerTransport {
     }
 }
 impl ListensOn {
-    fn diagnostic(&self, server: u64) -> straumr_diagnostics::Event {
+    fn diagnostic(
+        &self,
+        server: Option<straumr_diagnostics::ServerId>,
+    ) -> straumr_diagnostics::Event {
         use straumr_diagnostics::ServerTransport;
         straumr_diagnostics::Event::ServerListening {
             server,
@@ -377,7 +380,7 @@ impl fmt::Debug for ListenerEvent {
 }
 impl ListenerEvent {
     /// Tell the process-wide diagnostics, for this server.
-    fn report(&self, server: u64) {
+    fn report(&self, server: Option<straumr_diagnostics::ServerId>) {
         if let Self::Listening { listeners } = self {
             for on in listeners {
                 straumr_diagnostics::report!(on.diagnostic(server));
@@ -389,11 +392,14 @@ impl ListenerEvent {
         }
     }
     /// The one event that says the same, if there is one.
-    fn diagnostic(&self, server: u64) -> Option<straumr_diagnostics::Event> {
+    fn diagnostic(
+        &self,
+        server: Option<straumr_diagnostics::ServerId>,
+    ) -> Option<straumr_diagnostics::Event> {
         use straumr_diagnostics::{Event, ServerConnection};
         let connection = |id: &u64, listener: &usize| ServerConnection {
             server,
-            id: *id,
+            id: straumr_diagnostics::ConnectionId::inherited(*id),
             listener: *listener,
         };
         Some(match self {
@@ -552,7 +558,7 @@ impl Failing {
 /// default is that of no server.
 #[derive(Default)]
 pub(crate) struct Counts {
-    server: u64,
+    server: Option<straumr_diagnostics::ServerId>,
     pub rejected: AtomicU64,
     sampled: AtomicU64,
     sampling: std::sync::atomic::AtomicBool,
@@ -585,13 +591,12 @@ impl Counts {
     }
     /// Those of a server, which this gives its number.
     pub fn of_server() -> Self {
-        static LAST: AtomicU64 = AtomicU64::new(0);
         Self {
-            server: straumr_diagnostics::allocate(&LAST).get(),
+            server: Some(straumr_diagnostics::ServerId::next()),
             ..Self::default()
         }
     }
-    pub fn server(&self) -> u64 {
+    pub fn server(&self) -> Option<straumr_diagnostics::ServerId> {
         self.server
     }
 }
@@ -623,7 +628,7 @@ impl ServerStats {
         Self(counts)
     }
     /// The number of this server in the process-wide diagnostics.
-    pub fn server(&self) -> u64 {
+    pub fn server(&self) -> Option<straumr_diagnostics::ServerId> {
         self.0.server()
     }
     /// How many connections there are now. This waits for nobody.
@@ -667,7 +672,7 @@ type Channel = SyncSender<ListenerEvent>;
 /// The channel was full, and it is time to say so.
 #[must_use]
 pub(crate) struct Loss {
-    server: u64,
+    server: Option<straumr_diagnostics::ServerId>,
     total: u64,
 }
 impl Loss {
@@ -784,7 +789,7 @@ impl EventSink {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
             connection: straumr_diagnostics::ServerConnection {
                 server: self.counts.server,
-                id,
+                id: straumr_diagnostics::ConnectionId::inherited(id),
                 listener,
             },
         });
@@ -799,7 +804,7 @@ impl EventSink {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted {
                 connection: straumr_diagnostics::ServerConnection {
                     server: self.counts.server,
-                    id,
+                    id: straumr_diagnostics::ConnectionId::inherited(id),
                     listener,
                 },
             });
@@ -840,7 +845,7 @@ impl WeakSink {
         Hold(self.channel())
     }
     pub fn emit(&self, event: ListenerEvent) {
-        event.report(self.counts.as_ref().map_or(0, |counts| counts.server));
+        event.report(self.counts.as_ref().and_then(|counts| counts.server));
         if let Some(loss) = self.send(event) {
             loss.report();
         }
@@ -900,8 +905,8 @@ impl Whose {
     pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
         let counts = self.events.counts.as_ref();
         straumr_diagnostics::ServerConnection {
-            server: counts.map_or(0, |counts| counts.server),
-            id: self.id,
+            server: counts.and_then(|counts| counts.server),
+            id: straumr_diagnostics::ConnectionId::inherited(self.id),
             listener: self.listener,
         }
     }
@@ -1040,14 +1045,15 @@ fn fatal_accept_keeps_listener_and_kind() {
         listener: 3,
         error: Arc::new(io::ErrorKind::InvalidInput.into()),
     };
-    let told = event.diagnostic(7).unwrap();
+    let server = straumr_diagnostics::ServerId::next();
+    let told = event.diagnostic(Some(server)).unwrap();
     assert!(matches!(
         told,
         Event::ServerAcceptFailed {
-            server: 7,
+            server: Some(id),
             listener: 3,
             kind: io::ErrorKind::InvalidInput,
-        }
+        } if id==server
     ));
     assert_eq!(told.level(), Level::Error);
 }
@@ -1113,7 +1119,7 @@ fn listener_address_failure_survives_projection() {
         security: Security::Plain,
     };
     assert!(
-        matches!(local.diagnostic(2), straumr_diagnostics::Event::ServerListening {
+        matches!(local.diagnostic(Some(straumr_diagnostics::ServerId::next())), straumr_diagnostics::Event::ServerListening {
         transport: straumr_diagnostics::ServerTransport::Tcp { port: Err(k) }, ..
     } if k == kind)
     );

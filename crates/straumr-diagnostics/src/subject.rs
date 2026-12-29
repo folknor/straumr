@@ -11,13 +11,13 @@ use crate::{
 #[non_exhaustive]
 pub enum EventSubject {
     /// A connection of a client or of a server, which count together.
-    Connection(u64),
+    Connection(crate::ConnectionId),
     /// An SFTP session.
     SftpSession(crate::SessionId),
     /// The judgement of a peer's certificate in one handshake.
     Judgement(crate::JudgementId),
     /// A server as a whole, or one of its listeners.
-    Server(u64),
+    Server(crate::ServerId),
     Identity(std::num::NonZeroU64),
     SocketBinding(std::num::NonZeroU64),
     KeyLog(usize),
@@ -37,6 +37,18 @@ struct Parts {
     judgement: Option<crate::JudgementId>,
 }
 
+const fn server_subject(server: Option<crate::ServerId>) -> Option<About> {
+    match server {
+        Some(id) => Some(About::Other(EventSubject::Server(id))),
+        None => None,
+    }
+}
+const fn connection_subject(id: Option<crate::ConnectionId>) -> Option<About> {
+    match id {
+        Some(id) => Some(About::Other(EventSubject::Connection(id))),
+        None => None,
+    }
+}
 const fn parts(
     about: Option<About>,
     (level, judgement): (Level, Option<crate::JudgementId>),
@@ -64,15 +76,14 @@ impl Event {
     }
 
     /// What this is about, if it is about one thing that has a number: the narrowest, so a
-    /// connection and not its server. `None` too if that is not known, for which some fields
-    /// have a zero.
+    /// connection and not its server. `None` too if that is not known, as for an unnumbered connection served by the application.
     pub const fn subject(self) -> Option<EventSubject> {
-        use EventSubject::{Connection, Server};
+        use EventSubject::Connection;
         let about = self.parts().about;
         match about {
-            None | Some(About::Other(Connection(0) | Server(0))) => None,
+            None => None,
             Some(About::Other(subject)) => Some(subject),
-            Some(About::Client(connection)) => Some(Connection(connection.id.get())),
+            Some(About::Client(connection)) => Some(Connection(connection.id)),
         }
     }
 
@@ -113,7 +124,7 @@ impl Event {
     #[deny(clippy::wildcard_enum_match_arm)]
     const fn parts(self) -> Parts {
         use About::{Client, Other};
-        use EventSubject::{Connection, Judgement, Server, SftpSession};
+        use EventSubject::{Connection, Judgement, SftpSession};
         use Level::{Debug, Error, Warn};
         match self {
             Self::HttpRootLoad { .. } | Self::HttpRootJoined { .. } => parts(None, (Debug, None)),
@@ -141,7 +152,7 @@ impl Event {
                 handshake,
             } => Parts {
                 handshake: Some(handshake),
-                ..parts(Some(Other(Connection(connection.id))), (Debug, None))
+                ..parts(connection_subject(connection.id), (Debug, None))
             },
             Self::HttpConnectionRetired {
                 connection,
@@ -164,7 +175,7 @@ impl Event {
             | Self::ServerFailed {
                 connection, cause, ..
             } => parts(
-                Some(Other(Connection(connection.id))),
+                connection_subject(connection.id),
                 match cause {
                     ServerCause::Tls(failure) => (failure.level(), failure.judgement()),
                     ServerCause::Invariant => (Error, None),
@@ -217,7 +228,7 @@ impl Event {
                 server,
                 forced: true,
                 ..
-            } => parts(Some(Other(Server(server))), (Warn, None)),
+            } => parts(server_subject(server), (Warn, None)),
             Self::TimerRecovered { .. } => parts(None, (Debug, None)),
             Self::TimerFallback | Self::TimerKeeperExited | Self::ReportsOmitted { .. } => {
                 parts(None, (Warn, None))
@@ -267,8 +278,8 @@ impl Event {
             | Self::HttpRedirect { connection, .. } => {
                 parts(Some(Client(connection)), (Debug, None))
             }
-            Self::ServerRequestTimeout { id: connection, .. }
-            | Self::WsCleanupIncomplete { connection, .. }
+            Self::ServerRequestTimeout { id, .. } => parts(connection_subject(id), (Debug, None)),
+            Self::WsCleanupIncomplete { connection, .. }
             | Self::WsCloseTimeout { connection }
             | Self::WsFailed { connection, .. }
             | Self::WsPongSuppressed { connection }
@@ -289,19 +300,19 @@ impl Event {
             | Self::ServerRefused { connection, .. }
             | Self::ServerRejected { connection, .. }
             | Self::ServerStubUnmatched { connection } => {
-                parts(Some(Other(Connection(connection.id))), (Debug, None))
+                parts(connection_subject(connection.id), (Debug, None))
             }
             Self::ServerPanicked { connection, .. } | Self::ServerTaskPanicked { connection } => {
-                parts(Some(Other(Connection(connection.id))), (Error, None))
+                parts(connection_subject(connection.id), (Error, None))
             }
             Self::ServerPollRegistrationFailed { connection, .. }
             | Self::ServerPollRemovalFailed { connection, .. } => {
-                parts(Some(Other(Connection(connection.id))), (Warn, None))
+                parts(connection_subject(connection.id), (Warn, None))
             }
             Self::ServerPollPanicked { server }
             | Self::ServerAcceptFailed { server, .. }
             | Self::ServerPollWaitFatal { server, .. } => {
-                parts(Some(Other(Server(server))), (Error, None))
+                parts(server_subject(server), (Error, None))
             }
             Self::ServerHandlerSampling { server, .. }
             | Self::ServerStubWaiting { server, .. }
@@ -309,15 +320,11 @@ impl Event {
             | Self::ServerAcceptRetry { server, .. }
             | Self::ServerEventsDropped { server, .. }
             | Self::ServerPollWaitFailed { server, .. }
-            | Self::ServerRecovered { server, .. } => {
-                parts(Some(Other(Server(server))), (Warn, None))
-            }
+            | Self::ServerRecovered { server, .. } => parts(server_subject(server), (Warn, None)),
             Self::ServerHandlerRecovered { server }
             | Self::ServerDrained { server, .. }
             | Self::ServerListening { server, .. }
-            | Self::ServerStopping { server, .. } => {
-                parts(Some(Other(Server(server))), (Debug, None))
-            }
+            | Self::ServerStopping { server, .. } => parts(server_subject(server), (Debug, None)),
             Self::SftpCloseRefused { session, .. }
             | Self::SftpChangesForgotten { session, .. }
             | Self::SftpUploadEntropyUnavailable { session }
@@ -429,7 +436,7 @@ mod tests {
 
     fn client(id: u64) -> ClientConnection {
         ClientConnection {
-            id: id.try_into().unwrap(),
+            id: crate::ConnectionId::inherited(id).unwrap(),
             purpose: ClientPurpose::PacScript,
         }
     }
@@ -462,7 +469,12 @@ mod tests {
         for earlier in [None, Some(HttpRetirement::GoAway)] {
             let failed = |failure| retired(HttpConnectionEnd::Failed { earlier, failure });
             let client = failed(HttpFailure::OriginTls(TlsCause::Tls(failure)));
-            assert_eq!(client.subject(), Some(EventSubject::Connection(3)));
+            assert_eq!(
+                client.subject(),
+                Some(EventSubject::Connection(
+                    crate::ConnectionId::inherited(3).unwrap()
+                ))
+            );
             assert_eq!(client.judgement(), judgement);
             let ours = failed(HttpFailure::OriginTls(TlsCause::Tls(TlsFailure::Signer)));
             assert_eq!(ours.level(), Level::Warn);
@@ -488,8 +500,8 @@ mod tests {
         let server = |cause| Event::ServerFailed {
             stream: None,
             connection: ServerConnection {
-                server: 1,
-                id: 2,
+                server: Some(crate::ServerId::next()),
+                id: crate::ConnectionId::inherited(2),
                 listener: 0,
             },
             cause,
@@ -541,7 +553,10 @@ mod tests {
                 },
             ] {
                 assert_eq!((event.level(), event.judgement()), (level, judgement));
-                assert_eq!(event.subject(), Some(EventSubject::Connection(2)));
+                assert_eq!(
+                    event.subject(),
+                    Some(EventSubject::Connection(client(2).id))
+                );
             }
         };
         for limit in [
@@ -585,12 +600,15 @@ mod tests {
     #[test]
     fn a_zero_is_no_subject() {
         let request = |id| Event::ServerRequestTimeout {
-            id,
+            id: crate::ConnectionId::inherited(id),
             listener: 0,
             stream: None,
         };
         assert_eq!(request(0).subject(), None);
-        assert_eq!(request(2).subject(), Some(EventSubject::Connection(2)));
+        assert_eq!(
+            request(2).subject(),
+            Some(EventSubject::Connection(client(2).id))
+        );
         let late = |owner| Event::ProcessOutlivesKill {
             refused: None,
             owner,
@@ -623,8 +641,8 @@ mod tests {
         };
         let server = |id| Event::ServerTlsEstablished {
             connection: ServerConnection {
-                server: 3,
-                id,
+                server: Some(crate::ServerId::next()),
+                id: crate::ConnectionId::inherited(id),
                 listener: 4,
             },
             handshake,
@@ -644,7 +662,12 @@ mod tests {
             (server(0), None, None),
         ] {
             assert_eq!(event.handshake(), Some(handshake));
-            assert_eq!(event.subject(), number.map(EventSubject::Connection));
+            assert_eq!(
+                event.subject(),
+                number
+                    .and_then(crate::ConnectionId::inherited)
+                    .map(EventSubject::Connection)
+            );
             assert_eq!(event.client_connection(), of);
             assert_eq!(event.level(), Level::Debug);
         }
@@ -702,10 +725,18 @@ mod tests {
             },
         ] {
             assert_eq!(event.client_connection(), Some(connection), "{event:?}");
-            assert_eq!(event.subject(), Some(EventSubject::Connection(6)));
+            assert_eq!(
+                event.subject(),
+                Some(EventSubject::Connection(client(6).id))
+            );
         }
-        let socket = Event::WsPongSuppressed { connection: 6 };
-        assert_eq!(socket.subject(), Some(EventSubject::Connection(6)));
+        let socket = Event::WsPongSuppressed {
+            connection: client(6).id,
+        };
+        assert_eq!(
+            socket.subject(),
+            Some(EventSubject::Connection(client(6).id))
+        );
         for event in [
             socket,
             Event::HttpOriginEvicted {

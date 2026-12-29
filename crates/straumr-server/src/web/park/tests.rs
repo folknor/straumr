@@ -896,10 +896,10 @@ fn web_diagnostics_reach_the_observer() {
     for _ in 0..2 {
         poller.wait_failed(&mut waits, kind.into());
     }
-    let server = 0;
+    let server = None;
     let connection = |id, listener| straumr_diagnostics::ServerConnection {
         server,
-        id,
+        id: straumr_diagnostics::ConnectionId::inherited(id),
         listener,
     };
     let expected = vec![
@@ -966,7 +966,7 @@ fn web_diagnostics_reach_the_observer() {
         crate::web::runtime::evict_idle_connection();
         let mut events = expected;
         events.push(Event::ServerRequestTimeout {
-            id: 7,
+            id: straumr_diagnostics::ConnectionId::inherited(7),
             listener: 2,
             stream: None,
         });

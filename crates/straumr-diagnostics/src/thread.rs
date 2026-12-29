@@ -18,7 +18,7 @@ macro_rules! roles {
     ($($role:ident => $name:literal),+) => {
         /// A process-wide thread role. Only HTTP pumps carry a connection number.
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-        pub enum ThreadRole { Http(u64), $($role),+ }
+        pub enum ThreadRole { Http(crate::ConnectionId), $($role),+ }
         impl ThreadRole {
             pub const fn name(self)->&'static str {
                 match self { Self::Http(_)=>"http", $(Self::$role=>$name),+ }
@@ -145,10 +145,15 @@ mod tests {
     #[test]
     fn a_refused_pump_keeps_its_full_identity() {
         let error = io::ErrorKind::PermissionDenied.into();
-        let event = NamedThread::new(ThreadRole::Http(u64::MAX)).refusal(&error);
+        let event = NamedThread::new(ThreadRole::Http(
+            crate::ConnectionId::inherited(u64::MAX).unwrap(),
+        ))
+        .refusal(&error);
         assert_eq!(
             event.subject(),
-            Some(crate::EventSubject::Connection(u64::MAX))
+            Some(crate::EventSubject::Connection(
+                crate::ConnectionId::inherited(u64::MAX).unwrap()
+            ))
         );
         assert_eq!(
             NamedThread::new(ThreadRole::Timer)
@@ -165,9 +170,11 @@ mod tests {
             .spawn(name)
             .unwrap();
         assert_eq!(plain.join().unwrap().as_deref(), Some("straumr-read"));
-        let numbered = NamedThread::new(crate::ThreadRole::Http(1234))
-            .spawn(name)
-            .unwrap();
+        let numbered = NamedThread::new(crate::ThreadRole::Http(
+            crate::ConnectionId::inherited(1234).unwrap(),
+        ))
+        .spawn(name)
+        .unwrap();
         assert_eq!(
             numbered.join().unwrap().as_deref(),
             Some("straumr-http-1234")

@@ -45,7 +45,8 @@ fn each_refusal_of_a_policy_is_told_once() {
             || hosts.check(&request),
             |_| {
                 vec![Event::WsRefused {
-                    connection: request.connection(),
+                    connection: straumr_diagnostics::ConnectionId::inherited(request.connection())
+                        .unwrap(),
                     cause: Host,
                 }]
             },
@@ -61,7 +62,7 @@ fn each_refusal_of_a_policy_is_told_once() {
     let Some(EventSubject::Connection(connection)) = events[0].subject() else {
         panic!("{events:?}")
     };
-    assert_ne!(connection, request.connection());
+    assert_ne!(connection.get(), request.connection());
     let cause = Origin;
     assert_eq!(events, [Event::WsRefused { connection, cause }]);
 
@@ -71,11 +72,11 @@ fn each_refusal_of_a_policy_is_told_once() {
         panic!("missing head")
     };
     // The HTTP server's own.
-    let connection = 77;
+    let connection = straumr_diagnostics::ConnectionId::inherited(77).unwrap();
     let refused = tells(
         || {
             strict
-                .upgrade(&head, core::num::NonZeroU64::new(connection))
+                .upgrade(&head, core::num::NonZeroU64::new(connection.get()))
                 .unwrap_err()
         },
         |_| vec![Event::WsRefused { connection, cause }],
@@ -97,7 +98,10 @@ fn each_refusal_of_a_policy_is_told_once() {
         || accepted.connection.poll().unwrap_err(),
         |_| {
             vec![Event::WsFailed {
-                connection: accepted.handshake.connection(),
+                connection: straumr_diagnostics::ConnectionId::inherited(
+                    accepted.handshake.connection(),
+                )
+                .unwrap(),
                 role: Role::Server,
                 cause: WsFailure::Protocol,
             }]
@@ -115,7 +119,8 @@ fn each_refusal_of_a_policy_is_told_once() {
         },
         |_| {
             vec![Event::WsRefused {
-                connection: request.connection(),
+                connection: straumr_diagnostics::ConnectionId::inherited(request.connection())
+                    .unwrap(),
                 cause: ProtocolRequired,
             }]
         },
@@ -125,7 +130,7 @@ fn each_refusal_of_a_policy_is_told_once() {
 
 /// The one event of a connection that has failed.
 fn failed(connection: &Connection, role: Role, cause: WsFailure) -> Vec<Event> {
-    let connection = connection.id();
+    let connection = straumr_diagnostics::ConnectionId::inherited(connection.id()).unwrap();
     vec![Event::WsFailed {
         connection,
         role,
@@ -202,7 +207,7 @@ fn a_time_that_runs_out_is_told_by_its_name() {
         },
         |conn| failed(conn, Role::Server, WsFailure::IdleTimeout),
     );
-    let connection = conn.id();
+    let connection = straumr_diagnostics::ConnectionId::inherited(conn.id()).unwrap();
     tells(
         || conn.on_time(Millis(6000)).unwrap(),
         |_| vec![Event::WsCloseTimeout { connection }],

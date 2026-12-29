@@ -1318,7 +1318,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
         assert!(matches!(
             SEEN.take().as_slice(),
             [straumr_diagnostics::Event::WsRefusalWriteFailed {
-                connection: 1..,
+                connection: _,
                 kind: io::ErrorKind::BrokenPipe,
             }]
         ));
@@ -1342,12 +1342,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
         assert_eq!(seen.len(), Reports::ALL.len() * 2);
         for &report in Reports::ALL {
             let known = seen.iter().filter(|&&e| e == report.event(NUMBER));
-            let unknown = seen.iter().filter(|&&e| e == report.event(0));
-            let expected = match report.event(0) == report.event(NUMBER) {
-                true => 4,
-                false => 2,
-            };
-            assert_eq!(known.count() + unknown.count(), expected);
+            assert_eq!(known.count(), 2);
         }
     });
 }

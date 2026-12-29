@@ -45,23 +45,22 @@ fn listen() {
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
     SEEN.lock().unwrap().iter().filter_map(|&e| of(e)).collect()
 }
-fn accepted(server: u64) -> Vec<ServerConnection> {
+fn accepted(server: Option<straumr_diagnostics::ServerId>) -> Vec<ServerConnection> {
     seen(|event| match event {
         Event::ServerAccepted { connection } if connection.server == server => Some(connection),
         _ => None,
     })
 }
 /// Everything that any event says of a handshake of this server.
-fn established(server: u64) -> Vec<(ServerConnection, TlsHandshake)> {
+fn established(
+    server: Option<straumr_diagnostics::ServerId>,
+) -> Vec<(ServerConnection, TlsHandshake)> {
     seen(|event| {
         let handshake = event.handshake()?;
         let Event::ServerTlsEstablished { connection, .. } = event else {
             panic!("{event:?}")
         };
-        assert_eq!(
-            event.subject(),
-            Some(EventSubject::Connection(connection.id))
-        );
+        assert_eq!(event.subject(), connection.id.map(EventSubject::Connection));
         assert_eq!(event.level(), Level::Debug);
         (connection.server == server).then_some((connection, handshake))
     })
@@ -80,14 +79,14 @@ enum Kind {
 }
 
 struct Served {
-    server: u64,
+    server: Option<straumr_diagnostics::ServerId>,
     /// The second is that for HTTPS.
     plain: Option<SocketAddr>,
     secure: SocketAddr,
     running: Running<AnyStop>,
 }
 impl Served {
-    fn finish(self) -> u64 {
+    fn finish(self) -> Option<straumr_diagnostics::ServerId> {
         self.running.finish();
         self.server
     }

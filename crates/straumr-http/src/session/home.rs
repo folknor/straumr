@@ -76,7 +76,7 @@ impl Home {
     /// The caller may have been moved to another runtime since.
     pub(super) fn spawn(
         &self,
-        #[cfg(feature = "blocking")] id: u64,
+        #[cfg(feature = "blocking")] id: straumr_diagnostics::ConnectionId,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
         match self {

@@ -1574,7 +1574,7 @@ fn every_driver_serves_the_same_exchange() {
                 phase,
                 ..
             } => {
-                assert!(connection.server != 0 && connection.id != 0);
+                assert!(connection.server.is_some() && connection.id.is_some());
                 (phase, kind)
             }
             Event::ServerPanicked { phase, .. } => {

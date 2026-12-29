@@ -118,7 +118,7 @@ fn a_connection_tells_once_what_its_tls_has_settled() {
         }
         assert_eq!(
             event.subject(),
-            Some(EventSubject::Connection(connection.id.get()))
+            Some(EventSubject::Connection(connection.id))
         );
         assert_eq!(event.level(), Level::Debug);
         // Who falls back to HTTP/1.1, and how often a connection was used again.

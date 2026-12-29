@@ -69,7 +69,14 @@ fn ask(addr: SocketAddr) -> (u64, usize) {
 
 /// The number of the server, and what it has answered to one client for each of its two
 /// addresses, the first of which is for HTTP.
-fn on_threads(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [SocketAddr; 2]) {
+fn on_threads(
+    shared: &Arc<App>,
+    first: usize,
+) -> (
+    Option<straumr_diagnostics::ServerId>,
+    Vec<(u64, usize)>,
+    [SocketAddr; 2],
+) {
     let listeners = [(); 2].map(|()| TcpListener::loopback());
     let addrs = [0, 1].map(|at: usize| listeners[at].local_addr().unwrap());
     let [plain, secure] = listeners;
@@ -104,7 +111,14 @@ fn on_threads(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [Sock
     (stop.stats().server(), answers, addrs)
 }
 
-fn on_tokio(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [SocketAddr; 2]) {
+fn on_tokio(
+    shared: &Arc<App>,
+    first: usize,
+) -> (
+    Option<straumr_diagnostics::ServerId>,
+    Vec<(u64, usize)>,
+    [SocketAddr; 2],
+) {
     let mut server = runtime::Server::new(App::default());
     server.app = Arc::clone(shared);
     server.listener = first;
@@ -146,7 +160,7 @@ fn servers_that_share_an_app_can_be_told_apart() {
     let mut ids = vec![0, own];
     let mut numbers = vec![0];
     for (first, (server, answers, addrs)) in servers {
-        numbers.push(server);
+        numbers.push(server.unwrap().get());
         for &(id, listener) in &answers {
             assert_eq!(listener, first);
             ids.push(id);
@@ -157,7 +171,7 @@ fn servers_that_share_an_app_can_be_told_apart() {
         });
         let expected = answers.iter().map(|&(id, listener)| ServerConnection {
             server,
-            id,
+            id: straumr_diagnostics::ConnectionId::inherited(id),
             listener,
         });
         assert_eq!(accepted, expected.collect::<Vec<_>>());

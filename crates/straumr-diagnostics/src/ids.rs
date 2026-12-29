@@ -21,6 +21,17 @@ macro_rules! numbers {
         )+
     }
 }
+numbers!(SERVERS: ServerId);
+numbers!(CONNECTIONS: ConnectionId);
+impl ConnectionId {
+    /// Inherit an application-assigned number. Zero means the caller has none.
+    pub const fn inherited(id: u64) -> Option<Self> {
+        match NonZeroU64::new(id) {
+            Some(id) => Some(Self(id)),
+            None => None,
+        }
+    }
+}
 numbers!(SESSIONS: SessionId);
 #[cfg(test)]
 impl SessionId {

@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientConnection {
     /// No other connection of the process has it, those of a server included.
-    pub id: NonZeroU64,
+    pub id: crate::ConnectionId,
     pub purpose: ClientPurpose,
 }
 
@@ -15,7 +15,7 @@ impl ClientConnection {
     #[doc(hidden)]
     pub fn next(purpose: ClientPurpose) -> Self {
         Self {
-            id: next_number(),
+            id: crate::ConnectionId::next(),
             purpose,
         }
     }
@@ -33,20 +33,6 @@ pub enum ClientPurpose {
     /// has guessed. The origin of such a connection is the server of the script. Windows and
     /// macOS can fetch it themselves, and nothing is told of that.
     PacScript,
-}
-
-/// The number for one more connection, whoever makes it. The clients, the servers and the proxy
-/// connector take theirs from here, so no two connections of a process have the same one. The
-/// first is one, and zero is none.
-#[doc(hidden)]
-pub fn next_connection_id() -> u64 {
-    next_number().get()
-}
-
-fn next_number() -> NonZeroU64 {
-    use std::sync::atomic::AtomicU64;
-    static GIVEN: AtomicU64 = AtomicU64::new(0);
-    allocate(&GIVEN)
 }
 
 /// Allocate within one namespace. Exhaustion is permanent, even if a panic is caught.

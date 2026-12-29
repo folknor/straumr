@@ -49,7 +49,10 @@ impl AcceptPolicy {
         head: &RequestHead<'_>,
         connection: Option<core::num::NonZeroU64>,
     ) -> Result<Upgrade, RequestRefusal> {
-        let request = ServerHandshake::numbered(head, connection)?;
+        let request = ServerHandshake::numbered(
+            head,
+            connection.and_then(|id| straumr_diagnostics::ConnectionId::inherited(id.get())),
+        )?;
         let decision = self.check(&request)?;
         Ok(Upgrade {
             response: decision.response(),

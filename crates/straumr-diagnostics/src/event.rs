@@ -386,14 +386,14 @@ events! {
     /// one. [`ServerListening`](Self::ServerListening) says what it listens on. Zero is no
     /// server of straumr's, as for a stream that the application has accepted itself.
     ServerAcceptFailed {
-        server: u64,
+        server: Option<ServerId>,
         listener: usize,
         kind: std::io::ErrorKind,
     },
     /// This listener could not accept, and tries again. Once per streak, whose end is
     /// [`ServerRecovered`](Self::ServerRecovered).
     ServerAcceptRetry {
-        server: u64,
+        server: Option<ServerId>,
         listener: usize,
         kind: std::io::ErrorKind,
     },
@@ -401,13 +401,13 @@ events! {
         connection: ServerConnection,
     },
     ServerDrained {
-        server: u64,
+        server: Option<ServerId>,
         survivors: usize,
     },
     /// The channel for the events of a server was full, so its reader has missed some. Told
     /// for the first one, and then each time that their number has doubled.
     ServerEventsDropped {
-        server: u64,
+        server: Option<ServerId>,
         /// So many were lost for that reason, by this server, or by the one `EventSink` and its
         /// clones if there is no server.
         total: u64,
@@ -436,15 +436,15 @@ events! {
     },
     /// A server is ready to accept on this listener. There is one for each that it has.
     ServerListening {
-        server: u64,
+        server: Option<ServerId>,
         listener: usize,
         transport: ServerTransport,
         security: ServerSecurity,
     },
     /// A panic interrupted the poller. The server retries with the same pending batch.
-    ServerPollPanicked { server: u64, },
+    ServerPollPanicked { server: Option<ServerId>, },
     /// The server's worker pool could not start a thread. Once per streak.
-    ServerNoThread { server: u64, kind: std::io::ErrorKind, },
+    ServerNoThread { server: Option<ServerId>, kind: std::io::ErrorKind, },
     /// The system does not watch the socket of a parked connection. Once per streak: this is the
     /// connection that began it.
     ServerPollRegistrationFailed {
@@ -467,13 +467,13 @@ events! {
     },
     /// The listener loop is ending.
     ServerPollWaitFatal {
-        server: u64,
+        server: Option<ServerId>,
         kind: std::io::ErrorKind,
     },
     /// The wait will be retried. Once per streak, whose end is
     /// [`ServerRecovered`](Self::ServerRecovered).
     ServerPollWaitFailed {
-        server: u64,
+        server: Option<ServerId>,
         waits_for: ServerWaitsFor,
         kind: std::io::ErrorKind,
     },
@@ -489,7 +489,7 @@ events! {
     /// [`ServerAcceptRetry`](Self::ServerAcceptRetry) or a
     /// [`ServerPollWaitFailed`](Self::ServerPollWaitFailed).
     ServerRecovered {
-        server: u64,
+        server: Option<ServerId>,
         from: ServerStreak,
         /// From the first failure to this success. It need not have been out of order for
         /// all of that: a listener has a success to show only once somebody connects.
@@ -514,7 +514,7 @@ events! {
     /// found it out does not know the server.
     ServerRequestTimeout {
         stream: Option<u32>,
-        id: u64,
+        id: Option<ConnectionId>,
         listener: usize,
     },
     /// The file of a Unix socket is still there although its server has ended.
@@ -523,19 +523,19 @@ events! {
         kind: std::io::ErrorKind,
     },
     ServerStopping {
-        server: u64,
+        server: Option<ServerId>,
         forced: bool,
     },
     ServerHandlerSampling {
-        server: u64,
+        server: Option<ServerId>,
         reason: HandlerWaitFailure,
         total: u64,
     },
     ServerHandlerRecovered {
-        server: u64,
+        server: Option<ServerId>,
     },
     ServerStubWaiting {
-        server: u64,
+        server: Option<ServerId>,
         phase: StubPhase,
         active: u32,
     },
@@ -780,11 +780,11 @@ events! {
         since: Option<std::time::Duration>,
     },
     /// An optional keepalive Ping could not be allocated. The connection stays open.
-    WsPingAllocationFailed { connection: u64, },
+    WsPingAllocationFailed { connection: ConnectionId, },
     /// The original failure or refusal still determines the caller's result.
-    WsCleanupIncomplete { connection: u64, outcome: WsCleanup, },
+    WsCleanupIncomplete { connection: ConnectionId, outcome: WsCleanup, },
     /// A mask refill failed on a live connection.
-    WsEntropyUnavailable { connection: u64, },
+    WsEntropyUnavailable { connection: ConnectionId, },
     /// Reports beyond the fixed per-turn storage of the Tokio driver.
     WsReportsOmitted { debug: usize, warnings: usize, },
     /// The closing handshake, or the output behind it, took longer than it may.
@@ -793,28 +793,28 @@ events! {
     /// or the HTTP server accepted, or a new one if nobody gave it one. The connection says it
     /// too. Overflow is counted separately in WsReportsOmitted.
     WsCloseTimeout {
-        connection: u64,
+        connection: ConnectionId,
     },
     /// The engine failed the connection, once, even if a driver returns an
     /// earlier I/O error. Transport deadlines are reported separately.
     WsFailed {
-        connection: u64,
+        connection: ConnectionId,
         role: WsRole,
         cause: WsFailure,
     },
     /// One negative policy check, whether or not a response was sent.
     WsRefused {
-        connection: u64,
+        connection: ConnectionId,
         cause: WsRefusal,
     },
     WsPongSuppressed {
-        connection: u64,
+        connection: ConnectionId,
     },
     WsRefusalWriteFailed {
-        connection: u64,
+        connection: ConnectionId,
         kind: std::io::ErrorKind,
     },
     WsWriteTimeout {
-        connection: u64,
+        connection: ConnectionId,
     },
 }

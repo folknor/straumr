@@ -1031,7 +1031,7 @@ impl App {
             // diagnostics only: a layer has no server, and `Reply::timed_out` tells the others.
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout {
                 stream,
-                id,
+                id: straumr_diagnostics::ConnectionId::inherited(id),
                 listener
             });
             super::Reply::late()

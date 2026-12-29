@@ -72,7 +72,7 @@ async fn every_address_refuses() {
     };
     assert_eq!(
         failed.subject(),
-        Some(EventSubject::Connection(connection.id.get()))
+        Some(EventSubject::Connection(connection.id))
     );
     let events = told();
     assert!(

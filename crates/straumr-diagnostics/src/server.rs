@@ -3,11 +3,11 @@ use crate::TlsFailure;
 /// The connection that an event of a server is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerConnection {
-    /// The server that has accepted it. Zero if the application did that itself.
-    pub server: u64,
+    /// The server that has accepted it. Absent if the application did that itself.
+    pub server: Option<crate::ServerId>,
     /// Unique in the process, whichever server it is. One that the application has accepted has
     /// the number that it was given there.
-    pub id: u64,
+    pub id: Option<crate::ConnectionId>,
     /// The number of its listener, which the application can choose for each server.
     pub listener: usize,
 }

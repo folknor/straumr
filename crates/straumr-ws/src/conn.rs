@@ -160,10 +160,10 @@ pub(crate) enum Polled<T> {
     Closed,
 }
 
-pub(crate) type Id = core::num::NonZeroU64;
+pub(crate) type Id = straumr_diagnostics::ConnectionId;
 
 pub(crate) fn fresh_id() -> Id {
-    Id::new(straumr_diagnostics::next_connection_id()).expect("diagnostic IDs start at one")
+    Id::next()
 }
 
 enum Endpoint {

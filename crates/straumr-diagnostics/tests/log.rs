@@ -53,10 +53,10 @@ fn each_event_level_can_enable_diagnostics() {
         op,
         kind: std::io::ErrorKind::BrokenPipe,
     };
-    let server = 1;
+    let server = Some(straumr_diagnostics::ServerId::next());
     let connection = ServerConnection {
         server,
-        id: 2,
+        id: straumr_diagnostics::ConnectionId::inherited(2),
         listener: 0,
     };
     let handshake = |failure| Event::ServerFailed {

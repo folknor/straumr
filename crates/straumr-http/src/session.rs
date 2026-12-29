@@ -1378,7 +1378,7 @@ fn launch<E: Engine>(
     session.opaque = laid.opaque;
     session.handshake = laid.handshake;
     #[cfg(feature = "blocking")]
-    let id = slot.connection().id.get();
+    let id = slot.connection().id;
     // The line tells the end from here on, whatever becomes of the task, and that can be
     // before this thread goes on.
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionOpened {

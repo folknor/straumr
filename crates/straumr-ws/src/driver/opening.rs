@@ -529,7 +529,7 @@ fn settings_refusal_stops_at_the_injected_allowance() {
     assert_eq!(
         events,
         [straumr_diagnostics::Event::WsCleanupIncomplete {
-            connection: id.get(),
+            connection: id,
             outcome: straumr_diagnostics::WsCleanup::DrainLimit
         }]
     );

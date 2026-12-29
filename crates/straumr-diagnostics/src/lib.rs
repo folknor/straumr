@@ -40,7 +40,9 @@
 pub mod certificate;
 mod client;
 mod ids;
-pub use ids::{ChainIndex, CrlIndex, JudgementId, OcspIndex, SearchId, SessionId};
+pub use ids::{
+    ChainIndex, ConnectionId, CrlIndex, JudgementId, OcspIndex, SearchId, ServerId, SessionId,
+};
 mod gather;
 mod http;
 #[cfg(any(feature = "observer", feature = "process", test))]
@@ -57,9 +59,9 @@ pub use certificate::CertificateFault;
 mod tls;
 mod tls_events;
 mod ws;
-pub use client::{ClientConnection, ClientPurpose};
 #[doc(hidden)]
-pub use client::{allocate, next_connection_id};
+pub use client::allocate;
+pub use client::{ClientConnection, ClientPurpose};
 #[doc(hidden)]
 pub use gather::{PendingEvents, carry, gather};
 pub use http::{

@@ -36,6 +36,10 @@ impl Report {
     }
 
     pub(crate) fn event(self, connection: u64) -> Event {
+        let Some(connection) = straumr_diagnostics::ConnectionId::inherited(connection) else {
+            assert!(matches!(self, Self::EntropyUnavailable));
+            return Event::EntropyUnavailable;
+        };
         match self {
             Self::Cleanup(outcome) => Event::WsCleanupIncomplete {
                 connection,
@@ -52,7 +56,6 @@ impl Report {
             Self::WriteTimeout => Event::WsWriteTimeout { connection },
             Self::PongSuppressed => Event::WsPongSuppressed { connection },
             Self::RefusalWriteFailed(kind) => Event::WsRefusalWriteFailed { connection, kind },
-            Self::EntropyUnavailable if connection == 0 => Event::EntropyUnavailable,
             Self::EntropyUnavailable => Event::WsEntropyUnavailable { connection },
         }
     }

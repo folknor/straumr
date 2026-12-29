@@ -29,13 +29,6 @@ place is said in the hygiene accounts.
 
 # What an event is about
 
-## DIAG-007 - The numbers of connections, servers, sessions and judgements can be swapped
-
-Judgement and search IDs, peer and staple positions, and configured CRL indices
-are now distinct. Each trail owns its search context and attaches it to closed
-detail variants before deduplicating. Session IDs now travel through both drivers and process ownership. Server and connection fields still
-need distinct IDs in the event vocabulary.
-
 ## DIAG-026 - The model of events, their levels and their delivery are one module
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*

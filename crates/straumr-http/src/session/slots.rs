@@ -2,11 +2,12 @@
 use super::pipe::Room;
 use super::*;
 use crate::locks::SlotsLock;
-use std::{collections::VecDeque, future::poll_fn, num::NonZeroU64};
+use std::{collections::VecDeque, future::poll_fn};
 use straumr_base::{
     RankedGuard,
     wakers::{CallerWaker, handoff},
 };
+use straumr_diagnostics::ConnectionId;
 
 /// Every connection holds a slot from its dial until its pump and its socket
 /// are gone, which is some time after it stopped taking requests.
@@ -26,9 +27,9 @@ pub(crate) struct Slots {
 #[derive(Default)]
 struct Table {
     /// Without a connection while it is being dialed.
-    held: BTreeMap<NonZeroU64, Option<Arc<dyn Room>>>,
+    held: BTreeMap<ConnectionId, Option<Arc<dyn Room>>>,
     /// Not empty only while every slot is held.
-    queue: VecDeque<(NonZeroU64, Wait)>,
+    queue: VecDeque<(ConnectionId, Wait)>,
 }
 
 #[derive(Default)]
@@ -95,7 +96,7 @@ impl Slot {
     pub(crate) fn connection(&self) -> ClientConnection {
         self.connection
     }
-    fn id(&self) -> NonZeroU64 {
+    fn id(&self) -> ConnectionId {
         self.connection.id
     }
 
