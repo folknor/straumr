@@ -214,6 +214,10 @@ fn mul_double_vartime_matches_constant_time() {
 /// pasted constants honest on every test run.
 #[test]
 #[ignore = "table generator; emits Rust source on stdout"]
+#[allow(
+    clippy::print_stdout,
+    reason = "the generated Rust source is the output"
+)]
 fn gen_p256_gen_table() {
     use std::{print, println};
     let curve = P256::new();

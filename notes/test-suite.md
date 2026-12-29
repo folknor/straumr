@@ -83,12 +83,6 @@ place is said in the hygiene accounts.
 
 **Boundary coverage can silently stop following tuning.** CBC's window test runs through 40 blocks and splits at 1 and 17. GCM's differential lengths include 1023-1025. Poly1305 tests name 384 and sweep through 1100. They cover the current choices, but a larger window or threshold can move outside the sweep. Add generated below/at/above and two-window-plus-tail cases alongside independent fixed vectors. Assert the selected path as well as output, following the direct ChaCha tests that already read MAX_TAIL. A test-only const-generic window can exercise several legal sizes without changing production configuration.
 
-## TST-021 - A counter of GCM proves less than it says
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**The GCM observation contract exceeds its instrumentation.** `cipher/gcm/fused_x86.rs::GcmBlocks::observe` expects all-zero completions when Tier::get returns None. In that case a no-op and a successful portable operation are indistinguishable to this counter. Even with a tier it counts fused completions, not every high-level invocation. The long-message test separately verifies the round trip, and the probe checks for a detector query. Neither makes this counter an operation count. Document the narrower evidence or instrument the AEAD boundary separately for probes. Test a no-op, one portable operation and an extra portable operation under the portable mask. Keep the existing tier-specific negative tests.
-
 ## TST-022 - What tests of the symmetric code should pin
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -117,12 +111,6 @@ place is said in the hygiene accounts.
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
 
 **Reproducibility.** `../../tests/pki.rs::key` generates fresh P-256 fixtures. `pki_alternate_paths_and_mutations` draws another 1024 bytes from OsRng and reports only the byte index on a failed assertion. Neither the certificate nor the selected bit is reproducible from that report. Use deterministic fixture generation and the shared fixed stream for choices, reporting case and bit. Reserve real entropy for explicit system-source coverage. The direct OsRng arguments in CSR tests with ECDSA currently draw nothing, whereas RSA signing in `crl/tests.rs` really does ask for blinding randomness. Pass test sources explicitly. A test-only lint can catch direct OsRng use, while a failing/counting source is needed to catch indirect calls.
-
-## TST-030 - Generated tables are checked, and their generators print
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Generated tables are live duplicates.** P-256, P-384 and Edwards base tables trade checked-in data for runtime construction. The ignored generators print Rust source deliberately. `gen_table_matches_computed`, `table_and_every_signed_gather` and `base_table_matches_computed` check the data against computations. Keep those independent tests in the gate and restrict stdout exceptions to generator functions. The ignored ML-DSA mutation and exhaustive arithmetic tests also have explicit consumers in `reference/releasing.md`. I found no evidence warranting a dead-code deletion.
 
 ## TST-032 - Tests of public keys do not follow the contracts
 

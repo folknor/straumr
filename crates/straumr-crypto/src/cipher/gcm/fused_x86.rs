@@ -389,7 +389,8 @@ fn completed<V: Lanes, const ENC: bool>(blocks: usize) {
 }
 
 /// Compares what the stitched GCM kernels did with what one record needs of
-/// them.
+/// them. Only fused completions are observed. Portable work is invisible,
+/// so the caller must check the operation's result separately.
 #[cfg(any(test, straumr_probe))]
 #[derive(Default)]
 pub struct GcmBlocks {
@@ -398,8 +399,7 @@ pub struct GcmBlocks {
 
 #[cfg(any(test, straumr_probe))]
 impl GcmBlocks {
-    /// Runs `op`, which has to seal one message of `blocks` whole blocks and
-    /// may do nothing else with AES-GCM.
+    /// Checks the fused work during `op` against one seal of `blocks` whole blocks.
     ///
     /// # Panics
     /// Unless the kernel of the widest tier this CPU has now encrypted exactly
@@ -530,6 +530,29 @@ fn one_run_even_without_a_whole_block() {
             assert_eq!(buf, alloc::vec![42; usize::from(len)]);
         }
         blocks.assert_checks("short gcm", 6);
+    });
+}
+
+/// With no fused tier these all complete the same number of fused calls.
+#[test]
+fn portable_work_is_outside_the_fused_counter() {
+    use crate::cipher::{Aead, AeadAlgorithm, Nonce96};
+    crate::cpu::levels::with_level("portable", || {
+        assert!(Tier::get().is_none());
+        let blocks = GcmBlocks::default();
+        let aead = Aead::new(&AeadAlgorithm::Aes128Gcm.import_key(&[0; 16]).unwrap());
+        for calls in 0..=2 {
+            let mut done = 0;
+            blocks.seal(1, || {
+                for i in 0..calls {
+                    aead.seal(Nonce96([calls * 2 + i; 12]), b"", &mut [0; 16])
+                        .unwrap();
+                    done += 1;
+                }
+            });
+            assert_eq!(done, calls);
+        }
+        blocks.assert_checks("portable observations", 3);
     });
 }
 

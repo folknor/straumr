@@ -450,6 +450,10 @@ mod tests {
     /// test keeps the pasted constants honest on every test run.
     #[test]
     #[ignore = "table generator; emits Rust source on stdout"]
+    #[allow(
+        clippy::print_stdout,
+        reason = "the generated Rust source is the output"
+    )]
     fn gen_ed25519_base_table() {
         use std::{print, println};
         // Affine Niels (y+x, y−x, 2d·x·y) as canonical plain residues,

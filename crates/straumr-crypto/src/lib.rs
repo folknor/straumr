@@ -15,6 +15,7 @@
 // path is spelled out rather than taken from the prelude.
 #![no_std]
 #![deny(unsafe_code)]
+#![cfg_attr(test, deny(clippy::print_stdout))]
 extern crate alloc;
 // Keep the built-in test attribute unambiguous for source scanners.
 #[cfg_attr(test, macro_use(vec, println))]

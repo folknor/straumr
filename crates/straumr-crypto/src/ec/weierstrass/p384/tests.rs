@@ -175,6 +175,10 @@ fn table_and_every_signed_gather() {
 /// and format the printed Rust with `brokkr fmt`.
 #[test]
 #[ignore = "prints the precomputed constants"]
+#[allow(
+    clippy::print_stdout,
+    reason = "the generated Rust source is the output"
+)]
 fn generate_p384_table() {
     let print_point = |p: Point<6>| {
         let (x, y) = F.to_affine(&p).unwrap();
