@@ -652,13 +652,10 @@ impl PipeFailure {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let order = NEXT.fetch_add(1, Ordering::Relaxed);
-        let error = match operation {
-            PipeOp::ReadOutput
-            | PipeOp::WriteInput
-            | PipeOp::FlushInput
-            | PipeOp::ShutdownInput => straumr_time::over(error),
-            // The process is no stream, and what it says besides is not the connection.
-            _ => error,
+        let error = if operation.is_transport() {
+            straumr_time::over(error)
+        } else {
+            error
         };
         Self {
             order,

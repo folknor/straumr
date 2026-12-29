@@ -491,14 +491,6 @@ Public `Failure` offers independent optional exit code and signal, and empty tex
 
 `Error::WorkerSpawn` uses arbitrary static names, including the separate reaper literal. Give it a worker role and derive the existing thread names, including the stderr name used by instrumentation. `Error::Pipes` conflates missing handles, wake-pipe creation, nonblocking setup and Tokio stream registration. Both drivers manufacture Other errors with prose for missing pipes. Unix `ChildPipe::call` also turns terminal readiness followed by WouldBlock into prose. `transport::checked_read/checked_write` describe impossible counts only in strings. Give setup errors a stage and stream, and contract failures a typed cause with offered and returned counts. Keep OS errors as sources. The current tests for over-reported counts and a failed Tokio registration can assert the precise reason.
 
-## SFT-075 - Which operations break the connection is listed twice
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`src/error.rs::PipeFailure::untold` selects ReadOutput, WriteInput, FlushInput and ShutdownInput for `straumr_time::over`. `straumr-diagnostics/src/lib.rs` selects exactly those four in the level of `Event::SftpPipeFailed` for Debug. The remaining ReadStderr and Wait keep the original error and get Warn. Both lists agree. Both accept a new operation through a fallback. `src/error/tests.rs` enumerates six cases and `straumr-diagnostics/tests/log.rs` samples four. Neither makes a new variant demand a choice.
-
-Give `SftpPipeOp` in `straumr-diagnostics/src/sftp.rs` an exhaustive classification method in its defining crate, where the non-exhaustive enum can be matched completely. Derive normalization and level separately from that classification. Keep `PipeFailure::report` recovering the original kind for the event. The reported OS kind and the retry semantics for callers serve different purposes.
-
 ## SFT-076 - A timeout can be a deadline with a duration
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

@@ -2,7 +2,7 @@
 use crate::{
     ClientConnection, Event, HttpConnectionEnd, Level, ProcessOwner, ProxyHelperQuery,
     ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRouteFailure, ServerCause,
-    SftpPipeOp, TlsHandshake, WsFailure,
+    TlsHandshake, WsFailure,
 };
 
 /// What an [`Event`] is about, by its number. Each kind counts for itself, and a number says
@@ -200,15 +200,10 @@ impl Event {
                 cause: ProxyPacShortage::NamePending,
                 ..
             } => parts(None, (Debug, None)),
-            Self::SftpPipeFailed {
-                session,
-                op:
-                    SftpPipeOp::ReadOutput
-                    | SftpPipeOp::WriteInput
-                    | SftpPipeOp::FlushInput
-                    | SftpPipeOp::ShutdownInput,
-                ..
-            } => parts(Some(Other(SftpSession(session))), (Debug, None)),
+            Self::SftpPipeFailed { session, op, .. } => {
+                let level = if op.is_transport() { Debug } else { Warn };
+                parts(Some(Other(SftpSession(session))), (level, None))
+            }
             Self::HttpAlternateAddress { connection }
             | Self::HttpConnectionOpened { connection, .. }
             | Self::HttpConnectionRetired {
@@ -270,7 +265,6 @@ impl Event {
             Self::SftpCloseRefused { session }
             | Self::SftpHostKeyAccepted { session }
             | Self::SftpKeyExchangeWarned { session }
-            | Self::SftpPipeFailed { session, .. }
             | Self::SftpUploadTemporaryRetained { session, .. }
             | Self::ProcessOutlivesKill {
                 owner: ProcessOwner::SftpSession(session),

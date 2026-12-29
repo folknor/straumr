@@ -16,6 +16,16 @@ pub enum SftpPipeOp {
     Wait,
 }
 
+impl SftpPipeOp {
+    /// Whether failure ends the SFTP byte stream.
+    pub const fn is_transport(self) -> bool {
+        match self {
+            Self::ReadOutput | Self::WriteInput | Self::FlushInput | Self::ShutdownInput => true,
+            Self::ReadStderr | Self::Wait => false,
+        }
+    }
+}
+
 impl std::fmt::Display for SftpPipeOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
