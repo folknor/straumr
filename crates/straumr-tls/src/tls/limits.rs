@@ -434,7 +434,7 @@ fn published_limits_match_the_engines() {
                 ],
             ),
             (
-                include_str!("../stream/asynchronous.rs"),
+                include_str!("../stream/asynchronous/tokio_io.rs"),
                 [
                     format!(
                         "While {abandoned} of these threads work for handshakes that /// were given up"
