@@ -116,14 +116,6 @@ Make the choice an input of private assembly, with separate modes for generated 
 
 `rsa/private_op.rs` returns the same integer from `raw_private_crt`, `raw_private_full_width` and `raw_private_checked`. Only the last has passed the release check. Keep candidates private to the checking module and return an opaque checked result with the signature serialization operation. Preserve the fresh retry, cache discard and `Event::RsaFault { recovered }`. Both attempts use the same verification closure today, a good example of one answer checked twice.
 
-## ALG-044 - How much room PSS needs is computed in several places
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Agrees today.** `rsa/pss.rs::PssSpec::fits` and `rsa/emsa.rs::pss_encode` use `pss_fits`. `pss_verify` independently checks the minimum length and then the fixed salt against DB length. `PssSpec::check` calculates the recovered width, encoding calculates it again, and both EMSA directions derive the DB boundary, high-bit mask and trailer position. `em_bits(key)` already owns the bit subtraction.
-
-Have one checked `PssLayout` derive the byte width, DB and digest ranges, mask and exact salt range when specified. Let fitting, encoding and verification use it. Model recovered salt versus exact salt explicitly in the verifier instead of `Option<usize>`. Preserve the check on the recovered integer before narrowing, the input high-bit check before unmasking, and the independent delimiter rules for recovered salt. Existing oversized-salt and leading-octet tests exercise important boundaries. Signing and verification can map a shared layout failure to different public errors.
-
 ## ALG-046 - An exhausted search is reported as a failure of the random source
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

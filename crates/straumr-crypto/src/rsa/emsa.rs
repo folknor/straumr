@@ -33,13 +33,36 @@ pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
     k >= D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
-/// Whether `em_len` octets have room for a digest, a salt and two fixed octets
-/// (RFC 8017 §9.1.1).
-pub(super) fn pss_fits(h_len: usize, salt_len: usize, em_len: usize) -> bool {
-    h_len
-        .checked_add(salt_len)
-        .and_then(|len| len.checked_add(2))
-        .is_some_and(|minimum| minimum <= em_len)
+pub(super) enum SaltMode {
+    Exact(usize),
+    Recover,
+}
+
+/// RFC 8017 §9.1. Both directions use these same offsets.
+pub(super) struct PssLayout {
+    pub(super) width: usize,
+    digest: core::ops::Range<usize>,
+    mask: u8,
+    salt: Option<core::ops::Range<usize>>,
+}
+impl PssLayout {
+    pub(super) fn new<S: PssHasher>(bits: usize, mode: SaltMode) -> Option<Self> {
+        let width = bits.div_ceil(8);
+        let trailer = width.checked_sub(1)?;
+        let db = trailer.checked_sub(S::H_LEN)?;
+        let room = db.checked_sub(1)?;
+        let salt = match mode {
+            SaltMode::Exact(n) if n <= room => Some(db - n..db),
+            SaltMode::Exact(_) => return None,
+            SaltMode::Recover => None,
+        };
+        Some(Self {
+            width,
+            digest: db..trailer,
+            mask: 0xff >> ((8 - bits % 8) % 8),
+            salt,
+        })
+    }
 }
 
 /// EMSA-PKCS1-v1_5 (RFC 8017 §9.2) in `k` octets:
@@ -219,97 +242,60 @@ pub(super) fn pss_encode<S: PssHasher>(
     salt_len: usize,
     fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
 ) -> Result<Vec<u8>, Error> {
-    let h_len = S::H_LEN;
-    let s_len = salt_len;
-    let em_len = em_bits.div_ceil(8);
-    if !pss_fits(h_len, s_len, em_len) {
-        return Err(Error::MessageTooLong);
-    }
-    let mut em = vec![0; em_len];
-
+    let layout =
+        PssLayout::new::<S>(em_bits, SaltMode::Exact(salt_len)).ok_or(Error::MessageTooLong)?;
+    let salt = layout.salt.ok_or(Error::MessageTooLong)?;
+    let mut em = vec![0; layout.width];
     let m_hash = S::digest(msg);
-    let db_len = em_len - h_len - 1;
+    let db_len = layout.digest.start;
 
     // DB = PS(0x00...) ‖ 0x01 ‖ salt, with the salt filled in place.
-    fill_salt(&mut em[db_len - s_len..db_len])?;
+    fill_salt(&mut em[salt.clone()])?;
 
     // H = Hash(0x00⁸ ‖ mHash ‖ salt), streamed rather than buffered.
     let h = {
         let mut d = S::new();
         d.update(&[0u8; 8]);
         d.update(m_hash.as_ref());
-        d.update(&em[db_len - s_len..db_len]);
+        d.update(&em[salt.clone()]);
         d.finalize()
     };
-    em[db_len - s_len - 1] = 0x01;
-    em[db_len..db_len + h_len].copy_from_slice(h.as_ref());
-    em[em_len - 1] = 0xbc;
-
-    // maskedDB = DB ⊕ MGF(H, db_len). `split_at_mut` hands out disjoint
-    // borrows of the DB region and the H region, both of which live in `em`.
+    em[salt.start - 1] = 0x01;
+    em[layout.digest.clone()].copy_from_slice(h.as_ref());
+    em[layout.digest.end] = 0xbc;
     let (db_part, tail) = em.split_at_mut(db_len);
-    S::mask_xor(&tail[..h_len], db_part);
-
-    let clear = 8 * em_len - em_bits;
-    if clear > 0 {
-        db_part[0] &= 0xff >> clear;
-    }
+    S::mask_xor(&tail[..layout.digest.len()], db_part);
+    db_part[0] &= layout.mask;
     Ok(em)
 }
 
 /// EMSA-PSS-VERIFY (RFC 8017 §9.1.2). `S` supplies the message hash and the
 /// MGF. DB is unmasked where it stands, so `em` is of no use to anybody afterwards.
 ///
-/// `salt_len` selects how the salt length is determined:
-/// * `Some(n)` - require the salt to be exactly `n` octets (the `0x01`
-///   separator sits at a fixed offset). TLS requires `n == S::H_LEN`.
-///   Parameterized X.509 signatures specify their own length.
-/// * `None` - recover the salt length from the encoded message (the standard
-///   variable-salt verify): DB is zero padding, then a single `0x01` octet,
-///   then the salt. More interoperable; salt length does not affect PSS
-///   security.
+/// An exact salt pins the separator position. Recovery instead looks
+/// for the first nonzero byte, which must still be the separator.
 pub(super) fn pss_verify<S: PssHasher>(
     msg: &[u8],
     em: &mut [u8],
-    em_bits: usize,
-    salt_len: Option<usize>,
+    layout: PssLayout,
 ) -> Result<(), Error> {
-    let h_len = S::H_LEN;
-    let em_len = em.len();
-    // Absolute minimum: maskedDB (>= 1 octet) ‖ H ‖ 0xBC.
-    if em_len < h_len + 2 || em[em_len - 1] != 0xbc {
+    if em.len() != layout.width || em[layout.digest.end] != 0xbc {
         return Err(Error::Verification);
     }
-
-    let db_len = em_len - h_len - 1;
-    let (db, tail) = em.split_at_mut(db_len);
-    let h = &tail[..h_len];
-
-    let clear = 8 * em_len - em_bits;
-    if clear > 0 && db[0] & (0xffu8 << (8 - clear)) != 0 {
+    let (db, tail) = em.split_at_mut(layout.digest.start);
+    let h = &tail[..layout.digest.len()];
+    if db[0] & !layout.mask != 0 {
         return Err(Error::Verification);
     }
-
     S::mask_xor(h, db);
-    if clear > 0 {
-        db[0] &= 0xff >> clear;
-    }
-
-    // Locate the `PS ‖ 0x01 ‖ salt` structure of DB and extract the salt.
-    let salt: &[u8] = match salt_len {
-        Some(n) => {
-            // Fixed salt length: the 0x01 separator sits at a known offset.
-            // `n` is caller-supplied, so `n + 1` must not wrap - an
-            // `usize::MAX` salt length used to wrap to 0, pass this bound
-            // check, and then index `db[ps_len]` out of bounds.
-            if n.checked_add(1).is_none_or(|need| db_len < need) {
-                return Err(Error::Verification);
-            }
-            let ps_len = db_len - n - 1;
+    db[0] &= layout.mask;
+    let salt: &[u8] = match layout.salt {
+        Some(range) => {
+            let ps_len = range.start - 1;
             if db[..ps_len].iter().any(|&b| b != 0) || db[ps_len] != 0x01 {
                 return Err(Error::Verification);
             }
-            &db[ps_len + 1..]
+            &db[range]
         }
         None => {
             // Recover the salt length: the first non-zero DB octet must be
@@ -529,12 +515,20 @@ mod tests {
             assert_eq!(em, expect, "hLen={h_len} emBits={em_bits}");
 
             let verify = |msg: &[u8], salt_len| {
-                super::pss_verify::<ShakeScheme<X>>(msg, &mut em.clone(), em_bits, salt_len)
+                let layout = super::PssLayout::new::<ShakeScheme<X>>(em_bits, salt_len)
+                    .ok_or(Error::Verification)?;
+                super::pss_verify::<ShakeScheme<X>>(msg, &mut em.clone(), layout)
             };
-            assert_eq!(verify(msg, Some(s_len)), Ok(()));
-            assert_eq!(verify(msg, None), Ok(()));
-            assert_eq!(verify(msg, Some(s_len - 1)), Err(Error::Verification));
-            assert_eq!(verify(b"other", Some(s_len)), Err(Error::Verification));
+            assert_eq!(verify(msg, super::SaltMode::Exact(s_len)), Ok(()));
+            assert_eq!(verify(msg, super::SaltMode::Recover), Ok(()));
+            assert_eq!(
+                verify(msg, super::SaltMode::Exact(s_len - 1)),
+                Err(Error::Verification)
+            );
+            assert_eq!(
+                verify(b"other", super::SaltMode::Exact(s_len)),
+                Err(Error::Verification)
+            );
         }
         check::<Shake128>(b"rfc 8702", 2047);
         check::<Shake256>(b"rfc 8702", 2047);

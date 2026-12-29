@@ -41,7 +41,7 @@ impl<S: PssHasher> PssSpec<S> {
     /// Signing with a shorter one is [`Error::MessageTooLong`]. Whether that length
     /// is safe is another question.
     pub fn fits(&self, key: &RsaPublicKey) -> bool {
-        emsa::pss_fits(S::H_LEN, self.salt_len(), em_bits(key).div_ceil(8))
+        emsa::PssLayout::new::<S>(em_bits(key), emsa::SaltMode::Exact(self.salt_len())).is_some()
     }
 
     /// Sign with a fresh salt. Any-length recovery is verification-only.
@@ -94,7 +94,7 @@ impl<S: PssHasher> PssSpec<S> {
 
     /// Verify the message with the configured hash, mask and salt policy.
     pub fn verify(&self, key: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        Self::check(key, msg, sig, Some(self.salt_len()))
+        Self::check(key, msg, sig, emsa::SaltMode::Exact(self.salt_len()))
     }
 
     /// Verify while recovering the salt length from the encoding.
@@ -104,7 +104,7 @@ impl<S: PssHasher> PssSpec<S> {
     /// let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any);
     /// ```
     pub fn verify_any_salt(key: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        Self::check(key, msg, sig, None)
+        Self::check(key, msg, sig, emsa::SaltMode::Recover)
     }
 
     /// RSASSA-PSS-VERIFY (RFC 8017 §8.1.2), for a salt of `salt_len` octets or, without
@@ -113,11 +113,12 @@ impl<S: PssHasher> PssSpec<S> {
         key: &RsaPublicKey,
         msg: &[u8],
         sig: &[u8],
-        salt_len: Option<usize>,
+        mode: emsa::SaltMode,
     ) -> Result<(), Error> {
         let em_bits = em_bits(key);
-        let em_len = em_bits.div_ceil(8);
         let m = key.recover(sig)?;
+        let layout = emsa::PssLayout::new::<S>(em_bits, mode).ok_or(Error::Verification)?;
+        let em_len = layout.width;
         // With modBits ≡ 1 mod 8 the encoded message is one octet shorter than the
         // modulus, and a value below the modulus can need that octet.
         if m.bit_len() > 8 * em_len {
@@ -126,8 +127,7 @@ impl<S: PssHasher> PssSpec<S> {
         emsa::pss_verify::<S>(
             msg,
             &mut m.to_be_bytes(em_len).map_err(|_| Error::Verification)?,
-            em_bits,
-            salt_len,
+            layout,
         )
     }
 }
