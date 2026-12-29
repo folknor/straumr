@@ -1013,5 +1013,41 @@ fn the_calls_of_one_flush_or_close_share_their_attempts() {
     }
 }
 
+#[path = "handshake_async.rs"]
 mod handshake;
 mod loss;
+
+/// Switch adapters halfway through a record. The input already charged
+/// against the silence limit is still charged when the second driver reads.
+#[test]
+fn the_quiet_limit_follows_a_partial_read_across_drivers() {
+    for blocking_first in [false, true] {
+        for short in [0, 1] {
+            let tasks = Tasks::new();
+            let mut stream = at_quiet_limit(short);
+            let rest = stream.get_mut().inbox.split_off(3);
+            if blocking_first {
+                assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
+            } else {
+                assert!(tasks.read(&mut stream).is_pending());
+            }
+            stream.get_mut().inbox = rest;
+            let result = if blocking_first {
+                let Poll::Ready(result) = tasks.read(&mut stream) else {
+                    panic!("record complete")
+                };
+                result
+            } else {
+                stream.read_exact(&mut [0])
+            };
+            if short == 0 {
+                result.unwrap()
+            } else {
+                assert_eq!(
+                    Error::of(&result.unwrap_err()),
+                    Some(&Error::Limit(TlsLimit::QuietBytes))
+                );
+            }
+        }
+    }
+}

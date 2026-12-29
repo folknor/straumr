@@ -37,14 +37,6 @@ place is said in the hygiene accounts.
 
 **Keep tests around contracts.** `structure_tests.rs` already exercises common framing across containers. Keep those independent wire cases, the raw CSR attribute tests, OCSP issuer-hash vectors, SCT millisecond and duplicate-log tests, and mixed ML-DSA issuance. Move codec cases beside their families. Add a cross-view suite covering partial inspection, structural checks, strict reading, local issuance and external assembly with explicit expected differences. Include simultaneous list faults, multiple CNs, unknown and partially understood critical values, and multiple responder candidates with exhausted work. Test reported failure stages as well as acceptance. Keep independent expected values even where the registry generates exhaustive dispatch. A round trip through two consumers of the same declaration cannot check the declaration itself.
 
-## TST-065 - The stream tests should run the same events through both drivers
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`stream/tests.rs` combines the Pipe transport, signer and verifier fixtures, blocking behavior and general state tests. Async handshake tests sit under `tests/sides/handshake.rs` even when they never involve split tasks. Move shared scripted transport and device fixtures into test support within the module. Organize scenarios by handshake, acceptance and drainage, close and handoff, loss, and executor behavior. Run the shared event sequences against both adapters with explicit expected differences. Keep real runtime integration in `tests/drivers*` and process-global admission isolation in `tests/abandoned_checks.rs`.
-
-The most useful additions would be a handoff partway through quiet accounting, a local closure versus a transport BrokenPipe versus a replayed panic in diagnostics, simultaneous peer input and signer failure through both execution paths, and transfer with unread plaintext and a peer close. Preserve the existing tests of zero room, first failure, abandoned outcomes, interrupted polls and cross-task wakes. A shared test can verify the externally visible order while exhaustive internal types enforce coverage of new cases.
-
 # Time, base and diagnostics
 
 # HTTP
