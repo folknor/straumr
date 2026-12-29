@@ -49,7 +49,7 @@ The registry is split between the root include list, family TOMLs, Lua paths and
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP client 60 s and its peer 30 s, WS wire 60 s, TLS connect 2/5/10 s, SFTP sessions 30 s and server idle 120 s. A day is independently used for effectively inactive deadlines in HTTP, server and SFTP. The SFTP idle holder starts its hold at connection, before the measured close window starts, and `started_late` has a separate two-second threshold. The holder can expire during setup even with a legal one-second hold. Preserve the evidence from `holders_alive`. Give each plan explicit setup, observation, shutdown and outer guard budgets, distinguish disabled from deliberately distant timers, and start holders on a barrier. Check the relationships with a fake clock and the Lua deadlines. Lint new literal guard sleeps outside these definitions.
+Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP client 60 s and its peer 30 s, WS wire 60 s, TLS connect 2/5/10 s, SFTP sessions 30 s and server idle 120 s. A day is independently used for effectively inactive deadlines in HTTP, server and SFTP. Give each plan explicit setup, observation, shutdown and outer guard budgets, distinguish disabled from deliberately distant timers, and test that the holder barrier does not charge setup against its hold. Check the relationships with a fake clock and the Lua deadlines. Lint new literal guard sleeps outside these definitions.
 
 ## KIT-009 - Every instrument starts and ends its child in its own way
 
@@ -254,12 +254,6 @@ Environment ownership is partly enforced. `test-environment-owners` and `environ
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
 
 Keep `brokkr.toml` as assembly and separate dependency/feature policy, platform execution, test-environment ownership and crate-specific source rules. The payoff comes from generating repeated decisions, beyond splitting files. For example `test-environment-owners` excludes five files as a group. `environment_errors` unions their string literals using another copy of the same character pattern. Moving a variable into the wrong excluded file or declaring it in two owners leaves the union unchanged. Declare variable, exact owner and value domain together, generate the ownership rules and check declarations individually. Use textlint for lexical bans and actual typed or execution evidence for semantic requirements.
-
-## KIT-044 - The reader of the proxy guide stops at a blank line
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The proxy guide reader takes a table until the first non-row and only requires it to be nonempty. A blank line can silently drop later cases. It ignores text outside backticks and removes a handwritten list of proxy environment spellings. Validate the complete section and variable inventory, including case behavior on Windows, and test an interrupted table and stray assignment. The two resolver results are independent evidence and should remain so.
 
 ## KIT-047 - The test server and the family's own end in different ways
 

@@ -50,9 +50,12 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 iterations = 1
 description = "Idle SFTP sessions: wake-ups and CPU, or how long what reads their stderr takes to stop"
-version = 1
-date = 2026-12-21
-changelog = [{ version = 1, date = 2026-12-21, note = "First version" }]
+version = 2
+date = 2026-12-29
+changelog = [
+    { version = 1, date = 2026-12-21, note = "First version" },
+    { version = 2, date = 2026-12-29, note = "Start stderr holds together after session setup" },
+]
 params.case = { choices = ["idle", "stop-to-join"], default = "idle", help = "idle: hold sessions open and observe; stop-to-join: close sessions whose stderr a descendant holds" }
 # Without a default, so that runs from before it was there still pair.
 params.driver = { choices = ["blocking", "tokio"], help = "which driver of the crate (default blocking)" }

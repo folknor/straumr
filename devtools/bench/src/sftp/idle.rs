@@ -25,7 +25,7 @@
 //! runtime's tasks are counted until none is left, `stderr_tasks_left`. Such a
 //! task can also be one that waits for a process to end.
 
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
@@ -171,7 +171,7 @@ fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Fail
     let mut command = Command::new(straumr_test_support::require_path("sh"));
     command
         .arg("-c")
-        .arg(r#""$2" stderr-holder --address "$3" --hold "$4" </dev/null >/dev/null & exec "$1""#)
+        .arg(r#""$2" stderr-holder --address "$3" --hold "$4" --start barrier </dev/null >/dev/null & exec "$1""#)
         .env_remove("BROKKR_MARKER_FIFO")
         .arg("sftp-idle-holder")
         .arg(server)
@@ -182,7 +182,7 @@ fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Fail
 }
 
 fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
-    if start.elapsed() < Duration::from_secs(2) {
+    if start.elapsed() < straumr_test_support::patience() * 3 {
         return Ok(());
     }
     Err(format!(
@@ -195,7 +195,21 @@ fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
 pub(super) fn holder(args: &mut Args) -> Outcome {
     let address = args.string("address")?;
     let hold = args.u64("hold")?;
+    let barrier = match args.optional("start").as_deref() {
+        Some("barrier") => true,
+        None => false, // The sessions workload starts its holder after stdin closes.
+        Some(_) => return Err("unknown holder start mode".to_owned()),
+    };
     let mut socket = TcpStream::connect(address).map_err(|e| e.to_string())?;
+    if barrier {
+        // Setup ends when the instrument has every holder. Its exit also
+        // closes the socket, including on any failed session setup.
+        let mut start = [0];
+        socket.read_exact(&mut start).map_err(say)?;
+        if start != *b"!" {
+            return Err("invalid holder release".to_owned());
+        }
+    }
     #[expect(clippy::disallowed_methods, reason = "a failed setup ends the holder")]
     let set = socket.set_read_timeout(Some(Duration::from_secs(hold))); // held-peer
     set.map_err(|e| e.to_string())?;
@@ -204,6 +218,13 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
         Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn release(holders: &Holders) -> Outcome {
+    for mut socket in &holders.here {
+        socket.write_all(b"!").map_err(say)?;
+    }
+    Ok(())
 }
 
 fn measure(
@@ -221,7 +242,7 @@ fn measure(
     }
     report.put("stderr_threads", baseline);
     let limit = Duration::from_secs(hold);
-
+    release(holders)?;
     phases.open_window();
     let opened = Instant::now();
     let mut failure = None;
@@ -325,7 +346,7 @@ async fn tokio_stop(
         ::tokio::time::sleep(Duration::from_millis(1)).await;
     }
     report.put("stderr_tasks", tasks());
-
+    release(&holders)?;
     phases.open_window();
     let opened = Instant::now();
     let mut failure = None;
