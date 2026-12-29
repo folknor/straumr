@@ -67,7 +67,20 @@ jobs:
           $git = (Get-Command git.exe).Source
           $gitTools = Join-Path (Split-Path (Split-Path $git)) 'usr\bin'
           $gitTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:Path = "$gitTools;$env:Path"
+          # Keep Git's MSYS ssh out of the native client tests. The server
+          # runs on pipes for one handshake and needs no listening service.
+          $sshTools = Join-Path $env:SystemRoot 'System32\OpenSSH'
+          if (!(Test-Path "$sshTools\sshd.exe")) {
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop
+          }
+          foreach ($tool in 'ssh', 'ssh-keygen', 'sshd') {
+            Get-Item "$sshTools\$tool.exe" -ErrorAction Stop |
+              Tee-Object windows-logs/peers.txt -Append
+          }
+          $sshTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$sshTools;$gitTools;$env:Path"
+          & "$sshTools\ssh.exe" -V 2>&1 | Tee-Object windows-logs/peers.txt -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($peer in 'openssl', 'gzip', 'zstd', 'curl', 'node') {
             (Get-Command "$peer.exe" -ErrorAction Stop).Source |
               Tee-Object windows-logs/peers.txt -Append
@@ -75,7 +88,6 @@ jobs:
           node --version | Tee-Object windows-logs/peers.txt -Append
           openssl version | Tee-Object windows-logs/peers.txt -Append
           exit $LASTEXITCODE
-          # The real OpenSSH peer suites are cfg(unix).
       - name: Build the workspace and its tests
         id: build
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}

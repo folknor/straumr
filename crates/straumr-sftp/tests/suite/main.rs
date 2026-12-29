@@ -15,4 +15,6 @@ mod on_tokio;
 #[cfg(unix)]
 mod openssh;
 mod upload_mode;
+#[cfg(windows)]
+mod windows_openssh;
 mod wire;

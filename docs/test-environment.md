@@ -24,6 +24,9 @@ the test on Unix, and on Windows the HTTP/2 part is skipped. A program that is t
 not work fails the test everywhere. A test that goes without a program keeps the checks that
 do not need it. Nextest can hide the output of
 passing tests. Windows CI checks the programs separately before testing.
+The Windows SFTP suite requires native OpenSSH `ssh`, `ssh-keygen` and `sshd`
+ahead of Git for Windows in PATH. The refusal test runs a separate `sshd -i`
+on pipes with a temporary host key. It needs no running service.
 The proxy tests need `::1` as well as `127.0.0.1` on the
 loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 

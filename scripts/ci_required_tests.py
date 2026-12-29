@@ -83,6 +83,8 @@ REQUIRED = {
         "straumr-server web::park::tests::parks_expires_notifies_and_stops",
     ],
     "win32": EVERYWHERE + VERIFIERS + [
+        "straumr-sftp::suite windows_openssh::closed_proxy_is_a_connection_failure",
+        "straumr-sftp::suite windows_openssh::unknown_host_key_is_refused",
         "straumr-tls system::tests::on_windows::system_many_checks",
         "straumr-tls system::tests::on_windows::system_verification_time",
         # Nothing but the permissions of Windows can say who may read the file.
