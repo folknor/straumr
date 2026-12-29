@@ -250,23 +250,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # Private keys and their envelopes
 
-## ALG-066 - Which algorithms and sizes PBES2 has is written in both directions, and again when a key is derived
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`algorithm_oid.rs` and `oid-owner` already centralize production arcs. In PBES2, the two PRF mappings are repeated in `parse_kdf` and `encode_pbkdf2_algid`. Iterations are extracted again in `encrypt`, and `derive_key` matches again to select the digest. The cipher has a parallel set of choices in `CipherChoice`, `CipherParams`, parsing, encryption and the two identifier writers. No conflicting production mapping found. Put the iteration count once beside a PRF enum with forward and reverse mapping. Let each cipher profile own its identifier, parameter encoding and parsing. Enforce with exhaustive matches and independent encoded fixtures for each variant.
-
-PBES2 splits a tag with `AeadTag::LEN` but validates and emits the ICV length with independent 16s. The omitted wire default 12 is a separate value. CBC block alignment, padding calculation and `ct/pkcs7.rs::pkcs7_unpad` each state 16. AES key buffers, `derive_key` and the optional PBKDF2 key length check state 32. Nonce arrays repeat the width of `Nonce96`. Array signatures already catch some mismatches. Numeric comparisons and encoded integers do not get that check. Use associated sizes from the corresponding types and one CBC block size for padding and alignment. Keep the early length check before derivation. Pin wire values independently in tests. The same distinction applies to the JOSE digest-sized salt and its 32-byte prose.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-In `der/pkcs8/pbes2.rs` the PBKDF2 parameter reader maps two OIDs to `KdfChoice`, `encode_pbkdf2_algid` reconstructs the inverse and `derive_key` chooses the concrete digest. These agree. Use a PBES2-owned PRF identity with one OID and digest per allowed row, paired with the validated count. The generic KDF should have no DER dependency. The optional keyLength check against 32, the output array in `derive_key` and the AES-256 destinations in both envelope directions agree today. Derive the expected size from the selected cipher before accepting an explicit length. Keep the absent-PRF decision and accepted parameter encodings in the envelope reader.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-* In `der/pkcs8/pbes2.rs`, `parse_kdf` and `encode_pbkdf2_algid` each map the two HMAC OIDs, `derive_key` maps the variants to digest types, and `encrypt` extracts the same count from both variants. They agree. Put OID, inverse and digest dispatch on one closed PRF inventory. Preserve acceptance of absent or NULL parameters and emission of NULL.
-* `CipherChoice`, `CipherParams`, `encrypt`, `parse_cipher`, both `encode_aes256_*_algid` functions and `decrypt_with_limits` describe the same two suites. GCM's encoded and accepted tag length is independently 16 while the ciphertext split uses `AeadTag::LEN`. Optional PBKDF2 key length is compared with 32 separately from the derived key buffers. CBC's block width appears in padding, the ciphertext check, `ct/pkcs7.rs` and `cipher/cbc.rs`. These agree. Make generation and parsing produce the same parameterized suite, with encoding and opening on that value. Derive widths from the cipher types. Keep the omitted GCM ICV default of 12 distinct from the supported length. The CBC shape check before derivation and later primitive validation serve different purposes.
-
 ## ALG-069 - Containers of keys live in the generic DER code
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

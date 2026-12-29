@@ -447,22 +447,20 @@ pub fn encrypt(
     derive_key(password, &salt, &kdf, &mut key)?;
 
     // 3. Encrypt.
-    let (cipher_algid, ciphertext) = match params.cipher {
-        CipherChoice::Aes256Gcm => {
-            let mut iv = [0u8; Nonce96::LEN];
-            rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
+    let cipher = CipherParams::generate(params.cipher, rng)?;
+    let cipher_algid = cipher.encode();
+    let ciphertext = match cipher {
+        CipherParams::Aes256Gcm { nonce } => {
             let gcm = Gcm::new(Aes256::new(&key));
             let mut buf = payload(pkcs8_der, AeadTag::LEN)?;
             let tag = gcm
-                .try_encrypt(Nonce96(iv), &[], &mut buf)
+                .try_encrypt(nonce, &[], &mut buf)
                 .map_err(Error::Encryption)?;
             buf.extend_from_slice(&tag.0);
-            (encode_aes256_gcm_algid(&iv), buf)
+            buf
         }
-        CipherChoice::Aes256Cbc => {
-            let mut iv = [0u8; 16];
-            rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
-            let pad_len = 16 - (pkcs8_der.len() % 16);
+        CipherParams::Aes256Cbc { iv } => {
+            let pad_len = Cbc::BLOCK_LEN - (pkcs8_der.len() % Cbc::BLOCK_LEN);
             let mut buf = payload(pkcs8_der, pad_len)?;
             // Between 1 and 16, so this does not fail.
             let Ok(pad) = u8::try_from(pad_len) else {
@@ -472,7 +470,7 @@ pub fn encrypt(
             Cbc::new(Aes256::new(&key), &iv)
                 .encrypt(&mut buf)
                 .map_err(|crate::cipher::InvalidLength| Error::BadEncoding)?;
-            (encode_aes256_cbc_algid(&iv), buf)
+            buf
         }
     };
     drop(key);
@@ -537,7 +535,7 @@ fn open_envelope(
     params.finish()?;
 
     let (kdf, salt) = parse_kdf(&kdf, limits)?;
-    let cipher = parse_cipher(&cipher)?;
+    let cipher = CipherParams::parse(&cipher)?;
     if matches!(cipher, CipherParams::Aes256Cbc { .. }) && !limits.allow_cbc {
         return Err(Error::CbcDisabled);
     }
@@ -566,7 +564,7 @@ fn open_envelope(
             Ok((SecretBytes::new(buf), CipherChoice::Aes256Gcm))
         }
         CipherParams::Aes256Cbc { iv } => {
-            if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+            if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(Cbc::BLOCK_LEN) {
                 return Err(Error::Decryption);
             }
             let mut buf = payload(ciphertext, 0)?;
@@ -693,47 +691,79 @@ fn parse_kdf<'a>(
 
 enum CipherParams {
     Aes256Gcm { nonce: Nonce96 },
-    Aes256Cbc { iv: [u8; 16] },
+    Aes256Cbc { iv: [u8; Cbc::BLOCK_LEN] },
 }
 
-/// Validates the parameters of the cipher.
-fn parse_cipher(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Error> {
-    let oid = algorithm.oid();
-    if oid == algorithm_oid::AES256_CBC_PAD {
-        let iv = algorithm.parameters().read_octet_string()?;
-        let Ok(iv) = iv.try_into() else {
-            return Err(Error::BadEncoding);
-        };
-        Ok(CipherParams::Aes256Cbc { iv })
-    } else if oid == algorithm_oid::AES256_GCM {
-        // GCMParameters ::= SEQUENCE { aes-nonce OCTET STRING,
-        //                              aes-ICVlen INTEGER DEFAULT 12 }
-        let mut gcm = parameter_sequence(algorithm)?;
-        let nonce = gcm.read_octet_string()?;
-        // RFC 5084 §3.2: an absent aes-ICVlen means the DEFAULT of 12, not
-        // the 16 we require. Treating absence as "fine" would split a
-        // 12-byte-tag envelope at the wrong offset and misreport a mere
-        // unsupported parameter as a wrong password / tampered blob.
-        let icv = if let Some(tag) = gcm.peek_tag()
-            && tag == crate::der::tag::INTEGER
-        {
-            integer_to_u32(gcm.read_integer_bytes()?)?
-        } else {
-            12
-        };
-        // We only support a 16-byte tag (RFC 5084 strongly recommends 16;
-        // anything else opens us to truncation attacks).
-        if icv as usize != AeadTag::LEN {
-            return Err(Error::TagLength);
+impl CipherChoice {
+    fn oid(self) -> crate::der::Oid<'static> {
+        match self {
+            Self::Aes256Cbc => algorithm_oid::AES256_CBC_PAD,
+            Self::Aes256Gcm => algorithm_oid::AES256_GCM,
         }
-        gcm.finish()?;
-        let Ok(nonce) = nonce.try_into() else {
-            return Err(Error::BadEncoding);
-        };
-        let nonce = Nonce96(nonce);
-        Ok(CipherParams::Aes256Gcm { nonce })
-    } else {
-        Err(Error::UnsupportedCipher)
+    }
+}
+
+impl CipherParams {
+    fn generate(choice: CipherChoice, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, Error> {
+        match choice {
+            CipherChoice::Aes256Gcm => {
+                let mut iv = [0u8; Nonce96::LEN];
+                rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
+                Ok(Self::Aes256Gcm { nonce: Nonce96(iv) })
+            }
+            CipherChoice::Aes256Cbc => {
+                let mut iv = [0u8; Cbc::BLOCK_LEN];
+                rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
+                Ok(Self::Aes256Cbc { iv })
+            }
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Aes256Gcm { nonce } => encode_aes256_gcm_algid(&nonce.0),
+            Self::Aes256Cbc { iv } => encode_aes256_cbc_algid(iv),
+        }
+    }
+
+    fn parse(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Error> {
+        let oid = algorithm.oid();
+        if oid == CipherChoice::Aes256Cbc.oid() {
+            let iv = algorithm.parameters().read_octet_string()?;
+            let Ok(iv) = iv.try_into() else {
+                return Err(Error::BadEncoding);
+            };
+            Ok(CipherParams::Aes256Cbc { iv })
+        } else if oid == CipherChoice::Aes256Gcm.oid() {
+            // GCMParameters ::= SEQUENCE { aes-nonce OCTET STRING,
+            //                              aes-ICVlen INTEGER DEFAULT 12 }
+            let mut gcm = parameter_sequence(algorithm)?;
+            let nonce = gcm.read_octet_string()?;
+            // RFC 5084 §3.2: an absent aes-ICVlen means the DEFAULT of 12, not
+            // the 16 we require. Treating absence as "fine" would split a
+            // 12-byte-tag envelope at the wrong offset and misreport a mere
+            // unsupported parameter as a wrong password / tampered blob.
+            let icv = if let Some(tag) = gcm.peek_tag()
+                && tag == crate::der::tag::INTEGER
+            {
+                integer_to_u32(gcm.read_integer_bytes()?)?
+            } else {
+                12
+            };
+            // We only support a 16-byte tag (RFC 5084 strongly recommends 16;
+            // anything else opens us to truncation attacks).
+            if icv as usize != AeadTag::LEN {
+                return Err(Error::TagLength);
+            }
+            gcm.finish()?;
+            let Ok(nonce) = nonce.try_into() else {
+                return Err(Error::BadEncoding);
+            };
+            let nonce = Nonce96(nonce);
+            Ok(CipherParams::Aes256Gcm { nonce })
+        } else {
+            Err(Error::UnsupportedCipher)
+        }
     }
 }
 
@@ -787,8 +817,8 @@ fn encode_pbkdf2_algid(salt: &[u8], kdf: &ValidatedKdf) -> Vec<u8> {
 }
 
 /// Encodes the AES-256-CBC-PAD cipher AlgorithmIdentifier.
-fn encode_aes256_cbc_algid(iv: &[u8; 16]) -> Vec<u8> {
-    algorithm_identifier_with(algorithm_oid::AES256_CBC_PAD, &encode_octet_string(iv))
+fn encode_aes256_cbc_algid(iv: &[u8; Cbc::BLOCK_LEN]) -> Vec<u8> {
+    algorithm_identifier_with(CipherChoice::Aes256Cbc.oid(), &encode_octet_string(iv))
 }
 
 /// Encodes the AES-256-GCM cipher AlgorithmIdentifier (RFC 5084).
@@ -799,7 +829,7 @@ fn encode_aes256_gcm_algid(nonce: &[u8; Nonce96::LEN]) -> Vec<u8> {
     let icvlen_be = AeadTag::LEN.to_be_bytes();
     let params =
         encode_sequence(&[encode_octet_string(nonce), encode_integer(&icvlen_be)].concat());
-    algorithm_identifier_with(algorithm_oid::AES256_GCM, &params)
+    algorithm_identifier_with(CipherChoice::Aes256Gcm.oid(), &params)
 }
 
 #[cfg(test)]

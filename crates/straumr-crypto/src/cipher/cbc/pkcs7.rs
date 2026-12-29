@@ -6,7 +6,7 @@ use crate::ct::{ConstantTimeEq, ConstantTimeLess, declassify};
 /// block is checked before releasing the verdict and, on success, the length.
 /// The caller owns the buffer and handles rejection and wiping.
 pub(crate) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
-    const BLOCK_SIZE: u8 = 16;
+    const BLOCK_SIZE: u8 = super::Cbc::BLOCK_LEN as u8;
     let block_size = usize::from(BLOCK_SIZE);
     let len = buf.len();
     if len == 0 || !len.is_multiple_of(block_size) {

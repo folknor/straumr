@@ -16,13 +16,16 @@ use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 pub struct Cbc {
     cipher: AesKey,
     /// Chaining value: the previous ciphertext block (IV initially).
-    chain: [u8; 16],
+    chain: [u8; Cbc::BLOCK_LEN],
 }
 
 impl Cbc {
+    /// Width of an AES block and of the CBC initialization vector.
+    pub const BLOCK_LEN: usize = 16;
+
     /// Creates a CBC context from `cipher` and a 16-byte IV.
     #[inline]
-    pub fn new(cipher: impl Into<AesKey>, iv: &[u8; 16]) -> Self {
+    pub fn new(cipher: impl Into<AesKey>, iv: &[u8; Cbc::BLOCK_LEN]) -> Self {
         Cbc {
             cipher: cipher.into(),
             chain: *iv,
@@ -36,10 +39,10 @@ impl Cbc {
     /// Returns [`InvalidLength`] (without modifying `data`) if the length is
     /// not a whole number of blocks.
     pub fn encrypt(&mut self, data: &mut [u8]) -> Result<(), InvalidLength> {
-        if !data.len().is_multiple_of(16) {
+        if !data.len().is_multiple_of(Cbc::BLOCK_LEN) {
             return Err(InvalidLength);
         }
-        let (blocks, _) = data.as_chunks_mut::<16>();
+        let (blocks, _) = data.as_chunks_mut::<{ Cbc::BLOCK_LEN }>();
         for block in blocks {
             for (b, c) in block.iter_mut().zip(self.chain.iter()) {
                 *b ^= *c;
@@ -57,7 +60,7 @@ impl Cbc {
     /// Returns [`InvalidLength`] (without modifying `data`) if the length is
     /// not a whole number of blocks.
     pub fn decrypt(&mut self, data: &mut [u8]) -> Result<(), InvalidLength> {
-        if !data.len().is_multiple_of(16) {
+        if !data.len().is_multiple_of(Cbc::BLOCK_LEN) {
             return Err(InvalidLength);
         }
         // Unlike encryption, CBC decryption is parallel: every block's
@@ -67,12 +70,12 @@ impl Cbc {
         // keeps a copy of that (public) ciphertext, since decryption is in
         // place.
         use crate::tuning::CBC_BLOCKS;
-        let mut prev = [0u8; 16 * CBC_BLOCKS];
-        for window in data.chunks_mut(16 * CBC_BLOCKS) {
+        let mut prev = [0u8; Cbc::BLOCK_LEN * CBC_BLOCKS];
+        for window in data.chunks_mut(Cbc::BLOCK_LEN * CBC_BLOCKS) {
             let n = window.len();
-            prev[..16].copy_from_slice(&self.chain);
-            prev[16..n].copy_from_slice(&window[..n - 16]);
-            self.chain.copy_from_slice(&window[n - 16..]);
+            prev[..Cbc::BLOCK_LEN].copy_from_slice(&self.chain);
+            prev[Cbc::BLOCK_LEN..n].copy_from_slice(&window[..n - Cbc::BLOCK_LEN]);
+            self.chain.copy_from_slice(&window[n - Cbc::BLOCK_LEN..]);
             self.cipher.decrypt_blocks(window);
             for (b, c) in window.iter_mut().zip(prev.iter()) {
                 *b ^= *c;
