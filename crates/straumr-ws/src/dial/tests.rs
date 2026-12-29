@@ -1,8 +1,11 @@
 use super::*;
 
 #[test]
-fn connector_rejection_is_a_parse_error() {
-    assert_eq!(WsUrl::parse("ws://xn--a/"), Err(crate::UrlError::Connector));
+fn connector_rejection_is_specific_to_dial() {
+    assert_eq!(
+        connector_origin(&WsUrl::parse("ws://xn--a/").unwrap()).unwrap_err(),
+        crate::UrlError::Connector
+    );
 }
 
 #[test]
@@ -23,7 +26,7 @@ fn connector_receives_normalized_http_components() {
         ),
         ("wss://[::1]:80?next=//b", "https://[::1]:80/?next=//b"),
     ] {
-        let mapped = WsUrl::parse(ws).unwrap().origin;
+        let mapped = connector_origin(&WsUrl::parse(ws).unwrap()).unwrap();
         assert_eq!(mapped.url().as_str(), http);
     }
 }
@@ -38,8 +41,9 @@ fn test_connector_mapping_preserves_routing_and_wire_target() {
         ("ws://127.0.0.1:8888//x", "//x"),
     ] {
         let ws = WsUrl::parse(input).unwrap();
-        assert_eq!(ws.origin.url().port_or_known_default(), Some(ws.port()));
-        assert!(ws.origin.dial_host().eq_ignore_ascii_case(ws.host()));
+        let origin = connector_origin(&ws).unwrap();
+        assert_eq!(origin.url().port_or_known_default(), Some(ws.port()));
+        assert!(origin.dial_host().eq_ignore_ascii_case(ws.host()));
         let mut request = Vec::new();
         ClientHandshake::with_nonce([0; 16])
             .write_request(ws.authority(), ws.target(), &mut request)

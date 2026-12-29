@@ -325,6 +325,7 @@ impl Dialer {
         let deadline = Cutoff::after(clock, self.timeout);
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
+        let origin = connector_origin(&url).map_err(DialError::Url)?;
         let source = Arc::clone(&self.entropy);
         // One number for the connection and for the WebSocket on it.
         let context = DialContext::new(self.options.clone());
@@ -333,7 +334,7 @@ impl Dialer {
             ClientOpening::numbered(handshake, host, path, source, context.connection().id.get())
                 .map_err(opening_error)?;
         let target = Target {
-            origin: url.origin,
+            origin,
             address: self.address,
             preferred_protocol: Protocol::Http1,
             context,
@@ -823,3 +824,12 @@ pub(crate) mod tokio;
 
 #[cfg(test)]
 mod tests;
+
+fn connector_origin(url: &WsUrl) -> Result<straumr_http::OriginHost, crate::UrlError> {
+    straumr_http::OriginHost::from_parts(
+        url.scheme().transport().into(),
+        url.authority(),
+        url.target(),
+    )
+    .ok_or(crate::UrlError::Connector)
+}

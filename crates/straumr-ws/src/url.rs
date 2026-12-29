@@ -75,8 +75,6 @@ pub struct WsUrl {
     port: u16,
     authority: String,
     target: String,
-    #[cfg(feature = "dial")]
-    pub(crate) origin: straumr_http::OriginHost,
 }
 
 // Identity follows the wire spelling, including path segments that the
@@ -127,9 +125,8 @@ impl WsUrl {
     /// [`UrlError::MalformedScheme`] for a malformed scheme before `://`,
     /// [`UrlError::MissingSeparator`] if the first colon is absent or
     /// lacks the two following slashes, and
-    /// a field-specific error for other malformed URLs. With `dial`, parsing
-    /// also builds the HTTP connector origin and returns [`UrlError::Connector`]
-    /// if the HTTP URL parser rejects a name such as `xn--a`.
+    /// a field-specific error for other malformed URLs. Connector-specific
+    /// checks run when preparing a dial.
     ///
     /// # Examples
     ///
@@ -148,14 +145,14 @@ impl WsUrl {
     pub fn parse(url: &str) -> Result<Self, UrlError> {
         let (name, rest) = url.split_once(':').ok_or(UrlError::MissingSeparator)?;
         let rest = rest.strip_prefix("//").ok_or(UrlError::MissingSeparator)?;
-        let scheme = if name.eq_ignore_ascii_case("wss") {
-            Scheme::Wss
-        } else if name.eq_ignore_ascii_case("ws") {
-            Scheme::Ws
-        } else if crate::grammar::is_scheme(name.as_bytes()) {
-            return Err(UrlError::InvalidScheme);
-        } else {
-            return Err(UrlError::MalformedScheme);
+        let scheme = match WebScheme::parse(name) {
+            Some(WebScheme::Ws) => Scheme::Ws,
+            Some(WebScheme::Wss) => Scheme::Wss,
+            Some(WebScheme::Http | WebScheme::Https) => return Err(UrlError::InvalidScheme),
+            None if crate::grammar::is_scheme(name.as_bytes()) => {
+                return Err(UrlError::InvalidScheme);
+            }
+            None => return Err(UrlError::MalformedScheme),
         };
         Self::read(scheme, rest)
     }
@@ -234,13 +231,6 @@ impl WsUrl {
             scheme,
             host_len,
             port,
-            #[cfg(feature = "dial")]
-            origin: straumr_http::OriginHost::from_parts(
-                scheme.transport().into(),
-                &authority,
-                &target,
-            )
-            .ok_or(UrlError::Connector)?,
             authority,
             target,
         })

@@ -123,6 +123,7 @@ fn reference(accepts: bool, bytes: &[u8]) -> Reference {
                         connection: Some(accepted.connection),
                     };
                 }
+                Err(HeadReadError::Accepted) => unreachable!("first acceptance ends the loop"),
                 Err(HeadReadError::BufferShrank) => unreachable!("it only grows"),
                 Err(HeadReadError::Rejected(refused)) => {
                     let mut output = Vec::new();

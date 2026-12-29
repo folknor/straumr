@@ -263,10 +263,7 @@ impl ClientHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_protocols(mut self, protocols: &[&str]) -> Result<Self, ConfigError> {
-        if protocols.len() > crate::ServerHandshake::MAX_PROTOCOLS {
-            return Err(ConfigError::InvalidProtocol);
-        }
-        self.protocols = Subprotocol::list(protocols)?;
+        self.protocols = Subprotocol::offer(protocols)?;
         Ok(self)
     }
 
@@ -367,21 +364,17 @@ impl ClientHandshake {
         if grammar::HostPort::parse(host.as_bytes()).is_none() {
             return Err(ConfigError::InvalidHost);
         }
-        struct Size(usize);
-        impl straumr_http_core::Output for Size {
-            fn put(&mut self, bytes: &[u8]) {
-                self.0 = self.0.saturating_add(bytes.len());
-            }
-        }
-
         // The same code counts and writes, so the two cannot differ, and the second pass fails for
         // nothing that the first let through. That checks each field twice, which is a small part
         // of an opening. One pass would have to undo what it wrote when it fails, and could let the
         // destination grow with the credentials of this request in it.
-        let mut size = Size(0);
+        let mut size = fields::Size(0);
         self.emit_request(host, path, key, &mut size)?;
         if size.0 > self.max_request_head {
-            return Err(ConfigError::RequestTooLarge);
+            return Err(ConfigError::RequestTooLarge {
+                bytes: size.0,
+                limit: self.max_request_head,
+            });
         }
         // budget: max_head: size checked before copying any credentials
         out.reserve_exact(size.0);
@@ -400,21 +393,21 @@ impl ClientHandshake {
         upgrade_get(out, path).map_err(|_| ConfigError::InvalidTarget)?;
         for (name, value) in [
             ("host", host.as_bytes()),
-            (fields::UPGRADE, fields::WEBSOCKET.as_bytes()),
-            (fields::CONNECTION, fields::UPGRADE.as_bytes()),
+            fields::SWITCH[0],
+            fields::SWITCH[1],
             (fields::KEY_FIELD, key),
             (fields::VERSION_FIELD, fields::VERSION.as_bytes()),
         ] {
             upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;
         }
         if let Some(origin) = &self.origin {
-            upgrade_field(out, "origin", origin.0.as_bytes())
+            upgrade_field(out, fields::ORIGIN, origin.0.as_bytes())
                 .map_err(|_| ConfigError::InvalidExtraHeader)?;
         }
         if !self.protocols.is_empty() {
             let mut tokens = [""; crate::ServerHandshake::MAX_PROTOCOLS];
-            for (slot, protocol) in tokens.iter_mut().zip(&self.protocols) {
-                *slot = protocol.as_str();
+            for (index, protocol) in self.protocols.iter().enumerate() {
+                tokens[index] = protocol.as_str();
             }
             upgrade_tokens(out, fields::PROTOCOL_FIELD, &tokens[..self.protocols.len()])
                 .map_err(|_| ConfigError::InvalidProtocol)?;

@@ -140,6 +140,7 @@ pub struct Acceptor {
     /// The number of the connection.
     connection: u64,
     reader: HeadReader<RequestRefusal>,
+    terminal: Option<HeadReadError<RequestRefusal>>,
     policy: AcceptPolicy,
 }
 
@@ -176,6 +177,7 @@ impl Acceptor {
         Self {
             connection,
             reader,
+            terminal: None,
             policy,
         }
     }
@@ -196,7 +198,8 @@ impl Acceptor {
     /// # Errors
     ///
     /// As [`accept`]; [`HeadReadError::BufferShrank`] when `bytes` is
-    /// shorter than on the previous call.
+    /// shorter than on the previous call. Errors persist. After success,
+    /// further calls return [`HeadReadError::Accepted`].
     ///
     /// # Examples
     ///
@@ -205,11 +208,20 @@ impl Acceptor {
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<Accepted>, HeadReadError<RequestRefusal>> {
+        if let Some(error) = self.terminal {
+            return Err(error);
+        }
         let connection = self.connection;
-        let parsed = self
+        let result = self
             .reader
-            .read(bytes.len(), |reader| reader.read_server(bytes, connection))?;
-        self.finish(bytes, parsed).map_err(HeadReadError::Rejected)
+            .read(bytes.len(), |reader| reader.read_server(bytes, connection))
+            .and_then(|parsed| self.finish(bytes, parsed).map_err(HeadReadError::Rejected));
+        self.terminal = match &result {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(HeadReadError::Accepted),
+            Err(error) => Some(*error),
+        };
+        result
     }
 
     fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {

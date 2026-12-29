@@ -65,7 +65,7 @@
 //!     // Add each to a `101 Switching Protocols` response.
 //!     # let _ = (name, value);
 //! }
-//! let connection = policy.connection(&handshake);
+//! let connection = decision.into_connection();
 //! // blocking::WebSocket::from_upgraded(stream, &leftover, connection)
 //! # let _ = connection;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -168,7 +168,7 @@ pub use server::{
 };
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};
-pub use upgrade::Upgrade;
+pub use upgrade::{Upgrade, WrongUpgradeState};
 pub use url::{Endpoint, Scheme, Transport, WsUrl};
 
 #[cfg(test)]

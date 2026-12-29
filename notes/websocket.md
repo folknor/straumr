@@ -55,28 +55,6 @@ In `server/policy.rs`, `AcceptPolicy::judge` picks a protocol in server preferen
 
 client/verify finds a member of the offered grammar::Subprotocol list and immediately projects to &str. ClientOpening::feed copies it to String. opening::drive_client, dial::Opened and both drivers then pass Option<String> and public tuples. Carry a SelectedProtocol minted by verification and expose it on a named opening result. Give it redacted Debug. The existing internal Subprotocol derives Debug over the string. Do not expose that representation by accident.
 
-## WSK-003 - A connection can be made from a policy that never judged the request
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`AcceptPolicy::connection(&ServerHandshake)` can be called without checking, with a different policy from the one that checked, or repeatedly with the same diagnostic number. The convenience paths do call the check. The problem is what the public composition API asks the application to remember. Make the result of checking a grant carrying settings, connection identity, accept key and selected protocol. Give that grant the response writers and a consuming handoff. Return negotiated metadata alongside the connection in all three adapters. A compact selection can be an index into the request's stored offers while borrowed, then an owned validated token when the request is dropped. Keep the existing redaction of protocol values.
-
-## WSK-004 - An upgraded connection is recovered by a downcast
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`Upgrade::recover` downcasts an arbitrary box to a connection and checks only role. A wrong type and a client connection both give InvalidInput with the same prose. A separately constructed server connection also fits. Box a private accepted-server state at the HTTP boundary and recover that exact type. Give wrong state a typed error, preserving it as a source if the host needs I/O errors. Keep explicit bare connection constructors for applications implementing their own opening.
-
-## WSK-005 - An acceptor can go on after its end
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Reader lifecycle is partly conventional.** HeadReader::read remembers shrinking input and parse errors. Its growing-buffer contract and reset after success rely on the caller. Acceptor::accept applies policy after read, so a policy rejection is outside that stored failure. In contrast ClientOpening::feed consumes its connection on any terminal answer. Give the public incremental server opening the same terminal state and a chunk-taking interface, or consume the reader on completion. Test repeat calls after success, syntax failure and policy refusal with event counts. Keep explicit repeated calls to AcceptPolicy::check observable as the guide specifies.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-Repeated calls to `Acceptor::accept` on the same complete buffer can mint multiple connections with one ID. `HeadReader::read` remembers errors only and HTTP core's `UpgradeHeadScan::scan` returns its cached complete length. Policy rejection happens outside the sticky error wrapper too. The one-connection contract is presently a caller obligation. Give the acceptor a terminal state, matching `ClientOpening::feed`, and keep the resettable scanner as a different abstraction.
-
 ## WSK-006 - A connection number of zero means two things
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
@@ -93,55 +71,11 @@ Dialer::prepare unwraps ClientConnection.id with get(). Both accept adapters obt
 
 ## WSK-007 - An opening request that is too large is found late
 
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Configured request size is discovered late.** Each `with_header` validates syntax and copies the name and value. Protocols and origin are copied too. Only `write_request` counts the combined request, after `renewed` or `opening::connect` can already have cloned it. A fixed configuration too large for any target can survive setup. The count is available but RequestTooLarge carries neither actual nor allowed bytes. Finalize a reusable template with a checked fixed cost, then add authority and target cost per request. Preserve the existing two-pass guarantee that output is unchanged on refusal. Test a lowered budget after adding headers, and the exact fit and one-byte-over cases. Separately, `Decision::write_response_with` validates extra fields but has no size budget. Those fields are caller supplied. Offer a bounded response writer using the same counting sink and test atomic refusal.
-
-## WSK-008 - The client sends targets that the server refuses
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**The two sides have different target policies.** `url.rs::test_url_parts` explicitly preserves a path starting with two slashes. `ClientHandshake::emit_request` uses HTTP core's upgrade_get, which accepts it. `ServerHandshake::numbered` explicitly refuses that form for routing reasons. This is a real interop difference with a documented server rationale. Preserve the server rule. Give callers a shared strict target check for locally compatible requests and a paired test showing what a general URL can represent versus what this server accepts. A general-purpose URL parser may need to retain the wider grammar.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Target and authority disagree today.** `WsUrl::read` checks target characters, constructs a slash when needed and keeps a double slash. `ClientHandshake::emit_request` delegates to HTTP core's `wire::upgrade_get`, which requires a leading slash and valid characters. `ServerHandshake::numbered` additionally refuses a leading double slash even for origin form. The URL test explicitly accepts `ws://a//x%20y` and `tests/handshake.rs::test_server_target_origin_form_only` explicitly refuses a double-slash target. The agreement test `core_target_rules_apply_to_urls_writers_and_external_headers` covers other characters. Keep the server restriction. Give the WebSocket opening target a constructor refining HTTP core's `OriginForm`, which also permits an asterisk. Apply the same restriction to emission, or expose the more general outbound policy explicitly. Never silently collapse slashes.
+Client options still allow a configuration that is too large for any destination. Validate the fixed cost before cloning or drawing entropy, including after lowering the request budget. The raw writers now report actual and allowed bytes and the response has a bounded writer.
 
 ## WSK-009 - Schemes are parsed twice, and dialing changes what a URL may be
 
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Scheme parsing and error attribution are duplicated.** WsUrl compares ws and wss itself, then dispatches transport through HTTP core's WebScheme. WebOrigin already calls WebScheme::parse. WsUrl also rescans percent escapes after is_target_chars fails, and reparses a host prefix to distinguish invalid port from invalid authority. The rescans own a second explanation of grammar failures. Have core return typed parse reasons with boolean helpers derived from them, and narrow WebScheme to the WebSocket pair by conversion. Preserve the malformed versus unsupported distinction in URL tests. Default ports already come from Transport.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`WsUrl::parse` also spells ws and wss independently of HTTP core's `WebScheme::parse`. The answers agree. Parse there and exhaustively narrow to WS schemes, preserving the malformed versus unsupported distinction. Move the optional `OriginHost::from_parts` conversion to dial preparation. Today enabling dial adds a connector-specific acceptance step to a URL parser and stores a second representation. I found no concrete pair of differing connector outcomes.
-
-## WSK-010 - A setting for a missing origin can have no effect, and an empty list means everybody
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Origin settings have a silent no-op.** `OriginPolicy::any_origin().allow_missing(false)` still permits a missing Origin on a valid host. This is documented. All three constructors repeat true for allow_missing. Model the presence rule independently of the matching rule, or expose the setter only where effective. Check the full presence-by-rule matrix. Also make the type-level documentation about null and web schemes explicitly describe the matching rules, since Any accepts a present value without WebOrigin parsing.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`AcceptPolicy` uses an empty host list for unrestricted hosts and a separate required flag beside protocols. `OriginPolicy` combines a rule and a flag whose setter silently ignores false for Any, explicitly tested in `test_origin_policy_missing_origin_follows_flag`. Use unrestricted or nonempty host list, optional or required nonempty preferences where required, and a missing-origin rule only on policies that support it. Make the unconditional behavior visible in the API. Preserve the distinction between known transport and proxy deployment. `OriginPolicy::permits` always assumes the latter, so it cannot predict the outcome of a policy pinned to TLS. Expose an endpoint-aware query or a clearly scoped proxy query.
-
-## WSK-011 - What a valid list of protocols is gets decided three times
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Offer validation has separate owners.** Subprotocol::list validates token syntax and uniqueness with a set. The client separately checks MAX_PROTOCOLS, the request parser implements syntax, uniqueness and capacity using a fixed array, and emit_request copies into another fixed array with zip. A server preference list need not fit the offer limit. Use a bounded offer type for the client and a borrowed equivalent with shared insertion checks on input. Keep preferences separate. Check duplicate tokens across fields, exact capacity, overflow and round-trip order. This also removes reliance on an earlier length check to prevent zip truncation.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**What constitutes a valid protocol list?** `grammar::Subprotocol::list` validates token syntax and uniqueness for both configurations. `ClientHandshake::with_protocols` adds the wire count cap. `ServerHandshake::numbered` independently checks token syntax, duplicates, capacity and the present-but-empty case across fields. `emit_request` builds another fixed array and `verify_http` searches the offered strings. The overlapping answers agree. Build a shared offer accumulator over borrowed tokens with a bounded count and exact comparison, then produce owned configuration or spans. Keep preference lists independent of the per-request offer cap. A server can support more than a client offers. Keep response selection singular.
-
-## WSK-012 - Which fields make an upgrade is supplied twice
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Which fields mean an upgrade?** Both `ServerHandshake::numbered` and `ClientHandshake::verify_http` supply the Connection field name, required member and validation function to `Listed::read`. They agree. Give that combination a constructor or dedicated collector. Keep the request Upgrade list and response's single websocket value distinct, as exercised by the mixed-list and single-answer tests. HTTP core's `RequestHead::upgrade_protocols` filters malformed members. Substituting it directly would lose the strict list check. Likewise `head::is_http11` checks the exact spelling because HTTP core's `Version::Http11` includes higher minors. Keep that check. Use named singleton collectors for key, version, origin, accept and selected protocol instead of count plus last value plus independent flags. Preserve the order of refusals.
+WsUrl still rescans invalid target and authority input to distinguish escape and port errors. A shared typed error in HTTP core would remove these diagnostic rescans. No differing acceptance was established for the rescans.
 
 ## WSK-013 - Errors of the opening's settings leave out what was wrong
 
@@ -154,16 +88,6 @@ Dialer::prepare unwraps ClientConnection.id with get(). Both accept adapters obt
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
 
 **Opening buffers duplicate capacity and allocation policy.** `opening::accept` and `client/opening.rs::ResponseBuffer::feed` both double a WipedVec by allocating a Vec and moving into it. The server allows a read beyond the budget to keep following frames, the client caps copying and borrows the suffix. Preserve those different ownership requirements in a shared bounded, fallible grow operation. Both currently use infallible with_capacity. Refusal::new and the handshake WipedText also allocate infallibly. A bounded size still permits process termination on allocator exhaustion. Test fallible growth and cleanup with the existing allocator harness, including the case where the preferred capacity alone fails. A growth lint can constrain constructors but cannot verify the correct bound by itself.
-
-## WSK-015 - The answer to an opening is rendered twice
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Two response representations are required.** `upgrade.rs` filters Connection and Upgrade twice because the HTTP response writer owns them. Raw writers supply them directly. The refusal adapter branches on UnsupportedVersion while fields::refusal_fields branches on status 426. They agree today. Derive both from one response description with a typed upgrade kind and separate end-to-end fields. Extend raw_and_http_responses_agree beyond the existing plain success and unsupported version to selected protocols and all refusal status classes. The request writer, response iterator and refusal fields also repeat the upgrade pair, and the Origin name is repeated in reservation, emission and parsing despite fields.rs. Use one pair and one field constant, with independent wire fixtures.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Which response needs upgrade fields?** `RequestRefusal::status` maps UnsupportedVersion to 426. `fields::refusal_fields` tests the status, and `server/acceptor.rs::write_refusal` writes those fields after HTTP core's refusal head. `upgrade.rs::RequestRefusal::response` independently tests the original variant, chooses `Response::upgrade_required` and filters two names. A new cause mapping to 426 would miss that branch. On success `Decision::write_fields` and `ResponseFields::next` supply the status and pair, while `Decision::response` selects `Response::switching_protocols` and filters the same pair. HTTP core's `FieldBlock::push_upgrade` already owns the pair for structured responses. Answers agree semantically today. Raw 426 has separate Connection close and upgrade lines, which are list members. Build one reply description with status, upgrade intent, close intent and additional fields. Let the two renderers encode that description without filtering names. Check equivalent parsed fields and disposition, including Retry-After for custom refusals.
 
 ## WSK-016 - Host and path travel as two strings
 
@@ -260,12 +184,6 @@ Define a closed engine failure kind with exhaustive projections to reporting sta
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
 
 **Config and prepared data are bounded by their callers.** PreparedMessage::encode allocates for the entire encoded input then converts the Vec to Arc storage. The supplied Limits governs fragment size. Queue room is checked only in send_prepared. Where callers expect bounded preparation, expose a fallible constructor with an explicit encoded-byte ceiling checked before allocation. Verify exact-size, over-budget and empty payloads. The current is_empty can never report true. Fragments starts with Some(data) even for empty data and always emits at least a header. The doctest records this. Rename len to encoded_len and use payload_len for application emptiness. This is evidence of a constant predicate, not proof that no external consumer calls it.
-
-## WSK-029 - One assignment is overwritten at once
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**One redundant write in request packing.** In ServerHandshake::numbered the assignment of the token end to offered.end is immediately overwritten by the comma end. The push itself is necessary. Compute the range from the initial and final buffer lengths instead. Test empty, single and multiple protocols across fields. A data-flow lint can catch overwritten stores where it understands the side effects. I found no basis to declare a whole public module or feature unused.
 
 ## WSK-030 - Receiving has several responsibilities in one place
 

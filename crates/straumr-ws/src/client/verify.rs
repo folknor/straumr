@@ -1,7 +1,7 @@
 use crate::fields;
 use crate::{
     ClientHandshake, HeadReader, Refusal, ResponseRejected,
-    grammar::{Listed, Subprotocol, is_token},
+    grammar::{Listed, Singleton, Subprotocol},
 };
 use straumr_http_core::{Limits, Method, OwnedResponseHead, ResponseHead};
 
@@ -94,10 +94,9 @@ impl ClientHandshake {
         }
         let mut upgrade = false;
         let mut connection = Listed::default();
-        let mut accepts = 0usize;
-        let mut accept_ok = false;
+        let mut accept = Singleton::default();
         let mut selected: Option<&str> = None;
-        let mut protocol_fields = 0usize;
+        let mut protocol = Singleton::default();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case(fields::UPGRADE) {
                 // RFC 6455 section 4.1 requires the response value to
@@ -106,16 +105,15 @@ impl ClientHandshake {
                     return Err(ResponseRejected::MissingUpgrade);
                 }
                 upgrade = true;
-            } else if name.eq_ignore_ascii_case(fields::CONNECTION) {
-                connection.read(value, fields::UPGRADE.as_bytes(), is_token);
+            } else if connection.connection_field(name, value) {
+                continue;
             } else if name.eq_ignore_ascii_case(fields::ACCEPT_FIELD) {
-                accepts += 1;
-                accept_ok = value == expected.as_bytes();
+                accept.add(value);
             } else if name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD) {
                 // None was offered, so the field itself is a violation.
                 return Err(ResponseRejected::UnexpectedExtension);
             } else if name.eq_ignore_ascii_case(fields::PROTOCOL_FIELD) {
-                protocol_fields += 1;
+                protocol.add(value);
                 selected = self
                     .protocols
                     .iter()
@@ -132,10 +130,10 @@ impl ClientHandshake {
         if !connection.ok() {
             return Err(ResponseRejected::MissingConnectionUpgrade);
         }
-        if accepts != 1 || !accept_ok {
+        if accept.one() != Some(expected.as_bytes()) {
             return Err(ResponseRejected::AcceptMismatch);
         }
-        if protocol_fields > 1 {
+        if matches!(protocol, Singleton::Repeated) {
             return Err(ResponseRejected::InvalidProtocol);
         }
         Ok(Some(OpeningResponse::Opened { protocol: selected }))

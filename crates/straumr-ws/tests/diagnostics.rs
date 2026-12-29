@@ -28,6 +28,14 @@ fn each_refusal_of_a_policy_is_told_once() {
         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         Origin: http://b\r\n\r\n";
     let (request, _) = ServerHandshake::from_head(wire).unwrap().unwrap();
+    for (bytes, reports) in [(wire.as_slice(), 1), (b"BAD\r\n\r\n".as_slice(), 0)] {
+        let mut acceptor = straumr_ws::Acceptor::new();
+        let ((), events) = observed(|| {
+            let error = acceptor.accept(bytes).unwrap_err();
+            assert_eq!(acceptor.accept(bytes).unwrap_err(), error);
+        });
+        assert_eq!(events.len(), reports);
+    }
     let strict = AcceptPolicy::new()
         .with_required_protocols(&["chat"])
         .unwrap();
@@ -73,6 +81,24 @@ fn each_refusal_of_a_policy_is_told_once() {
     let local = String::from_utf8(wire.to_vec())
         .unwrap()
         .replace("http://b", "http://a");
+    let mut acceptor = straumr_ws::Acceptor::new();
+    let mut accepted = acceptor.accept(local.as_bytes()).unwrap().unwrap();
+    assert_eq!(accepted.connection.id(), accepted.handshake.connection());
+    assert_eq!(
+        acceptor.accept(local.as_bytes()).unwrap_err(),
+        straumr_ws::HeadReadError::Accepted
+    );
+    accepted.connection.feed_all(&[0x81, 0]);
+    tells(
+        || accepted.connection.poll().unwrap_err(),
+        |_| {
+            vec![Event::WsFailed {
+                connection: accepted.handshake.connection(),
+                role: Role::Server,
+                cause: WsFailure::Protocol,
+            }]
+        },
+    );
     let (request, _) = ServerHandshake::from_head(local.as_bytes())
         .unwrap()
         .unwrap();

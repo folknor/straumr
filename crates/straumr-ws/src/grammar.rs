@@ -15,6 +15,14 @@ pub(crate) struct Listed {
 }
 
 impl Listed {
+    pub(crate) fn connection_field(&mut self, name: &str, value: &[u8]) -> bool {
+        if !name.eq_ignore_ascii_case(crate::fields::CONNECTION) {
+            return false;
+        }
+        self.read(value, crate::fields::UPGRADE.as_bytes(), is_token);
+        true
+    }
+
     /// Reads one field: `token` is compared ASCII case-insensitively, and
     /// `valid` is the grammar of a member.
     pub(crate) fn read(&mut self, value: &[u8], token: &[u8], valid: fn(&[u8]) -> bool) {
@@ -68,7 +76,7 @@ fn extension_value(value: &[u8]) -> bool {
 /// the handshake, along with Origin and the WebSocket negotiation fields.
 fn reserved(name: &str) -> bool {
     straumr_http_core::fields::ReservedHeader::for_name(name).is_some()
-        || name.eq_ignore_ascii_case("origin")
+        || name.eq_ignore_ascii_case(crate::fields::ORIGIN)
         || name
             .get(..crate::fields::PREFIX.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(crate::fields::PREFIX))
@@ -83,10 +91,77 @@ pub(crate) fn check_extra(name: &str, value: &[u8]) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Collect first, then reject duplicates in protocol error order.
+#[derive(Default)]
+pub(crate) enum Singleton<'a> {
+    #[default]
+    Missing,
+    One(&'a [u8]),
+    Repeated,
+}
+
+impl<'a> Singleton<'a> {
+    pub(crate) fn add(&mut self, value: &'a [u8]) {
+        *self = match self {
+            Self::Missing => Self::One(value),
+            Self::One(_) | Self::Repeated => Self::Repeated,
+        };
+    }
+
+    pub(crate) fn one(&self) -> Option<&'a [u8]> {
+        match self {
+            Self::One(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct Offers<'a> {
+    tokens: [&'a [u8]; crate::tuning::MAX_PROTOCOLS],
+    len: usize,
+}
+
+impl<'a> Offers<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            tokens: [&[]; crate::tuning::MAX_PROTOCOLS],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, token: &'a [u8]) -> Result<(), ConfigError> {
+        if !is_token(token) || self.tokens().contains(&token) {
+            return Err(ConfigError::InvalidProtocol);
+        }
+        *self
+            .tokens
+            .get_mut(self.len)
+            .ok_or(ConfigError::InvalidProtocol)? = token;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(crate) fn tokens(&self) -> &[&'a [u8]] {
+        &self.tokens[..self.len]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Subprotocol(String);
 
 impl Subprotocol {
+    pub(crate) fn offer(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
+        let mut offers = Offers::new();
+        for token in tokens {
+            offers.insert(token.as_bytes())?;
+        }
+        // budget: caller: one entry per validated offer
+        Ok(tokens
+            .iter()
+            .map(|token| Self((*token).to_owned()))
+            .collect())
+    }
+
     pub(crate) fn list(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
         // budget: caller: one entry per configured protocol
         let mut seen = std::collections::HashSet::new();

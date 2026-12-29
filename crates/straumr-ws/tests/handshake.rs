@@ -43,7 +43,12 @@ fn configured_protocol_lists_match_wire_constraints() {
         .collect();
     let tokens: Vec<_> = names.iter().map(String::as_str).collect();
     let client = ClientHandshake::with_nonce([0; 16]);
-    assert!(client.clone().with_protocols(&tokens[1..]).is_ok());
+    let full = client.clone().with_protocols(&tokens[1..]).unwrap();
+    let mut wire = Vec::new();
+    full.write_request("a", "/", &mut wire).unwrap();
+    let (parsed, _) = ServerHandshake::from_head(&wire).unwrap().unwrap();
+    assert!(parsed.protocols().eq(tokens[1..].iter().copied()));
+    assert!(AcceptPolicy::new().with_protocols(&tokens).is_ok());
     assert_eq!(
         client.with_protocols(&tokens).unwrap_err(),
         ConfigError::InvalidProtocol
@@ -71,7 +76,10 @@ fn request_budget_excludes_prefix_and_rolls_back_on_overflow() {
         out.truncate(1);
         assert_eq!(
             client.write_request("a", &(path + "x"), &mut out),
-            Err(ConfigError::RequestTooLarge)
+            Err(ConfigError::RequestTooLarge {
+                bytes: most + 1,
+                limit: most
+            })
         );
         assert_eq!(out, [42]);
     }
@@ -881,7 +889,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
         .with_required_protocols(&["superchat", "chat"])
         .unwrap()
         .with_limits(straumr_ws::Limits::new().with_max_message(8192));
-    let (response, connection) = policy.upgrade(&request, 0).unwrap().into_parts();
+    let (response, connection) = policy.upgrade(&request, 0).unwrap().into_state();
     assert_eq!(response.status(), 101);
     assert_eq!(
         response.header_fields().collect::<Vec<_>>(),
@@ -894,6 +902,13 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     );
     let recovered = Upgrade::recover(Box::new(connection)).unwrap();
     assert_eq!(recovered.limits().max_message(), 8192);
+    let wrong = Upgrade::recover(Box::new(straumr_ws::Connection::server())).unwrap_err();
+    assert!(
+        wrong
+            .get_ref()
+            .unwrap()
+            .is::<straumr_ws::WrongUpgradeState>()
+    );
     assert!(Upgrade::recover(Box::new(())).is_err());
     assert!(Upgrade::recover(Box::new(common::masks::client([7; 32]))).is_err());
 }
@@ -998,6 +1013,18 @@ fn request(target: &str, extra: &str) -> Vec<u8> {
 
 #[test]
 fn test_server_target_origin_form_only() {
+    let url = straumr_ws::WsUrl::parse("ws://a//x%20y").unwrap();
+    assert!(!ServerHandshake::accepts_target(url.target()));
+    assert!(ServerHandshake::accepts_target("/x%20y"));
+    let mut wire = Vec::new();
+    ClientHandshake::with_nonce([0; 16])
+        .write_request(url.authority(), url.target(), &mut wire)
+        .unwrap();
+    assert!(wire.starts_with(b"GET //x%20y HTTP/1.1"));
+    assert_eq!(
+        ServerHandshake::from_head(&wire),
+        Err(RequestRefusal::MalformedHead)
+    );
     // An absolute-form target carries its own authority, which would
     // override the Host the policy checked.
     let form = RequestRefusal::MalformedHead;

@@ -5,7 +5,7 @@ use std::{any::Any, io};
 
 use straumr_http_core::{RequestHead, Response};
 
-use crate::{AcceptPolicy, Connection, Decision, RequestRefusal, Role, ServerHandshake};
+use crate::{AcceptPolicy, Connection, Decision, RequestRefusal, ServerHandshake};
 
 /// An accepted WebSocket upgrade and the connection configured by the
 /// policy that authorized it. Constructed by [`AcceptPolicy::upgrade`].
@@ -53,7 +53,7 @@ impl AcceptPolicy {
         let decision = self.check(&request)?;
         Ok(Upgrade {
             response: decision.response(),
-            connection: self.connection(&request),
+            connection: decision.into_connection(),
         })
     }
 }
@@ -63,10 +63,8 @@ impl Decision<'_> {
         // The HTTP writer reserves both hop-by-hop fields and supplies
         // them itself. Only the WebSocket fields belong in its header list.
         let mut response = Response::switching_protocols(fields::WEBSOCKET);
-        for (name, value) in self.response_fields() {
-            if !matches!(name, fields::UPGRADE | fields::CONNECTION) {
-                response = response.header(name, value);
-            }
+        for (name, value) in self.end_to_end() {
+            response = response.header(name, value);
         }
         response
     }
@@ -85,21 +83,38 @@ impl RequestRefusal {
     /// ```
     #[must_use]
     pub fn response(&self) -> Response {
-        if *self == Self::UnsupportedVersion {
-            let mut response = Response::upgrade_required(fields::WEBSOCKET).close();
-            for (name, value) in self.response_fields() {
-                if !matches!(name, fields::UPGRADE | fields::CONNECTION) {
-                    response = response.header(name, value);
-                }
-            }
-            response
+        if fields::required(self.status()) {
+            Response::upgrade_required(fields::WEBSOCKET)
+                .close()
+                .header(fields::VERSION_FIELD, fields::VERSION)
         } else {
             Response::new(self.status().into()).close()
         }
     }
 }
 
+struct AcceptedState(Connection);
+
+/// The HTTP handoff did not contain a state issued by an accepted WebSocket upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongUpgradeState;
+
+impl core::fmt::Display for WrongUpgradeState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("expected accepted WebSocket upgrade state")
+    }
+}
+
+impl std::error::Error for WrongUpgradeState {}
+
 impl Upgrade {
+    /// Pass these two values directly to straumr-server's `Reply::upgrade`.
+    /// The opaque state can only be recovered with [`Self::recover`].
+    #[must_use]
+    pub fn into_state(self) -> (Response, impl Any + Send) {
+        (self.response, AcceptedState(self.connection))
+    }
+
     /// Send the response and use the connection once that is out. Feed any
     /// bytes read past the request head to that connection.
     ///
@@ -116,16 +131,12 @@ impl Upgrade {
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if the state is not a server
-    /// WebSocket connection.
+    /// Returns [`io::ErrorKind::InvalidInput`] with [`WrongUpgradeState`] unless the state came from [`Self::into_state`].
     pub fn recover(state: Box<dyn Any + Send>) -> io::Result<Connection> {
-        match state.downcast::<Connection>() {
-            Ok(connection) if connection.role() == Role::Server => Ok(*connection),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected WebSocket server connection",
-            )),
-        }
+        state
+            .downcast::<AcceptedState>()
+            .map(|accepted| accepted.0)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, WrongUpgradeState))
     }
 }
 
@@ -174,16 +185,40 @@ mod tests {
                 ("Sec-WebSocket-Version", b"13"),
                 ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
                 ("Origin", b"http://a"),
+                ("Sec-WebSocket-Protocol", b"a, b"),
             ],
         )
         .unwrap();
-        let decision = AcceptPolicy::new().check(&request).unwrap();
-        let mut raw = Vec::new();
-        decision.write_response(&mut raw);
-        compare(&raw, &decision.response());
-
-        raw.clear();
-        RequestRefusal::UnsupportedVersion.write_response(&mut raw);
-        compare(&raw, &RequestRefusal::UnsupportedVersion.response());
+        for policy in [
+            AcceptPolicy::new(),
+            AcceptPolicy::new().with_protocols(&["b", "a"]).unwrap(),
+        ] {
+            let decision = policy.check(&request).unwrap();
+            let mut raw = Vec::new();
+            decision.write_response(&mut raw);
+            compare(&raw, &decision.response());
+            let extra = [("x-test", b"value".as_slice())];
+            raw.clear();
+            decision.write_response_with(&extra, &mut raw).unwrap();
+            let mut out = vec![42];
+            assert!(
+                decision
+                    .write_bounded(&extra, raw.len() - 1, &mut out)
+                    .is_err()
+            );
+            assert_eq!(out, [42]);
+            decision.write_bounded(&extra, raw.len(), &mut out).unwrap();
+            assert_eq!(&out[1..], raw);
+        }
+        for cause in [
+            RequestRefusal::UnsupportedVersion,
+            RequestRefusal::MalformedHead,
+            RequestRefusal::HeadTooLarge,
+            RequestRefusal::Policy(crate::PolicyRefusal::Origin),
+        ] {
+            let mut raw = Vec::new();
+            cause.write_response(&mut raw);
+            compare(&raw, &cause.response());
+        }
     }
 }

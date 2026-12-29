@@ -8,7 +8,7 @@ use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, InvalidLimit, RequestRefusal,
     accept_key,
     conn::memory::WipedText,
-    grammar::{self, HostPort, Listed, is_token},
+    grammar::{self, HostPort, Listed, Singleton},
     head::{self, is_visible},
     keys::is_opening_key,
     limits::Budget,
@@ -199,7 +199,7 @@ impl ServerHandshake {
         let target = request.target();
         // An absolute target overrides Host. Reject network-path references
         // here too, since a downstream router may treat them as authorities.
-        if request.target_form() != TargetForm::Origin || target.starts_with("//") {
+        if request.target_form() != TargetForm::Origin || !Self::accepts_target(target) {
             return Err(RequestRefusal::MalformedHead);
         }
         if request.framing() != BodyFraming::None {
@@ -210,20 +210,18 @@ impl ServerHandshake {
         let parsed = authority.endpoint();
         let mut upgrade = Listed::default();
         let mut connection = Listed::default();
-        let (mut origins, mut origin): (usize, &[u8]) = (0, &[]);
-        let (mut keys, mut key): (usize, &[u8]) = (0, &[]);
-        let (mut versions, mut version_ok) = (0usize, false);
-        // Borrowed until the record is built, so it takes one allocation.
-        let mut protocols: [&[u8]; Self::MAX_PROTOCOLS] = [&[]; Self::MAX_PROTOCOLS];
-        let mut protocol_count = 0usize;
+        let mut origin = Singleton::default();
+        let mut key = Singleton::default();
+        let mut version = Singleton::default();
+        let mut offer = grammar::Offers::new();
         let mut protocol_field = false;
         let mut extension_field = false;
         let mut extension_offered = false;
         for (name, value) in request.headers() {
             if name.eq_ignore_ascii_case(fields::UPGRADE) {
                 upgrade.read(value, fields::WEBSOCKET.as_bytes(), grammar::is_protocol);
-            } else if name.eq_ignore_ascii_case(fields::CONNECTION) {
-                connection.read(value, fields::UPGRADE.as_bytes(), is_token);
+            } else if connection.connection_field(name, value) {
+                continue;
             } else if name.eq_ignore_ascii_case("expect")
                 && grammar::list_elements(value).any(straumr_http_core::fields::is_continue)
             {
@@ -231,14 +229,11 @@ impl ServerHandshake {
                 // to precede the 101, but this GET cannot have content.
                 return Err(RequestRefusal::UnexpectedBody);
             } else if name.eq_ignore_ascii_case(fields::KEY_FIELD) {
-                keys += 1;
-                key = value;
+                key.add(value);
             } else if name.eq_ignore_ascii_case(fields::VERSION_FIELD) {
-                versions += 1;
-                version_ok = value == fields::VERSION.as_bytes();
-            } else if name.eq_ignore_ascii_case("origin") {
-                origins += 1;
-                origin = value;
+                version.add(value);
+            } else if name.eq_ignore_ascii_case(fields::ORIGIN) {
+                origin.add(value);
             } else if name.eq_ignore_ascii_case(fields::EXTENSIONS_FIELD) {
                 extension_field = true;
                 for member in grammar::list_elements(value) {
@@ -250,20 +245,16 @@ impl ServerHandshake {
             } else if name.eq_ignore_ascii_case(fields::PROTOCOL_FIELD) {
                 protocol_field = true;
                 for p in grammar::list_elements(value) {
-                    if !is_token(p) || protocols[..protocol_count].contains(&p) {
-                        return Err(RequestRefusal::InvalidProtocol);
-                    }
-                    let Some(slot) = protocols.get_mut(protocol_count) else {
-                        return Err(RequestRefusal::InvalidProtocol);
-                    };
-                    *slot = p;
-                    protocol_count += 1;
+                    offer
+                        .insert(p)
+                        .map_err(|_| RequestRefusal::InvalidProtocol)?;
                 }
             }
         }
         // Repeated fields form one list. Each 1# rule needs at least
         // one nonempty member across that whole list.
-        if protocol_field && protocol_count == 0 {
+        let protocols = offer.tokens();
+        if protocol_field && protocols.is_empty() {
             return Err(RequestRefusal::InvalidProtocol);
         }
         if extension_field && !extension_offered {
@@ -278,28 +269,27 @@ impl ServerHandshake {
         if !request.is_upgrade() {
             return Err(RequestRefusal::MalformedHead);
         }
-        if versions != 1 || !version_ok {
+        if version.one() != Some(fields::VERSION.as_bytes()) {
             return Err(RequestRefusal::UnsupportedVersion);
         }
-        if keys != 1 {
-            return Err(RequestRefusal::MissingKey);
-        }
+        let key = key.one().ok_or(RequestRefusal::MissingKey)?;
         if !is_opening_key(key) {
             return Err(RequestRefusal::InvalidKey);
         }
         // Two Origins would let a policy check read one and a later layer
         // trust the other; refuse rather than pick.
-        if origins > 1 || (origins == 1 && !is_visible(origin)) {
-            return Err(RequestRefusal::InvalidOrigin);
-        }
-        let protocols = protocols.get(..protocol_count).unwrap_or(&[]);
+        let origin = match origin {
+            Singleton::Missing => None,
+            Singleton::One(value) if is_visible(value) => Some(value),
+            _ => return Err(RequestRefusal::InvalidOrigin),
+        };
         let len = target.len()
             + host.len()
-            + origin.len()
+            + origin.map_or(0, <[u8]>::len)
             + protocols.iter().map(|p| p.len()).sum::<usize>();
         // It is a part of a head that whoever read it has held to a limit already.
         // budget: max_head: one allocation for all the retained text and a comma per protocol.
-        let mut buf = WipedText::with_room(len + protocol_count);
+        let mut buf = WipedText::with_room(len + protocols.len());
         let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
             let start = buf.len();
             let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
@@ -308,12 +298,13 @@ impl ServerHandshake {
         };
         let target = push(target.as_bytes())?;
         let host = push(host)?;
-        let origin = (origins == 1).then(|| push(origin)).transpose()?;
-        let mut offered = push(b"")?;
+        let origin = origin.map(&mut push).transpose()?;
+        let start = push(b"")?.start;
         for token in protocols {
-            offered.end = push(token)?.end;
-            offered.end = push(b",")?.end;
+            push(token)?;
+            push(b",")?;
         }
+        let offered = start..buf.len();
         Ok(Self {
             connection: crate::conn::numbered(number),
             accept: accept_key(key),
@@ -397,6 +388,15 @@ impl ServerHandshake {
     #[must_use]
     pub fn target(&self) -> &str {
         &self.buf[self.target.clone()]
+    }
+
+    /// Whether this server accepts a request target. A general [`crate::WsUrl`]
+    /// and an outbound request can retain two leading slashes for a remote server.
+    #[must_use]
+    pub fn accepts_target(target: &str) -> bool {
+        target.starts_with('/')
+            && !target.starts_with("//")
+            && straumr_http_core::grammar::is_target_chars(target.as_bytes())
     }
 
     /// The `Host` field: compare it with this server's own authority before
@@ -493,7 +493,7 @@ impl ServerHandshake {
     ) -> Result<Connection, RequestRefusal> {
         let decision = policy.check(self)?;
         decision.write_response(out);
-        Ok(policy.connection(self))
+        Ok(decision.into_connection())
     }
 }
 

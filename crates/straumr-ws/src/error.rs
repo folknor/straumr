@@ -511,7 +511,19 @@ pub enum ConfigError {
     InvalidTarget,
     /// The serialized opening request is more than
     /// [`ClientHandshake::max_request_head`](crate::ClientHandshake::max_request_head).
-    RequestTooLarge,
+    RequestTooLarge {
+        /// Serialized length.
+        bytes: usize,
+        /// Configured byte ceiling.
+        limit: usize,
+    },
+    /// The response including extra headers exceeds its budget.
+    ResponseTooLarge {
+        /// Serialized length.
+        bytes: usize,
+        /// Configured byte ceiling.
+        limit: usize,
+    },
     /// Invalid, duplicate or excessive protocols, or an empty required list.
     InvalidProtocol,
     /// An extra handshake header has a reserved name or invalid syntax.
@@ -523,7 +535,12 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RequestTooLarge => f.write_str("opening request too large"),
+            Self::RequestTooLarge { bytes, limit } => {
+                write!(f, "opening request of {bytes} bytes exceeds {limit}")
+            }
+            Self::ResponseTooLarge { bytes, limit } => {
+                write!(f, "opening response of {bytes} bytes exceeds {limit}")
+            }
             Self::InvalidHost => f.write_str("invalid configured host"),
             Self::InvalidOrigin => f.write_str("invalid configured origin"),
             Self::InvalidTarget => f.write_str("invalid request target"),
@@ -593,6 +610,8 @@ impl core::error::Error for UrlError where Self: Send + Sync + 'static {}
 /// carries a request refusal or a response verification failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HeadReadError<E> {
+    /// This acceptor has already produced its connection.
+    Accepted,
     /// The caller shortened the buffer between reads.
     BufferShrank,
     /// The handshake failed.
@@ -602,6 +621,7 @@ pub enum HeadReadError<E> {
 impl<E> fmt::Display for HeadReadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Accepted => f.write_str("opening already accepted"),
             Self::BufferShrank => {
                 f.write_str("handshake buffer is shorter than the bytes already scanned")
             }
@@ -616,7 +636,7 @@ impl<E: core::error::Error + 'static> core::error::Error for HeadReadError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Rejected(e) => Some(e),
-            Self::BufferShrank => None,
+            Self::Accepted | Self::BufferShrank => None,
         }
     }
 }

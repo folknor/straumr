@@ -73,8 +73,8 @@ fn app() -> App {
         |req| async move {
             match ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info.id) {
                 Ok(upgrade) => {
-                    let (response, connection) = upgrade.into_parts();
-                    Reply::upgrade(response, connection)
+                    let (response, state) = upgrade.into_state();
+                    Reply::upgrade(response, state)
                 }
                 Err(refused) => refused.response().into(),
             }
