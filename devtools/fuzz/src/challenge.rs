@@ -553,7 +553,8 @@ fn expected(settings: Settings, replies: &[Vec<&[u8]>], marks: &mut Marks) -> Ve
         if i + 1 == replies.len() && settings.opens {
             let mut accepted = matches!(sent, Sent::Basic | Sent::Digest { .. });
             if let Sent::Exchange { scheme, .. } = sent {
-                accepted = settings.configured && settings.proof != Proof::None;
+                accepted =
+                    login != Login::None && settings.configured && settings.proof != Proof::None;
                 match continued(&all, broken, scheme) {
                     Err(end) => {
                         log.push(Event::End(end));
