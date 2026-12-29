@@ -118,7 +118,7 @@ proptest! {
             (Ok(full), Ok(plan)) => {
                 let head = request == 1;
                 match plan {
-                    BodyPlan::Raw => got.extend_from_slice(r.body_bytes().expect("full body")),
+                    BodyPlan::Raw(_) => got.extend_from_slice(r.body_bytes().expect("full body")),
                     BodyPlan::None => {
                         prop_assert!(kind <= 1 || head, "None for a streamed GET body");
                     }
@@ -128,7 +128,7 @@ proptest! {
                 }
                 // The buffered call has already written a full body, so
                 // only a stream is left for its caller.
-                let left = if plan == BodyPlan::Raw { BodyPlan::None } else { plan };
+                let left = if matches!(plan,BodyPlan::Raw(_)) { BodyPlan::None } else { plan };
                 if let BodyPlan::Stream(token) = left {
                     let BodyPlan::Stream(other) = full else { panic!("expected stream") };
                     prop_assert_ne!(token, other);
@@ -161,7 +161,7 @@ fn test_head_only_plans() {
             &Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()),
             &mut out
         ),
-        Ok(BodyPlan::Raw)
+        Ok(BodyPlan::Raw(10000))
     );
     assert!(out.ends_with(b"content-length: 10000\r\n\r\n"));
 

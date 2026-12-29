@@ -857,7 +857,7 @@ impl ServerConn {
     /// let response = Response::new(straumr_http_core::FinalStatus::OK).body(vec![b'x'; 64 * 1024]);
     /// let mut head = Vec::new();
     /// let plan = conn.respond_head_only(&response, &mut head)?;
-    /// assert_eq!(plan, BodyPlan::Raw);
+    /// assert_eq!(plan, BodyPlan::Raw(64*1024));
     /// assert!(head.ends_with(b"content-length: 65536\r\n\r\n"));
     /// // Send `head` and `response.body_bytes()` together, e.g. with
     /// // `std::io::Write::write_vectored`.
@@ -925,8 +925,7 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// The first builder error, or [`UsageError::BodyNotAllowed`]
-    /// for a body; [`UsageError::InterimNotAllowed`] for an HTTP/1.0 request
+    /// The first builder error, or [`UsageError::InterimNotAllowed`] for an HTTP/1.0 request
     /// or once the final response has started; [`UsageError::InvalidState`]
     /// when there is no request (or after a parse error, an upgrade, or the
     /// end of the connection).
@@ -955,9 +954,6 @@ impl ServerConn {
             return Err(e);
         }
         let status = interim.status();
-        if !interim.body.bytes().is_some_and(<[u8]>::is_empty) {
-            return Err(UsageError::BodyNotAllowed);
-        }
         let RequestPhase::Active(exchange) = &mut self.state else {
             return Err(UsageError::InvalidState(
                 crate::InvalidState::InterimNeedsRequest,
@@ -1300,7 +1296,7 @@ impl ServerConn {
         out: &mut O,
     ) -> Result<BodyPlan, UsageError> {
         let plan = self.start_response(response, date, out)?;
-        if plan == BodyPlan::Raw {
+        if matches!(plan, BodyPlan::Raw(_)) {
             if let OutBody::Full(body) = &response.body {
                 out.put(body);
             }
@@ -1393,16 +1389,11 @@ impl ServerConn {
         let has_date = spec.check()?;
         let version = self.response_version()?;
         let (status, body, upgrade) = (spec.status(), spec.body(), spec.upgrade());
-        // A 101 switches to the protocol. A 426 only names what the client
-        // could ask for, and is an ordinary response otherwise.
-        if upgrade.is_some() && status != 101 && status != 426 {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::UpgradeNeeds101Or426,
-            ));
-        }
+        let selection = Selection::check(status, upgrade)?;
         let kind = response_kind(self.answer_method(), status.as_status());
         let announced = body.announce(kind, status.as_status())?;
-        let mut persistence = self.response_persistence(kind, upgrade, spec.close())?;
+        let mut persistence =
+            self.response_persistence(kind, selection.protocol(), spec.close())?;
         let framing = match announced {
             Announced::Nothing => None,
             Announced::Length(n) => Some(Encoder::Length(BodyLength::new(n))),
@@ -1423,18 +1414,20 @@ impl ServerConn {
         // framing fields it declared and is complete here, so no driver runs
         // a body producer for it, and body calls after it are refused like
         // after any finished response.
-        let body = match body {
-            _ if kind != ResponseKind::Body => BodyPlan::None,
-            OutgoingBody::Empty | OutgoingBody::Full(0) => BodyPlan::None,
-            OutgoingBody::Full(_) => BodyPlan::Raw,
-            OutgoingBody::Length(_) | OutgoingBody::Chunked => BodyPlan::Stream(BodyToken::issue()),
+        let delivery = match body {
+            _ if kind != ResponseKind::Body => Delivery::Suppressed(framing),
+            OutgoingBody::Empty | OutgoingBody::Full(0) => Delivery::Suppressed(framing),
+            OutgoingBody::Full(n) => Delivery::Raw(n),
+            OutgoingBody::Length(_) | OutgoingBody::Chunked => Delivery::Stream(
+                BodyToken::issue(),
+                framing.expect("a streaming response announces framing"),
+            ),
         };
         Ok(HeadPlan {
             version,
             has_date,
-            framing,
+            delivery,
             persistence,
-            body,
         })
     }
 
@@ -1450,12 +1443,11 @@ impl ServerConn {
         let HeadPlan {
             version,
             has_date,
-            framing,
+            delivery,
             persistence,
-            body,
         } = plan;
         write_status_line(out, spec.status().as_status());
-        if let Some(encoder) = framing {
+        if let Some(encoder) = delivery.framing() {
             push_framing(out, encoder);
         }
         match persistence {
@@ -1488,13 +1480,21 @@ impl ServerConn {
             RequestPhase::Failed { .. } => self.state = RequestPhase::Closed(persistence),
             _ => unreachable!("response_version checked the phase"),
         }
-        if let (BodyPlan::Stream(token), Some(encoder)) = (body, framing) {
-            self.resp = ResponsePhase::Streaming { token, encoder };
-        } else {
-            self.resp = ResponsePhase::Sent;
-            self.requests_served += 1;
+        match delivery {
+            Delivery::Stream(token, encoder) => {
+                self.resp = ResponsePhase::Streaming { token, encoder };
+                BodyPlan::Stream(token)
+            }
+            Delivery::Raw(_) | Delivery::Suppressed(_) => {
+                self.resp = ResponsePhase::Sent;
+                self.requests_served += 1;
+                if let Delivery::Raw(n) = delivery {
+                    BodyPlan::Raw(n)
+                } else {
+                    BodyPlan::None
+                }
+            }
         }
-        body
     }
 
     fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, UsageError> {
@@ -1688,11 +1688,57 @@ struct HeadPlan {
     version: Version,
     /// The response brings its own `date`.
     has_date: bool,
-    /// How the content is framed, if the head says so. Content that follows
-    /// is always framed.
-    framing: Option<Encoder>,
     persistence: Persistence,
-    body: BodyPlan,
+    delivery: Delivery,
+}
+
+#[derive(Clone, Copy)]
+enum Delivery {
+    Suppressed(Option<Encoder>),
+    Raw(u64),
+    Stream(BodyToken, Encoder),
+}
+impl Delivery {
+    fn framing(self) -> Option<Encoder> {
+        match self {
+            Self::Suppressed(meta) => meta,
+            Self::Raw(n) => Some(Encoder::Length(BodyLength::new(n))),
+            Self::Stream(_, encoder) => Some(encoder),
+        }
+    }
+}
+
+enum Selection<'a> {
+    Ordinary,
+    Switch(&'a [u8]),
+    Advertise(&'a [u8]),
+}
+impl<'a> Selection<'a> {
+    fn check(status: crate::FinalStatus, upgrade: Option<&'a [u8]>) -> Result<Self, UsageError> {
+        match (status.as_u16(), upgrade) {
+            (101, Some(p)) => {
+                check_upgrade_protocol(p)?;
+                Ok(Self::Switch(p))
+            }
+            (426, Some(p)) => {
+                check_advertised_protocols(p)?;
+                Ok(Self::Advertise(p))
+            }
+            (101 | 426, None) => Err(UsageError::InvalidState(
+                crate::InvalidState::MissingUpgrade,
+            )),
+            (_, Some(_)) => Err(UsageError::InvalidState(
+                crate::InvalidState::UpgradeNeeds101Or426,
+            )),
+            (_, None) => Ok(Self::Ordinary),
+        }
+    }
+    fn protocol(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Ordinary => None,
+            Self::Switch(p) | Self::Advertise(p) => Some(p),
+        }
+    }
 }
 
 /// A response that will be accepted, from
@@ -1710,7 +1756,7 @@ impl PreparedResponse<'_> {
     /// will return [`BodyPlan::Stream`].
     #[must_use]
     pub fn streams(&self) -> bool {
-        matches!(self.plan.body, BodyPlan::Stream(_))
+        matches!(self.plan.delivery, Delivery::Stream(..))
     }
 
     /// Makes this the last response of the connection, for a driver that has

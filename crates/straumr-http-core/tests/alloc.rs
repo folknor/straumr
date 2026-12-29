@@ -454,7 +454,7 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
                 Ok(ServerEvent::RequestEnd) => {
                     out.clear();
                     let plan = conn.write_head(&head, Some(&date), &mut out);
-                    assert!(plan == Ok(BodyPlan::Raw), "write_head failed");
+                    assert!(plan == Ok(BodyPlan::Raw(13)), "write_head failed");
                     out.extend_from_slice(b"{\"ok\":true}\r\n");
                     return;
                 }
@@ -492,7 +492,10 @@ fn test_respond_head_only_allocates_nothing() {
                 Ok(ServerEvent::RequestEnd) => {
                     out.clear();
                     let plan = conn.respond_head_only(&response, &mut out);
-                    assert!(plan == Ok(BodyPlan::Raw), "respond_head_only failed");
+                    assert!(
+                        plan == Ok(BodyPlan::Raw(64 * 1024)),
+                        "respond_head_only failed"
+                    );
                     assert!(out.len() < 4096, "the body was copied");
                     return;
                 }

@@ -118,20 +118,6 @@ fn test_server_send_informational_refusals() {
     assert!(out.is_empty());
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    assert_eq!(
-        conn.send_informational(
-            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS).body(&b"x"[..]),
-            &mut out
-        ),
-        Err(UsageError::BodyNotAllowed)
-    );
-    assert_eq!(
-        conn.send_informational(
-            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS).chunked(),
-            &mut out
-        ),
-        Err(UsageError::BodyNotAllowed)
-    );
     // A builder error comes first.
     assert_eq!(
         conn.send_informational(

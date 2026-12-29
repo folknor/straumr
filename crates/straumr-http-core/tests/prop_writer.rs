@@ -156,7 +156,8 @@ proptest! {
             prop_assert_eq!(ea, eb);
             prop_assert!(out_b.is_empty());
         }
-        if rb == Ok(BodyPlan::Raw) && let Body::Full(bytes) = &body {
+        if let Ok(BodyPlan::Raw(n)) = rb && let Body::Full(bytes) = &body {
+prop_assert_eq!(n,bytes.len() as u64);
                 out_b.extend_from_slice(bytes);
 
         }

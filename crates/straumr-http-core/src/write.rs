@@ -175,8 +175,8 @@ impl OutgoingBody {
 /// ```
 /// use straumr_http_core::BodyPlan;
 ///
-/// let plan = BodyPlan::Raw;
-/// assert!(matches!(plan, BodyPlan::Raw));
+/// let plan = BodyPlan::Raw(5);
+/// assert!(matches!(plan, BodyPlan::Raw(5)));
 /// ```
 // Exhaustive: the drivers in straumr-server match every plan, and a new
 // one is a change they have to make.
@@ -189,7 +189,7 @@ pub enum BodyPlan {
     None,
     /// Write the [`OutgoingBody::Full`] bytes as they are, right after the
     /// head; the connection already counts the response as complete.
-    Raw,
+    Raw(u64),
     /// Pass this token to [`ServerConn::send_body`] and finish with
     /// [`ServerConn::end_body`] or [`ServerConn::end_body_with_trailers`].
     Stream(BodyToken),
@@ -333,7 +333,7 @@ impl ServerConn {
     /// let head = ResponseHeadRef::new(straumr_http_core::FinalStatus::OK, fields, OutgoingBody::Full(body.len() as u64));
     /// let mut out = Vec::with_capacity(256);
     /// let plan = conn.write_head(&head, None, &mut out)?;
-    /// assert_eq!(plan, BodyPlan::Raw);
+    /// assert_eq!(plan, BodyPlan::Raw(body.len() as u64));
     /// assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-length: 14\r\ncontent-type: text/javascript\r\n\r\n");
     /// out.extend_from_slice(body); // or one vectored write of both
     /// # Ok::<(), std::io::Error>(())
@@ -440,7 +440,7 @@ mod tests {
             &[("x", b"1")],
             OutgoingBody::Full(3),
         );
-        assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::Raw));
+        assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::Raw(3)));
         assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nx: 1\r\n\r\n");
         assert_eq!(conn.requests_served(), 1);
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
@@ -610,7 +610,7 @@ mod tests {
                     OutgoingBody::Full(2),
                 )
             };
-            if conn.write_head(&head, None, &mut out) == Ok(BodyPlan::Raw) {
+            if conn.write_head(&head, None, &mut out) == Ok(BodyPlan::Raw(2)) {
                 out.extend_from_slice(b"no");
             }
             assert_eq!(out, expected.as_bytes(), "{request}");
@@ -624,6 +624,21 @@ mod tests {
             OutgoingBody::Empty,
         );
         let mut out = Vec::new();
+        assert_eq!(
+            conn.write_head(&head, None, &mut out),
+            Err(UsageError::InvalidState(
+                crate::InvalidState::MissingUpgrade
+            ))
+        );
+        assert_eq!(
+            conn.respond(
+                &Response::new(crate::FinalStatus::UPGRADE_REQUIRED),
+                &mut out
+            ),
+            Err(UsageError::InvalidState(
+                crate::InvalidState::MissingUpgrade
+            ))
+        );
         for (protocols, error) in [
             ("", UsageError::InvalidHeaderValue),
             ("a\r\nX: 1", UsageError::InvalidHeaderValue),

@@ -445,7 +445,7 @@ impl Driver {
         let (plan, response) = head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
             self.io.failure(Phase::Response, failed);
         })?;
-        let mut body = if plan == crate::BodyPlan::Raw {
+        let mut body = if matches!(plan, crate::BodyPlan::Raw(_)) {
             response.body_bytes().unwrap_or_default()
         } else {
             &[]

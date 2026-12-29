@@ -83,6 +83,20 @@ impl Response {
         Self::empty(status)
     }
 
+    /// A fields-only interim response.
+    ///
+    /// ```compile_fail
+    /// use straumr_http_core::{Response,InterimStatus};
+    /// Response::informational(InterimStatus::EARLY_HINTS).body("x");
+    /// ```
+    /// ```compile_fail
+    /// use straumr_http_core::{Response,InterimStatus};
+    /// Response::informational(InterimStatus::EARLY_HINTS).chunked();
+    /// ```
+    /// ```compile_fail
+    /// use straumr_http_core::{Response,InterimStatus};
+    /// Response::informational(InterimStatus::EARLY_HINTS).close();
+    /// ```
     pub fn informational(status: crate::InterimStatus) -> Response<crate::InterimStatus> {
         Response::empty(status)
     }
@@ -195,7 +209,7 @@ impl Response {
     /// `name/version` product tokens). RFC 9110 section 15.5.22 requires the
     /// response to name them, so the connection writes `connection: upgrade`
     /// and `upgrade: <protocols>`. A 426 made with [`Response::new`] lacks both
-    /// fields.
+    /// fields and the HTTP/1 writer refuses it.
     ///
     /// Nothing is switched: this is a response like any other, with a body if
     /// it is given one, and the connection stays in HTTP and open unless
@@ -280,7 +294,8 @@ impl<S: Copy> Response<S> {
             None => None,
         }
     }
-
+}
+impl Response {
     /// Sets the whole body; it is sent with `content-length`. For `HEAD` the
     /// length alone is sent, that of an empty body included.
     ///
@@ -386,7 +401,8 @@ impl<S: Copy> Response<S> {
         self.close = true;
         self
     }
-
+}
+impl<S: Copy> Response<S> {
     /// Resets the response to `Response::new(status)` while keeping the
     /// allocation of its field storage, so one `Response` per connection
     /// can be reused without allocating for every request. The body is

@@ -328,6 +328,7 @@ pub enum InvalidState {
     /// HTTP/2 has no 101 and a successful CONNECT requires a tunnel.
     Http2HandOff,
     UpgradeNeeds101Or426,
+    MissingUpgrade,
     InactiveResponse,
     ContinueNeedsBody,
     UpgradeNotForwardable,
@@ -347,6 +348,7 @@ impl fmt::Display for InvalidState {
             Self::AlreadyResponding => "a response was already started",
             Self::Http2HandOff => "HTTP/2 forbids 101 and requires a tunnel for successful CONNECT",
             Self::IncompleteUpgrade => "a switch needs a complete upgrade or CONNECT request",
+            Self::MissingUpgrade => "status 101 or 426 requires an upgrade protocol",
             Self::UpgradeNeeds101Or426 => "an upgrade protocol needs status 101 or 426",
             Self::InactiveResponse => "no matching streamed response in progress",
             Self::ContinueNeedsBody => "100 Continue needs a request whose body is still to come",

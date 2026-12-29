@@ -33,18 +33,6 @@ place is said in the hygiene accounts.
 
 # Writing and state of HTTP/1.1
 
-## MSG-033 - A response head can say things that do not go together
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`write.rs::ResponseHeadRef` allows any final status with an optional unparsed string, a close bit and any body. `Response<S>` gives interim responses the final body's setters and `close` too. `send_informational` rejects streamed or nonempty bodies but silently ignores close. Use a fields-only interim response, a switch with one checked selection, a 426 with a nonempty checked list, and an ordinary final response. Put the 100 operation on the exchange as today. The same checked head should have borrowed and owned field sources.
-
-## MSG-034 - A planned response keeps its encoder and its body apart
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-In `server.rs::HeadPlan`, `Option<Encoder>` and `BodyPlan` can disagree. Commit silently treats a stream without an encoder as sent. A plan should contain a wire announcement and one delivery variant, suppressed, inline bytes due, or stream carrying its encoder and token. A head-only raw write currently marks the response sent and increments `requests_served` before the caller writes the raw bytes. Keep that efficient path but return an explicit obligation with its length or bytes. Preserve HEAD metadata, the difference between unspecified and explicitly empty bodies, and a zero-length stream that still requires completion.
-
 ## MSG-039 - A refused field loses its position
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
