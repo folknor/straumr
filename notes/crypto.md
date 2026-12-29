@@ -153,11 +153,3 @@ The general writer `der/algorithm.rs::algorithm_identifier_with` appends arbitra
 A one-octet tag, a context number and an ENUMERATED code all travel as `u8`. `tag::context`, `context_primitive` and `encode_enumerated` assert their ranges. Provide checked short tags and small codes with const construction for literals. Keep open-tag scanning separate.
 
 `der/mod.rs::read_enumerated` reads any single octet as a `u8`. `der/writer.rs::encode_enumerated` asserts a value below 128. Thus a successful read need not be a writable code. The reader explicitly delegates status validation. TLS `x509/crl.rs` checks the reason and `x509/ocsp.rs` checks the response status. This is a mismatch in the reusable API, not evidence of successful acceptance by either protocol. The test `enumerated_status_range` covers 0 and 127 and wrong sizes. Separate raw-octet reading from a checked small-code codec and test the boundary in both directions.
-
-# Randomness, constant time and wiping
-
-## ALG-080 - A shared secret does not say which exchange it is from
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`SharedSecret<32>` identifies a width shared by X25519 and the ML-KEM variants. TLS `tls/crypto/kex/tls13.rs` takes `&[u8]` and `&SharedSecret<32>` in both `x_combined` and `p_combined`, with opposite concatenation orders. The DH result has already lost its group there. Tag the outputs by agreement mechanism and parameter set, preserve the tag through the hybrid combiner, and expose bytes at the actual concatenation or KDF boundary. Leave group-specific ordering in TLS. The current calls use the intended order.

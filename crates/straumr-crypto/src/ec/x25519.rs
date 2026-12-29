@@ -287,8 +287,8 @@ impl X25519PrivateKey {
     pub fn diffie_hellman(
         &self,
         peer: &X25519PublicKey,
-    ) -> Result<crate::SharedSecret<32>, X25519Error> {
-        let out = crate::SharedSecret(crate::Zeroizing::new(x25519(self, peer)));
+    ) -> Result<crate::SharedSecret<X25519PublicKey, 32>, X25519Error> {
+        let out = crate::SharedSecret::new(crate::Zeroizing::new(x25519(self, peer)));
         // Public: with a clamped scalar the output is zero iff the (public)
         // peer point has small order, and the verdict is returned anyway.
         if out.0.ct_eq(&[0u8; 32]).declassify() {

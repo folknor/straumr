@@ -187,8 +187,8 @@ macro_rules! keys {
             }
 
             /// Returns a shared secret, using implicit rejection for invalid ciphertexts.
-            pub fn decapsulate(&self, ct: &$ct) -> SharedSecret<SHARED_SECRET_BYTES> {
-                $set::decaps(&self.0[..], &ct.0)
+            pub fn decapsulate(&self, ct: &$ct) -> SharedSecret<$ek, SHARED_SECRET_BYTES> {
+                SharedSecret::new($set::decaps(&self.0[..], &ct.0))
             }
 
             /// Checks the embedded public key and its digest (§§7.2 and 7.3).
@@ -220,7 +220,7 @@ macro_rules! keys {
             pub fn try_encapsulate<R: RngCore + CryptoRng>(
                 &self,
                 rng: &mut R,
-            ) -> Result<($ct, SharedSecret<SHARED_SECRET_BYTES>), RngError> {
+            ) -> Result<($ct, SharedSecret<$ek, SHARED_SECRET_BYTES>), RngError> {
                 let m = draw(rng)?;
                 Ok(self.encapsulate_deterministic(EncapsulationRandomness(&m)))
             }
@@ -229,7 +229,7 @@ macro_rules! keys {
             pub fn encapsulate_deterministic(
                 &self,
                 EncapsulationRandomness(m): EncapsulationRandomness<'_>,
-            ) -> ($ct, SharedSecret<SHARED_SECRET_BYTES>) {
+            ) -> ($ct, SharedSecret<$ek, SHARED_SECRET_BYTES>) {
                 let mut ct = $ct([0; $ct::BYTES]);
                 let shared = $set::encaps(
                     kem::Public {
@@ -241,7 +241,7 @@ macro_rules! keys {
                 );
                 // Public here alone: decapsulation compares the same bytes in secret.
                 crate::ct::declassify_mut(&mut ct.0);
-                (ct, shared)
+                (ct, SharedSecret::new(shared))
             }
 
             /// Checks that each encoded coefficient is below q (§7.2).

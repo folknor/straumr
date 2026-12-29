@@ -223,18 +223,26 @@ impl Zeroize for Box<str> {
 /// A key agreement result. Its bytes are wiped on drop, including
 /// when another contribution to a hybrid exchange fails.
 #[derive(Debug)]
-pub struct SharedSecret<const N: usize>(pub(crate) Zeroizing<[u8; N]>);
+pub struct SharedSecret<Agreement, const N: usize>(
+    pub(crate) Zeroizing<[u8; N]>,
+    core::marker::PhantomData<fn() -> Agreement>,
+);
+impl<A, const N: usize> SharedSecret<A, N> {
+    pub(crate) fn new(bytes: Zeroizing<[u8; N]>) -> Self {
+        Self(bytes, core::marker::PhantomData)
+    }
+}
 
-impl<const N: usize> ZeroizeOnDrop for SharedSecret<N> {}
+impl<A, const N: usize> ZeroizeOnDrop for SharedSecret<A, N> {}
 
-impl<const N: usize> core::ops::Deref for SharedSecret<N> {
+impl<A, const N: usize> core::ops::Deref for SharedSecret<A, N> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.0[..]
     }
 }
 
-impl<const N: usize> core::ops::DerefMut for SharedSecret<N> {
+impl<A, const N: usize> core::ops::DerefMut for SharedSecret<A, N> {
     fn deref_mut(&mut self) -> &mut [u8] {
         &mut self.0[..]
     }

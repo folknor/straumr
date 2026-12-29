@@ -18,8 +18,8 @@ trait Kem {
     fn ek_bytes(ek: &Self::Ek) -> Vec<u8>;
     fn dk_bytes(dk: &Self::Dk) -> Vec<u8>;
     fn ct_bytes(ct: &Self::Ct) -> Vec<u8>;
-    fn encaps(ek: &Self::Ek, m: &[u8; 32]) -> (Self::Ct, crate::SharedSecret<32>);
-    fn decaps(dk: &Self::Dk, ct: &Self::Ct) -> crate::SharedSecret<32>;
+    fn encaps(ek: &Self::Ek, m: &[u8; 32]) -> (Self::Ct, crate::SharedSecret<Self::Ek, 32>);
+    fn decaps(dk: &Self::Dk, ct: &Self::Ct) -> crate::SharedSecret<Self::Ek, 32>;
 }
 
 macro_rules! kem_set {
@@ -57,10 +57,13 @@ macro_rules! kem_set {
             fn ct_bytes(ct: &Self::Ct) -> Vec<u8> {
                 ct.to_bytes().to_vec()
             }
-            fn encaps(ek: &Self::Ek, m: &[u8; 32]) -> (Self::Ct, crate::SharedSecret<32>) {
+            fn encaps(
+                ek: &Self::Ek,
+                m: &[u8; 32],
+            ) -> (Self::Ct, crate::SharedSecret<Self::Ek, 32>) {
                 ek.encapsulate_deterministic(crate::mlkem::EncapsulationRandomness(m))
             }
-            fn decaps(dk: &Self::Dk, ct: &Self::Ct) -> crate::SharedSecret<32> {
+            fn decaps(dk: &Self::Dk, ct: &Self::Ct) -> crate::SharedSecret<Self::Ek, 32> {
                 dk.decapsulate(ct)
             }
         }

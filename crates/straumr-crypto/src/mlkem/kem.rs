@@ -1,9 +1,9 @@
 //! FIPS 203 §§6 and 7. Re-encryption calls the same operation as encapsulation.
 
 use super::{ImportFault, Params, poly};
+use crate::Zeroizing;
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
-use crate::{SharedSecret, Zeroizing};
 
 pub(super) struct Public<'a> {
     pub(super) ek: &'a [u8],
@@ -65,7 +65,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         Public { ek, hash }: Public<'_>,
         m: &[u8; 32],
         ct: &mut [u8; C],
-    ) -> SharedSecret<{ super::SHARED_SECRET_BYTES }> {
+    ) -> Zeroizing<[u8; super::SHARED_SECRET_BYTES]> {
         const { assert!(C == Self::CIPHERTEXT_BYTES) };
         let mut input = Zeroizing::new([0; 64]);
         input[..32].copy_from_slice(m);
@@ -73,7 +73,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         let g = Zeroizing::new(sha3_512(&input[..]));
         let (key, coins) = g.split_at(32);
         Self::encrypt(ek, m, coins.try_into().unwrap(), ct);
-        SharedSecret(Zeroizing::new(key.try_into().unwrap()))
+        Zeroizing::new(key.try_into().unwrap())
     }
 
     /// Algorithm 18. Always derive J(z ‖ c), compare the entire ciphertext
@@ -81,7 +81,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     pub(super) fn decaps<const C: usize>(
         dk: &[u8],
         ct: &[u8; C],
-    ) -> SharedSecret<{ super::SHARED_SECRET_BYTES }> {
+    ) -> Zeroizing<[u8; super::SHARED_SECRET_BYTES]> {
         let parts = Self::parts(dk);
         let message = Zeroizing::new(Self::decrypt(parts.pke, ct));
         let mut comparison = Zeroizing::new([0; C]);
@@ -91,7 +91,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         shake.update(parts.z);
         shake.update(ct);
         shake.finalize_xof().read(&mut fallback[..]);
-        fallback.conditional_assign(&candidate.0, ct.ct_eq(&comparison));
-        SharedSecret(fallback)
+        fallback.conditional_assign(&candidate, ct.ct_eq(&comparison));
+        fallback
     }
 }

@@ -4,6 +4,7 @@
 
 use super::ecdhe::{Curve, EcdheKey};
 use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
+use crate::tls::groups::Exchange;
 use crate::tls::{Error, HandshakeMessage, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::ec::CurveId;
@@ -39,21 +40,24 @@ type EcdheSecret = Zeroizing<Vec<u8>>;
 
 const P384: Curve = Curve::Nist(CurveId::P384);
 
+fn exchange(group: Group) -> Result<Exchange, Error> {
+    crate::tls::NamedGroup::from_wire(group)
+        .map(crate::tls::NamedGroup::exchange)
+        .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))
+}
+
 impl Reserved {
     fn new(group: Group, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, Error> {
-        if let Some(curve) = Curve::of(group) {
-            return EcdheKey::generate(curve, rng).map(Self::Ecdhe);
-        }
-        Ok(match group {
-            Group::X25519MLKEM768 => Self::X25519MlKem768(
+        Ok(match exchange(group)? {
+            Exchange::Classical(curve) => Self::Ecdhe(EcdheKey::generate(curve, rng)?),
+            Exchange::Kem768ThenX => Self::X25519MlKem768(
                 EcdheKey::generate(Curve::X25519, rng)?,
                 KeySeeds::reserve(rng).map_err(Error::Entropy)?,
             ),
-            Group::SECP384R1MLKEM1024 => Self::P384MlKem1024(
+            Exchange::P384ThenKem1024 => Self::P384MlKem1024(
                 EcdheKey::generate(P384, rng)?,
                 KeySeeds::reserve(rng).map_err(Error::Entropy)?,
             ),
-            _ => return Err(Error::Internal(crate::tls::InternalFault::UnsupportedGroup)),
         })
     }
 
@@ -164,13 +168,13 @@ impl ClientExchange {
             Sent::Ecdhe(key) => key.agree(peer, FROM),
             Sent::X25519MlKem768(key, dk) => {
                 let (ct, x) = split::<{ MlKem768Ciphertext::BYTES }, 32>(peer, FROM)?;
-                let dh = key.agree(&x, FROM)?;
+                let dh = key.agree_x25519(&x, FROM)?;
                 let kem = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 Ok(x_combined(&dh, &kem))
             }
             Sent::P384MlKem1024(key, dk) => {
                 let (p, ct) = split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer, FROM)?;
-                let dh = key.agree(&p, FROM)?;
+                let dh = key.agree_p384(&p, FROM)?;
                 // Fixed-length decapsulation is infallible, including implicit rejection.
                 let kem = dk.decapsulate(&MlKem1024Ciphertext::from_bytes(ct));
                 Ok(p_combined(&dh, &kem))
@@ -196,32 +200,31 @@ fn answer(
 ) -> Result<(Vec<u8>, EcdheSecret), Error> {
     const FROM: HandshakeMessage = HandshakeMessage::ClientHello;
     let bad_key = || ProtocolFault::KeyShare(FROM, KeyShareRule::EncapsulationKey);
-    if let Some(curve) = Curve::of(group) {
-        let key = EcdheKey::generate(curve, rng)?;
-        let dh = key.agree(peer, FROM)?;
-        return Ok((key.share(), dh));
-    }
-    match group {
-        Group::X25519MLKEM768 => {
+    match exchange(group)? {
+        Exchange::Classical(curve) => {
+            let key = EcdheKey::generate(curve, rng)?;
+            let dh = key.agree(peer, FROM)?;
+            Ok((key.share(), dh))
+        }
+        Exchange::Kem768ThenX => {
             let (ek, x) = split::<{ MlKem768EncapsKey::BYTES }, 32>(peer, FROM)?;
             let ek = MlKem768EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
             let key = EcdheKey::generate(Curve::X25519, rng)?;
-            let dh = key.agree(&x, FROM)?;
+            let dh = key.agree_x25519(&x, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
             let share = [&ct.to_bytes()[..], &key.share()].concat();
             Ok((share, x_combined(&dh, &kem)))
         }
-        Group::SECP384R1MLKEM1024 => {
+        Exchange::P384ThenKem1024 => {
             let (p, ek) = split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer, FROM)?;
             // RFC 10024 §4.2 requires the FIPS 203 §7.2 encapsulation key check.
             let ek = MlKem1024EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
             let key = EcdheKey::generate(P384, rng)?;
-            let dh = key.agree(&p, FROM)?;
+            let dh = key.agree_p384(&p, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
             let share = [&key.share()[..], &ct.to_bytes()].concat();
             Ok((share, p_combined(&dh, &kem)))
         }
-        _ => Err(Error::Internal(crate::tls::InternalFault::UnsupportedGroup)),
     }
 }
 
@@ -238,12 +241,18 @@ fn split<const A: usize, const B: usize>(
         .ok_or(ProtocolFault::KeyShare(message, KeyShareRule::Length).into())
 }
 
-fn x_combined(dh: &[u8], kem: &SharedSecret<32>) -> EcdheSecret {
+fn x_combined(
+    dh: &SharedSecret<straumr_crypto::ec::X25519PublicKey, 32>,
+    kem: &SharedSecret<MlKem768EncapsKey, 32>,
+) -> EcdheSecret {
     joined(&kem[..], dh)
 }
 
-fn p_combined(dh: &[u8], kem: &SharedSecret<32>) -> EcdheSecret {
-    joined(dh, &kem[..])
+fn p_combined(
+    dh: &super::ecdhe::P384Secret,
+    kem: &SharedSecret<MlKem1024EncapsKey, 32>,
+) -> EcdheSecret {
+    joined(dh.as_bytes(), &kem[..])
 }
 
 fn joined(first: &[u8], second: &[u8]) -> EcdheSecret {

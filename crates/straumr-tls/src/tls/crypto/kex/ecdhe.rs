@@ -19,11 +19,10 @@ pub(crate) enum Curve {
 impl Curve {
     /// `None` for a hybrid and for a group that is not implemented.
     pub(crate) fn of(group: NamedGroup) -> Option<Self> {
-        match group {
-            NamedGroup::X25519 => Some(Self::X25519),
-            NamedGroup::SECP256R1 => Some(Self::Nist(CurveId::P256)),
-            NamedGroup::SECP384R1 => Some(Self::Nist(CurveId::P384)),
-            _ => None,
+        use crate::tls::groups::Exchange;
+        match crate::tls::NamedGroup::from_wire(group)?.exchange() {
+            Exchange::Classical(curve) => Some(curve),
+            Exchange::Kem768ThenX | Exchange::P384ThenKem1024 => None,
         }
     }
 }
@@ -35,7 +34,38 @@ pub(crate) enum EcdheKey {
     Nist(EcdhPrivateKey),
 }
 
+pub(super) struct P384Secret(Zeroizing<Vec<u8>>);
+impl P384Secret {
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl EcdheKey {
+    pub(super) fn agree_p384(
+        &self,
+        peer: &[u8],
+        message: HandshakeMessage,
+    ) -> Result<P384Secret, Error> {
+        if !matches!(self,Self::Nist(key) if key.curve()==CurveId::P384) {
+            return Err(Error::Internal(InternalFault::KeyExchangeCurve));
+        }
+        self.agree(peer, message).map(P384Secret)
+    }
+    pub(super) fn agree_x25519(
+        &self,
+        peer: &[u8],
+        message: HandshakeMessage,
+    ) -> Result<straumr_crypto::SharedSecret<X25519PublicKey, 32>, Error> {
+        let Self::X25519(key) = self else {
+            return Err(Error::Internal(InternalFault::KeyExchangeCurve));
+        };
+        let refuse = |rule| ProtocolFault::KeyShare(message, rule);
+        let peer = peer.try_into().map_err(|_| refuse(KeyShareRule::Length))?;
+        key.diffie_hellman(&X25519PublicKey::from_bytes(peer))
+            .map_err(|_| refuse(KeyShareRule::NoSecret).into())
+    }
+
     pub(crate) fn generate(
         curve: Curve,
         rng: &mut (impl RngCore + CryptoRng),
@@ -72,15 +102,7 @@ impl EcdheKey {
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let refuse = |rule| ProtocolFault::KeyShare(message, rule);
         match self {
-            Self::X25519(key) => {
-                let peer = peer.try_into().map_err(|_| refuse(KeyShareRule::Length))?;
-                // Fails for a point of small order, whose secret is zero (RFC 7748
-                // section 6.1).
-                let secret = key
-                    .diffie_hellman(&X25519PublicKey::from_bytes(peer))
-                    .map_err(|_| refuse(KeyShareRule::NoSecret))?;
-                Ok(secret.to_vec().into())
-            }
+            Self::X25519(_) => Ok(self.agree_x25519(peer, message)?.to_vec().into()),
             Self::Nist(key) => {
                 // `from_sec1` also takes the compressed forms, which TLS does not have. So
                 // the form and the length come first.
