@@ -1,4 +1,6 @@
 use super::*;
+use crate::bind::Loopback as _;
+use crate::dial::Dial as _;
 
 /// An application on the blocking server that gives requests to a runtime of
 /// its own. One thread runs that, so nothing may wait for the peer on it.
@@ -22,7 +24,7 @@ impl Moved {
         let driver = std::thread::spawn(move || {
             own.block_on(async { drop(end.await) });
         });
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::loopback();
         let peer = Client::connect(listener.local_addr().unwrap(), patience());
         let app = app(runtime.clone());
         let mut server = blocking::Server::new(app).tcp(listener);
@@ -504,7 +506,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
             }
         },
     );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::loopback();
     let mut peer = Client::connect(listener.local_addr().unwrap(), patience());
     let (events, failures) = std::sync::mpsc::sync_channel(8);
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
@@ -577,12 +579,12 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
 
     // The thread of a connection may block as well.
     let (app, ran_on) = app(handle, false);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let server = blocking::Server::new(app).tcp(listener);
     let stop = server.shutdown_handle();
     let task = std::thread::spawn(move || server.serve());
-    let mut peer = TcpStream::connect(addr).await.unwrap();
+    let mut peer = TcpStream::dial(addr).await.unwrap();
     peer.write_all(GET).await.unwrap();
     let mut status = [0; 12];
     peer.read_exact(&mut status).await.unwrap();

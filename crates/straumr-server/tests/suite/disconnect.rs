@@ -37,7 +37,10 @@ impl Drop for Guard {
     }
 }
 /// A source that has nothing until it is told to end.
-struct Quiet(#[expect(dead_code, reason="the guard is held until drop")] Option<Guard>, oneshot::Receiver<()>);
+struct Quiet(
+    #[expect(dead_code, reason = "the guard is held until drop")] Option<Guard>,
+    oneshot::Receiver<()>,
+);
 impl futures_lite::AsyncRead for Quiet {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -61,7 +64,7 @@ impl End {
     fn connect(self, addr: SocketAddr) -> Peer {
         match self {
             Self::Reset => Peer::connect_to_reset(addr, patience()),
-            Self::Fin | Self::BufferedFin => Peer::connect(addr, patience()),
+            Self::Fin | Self::BufferedFin => Peer::loopback(addr),
         }
     }
     /// The same, whether or not somebody else can still connect.
@@ -77,7 +80,7 @@ impl End {
         match self {
             Self::Fin => peer.shutdown(Shutdown::Write).unwrap(),
             Self::Reset => {
-                let other = Peer::connect(peer.peer_addr().unwrap(), patience());
+                let other = Peer::loopback(peer.peer_addr().unwrap());
                 drop(peer);
                 return other;
             }
@@ -209,7 +212,7 @@ impl Served {
         Self::new(running.any(), events)
     }
     fn connect(&self) -> Peer {
-        Peer::connect(self.addr, patience())
+        Peer::loopback(self.addr)
     }
     /// The one failure so far is that the client has left.
     fn left(&self, phase: Phase, end: End) {

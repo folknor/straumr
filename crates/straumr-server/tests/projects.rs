@@ -1,6 +1,12 @@
 //! Combinations used by the HTTP services, over local transports.
 #![cfg(all(feature = "tokio", feature = "json", feature = "form"))]
 
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
+#[path = "support/dial.rs"]
+mod dial;
+use crate::dial::Dial as _;
 use straumr_server::{
     BodyLimit, Response,
     web::{runtime::Server, *},
@@ -38,7 +44,7 @@ async fn shared_receiver_on_two_listeners() {
     second.app = std::sync::Arc::<_>::clone(&first.app);
     let mut servers = Vec::new();
     for server in [first, second] {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = TcpListener::loopback();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
         servers.push((
@@ -48,7 +54,7 @@ async fn shared_receiver_on_two_listeners() {
         ));
     }
     for (addr, stop, running) in servers {
-        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut s = TcpStream::dial(addr).await.unwrap();
         s.write_all(b"POST /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 7\r\n\r\n{\"n\":7}").await.unwrap();
         let mut text = String::new();
         s.read_to_string(&mut text).await.unwrap();

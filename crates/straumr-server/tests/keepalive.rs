@@ -7,6 +7,12 @@
     feature = "web"
 ))]
 
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
+#[path = "support/dial.rs"]
+mod dial;
+use crate::dial::Dial as _;
 use std::time::Duration;
 use straumr_server::web::{App, runtime::Server};
 use tokio::net::{TcpListener, TcpStream};
@@ -74,8 +80,8 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
         (Some(unusual), Some(unusual)),
         (Some(Duration::MAX), None),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+        let listener = TcpListener::loopback();
+        let _peer = TcpStream::dial(listener.local_addr().unwrap())
             .await
             .unwrap();
         let mut server = Server::new(App::default());

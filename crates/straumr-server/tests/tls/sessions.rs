@@ -1,4 +1,6 @@
 use super::*;
+use crate::bind::Loopback as _;
+use crate::dial::Dial as _;
 use straumr_test_support::read_head;
 
 /// The socket is a peer of the tests, which has timeouts of its own.
@@ -137,7 +139,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
         })
     });
     let (tx, events) = mpsc::sync_channel(4);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let server = web::blocking::Server::new(app)
         .tls(listener, Acceptor::new(id.clone()).unwrap())
@@ -208,7 +210,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
         })
     });
     let (tx, events) = mpsc::sync_channel(4);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let server = web::blocking::Server::new(app)
         .tls(listener, Acceptor::new(id.clone()).unwrap())
@@ -234,7 +236,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
 async fn websocket_over_the_tokio_listener() {
     let id = identity();
     let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
-    let socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let socket = tokio::net::TcpStream::dial(server.addr).await.unwrap();
     let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
     let stream = TlsStream::new_async(socket, client).await.unwrap();
     let mut ws = straumr_ws::tokio::connect(stream, "localhost", "/wss")
@@ -252,7 +254,7 @@ async fn websocket_over_the_tokio_listener() {
 fn websocket_over_a_blocking_stream() {
     let id = identity();
     let acceptor = Acceptor::new(id.clone()).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
         let stream = acceptor

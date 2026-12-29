@@ -1,6 +1,7 @@
 //! HTTP/2 on both servers of an `App`, over TLS and with prior knowledge. The
 //! client is the engine of straumr-http-core with a blocking socket.
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
+use crate::bind::Loopback as _;
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -187,7 +188,7 @@ impl Served {
         self.running.stop();
     }
     fn stream(&self, alpn: &[&[u8]]) -> Box<dyn Stream> {
-        self.stream_on(Peer::connect(self.addr, patience()), alpn)
+        self.stream_on(Peer::loopback(self.addr), alpn)
     }
     fn stream_on(&self, socket: Peer, alpn: &[&[u8]]) -> Box<dyn Stream> {
         let Some(identity) = &self.identity else {
@@ -1042,7 +1043,7 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let accept = move |socket| {
@@ -1060,7 +1061,7 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
                 .build()
                 .unwrap();
             let client = Connection::client(&config).unwrap();
-            let mut stream = TlsStream::new(Peer::connect(addr, patience()), client).unwrap();
+            let mut stream = TlsStream::new(Peer::loopback(addr), client).unwrap();
             let chosen = stream.connection().alpn_selected().map(<[u8]>::to_vec);
             assert_eq!(chosen.as_deref(), Some(&b"http/1.1"[..]));
             stream

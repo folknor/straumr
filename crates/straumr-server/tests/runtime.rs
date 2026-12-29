@@ -1,4 +1,10 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
+#[path = "support/dial.rs"]
+mod dial;
+use crate::dial::Dial as _;
 #[expect(
     dead_code,
     reason = "isolated binary uses part of the fixtures checked in suite"
@@ -132,11 +138,11 @@ async fn shutdown_during_upload_and_upgrade() {
         );
         let mut server = Server::new(app);
         server.admission.drain_timeout = SHORT;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = oneshot::channel();
         let task = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
-        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut peer = TcpStream::dial(addr).await.unwrap();
         if ws {
             peer.write_all(
                 b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -187,7 +193,7 @@ async fn idle_and_handshake_do_not_block_drain() {
             reply
         },
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(Server::new(app).tcp_with(
@@ -198,10 +204,10 @@ async fn idle_and_handshake_do_not_block_drain() {
             Ok(s)
         },
     ));
-    let mut silent = TcpStream::connect(addr).await.unwrap();
-    let mut partial = TcpStream::connect(addr).await.unwrap();
+    let mut silent = TcpStream::dial(addr).await.unwrap();
+    let mut partial = TcpStream::dial(addr).await.unwrap();
     partial.write_all(b".GET ").await.unwrap();
-    let mut peer = TcpStream::connect(addr).await.unwrap();
+    let mut peer = TcpStream::dial(addr).await.unwrap();
     peer.write_all(b".").await.unwrap();
     peer.write_all(GET).await.unwrap();
     let mut prefix = [0; 12];
@@ -235,16 +241,16 @@ async fn a_stopped_server_closes_its_listeners_before_it_drains() {
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         }
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
-    let mut busy = TcpStream::connect(addr).await.unwrap();
+    let mut busy = TcpStream::dial(addr).await.unwrap();
     busy.write_all(GET).await.unwrap();
     woken_within(patience(), entered.notified()).await.unwrap();
     stop.send(()).unwrap();
     woken_within(patience(), async {
-        while TcpStream::connect(addr).await.is_ok() {
+        while TcpStream::dial(addr).await.is_ok() {
             tokio::task::yield_now().await;
         }
     })
@@ -269,7 +275,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
         atomic::{AtomicUsize, Ordering},
     };
     for (budget, calls) in [(Duration::ZERO, 0), (support::BEYOND, 1)] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let mut server = Server::new(App::default());
         server.admission.handshake_timeout = budget;
@@ -278,7 +284,7 @@ async fn the_accept_hook_spends_the_handshake_budget() {
         let serving = server.tcp_with(
             listener,
             async {
-                let mut peer = TcpStream::connect(addr).await.unwrap();
+                let mut peer = TcpStream::dial(addr).await.unwrap();
                 // Reset or closed, with nothing said.
                 assert_eq!(peer.read(&mut [0; 1]).await.unwrap_or(0), 0);
             },
@@ -595,21 +601,21 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     server.admission.max_connections = 1;
     server.admission.max_pending = 4;
     server.admission.admission_timeout = QUEUE;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
-    let mut active = TcpStream::connect(addr).await.unwrap();
+    let mut active = TcpStream::dial(addr).await.unwrap();
     active.write_all(GET).await.unwrap();
     let mut prefix = [0; 12];
     active.read_exact(&mut prefix).await.unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 200");
     let mut waiting = Vec::new();
     for _ in 0..4 {
-        waiting.push(TcpStream::connect(addr).await.unwrap());
+        waiting.push(TcpStream::dial(addr).await.unwrap());
     }
     // For this one there is no room to wait, and nobody's time is up.
-    let mut overflow = TcpStream::connect(addr).await.unwrap();
+    let mut overflow = TcpStream::dial(addr).await.unwrap();
     let over = woken_within(patience(), overflow.read(&mut prefix)).await;
     assert_eq!(over.unwrap().unwrap(), 0);
     assert_eq!(stats.rejected(), 1);
@@ -619,7 +625,7 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
         assert_eq!(over.unwrap().unwrap(), 0);
     }
     assert_eq!(stats.rejected(), 5);
-    let mut next = TcpStream::connect(addr).await.unwrap();
+    let mut next = TcpStream::dial(addr).await.unwrap();
     next.write_all(GET).await.unwrap();
     // The first has the place still, and is idle once its reply has ended.
     eventually_async("the next to wait", async || clock.waits(QUEUE)).await;
@@ -774,8 +780,8 @@ async fn partial_head_timeout_uses_configured_presentation() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn listeners_share_admission_ids_and_idle_eviction() {
-    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = TcpListener::loopback();
+    let second = TcpListener::loopback();
     let a = first.local_addr().unwrap();
     let b = second.local_addr().unwrap();
     let mut app = App::default();
@@ -796,7 +802,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     server.admission.max_pending = 1;
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(server.tcp([first, second], async { rx.await.unwrap() }));
-    let mut idle = TcpStream::connect(a).await.unwrap();
+    let mut idle = TcpStream::dial(a).await.unwrap();
     idle.write_all(GET).await.unwrap();
     let mut response = Vec::new();
     while !response.ends_with(b";") {
@@ -809,7 +815,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         );
         assert!(response.len() < 512);
     }
-    let mut next = TcpStream::connect(b).await.unwrap();
+    let mut next = TcpStream::dial(b).await.unwrap();
     next.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
@@ -865,7 +871,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
         });
         app
     };
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut server = blocking::Server::new(app()).tcp(listener);
     server.admission.max_connections = 2;
@@ -882,7 +888,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
         .build()
         .unwrap()
         .block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::loopback();
             let addr = listener.local_addr().unwrap();
             let mut server = Server::new(app());
             server.admission.max_connections = 2;
@@ -903,7 +909,7 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     let scratch = straumr_test_support::Scratch::new("mixed");
     let path = scratch.path().join("s.sock");
     let local = runtime::Local::bind(&path).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(
@@ -933,7 +939,7 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     let mut prefix = [0; 12];
     active.read_exact(&mut prefix).await.unwrap();
     assert_eq!(&prefix, b"HTTP/1.1 204");
-    let mut rejected = TcpStream::connect(addr).await.unwrap();
+    let mut rejected = TcpStream::dial(addr).await.unwrap();
     let over = woken_within(patience(), rejected.read(&mut prefix)).await;
     assert_eq!(over.unwrap().unwrap(), 0);
     assert_eq!(stats.rejected(), 1);
@@ -953,8 +959,8 @@ async fn invalid_listener_ranges_fail_before_serving() {
     assert_eq!(refused, Some(InvalidSetting::NoListener));
     let mut server = Server::new(App::default());
     server.listener = usize::MAX;
-    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = TcpListener::loopback();
+    let b = TcpListener::loopback();
     let error = server
         .tcp(vec![a, b], std::future::pending())
         .await
@@ -1008,8 +1014,8 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
             runtime.block_on(async {
                 let start = tokio::time::Instant::now();
                 if listens {
-                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                    let listener = TcpListener::loopback();
+                    let mut peer = TcpStream::dial(listener.local_addr().unwrap())
                         .await
                         .unwrap();
                     let mut server = Server::new(App::default());
@@ -1085,12 +1091,12 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
     server.admission.drain_timeout = Duration::ZERO;
     server.config.transport.write_timeout = Duration::MAX;
     server.config.transport.linger_timeout = Duration::ZERO;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let peers = async {
         let mut open = Vec::new();
         for _ in 0..3 {
-            let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut peer = tokio::net::TcpStream::dial(addr).await.unwrap();
             peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                 .await
                 .unwrap();
@@ -1114,7 +1120,7 @@ async fn an_evicted_peer_makes_room_whether_or_not_it_takes_the_goodbye() {
 #[tokio::test(flavor = "current_thread")]
 async fn cancelling_the_listener_reports_queued_rejections() {
     use straumr_server::ListenerEvent;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (tx, events) = std::sync::mpsc::sync_channel(4);
     let mut server = Server::new(App::default()).with_events(tx);
@@ -1124,9 +1130,9 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     server.admission.admission_timeout = Duration::MAX;
     let stats = server.stats();
     let serving = tokio::spawn(server.tcp(listener, std::future::pending()));
-    let _busy = TcpStream::connect(addr).await.unwrap();
-    let _queued = TcpStream::connect(addr).await.unwrap();
-    let _overflow = TcpStream::connect(addr).await.unwrap();
+    let _busy = TcpStream::dial(addr).await.unwrap();
+    let _queued = TcpStream::dial(addr).await.unwrap();
+    let _overflow = TcpStream::dial(addr).await.unwrap();
     // The overflow rejection proves that the queue is full.
     woken_within(patience(), async {
         while stats.rejected() == 0 {

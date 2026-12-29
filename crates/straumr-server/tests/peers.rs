@@ -1,4 +1,7 @@
 #![cfg(feature = "web")]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -12,7 +15,7 @@ use straumr_server::{
 };
 
 fn socket() -> (TcpListener, std::net::SocketAddr) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::loopback();
     let addr = l.local_addr().unwrap();
     (l, addr)
 }
@@ -122,7 +125,7 @@ fn node_posts() {
 fn websocket() {
     use straumr_ws::{Connection, ServerHandshake, blocking::WebSocket};
     let (l, a) = socket();
-    let mut peer = TcpStream::connect(a).unwrap();
+    let mut peer = TcpStream::connect_timeout(&a, straumr_test_support::patience()).unwrap();
     let mut server = App::default();
     server.route(
         straumr_server::Method::GET,
@@ -255,7 +258,7 @@ fn tls_callback() {
         .build()
         .unwrap();
     let mut s = TlsStream::new(
-        TcpStream::connect(a).unwrap(),
+        TcpStream::connect_timeout(&a, straumr_test_support::patience()).unwrap(),
         Connection::client(&cfg).unwrap(),
     )
     .unwrap();

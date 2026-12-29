@@ -1,5 +1,9 @@
 //! Shared fixtures are checked for unused code here. Tests that own process state run separately.
 
+#[path = "../support/bind.rs"]
+mod bind;
+#[path = "../support/dial.rs"]
+mod dial;
 #[path = "../support/mod.rs"]
 mod support;
 

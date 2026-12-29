@@ -1,4 +1,5 @@
 use super::*;
+use crate::bind::Loopback as _;
 
 /// A request already sent can arrive after drain starts. Hold the PING
 /// acknowledgement behind it, as it would be on the wire in that race.
@@ -144,7 +145,7 @@ fn an_idle_connection_makes_room_and_says_so() {
         let mut old = server.client();
         let first = old.get("/");
         assert_eq!(old.wait(first).status, 200);
-        let next = Peer::connect(server.addr, patience());
+        let next = Peer::loopback(server.addr);
         old.dismissed();
         drop(old);
         let next = server.stream_on(next, &[b"h2", b"http/1.1"]);
@@ -157,7 +158,7 @@ fn an_idle_connection_makes_room_and_says_so() {
         new.until(|client| client.on(call).body.len() == 1);
         // The one that waited before did so at another moment.
         clock.advance(MOMENT);
-        let next = Peer::connect(server.addr, patience());
+        let next = Peer::loopback(server.addr);
         // For its own time alone, and not until the other one could go.
         eventually("the next one to wait", || clock.waits(BEYOND));
         new.send(call, b"b", true);
@@ -475,10 +476,10 @@ fn whoever_drives_a_stream_hears_why_it_ended() {
     config.transport.connection_timeout = MOMENT * 2;
     config.transport.clocks.monotonic = Some(clock.handle());
     config.transport.linger_timeout = Duration::ZERO;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let client = thread::spawn(move || {
-        let socket = Box::new(Peer::connect(addr, patience()));
+        let socket = Box::new(Peer::loopback(addr));
         let mut client = Client::new(socket, conn::Config::default());
         client.get("/forever");
         reaches(&begun, 1);
@@ -600,7 +601,7 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let mut server = runtime::Server::new(app);
         server.config.http2.as_mut().unwrap().prior_knowledge = true;
@@ -608,10 +609,7 @@ fn a_tokio_server_that_is_done_has_no_handler_left() {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
         let client = tokio::task::spawn_blocking(move || {
-            let mut client = Client::new(
-                Box::new(Peer::connect(addr, patience())),
-                conn::Config::default(),
-            );
+            let mut client = Client::new(Box::new(Peer::loopback(addr)), conn::Config::default());
             client.get("/slow");
             client
         });

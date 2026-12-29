@@ -1428,17 +1428,12 @@ message = "use Running of tests/support"
 name = "server-web-test-sockets"
 pattern = '\b(?:TcpListener\s*::\s*bind|TcpStream\s*::\s*connect|Peer\s*::\s*connect)\s*\('
 require_live_paths = true
-paths = [
-    "crates/straumr-server/tests/suite/web.rs",
-    "crates/straumr-server/tests/web/**/*.rs",
-    "crates/straumr-server/tests/suite/extract.rs",
-    "crates/straumr-server/tests/suite/streams.rs",
-    "crates/straumr-server/tests/suite/filter.rs",
-    "crates/straumr-server/tests/filter/**/*.rs",
-]
+paths = ["crates/straumr-server/tests/**/*.rs"]
+# The stub contract explicitly tests IPv6 and rejection of wildcard listeners.
+exclude = ["crates/straumr-server/tests/stub_listener.rs", "crates/straumr-server/tests/support/mod.rs"]
 region = "code"
 multiline = true
-message = "use Running, loopback, connect or connection from tests/support"
+message = "use the test loopback listener and bounded dial or Peer::loopback"
 
 # Shared code is a module, with a path of its own if need be. An included text takes its names from wherever
 # it lands.

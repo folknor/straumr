@@ -1,5 +1,8 @@
 //! What the process-wide diagnostics hear of several servers, and whose it is.
 #![cfg(all(feature = "web", feature = "tokio", feature = "tls"))]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
@@ -55,7 +58,7 @@ fn app() -> App {
 }
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 fn ask(addr: SocketAddr) -> (u64, usize) {
-    let mut peer = Peer::connect(addr, patience());
+    let mut peer = Peer::loopback(addr);
     peer.write_all(GET).unwrap();
     let mut out = String::new();
     peer.read_to_string(&mut out).unwrap();
@@ -67,7 +70,7 @@ fn ask(addr: SocketAddr) -> (u64, usize) {
 /// The number of the server, and what it has answered to one client for each of its two
 /// addresses, the first of which is for HTTP.
 fn on_threads(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [SocketAddr; 2]) {
-    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let listeners = [(); 2].map(|()| TcpListener::loopback());
     let addrs = [0, 1].map(|at: usize| listeners[at].local_addr().unwrap());
     let [plain, secure] = listeners;
     let acceptor = Acceptor::new(Identity::self_signed(&[]).unwrap()).unwrap();
@@ -112,8 +115,8 @@ fn on_tokio(shared: &Arc<App>, first: usize) -> (u64, Vec<(u64, usize)>, [Socket
         .build()
         .unwrap();
     runtime.block_on(async {
-        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let secure = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain = tokio::net::TcpListener::loopback();
+        let secure = tokio::net::TcpListener::loopback();
         let addrs = [plain.local_addr().unwrap(), secure.local_addr().unwrap()];
         let acceptor = Acceptor::new(Identity::self_signed(&[]).unwrap()).unwrap();
         let listeners = [
@@ -206,7 +209,7 @@ fn a_channel_that_is_full_is_told_to_the_diagnostics() {
         server.serve(|_| -> Answer { panic!("test panic of a handler") })
     });
     for _ in 0..5 {
-        let mut peer = Peer::connect(addr, patience());
+        let mut peer = Peer::loopback(addr);
         peer.write_all(GET).unwrap();
         // Closed or reset, and in any case over.
         let _end = peer.read_to_end(&mut Vec::new());
@@ -268,8 +271,8 @@ fn an_acceptor_says_that_its_certificate_ages() {
     let both: &[&[u8]] = &[b"h2", b"http/1.1"];
     // A client that says nothing is one that the server would show it to.
     let handshake = |acceptor: &Acceptor| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _peer = Peer::connect(listener.local_addr().unwrap(), patience());
+        let listener = TcpListener::loopback();
+        let _peer = Peer::loopback(listener.local_addr().unwrap());
         let socket = listener.accept().unwrap().0;
         assert!(acceptor.accept(socket, Duration::ZERO).is_err());
     };

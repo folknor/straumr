@@ -1,4 +1,6 @@
 use super::*;
+use crate::bind::Loopback as _;
+use crate::dial::Dial as _;
 
 #[tokio::test(flavor = "current_thread")]
 async fn rejects_undeliverable_handoffs_before_switching() {
@@ -8,11 +10,11 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
         Reply::upgrade(Response::switching_protocols("websocket"), ())
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
-    let mut peer = TcpStream::connect(addr).await.unwrap();
+    let mut peer = TcpStream::dial(addr).await.unwrap();
     peer.write_all(SWITCH).await.unwrap();
     let mut out = Vec::new();
     woken_within(support::PROMPT, peer.read_to_end(&mut out))
@@ -192,14 +194,14 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
     let scratch = straumr_test_support::Scratch::new("takeover");
     for kind in kinds {
         let server = Server::new(app(kind));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         #[cfg(unix)]
         let path = scratch.path().join(format!("{kind}.sock"));
         let clients = async {
             for name in ["one", "two"] {
                 if kind < 3 {
-                    talk(TcpStream::connect(addr).await.unwrap(), name).await;
+                    talk(TcpStream::dial(addr).await.unwrap(), name).await;
                 } else {
                     #[cfg(unix)]
                     talk(UnixStream::connect(&path).await.unwrap(), name).await;
@@ -283,11 +285,11 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
         }
         let mut server = Server::new(app);
         server.admission.drain_timeout = SHORT;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
-        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut peer = TcpStream::dial(addr).await.unwrap();
         peer.write_all(wire.as_bytes()).await.unwrap();
         let mut head = [0; 12];
         let read = woken_within(patience(), peer.read_exact(&mut head)).await;

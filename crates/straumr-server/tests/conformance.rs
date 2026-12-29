@@ -13,6 +13,9 @@
     feature = "stub",
     feature = "compression"
 ))]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
 use futures_lite::{AsyncReadExt as _, future::block_on};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -1213,8 +1216,14 @@ impl tokio::io::AsyncWrite for ByByte {
 
 /// The same peer on a socket. A driver that gave up may reset it.
 fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u8> {
+    let connect = || {
+        Peer::new(
+            TcpStream::connect_timeout(&addr, straumr_test_support::patience()).unwrap(),
+            UNUSED_BUDGET,
+        )
+    };
     let ahead = queued.then(|| {
-        let mut ahead = Peer::connect(addr, UNUSED_BUDGET);
+        let mut ahead = connect();
         ahead.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n")
             .unwrap();
         // Its own head is done with once this arrives.
@@ -1224,7 +1233,7 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
     let mut peer = if matches!(end, End::Reset) {
         Peer::connect_to_reset(addr, UNUSED_BUDGET)
     } else {
-        Peer::connect(addr, UNUSED_BUDGET)
+        connect()
     };
     let mut out = Vec::new();
     for (i, segment) in segments.iter().enumerate() {
@@ -1238,7 +1247,7 @@ fn talk(addr: SocketAddr, segments: &[Vec<u8>], end: End, queued: bool) -> Vec<u
     if let Some(mut ahead) = ahead {
         // There is room for one to wait, so a third is turned away as soon
         // as this one does.
-        let _third = TcpStream::connect(addr).unwrap();
+        let _third = TcpStream::connect_timeout(&addr, straumr_test_support::patience()).unwrap();
         eventually("somebody to be turned away", || {
             REJECTED.swap(0, Ordering::SeqCst) != 0
         });
@@ -1408,7 +1417,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             Outcome::new(out, Some(events))
         }
         WebServer => {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = TcpListener::loopback();
             let addr = listener.local_addr().unwrap();
             let mut server = web::blocking::Server::new(app(row, calls))
                 .tcp(listener)
@@ -1517,7 +1526,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             }
             let (end, queued) = (row.end, row.queued);
             let out = rt().block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = tokio::net::TcpListener::loopback();
                 let addr = listener.local_addr().unwrap();
                 let client =
                     tokio::task::spawn_blocking(move || talk(addr, &segments, end, queued));

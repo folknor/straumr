@@ -69,7 +69,7 @@ fn serve(
 
 /// The status of each answer, all of one connection.
 fn ask(addr: SocketAddr, paths: &[&str]) -> Vec<u16> {
-    let mut peer = Peer::connect(addr, patience());
+    let mut peer = Peer::loopback(addr);
     for (n, path) in paths.iter().enumerate() {
         let last = if n + 1 == paths.len() {
             "Connection: close\r\n"

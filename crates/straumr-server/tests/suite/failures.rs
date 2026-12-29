@@ -7,6 +7,7 @@
     feature = "form",
     feature = "multipart"
 ))]
+use crate::bind::Loopback as _;
 use futures_lite::future::block_on;
 use std::{
     collections::HashMap,
@@ -81,7 +82,7 @@ fn serve<T>(
 }
 
 fn connect(addr: SocketAddr) -> Peer {
-    Peer::connect(addr, patience())
+    Peer::loopback(addr)
 }
 fn ask(addr: SocketAddr, wire: &[u8], stay: bool) -> String {
     let mut peer = connect(addr);
@@ -541,7 +542,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
                     reply
                 }
             });
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = TcpListener::loopback();
             let addr = listener.local_addr().unwrap();
             let (tx, events) = mpsc::sync_channel(8);
             let server = web::blocking::Server::new(app)
@@ -723,7 +724,7 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
                 })
             }
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (tx, events) = mpsc::sync_channel(8);
         let server = web::blocking::Server::new(app)
@@ -767,7 +768,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
             finished.lock().unwrap().recv_timeout(patience()).unwrap();
             ok()
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let handle = listener.try_clone().unwrap();
         let (tx, events) = mpsc::sync_channel(8);
@@ -824,7 +825,7 @@ fn a_broken_listener_leaves_the_others_serving() {
     for tokio in [false, true] {
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), |_| async { ok() });
-        let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+        let listeners = [(); 2].map(|()| TcpListener::loopback());
         let handles = [0, 1].map(|i: usize| listeners[i].try_clone().unwrap());
         let addr = listeners[1].local_addr().unwrap();
         let (tx, events) = mpsc::sync_channel(8);
@@ -898,7 +899,7 @@ fn what_ends_an_upload_names_its_phase() {
         ),
     ] {
         let upload = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n";
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let mut peer = connect(listener.local_addr().unwrap());
         peer.write_all(upload).unwrap();
         let (tx, events) = mpsc::sync_channel(8);
@@ -1088,7 +1089,7 @@ fn what_finds_no_room_is_counted_on_tokio_too() {
         .unwrap();
     let start = Instant::now();
     rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let client = tokio::task::spawn_blocking(move || {
             for _ in 0..3 {
@@ -1129,7 +1130,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     let (gone, dropped) = mpsc::channel();
     let (opened, parks) = mpsc::channel();
     let (tx, events) = mpsc::sync_channel(8);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let address = listener.local_addr().unwrap();
     let mut app = App::default();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {

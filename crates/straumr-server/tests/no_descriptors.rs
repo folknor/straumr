@@ -2,6 +2,9 @@
 //!
 //! The limit holds for the whole process, so this file has only the one test.
 #![cfg(all(target_os = "linux", feature = "web", feature = "tokio"))]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
 use std::{
     net::{SocketAddr, TcpListener},
     sync::mpsc::{self, Receiver},
@@ -82,7 +85,7 @@ fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
 
 fn exercise() {
     let bound = || {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         (listener, addr)
     };
@@ -172,7 +175,7 @@ fn a_handler_finds_that_its_client_has_left() {
         })
     });
     for leaves in [false, true] {
-        let mut peer = straumr_test_support::Peer::connect(addr, patience());
+        let mut peer = straumr_test_support::Peer::loopback(addr);
         peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
             .unwrap();
         until_open(&stop.stats(), 1, 0);

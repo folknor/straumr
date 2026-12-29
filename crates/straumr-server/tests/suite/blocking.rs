@@ -13,6 +13,7 @@ use straumr_test_support::{HandClock, Peer, patience, read_head};
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
+use crate::bind::Loopback as _;
 use crate::support;
 
 /// Whoever stops the server need not know of the channel, nor the other way round. The
@@ -54,7 +55,7 @@ fn echo(_: &RequestHead<'_>) -> Answer {
 }
 
 fn connect(addr: std::net::SocketAddr) -> Peer {
-    Peer::connect(addr, patience())
+    Peer::loopback(addr)
 }
 
 #[test]
@@ -1010,7 +1011,7 @@ fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
         config.transport.write_timeout = HOUR;
         config.transport.connection_timeout = Duration::MAX;
         config.transport.clocks.monotonic = Some(clock.handle());
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::loopback();
         // A small window that stays so, or there may be room for it all.
         let address = listener.local_addr().unwrap();
         let mut peer = Peer::connect_with_buffer(address, 1 << 16, patience());

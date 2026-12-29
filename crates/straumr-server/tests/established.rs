@@ -177,7 +177,7 @@ fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientConfig {
 /// Makes a request. What the client says that the handshake settled.
 fn ask(addr: SocketAddr, config: &ClientConfig) -> io::Result<TlsHandshake> {
     let client = Connection::client(config).map_err(io::Error::other)?;
-    let mut stream = TlsStream::new(Peer::connect(addr, patience()), client)?;
+    let mut stream = TlsStream::new(Peer::loopback(addr), client)?;
     let settled = stream.connection().handshake_info().unwrap().diagnostic();
     exchange(&mut stream)?;
     Ok(settled)
@@ -207,7 +207,7 @@ fn a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
     ] {
         let running = start(kind, Acceptor::new(identity.clone()).unwrap(), None);
         if let Some(plain) = running.plain {
-            exchange(&mut Peer::connect(plain, patience())).unwrap();
+            exchange(&mut Peer::loopback(plain)).unwrap();
         }
         let public = ClientPolicy::public;
         let expected = [

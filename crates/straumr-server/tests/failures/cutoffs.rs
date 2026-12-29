@@ -1,4 +1,6 @@
 use super::*;
+use crate::bind::Loopback as _;
+use crate::dial::Dial as _;
 
 /// What still goes on when the drain time ends is reported as cut off, and so
 /// is all of it if somebody drops the server. A connection that waits for a
@@ -37,7 +39,7 @@ fn a_tokio_server_says_what_it_has_cut_off() {
             .build()
             .unwrap();
         rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = tokio::net::TcpListener::loopback();
             let addr = listener.local_addr().unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let serving = tokio::spawn(server.tcp(listener, async move { stopped.await.unwrap() }));
@@ -47,7 +49,7 @@ fn a_tokio_server_says_what_it_has_cut_off() {
                 "GET /wait HTTP/1.1\r\nHost: a\r\n\r\n",
                 "GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n",
             ] {
-                let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut peer = tokio::net::TcpStream::dial(addr).await.unwrap();
                 peer.write_all(request.as_bytes()).await.unwrap();
                 if peers.is_empty() {
                     let mut status = [0; 12];
@@ -108,7 +110,7 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
             .build()
             .unwrap();
         let first = rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = tokio::net::TcpListener::loopback();
             let mut peer = connect(listener.local_addr().unwrap());
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let stopped = async move { stopped.await.unwrap() };
@@ -339,7 +341,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = tokio::net::TcpListener::loopback();
                 let mut peer = connect(listener.local_addr().unwrap());
                 let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
                 let accept = move |socket| {
@@ -397,7 +399,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
     for path in ["/async", "/sync"] {
         let (tx, events) = mpsc::sync_channel(8);
         let (marks, mut seen) = Marks::new();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let mut peer = connect(listener.local_addr().unwrap());
         let mut server = web::blocking::Server::new(waiting(&marks))
             .tcp(listener)
@@ -451,7 +453,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         let (release, held) = mpsc::channel::<()>();
         let held = Arc::new(Mutex::new(held));
         let (tx, events) = mpsc::sync_channel(8);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let mut peer = connect(listener.local_addr().unwrap());
         let drain = if cut == Cut::Expired { SHORT } else { BEYOND };
         let hold = move || {

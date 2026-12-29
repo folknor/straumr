@@ -30,7 +30,7 @@ fn server() -> Server {
 }
 
 fn client(s: &Server) -> Peer {
-    Peer::connect(s.local_addr().unwrap(), patience())
+    Peer::loopback(s.local_addr().unwrap())
 }
 
 struct Permit(Arc<AtomicBool>);

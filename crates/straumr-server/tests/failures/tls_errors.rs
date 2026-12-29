@@ -1,4 +1,5 @@
 use super::*;
+use crate::bind::Loopback as _;
 
 /// Both listeners name TLS, and the reason is there.
 #[cfg(feature = "tls")]
@@ -17,7 +18,7 @@ fn a_refused_handshake_is_a_failure_of_tls() {
     ];
     for (greeting, cause) in greetings {
         for hooked in [None, Some(false), Some(true)] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = TcpListener::loopback();
             let addr = listener.local_addr().unwrap();
             let (tx, events) = mpsc::sync_channel(8);
             let greet = move || {

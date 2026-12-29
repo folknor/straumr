@@ -1,4 +1,5 @@
 use super::*;
+use crate::bind::Loopback as _;
 
 /// Add a `/hold` that reads four bytes of its body on a thread of its own, and
 /// then waits for more. With the count of those that do, and what each was told
@@ -465,7 +466,7 @@ fn whoever_reads_a_body_over_http1_hears_that_the_time_is_up() {
 fn whoever_reads_a_body_hears_of_an_abort() {
     let forced = Some(Cancelled::Forced);
     let hold = |addr, begun: &AtomicUsize| {
-        let socket = Box::new(Peer::connect(addr, patience()));
+        let socket = Box::new(Peer::loopback(addr));
         let mut client = Client::new(socket, conn::Config::default());
         let hold = client.post("/hold");
         client.send(hold, b"part", false);
@@ -474,7 +475,7 @@ fn whoever_reads_a_body_hears_of_an_abort() {
     };
 
     let (app, begun, told) = holding();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut server = blocking::Server::new(app).tcp(listener);
     server.config.http2.as_mut().unwrap().prior_knowledge = true;
@@ -494,9 +495,7 @@ fn whoever_reads_a_body_hears_of_an_abort() {
         .unwrap();
     let mut server = runtime::Server::new(app);
     server.config.http2.as_mut().unwrap().prior_knowledge = true;
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
+    let listener = runtime.block_on(async { tokio::net::TcpListener::loopback() });
     let addr = listener.local_addr().unwrap();
     let serving = runtime.spawn(server.tcp(listener, std::future::pending()));
     let client = hold(addr, &begun);

@@ -186,10 +186,6 @@ Add plan-level tests independent of the implementation's availability constants.
 
 The server HTTP/1 conformance matrix already compares dispatch, refusal, phase and failure identity for streams, listeners and memory. Check producer poll counts and cancellation in the same cases. Compare with the HTTP/2 expectations for body suppression, reset and trailers. Check owner-thread versus off-thread session teardown when an outbox pump fails.
 
-## TST-104 - Extend the socket check to the remaining server tests
-
-Outside the suites covered by `server-web-test-sockets`, direct TCP binds and connects remain in `crates/straumr-server/tests`, including `runtime.rs`, `stub.rs` and `web_alloc.rs`. Review those sites before widening the rule. Move ordinary loopback setup and bounded clients into the shared harness, keeping narrow exceptions where the test exercises the listener itself or needs control of the socket. Distinguish Tokio connects already bounded by a surrounding deadline.
-
 # WebSocket
 
 ## TST-108 - The audit of allocations sees less than it claims

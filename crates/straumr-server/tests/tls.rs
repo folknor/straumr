@@ -1,5 +1,11 @@
 //! HTTPS over every listener, against our own client, OpenSSL and Node.
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
+#[path = "support/dial.rs"]
+mod dial;
+use crate::dial::Dial as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener},
@@ -313,7 +319,7 @@ fn only(version: straumr_tls::tls::ProtocolVersion) -> ClientPolicy {
 }
 
 fn tcp(addr: SocketAddr) -> Peer {
-    Peer::connect(addr, patience())
+    Peer::loopback(addr)
 }
 
 #[expect(
@@ -774,7 +780,7 @@ fn waiting_for_a_slot_costs_nothing_of_the_handshake() {
 fn a_connection_budget_that_ends_a_handshake_is_named() {
     let total = Duration::from_millis(100);
     let acceptor = Acceptor::new(identity()).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     for web in [false, true] {
         let (tx, events) = mpsc::sync_channel(8);
@@ -1066,8 +1072,8 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
         net::{TcpListener, TcpStream},
     };
     let id = identity();
-    let clear = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let secure = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let clear = TcpListener::loopback();
+    let secure = TcpListener::loopback();
     let http = clear.local_addr().unwrap();
     let https = secure.local_addr().unwrap();
     let mut app = App::default();
@@ -1092,13 +1098,13 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
         ],
         async { rx.await.unwrap() },
     ));
-    let mut plain = TcpStream::connect(http).await.unwrap();
+    let mut plain = TcpStream::dial(http).await.unwrap();
     plain.write_all(LAST).await.unwrap();
     let mut out = String::new();
     plain.read_to_string(&mut out).await.unwrap();
     assert!(out.ends_with("plain"), "{out}");
     let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
-    let mut stream = TlsStream::new_async(TcpStream::connect(https).await.unwrap(), client)
+    let mut stream = TlsStream::new_async(TcpStream::dial(https).await.unwrap(), client)
         .await
         .unwrap();
     stream.write_all(LAST).await.unwrap();

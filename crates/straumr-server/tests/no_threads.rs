@@ -56,7 +56,7 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
         return;
     };
     *ASKED.lock().unwrap() = Some(stats.clone());
-    let mut peer = Peer::connect(addr, patience());
+    let mut peer = Peer::loopback(addr);
     let none = support::next(events);
     assert!(matches!(none, ListenerEvent::NoThread { .. }), "{none:?}");
     let refused = support::next(events);
@@ -76,7 +76,7 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
     assert_eq!(told, [("thread", 1), ("connection", 1)]);
 
     drop(limit);
-    let mut next = Peer::connect(addr, patience());
+    let mut next = Peer::loopback(addr);
     std::io::Write::write_all(&mut next, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
     assert!(read_head(&mut next).starts_with("HTTP/1.1 "));
 }

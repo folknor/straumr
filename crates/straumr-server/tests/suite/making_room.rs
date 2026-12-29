@@ -1,6 +1,7 @@
 //! Who has to go when the server is full and somebody waits: the same on every
 //! listener, with TLS and without.
 #![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
+use crate::bind::Loopback as _;
 use std::{
     io::Write,
     sync::{Arc, Mutex, mpsc},
@@ -437,11 +438,11 @@ fn an_accept_hook_makes_room() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let clients = tokio::task::spawn_blocking(move || {
-            let mut old = Peer::connect(addr, patience());
-            let mut new = Peer::connect(addr, patience());
+            let mut old = Peer::loopback(addr);
+            let mut new = Peer::loopback(addr);
             new.write_all(LAST).unwrap();
             served(&mut new);
             gone(&mut old);

@@ -160,7 +160,7 @@ fn a_slow_client_gets_all_of_it_before_it_makes_room() {
         old.until(|client| !client.on(large[0]).body.is_empty());
         let addr = server.addr;
         let next = thread::spawn(move || {
-            let mut socket = Peer::connect(addr, patience());
+            let mut socket = Peer::loopback(addr);
             let _sent = socket.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
             let _end = socket.read_to_end(&mut Vec::new());
         });

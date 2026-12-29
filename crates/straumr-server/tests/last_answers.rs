@@ -1,5 +1,8 @@
 //! What a WebSocket on an upgraded TLS stream still hears once the server can send nothing.
 #![cfg(feature = "tls")]
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
 use std::{
     io::{ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -30,8 +33,12 @@ fn pair(
         .server_name("localhost")
         .build()
         .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let listener = TcpListener::loopback();
+    let socket = TcpStream::connect_timeout(
+        &listener.local_addr().unwrap(),
+        straumr_test_support::patience(),
+    )
+    .unwrap();
     let session = Session::client(&config).unwrap();
     let peer = thread::spawn(move || {
         let mut tls = TlsStream::new(socket, session).unwrap();

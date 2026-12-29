@@ -5,6 +5,10 @@
 //! counters are per thread.
 #![cfg(feature = "web")]
 
+#[path = "support/bind.rs"]
+mod bind;
+#[path = "support/dial.rs"]
+mod dial;
 use straumr_server::BLOCK;
 use straumr_test_support::{Counting, measure};
 
@@ -306,6 +310,7 @@ mod drive {
     #[cfg(feature = "tokio")]
     #[test]
     fn connections_and_requests_of_the_tokio_server_are_small() {
+        use crate::{bind::Loopback as _, dial::Dial as _};
         use straumr_http_core::{
             Authority, OriginForm,
             h2::conn::{ClientConn, Config as Engine, RequestMarks, RequestParts, Scheme},
@@ -346,13 +351,13 @@ mod drive {
                     let mut server = Server::new(app);
                     server.config.http2 = Some(Http2::default().with_prior_knowledge(h2));
                     server.config.idle_buffer_bytes = retained;
-                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let listener = TcpListener::loopback();
                     let address = listener.local_addr().unwrap();
                     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
                     let serving = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
                     let mut peers = Vec::with_capacity(connections);
                     for _ in 0..connections {
-                        let mut peer = TcpStream::connect(address).await.unwrap();
+                        let mut peer = TcpStream::dial(address).await.unwrap();
                         let mut client = ClientConn::new(Engine::default());
                         for _ in 0..requests {
                             let asked = if h2 {

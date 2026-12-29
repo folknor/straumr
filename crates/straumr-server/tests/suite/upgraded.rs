@@ -1,6 +1,7 @@
 //! What a session does with a stream it has taken over from the blocking server, above all a
 //! WebSocket with timers of its own. No timeout is set on the stream unless a test says so.
 #![cfg(feature = "web")]
+use crate::bind::Loopback as _;
 use std::{
     io::{ErrorKind, Read, Write},
     net::TcpListener,
@@ -371,7 +372,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
     let config = trusting(&identity);
     let acceptor = Acceptor::new(identity).unwrap();
     for case in ["silence", "write"] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (ended, end) = mpsc::channel();
         let acceptor = acceptor.clone();
@@ -396,7 +397,7 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             };
             ended.send(told).unwrap();
         });
-        let socket = straumr_test_support::Peer::connect(addr, patience()).into_timed();
+        let socket = straumr_test_support::Peer::loopback(addr).into_timed();
         let client = TlsStream::new(socket, Tls::client(&config).unwrap()).unwrap();
         let told = next(&end);
         let Err(Error::Protocol(error)) = &told else {

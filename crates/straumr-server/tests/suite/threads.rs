@@ -1,5 +1,6 @@
 //! An application on the blocking server: plain threads, no runtime.
 #![cfg(feature = "web")]
+use crate::bind::Loopback as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -131,7 +132,7 @@ fn several_listeners_share_one_server() {
             &format!("{peer} {} {}", req.info().id, req.info().listener),
         )
     });
-    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::loopback();
     let other = second.local_addr().unwrap();
     let server = Server::new(app).tcp(second);
     #[cfg(unix)]
@@ -172,7 +173,7 @@ fn several_listeners_share_one_server() {
     }
     assert!(ids[0] != 0 && ids.is_sorted_by(|a, b| a < b), "{ids:?}");
     server.finish();
-    assert!(TcpStream::connect(first).is_err());
+    assert!(TcpStream::connect_timeout(&first, straumr_test_support::patience()).is_err());
     #[cfg(unix)]
     assert!(!std::path::Path::new(&path).exists());
     assert!(Server::new(App::default()).serve().is_err());
@@ -279,7 +280,7 @@ fn shutdown_with_requests_in_flight() {
     assert_eq!(server.ended(), 0);
     // And not with the drain time.
     assert!(stopped.elapsed() < PROMPT);
-    assert!(TcpStream::connect(addr).is_err());
+    assert!(TcpStream::connect_timeout(&addr, straumr_test_support::patience()).is_err());
 }
 
 /// Neither has a thread meanwhile, and the server wakes both.
@@ -879,8 +880,12 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
         )
         .compress(&req.head.view())
     });
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let listener = TcpListener::loopback();
+    let mut peer = TcpStream::connect_timeout(
+        &listener.local_addr().unwrap(),
+        straumr_test_support::patience(),
+    )
+    .unwrap();
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
         .unwrap();
     let config = straumr_server::web::Config {
@@ -1067,8 +1072,12 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
             Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, Silent)
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let listener = TcpListener::loopback();
+        let mut peer = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            straumr_test_support::patience(),
+        )
+        .unwrap();
         peer.write_all(&get("/")).unwrap();
         let mut cfg = Config {
             silence,

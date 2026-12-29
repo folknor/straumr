@@ -1,4 +1,5 @@
 use super::*;
+use crate::bind::Loopback as _;
 
 /// The error of another connection, whose budget has run out.
 fn spent() -> io::Error {
@@ -170,7 +171,7 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
 #[test]
 fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
     for hook in [true, false] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::loopback();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let mut app = App::default();

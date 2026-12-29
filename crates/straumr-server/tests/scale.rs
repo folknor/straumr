@@ -1,5 +1,11 @@
 #![cfg(all(feature = "web", feature = "tokio", target_os = "linux"))]
 
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
+#[path = "support/dial.rs"]
+mod dial;
+use crate::dial::Dial as _;
 use std::time::Duration;
 use straumr_server::{
     BodyLimit, Response,
@@ -39,7 +45,7 @@ async fn head(peer: &mut TcpStream) -> String {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "20,000 descriptors, run with brokkr test -p straumr-server scale_idle_tokio"]
 async fn scale_idle_tokio() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
@@ -54,7 +60,7 @@ async fn scale_idle_tokio() {
     let start = rss();
     let threads = status("Threads:");
     for _ in 0..10000 {
-        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut s = TcpStream::dial(addr).await.unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
             .await
             .unwrap();
@@ -76,7 +82,7 @@ async fn scale_idle_tokio() {
             .unwrap();
         assert!(head(s).await.starts_with("HTTP/1.1 204"));
     }
-    let mut extra = TcpStream::connect(addr).await.unwrap();
+    let mut extra = TcpStream::dial(addr).await.unwrap();
     extra
         .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
@@ -94,7 +100,7 @@ async fn scale_idle_tokio() {
 #[ignore = "2 GiB loopback, run with brokkr test -p straumr-server scale_stream"]
 async fn scale_stream() {
     const N: u64 = 1 << 30;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(
@@ -123,7 +129,7 @@ async fn scale_stream() {
     );
     let (tx, rx) = oneshot::channel();
     let running = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
-    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut s = TcpStream::dial(addr).await.unwrap();
     s.write_all(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {N}\r\n\r\n").as_bytes())
         .await
         .unwrap();

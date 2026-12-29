@@ -1,4 +1,6 @@
 use super::*;
+use crate::bind::Loopback as _;
+use crate::dial::Dial as _;
 
 /// The tasks of connections that ended with a panic themselves. One test here has any.
 static TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -177,12 +179,12 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
         },
     );
     let before = panics(LISTENER).len();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
     for (request, tasks) in [(GET, 0), (SWITCH, 1), (GET, 1)] {
-        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut peer = TcpStream::dial(addr).await.unwrap();
         peer.write_all(request).await.unwrap();
         let mut out = Vec::new();
         // Closed with nothing said, or reset.
@@ -267,7 +269,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
 async fn handler_panic_reports_connection_identity() {
     const LISTENER: usize = 453;
     assert_eq!(panics(LISTENER), []);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
@@ -277,7 +279,7 @@ async fn handler_panic_reports_connection_identity() {
     server.listener = LISTENER;
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
-    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let mut conn = TcpStream::dial(addr).await.unwrap();
     conn.write_all(GET).await.unwrap();
     let mut response = Vec::new();
     woken_within(support::PROMPT, conn.read_to_end(&mut response))

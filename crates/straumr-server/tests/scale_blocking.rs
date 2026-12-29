@@ -1,5 +1,8 @@
 #![cfg(all(feature = "web", target_os = "linux"))]
 //! What idle connections cost on the blocking application server.
+#[path = "support/bind.rs"]
+mod bind;
+use crate::bind::Loopback as _;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -32,7 +35,7 @@ fn exchange(s: &mut (impl Read + Write)) {
 #[ignore = "24,000 descriptors, run with brokkr test -p straumr-server scale_idle_blocking"]
 fn scale_idle_blocking() {
     const N: usize = 12000;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |_| {
@@ -50,7 +53,7 @@ fn scale_idle_blocking() {
     // to be sent again.
     for _ in 0..N / 100 {
         let batch: Vec<_> = (0..100)
-            .map(|_| TcpStream::connect(addr).unwrap())
+            .map(|_| TcpStream::connect_timeout(&addr, straumr_test_support::patience()).unwrap())
             .collect();
         for mut s in batch {
             exchange(&mut s);
@@ -73,7 +76,7 @@ fn scale_idle_blocking() {
         exchange(s);
     }
     println!("a second request on each in {:?}", start.elapsed());
-    let mut extra = straumr_test_support::Peer::connect(addr, straumr_test_support::patience());
+    let mut extra = straumr_test_support::Peer::loopback(addr);
     exchange(&mut extra);
     stop.shutdown();
     assert_eq!(running.join().unwrap().unwrap(), 0);

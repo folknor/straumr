@@ -178,6 +178,11 @@ impl Peer {
         Self::new(accept_until(listener, deadline).unwrap(), limit)
     }
 
+    /// Connect to a test server with the usual patience for each operation.
+    pub fn loopback(address: SocketAddr) -> Self {
+        Self::connect(address, patience())
+    }
+
     /// Tries every address, all of them within one [`patience`]. How long it takes to look up a
     /// name is up to the system.
     #[track_caller]
