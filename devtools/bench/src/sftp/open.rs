@@ -63,7 +63,9 @@ pub(super) fn runtime() -> Result<Runtime, Failure> {
 /// find.
 pub(super) fn sftp_server(args: &mut Args) -> Result<PathBuf, Failure> {
     if let Some(path) = args.optional("sftp-server") {
-        return Ok(PathBuf::from(path));
+        let path = std::path::absolute(path).map_err(say)?;
+        straumr_test_support::executable(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(path);
     }
     straumr_test_support::sftp_server_path().ok_or_else(|| {
         "no sftp-server found; install OpenSSH's sftp-server or pass --sftp-server".to_owned()

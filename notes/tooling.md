@@ -179,16 +179,6 @@ One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/s
 
 # Shared test crates and family tests
 
-## KIT-042 - Programs of the host are looked up and judged apart
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`test-support/src/lib.rs::find` rereads PATH and probes fixed OpenSSH directories. Unset PATH becomes empty and can search cwd. Metadata and absolute-path errors become missing, any Unix execute bit suffices, and Windows can skip a program that could not be inspected. `checked_program` caches one OpenSSL verdict globally without its path, while resolution happens afresh. `host_peers_are_installed` calls require_path, skipping that check entirely. Resolve a host program and its capability verdict together, separate absent, inaccessible and incompatible, check actual capability once per selected path and use the same inventory in CI. Test unset, empty and relative PATH, two candidate executables, failing version commands and Windows skips. Bound output and runtime of the probe.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`straumr-test-support/src/lib.rs` accepts an arbitrary program name. The name selects search directories, optionality at the call site and whether version validation runs. `host_peers_are_installed` uses `require_path`, so finding OpenSSL there proves presence alone. `checked_program` caches one refusal or success for all OpenSSL paths in the process. Bind a resolved program and its validation to the same path. A host tool declaration should own the name, search hints and capability probe. Keep required, platform-optional and explicit-path requests separate. Report missing, unrunnable, unsuitable and usable distinctly.
-
 ## KIT-043 - Who owns a variable of the test environment is enforced in part
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

@@ -56,7 +56,7 @@ pub use straumr_test_wait::{
 pub use straumr_test_wait::{eventually_async, join_woken, paused, woken_within};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -78,39 +78,130 @@ pub fn proxy_child(test: &str, case: &str, values: &[(&str, &str)]) -> Command {
     cmd
 }
 
-fn find(tool: &str) -> Option<PathBuf> {
-    let extra: &[&str] = match tool {
-        "sshd" => &["/usr/sbin"],
-        "sftp-server" => &[
-            "/usr/lib/openssh",
-            "/usr/lib/ssh",
-            "/usr/libexec/openssh",
-            "/usr/libexec",
-        ],
-        _ => &[],
-    };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut name = PathBuf::from(tool);
-    if cfg!(windows) {
-        name.set_extension("exe");
+struct Tool {
+    name: &'static str,
+    hints: &'static [&'static str],
+    check: fn(&Path),
+    selected: OnceLock<Option<PathBuf>>,
+}
+
+impl Tool {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            hints: &[],
+            check: |_| {},
+            selected: OnceLock::new(),
+        }
     }
-    std::env::split_paths(&path)
-        .chain(extra.iter().map(PathBuf::from))
-        .map(|dir| dir.join(&name))
-        .find_map(|path| {
-            let metadata = path.metadata().ok()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o111 == 0 {
-                    return None;
+
+    fn resolve(&self, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+        self.selected
+            .get_or_init(|| {
+                let mut file = PathBuf::from(self.name);
+                if cfg!(windows) {
+                    file.set_extension("exe");
                 }
-            }
-            if !metadata.is_file() {
-                return None;
-            }
-            std::path::absolute(path).ok()
-        })
+                let paths = search
+                    .into_iter()
+                    .flat_map(std::env::split_paths)
+                    .filter(|p| p.is_absolute())
+                    .chain(self.hints.iter().map(PathBuf::from));
+                let mut refused = None;
+                for dir in paths {
+                    let path = dir.join(&file);
+                    match executable(&path) {
+                        Ok(()) => {
+                            (self.check)(&path);
+                            return Some(path);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            refused.get_or_insert_with(|| format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+                if let Some(reason) = refused {
+                    panic!("cannot run {}: {reason}", self.name);
+                }
+                None
+            })
+            .clone()
+    }
+}
+
+pub fn executable(path: &Path) -> std::io::Result<()> {
+    if !path.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular executable file",
+        ));
+    }
+    #[cfg(unix)]
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK)?;
+    Ok(())
+}
+
+static TOOLS: std::sync::LazyLock<Vec<Tool>> = std::sync::LazyLock::new(|| {
+    vec![
+        Tool {
+            check: check_openssl,
+            name: "openssl",
+            hints: &[],
+            selected: OnceLock::new(),
+        },
+        Tool {
+            hints: &["/usr/sbin"],
+            name: "sshd",
+            check: |_| {},
+            selected: OnceLock::new(),
+        },
+        Tool {
+            hints: &[
+                "/usr/lib/openssh",
+                "/usr/lib/ssh",
+                "/usr/libexec/openssh",
+                "/usr/libexec",
+            ],
+            name: "sftp-server",
+            check: |_| {},
+            selected: OnceLock::new(),
+        },
+        Tool::new("cat"),
+        Tool::new("cp"),
+        Tool::new("curl"),
+        Tool::new("gzip"),
+        Tool::new("icacls"),
+        Tool::new("id"),
+        Tool::new("ip"),
+        Tool::new("kill"),
+        Tool::new("mkdir"),
+        Tool::new("mkfifo"),
+        Tool::new("mount"),
+        Tool::new("nc"),
+        Tool::new("node"),
+        Tool::new("sh"),
+        Tool::new("sleep"),
+        Tool::new("ssh"),
+        Tool::new("ssh-keygen"),
+        Tool::new("true"),
+        Tool::new("unshare"),
+        Tool::new("valgrind"),
+        Tool::new("xcrun"),
+        Tool::new("zstd"),
+        #[cfg(test)]
+        Tool::new("straumr-absent-peer"),
+    ]
+});
+
+fn find(tool: &str) -> Option<PathBuf> {
+    static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    let path = PATH.get_or_init(|| std::env::var_os("PATH"));
+    TOOLS
+        .iter()
+        .find(|t| t.name == tool)
+        .unwrap_or_else(|| panic!("undeclared host program {tool}"))
+        .resolve(path.as_deref())
 }
 
 #[track_caller]
@@ -151,7 +242,7 @@ pub fn test_peer(tool: &str) -> Option<HostProgram> {
         lacking(missing(tool));
         return None;
     };
-    Some(checked_program(tool, path))
+    Some(HostProgram(path))
 }
 
 /// For what a cross-platform test needs of the host and does not find: a program, or a
@@ -174,33 +265,23 @@ fn missing(tool: &str) -> String {
 /// For platform-specific tests and benchmarks that require the program.
 #[track_caller]
 pub fn require_peer(tool: &str) -> Command {
-    checked_program(tool, require_path(tool)).command()
+    HostProgram(require_path(tool)).command()
 }
 
-#[track_caller]
-fn checked_program(tool: &str, path: PathBuf) -> HostProgram {
-    if tool == "openssl" {
-        static REFUSED: OnceLock<Option<String>> = OnceLock::new();
-        if let Some(why) = REFUSED.get_or_init(|| refuse_openssl(&path)) {
-            panic!("{why}");
-        }
-    }
-    HostProgram(path)
-}
-
-fn refuse_openssl(path: &Path) -> Option<String> {
-    match Command::new(path).arg("version").output() {
-        Ok(output) => refuse_openssl_version(path, &output),
-        Err(error) => Some(format!("{} does not run: {error}", path.display())),
+fn check_openssl(path: &Path) {
+    let bytes = straumr_test_wait::child::checked(
+        Command::new(path).arg("version"),
+        &format!("{} version", path.display()),
+        4096,
+    );
+    let said = String::from_utf8_lossy(&bytes);
+    if let Some(why) = refuse_openssl_version(path, said.trim()) {
+        panic!("{why}");
     }
 }
 
-fn refuse_openssl_version(path: &Path, output: &Output) -> Option<String> {
-    if !output.status.success() {
-        return Some(format!("{} version fails: {output:?}", path.display()));
-    }
-    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let new_enough = openssl_version(&said).is_some_and(|version| version >= OPENSSL);
+fn refuse_openssl_version(path: &Path, said: &str) -> Option<String> {
+    let new_enough = openssl_version(said).is_some_and(|version| version >= OPENSSL);
     (!new_enough).then(|| {
         let (major, minor) = OPENSSL;
         let path = path.display();
@@ -238,15 +319,40 @@ fn an_openssl_is_judged_by_its_version_line() {
 #[cfg(unix)]
 #[test]
 fn an_openssl_that_fails_is_refused_whatever_it_says() {
-    use std::os::unix::process::ExitStatusExt;
-    for (status, usable) in [(0, true), (1 << 8, false), (6, false)] {
-        let output = Output {
-            status: std::process::ExitStatus::from_raw(status),
-            stdout: b"OpenSSL 3.6.0 1 Oct 2025".to_vec(),
-            stderr: Vec::new(),
-        };
-        let refused = refuse_openssl_version(Path::new("openssl"), &output);
-        assert_eq!(refused.is_none(), usable, "{refused:?}");
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = Scratch::new("host-tools");
+    let tool = || Tool {
+        check: check_openssl,
+        name: "openssl",
+        hints: &[],
+        selected: OnceLock::new(),
+    };
+    assert!(tool().resolve(None).is_none());
+    assert!(
+        tool()
+            .resolve(Some(std::ffi::OsStr::new(":.:relative")))
+            .is_none()
+    );
+    let named = |name: &str, end: &str| {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("openssl");
+        std::fs::write(&script, format!("#!/bin/sh\necho OpenSSL 3.6.0\n{end}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    };
+    let good = named("good", "exit 0");
+    let bad = named("bad", "exit 1");
+    let killed = named("killed", "kill -TERM $$");
+    let selected = tool();
+    let path = std::env::join_paths([&good, &bad]).unwrap();
+    assert_eq!(selected.resolve(Some(&path)), Some(good.join("openssl")));
+    for other in [bad, killed] {
+        assert_eq!(
+            selected.resolve(Some(other.as_os_str())),
+            Some(good.join("openssl"))
+        );
+        assert!(std::panic::catch_unwind(|| tool().resolve(Some(other.as_os_str()))).is_err());
     }
 }
 
