@@ -373,7 +373,7 @@ where
 }
 
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
-const PEM_LABEL: PemLabel = PemLabel::EncryptedPrivateKey;
+const PEM_LABEL: PemLabel = crate::der::PrivateFormat::Encrypted.label();
 
 // ---- Public API ---------------------------------------------------------
 

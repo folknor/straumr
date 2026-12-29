@@ -5,7 +5,7 @@
 //! recognised as a boundary therefore counts for every reader that it concerns, if only to
 //! refuse: damage never allows a block to be decoded, and never hides one.
 
-use super::{PemError, PemLabel, base64_decode_into, check_base64};
+use super::{PemError, PemLabel, PrivateFormat, base64_decode_into, check_base64};
 use crate::zeroize::{SecretBytes, Zeroizing};
 use alloc::vec::Vec;
 
@@ -164,9 +164,29 @@ pub(super) fn only_labelled<'a>(text: &'a str, label: &str) -> Result<PemBlock<'
     )
 }
 
-/// The only private key in `text`, whatever its format.
-pub(crate) fn only_private_key(text: &str) -> Result<PemBlock<'_>, PemError> {
-    only(text, PemBlock::is_private_key, None)
+/// A selected private key has no unguarded decoding operation.
+pub(crate) struct PrivateBlock<'a> {
+    block: PemBlock<'a>,
+    pub(crate) format: PrivateFormat,
+}
+
+impl PrivateBlock<'_> {
+    pub(crate) fn decode_secret(&self) -> Result<SecretBytes, PemError> {
+        self.block.decode_secret()
+    }
+    pub(crate) fn unwanted(&self) -> PemError {
+        self.block.unwanted()
+    }
+}
+
+/// Count even damaged and unknown private labels before choosing a decoder.
+pub(crate) fn only_private_key(text: &str) -> Result<PrivateBlock<'_>, PemError> {
+    let block = only(text, PemBlock::is_private_key, None)?;
+    let format = block
+        .known()
+        .and_then(PemLabel::private_format)
+        .ok_or_else(|| block.unwanted())?;
+    Ok(PrivateBlock { block, format })
 }
 
 /// The only block that is `wanted`. If there is none, the error is about the first one of the

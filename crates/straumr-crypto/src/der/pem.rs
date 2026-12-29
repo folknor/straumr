@@ -56,6 +56,24 @@ labels! {
     EcParameters "EC PARAMETERS",
 }
 
+macro_rules! private_formats {
+    ($($format:ident $label:ident),+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum PrivateFormat { $($format,)+ }
+        impl PrivateFormat {
+            pub(crate) const fn label(self) -> PemLabel {
+                match self { $(Self::$format => PemLabel::$label,)+ }
+            }
+        }
+        impl PemLabel {
+            fn private_format(self) -> Option<PrivateFormat> {
+                match self { $(Self::$label => Some(PrivateFormat::$format),)+ _ => None }
+            }
+        }
+    };
+}
+private_formats!(Pkcs8 PrivateKey, Encrypted EncryptedPrivateKey, Sec1 EcPrivateKey, Pkcs1 RsaPrivateKey);
+
 impl AsRef<str> for PemLabel {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -113,13 +131,6 @@ impl core::error::Error for PemError where Self: Send + Sync + 'static {}
 /// Base64-encodes `data` (standard alphabet, with `=` padding).
 pub fn base64_encode(data: &[u8]) -> String {
     base64::encode(data)
-}
-
-/// The caller has made room, so that nothing is moved.
-fn push_base64(out: &mut String, data: &[u8]) {
-    for group in base64::groups(data) {
-        out.extend(group.map(char::from));
-    }
 }
 
 /// Base64-decodes `s`, treating ASCII whitespace (including vertical tab) as transparent and `=` only
@@ -223,25 +234,39 @@ const LINE: usize = 48;
 fn document_len(label: &str, der: &[u8]) -> usize {
     /// The two boundaries with their line ends and without the label.
     const BOUNDARIES: usize = BEGIN.len() + END.len() + 2 * (DASHES.len() + 1);
-    BOUNDARIES + 2 * label.len() + base64::encoded_len(der) + der.len().div_ceil(LINE)
+    label
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(BOUNDARIES))
+        .and_then(|n| n.checked_add(base64::encoded_len(der)))
+        .and_then(|n| n.checked_add(der.len().div_ceil(LINE)))
+        .expect("PEM document exceeds address space")
 }
 
 /// Writes exactly [`document_len`] bytes into `out` and nothing anywhere else.
 fn push_document(out: &mut String, label: &str, der: &[u8]) {
     // The label is not shown: it can come from a document.
     assert!(is_label(label), "this cannot be the label of a PEM block");
-    let boundary = |out: &mut String, marker| {
-        out.push_str(marker);
-        out.push_str(label);
-        out.push_str(DASHES);
-        out.push('\n');
+    // Check every append *before* writing. A size miscalculation cannot
+    // reallocate the guarded string and abandon its old contents.
+    let size = out.capacity();
+    let mut append = |part: &str| {
+        assert!(part.len() <= size - out.len());
+        out.push_str(part);
     };
-    boundary(out, BEGIN);
-    for line in der.chunks(LINE) {
-        push_base64(out, line);
-        out.push('\n');
+    for part in [BEGIN, label, DASHES, "\n"] {
+        append(part);
     }
-    boundary(out, END);
+    for line in der.chunks(LINE) {
+        for group in base64::groups(line) {
+            append(core::str::from_utf8(&group).expect("ASCII Base64"));
+        }
+        append("\n");
+    }
+    for part in [END, label, DASHES, "\n"] {
+        append(part);
+    }
+    assert_eq!(out.len(), document_len(label, der));
 }
 
 /// Returns what is in the only block of `pem` with this label, as found by [`pem_blocks`].
@@ -374,6 +399,22 @@ mod tests {
             for der in [&b""[..], b"x"] {
                 assert_eq!(pem_decode(&pem_encode(label, der), label), Ok(der.to_vec()));
             }
+        }
+    }
+
+    #[test]
+    fn private_formats_have_only_guarded_decoding() {
+        for format in [
+            PrivateFormat::Pkcs8,
+            PrivateFormat::Encrypted,
+            PrivateFormat::Sec1,
+            PrivateFormat::Pkcs1,
+        ] {
+            let text = pem_encode(format.label(), b"key");
+            let block = only_private_key(&text).unwrap();
+            assert_eq!(block.format, format);
+            let bytes: SecretBytes = block.decode_secret().unwrap();
+            assert_eq!(&bytes[..], b"key");
         }
     }
 

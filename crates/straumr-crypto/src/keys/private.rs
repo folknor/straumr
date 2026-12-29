@@ -14,7 +14,7 @@
 
 use crate::algorithm_oid;
 use crate::der::{
-    PemLabel, Reader, only_private_key,
+    Reader, only_private_key,
     pkcs8::{
         PrivateKeyInfo,
         pbes2::{self, Pbes2Limits},
@@ -293,18 +293,17 @@ impl AnyPrivateKey {
         let der_error = crate::der::Error::from;
         let block = only_private_key(pem).map_err(der_error)?;
         let der = || block.decode_secret().map_err(der_error);
-        let (der, encrypted) = match block.known() {
-            Some(PemLabel::PrivateKey) => (der()?, false),
-            Some(PemLabel::EncryptedPrivateKey) => (der()?, true),
-            Some(PemLabel::EcPrivateKey) => {
+        let (der, encrypted) = match block.format {
+            crate::der::PrivateFormat::Pkcs8 => (der()?, false),
+            crate::der::PrivateFormat::Encrypted => (der()?, true),
+            crate::der::PrivateFormat::Sec1 => {
                 let key = EcdsaPrivateKey::from_sec1_der(&der()?).map_err(ec_error)?;
                 return Ok(Self::Ecdsa(key));
             }
-            Some(PemLabel::RsaPrivateKey) => {
+            crate::der::PrivateFormat::Pkcs1 => {
                 let key = RsaPrivateKey::from_pkcs1_der_with_policy(&der()?, &opts.rsa_policy)?;
                 return Ok(Self::Rsa(key));
             }
-            _ => return Err(der_error(block.unwanted()).into()),
         };
         if is_encrypted_pkcs8(&der)? != encrypted {
             return Err(PrivateKeyError::PemLabelMismatch);
@@ -351,6 +350,7 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, PrivateKeyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::der::PemLabel;
     use crate::der::pkcs8::pbes2::CipherChoice;
     use crate::ec::CurveId;
     use crate::hash::Sha256;

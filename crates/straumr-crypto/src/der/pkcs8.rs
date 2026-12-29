@@ -103,7 +103,7 @@ macro_rules! pkcs8_writers {
             /// [`to_pkcs8_der`](Self::to_pkcs8_der) in it.
             pub fn to_pkcs8_pem(&self) -> $crate::SecretPem {
                 $crate::der::pem_encode_secret(
-                    $crate::der::PemLabel::PrivateKey,
+                    $crate::der::PrivateFormat::Pkcs8.label(),
                     &self.to_pkcs8_der(),
                 )
             }

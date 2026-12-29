@@ -1,5 +1,5 @@
 //! JSON Web Signature support.
-use crate::der::{self, PemLabel};
+use crate::der;
 use crate::hash::{HashId, Sha256};
 use crate::keys::{AnyPublicKey, PublicKeyError};
 use crate::rng::{CryptoRng, OsRng, RngCore};
@@ -43,9 +43,9 @@ impl Ps256Signer {
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
         let read = |pem| -> Result<_, der::Error> {
             let block = der::only_private_key(pem)?;
-            let read = match block.known() {
-                Some(PemLabel::PrivateKey) => RsaPrivateKey::from_pkcs8_der_with_policy,
-                Some(PemLabel::RsaPrivateKey) => RsaPrivateKey::from_pkcs1_der_with_policy,
+            let read = match block.format {
+                crate::der::PrivateFormat::Pkcs8 => RsaPrivateKey::from_pkcs8_der_with_policy,
+                crate::der::PrivateFormat::Pkcs1 => RsaPrivateKey::from_pkcs1_der_with_policy,
                 _ => return Err(block.unwanted().into()),
             };
             Ok((read, block.decode_secret()?))
@@ -119,6 +119,7 @@ impl Ps256Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::der::PemLabel;
     use crate::hash::Sha384;
     use crate::keys::{PssParams, PssRestriction};
     use crate::test_util::{

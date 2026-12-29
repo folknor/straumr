@@ -302,18 +302,6 @@ In `der/pkcs8/pbes2.rs` the PBKDF2 parameter reader maps two OIDs to `KdfChoice`
 * In `der/pkcs8/pbes2.rs`, `parse_kdf` and `encode_pbkdf2_algid` each map the two HMAC OIDs, `derive_key` maps the variants to digest types, and `encrypt` extracts the same count from both variants. They agree. Put OID, inverse and digest dispatch on one closed PRF inventory. Preserve acceptance of absent or NULL parameters and emission of NULL.
 * `CipherChoice`, `CipherParams`, `encrypt`, `parse_cipher`, both `encode_aes256_*_algid` functions and `decrypt_with_limits` describe the same two suites. GCM's encoded and accepted tag length is independently 16 while the ciphertext split uses `AeadTag::LEN`. Optional PBKDF2 key length is compared with 32 separately from the derived key buffers. CBC's block width appears in padding, the ciphertext check, `ct/pkcs7.rs` and `cipher/cbc.rs`. These agree. Make generation and parsing produce the same parameterized suite, with encoding and opening on that value. Derive widths from the cipher types. Keep the omitted GCM ICV default of 12 distinct from the supported length. The CBC shape check before derivation and later primitive validation serve different purposes.
 
-## ALG-067 - Which PEM label means which private format is decided twice, and a rule misses one reader
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`jose.rs::Ps256Signer::from_pem` correctly uses `only_private_key` and `block.decode_secret()`. It independently selects the two RSA labels also handled in `AnyPrivateKey::from_pem`. The `private-key-readers-decode-secrets` lint covers keys/private and PKCS#8, leaving JOSE out. The wider label-based rule cannot see a change to `block.decode()` there. Move private selection behind a private-block type offering only guarded decode and let JOSE specify its accepted formats. Until then include JOSE in the path rule. Keep tests for mixed bundles, unwanted labels and the guarded output type. The exact-label raw PEM helper and the one-private-key selector intentionally count different sets of blocks.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`keys/private.rs::from_pem` and `jose.rs::Ps256Signer::from_pem` both translate PRIVATE KEY to PKCS#8 and RSA PRIVATE KEY to PKCS#1. They agree on the mapping. JOSE intentionally accepts fewer formats and goes straight to a typed RSA decoder. It consequently does not produce the generic reader's label/encryption mismatch diagnosis. The concrete readers in `rsa/codec.rs`, `ec/key.rs`, `ec/x25519.rs`, `mldsa/encoding.rs` and `pbes2::decrypt_pem` select an exact label via `pem_decode_secret`. In a bundle with one wanted block and a differently labelled private key they can select that block while both family readers report several. This follows directly from `der/pem/blocks.rs::{only_labelled,only_private_key,only}`.
-
-Give `PemLabel` one projection to known private formats, reused by readers and writers including `pkcs8_writers!`. Keep exact-label versus sole-family selection explicit. Preserve suffix recognition of unknown private labels and damaged boundaries at either end. Those are selection semantics, independent of the supported decoder list. Keep the scanner's precedence tests.
-
 ## ALG-068 - The size of a key file and of what is decoded from it has no budget
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
@@ -422,9 +410,3 @@ Separate a deterministic, reproducible state with `RngCore` from a non-clonable 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
 
 `SharedSecret<32>` identifies a width shared by X25519 and the ML-KEM variants. TLS `tls/crypto/kex/tls13.rs` takes `&[u8]` and `&SharedSecret<32>` in both `x_combined` and `p_combined`, with opposite concatenation orders. The DH result has already lost its group there. Tag the outputs by agreement mechanism and parameter set, preserve the tag through the hybrid combiner, and expose bytes at the actual concatenation or KDF boundary. Leave group-specific ordering in TLS. The current calls use the intended order.
-
-## ALG-082 - Output of secrets is a method on a wiping guard and not a place to write to
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-**Make secret output a destination property.** `der/writer.rs` adds inherent methods to a general wiping guard for visibility. A fixed-capacity secret writer can instead own sizing, checked append and finalization into `SecretBytes` or `SecretPem`. Reuse layout calculations with ordinary output. Preserve the immutable exported wrappers, allocation-size tests, compile-fail checks and freed-memory observations. `Zeroizing<Vec<_>>` allows growth and only wipes the final allocation. Keep the unwind guard for spare capacity and the portable-path range tests in base.
