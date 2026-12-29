@@ -32,11 +32,11 @@ use ::tokio::process::{ChildStdin, ChildStdout};
 pub use straumr_time::TokioClock;
 use straumr_time::{Alarm, Clock, Cutoff, Deadline, poll_again};
 
+use super::{Launch, Prepared, connect_expired};
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
 use crate::local::{TokioFile, open_tokio_upload};
-use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::{Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
@@ -476,15 +476,13 @@ impl Sftp {
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        let launch = config.command(options.connect_timeout)?.launch();
+        let config = config.clone();
+        let timeout = options.connect_timeout;
         Self::from_process(
-            launch.command,
-            None,
+            move || Ok(Launch::Ssh(config.command(timeout)?.launch())),
             options,
             timer,
             deadline,
-            launch.login,
-            launch.default_program,
         )
         .await
     }
@@ -495,15 +493,12 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        let launch = config.command(options.connect_timeout).launch();
+        let command = config.command(options.connect_timeout);
         Self::from_process(
-            launch.command,
-            None,
+            move || Ok(Launch::Ssh(command.launch())),
             options,
             timer,
             deadline,
-            launch.login,
-            launch.default_program,
         )
         .await
     }
@@ -515,7 +510,13 @@ impl Sftp {
     /// what it has started.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::from_process(command, None, options, timer, deadline, None, false).await
+        Self::from_process(
+            move || Ok(Launch::Custom(command, None)),
+            options,
+            timer,
+            deadline,
+        )
+        .await
     }
 
     /// As [`Sftp::from_command`], with the standard error of the process going to
@@ -535,37 +536,82 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options);
-        Self::from_process(command, Some(stderr), options, timer, deadline, None, false).await
+        Self::from_process(
+            move || Ok(Launch::Custom(command, Some(stderr))),
+            options,
+            timer,
+            deadline,
+        )
+        .await
     }
 
     async fn from_process(
-        mut command: Command,
-        stderr: Option<std::fs::File>,
+        launch: impl FnOnce() -> Result<Launch> + Send + 'static,
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        login: Option<Login>,
-        default_program: bool,
     ) -> Result<Self> {
-        let collects = stderr.is_none();
-        // Before the process, as in the blocking driver.
-        let reaper = crate::process::reaper()?;
-        crate::process::prepare_process(&mut command, stderr);
-        #[cfg(windows)]
-        let stderr = if collects {
-            // Tokio's Windows process stderr uses a blocking thread. Own
-            // the parent pipe directly so the reader can be cancelled.
-            let (reader, writer) =
-                crate::windows_pipe::ProcessStderr::pair().map_err(crate::process::pipes_error)?;
-            command.stderr(writer);
-            Some(stderr::Polled::new(reader))
-        } else {
-            None
-        };
+        static STARTS: ::tokio::sync::Semaphore = ::tokio::sync::Semaphore::const_new(32);
         let session = next_id();
-        // From here `child` owns the process: an error or a panic below kills it.
-        let (child, stdio) = child::Child::spawn(reaper, command, session)
-            .map_err(|source| crate::process::spawn_error(source, default_program))?;
+        let timeout = options.connect_timeout;
+        let clock = Arc::clone(timer.0.cutoff().clock());
+        let interested = Arc::new(());
+        let caller = Arc::downgrade(&interested);
+        let start = async move {
+            let permit = STARTS
+                .acquire()
+                .await
+                .map_err(|e| crate::process::pipes_error(io::Error::other(e)))?;
+            ::tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let Prepared {
+                    command,
+                    collects,
+                    default_program,
+                    login,
+                } = launch()?.prepare();
+                let reaper = crate::process::reaper()?;
+                #[cfg(windows)]
+                let mut command = command;
+                #[cfg(windows)]
+                let stderr = if collects {
+                    // Tokio's Windows process stderr uses a blocking thread. Own
+                    // the parent pipe directly so the reader can be cancelled.
+                    let (reader, writer) = crate::windows_pipe::ProcessStderr::pair()
+                        .map_err(crate::process::pipes_error)?;
+                    command.stderr(writer);
+                    Some(stderr::Polled::new(reader))
+                } else {
+                    None
+                };
+
+                if caller.strong_count() == 0 || deadline.passed(straumr_time::now(clock.as_ref()))
+                {
+                    return Err(connect_expired(session, timeout));
+                }
+                let (child, stdio) = child::Child::spawn(reaper, command, session)
+                    .map_err(|source| crate::process::spawn_error(source, default_program))?;
+                #[cfg(not(windows))]
+                let stderr = ();
+                Ok((child, stdio, collects, login, stderr))
+            })
+            .await
+            .map_err(|e| crate::process::pipes_error(io::Error::other(e)))?
+        };
+        let mut start = std::pin::pin!(start);
+        let mut timer = timer;
+        let (child, stdio, collects, login, stderr) = std::future::poll_fn(|cx| {
+            if let Poll::Ready(done) = start.as_mut().poll(cx) {
+                return Poll::Ready(done);
+            }
+            timer
+                .poll(cx, deadline)
+                .map(|()| Err(connect_expired(session, timeout)))
+        })
+        .await?;
+        timer.disarm();
+        #[cfg(not(windows))]
+        let () = stderr;
         #[cfg(test)]
         child::faults::started();
         let (Some(stdin), Some(stdout)) = (stdio.stdin, stdio.stdout) else {
@@ -740,6 +786,39 @@ mod tests {
     use ::tokio::io::AsyncWriteExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use straumr_test_support::HandClock;
+
+    #[::tokio::test]
+    async fn expired_preparation_does_not_attempt_to_spawn() {
+        let clock = HandClock::new();
+        let options = SessionOptions {
+            clock: Some(clock.handle()),
+            ..SessionOptions::default()
+        };
+        let (timer, deadline) = begin(&options);
+        let budget = options.connect_timeout.get();
+        let polling = std::thread::current().id();
+        let result = Sftp::from_process(
+            move || {
+                assert_ne!(polling, std::thread::current().id());
+                clock.advance(budget + Duration::from_secs(1));
+                Ok(Launch::Custom(Command::new(""), None))
+            },
+            options,
+            timer,
+            deadline,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::TimedOut {
+                    limit: Timeout::Connect,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
 
     /// Accept INIT in full, then take a second for each byte of REMOVE.
     struct SlowWriter {

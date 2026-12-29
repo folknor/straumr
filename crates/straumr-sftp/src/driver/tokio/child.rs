@@ -277,7 +277,6 @@ mod tests {
     fn a_process_that_cannot_be_registered_is_killed_and_reaped() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let handle = runtime.handle().clone();
-        drop(runtime);
         let _entered = handle.enter();
 
         let (reader, writer) = io::pipe().unwrap();
@@ -287,16 +286,23 @@ mod tests {
         let pid = Rc::new(Cell::new(None));
         let seen = Rc::clone(&pid);
         faults::when_started(move || {
+            drop(runtime);
             let mut line = String::new();
             BufReader::new(reader).read_line(&mut line).unwrap();
             seen.set(Pid::from_raw(line.trim().parse().unwrap()));
         });
-        let connecting = pin!(Sftp::from_command_with_stderr(
+        let mut connecting = pin!(Sftp::from_command_with_stderr(
             command,
             File::from(OwnedFd::from(writer)),
             SessionOptions::default(),
         ));
-        let result = connecting.poll(&mut Context::from_waker(Waker::noop()));
+        let mut result = Poll::Pending;
+        straumr_test_support::eventually("spawn before registration", || {
+            result = connecting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            result.is_ready()
+        });
         assert!(
             matches!(result, Poll::Ready(Err(Error::Pipes { .. }))),
             "{result:?}"

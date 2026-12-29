@@ -319,7 +319,9 @@ impl SshCommand {
             .envs(self.template.environment)
             .env("SSH_ASKPASS_REQUIRE", "force");
         self.template.askpass.render(&mut command);
-        crate::process::pipe_stdio(&mut command);
+        if log_verbose.is_none() {
+            crate::process::pipe_stdio(&mut command);
+        }
         command
     }
 
@@ -335,7 +337,7 @@ impl SshCommand {
             .as_os_str()
             .as_encoded_bytes()
             .contains(&b'%');
-        let login = Some(Login::new(new_keys, marking, self.template.reads_config));
+        let login = Login::new(new_keys, marking, self.template.reads_config);
         let marks = if marking {
             log_verbose(new_keys)
         } else {
@@ -353,7 +355,7 @@ pub(crate) struct SshLaunch {
     pub(crate) command: Command,
     pub(crate) default_program: bool,
     /// Even without marks the reader can collect option hints.
-    pub(crate) login: Option<Login>,
+    pub(crate) login: Login,
 }
 
 impl SshConfig {

@@ -169,28 +169,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 # Starting ssh
 
-## SFT-046 - The program can start after its time is over, and blocks the executor
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The program can start after its budget is spent.** Both drivers' `begin` start the clock before `config.command`. Filesystem checks, environment capture, reaper acquisition and, for blocking, worker startup intervene before spawn. Neither `from_process` checks the deadline at that point. An already late launch can still run a command and only discover expiry in the handshake. Tokio also does all the synchronous filesystem and spawn work in the polling thread. A slow mount or launcher can hold up unrelated timers there. The warning on `SessionOptions::connect_timeout` covers uninterruptible spawn, but a late start can be avoided. Give a single launch owner the cutoff, check before starting, and move blocking preparation and launch off the executor with bounded admission and an owned child guard even if the future disappears. Test with a preparation hook advancing HandClock and a counting launcher, plus cancellation during launch.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-The Tokio connection path does synchronous path metadata, file opening, environment capture and process spawn in a poll. The deadline is measured before that work but cannot interrupt it. Validated reconnect avoids repeated preparation. For the general async entry point, isolate potentially blocking preparation and spawn in an owned job with the child guard already in place before handing the result back. Account for cancellation before spawn and after spawn, keep the original deadline and runtime handle, and avoid a detached child if the receiver disappears.
-
-## SFT-057 - A start is many loose values, and both drivers put it together
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The drivers independently assemble the same launch.** Both repeat the four constructors, deadline calculation, stderr selection, missing-pipe errors, session assignment, collector setup, failure merging and retirement. `SshCommand::render` pipes stdio, then `prepare_process` pipes it again. Tokio creates a separate Windows pipe. Use one launch value containing the command, provenance, stderr destination, clock and cutoff, returning a guarded child and typed handles. Keep platform-specific registration in the adapters. Test the same fault table before and after spawn against both drivers, including external file release and absence of duplicate stop events.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`SshLaunch` always carries Some login when produced. Both drivers dismantle it, then pass a command, optional file, optional login and default-program bool to `from_process`. Custom commands manufacture None and false. Use `Launch::Ssh { program_origin, command, marking_plan }` and `Launch::Custom { command, stderr }`, with capture or redirect explicit. Bind the plan to the child's actual ID at spawn. Both production drivers have a PID and call `started(Some(...))`. A public NoPid state currently doubles as the internal interval before startup. Separate the unbound plan from a running reader. If a backend can genuinely lack a PID, model that at binding.
-
-Keep startup's time origin and launch selection together in a common connection plan. Both `begin` functions choose an override or backend default and compute the connect deadline. Both sets of public constructors choose validation, managed login, raw capture or redirection and pass the options separately. Let the backend supply its default clock and registration strategy. Preserve the synchronous admission of `close_file` before its Tokio future is polled. A macro that makes every method uniformly async would change cancellation behavior.
-
 ## SFT-059 - Checked and unchecked settings have the same types
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

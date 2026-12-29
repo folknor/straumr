@@ -33,13 +33,13 @@ use straumr_base::{RankedGuard, Signal};
 use straumr_diagnostics::process::Reaper;
 use straumr_time::{Clock, Deadline, Sleeper, SystemClock, Watched};
 
+use super::{Launch, Prepared, connect_expired};
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Res, Result, StopFailure};
 use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::locks::{KnownLock, PipesLock};
-use crate::login::Login;
 use crate::process::ProcessFailure;
 use crate::session::{Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
@@ -957,31 +957,15 @@ impl Sftp {
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let launch = config.command(options.connect_timeout)?.launch();
-        Self::from_process(
-            launch.command,
-            None,
-            options,
-            clock,
-            deadline,
-            launch.login,
-            launch.default_program,
-        )
+        let launch = Launch::Ssh(config.command(options.connect_timeout)?.launch());
+        Self::from_process(launch, options, clock, deadline)
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let launch = config.command(options.connect_timeout).launch();
-        Self::from_process(
-            launch.command,
-            None,
-            options,
-            clock,
-            deadline,
-            launch.login,
-            launch.default_program,
-        )
+        let launch = Launch::Ssh(config.command(options.connect_timeout).launch());
+        Self::from_process(launch, options, clock, deadline)
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -992,7 +976,7 @@ impl Sftp {
     /// keep a thread of this session for as long as it runs.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        Self::from_process(command, None, options, clock, deadline, None, false)
+        Self::from_process(Launch::Custom(command, None), options, clock, deadline)
     }
 
     /// As [`Sftp::from_command`], with the standard error of the process going to
@@ -1012,19 +996,26 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        Self::from_process(command, Some(stderr), options, clock, deadline, None, false)
+        Self::from_process(
+            Launch::Custom(command, Some(stderr)),
+            options,
+            clock,
+            deadline,
+        )
     }
 
     fn from_process(
-        mut command: Command,
-        stderr: Option<File>,
+        launch: Launch,
         options: SessionOptions,
         clock: Arc<dyn Clock>,
         deadline: Deadline,
-        login: Option<Login>,
-        default_program: bool,
     ) -> Result<Self> {
-        let collects = stderr.is_none();
+        let Prepared {
+            mut command,
+            collects,
+            default_program,
+            login,
+        } = launch.prepare();
         let session = next_id();
         let tail = Arc::new(KnownLock::new(ProcessFailure::new(
             session, collects, login,
@@ -1033,7 +1024,9 @@ impl Sftp {
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
-        crate::process::prepare_process(&mut command, stderr);
+        if deadline.passed(pipes.now()) {
+            return Err(connect_expired(session, options.connect_timeout));
+        }
         let child = command
             .spawn()
             .map_err(|source| crate::process::spawn_error(source, default_program))?;

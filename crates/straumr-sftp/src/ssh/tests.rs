@@ -584,7 +584,7 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
             .unwrap()
             .launch();
         assert_eq!(
-            launch.login.unwrap().marks != crate::LoginMarks::Disabled,
+            launch.login.marks != crate::LoginMarks::Disabled,
             marked.is_some()
         );
         let first = launch
