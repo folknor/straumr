@@ -281,3 +281,49 @@ fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
     let error = sftp.upload(common::remote("/a"), Slow(0)).unwrap_err();
     assert!(matches!(error, Error::Closed(_)), "{error}");
 }
+
+#[test]
+fn missing_file_evidence_survives_optional_checks() {
+    use straumr_sftp::FileEvidence;
+    for code in [0, 4, 8] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT if code == 0 => fields().u32(r.id).u32(0).message(kind::ATTRS),
+                FSTAT => status(r.id, code),
+                READ => status(r.id, 1),
+                CLOSE => status(r.id, 0),
+                kind => panic!("request {kind}"),
+            })
+        });
+        let path = remote("/a");
+        for step in 0..3 {
+            match step {
+                0 => {
+                    sftp.download(&path, io::sink()).unwrap();
+                }
+                1 => {
+                    sftp.upload(&path, io::empty()).unwrap();
+                }
+                _ => {
+                    let mut checkpoint = UploadCheckpoint::resume(path.clone(), 1, false);
+                    let result = sftp.upload_with(
+                        &path,
+                        io::empty(),
+                        &UploadOptions::default(),
+                        &mut checkpoint,
+                    );
+                    assert!(matches!(result, Err(Error::Unsupported(_))));
+                }
+            }
+            match sftp.file_evidence().unwrap() {
+                FileEvidence::Reported { size: None, .. } => assert_eq!(code, 0),
+                FileEvidence::Failed(s) => assert_eq!((code, s.code), (4, StatusCode::Failure)),
+                FileEvidence::Unsupported(s) => {
+                    assert_eq!((code, s.code), (8, StatusCode::OpUnsupported))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}

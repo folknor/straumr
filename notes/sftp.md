@@ -117,7 +117,7 @@ Representation and proposed invariant: Distinguish user and group IDs, epoch sec
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
 
-**Failures still hidden in text or discarded.** `local::open_at` uses InvalidInput for nonregular files and InvalidData for a shorter local prefix. `Error::LocalFile` preserves the I/O error but cannot identify those conditions unambiguously or give the two lengths. On download even the opening step is labelled WriteSink or FlushSink. Return a typed local file fault for kind, short prefix, seek, truncate and ordinary I/O with its source. Include offered and claimed counts for invalid adapter results. `RemoteName::from_server` discards PathFault when constructing UnsafeName. `Session::accept` flattens both extension decoders' Truncated and TrailingBytes errors into UnfitReply, also used for wrong kinds, cardinality and DATA lengths. Keep an operation plus a typed mismatch reason. `Client::handshake` collapses an absent LIMITS advertisement, a refused query and a successful all-zero reply into the same effective defaults. Expose negotiation evidence independently of the fallback plan.
+**Failures still hidden in text or discarded.** `local::open_at` uses InvalidInput for nonregular files and InvalidData for a shorter local prefix. `Error::LocalFile` preserves the I/O error but cannot identify those conditions unambiguously or give the two lengths. On download even the opening step is labelled WriteSink or FlushSink. Return a typed local file fault for kind, short prefix, seek, truncate and ordinary I/O with its source. Include offered and claimed counts for invalid adapter results. `RemoteName::from_server` discards PathFault when constructing UnsafeName. `Session::accept` flattens both extension decoders' Truncated and TrailingBytes errors into UnfitReply, also used for wrong kinds, cardinality and DATA lengths. Keep an operation plus a typed mismatch reason.
 
 ## SFT-014 - Wire format, session and records import each other
 
@@ -128,12 +128,6 @@ Representation and proposed invariant: Distinguish user and group IDs, epoch sec
 A single slot table keyed by RequestId can express Awaiting with disposition or Completed with evidence. Today `free_id`, ordinary admission and cleanup know about both maps, while `outstanding` intentionally counts only pending. Preserve both counts and the extra close reserve. Dropping a handle answer must still cause exactly one close whether abandonment happened before or after acceptance. Keep checked replies retrievable after terminal input failure.
 
 # Transfers
-
-## SFT-015 - Missing file attributes, unsupported ones and a failure are one answer
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Optional FSTAT conflates failure with absent information.** `Client::fstat_if_possible` maps Failure and OpUnsupported to empty attributes. Fresh downloads silently change to EOF reads, final upload size checks disappear, and resumed uploads report Unsupported even for a generic failure with explanatory text. In contrast `download::compare` returns the status directly when it requires prior evidence. `tests/suite/hostile/uploads.rs::resume_requires_a_size_from_the_open_file` explicitly expects both codes to yield Unsupported. Keep the compatibility choice visible in a typed outcome distinguishing omitted fields, unsupported and failed, with the original status available. Have each required or optional check consume that outcome. Test fresh, resumed and final checks against the same matrix, including a successful ATTRS with no size. Document when a successful transfer had no size check.
 
 ## SFT-017 - What a refusal names depends on the way through the client
 

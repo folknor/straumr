@@ -25,6 +25,14 @@ macro_rules! shared_methods {
             self.client.limit_negotiation()
         }
 
+        /// The last optional FSTAT of this call, cleared when the next operation begins.
+        /// A fresh download without size reads to EOF. A resumed upload needs size,
+        /// while a final upload check without size permits success without verifying
+        /// the length. Both Failure and OpUnsupported count as missing information.
+        pub fn file_evidence(&self) -> Option<&$crate::FileEvidence> {
+            self.client.file_evidence()
+        }
+
         /// The server's limits, if it states any.
         pub fn limits(&self) -> $crate::Limits {
             self.client.limits()

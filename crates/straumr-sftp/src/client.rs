@@ -81,7 +81,24 @@ struct Progress {
     written: u64,
 }
 
+/// Evidence from the most recent optional FSTAT in a transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileEvidence {
+    /// The server supplied attributes, possibly omitting either field.
+    Reported {
+        /// File size in bytes.
+        size: Option<u64>,
+        /// Last modification time in whole Unix seconds.
+        mtime: Option<u32>,
+    },
+    /// The server explicitly declined FSTAT.
+    Unsupported(Status),
+    /// The server returned a generic failure for FSTAT.
+    Failed(Status),
+}
+
 pub(crate) struct Client<T: Transport> {
+    evidence: Option<FileEvidence>,
     session: Session,
     pub(crate) transport: T,
     options: SessionOptions,
@@ -154,6 +171,7 @@ impl<T: Transport> Client<T> {
             session: Session::numbered(transport.session()),
             transport,
             limits: crate::LimitNegotiation::Absent,
+            evidence: None,
             dropped_files: Arc::default(),
             transient: Vec::new(),
             changes: Changes::default(),
@@ -281,7 +299,12 @@ impl<T: Transport> Client<T> {
     // The edge to the caller.
 
     /// A public call begins.
+    pub(crate) fn file_evidence(&self) -> Option<&FileEvidence> {
+        self.evidence.as_ref()
+    }
+
     pub(crate) fn begin(&mut self) {
+        self.evidence = None;
         // First, so that they are closed before what this call asks for.
         self.adopt_dropped_files();
         self.changes.begin();
@@ -1137,14 +1160,20 @@ impl<T: Transport> Client<T> {
 
     /// Attributes of an open file, or none if the server cannot tell.
     async fn fstat_if_possible(&mut self, handle: &Handle, path: &RemotePath) -> Res<Attrs> {
-        match self.call(calls::fstat(handle)).await? {
-            (_, Ok(attrs)) => Ok(attrs),
-            // Servers without this request answer with either code.
-            (_, Err(s)) if s.code == StatusCode::Failure || s.code.means_unsupported() => {
-                Ok(Attrs::default())
+        let evidence = match self.call(calls::fstat(handle)).await? {
+            (_, Ok(attrs)) => {
+                self.evidence = Some(FileEvidence::Reported {
+                    size: attrs.size,
+                    mtime: attrs.mtime(),
+                });
+                return Ok(attrs);
             }
-            (op, Err(status)) => Err(refused(op, &status, path)),
-        }
+            (_, Err(s)) if s.code == StatusCode::Failure => FileEvidence::Failed(s),
+            (_, Err(s)) if s.code.means_unsupported() => FileEvidence::Unsupported(s),
+            (op, Err(status)) => return Err(refused(op, &status, path)),
+        };
+        self.evidence = Some(evidence);
+        Ok(Attrs::default())
     }
 
     /// Write `data`, moving `offset` along in the same poll as the sink

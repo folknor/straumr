@@ -25,6 +25,7 @@ mod types;
 mod windows_pipe;
 
 pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome};
+pub use client::FileEvidence;
 pub use driver::blocking::Sftp;
 pub use error::{
     Capability, Change, Error, Failure, InternalFault, InvalidConfig, IoCause, Limit, LocalOp, Op,
