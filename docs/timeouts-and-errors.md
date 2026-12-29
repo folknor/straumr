@@ -289,7 +289,7 @@ single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may h
 16 MiB, 16 MiB of fields and 65,536 of them.
 
 `Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`,
-`with_entropy`, `with_connector` and `with_tls`.
+`with_entropy` and `with_connector`.
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
 `accept_until`, `connect_until` and `connect_over` take a `Deadline` on the clock of
@@ -773,7 +773,7 @@ How each crate separates its own time limits from a broken connection:
   socket whose timeout ended the stream is `Error::Io` with
   `ConnectionAborted` (`is_timeout() == false`). Keepalive, close, message and write
   expiries are terminal `Error::Protocol(WsError::IdleTimeout | CloseTimeout |
-  MessageTimeout | WriteTimeout)`. Dial timeouts are `DialError::Timeout { stage, source }`.
+  MessageTimeout | WriteTimeout)`. Dial timeouts are `DialError::ConnectorTimeout` or `DialError::UpgradeTimeout`.
 - **`straumr-server`:** `FailureCause::Timeout` marks a timeout;
   `FailureCause::Transport` and `FailureCause::Cancelled(Cancelled::PeerDisconnected(_))`
   mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
