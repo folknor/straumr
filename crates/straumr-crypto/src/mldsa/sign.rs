@@ -47,7 +47,7 @@ impl PrivateKey {
         let set = key.public.set;
         let p = set.params();
         let mut seed = Zeroizing::new([0; 64]);
-        shake(&[&key.expanded[32..64], rnd, mu], &mut seed[..]);
+        shake(&[&key.expanded[p.expanded().key], rnd, mu], &mut seed[..]);
 
         // Allocate once. Each attempt overwrites the entire candidate.
         let mut z = vector(p.l, Poly::zero);
@@ -92,7 +92,7 @@ impl PrivateKey {
                 // |cs1| <= tau*eta. Centered addition cannot wrap mod q.
                 for j in 0..N {
                     v.0[j] += tmp.0[j];
-                    bad |= u64::from(v.0[j].abs() >= p.gamma1() - p.beta());
+                    bad |= u64::from(v.0[j].abs() >= p.response_limit());
                 }
             }
             let mut weight = 0i32;
@@ -131,50 +131,16 @@ impl PrivateKey {
             declassify_mut(&mut z[..]);
             declassify_mut(&mut hints[..]);
             let mut sig = vec![0; set.signature_len()];
-            let (prefix, rest) = sig.split_at_mut(p.commitment);
-            prefix.copy_from_slice(digest);
-            let (encoded, h) = rest.split_at_mut(p.l * p.z_bytes());
+            let fields = p.signature();
+            sig[fields.commitment].copy_from_slice(digest);
+            let encoded = &mut sig[fields.response];
             for (v, out) in z.iter().zip(encoded.chunks_exact_mut(p.z_bytes())) {
                 v.pack_z(out, p);
             }
-            let mut count = 0;
-            for (i, v) in hints.iter().enumerate() {
-                for (j, &hint) in v.0.iter().enumerate() {
-                    if hint != 0 {
-                        h[count] = u8::try_from(j).expect("256 coefficients per polynomial");
-                        count += 1;
-                    }
-                }
-                h[p.omega + i] = u8::try_from(count).expect("at most 80 accepted hints");
-            }
+            packed::pack_hints(p, &mut sig, &hints);
             Ok(Some(sig))
         })
     }
-}
-
-// FIPS 204 HintBitUnpack. Counts are cumulative. Only positions within
-// the same polynomial have to increase. Unused slots must all be zero.
-fn hints(p: Params, input: &[u8]) -> Result<Vec<Poly>, Error> {
-    let (positions, ends) = input.split_at(p.omega);
-    let mut out = Vec::with_capacity(p.k);
-    let mut start = 0;
-    for &end in ends {
-        let end = usize::from(end);
-        let row = positions.get(start..end).ok_or(Error::MalformedSignature)?;
-        if row.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(Error::MalformedSignature);
-        }
-        let mut v = Poly::zero();
-        for &j in row {
-            v.0[usize::from(j)] = 1;
-        }
-        out.push(v);
-        start = end;
-    }
-    if positions[start..].iter().any(|&v| v != 0) {
-        return Err(Error::MalformedSignature);
-    }
-    Ok(out)
 }
 
 impl PublicKey {
@@ -189,14 +155,15 @@ impl PublicKey {
             return Err(Error::MalformedSignature);
         }
         let p = self.set.params();
-        let (digest, rest) = sig.split_at(p.commitment);
-        let (encoded, h) = rest.split_at(p.l * p.z_bytes());
-        let hints = hints(p, h)?;
+        let fields = p.signature();
+        let digest = &sig[fields.commitment];
+        let encoded = &sig[fields.response];
+        let hints = packed::unpack_hints(p, sig)?;
         let mut z = Vec::with_capacity(p.l);
         let mut tmp = Poly::zero();
         for bytes in encoded.chunks_exact(p.z_bytes()) {
             tmp.unpack_z(bytes, p);
-            if tmp.0.iter().any(|x| x.abs() >= p.gamma1() - p.beta()) {
+            if tmp.0.iter().any(|x| x.abs() >= p.response_limit()) {
                 return Err(Error::Verification);
             }
             let mut v = Ntt::zero();
@@ -208,7 +175,9 @@ impl PublicKey {
         }
         let mut c = Ntt::zero();
         c.transform(&tmp);
-        let (rho, t1) = self.bytes.split_at(32);
+        let public = p.public();
+        let rho = &self.bytes[public.rho];
+        let t1 = &self.bytes[public.t1];
         let mut h = Shake256::new();
         h.update(mu);
         let mut entry = Ntt::zero();

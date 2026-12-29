@@ -1,76 +1,9 @@
-//! FIPS 204 bit strings and the RFC 9881 containers.
+//! RFC 9881 containers.
 #![forbid(clippy::cast_possible_truncation)]
 
 use super::*;
 use crate::der::{self, AlgorithmIdentifier, Oid, Reader, pkcs8::PrivateKeyInfo, tag};
 use crate::keys::SubjectPublicKeyInfo;
-
-impl Poly {
-    pub(super) fn pack_t1(&self, out: &mut [u8]) {
-        self.pack(out, T1_BITS, None);
-    }
-
-    pub(super) fn unpack_negated_t1(&mut self, input: &[u8]) {
-        self.unpack(input, T1_BITS, 0);
-    }
-
-    pub(super) fn pack_t0(&self, out: &mut [u8]) {
-        self.pack(out, ROUND_BITS, Some(LOW_OFFSET));
-    }
-
-    pub(super) fn pack_noise(&self, out: &mut [u8], eta: Eta) {
-        self.pack(out, eta.bits(), Some(eta.value()));
-    }
-
-    pub(super) fn unpack_noise(&mut self, input: &[u8], eta: Eta) {
-        self.unpack(input, eta.bits(), eta.value());
-    }
-
-    pub(super) fn pack_z(&self, out: &mut [u8], p: Params) {
-        self.pack(out, p.z_bits, Some(p.gamma1()));
-    }
-
-    pub(super) fn unpack_z(&mut self, input: &[u8], p: Params) {
-        self.unpack(input, p.z_bits, p.gamma1());
-    }
-
-    pub(super) fn pack_w1(&self, out: &mut [u8], p: Params) {
-        self.pack(out, p.gamma2.bits(), None);
-    }
-
-    // Every encoded polynomial has 256 fields and no partial final byte.
-    // At most seven residual bits plus a 20-bit field fit in one word.
-    fn pack(&self, out: &mut [u8], width: usize, offset: Option<i32>) {
-        assert_eq!(out.len(), N * width / 8);
-        let (mut acc, mut bits, mut index) = (0u32, 0, 0);
-        for &x in &self.0 {
-            let value = offset.map_or(x, |b| b - x);
-            acc |= value.cast_unsigned() << bits;
-            bits += width;
-            while bits >= 8 {
-                out[index] = acc.to_le_bytes()[0];
-                index += 1;
-                acc >>= 8;
-                bits -= 8;
-            }
-        }
-    }
-
-    fn unpack(&mut self, input: &[u8], width: usize, offset: i32) {
-        assert_eq!(input.len(), N * width / 8);
-        let (mut acc, mut bits, mut index) = (0i32, 0, 0);
-        for x in &mut self.0 {
-            while bits < width {
-                acc |= i32::from(input[index]) << bits;
-                index += 1;
-                bits += 8;
-            }
-            *x = offset - (acc & ((1 << width) - 1));
-            acc >>= width;
-            bits -= width;
-        }
-    }
-}
 
 impl ParameterSet {
     /// The set that this identifier names, if it is one of them.

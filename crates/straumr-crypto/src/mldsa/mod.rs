@@ -12,6 +12,7 @@
 mod encoding;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
+mod packed;
 mod poly;
 mod sample;
 mod sign;
@@ -124,17 +125,15 @@ parameter_sets! {
 impl ParameterSet {
     /// Raw public key size in bytes.
     pub const fn public_key_len(self) -> usize {
-        32 + self.params().k * T1_BYTES
+        self.params().public().t1.end
     }
     /// Expanded private key size in bytes.
     pub const fn expanded_key_len(self) -> usize {
-        let p = self.params();
-        128 + (p.l + p.k) * p.noise_bytes() + p.k * T0_BYTES
+        self.params().expanded().low.end
     }
     /// Exact signature size in bytes.
     pub const fn signature_len(self) -> usize {
-        let p = self.params();
-        p.commitment + p.l * p.z_bytes() + p.omega + p.k
+        self.params().signature().ends.end
     }
 }
 
@@ -174,6 +173,9 @@ impl Params {
     }
     fn gamma1(self) -> i32 {
         1 << (self.z_bits - 1)
+    }
+    fn response_limit(self) -> i32 {
+        self.gamma1() - self.beta()
     }
     fn beta(self) -> i32 {
         self.eta.value() * i32::from(self.tau)
@@ -352,10 +354,11 @@ impl PrivateKey {
         }
         let p = set.params();
         let mut noise = vector(p.k + p.l, Poly::zero);
+        let fields = p.expanded();
         let mut invalid = 0;
         for (v, b) in noise
             .iter_mut()
-            .zip(bytes[128..].chunks_exact(p.noise_bytes()))
+            .zip(bytes[fields.noise].chunks_exact(p.noise_bytes()))
         {
             v.unpack_noise(b, p.eta);
             for &x in &v.0 {
@@ -365,7 +368,7 @@ impl PrivateKey {
         if invalid != 0 {
             return Err(Error::InvalidKey);
         }
-        let key = Self::prepare(set, None, &bytes[..32], &bytes[32..64], &noise);
+        let key = Self::prepare(set, None, &bytes[fields.rho], &bytes[fields.key], &noise);
         key.check_expanded(bytes)?;
         Ok(key)
     }
@@ -387,10 +390,10 @@ impl PrivateKey {
     ) -> Self {
         let p = set.params();
         let mut expanded = Zeroizing::new(vec![0; set.expanded_key_len()]);
-        expanded[..32].copy_from_slice(rho);
-        expanded[32..64].copy_from_slice(key);
-        let (packed_noise, packed_low) =
-            expanded[128..].split_at_mut(noise.len() * p.noise_bytes());
+        let fields = p.expanded();
+        expanded[fields.rho].copy_from_slice(rho);
+        expanded[fields.key].copy_from_slice(key);
+        let packed_noise = &mut expanded[fields.noise];
         for (v, out) in noise
             .iter()
             .zip(packed_noise.chunks_exact_mut(p.noise_bytes()))
@@ -398,7 +401,10 @@ impl PrivateKey {
             v.pack_noise(out, p.eta);
         }
         let mut pk = vec![0; set.public_key_len()];
-        pk[..32].copy_from_slice(rho);
+        let public_fields = p.public();
+        pk[public_fields.rho].copy_from_slice(rho);
+        let packed_high = &mut pk[public_fields.t1];
+        let packed_low = &mut expanded[fields.low];
         let mut matrix = Vec::with_capacity(p.k * p.l);
         matrix.resize_with(p.k * p.l, Ntt::zero);
         let mut s1 = vector(p.l, Ntt::zero);
@@ -420,12 +426,12 @@ impl PrivateKey {
                 let t = canonical(low.0[j] + noise[p.l + i].0[j]);
                 (high.0[j], low.0[j]) = power2round(t);
             }
-            high.pack_t1(&mut pk[32 + i * T1_BYTES..][..T1_BYTES]);
+            high.pack_t1(&mut packed_high[i * T1_BYTES..][..T1_BYTES]);
             low.pack_t0(&mut packed_low[i * T0_BYTES..][..T0_BYTES]);
             t0[i].transform(&low);
         }
         let public = PublicKey::from_bytes(set, &pk).expect("exact public key size");
-        expanded[64..128].copy_from_slice(&public.tr);
+        expanded[fields.tr].copy_from_slice(&public.tr);
         Self(Arc::new(Prepared {
             public,
             seed,

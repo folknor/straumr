@@ -324,22 +324,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # ML-KEM and ML-DSA
 
-## ALG-050 - The layout of the expanded ML-DSA key is spelled wherever it is used
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**ML-DSA expanded key layout.** `expanded_key_len`, `from_expanded_bytes` and `prepare` in `mldsa/mod.rs` independently spell a 128-byte prefix and its subdivisions. `mldsa/sign.rs::sign_mu` knows the signing key is at `32..64`. Give the expanded encoding one layout with named field accessors for borrowing and filling it. Derive length from the layout, keep storage private and require signing to use the accessor. A text rule can prohibit slicing expanded storage elsewhere. The seed expansion buffer also has 128 bytes but its fields differ. Keep those layouts separate. Check both directions against the existing external vectors.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mod.rs::{public_key_len,expanded_key_len}`, `PrivateKey::{from_expanded_bytes,prepare}`, `sign.rs::sign_mu` and `verify_mu` distribute the public prefix, secret K range, transcript hash and packed vector boundaries. The signing path reaches back into `key.expanded[32..64]`. Make prepared keys expose a borrowed named field from a validated layout. Keep the whole-key comparison in `check_expanded` as an independent confirmation of recomputation.
-
-## ALG-051 - The layout of an ML-DSA signature is written in four places
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mod.rs::signature_len`, `sign_mu`, `verify_mu` and `hints` divide commitment, response, hint positions and cumulative ends. The writer indexes ends from omega while the reader splits at omega. Give a signature layout both views and put hint packing beside hint parsing. The response limit is separately written as `gamma1() - beta()` in signing and verification. Derive the bound once, keeping secret aggregation and public early return separate.
-
 ## ALG-053 - The layout of an ML-KEM key is split by hand in several places
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
