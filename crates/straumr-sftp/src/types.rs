@@ -555,6 +555,8 @@ pub struct InterruptedUpload {
     pub publication: Publication,
     /// The state of `temporary`.
     pub leftover: Leftover,
+    /// Result of removing the temporary name, if attempted and settled.
+    pub cleanup: Option<crate::Outcome>,
 }
 
 impl InterruptedUpload {

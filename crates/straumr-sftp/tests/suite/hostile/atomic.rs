@@ -58,6 +58,13 @@ fn a_temporary_file_that_stays_is_reported() {
         .upload_atomic(common::remote("/a"), &b"x"[..], &options)
         .unwrap_err();
     assert!(error.is_permission_denied(), "{error}");
+    assert!(matches!(
+        sftp.interrupted_upload().unwrap().cleanup,
+        Some(straumr_sftp::Outcome::Refused {
+            code: StatusCode::PermissionDenied,
+            ..
+        })
+    ));
     assert_eq!(
         sftp.interrupted_upload().unwrap().leftover,
         Leftover::Present

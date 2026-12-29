@@ -335,14 +335,19 @@ pub(crate) struct DroppedFile {
 /// Where the files of a session go when they are dropped, on any thread.
 pub(crate) type DroppedFiles = crate::locks::DroppedLock<Vec<DroppedFile>>;
 
-/// Who asked for a change, and so whether anybody is told of it.
-#[derive(Debug, Clone, Copy)]
-enum Asker {
-    /// A call. If it is dropped and the change is `listed`, its end is told.
-    Call { listed: bool },
+/// One purpose per outstanding request. Atomic steps are accounted for
+/// by the upload record, never by a second public receipt.
+#[derive(Debug)]
+pub(crate) enum Purpose {
+    Report,
+    Internal,
+    Atomic(Step),
+    Creation(CreationCell),
     /// The drop of a file. If it was open for writing its close is told of,
     /// until the server has accepted it.
-    DroppedFile { writes: bool },
+    DroppedFile {
+        writes: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -357,13 +362,19 @@ pub(crate) enum State {
 pub(crate) struct Entry {
     id: u64,
     pub(crate) change: Mutation,
-    asker: Asker,
-    pub(crate) step: Option<Step>,
-    pub(crate) cell: Option<CreationCell>,
+    purpose: Purpose,
     pub(crate) state: State,
 }
 
 impl Entry {
+    pub(crate) fn step(&self) -> Option<Step> {
+        if let Purpose::Atomic(step) = self.purpose {
+            Some(step)
+        } else {
+            None
+        }
+    }
+
     /// Record the end of the request, and hand it on to the checkpoint. A
     /// write counts its bytes.
     pub(crate) fn conclude(&mut self, fate: Fate) {
@@ -384,7 +395,7 @@ impl Entry {
                 Fate::Refused(..) | Fate::Unknown => {}
             }
         }
-        if let Some(cell) = self.cell.take()
+        if let Purpose::Creation(cell) = &self.purpose
             && matches!(fate, Fate::Done)
         {
             cell.get_or_init(|| ());
@@ -394,23 +405,27 @@ impl Entry {
 
     /// Whether `take_dropped_changes` tells of it, once its call is gone.
     pub(crate) fn is_listed(&self) -> bool {
-        match self.asker {
-            Asker::Call { listed } => listed,
-            Asker::DroppedFile { writes } => {
+        match self.purpose {
+            Purpose::Internal | Purpose::Atomic(_) => false,
+            Purpose::Report | Purpose::Creation(_) => true,
+            Purpose::DroppedFile { writes } => {
                 writes && !matches!(self.state, State::Final(Fate::Done))
             }
         }
     }
 
     fn is_of_dropped_file(&self) -> bool {
-        matches!(self.asker, Asker::DroppedFile { .. })
+        matches!(self.purpose, Purpose::DroppedFile { .. })
     }
 
     /// The next part of a write is asked for.
     fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
+        assert!(matches!(self.state, State::Final(Fate::Done)));
         if let Mutation::Write { progress, .. } = &mut self.change {
             assert!(progress.confirmed <= upto && upto <= progress.length);
             progress.submitted = upto;
+        } else {
+            unreachable!("only a write can continue")
         }
         self.state = State::Waiting(ticket);
     }
@@ -529,21 +544,12 @@ impl Changes {
         self.next - 1
     }
 
-    pub(crate) fn push(
-        &mut self,
-        change: Mutation,
-        listed: bool,
-        step: Option<Step>,
-        cell: Option<CreationCell>,
-        state: State,
-    ) -> u64 {
+    pub(crate) fn push(&mut self, change: Mutation, purpose: Purpose, state: State) -> u64 {
         let id = self.number();
         self.entries.push_back(Entry {
             id,
             change,
-            asker: Asker::Call { listed },
-            step,
-            cell,
+            purpose,
             state,
         });
         id
@@ -568,9 +574,7 @@ impl Changes {
         self.entries.push_back(Entry {
             id,
             change: Mutation::CloseFile { path },
-            asker: Asker::DroppedFile { writes },
-            step: None,
-            cell: None,
+            purpose: Purpose::DroppedFile { writes },
             state,
         });
     }
@@ -652,7 +656,7 @@ impl Changes {
     /// Returns how many.
     pub(crate) fn send_queued(
         &mut self,
-        end: u64,
+        end: Option<u64>,
         most: usize,
         mut send: impl FnMut(&Handle) -> Result<Ticket<Answer>>,
     ) -> Result<usize> {
@@ -663,7 +667,7 @@ impl Changes {
                 break;
             }
             if let State::Queued(handle) = &entry.state
-                && (entry.id < end || entry.is_of_dropped_file())
+                && (end.is_none_or(|end| entry.id < end) || entry.is_of_dropped_file())
             {
                 entry.state = State::Waiting(send(handle)?);
                 sent += 1;
@@ -697,7 +701,7 @@ mod tests {
     fn drop_one(changes: &mut Changes, name: &str, fate: Fate) {
         changes.begin();
         let change = Mutation::RemoveFile { path: path(name) };
-        changes.push(change, true, None, None, State::Final(fate));
+        changes.push(change, Purpose::Report, State::Final(fate));
     }
 
     #[test]
@@ -705,6 +709,7 @@ mod tests {
         let mut dropped = DroppedChanges::default();
         for (target, leftover) in [("/clean", Leftover::None), ("/retained", Leftover::Present)] {
             dropped.uploads.push(InterruptedUpload {
+                cleanup: None,
                 id: dropped.uploads.len() as u64,
                 path: path(target),
                 temporary: path("/part"),
@@ -745,6 +750,7 @@ mod tests {
             changes.upload_ended(
                 id,
                 InterruptedUpload {
+                    cleanup: None,
                     id,
                     path: path("/a"),
                     temporary: path("/b"),
@@ -763,7 +769,7 @@ mod tests {
         changes.begin();
         let push = |changes: &mut Changes| {
             let change = Mutation::RemoveDir { path: path("/d") };
-            changes.push(change, true, None, None, State::Final(Fate::Done))
+            changes.push(change, Purpose::Report, State::Final(Fate::Done))
         };
         let first = push(&mut changes);
         for _ in 0..MOST_KEPT * 2 {
@@ -807,9 +813,7 @@ mod tests {
             let mut entry = Entry {
                 id: 0,
                 change,
-                asker: Asker::Call { listed: true },
-                step: None,
-                cell: None,
+                purpose: Purpose::Report,
                 state: State::Final(Fate::Unknown),
             };
             entry.conclude(fate);

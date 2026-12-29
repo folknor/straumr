@@ -12,7 +12,7 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         match self.call(request).await? {
             (_, Ok(attrs)) => Ok(attrs),
-            (op, Err(status)) => Err(refused(op, &status, path)),
+            (op, Err(status)) => Err(refused(op, status, path)),
         }
     }
 
@@ -26,7 +26,7 @@ impl<T: Transport> Client<T> {
                     Error::Protocol { violation, session }.into()
                 })
             }
-            (op, Err(status)) => Err(refused(op, &status, path)),
+            (op, Err(status)) => Err(refused(op, status, path)),
         }
     }
 
@@ -131,7 +131,7 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         match self.call(calls::stat_vfs(path)).await? {
             (_, Ok(stats)) => Ok(stats),
-            (op, Err(status)) => Err(refused(op, &status, path)),
+            (op, Err(status)) => Err(refused(op, status, path)),
         }
     }
 
@@ -169,7 +169,7 @@ impl<T: Transport> Client<T> {
     async fn open_directory(&mut self, path: &RemotePath) -> Res<Handle> {
         let handle = match self.call(calls::open_dir(path)).await? {
             (_, Ok(handle)) => handle,
-            (op, Err(status)) => return Err(refused(op, &status, path)),
+            (op, Err(status)) => return Err(refused(op, status, path)),
         };
         self.transient.push(handle.clone());
         Ok(handle)
@@ -186,7 +186,7 @@ impl<T: Transport> Client<T> {
             let names = match self.call(calls::read_dir(&handle)).await? {
                 (_, Ok(Some(names))) => names,
                 (_, Ok(None)) => return Ok(entries),
-                (op, Err(status)) => return Err(refused(op, &status, path)),
+                (op, Err(status)) => return Err(refused(op, status, path)),
             };
             seen = seen.saturating_add(names.len());
             if seen > self.options.max_entries.saturating_add(2) {

@@ -125,7 +125,7 @@ impl<T: Transport> Client<T> {
             let none = Attrs::default();
             match self.call(calls::open(path, access, &none)).await? {
                 (_, Ok(handle)) => self.transient.push(handle),
-                (op, Err(status)) => return Err(refused(op, &status, path)),
+                (op, Err(status)) => return Err(refused(op, status, path)),
             }
         } else if start == StartUpload::Exclusive {
             self.open_changing(path, access.create_new(), &attrs, Some(checkpoint))
@@ -189,7 +189,7 @@ impl<T: Transport> Client<T> {
         match writes.refusal(&mut self.session)? {
             // What ended the session is told by the next call.
             Some(status) if result.is_ok() || ended(&result) => {
-                return Err(refused(Op::Write, &status, path));
+                return Err(refused(Op::Write, status, path));
             }
             _ => result?,
         }

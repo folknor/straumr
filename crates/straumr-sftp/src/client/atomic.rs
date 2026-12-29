@@ -27,9 +27,7 @@ pub(super) struct Atomic {
     path: RemotePath,
     temporary: RemotePath,
     phase: Phase,
-    /// The server said that it did not do the rename. It outlives the phase: the
-    /// answer to the removal is judged by it, in whichever call that comes.
-    rename_refused: bool,
+    cleanup: Option<crate::Outcome>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,19 +35,21 @@ enum Phase {
     /// The exclusive open was queued.
     Opening,
     /// The temporary file is ours and the rename was not queued, or refused.
-    Owned,
+    Owned { refused: bool },
     /// The rename was queued.
     Committing,
     /// The removal was queued.
-    Removing,
+    Removing { refused: bool },
 }
 
 impl Atomic {
     /// What is known if nothing more is heard from the server.
     pub(super) fn record(&self) -> InterruptedUpload {
         let (publication, leftover) = match self.phase {
-            Phase::Opening | Phase::Removing => (Publication::NotPublished, Leftover::Unknown),
-            Phase::Owned => (Publication::NotPublished, Leftover::Present),
+            Phase::Opening | Phase::Removing { .. } => {
+                (Publication::NotPublished, Leftover::Unknown)
+            }
+            Phase::Owned { .. } => (Publication::NotPublished, Leftover::Present),
             Phase::Committing => (Publication::Unknown, Leftover::Unknown),
         };
         self.outcome(publication, leftover)
@@ -62,6 +62,7 @@ impl Atomic {
             temporary: self.temporary.clone(),
             publication,
             leftover,
+            cleanup: self.cleanup.clone(),
         }
     }
 }
@@ -72,25 +73,48 @@ impl<T: Transport> Client<T> {
         let ticket = self.admit(prepared.call()).await?;
         let change = prepared.receipt();
         let state = State::Waiting(ticket);
-        Ok(self.changes.push(change, false, Some(step), None, state))
+        Ok(self.changes.push(change, Purpose::Atomic(step), state))
     }
 
     /// The answer to a step, or the lack of one.
     pub(super) fn move_on(&mut self, step: AtomicStep, fate: &Fate) {
         use {Leftover as L, Publication as P};
+        if let Some(atomic) = &mut self.atomic {
+            if step == AtomicStep::Remove {
+                use crate::Outcome;
+                atomic.cleanup = Some(match fate {
+                    Fate::Done => Outcome::Done,
+                    Fate::Refused(code, message) => Outcome::Refused {
+                        code: *code,
+                        message: message.clone(),
+                    },
+                    Fate::Unknown => Outcome::Unknown,
+                    Fate::NotSent => Outcome::NotSent,
+                });
+            }
+            if matches!(fate, Fate::Unknown) {
+                let record = atomic.record();
+                return self.conclude_upload(record.publication, record.leftover);
+            }
+        } else {
+            return;
+        }
         let (publication, leftover) = match (step, fate) {
-            (AtomicStep::Open, Fate::Done) => return self.set_phase(Phase::Owned),
+            (AtomicStep::Open, Fate::Done) => {
+                return self.set_phase(Phase::Owned { refused: false });
+            }
             // An open that failed did not give us ownership.
             (AtomicStep::Open, Fate::Refused(..) | Fate::NotSent) => (P::NotPublished, L::None),
             (AtomicStep::Commit, Fate::Done) => (P::Published, L::None),
             (AtomicStep::Commit, Fate::Refused(..) | Fate::NotSent) => {
                 if let Some(atomic) = &mut self.atomic {
-                    atomic.phase = Phase::Owned;
-                    atomic.rename_refused = matches!(fate, Fate::Refused(..));
+                    atomic.phase = Phase::Owned {
+                        refused: matches!(fate, Fate::Refused(..)),
+                    };
                 }
                 return;
             }
-            (AtomicStep::Commit, Fate::Unknown) => (P::Unknown, L::Unknown),
+
             (AtomicStep::Remove, Fate::Done) => (P::NotPublished, L::None),
             (AtomicStep::Remove, Fate::Refused(code, _)) if code.means_absent() => {
                 // The server had confirmed that it made the file. If it is gone
@@ -99,14 +123,17 @@ impl<T: Transport> Client<T> {
                 // is sent again and finds its source gone, so a refusal with "no
                 // such file" is no exception. Whose file is at the target cannot be
                 // asked.
-                let refused = self.atomic.as_ref().is_some_and(|a| a.rename_refused);
+                let refused = self
+                    .atomic
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.phase, Phase::Removing { refused: true }));
                 let publication = if refused { P::Unknown } else { P::NotPublished };
                 (publication, L::None)
             }
             (AtomicStep::Remove, Fate::Refused(..) | Fate::NotSent) => {
                 (P::NotPublished, L::Present)
             }
-            (AtomicStep::Open | AtomicStep::Remove, Fate::Unknown) => (P::NotPublished, L::Unknown),
+            (_, Fate::Unknown) => unreachable!("recorded above"),
         };
         self.conclude_upload(publication, leftover);
     }
@@ -128,18 +155,24 @@ impl<T: Transport> Client<T> {
 
     /// The session has ended, and with it the way to remove the file.
     pub(super) fn leave_temporary(&mut self) {
-        self.conclude_upload(Publication::NotPublished, Leftover::Present);
+        if let Some(atomic) = &self.atomic {
+            let record = atomic.record();
+            self.conclude_upload(record.publication, record.leftover);
+        }
     }
 
     pub(super) async fn remove_temporary(&mut self) -> Res<()> {
         let Some(atomic) = &self.atomic else {
             return Ok(());
         };
+        let Phase::Owned { refused } = atomic.phase else {
+            return Err(NO_HANDLE.into());
+        };
         let path = atomic.temporary.clone();
         // Queued after the close of the temporary file.
         self.ask_step(AtomicStep::Remove, Prepared::remove(&path))
             .await?;
-        self.set_phase(Phase::Removing);
+        self.set_phase(Phase::Removing { refused });
         self.settle_changes().await
     }
 
@@ -191,7 +224,7 @@ impl<T: Transport> Client<T> {
             path: path.clone(),
             temporary: temporary.clone(),
             phase: Phase::Opening,
-            rename_refused: false,
+            cleanup: None,
         });
         let result = self
             .upload_atomic_inner(id, &temporary, path, source, options, commit)

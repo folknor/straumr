@@ -28,7 +28,8 @@ use straumr_diagnostics::{Event, SftpEnd, report};
 use straumr_time::Deadline;
 
 use crate::change::{
-    Changes, CreationCell, DroppedChanges, DroppedFiles, Fate, Mutation, State, Step as AtomicStep,
+    Changes, CreationCell, DroppedChanges, DroppedFiles, Fate, Mutation, Purpose, State,
+    Step as AtomicStep,
 };
 use crate::error::{
     Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result, Violation,
@@ -631,7 +632,7 @@ impl<T: Transport> Client<T> {
 
     /// A change that waited has ended.
     fn conclude(&mut self, id: u64, fate: Fate) {
-        let step = self.changes.get(id).and_then(|entry| entry.step);
+        let step = self.changes.get(id).and_then(|entry| entry.step());
         if let Some(step) = step {
             self.move_on(step, &fate);
         }
@@ -655,7 +656,18 @@ impl<T: Transport> Client<T> {
         // An atomic upload accounts for all it does by itself.
         let listed = self.atomic.is_none();
         let state = State::Waiting(ticket);
-        Ok(self.changes.push(change, listed, None, cell, state))
+        Ok(self.changes.push(
+            change,
+            cell.map_or(
+                if listed {
+                    Purpose::Report
+                } else {
+                    Purpose::Internal
+                },
+                Purpose::Creation,
+            ),
+            state,
+        ))
     }
 
     /// Wait for the answer to a change of this call.
@@ -862,7 +874,7 @@ impl<T: Transport> Client<T> {
     /// begins or is found to be a mistake. A failure here is no fault of the new one, which has asked for
     /// nothing yet.
     async fn settle(&mut self) -> Res<()> {
-        self.settle_before(u64::MAX).await?;
+        self.settle_before(None).await?;
         self.check_deadline().await
     }
 
@@ -879,7 +891,7 @@ impl<T: Transport> Client<T> {
     ///
     /// This can itself be dropped and started again: the state is updated in
     /// the same poll that takes a reply.
-    async fn settle_before(&mut self, end: u64) -> Res<()> {
+    async fn settle_before(&mut self, end: Option<u64>) -> Res<()> {
         if !self.is_usable() {
             return Err(self.ended().await);
         }
@@ -942,7 +954,7 @@ impl<T: Transport> Client<T> {
     /// is told.
     async fn finish<R>(&mut self, result: Res<R>) -> Res<R> {
         if self.is_usable() {
-            drop(self.settle_before(u64::MAX).await);
+            drop(self.settle_before(None).await);
         } else {
             // Collects the last words, if nobody has yet.
             drop(self.ended().await);
@@ -966,7 +978,7 @@ impl<T: Transport> Client<T> {
         } else {
             match self.call(calls::open(path, options, attrs)).await? {
                 (_, Ok(handle)) => handle,
-                (op, Err(status)) => return Err(refused(op, &status, path)),
+                (op, Err(status)) => return Err(refused(op, status, path)),
             }
         };
         Ok(RemoteFile {
@@ -1015,7 +1027,7 @@ impl<T: Transport> Client<T> {
         let handle = &file.handle;
         match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => Ok(attrs),
-            (op, Err(status)) => Err(refused(op, &status, &file.path)),
+            (op, Err(status)) => Err(refused(op, status, &file.path)),
         }
     }
 
@@ -1052,12 +1064,19 @@ impl<T: Transport> Client<T> {
         } else {
             State::Final(Fate::NotSent)
         };
-        Ok(self.changes.push(change, listed, None, None, state))
+        Ok(self.changes.push(
+            change,
+            if listed {
+                Purpose::Report
+            } else {
+                Purpose::Internal
+            },
+            state,
+        ))
     }
 
     pub(crate) async fn finish_close(&mut self, id: Result<u64>) -> Res<()> {
-        self.settle_before(id.as_ref().copied().unwrap_or(u64::MAX))
-            .await?;
+        self.settle_before(id.as_ref().ok().copied()).await?;
         self.check_deadline().await?;
         let id = id?;
         // Others can be queued behind it by now, of files dropped meanwhile.
@@ -1093,7 +1112,7 @@ impl<T: Transport> Client<T> {
                     self.session.recycle(data);
                 }
                 (_, Ok(None)) => break,
-                (op, Err(status)) => return Err(refused(op, &status, &file.path)),
+                (op, Err(status)) => return Err(refused(op, status, &file.path)),
             }
         }
         Ok(filled)
@@ -1207,7 +1226,7 @@ impl<T: Transport> Client<T> {
             }
             (_, Err(s)) if s.code == StatusCode::Failure => FileEvidence::Failed(s),
             (_, Err(s)) if s.code.means_unsupported() => FileEvidence::Unsupported(s),
-            (op, Err(status)) => return Err(refused(op, &status, path)),
+            (op, Err(status)) => return Err(refused(op, status, path)),
         };
         self.evidence = Some(evidence);
         Ok(Attrs::default())
@@ -1308,7 +1327,7 @@ impl<T: Transport> Client<T> {
 
     /// Nobody can ask after this, so what nobody has asked about is told here.
     pub(crate) async fn close(&mut self) -> Res<()> {
-        let mut result = self.settle_before(u64::MAX).await;
+        let mut result = self.settle_before(None).await;
         if self.is_usable() {
             let start = self.transport.now();
             let Bound { until, .. } =
@@ -1386,10 +1405,10 @@ fn advance(offset: u64, by: u64) -> Result<u64> {
         .ok_or(Error::LimitExceeded(Limit::Offset))
 }
 
-fn refused(operation: Op, status: &Status, path: &RemotePath) -> Fault {
+fn refused(operation: Op, status: Status, path: &RemotePath) -> Fault {
     Error::Status {
         code: status.code,
-        message: ForeignText::new(status.message.clone()),
+        message: ForeignText::new(status.message),
         operation,
         path: path.clone(),
     }

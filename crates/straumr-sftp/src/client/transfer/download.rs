@@ -80,7 +80,7 @@ impl<T: Transport> Client<T> {
         let request = calls::open(path, OpenOptions::read(), &attrs);
         let handle = match self.call(request).await? {
             (_, Ok(handle)) => handle,
-            (op, Err(status)) => return Err(refused(op, &status, path)),
+            (op, Err(status)) => return Err(refused(op, status, path)),
         };
         self.transient.push(handle.clone());
 
@@ -147,7 +147,7 @@ impl<T: Transport> Client<T> {
                     }
                     break;
                 }
-                (op, Err(status)) => return Err(refused(op, &status, path)),
+                (op, Err(status)) => return Err(refused(op, status, path)),
             };
             // Ask for what is missing now, but deliver what there is before
             // telling that it cannot be had.
@@ -199,7 +199,7 @@ impl<T: Transport> Client<T> {
     ) -> Res<Attrs> {
         let attrs = match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => attrs,
-            (op, Err(status)) => return Err(refused(op, &status, path)),
+            (op, Err(status)) => return Err(refused(op, status, path)),
         };
         let now = Snapshot::reported(&attrs);
         if known.differs(now) {
