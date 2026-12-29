@@ -439,7 +439,10 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
 
     let draws = AtomicUsize::new(0);
+    let batch = std::sync::Arc::new(std::sync::OnceLock::new());
+    let first = batch.clone();
     let source = entropy_source(move |bytes| {
+        first.get_or_init(|| bytes.len());
         if draws.fetch_add(1, Ordering::Relaxed) == 1 {
             return Err(RngError::Unavailable);
         }
@@ -453,10 +456,11 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     client.feed_all(&common::server_frame(0x9, true, b"first"));
     assert!(matches!(client.poll(), Ok(Event::Ping(b"first"))));
     let before = client.output().to_vec();
-    // The first Pong took one key. A 256-frame send exhausts the first
-    // batch while writing, after 255 fragments are already in the queue.
+    // One four-byte mask went to the Pong, so the last fragment needs a refill.
+    let frames = batch.get().unwrap() / 4;
+    assert!(frames > 1);
     assert_eq!(
-        client.send_binary(&[0; 256 * 125]),
+        client.send_binary(&vec![0; frames * 125]),
         Err(WsError::RandomUnavailable(RngError::Unavailable))
     );
     assert_eq!(client.output(), before);

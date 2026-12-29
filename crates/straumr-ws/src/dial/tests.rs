@@ -2,10 +2,10 @@ use super::*;
 
 #[test]
 fn connector_rejection_is_specific_to_dial() {
-    assert_eq!(
-        connector_origin(&WsUrl::parse("ws://xn--a/").unwrap()).unwrap_err(),
-        crate::UrlError::Connector
-    );
+    assert!(matches!(
+        connector_origin(&WsUrl::parse("ws://xn--a/").unwrap()),
+        Err(crate::UrlError::Connector)
+    ));
 }
 
 #[test]
@@ -56,7 +56,8 @@ fn test_connector_mapping_preserves_routing_and_wire_target() {
 fn dial_template_draws_nonce_then_mask_batch_from_one_source() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let expected = [16, 1024, 16, 1024];
+    use crate::tuning::OS_BATCH;
+    let expected = [16, OS_BATCH, 16, OS_BATCH];
     let draws = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&draws);
     let dialer = Dialer::new().with_entropy(straumr_crypto::rng::entropy_source(move |bytes| {

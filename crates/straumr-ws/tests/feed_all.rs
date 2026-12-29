@@ -6,13 +6,17 @@ mod common;
 use common::{Ev, client_frame, close_payload, drive};
 use straumr_ws::{Connection, Event};
 
-/// A client's stream: a text message, a 70 KiB binary message (more than
-/// the input buffer), a Ping, a text message in two fragments, a small
+/// A client's stream: a text message, a binary message larger than
+/// the input buffer, a Ping, a text message in two fragments, a small
 /// binary message, and a Close.
 fn stream() -> Vec<u8> {
     let mut s = Vec::new();
     s.extend(client_frame(0x1, true, b"hello"));
-    s.extend(client_frame(0x2, true, &vec![7u8; 70 * 1024]));
+    s.extend(client_frame(
+        0x2,
+        true,
+        &vec![7u8; straumr_ws::Limits::new().input_buffer() + 1],
+    ));
     s.extend(client_frame(0x9, true, b"ping"));
     s.extend(client_frame(0x1, false, "frag".as_bytes()));
     s.extend(client_frame(0x0, true, "mented κόσμε".as_bytes()));

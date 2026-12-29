@@ -678,10 +678,12 @@ fn client_opening_terminal_results_and_budget() {
     let opened = valid.feed(&wire).unwrap().unwrap();
     assert!(std::ptr::eq(opened.leftover, &wire[SWITCH.len() - 4..]));
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
-    for fail_at in [16, 1024] {
+    for fail_at in 0..2 {
+        let draws = AtomicUsize::new(0);
         let source = entropy_source(move |dest| {
-            if dest.len() == fail_at {
+            if draws.fetch_add(1, Ordering::Relaxed) == fail_at {
                 return Err(RngError::Unavailable);
             }
             dest.fill(1);
