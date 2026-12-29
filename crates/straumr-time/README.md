@@ -3,7 +3,9 @@
 Timeout and deadline rules shared by the straumr networking stack, with no
 `unsafe` code.
 
-- `Duration::MAX` turns a timeout off, and is the only way to; nothing is armed for it.
+- `Duration::MAX` turns a timeout off. The read and write setters on `TimedSocket`,
+  blocking WebSocket dial streams and blocking proxy tunnels also accept `None`.
+  They store either spelling as `None` and arm nothing.
 - Any other duration is finite, however large. A deadline past the end of the
   clock clamps to the last instant the clock can represent.
 - No driver is asked for a longer wait than it can arm. Timers wait for a

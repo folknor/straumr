@@ -57,14 +57,6 @@ Have driver APIs carry a cutoff, derive new ends from a clock-bound handle, and 
 
 `Deadline` already has the right ordered representation. It loses information on returning a timeout from `left`, rounding a measured MAX down one nanosecond. `Deadline::after` interprets MAX as off, while `after_finite` accepts the entire measured range. `NonZeroDuration::MAX` excludes zero yet still admits off. Keep an explicit `Timeout::{Off,After(Duration)}` through arithmetic and share, and encode the sentinel only at requested boundaries. Use a separate positive interval where an actual recurrence is required. `tcp::Keepalive` has a third meaning for MAX, leave the OS setting alone. Express that as `Inherit | Set(...)` with the rounded and capped idle value made by the existing constructor. Keep zero's different socket and keepalive meanings.
 
-## WAIT-005 - None and Duration::MAX both mean off
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-The README says only `Duration::MAX` turns a timeout off. `docs/lints.md` describes `None` exceptions as having a different meaning. The guide explicitly allows stream setters to take `None` for off too. Both `TimedSocket` and `straumr-ws/src/dial/blocking.rs::Stream` store either spelling. The former's getters and both debug views can distinguish equivalent settings. `socket.rs::end` reads the clock for `Some(MAX)` but skips it for `None`. The WebSocket normalizes through `Cutoff::after` and skips both. Server stream setters take a duration.
-
-Use duration-only setters and one representation internally. Convert the standard library's optional values at socket takeover. If the stream exception is retained, normalize both inputs at entry, explicitly document the exception in all three places and test getters and clock reads. Tighten `one-way-off` so an exception comment cannot silently authorize a second off spelling.
-
 ## WAIT-007 - Sleeps are checked when they are made, not when they are used, and three loops judge a ready one
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
@@ -188,12 +180,6 @@ For a *previously known* loss, opening::drive_client plus refusal and Driver::{h
 `Operation::within` runs the work unbounded if `BOUNDS.try_with` fails during thread teardown. `suspended` defaults to false, `scoped` declines the work, and `loss.rs::listen` runs without a listener when its slot is gone. The latter two behaviours have documentation or tests. The first can turn a finite call into an indefinite one while a thread is exiting. Also, `apart` isolates the poll and loss flags only. Unrelated synchronous work inside it still inherits bounds and transport suspensions.
 
 Use an explicit call context for participating transports. Where transparent forwarding requires thread-local state, provide one scoped entry operation with a fallible result before running work that requires a bound. Specify which state unrelated calls inherit. Enforce with teardown tests like `a_read_as_the_thread_ends_has_a_result`, an unavailable-slot test double, nested callbacks and panic unwinding. A text check cannot establish dynamic scope.
-
-## WAIT-021 - Taking a timed socket back destroys it if another thread uses it
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`TimedSocket::into_inner` maps failed Arc unwrapping to Other with only the string "another thread waits for the socket". The failed conversion consumes the wrapper. Give callers a busy variant carrying the still usable wrapper, separate from failure to restore blocking mode. This is a rare ownership collision, since `BothWays` normally holds only a Weak. The raw `get_ref` also allows setting blocking mode through a shared reference while `bounded()` continues to promise true. The source warns about this and about existing clones. Prefer narrow address, option and shutdown accessors and an explicit raw escape. A wrapper cannot enforce exclusivity over clones made before adoption.
 
 ## WAIT-022 - Timekeeping and the protocol of streams are one crate
 

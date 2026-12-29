@@ -1254,7 +1254,7 @@ allow_marker_above = 1
 message = "wait by the clock that was injected, with a Sleeper of straumr_time, or say with // real-time: on the line above why it has to be the system's"
 
 # A setting that is a time is off with `Duration::MAX`. With an `Option` around it `None` would be a
-# second way to say so. Where `None` means something else, a comment on the line above says what.
+# second way to say so. Allow inherited budgets and socket-style setters only.
 [[textlint]]
 name = "one-way-off"
 pattern = '\bpub\s+(?:(?:const|async)\s+)*(?:fn\s+\w+[^{};]*?\b)?\w+\s*:\s*(?:impl\s+Into\s*<\s*)?(?:Option\s*<\s*)+(?:\w+\s*::\s*)*(?:NonZero)?Duration\b'
@@ -1264,9 +1264,8 @@ exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/sr
 region = "code"
 multiline = true
 test_code = "skip"
-allow_marker = "// None means:"
-allow_marker_above = 1
-message = "take a Duration or NonZeroDuration, which Duration::MAX turns off, or say with // None means: on the line above what else None is"
+except = ['pub (?:timeout|head_timeout|idle): Option<Duration', 'pub fn set_(?:read|write)_timeout\(&mut self, timeout: Option<Duration']
+message = "take a Duration or NonZeroDuration unless inheriting a budget or setting a socket timeout"
 
 # One clock of the system for the family, with one timer thread. A clock of Boa is not one of
 # ours, and is only a face of the one it is given.

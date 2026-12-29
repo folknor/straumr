@@ -41,7 +41,7 @@ pub use over::known;
 pub use over::{ended_by, lasting, over, poll_again, poll_stream, terminal_timeout};
 pub use sleeper::{Alone, Sleeper, Watched};
 #[cfg(feature = "socket")]
-pub use socket::{Socket, TimedSocket};
+pub use socket::{HandoffError, Socket, TimedSocket};
 pub use system::SystemClock;
 pub use timer::{Timer, TimerWait};
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]

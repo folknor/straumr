@@ -192,11 +192,11 @@ integers and the hex module in test support are outside the rule.
 
 ## Times that can be off
 
-`Duration::MAX` turns a time off, in every setting and in no other way. `one-way-off` finds a public
-field or parameter that is an `Option` of a time, since its `None` would be a second one. Where `None`
-says something else, as in a request that goes by the timeout of its client, a comment
-`// None means:` on the line above says what. What a getter returns is free: `None` for a timer
-that is off is fine there. The rule does not see an alias or a method of a trait.
+`one-way-off` checks public duration fields and parameters for a second spelling of off.
+Its exceptions cover the inherited request and idle settings and the read and write
+timeout setters of `TimedSocket`, blocking WebSocket dial streams and proxy tunnels.
+Those setters normalize both `None` and `Some(Duration::MAX)` to `None`. The rule
+checks names and signatures. It does not see aliases, getters or trait methods.
 
 ## Numbers that somebody chose
 

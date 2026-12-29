@@ -141,6 +141,41 @@ impl<S> fmt::Debug for TimedSocket<S> {
     }
 }
 
+/// Why a timed socket could not be returned in blocking mode.
+pub enum HandoffError<S> {
+    /// Another thread is waiting on the socket. Retry when its exchange ends.
+    Busy(TimedSocket<S>),
+    /// The operating system refused to restore blocking mode.
+    Restore(io::Error),
+}
+
+impl<S> fmt::Debug for HandoffError<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(socket) => f.debug_tuple("Busy").field(socket).finish(),
+            Self::Restore(error) => f.debug_tuple("Restore").field(error).finish(),
+        }
+    }
+}
+
+impl<S> fmt::Display for HandoffError<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(_) => f.write_str("another thread waits for the socket"),
+            Self::Restore(_) => f.write_str("could not restore blocking mode"),
+        }
+    }
+}
+
+impl<S> std::error::Error for HandoffError<S> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Busy(_) => None,
+            Self::Restore(error) => Some(error),
+        }
+    }
+}
+
 impl<S: Socket> TimedSocket<S> {
     /// Takes the socket over, with the timeouts that are set on it now. Setting them
     /// on the socket later changes nothing here.
@@ -150,8 +185,8 @@ impl<S: Socket> TimedSocket<S> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket: Arc::new(socket),
-            read_timeout,
-            write_timeout,
+            read_timeout: read_timeout.and_then(crate::limit),
+            write_timeout: write_timeout.and_then(crate::limit),
             waits: TransportWaits::default(),
         })
     }
@@ -159,10 +194,15 @@ impl<S: Socket> TimedSocket<S> {
     /// The socket, blocking, also if it was not before. Its own timeouts are what they
     /// were. It fails if an [`exchange`](crate::exchange) in another thread waits for the
     /// socket, which takes one whose step has given the socket away.
-    pub fn into_inner(self) -> io::Result<S> {
-        let socket = Arc::try_unwrap(self.socket)
-            .map_err(|_| io::Error::other("another thread waits for the socket"))?;
-        socket.set_nonblocking(false)?;
+    /// [`HandoffError::Busy`] returns the usable wrapper for another attempt.
+    pub fn into_inner(self) -> Result<S, HandoffError<S>> {
+        let socket = match Arc::try_unwrap(self.socket) {
+            Ok(socket) => socket,
+            Err(socket) => return Err(HandoffError::Busy(Self { socket, ..self })),
+        };
+        socket
+            .set_nonblocking(false)
+            .map_err(HandoffError::Restore)?;
         Ok(socket)
     }
 
@@ -194,13 +234,13 @@ impl<S: Socket> TimedSocket<S> {
     /// [`Duration::MAX`] both wait without a limit, and zero does not wait.
     // None means: no limit, as on the sockets of the standard library
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.read_timeout = timeout;
+        self.read_timeout = timeout.and_then(crate::limit);
     }
 
     /// The same for one write.
     // None means: no limit, as on the sockets of the standard library
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
-        self.write_timeout = timeout;
+        self.write_timeout = timeout.and_then(crate::limit);
     }
 
     /// A read that waits until `end` and not for the read timeout. It takes what is
@@ -884,6 +924,30 @@ mod tests {
         meanwhile();
         clone.shutdown(std::net::Shutdown::Both).unwrap();
         assert_eq!(joined("the read", patience(), waiting).unwrap(), 0);
+    }
+
+    #[test]
+    fn socket_settings_survive_a_busy_handoff() {
+        let (mut near, _far) = pair();
+        near.set_read_timeout(Some(MS));
+        let waiting = Arc::clone(&near.socket);
+        let Err(HandoffError::Busy(near)) = near.into_inner() else {
+            panic!("socket lost")
+        };
+        assert_eq!(near.read_timeout(), Some(MS));
+        drop(waiting);
+        assert!(near.into_inner().is_ok());
+    }
+
+    #[test]
+    fn socket_settings_normalize_unlimited_waits() {
+        let (mut near, _far) = pair();
+        for off in [None, Some(Duration::MAX)] {
+            near.set_read_timeout(off);
+            near.set_write_timeout(off);
+            assert_eq!([near.read_timeout(), near.write_timeout()], [None; 2]);
+            assert_eq!(end(near.read_timeout()), Deadline::NEVER);
+        }
     }
 
     #[test]

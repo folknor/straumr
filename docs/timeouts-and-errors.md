@@ -11,10 +11,11 @@ In `straumr-time`, `straumr-http`, `straumr-server`, `straumr-ws`, and
 a timer. Any smaller duration is finite: deadlines past the end of the clock
 clamp to the clock's last representable instant, and drivers wait at most
 `straumr_time::MAX_WAIT` (one day) at a time so distant deadlines never overflow
-a timer. It is the only way for a setting to be off. Where one is an `Option`, `None` says
-something else: a `Request` goes by its client's timeout, and without `HeadTimeouts::idle` the
-head timeout covers the wait as well. Only the read and write timeouts of a stream take `None`
-too, as those of the standard library do. In `straumr-tls`, `Readiness::wait_timeout(Duration::MAX)` waits
+a timer. A `Request` with no timeout inherits its client's setting, and without
+`HeadTimeouts::idle` the head timeout covers the wait as well. The read and write
+setters of `TimedSocket`, blocking WebSocket dial streams and blocking proxy tunnels
+also accept `None` for off. They normalize both spellings to `None` at entry.
+In `straumr-tls`, `Readiness::wait_timeout(Duration::MAX)` waits
 indefinitely for the signer.
 
 There are two exceptions to keep in mind:
