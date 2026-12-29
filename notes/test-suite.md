@@ -515,16 +515,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 # WebSocket
 
-## TST-135 - What the async model of WebSocket cannot see
-
-*Found while the model was made to run every case, 2026-12-29; read, not run.*
-
-In `crates/straumr-ws/tests/async_model.rs`:
-
-- A case queues too little to reach the default `Limits::send_ahead`, so `send.feed` is always admitted at once and the random scheduler never sees a feed that waits. A wake lost in that wait (`poll_admit` in `src/tokio.rs`, `reserve` in `src/tokio/split.rs`) passes every seed. Add cases with a small `with_send_ahead` and check that some of them did wait.
-- The loop in `run` ends when nothing can happen next. A driver that returns `Pending` and wakes itself each time keeps it going until the runner kills the test, without the seed being named. Bound the turns of a case from its script and pipe capacity and report the seed and the state.
-- With `server_closes` the only check of what was received is `sent_to_us.starts_with(&got)`, which an empty `got` meets. A receiver that threw away its input whenever this end closes would pass. Add cases in which a known part is received before the server may close.
-
 ## TST-107 - Tests of WebSocket know private batch sizes
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*

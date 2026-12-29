@@ -127,12 +127,25 @@ fn flag() -> (Arc<Flag>, Waker) {
     (Arc::clone(&f), Waker::from(f))
 }
 
-async fn send_all(mut send: SendHalf<Stream>, messages: Vec<Message>, close: bool, flush: bool) {
+async fn send_all(
+    mut send: SendHalf<Stream>,
+    messages: Vec<Message>,
+    close: bool,
+    flush: bool,
+    waited: &mut bool,
+) {
     for m in messages {
         if flush {
             send.send(m).await.unwrap();
         } else {
-            send.feed(m).await.unwrap();
+            let mut feed = pin!(send.feed(m));
+            std::future::poll_fn(|cx| {
+                let result = feed.as_mut().poll(cx);
+                *waited |= result.is_pending();
+                result
+            })
+            .await
+            .unwrap();
         }
     }
     send.flush().await.unwrap();
@@ -148,7 +161,7 @@ fn step(recv: &mut RecvHalf<Stream>, waker: &Waker) -> Poll<Option<Message>> {
         .map(|m| m.map(Result::unwrap))
 }
 
-fn run(seed: u64) {
+fn run(seed: u64, constrained: bool) -> bool {
     let mut rng = Rng(seed | 1);
     let text = |rng: &mut Rng| {
         let n = [0, 3, 130, 5000][rng.below(4)];
@@ -159,7 +172,7 @@ fn run(seed: u64) {
         strict_flush: rng.below(2) == 0,
         ..Pipe::default()
     }));
-    let outgoing: Vec<Message> = (0..rng.below(8)).map(|_| text(&mut rng)).collect();
+    let mut outgoing: Vec<Message> = (0..rng.below(8)).map(|_| text(&mut rng)).collect();
     let mut script: VecDeque<Message> = (0..rng.below(10))
         .map(|i| match rng.below(2) {
             0 => Message::Ping(
@@ -168,32 +181,60 @@ fn run(seed: u64) {
             _ => text(&mut rng),
         })
         .collect();
-    let server_closes = rng.below(2) == 0;
+    let server_closes = constrained || rng.below(2) == 0;
+    let mut connection = Connection::server();
+    if constrained {
+        script.push_front(Message::text("before close"));
+        outgoing.extend([Message::text("a".repeat(256)), Message::text("b")]);
+        connection = connection.with_limits(straumr_ws::Limits::new().with_send_ahead(0));
+    }
+    // Allow a drain and wake per byte plus polls for framing, automatic
+    // replies and shutdown, even if every transfer is as short as possible.
+    let bytes = script
+        .iter()
+        .chain(&outgoing)
+        .map(|m| m.as_text().map_or(125, str::len) + 14)
+        .sum::<usize>();
+    let budget = 32 * (bytes + pipe.lock().unwrap().capacity + 256);
     let sent_to_us: Vec<Message> = script.iter().cloned().collect();
 
     let mut peer = masks::client([3; 32]);
     let mut peer_got = Vec::new();
-    let ws = WebSocket::from_upgraded(Stream(Arc::clone(&pipe)), &[], Connection::server());
+    let ws = WebSocket::from_upgraded(Stream(Arc::clone(&pipe)), &[], connection);
     let (mut recv, send) = ws.split();
     let (recv_flag, recv_waker) = flag();
     let (send_flag, send_waker) = flag();
-    let flush = rng.below(2) == 0;
+    let flush = !constrained && rng.below(2) == 0;
+    let mut waited = false;
     let mut sender = Some(Box::pin(send_all(
         send,
         outgoing.clone(),
         server_closes,
         flush,
+        &mut waited,
     )));
     let mut got = Vec::new();
     let mut receiving = true;
 
-    loop {
+    for turn in 0.. {
+        assert!(
+            turn < budget,
+            "seed {seed}, constrained={constrained}: {turn} turns, peer {:?}, remaining {}, received {}, sent {}, sender active {}, receiving {receiving}",
+            peer.state(),
+            script.len(),
+            got.len(),
+            peer_got.len(),
+            sender.is_some()
+        );
         // Everything that can happen next.
         let mut next = Vec::new();
         if receiving && recv_flag.0.load(Ordering::SeqCst) {
             next.push(0);
         }
-        if sender.is_some() && send_flag.0.load(Ordering::SeqCst) {
+        if (!constrained || !got.is_empty())
+            && sender.is_some()
+            && send_flag.0.load(Ordering::SeqCst)
+        {
             next.push(1);
         }
         if !pipe.lock().unwrap().output.is_empty() {
@@ -272,11 +313,29 @@ fn run(seed: u64) {
     assert_eq!(peer.state(), State::Closed, "seed {seed}");
     assert!(pipe.lock().unwrap().shut, "seed {seed}");
     assert!(got.pop().is_some_and(|m| m.is_close()), "seed {seed}");
+    if constrained {
+        assert_eq!(
+            got.first(),
+            Some(&Message::text("before close")),
+            "seed {seed}"
+        );
+    }
     if server_closes {
         assert!(sent_to_us.starts_with(&got), "seed {seed}");
     } else {
         assert_eq!(got, sent_to_us, "seed {seed}");
     }
+    drop(sender);
+    waited
+}
+
+#[test]
+fn test_async_model_feed_waits_before_closing() {
+    let mut waits = 0;
+    for seed in 0..64 {
+        waits += usize::from(run(seed, true));
+    }
+    assert!(waits > 0, "no feed needed a wake");
 }
 
 /// One test for each batch of seeds, so that each stays short. What a batch
@@ -344,7 +403,10 @@ fn run_batch(batch: Batch) {
         .unwrap();
     let _guard = runtime.enter();
     for seed in batch.share(seeds) {
-        run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66);
+        run(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66,
+            false,
+        );
     }
 }
 
