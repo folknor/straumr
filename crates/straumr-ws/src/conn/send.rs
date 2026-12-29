@@ -63,11 +63,14 @@ fn unsent(error: WsError) -> WsError {
 /// The endpoint determines the masking cost and supplies the keys.
 /// All positions are offsets into this queue, adjusted together on advance.
 pub(super) struct OutputQueue {
-    endpoint: Endpoint,
-    /// The number of the connection.
-    connection: super::Id,
     out: WipedVec,
     out_pos: usize,
+    tail: Tail,
+    bytes_out: u64,
+}
+
+#[derive(Default)]
+struct Tail {
     /// Where the last automatic Pong starts in `out`, while it is the last
     /// frame queued and none of it has been written. Stores the offset plus one.
     pong_at: Option<NonZeroUsize>,
@@ -75,22 +78,56 @@ pub(super) struct OutputQueue {
     /// Where the last frame the caller queued ends in `out`: what follows is
     /// automatic (Pongs, keepalive Pings).
     data_end: usize,
-    pub(super) limits: Limits,
-    bytes_out: u64,
+}
+
+impl Tail {
+    fn commit(&mut self, end: usize) {
+        self.pong_at = None;
+        self.data_end = end;
+    }
+    fn replaceable(&mut self) -> Option<usize> {
+        self.pong_at.take().map(|p| p.get() - 1)
+    }
+    fn advance(&mut self, consumed: usize, rebase: usize) {
+        self.pong_at = self
+            .pong_at
+            .filter(|offset| offset.get() > consumed)
+            .and_then(|offset| NonZeroUsize::new(offset.get() - rebase));
+        self.data_end = self.data_end.saturating_sub(rebase);
+    }
+}
+
+/// The output capability borrows the session for masks and limits.
+/// The byte queue owns only bytes and their accounting.
+struct Encoding<'a> {
+    queue: &'a mut OutputQueue,
+    session: &'a mut Session,
 }
 
 /// When the control reserve is occupied, retain just the latest Ping
 /// and a fresh mask for its reply until a write makes room.
 struct DeferredPong {
     mask: Option<[u8; 4]>,
-    payload: [u8; MAX_CONTROL_PAYLOAD],
-    len: usize,
+    body: ReplyBody,
 }
-
+struct ReplyBody {
+    bytes: [u8; MAX_CONTROL_PAYLOAD],
+    used: u8,
+}
+impl ReplyBody {
+    fn replace(&mut self, payload: ControlRef<'_>) {
+        self.bytes.zeroize();
+        self.bytes[..payload.len()].copy_from_slice(&payload);
+        self.used = u8::try_from(payload.len()).expect("control payload fits in seven bits");
+    }
+    fn view(&self) -> ControlRef<'_> {
+        ControlRef::new(&self.bytes[..usize::from(self.used)]).expect("bounded at replacement")
+    }
+}
 impl Drop for DeferredPong {
     fn drop(&mut self) {
         self.mask.zeroize();
-        self.payload.zeroize();
+        self.body.bytes.zeroize();
     }
 }
 
@@ -100,19 +137,38 @@ impl OutputQueue {
         self.out.len() - self.out_pos
     }
 
+    fn withdraw_pong(&mut self) {
+        self.tail.deferred = None;
+        if let Some(start) = self.tail.replaceable() {
+            self.out.truncate(start);
+        }
+    }
+
+    fn reset(&mut self, retain: usize) {
+        if self.out.capacity() > retain {
+            self.out = WipedVec::default();
+        } else {
+            self.out.clear();
+        }
+        self.out_pos = 0;
+        self.tail.commit(0);
+    }
+}
+impl Encoding<'_> {
     /// Unwritten bytes of automatic frames behind the caller's last one, in
     /// the first `len` bytes of `out`.
     fn automatic(&self, len: usize) -> usize {
-        len.saturating_sub(self.data_end.max(self.out_pos))
+        len.saturating_sub(self.queue.tail.data_end.max(self.queue.out_pos))
     }
 
     fn frame_size(&self, len: usize) -> usize {
-        len + header_len(len as u64, masks(self.endpoint.role()))
+        len + header_len(len as u64, masks(self.session.endpoint.role()))
     }
 
     fn check_data_room(&self, extra: usize) -> Result<(), WsError> {
-        let counted = self.pending() - self.automatic(self.out.len());
+        let counted = self.queue.pending() - self.automatic(self.queue.out.len());
         if self
+            .session
             .limits
             .accepts_output((counted as u64).saturating_add(extra as u64))
         {
@@ -131,16 +187,16 @@ impl OutputQueue {
         data: &[u8],
         fin: bool,
     ) -> Result<(), WsError> {
-        let fragments = Fragments::new(first, fin, data, &self.limits);
-        let encoded = fragments.encoded_len(masks(self.endpoint.role()));
+        let fragments = Fragments::new(first, fin, data, &self.session.limits);
+        let encoded = fragments.encoded_len(masks(self.session.endpoint.role()));
         self.check_data_room(encoded)?;
         self.make_room(encoded)?;
-        let before = self.out.len();
+        let before = self.queue.out.len();
         for piece in fragments {
             if let Err(e) = self.raw_frame(piece) {
                 // A key refill failed. Keep the previous Pong replaceable
                 // and roll back every frame of this send.
-                self.out.truncate(before);
+                self.queue.out.truncate(before);
                 return Err(e);
             }
         }
@@ -149,15 +205,14 @@ impl OutputQueue {
     }
 
     fn commit_data(&mut self) {
-        self.pong_at = None;
-        self.data_end = self.out.len();
+        self.queue.tail.commit(self.queue.out.len());
     }
 
     fn prepared(&mut self, frames: &[u8]) -> Result<(), WsError> {
         self.check_data_room(frames.len())?;
         self.make_room(frames.len())?;
         // budget: max_output: `check_data_room` above
-        self.out.extend_from_slice(frames);
+        self.queue.out.extend_from_slice(frames);
         self.commit_data();
         Ok(())
     }
@@ -166,12 +221,14 @@ impl OutputQueue {
     /// among the automatic frames.
     fn queue_ping(&mut self, payload: &[u8]) -> Result<bool, WsError> {
         let size = self.frame_size(payload.len());
-        let total = (self.pending() as u64).saturating_add(size as u64);
-        if !self.limits.accepts_output(total) || self.automatic(self.out.len()) + size > AUTOMATIC {
+        let total = (self.queue.pending() as u64).saturating_add(size as u64);
+        if !self.session.limits.accepts_output(total)
+            || self.automatic(self.queue.out.len()) + size > AUTOMATIC
+        {
             return Ok(false);
         }
         self.raw_control(Control::Ping, ControlRef::new(payload)?)?;
-        self.pong_at = None;
+        self.queue.tail.pong_at = None;
         Ok(true)
     }
 
@@ -189,11 +246,11 @@ impl OutputQueue {
     fn next_mask(&mut self) -> Result<Option<[u8; 4]>, WsError> {
         // A client whose key source fails does not send: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
-        match &mut self.endpoint {
+        match &mut self.session.endpoint {
             Endpoint::Client(m) => m
                 .next_key()
                 .inspect_err(|_| {
-                    crate::reports::Report::EntropyUnavailable.send(self.connection.get());
+                    crate::reports::Report::EntropyUnavailable.send(self.session.connection.get());
                 })
                 .map(Some)
                 .map_err(WsError::RandomUnavailable),
@@ -215,10 +272,12 @@ impl OutputQueue {
         let n = frame.encode_header_into(&mut header);
         // budget: max_output: every caller checked the frame against it,
         // plus `CONTROL_HEADROOM` for the automatic Pong and Close.
-        self.out.extend_from_slice(header.get(..n).unwrap_or(&[]));
-        let start = self.out.len();
-        self.out.extend_from_slice(payload);
-        if let (Some(k), Some(body)) = (frame.mask, self.out.get_mut(start..)) {
+        self.queue
+            .out
+            .extend_from_slice(header.get(..n).unwrap_or(&[]));
+        let start = self.queue.out.len();
+        self.queue.out.extend_from_slice(payload);
+        if let (Some(k), Some(body)) = (frame.mask, self.queue.out.get_mut(start..)) {
             apply_mask(body, k, 0);
         }
     }
@@ -229,19 +288,25 @@ impl OutputQueue {
     /// bytes already written) it goes straight there, so the old buffer,
     /// held until it is copied and zeroed, is at most half of it.
     fn make_room(&mut self, n: usize) -> Result<(), WsError> {
-        if self.out.capacity() - self.out.len() < n {
-            let wanted = self.out.len().saturating_add(n);
-            let limit = usize::try_from(self.limits.max_output().saturating_add(CONTROL_HEADROOM))
-                .unwrap_or(usize::MAX)
-                .saturating_add(self.out_pos);
-            let mut target = self.out.capacity().saturating_mul(2).max(wanted);
+        if self.queue.out.capacity() - self.queue.out.len() < n {
+            let wanted = self.queue.out.len().saturating_add(n);
+            let limit = usize::try_from(
+                self.session
+                    .limits
+                    .max_output()
+                    .saturating_add(CONTROL_HEADROOM),
+            )
+            .unwrap_or(usize::MAX)
+            .saturating_add(self.queue.out_pos);
+            let mut target = self.queue.out.capacity().saturating_mul(2).max(wanted);
             if target.saturating_mul(2) > limit {
                 target = limit;
             }
             let target = target.max(wanted);
             // budget: max_output: every caller checked what it adds against
             // it, plus `CONTROL_HEADROOM` for the automatic Pong and Close.
-            self.out
+            self.queue
+                .out
                 .move_to(crate::memory::replacement(wanted, target)?);
         }
         Ok(())
@@ -255,29 +320,29 @@ impl OutputQueue {
         // allows answering only the latest Ping, and it keeps a peer that
         // pings but never reads from growing the queue without bound.
         let start = self
-            .pong_at
-            .map(|offset| offset.get() - 1)
-            .filter(|&start| start >= self.out_pos)
-            .unwrap_or(self.out.len());
-        self.out.truncate(start);
-        self.pong_at = None;
-        if self.deferred.is_some() {
-            crate::reports::Report::PongSuppressed.send(self.connection.get());
+            .queue
+            .tail
+            .replaceable()
+            .unwrap_or(self.queue.out.len());
+        self.queue.out.truncate(start);
+        if self.queue.tail.deferred.is_some() {
+            crate::reports::Report::PongSuppressed.send(self.session.connection.get());
         }
         if self.pong_fits(payload.len()) {
-            self.deferred = None;
+            self.queue.tail.deferred = None;
             self.append_pong(payload, mask)?;
         } else {
             // budget: fixed: one control payload regardless of Ping count
-            let reply = self.deferred.get_or_insert_with(|| {
+            let reply = self.queue.tail.deferred.get_or_insert_with(|| {
                 Box::new(DeferredPong {
                     mask: None,
-                    payload: [0; MAX_CONTROL_PAYLOAD],
-                    len: 0,
+                    body: ReplyBody {
+                        bytes: [0; MAX_CONTROL_PAYLOAD],
+                        used: 0,
+                    },
                 })
             });
-            reply.payload[..payload.len()].copy_from_slice(&payload);
-            reply.len = payload.len();
+            reply.body.replace(payload);
             reply.mask = mask;
         }
         Ok(())
@@ -285,9 +350,13 @@ impl OutputQueue {
 
     fn pong_fits(&self, len: usize) -> bool {
         let size = self.frame_size(len);
-        self.automatic(self.out.len()) + size <= AUTOMATIC
-            && (self.pending() + size) as u64
-                <= self.limits.max_output().saturating_add(AUTOMATIC as u64)
+        self.automatic(self.queue.out.len()) + size <= AUTOMATIC
+            && (self.queue.pending() + size) as u64
+                <= self
+                    .session
+                    .limits
+                    .max_output()
+                    .saturating_add(AUTOMATIC as u64)
     }
 
     fn append_pong(
@@ -295,63 +364,41 @@ impl OutputQueue {
         payload: ControlRef<'_>,
         mask: Option<[u8; 4]>,
     ) -> Result<(), WsError> {
-        let start = self.out.len();
+        let start = self.queue.out.len();
         self.make_room(self.frame_size(payload.len()))?;
         self.append_frame(Piece::control(Control::Pong, payload), mask);
-        self.pong_at = NonZeroUsize::new(start + 1);
+        self.queue.tail.pong_at = NonZeroUsize::new(start + 1);
         Ok(())
     }
 
     /// Takes back the automatic Pong that is still owed, if none of it was
     /// written. `advance` forgets where it starts once a byte of it was.
-    fn withdraw_pong(&mut self) {
-        self.deferred = None;
-        if let Some(offset) = self.pong_at.take() {
-            self.out.truncate(offset.get() - 1);
-        }
-    }
-
-    fn reset(&mut self, retain: usize) {
-        if self.out.capacity() > retain {
-            self.out = WipedVec::default();
-        } else {
-            self.out.clear();
-        }
-        self.out_pos = 0;
-        self.data_end = 0;
-        self.pong_at = None;
-    }
-
     fn advance(&mut self, n: usize) -> Result<(), WsError> {
-        let before = self.out_pos;
-        self.out_pos += n;
-        self.bytes_out = self
+        let before = self.queue.out_pos;
+        self.queue.out_pos += n;
+        self.queue.bytes_out = self
+            .queue
             .bytes_out
-            .saturating_add((self.out_pos - before) as u64);
-        if self
-            .pong_at
-            .is_some_and(|offset| offset.get() <= self.out_pos)
-        {
-            // Part of the Pong is on the wire: it can no longer be replaced.
-            self.pong_at = None;
-        }
-        if self.out_pos == self.out.len() {
-            self.reset(self.limits.retain());
-        } else if self.out_pos > OUT_COMPACT && self.out_pos > self.out.len() / 2 {
-            self.out.discard_prefix(self.out_pos);
-            self.pong_at = self
-                .pong_at
-                .and_then(|offset| NonZeroUsize::new(offset.get() - self.out_pos));
-            self.data_end = self.data_end.saturating_sub(self.out_pos);
-            self.out_pos = 0;
+            .saturating_add((self.queue.out_pos - before) as u64);
+        let compact =
+            self.queue.out_pos > OUT_COMPACT && self.queue.out_pos > self.queue.out.len() / 2;
+        let rebase = if compact { self.queue.out_pos } else { 0 };
+        self.queue.tail.advance(self.queue.out_pos, rebase);
+        if self.queue.out_pos == self.queue.out.len() {
+            self.queue.reset(self.session.limits.retain());
+        } else if compact {
+            self.queue.out.discard_prefix(rebase);
+            self.queue.out_pos = 0;
         }
         if self
+            .queue
+            .tail
             .deferred
             .as_ref()
-            .is_some_and(|reply| self.pong_fits(reply.len))
-            && let Some(reply) = self.deferred.take()
+            .is_some_and(|reply| self.pong_fits(reply.body.view().len()))
+            && let Some(reply) = self.queue.tail.deferred.take()
         {
-            self.append_pong(ControlRef::new(&reply.payload[..reply.len])?, reply.mask)?;
+            self.append_pong(reply.body.view(), reply.mask)?;
         }
         Ok(())
     }
@@ -359,39 +406,54 @@ impl OutputQueue {
 
 /// Output side and connection phase, shared with a split sender so it can
 /// queue a Close while the reader lends an event.
-pub(super) struct Writer {
+pub(super) struct Session {
     pub(super) phase: Phase,
+    pub(super) limits: Limits,
+    pub(super) allocation_failed: bool,
+    endpoint: Endpoint,
+    connection: super::Id,
+}
+pub(super) struct Writer {
+    pub(super) session: Session,
     pub(super) queue: OutputQueue,
     pub(super) sending: Option<MessageKind>,
     pub(super) messages_out: u64,
 }
 
 impl Writer {
+    fn encoding(&mut self) -> Encoding<'_> {
+        Encoding {
+            queue: &mut self.queue,
+            session: &mut self.session,
+        }
+    }
+
     pub(super) fn new(endpoint: Endpoint, connection: super::Id) -> Self {
         Self {
-            phase: Phase::Open(InputEnd::Reading),
+            session: Session {
+                phase: Phase::Open(InputEnd::Reading),
+                limits: Limits::new(),
+                endpoint,
+                connection,
+                allocation_failed: false,
+            },
             sending: None,
             messages_out: 0,
             queue: OutputQueue {
-                endpoint,
-                connection,
                 out: WipedVec::default(),
                 out_pos: 0,
-                pong_at: None,
-                deferred: None,
-                data_end: 0,
-                limits: Limits::new(),
+                tail: Tail::default(),
                 bytes_out: 0,
             },
         }
     }
 
     pub(super) fn connection(&self) -> u64 {
-        self.queue.connection.get()
+        self.session.connection.get()
     }
 
     pub(super) fn role(&self) -> Role {
-        self.queue.endpoint.role()
+        self.session.endpoint.role()
     }
 
     pub(super) fn bytes_out(&self) -> u64 {
@@ -402,10 +464,11 @@ impl Writer {
         self.queue.out.capacity()
             + self
                 .queue
+                .tail
                 .deferred
                 .as_deref()
                 .map_or(0, core::mem::size_of_val)
-            + match &self.queue.endpoint {
+            + match &self.session.endpoint {
                 Endpoint::Client(masks) => masks.heap(),
                 _ => 0,
             }
@@ -418,18 +481,18 @@ impl Writer {
     }
 
     pub(super) fn release_masks(&mut self) {
-        if let Endpoint::Client(masks) = &mut self.queue.endpoint {
+        if let Endpoint::Client(masks) = &mut self.session.endpoint {
             masks.release();
         }
     }
 
     pub(super) fn queue_ping(&mut self, payload: &[u8]) -> Result<bool, WsError> {
         self.check_can_send()?;
-        self.queue.queue_ping(payload)
+        self.encoding().queue_ping(payload)
     }
 
     pub(super) fn queue_pong(&mut self, payload: ControlRef<'_>) -> Result<(), WsError> {
-        self.queue
+        self.encoding()
             .queue_pong(payload)
             .map_err(|error| self.reply_mask_failed(error))
     }
@@ -449,7 +512,7 @@ impl Writer {
     /// follow the Close that tells of a failure.
     pub(super) fn end(&mut self, by: ClosedBy) {
         self.queue.withdraw_pong();
-        self.phase.close(by);
+        self.session.phase.close(by);
     }
 
     pub(super) fn check_whole(&self) -> Result<(), WsError> {
@@ -462,7 +525,7 @@ impl Writer {
 
     fn send_message(&mut self, data: Data<'_>) -> Result<(), WsError> {
         self.check_whole()?;
-        self.queue
+        self.encoding()
             .write_fragments(Some(data.kind()), data.bytes(), true)
             .map_err(unsent)?;
         self.messages_out = self.messages_out.saturating_add(1);
@@ -479,7 +542,7 @@ impl Writer {
                 return Err(WsError::Refused(CallRefusal::OtherKindInProgress));
             }
         };
-        self.queue
+        self.encoding()
             .write_fragments(opcode, data.bytes(), fin)
             .map_err(unsent)?;
         self.sending = if fin { None } else { Some(kind) };
@@ -492,9 +555,9 @@ impl Writer {
     fn send_control(&mut self, opcode: Control, payload: &[u8]) -> Result<(), WsError> {
         self.check_can_send()?;
         let payload = ControlRef::new(payload)?;
-        self.queue
-            .check_data_room(self.queue.frame_size(payload.len()))?;
-        self.queue.control(opcode, payload).map_err(unsent)
+        let encoding = self.encoding();
+        encoding.check_data_room(encoding.frame_size(payload.len()))?;
+        self.encoding().control(opcode, payload).map_err(unsent)
     }
 
     fn close(&mut self, frame: Option<(CloseCode, &str)>) -> Result<(), WsError> {
@@ -503,35 +566,42 @@ impl Writer {
             .map(|(code, reason)| crate::CloseFrame::new(code, reason)?.initiate(self.role()))
             .transpose()?;
         self.queue_close(frame).map_err(unsent)?;
-        self.phase.sent_close();
+        self.session.phase.sent_close();
         Ok(())
     }
 
     fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        if masks(self.queue.endpoint.role()) {
+        if masks(self.session.endpoint.role()) {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
         self.check_whole()?;
-        if !self.queue.limits.accepts_fragment(message.largest_frame()) {
+        if !self
+            .session
+            .limits
+            .accepts_fragment(message.largest_frame())
+        {
             return Err(WsError::Refused(CallRefusal::PreparedFrameTooLarge));
         }
-        self.queue.prepared(message.as_bytes()).map_err(unsent)?;
+        self.encoding()
+            .prepared(message.as_bytes())
+            .map_err(unsent)?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }
 
     /// Discards bytes that can no longer be written to this transport.
     pub(super) fn abandon_output(&mut self) {
-        self.queue.deferred = None;
+        self.queue.tail.deferred = None;
         self.queue.reset(0);
     }
 
     pub(super) fn wipe(&mut self) {
         self.abandon_output();
-        if let Endpoint::Client(masks) = &mut self.queue.endpoint {
+        self.session.allocation_failed = false;
+        if let Endpoint::Client(masks) = &mut self.session.endpoint {
             masks.wipe();
         }
-        self.phase.close(ClosedBy::Wiped);
+        self.session.phase.close(ClosedBy::Wiped);
     }
 
     pub(super) fn queue_close(
@@ -549,7 +619,7 @@ impl Writer {
             }
             None => 0,
         };
-        self.queue
+        self.encoding()
             .control(Control::Close, ControlRef::new(&payload[..len])?)
     }
 
@@ -564,11 +634,11 @@ impl Writer {
     fn fail(&mut self, failure: crate::error::EngineFailure) -> WsError {
         let e = failure.error;
         // A terminal transition must only report the first failure.
-        if matches!(self.phase, Phase::Closed { .. }) {
+        if matches!(self.session.phase, Phase::Closed { .. }) {
             return e;
         }
         if let Some(code) = failure.reply()
-            && matches!(self.phase, Phase::Open(_))
+            && matches!(self.session.phase, Phase::Open(_))
         {
             // A client may fail to obtain a mask for this Close, and then
             // ends without one. The original failure stands, and what was
@@ -586,7 +656,7 @@ impl Writer {
     }
 
     fn check_can_send(&self) -> Result<(), WsError> {
-        self.phase.check_can_send()
+        self.session.phase.check_can_send()
     }
 }
 
@@ -774,7 +844,7 @@ impl Connection {
             self.output_moved();
         }
         self.writer
-            .queue
+            .encoding()
             .advance(n)
             .map_err(|e| self.writer.on_error(e))
     }

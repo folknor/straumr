@@ -137,7 +137,7 @@ fn test_write_failure_deadline_while_parsing_buffered_input() {
         Err(WsError::Refused(CallRefusal::ConnectionFailed))
     );
     assert!(matches!(
-        conn.writer.phase,
+        conn.writer.session.phase,
         Phase::Closed {
             transport: TransportEnd::Broken,
             ..
@@ -354,7 +354,7 @@ fn test_reassembly_large_buffer_released_after_delivery() {
         }
     }
     assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
-    assert_eq!(conn.reader.msg.capacity(), 0);
+    assert_eq!(conn.reader.data.msg.capacity(), 0);
 }
 
 #[test]
@@ -844,7 +844,7 @@ fn receive_large_frames_use_bounded_intermediate_storage() {
             } else {
                 assert!(matches!(conn.poll_message(), Ok(Polled::NeedInput)));
                 if expected == 17 && reads == 1 {
-                    assert_eq!(conn.reader.msg.capacity(), 128 << 10);
+                    assert_eq!(conn.reader.data.msg.capacity(), 128 << 10);
                 }
             }
         }

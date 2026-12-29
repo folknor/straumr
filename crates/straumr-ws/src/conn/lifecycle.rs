@@ -123,7 +123,7 @@ impl Phase {
 impl Writer {
     /// Echo only the code, and only if we have not already sent Close.
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
-        if self.phase.state() == State::Open {
+        if self.session.phase.state() == State::Open {
             self.queue_close(code.map(|code| crate::CloseFrame { code, reason: "" }))
                 .map_err(|error| self.reply_mask_failed(error))?;
         }
@@ -136,7 +136,7 @@ impl Connection {
     /// No further input will be parsed. Never queue a Close on a broken
     /// stream or past the deadline, and preserve an existing outcome.
     pub(crate) fn give_up(&mut self, why: GiveUp) {
-        let by = match self.writer.phase {
+        let by = match self.writer.session.phase {
             Phase::Closed {
                 by,
                 transport: TransportEnd::Draining(_),
@@ -151,7 +151,7 @@ impl Connection {
             }
             GiveUp::Transport => TransportEnd::Broken,
         };
-        self.writer.phase = Phase::Closed { by, transport };
+        self.writer.session.phase = Phase::Closed { by, transport };
         self.writer.abandon_output();
         self.output_moved();
     }
@@ -159,7 +159,7 @@ impl Connection {
     /// Whether the peer's Close is what ended the connection, and no failure.
     pub(crate) fn closed_by_peer(&self) -> bool {
         matches!(
-            self.writer.phase,
+            self.writer.session.phase,
             Phase::Closed {
                 by: ClosedBy::PeerClose,
                 ..
@@ -170,7 +170,7 @@ impl Connection {
     /// Whether the transport itself has failed, in either direction.
     pub(crate) fn transport_broken(&self) -> bool {
         matches!(
-            self.writer.phase,
+            self.writer.session.phase,
             Phase::Closed {
                 transport: TransportEnd::Broken,
                 ..
@@ -184,14 +184,14 @@ impl Connection {
         if let Phase::Closed {
             by,
             transport: TransportEnd::Draining(_),
-        } = self.writer.phase
+        } = self.writer.session.phase
         {
             // Waiting only for peer EOF after a successful flush is normal.
             if unflushed || self.buffered_output() != 0 {
                 self.give_up(GiveUp::CloseTimeout);
                 return;
             }
-            self.writer.phase = Phase::Closed {
+            self.writer.session.phase = Phase::Closed {
                 by,
                 transport: TransportEnd::TimedOut,
             };
@@ -227,7 +227,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn should_close_transport(&self) -> bool {
-        let drain = match self.writer.phase {
+        let drain = match self.writer.session.phase {
             Phase::Closed {
                 transport: TransportEnd::TimedOut | TransportEnd::Broken,
                 ..
@@ -241,7 +241,7 @@ impl Connection {
     /// A driver supplies the actual flush state. Abandonment permits
     /// teardown but does not make a flushing shutdown safe.
     pub(crate) fn transport_end(&self, drain: Drain) -> bool {
-        let Phase::Closed { by, transport } = self.writer.phase else {
+        let Phase::Closed { by, transport } = self.writer.session.phase else {
             return false;
         };
         match drain {

@@ -41,14 +41,6 @@ place is said in the hygiene accounts.
 
 # Frames and messages
 
-## WSK-030 - Receiving has several responsibilities in one place
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-3. **Separate session state from the byte queue.** Today the reader obtains limits from `writer.queue`, the connection obtains role and ID there, phase is on Writer, and an allocation failure during output advance is latched in Reader. Put immutable identity, current settings, phase and pending terminal error in session state. Split borrows between reader storage and a send capability over session and queue so `poll_split` stays possible. Keep transport flush evidence in the driver. `Phase`, `Drain` and `transport_end` already express why a closed parser and a finished transport differ.
-4. **Give the queue ownership of its tail transitions.** `pong_at` is a one-based optional offset, `data_end` separates counted bytes from the automatic suffix, and a deferred boxed reply holds a mask, array and independent length. Queueing, replacement, commit, partial advance, compaction, withdrawal and reset each maintain parts of that relationship. Encapsulate the replaceable suffix and bounded deferred reply, with one operation to rebase offsets. Keep the contiguous output slice and transactional rollback on mask failure. An earlier automatic suffix becomes counted when a caller frame commits. The property that automatic frames take no room specifically starts from an empty queue. Preserve that qualification.
-5. **Divide receive by responsibility.** Extract an input window owning position, filled extent, promotion and outstanding loans. Put the frame cursor and reassembly into a data receiver whose text variant owns the UTF-8 carry. Keep the complete-frame borrowing path and moving or swapping large buffers as delivery strategies over the same completion result. Isolate control effects from delivery. Move general wiped storage out of `conn::memory` because opening buffers, extra headers, refusal values and handshake text all depend on it. Keep growth claims with reassembly. HTTP core's internal FieldBlock is not directly interchangeable with wiped refusal storage. Preserve order, case, arbitrary field bytes and wiping on growth.
-
 # Timers
 
 # Drivers

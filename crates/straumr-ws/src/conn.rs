@@ -233,7 +233,7 @@ impl fmt::Debug for Connection {
             .field("state", &self.state())
             .field("buffered_input", &self.reader.buffered())
             .field("pending_output", &self.buffered_output())
-            .field("limits", &self.writer.queue.limits)
+            .field("limits", &self.writer.session.limits)
             .finish()
     }
 }
@@ -313,7 +313,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.writer.queue.limits = limits;
+        self.writer.session.limits = limits;
         self
     }
 
@@ -326,7 +326,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn limits(&self) -> &Limits {
-        &self.writer.queue.limits
+        &self.writer.session.limits
     }
 
     /// The number that the diagnostic events about this connection have. Nothing else in the
@@ -364,7 +364,7 @@ impl Connection {
     /// See [`State`].
     #[must_use]
     pub fn state(&self) -> State {
-        self.writer.phase.state()
+        self.writer.session.phase.state()
     }
 
     /// Whether the connection is [`State::Open`]: neither end has sent a
@@ -498,9 +498,9 @@ impl Connection {
             frames_in: r.frames_in,
             messages_in: r.messages_in,
             messages_out: w.messages_out,
-            pings_in: r.pings_in,
-            pongs_in: r.pongs_in,
-            closes_in: r.closes_in,
+            pings_in: r.controls.pings_in,
+            pongs_in: r.controls.pongs_in,
+            closes_in: r.controls.closes_in,
         }
     }
 }
