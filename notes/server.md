@@ -49,16 +49,6 @@ place is said in the hygiene accounts.
 
 `admission.rs::AcceptBackoff::fail` and `blocking/listener.rs::Starter::retry_at` both make accept_retry a system-time pause capped by `straumr_time::wait_step`. The latter is used for poll and worker failures. They agree even for MAX, which here means one MAX_WAIT pause, unlike an unlimited admission deadline. Give the interval a nonzero type and a single method for the real retry instant. Keep per-listener failure streaks independent. `admission.rs::a_wait_without_a_limit_is_not_timed_but_a_pause_ends` fixes this distinction.
 
-## SRV-005 - What is checked first depends on the entry point
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Validation depends on the entry point.** `blocking::Config::validate` checks admission first and then cancellation with keep-alive. `Server::serve` checks cancellation without context after binding. `Stub::start_with_retention` checks the latter before binding, so a configuration with cancellation and keep-alive gets a different first reason there. `blocking::serve_connection` checks only `validate_simple` and still samples the supplied clock and constructs the driver before returning that error. Ignoring listener-only settings on a caller-owned stream is reasonable. Make the mode an input to one validation operation, return a checked configuration before consulting a clock or opening resources, and explicitly define precedence. A table crossing mode, cancellation, persistence and zero retry can enforce this. The existing tests of cancellation alone do not settle combinations.
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-Split standalone connection settings from listener admission. `serve_connection` receives the entire Config and checks only `validate_simple`. `Server::bind/from_listener` check `validate`, `serve` adds the simple check later, and Stub checks simple first. A zero accept retry is irrelevant standalone. Combined invalid cancellation and persistence can report different settings first. A validated listener configuration should contain a positive retry interval (`NonZeroDuration` already exists), and a context-enabled single-exchange mode should be the only place to request disconnect monitoring. Make the poll interval part of that option. Keep the wire body limit and collection limit independent.
-
 ## SRV-006 - The state for a stop is kept twice and changed in order
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
@@ -853,12 +843,6 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
 
 **Concurrent matching and inspection have different orderings.** `Incomplete::complete` appends to the capped call log before invoking matchers. The remaining count is checked before a matcher and checked again before reservation. Two calls can both run the same single-use matcher, and the later logged call can claim the rule first. The second check protects the count. It does not make matcher side effects run once or make log order equal reservation order. Document that distinction, assign a sequence at capture and store the eventual rule alongside it if callers need correlation. Use barrier-controlled matchers to pin the contract. Keep application callbacks outside the locks.
-
-## SRV-114 - The stub needs IPv4
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**The fixture requires IPv4 loopback.** `Stub::start_with_retention` binds the literal loopback address and port zero. Tests repeat the address, including the embedded setup failure test. On an IPv6-only host startup fails before any fixture runs. Accept a prebound loopback listener or an explicit address family and make the default selection one operation. Preserve the loopback restriction. Exercise both families where supported and verify `url()` against the actual bound address. The Windows internal wake pair already tries both families for a different purpose.
 
 ## SRV-115 - A disconnect of the stub is a made-up 200
 

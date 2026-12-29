@@ -426,12 +426,16 @@ fn a_setting_that_cannot_be_used_is_found_in_the_error() {
     };
     let listening = Server::bind("127.0.0.1:0", config.clone()).unwrap();
     let served = listening.serve(handler).unwrap_err();
+    let mut standalone = config.clone();
+    standalone.transport.clocks.monotonic = Some(straumr_test_support::AskedClock::new(|| {
+        panic!("validated too late")
+    }));
     let driven = serve_connection(
         SlowWriter {
             request: GET,
             clock: HandClock::new(),
         },
-        config.clone(),
+        standalone,
         straumr_server::blocking::ConnectionInfo::default(),
         straumr_server::EventSink::default(),
         handler,

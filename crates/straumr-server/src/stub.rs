@@ -307,9 +307,28 @@ impl Stub {
         config: Config,
         limit: usize,
     ) -> io::Result<Self> {
-        config.validate_simple()?;
-        let server = Server::bind("127.0.0.1:0", config)?;
+        config.validate_for(crate::blocking::Mode::SimpleListener)?;
+        let server = Server::bind(&loopback_addresses()[..], config)?;
         Self::start_on(server, rules, limit, Listen::ready)
+    }
+
+    /// Use a listener already bound to an IPv4 or IPv6 loopback address.
+    pub fn from_listener(
+        listener: std::net::TcpListener,
+        rules: Vec<Rule>,
+        config: Config,
+        limit: usize,
+    ) -> io::Result<Self> {
+        config.validate_for(crate::blocking::Mode::SimpleListener)?;
+        if !listener.local_addr()?.ip().is_loopback() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::start_on(
+            Server::from_listener(listener, config)?,
+            rules,
+            limit,
+            Listen::ready,
+        )
     }
 
     fn start_on(
@@ -384,9 +403,16 @@ impl Stub {
     }
 }
 
+fn loopback_addresses() -> [SocketAddr; 2] {
+    [
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+    ]
+}
+
 #[test]
 fn listener_setup_failure_reaches_the_stub_caller() {
-    let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+    let server = Server::bind(&loopback_addresses()[..], Config::default()).unwrap();
     let fail = |_| Err(io::ErrorKind::OutOfMemory.into());
     let result = Stub::start_on(server, Vec::new(), 0, fail);
     assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));

@@ -795,6 +795,12 @@ fn listener_configuration_precedes_address_resolution() {
     }
     for (monitor, persistent, retry, fault) in [
         (false, true, Duration::MAX, None),
+        (
+            true,
+            true,
+            Duration::ZERO,
+            Some(InvalidSetting::NoAcceptRetry),
+        ),
         (true, false, Duration::from_nanos(1), None),
         (
             false,
@@ -820,7 +826,11 @@ fn listener_configuration_precedes_address_resolution() {
         config.transport.connection_timeout = Duration::ZERO;
         config.exchange.head_timeouts.head = Duration::ZERO;
         config.admission.handshake_timeout = Duration::ZERO;
-        let simple = config.validate_simple().err();
+        let simple = config.validate_for(Mode::Standalone).err();
+        assert_eq!(
+            config.validate_for(Mode::SimpleListener).err(),
+            fault.or(simple)
+        );
         assert_eq!(
             simple,
             monitor.then_some(InvalidSetting::CancelWithoutContext)

@@ -205,21 +205,32 @@ pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
     ReadBody(F),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    ContextListener,
+    SimpleListener,
+    Standalone,
+}
+
 impl Config {
     /// Check the settings shared by both listener entry points. Monitoring
     /// also requires [Server::serve_with_context], which receives cancellation.
     /// A zero timeout is an immediate deadline, including for writes and
     /// collection. A request without a body needs no collection time.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
-        self.admission.validate()?;
-        if self.cancel_on_disconnect && self.exchange.keep_alive {
-            return Err(InvalidSetting::CancelWithKeepAlive);
-        }
-        Ok(())
+        self.validate_for(Mode::ContextListener)
     }
 
-    pub(crate) fn validate_simple(&self) -> Result<(), InvalidSetting> {
-        if self.cancel_on_disconnect {
+    // Listener admission and persistence precede handler compatibility.
+    // A caller-owned stream has no admission policy or context handler.
+    pub(crate) fn validate_for(&self, mode: Mode) -> Result<(), InvalidSetting> {
+        if mode != Mode::Standalone {
+            self.admission.validate()?;
+            if self.cancel_on_disconnect && self.exchange.keep_alive {
+                return Err(InvalidSetting::CancelWithKeepAlive);
+            }
+        }
+        if mode != Mode::ContextListener && self.cancel_on_disconnect {
             return Err(InvalidSetting::CancelWithoutContext);
         }
         Ok(())
@@ -281,12 +292,12 @@ where
         #[cfg(feature = "web")]
         exchange: None,
     };
-    let simple_only = config.validate_simple();
+    config
+        .validate_for(Mode::Standalone)
+        .map_err(|error| Failed::from(error).ended(Phase::Setup))?;
     let start = config.transport.clocks.now();
     let driver = Driver::new(config, start, None, whose);
-    let served = simple_only
-        .map_err(Failed::from)
-        .and_then(|()| driver.drive(&mut stream, &|head, _| simple(handler(head))));
+    let served = driver.drive(&mut stream, &|head, _| simple(handler(head)));
     // There is nothing to report any more.
     drop(events);
     served.map_err(|failed| failed.ended(driver.io.current()))

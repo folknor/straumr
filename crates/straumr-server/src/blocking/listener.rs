@@ -692,7 +692,7 @@ impl Server {
         H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
     {
-        self.config.validate_simple()?;
+        self.config.validate_for(Mode::SimpleListener)?;
         self.serve_with_context(move |head, _| simple(handler(head)))
     }
 
