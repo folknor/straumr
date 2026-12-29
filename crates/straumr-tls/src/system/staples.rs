@@ -47,15 +47,14 @@ pub(super) fn judge(
 /// a detail that only this crate minds is no reason to miss a revocation.
 fn paired<'a>(cert: &'a [u8], issuer: &'a [u8], policy: &SignaturePolicy) -> Option<Pair<'a>> {
     let (cert, issuer) = (Parts::of(cert)?, Parts::of(issuer)?);
-    let key = issuer.key(policy)?;
-    Some(Pair {
-        serial: cert.serial()?,
-        issuer_name: cert.issuer,
-        subject: issuer.subject,
-        spki: issuer.spki,
-        usage: issuer.usage_for(&key)?,
-        key,
-    })
+    Pair::platform(
+        cert.serial()?,
+        cert.issuer,
+        issuer.subject,
+        issuer.spki,
+        policy,
+        || issuer.usage(),
+    )
 }
 
 /// Where the peer sent `cert` first.

@@ -4,9 +4,7 @@ use super::revocation::{Pair, Staple};
 use super::search::SignatureWork;
 use crate::signature_registry::SignaturePolicy;
 use crate::system::Server;
-use crate::x509::{
-    Error, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, ocsp::OcspCheckError,
-};
+use crate::x509::{Error, OcspCertStatus, OcspCheckOptions, OcspError, ocsp::OcspCheckError};
 use alloc::vec::Vec;
 use straumr_diagnostics::StapleRejection;
 
@@ -25,15 +23,7 @@ pub(crate) struct StapleChecks<'a> {
 impl<'a> StapleChecks<'a> {
     /// Reads what the server stapled. `None` if that is nothing.
     pub(crate) fn of(server: &Server<'a>, policy: &'a SignaturePolicy) -> Option<Self> {
-        let staples: Vec<_> = server
-            .staples()
-            .iter()
-            .enumerate()
-            .filter_map(|(entry, staple)| {
-                let response = OcspResponse::from_der(staple.clone()?);
-                Some(Staple { entry, response })
-            })
-            .collect();
+        let staples = Staple::decode(server.staples(), |_| true);
         (!staples.is_empty()).then(|| Self {
             work: SignatureWork::new(server.judgement()),
             options: OcspCheckOptions::new(policy, server.time().instant()),
@@ -71,10 +61,7 @@ impl<'a> StapleChecks<'a> {
                         }
                         OcspCertStatus::Unknown => StapleRejection::StatusUnknown,
                     },
-                    Err(OcspCheckError::SignatureLimit) => {
-                        return Err(CertificateReason::Limit(PathLimit::Signatures).into());
-                    }
-                    Err(error) => of_check(&error),
+                    Err(error) => of_check(&error)?,
                 }
             }
         };
@@ -101,11 +88,13 @@ fn of_response(error: &OcspError) -> StapleRejection {
     }
 }
 
-fn of_check(error: &OcspCheckError) -> StapleRejection {
-    match error {
+fn of_check(error: &OcspCheckError) -> Result<StapleRejection, Fault> {
+    Ok(match error {
+        OcspCheckError::SignatureLimit => {
+            return Err(CertificateReason::Limit(PathLimit::Signatures).into());
+        }
         OcspCheckError::KeyPolicy
         | OcspCheckError::SignaturePolicy
-        | OcspCheckError::SignatureLimit
         | OcspCheckError::X509(Error::UnsupportedAlgorithm) => StapleRejection::Algorithm,
         OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,
         // What is left to read once there is a pair are the certificates in the response.
@@ -127,5 +116,13 @@ fn of_check(error: &OcspCheckError) -> StapleRejection {
         OcspCheckError::NonceMissing
         | OcspCheckError::InvalidNonce(_)
         | OcspCheckError::NonceMismatch => StapleRejection::Unreadable,
-    }
+    })
+}
+
+#[test]
+fn exhaustion_is_never_an_algorithm_skip() {
+    assert_eq!(
+        of_check(&OcspCheckError::SignatureLimit),
+        Err(CertificateReason::Limit(PathLimit::Signatures).into())
+    );
 }

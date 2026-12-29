@@ -24,7 +24,7 @@ use crate::x509::limits::VERIFY_LIMITS;
 use crate::x509::{
     KeyPurpose, KeyUsage, SerialNumber, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
-    ocsp::{Embedded, OcspCheckError},
+    ocsp::{CandidateSigner, OcspCheckError},
 };
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -32,7 +32,7 @@ use crate::signature_registry::{SignaturePolicy, Use};
 use crate::x509::{
     Certificate, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, OcspSigner, Time,
 };
-use alloc::boxed::Box;
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 
 impl OcspResponse {
     /// Checks the response using [`SignaturePolicy::modern()`] for every signature.
@@ -81,10 +81,13 @@ impl OcspResponse {
         issuer: &Certificate,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
-        let mut pair = Pair::of(leaf, issuer.subject_der()?, issuer.spki_der()?, opts)?;
-        if matches!(pair.key, AnyPublicKey::MlDsa(_)) {
-            pair.usage = issuer.key_usage()?;
-        }
+        let pair = Pair::of(
+            leaf,
+            issuer.subject_der()?,
+            issuer.spki_der()?,
+            opts,
+            Some(issuer),
+        )?;
         Ok(self.check_with_allowance(&pair, opts)?.into_status())
     }
 
@@ -113,7 +116,7 @@ impl OcspResponse {
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let pair = Pair::of(leaf, issuer_name_der, issuer_spki_der, opts)?;
+        let pair = Pair::of(leaf, issuer_name_der, issuer_spki_der, opts, None)?;
         self.check_with_allowance(&pair, opts)
     }
 
@@ -136,22 +139,13 @@ impl OcspResponse {
         opts: &OcspCheckOptions<'_>,
         mut charge: impl FnMut() -> Result<(), OcspCheckError>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let mut signer = Err(OcspCheckError::ResponderId);
-        for candidate in self.signers(&[pair.subject, pair.issuer_name], pair.spki)? {
-            signer = issuer_usage(&pair.key, pair.usage, candidate.is_some())
-                .and_then(|()| {
-                    authenticate(self, candidate, pair.subject, &pair.key, opts, &mut charge)
-                })
-                .map(|cert| match cert {
-                    None => OcspSigner::Issuer,
-                    Some(cert) => OcspSigner::Delegated(cert.fields.into_certificate()),
-                });
-            if matches!(signer, Ok(_) | Err(OcspCheckError::SignatureLimit)) {
-                break;
-            }
-        }
-        let signer = signer?;
-        let status = self.checked_status(&pair.serial, pair.issuer_name, pair.spki, opts)?;
+        let (signer, status) = pair.evaluate(self, opts, |candidate| {
+            authenticate(self, candidate, &pair.authority, opts, &mut charge).map(|cert| match cert
+            {
+                None => OcspSigner::Issuer,
+                Some(cert) => OcspSigner::Delegated(cert.fields.into_certificate()),
+            })
+        })?;
         Ok(VerifiedStaple::authenticated(status, signer))
     }
 
@@ -191,20 +185,67 @@ impl OcspResponse {
 /// What a response is checked by: of a certificate what tells it from others, and of the one
 /// that issued it what verifies. Nothing else in the two certificates matters here.
 pub(crate) struct Pair<'a> {
-    pub(crate) serial: SerialNumber,
-    /// The issuer's name as the certificate has it, for the `CertID` and beside the other for
-    /// the signer. A platform can pair two certificates whose names are equal and encoded
-    /// differently.
-    pub(crate) issuer_name: &'a [u8],
-    /// The issuer's name as its own certificate has it, which one for a responder repeats.
-    pub(crate) subject: &'a [u8],
-    /// Original issuer SPKI. A `CertID` hashes the public key bits extracted from it.
-    pub(crate) spki: &'a [u8],
-    /// The key in it, admitted by the policy for chains.
-    pub(crate) key: AnyPublicKey,
-    /// Of the issuer. It counts for ML-DSA alone. For any other key whoever paired the two has
-    /// established it, and `Absent` will do.
-    pub(crate) usage: KeyUsage,
+    target: Target<'a>,
+    authority: Authority<'a>,
+}
+
+struct Target<'a> {
+    serial: Cow<'a, SerialNumber>,
+    // Preserve the child's encoding for CertID even on platforms that
+    // link names with different encodings.
+    issuer_name: &'a [u8],
+}
+
+struct Authority<'a> {
+    subject: &'a [u8],
+    spki: &'a [u8],
+    key: Cow<'a, AnyPublicKey>,
+    usage: Usage,
+}
+
+#[derive(Clone, Copy)]
+enum Usage {
+    Established,
+    Certificate(KeyUsage),
+}
+
+fn needs_usage(key: &AnyPublicKey) -> bool {
+    match key {
+        AnyPublicKey::MlDsa(_) => true,
+        AnyPublicKey::Rsa(_)
+        | AnyPublicKey::RsaPss(..)
+        | AnyPublicKey::Ecdsa(_)
+        | AnyPublicKey::X25519(_) => false,
+    }
+}
+
+enum Failure {
+    Ordinary,
+    Responder,
+    Exhausted,
+}
+
+trait SignerFailure: From<OcspCheckError> {
+    fn kind(&self) -> Failure;
+}
+
+impl SignerFailure for OcspCheckError {
+    fn kind(&self) -> Failure {
+        match self {
+            Self::SignatureLimit => Failure::Exhausted,
+            _ => Failure::Ordinary,
+        }
+    }
+}
+
+impl SignerFailure for CertificateReason {
+    fn kind(&self) -> Failure {
+        match self {
+            Self::Limit(_) => Failure::Exhausted,
+            Self::OcspResponse(OcspRefusal::Responder(_)) => Failure::Responder,
+            _ => Failure::Ordinary,
+        }
+    }
 }
 
 impl<'a> Pair<'a> {
@@ -213,22 +254,109 @@ impl<'a> Pair<'a> {
         subject: &'a [u8],
         spki: &'a [u8],
         opts: &OcspCheckOptions<'_>,
+        issuer: Option<&Certificate>,
     ) -> Result<Self, OcspCheckError> {
-        Ok(Self {
-            // By the policy that judges the chain, so a lowered RSA floor that verifies the
-            // chain also reads its issuer here.
-            key: opts.policy.key_from_spki(Use::Chain, spki)?,
+        let key = opts.policy.key_from_spki(Use::Chain, spki)?;
+        let target = Target {
             issuer_name: cert.issuer_der()?,
-            serial: cert.serial_number()?,
-            subject,
-            spki,
-            usage: KeyUsage::Absent,
+            serial: Cow::Owned(cert.serial_number()?),
+        };
+        let usage = match issuer {
+            Some(issuer) if needs_usage(&key) => Usage::Certificate(issuer.key_usage()?),
+            _ => Usage::Established,
+        };
+        Ok(Self {
+            target,
+            authority: Authority {
+                subject,
+                spki,
+                key: Cow::Owned(key),
+                usage,
+            },
         })
+    }
+
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    pub(crate) fn platform(
+        serial: SerialNumber,
+        issuer_name: &'a [u8],
+        subject: &'a [u8],
+        spki: &'a [u8],
+        policy: &SignaturePolicy,
+        usage: impl FnOnce() -> Option<KeyUsage>,
+    ) -> Option<Self> {
+        let key = policy.key_from_spki(Use::Chain, spki).ok()?;
+        let usage = if needs_usage(&key) {
+            Usage::Certificate(usage()?)
+        } else {
+            Usage::Established
+        };
+        Some(Self {
+            target: Target {
+                serial: Cow::Owned(serial),
+                issuer_name,
+            },
+            authority: Authority {
+                subject,
+                spki,
+                key: Cow::Owned(key),
+                usage,
+            },
+        })
+    }
+
+    fn edge(cert: &'a CertFields<'_>, issuer: &IssuerView<'a>) -> Self {
+        Self {
+            target: Target {
+                serial: Cow::Borrowed(&cert.serial),
+                issuer_name: cert.issuer,
+            },
+            authority: Authority {
+                subject: issuer.name,
+                spki: issuer.spki,
+                key: Cow::Borrowed(issuer.key.key()),
+                usage: Usage::Certificate(issuer.usage),
+            },
+        }
+    }
+
+    fn evaluate<'r, T, E: SignerFailure>(
+        &self,
+        response: &'r OcspResponse,
+        opts: &OcspCheckOptions<'_>,
+        mut judge: impl FnMut(CandidateSigner<'r>) -> Result<T, E>,
+    ) -> Result<(T, OcspCertStatus), E> {
+        let authority = &self.authority;
+        let names = [authority.subject, self.target.issuer_name];
+        let mut failure = E::from(OcspCheckError::ResponderId);
+        for signer in response.signers(&names, authority.spki)? {
+            // Usage belongs to this certificate, even on a cache hit by key.
+            let result = issuer_usage(&authority.key, authority.usage, signer)
+                .map_err(E::from)
+                .and_then(|()| judge(signer));
+            match result {
+                Ok(verified) => {
+                    let status = response.checked_status(
+                        &self.target.serial,
+                        self.target.issuer_name,
+                        authority.spki,
+                        opts,
+                    )?;
+                    return Ok((verified, status));
+                }
+                Err(error) => match error.kind() {
+                    Failure::Exhausted => return Err(error),
+                    _ if matches!(failure.kind(), Failure::Responder) => {}
+                    _ => failure = error,
+                },
+            }
+        }
+        Err(failure)
     }
 }
 
 /// Whether `signer`, one of [`OcspResponse::signers`], signed the response: the
-/// issuer itself (`None`), or a responder it certified for that, whose
+/// issuer itself, or a responder it certified for that, whose
 /// certificate is returned as it was read. Both the `BasicOCSPResponse` signature and the
 /// responder certificate's are gated by the policy. `charge` is asked
 /// before each signature check, and what it says ends the matter.
@@ -237,14 +365,14 @@ impl<'a> Pair<'a> {
 /// distrust and its revocation, is still to be asked.
 fn authenticate<'r, E: From<OcspCheckError>>(
     response: &OcspResponse,
-    signer: Option<Embedded<'r>>,
-    issuer_name_der: &[u8],
-    issuer_key: &AnyPublicKey,
+    signer: CandidateSigner<'r>,
+    authority: &Authority<'_>,
     opts: &OcspCheckOptions<'_>,
     mut charge: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<ParsedCert<'r>>, E> {
     let policy = opts.policy;
-    let Some(embedded) = signer else {
+    let issuer_key = authority.key.as_ref();
+    let CandidateSigner::Delegate(embedded) = signer else {
         charge()?;
         response.verify_signature_with_policy(issuer_key, policy)?;
         return Ok(None);
@@ -254,7 +382,7 @@ fn authenticate<'r, E: From<OcspCheckError>>(
     if fields.usage.forbidden_for(key).is_some() {
         return Err(OcspCheckError::ResponderKeyUsage.into());
     }
-    check_responder(fields, issuer_name_der, opts.now)?;
+    check_responder(fields, authority.subject, opts.now)?;
     // The responder cert chains back to the issuer (single hop - RFC 6960
     // §4.2.2.2 requires the delegation come from the same CA that issued
     // the certificate the response covers). Gate the responder cert's own
@@ -275,21 +403,18 @@ fn authenticate<'r, E: From<OcspCheckError>>(
 // A response signed by the issuer itself has the responder's usage instead.
 fn issuer_usage(
     key: &AnyPublicKey,
-    usage: KeyUsage,
-    delegated: bool,
+    usage: Usage,
+    signer: CandidateSigner<'_>,
 ) -> Result<(), OcspCheckError> {
-    let role = if delegated {
-        CaRole::Intermediate
-    } else {
-        CaRole::OcspResponder
+    let Usage::Certificate(usage) = usage else {
+        return Ok(());
     };
-    let permitted = match key {
-        AnyPublicKey::MlDsa(_) => usage.forbidden_for(key).is_none() && role.permits_usage(usage),
-        AnyPublicKey::Rsa(_)
-        | AnyPublicKey::RsaPss(..)
-        | AnyPublicKey::Ecdsa(_)
-        | AnyPublicKey::X25519(_) => true,
+    let role = match signer {
+        CandidateSigner::Delegate(_) => CaRole::Intermediate,
+        CandidateSigner::Issuer => CaRole::OcspResponder,
     };
+    let permitted =
+        !needs_usage(key) || (usage.forbidden_for(key).is_none() && role.permits_usage(usage));
     if permitted {
         Ok(())
     } else {
@@ -338,6 +463,25 @@ pub(super) struct Staple {
     pub(super) entry: usize,
     /// Why it cannot be used is kept until a path has to do with it.
     pub(super) response: Result<OcspResponse, OcspError>,
+}
+
+impl Staple {
+    pub(super) fn decode(
+        entries: &[Option<Vec<u8>>],
+        include: impl Fn(usize) -> bool,
+    ) -> Vec<Self> {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(entry, _)| include(*entry))
+            .filter_map(|(entry, data)| {
+                Some(Self {
+                    entry,
+                    response: OcspResponse::from_der(data.clone()?),
+                })
+            })
+            .collect()
+    }
 }
 
 /// What a certificate of a path is checked against: the certificate or anchor
@@ -400,19 +544,19 @@ pub(super) fn check_staple(
         .as_ref()
         .map_err(|error| Refused(OcspRefusal::Response(error.clone())))?;
     let opts = OcspCheckOptions::new(rules.policy, rules.time);
-    let judge = |signer: Option<Embedded<'_>>, work: &mut super::search::SignatureWork| {
-        // The memo is by key. Two certificates for that key may authorize
-        // different uses, so check this on every path outside the memo.
-        issuer_usage(issuer.key.key(), issuer.usage, signer.is_some()).map_err(check)?;
-        let candidate = signer.map(|cert| cert.index);
+    let pair = Pair::edge(cert, issuer);
+    let ((), status) = pair.evaluate(response, &opts, |signer| {
+        let candidate = match signer {
+            CandidateSigner::Issuer => None,
+            CandidateSigner::Delegate(cert) => Some(cert.index),
+        };
         let mut read = None;
         work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
-            let issuer_key = issuer.key.key();
-            read = authenticate(response, signer, issuer.name, issuer_key, &opts, charge)?;
+            read = authenticate(response, signer, &pair.authority, &opts, charge)?;
             Ok(())
         })?;
-        let Some(embedded) = signer else {
-            return Ok(());
+        let CandidateSigner::Delegate(embedded) = signer else {
+            return Ok::<(), CertificateReason>(());
         };
         let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
         // The memo has the verdict alone, so after an answer from there it is read again.
@@ -439,22 +583,8 @@ pub(super) fn check_staple(
             })?;
         }
         Ok(())
-    };
-    let mut verdict = Err(check(OcspCheckError::ResponderId));
-    for signer in response.signers(&[issuer.name], issuer.spki)? {
-        match judge(signer, work) {
-            Ok(()) => {
-                verdict = Ok(());
-                break;
-            }
-            Err(limit @ CertificateReason::Limit(_)) => return Err(limit),
-            // Of a responder that did sign, what is wrong with it says most.
-            Err(_) if matches!(verdict, Err(Refused(OcspRefusal::Responder(_)))) => {}
-            Err(reason) => verdict = Err(reason),
-        }
-    }
-    verdict?;
-    match response.checked_status(&cert.serial, cert.issuer, issuer.spki, &opts)? {
+    })?;
+    match status {
         OcspCertStatus::Good => Ok(()),
         OcspCertStatus::Revoked { .. } => Err(CertificateReason::Revoked),
         OcspCertStatus::Unknown => Err(Refused(OcspRefusal::StatusUnknown)),

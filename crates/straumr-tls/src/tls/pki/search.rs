@@ -37,7 +37,7 @@ use crate::{
     signature_registry::{SignaturePolicy, SignatureRefusal, Use},
     tls::{Error, conn::peer::Trust},
     x509::{
-        CaStatus, Certificate, KeyUsageBit, NameConstraints, OcspResponse, Time,
+        CaStatus, Certificate, KeyUsageBit, NameConstraints, Time,
         cert::{CaRole, anchor_allows_path},
         limits::VERIFY_LIMITS,
     },
@@ -717,16 +717,9 @@ impl Verifier<'_> {
     /// The responses that came with `der`. A certificate sent twice has those of
     /// both entries, although only the first becomes a candidate.
     fn stapled_on(&self, chain: &[Vec<u8>], der: &[u8]) -> Vec<Staple> {
-        chain
-            .iter()
-            .zip(self.staples)
-            .enumerate()
-            .filter(|(_, (cert, _))| *cert == der)
-            .filter_map(|(entry, (_, staple))| {
-                let response = OcspResponse::from_der(staple.clone()?);
-                Some(Staple { entry, response })
-            })
-            .collect()
+        Staple::decode(self.staples, |entry| {
+            chain.get(entry).is_some_and(|item| item == der)
+        })
     }
 
     fn build_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Fault> {

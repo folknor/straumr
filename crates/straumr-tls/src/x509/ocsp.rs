@@ -284,6 +284,12 @@ impl<'a> ResponderId<&'a [u8]> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CandidateSigner<'a> {
+    Issuer,
+    Delegate(Embedded<'a>),
+}
+
 /// A certificate that came with a response.
 #[derive(Clone, Copy)]
 pub(crate) struct Embedded<'a> {
@@ -897,7 +903,7 @@ impl OcspResponse {
     }
 
     /// Who may have signed the response by what it says itself (RFC 6960
-    /// §4.2.2.3): the issuer, as `None`, and then whoever it brought along. Each
+    /// §4.2.2.3): the issuer and then whoever it brought along. Each
     /// of `issuer_names` is a name of the issuer. The key that the hash of a
     /// `byKey` is compared with is the one in `issuer_spki_der`, as it is spelled
     /// there.
@@ -905,13 +911,17 @@ impl OcspResponse {
         &self,
         issuer_names: &[&[u8]],
         issuer_spki_der: &[u8],
-    ) -> Result<Vec<Option<Embedded<'_>>>, OcspCheckError> {
+    ) -> Result<Vec<CandidateSigner<'_>>, OcspCheckError> {
         let bits = key_bits(issuer_spki_der)?;
         let issuer = issuer_names.iter().any(|name| self.names(name, bits));
         let signers: Vec<_> = issuer
-            .then_some(None)
+            .then_some(CandidateSigner::Issuer)
             .into_iter()
-            .chain(self.named(issuer)?.into_iter().map(Some))
+            .chain(
+                self.named(issuer)?
+                    .into_iter()
+                    .map(CandidateSigner::Delegate),
+            )
             .collect();
         if signers.is_empty() {
             return Err(OcspCheckError::ResponderId);

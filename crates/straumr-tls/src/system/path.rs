@@ -243,17 +243,7 @@ impl<'a> Parts<'a> {
     /// The key usage, as far as it matters whether `key`, its own, may sign a response or a
     /// certificate for a responder. That is for ML-DSA, whose standard for certificates has rules
     /// for it, and for the rest the platform has seen to it. `None` if it cannot be told.
-    pub(super) fn usage_for(&self, key: &AnyPublicKey) -> Option<KeyUsage> {
-        match key {
-            AnyPublicKey::MlDsa(_) => self.usage(),
-            AnyPublicKey::Rsa(_)
-            | AnyPublicKey::RsaPss(..)
-            | AnyPublicKey::Ecdsa(_)
-            | AnyPublicKey::X25519(_) => Some(KeyUsage::Absent),
-        }
-    }
-
-    fn usage(&self) -> Option<KeyUsage> {
+    pub(super) fn usage(&self) -> Option<KeyUsage> {
         let mut rest = self.rest.clone();
         for unique_id in [tag::context_primitive(1), tag::context_primitive(2)] {
             if rest.peek_tag() == Some(unique_id) {

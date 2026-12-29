@@ -149,32 +149,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 # Signatures, OCSP and SCTs
 
-## CERT-034 - Which OCSP signer may speak and when the search stops is decided in two loops
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**OCSP has repeated plumbing and deliberately different verdicts.** `search::stapled_on` and `platform_staples::StapleChecks::of` both enumerate optional buffers, clone and parse them and retain the entry with its result. `revocation::check_pair` and `check_staple` share authentication but implement signer traversal, exhaustion and final status handling separately. The path version has memoization, distrust and responder CRLs, and preserves a responder refusal over later errors. The platform can report inconclusive evidence and defer to the OS. Put entry decoding and candidate iteration behind one API with explicit mode-specific decisions. Use a table of repeated entries, multiple signers, unreadable responses, unknown status and exhausted allowance to check both common and intentionally different results. `platform_staples::of_check` maps SignatureLimit to Algorithm even though its caller handles that case first and returns. That arm is unreachable through its present caller. Return a typed terminal-or-skipped outcome from the conversion and test that exhaustion cannot be labeled an algorithm failure.
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`OcspResponse::check_pair` and `revocation::check_staple` each enumerate signers, check issuer usage, authenticate, stop on success or exhaustion, choose an error and then check status. They share cryptographic checks. They differ on names available, local distrust and responder CRLs, cache use and which error survives. The former retains the last ordinary failure, the latter preserves a responder refusal over a later generic failure. `check_for_cert_with_options`, `issuer_usage` and `system/path.rs::Parts::usage_for` independently know which issuer key family needs usage read. They agree today.
-
-Put candidate iteration, charging, signer-role requirements and failure selection in one OCSP evaluator. Pass the available names and a local responder-policy hook that runs before accepting a candidate. Leave strict TLS status interpretation in PKI and the platform veto in `platform_staples.rs`. A machine-trusted path reports an unusable response as skipped, whereas a locally judged path requires a good response. Both reject authenticated revocation and stop on work exhaustion. Do not collapse these contracts. `check_with_allowance` and `SignatureWork::charge` can share a signature counter with different lifetimes.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`tls/pki/revocation.rs::OcspResponse::check_pair` and `check_staple` each run the candidate loop, select issuer usage by `Option::is_some`, stop on success or exhausted work, and retain a failure. Both use `signers`, `issuer_usage`, `authenticate` and `checked_status`. The path loop additionally prefers a local responder refusal over later failures. It applies distrust and CRL policy before accepting a candidate. Standalone and platform checks allow both name encodings and return the authenticated signer. The path has exact linking and a search memo. These differences have reasons.
-
-Put traversal and termination in one OCSP verifier. Pass a named candidate enum for issuer or embedded delegate, a source of acceptable names, a work provider and a post-authentication judgement that can continue the search. Model terminal exhaustion separately from candidate refusal. Keep issuer usage outside the key memo and local checks inside candidate selection. Applying those checks only to the first authenticated responder would change the answer. Leave platform handling of inconclusive status and the path's requirement for good status with their respective callers.
-
-## CERT-036 - The issuer for OCSP is a set of fields that can be changed one by one
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`revocation::Pair` exposes two name slices, an SPKI slice, a key, usage and serial as writable siblings. The name on the child and the subject on the issuer can differ in encoding. `check_pair` supplies both to signer selection, the subject to delegation checks and the child's issuer to status matching. `IssuerView` is a second arrangement of much of this evidence. Make a borrowed target with serial and encoded issuer name, and a signing authority with subject, encoded SPKI, admitted key and usage evidence. Derive both from an edge, a platform projection or the explicit public issuer-info constructor.
-
-`Pair::of` uses `KeyUsage::Absent` both when the caller has undertaken the check and when a certificate really lacks an extension. The full-certificate overload later patches the field for ML-DSA. Express caller-established usage separately from usage read from a certificate. Give direct signing and delegation named variants instead of passing `candidate.is_some()` as a role. Keep the public issuer-info contract explicit about who establishes the issuer relationship.
-
 ## CERT-037 - The rows, nonces and ages of OCSP are loose values
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
