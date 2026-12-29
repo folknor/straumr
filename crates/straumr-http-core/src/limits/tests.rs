@@ -237,3 +237,180 @@ fn test_buffer_capacity_covers_a_larger_trailer_section() {
         .unwrap();
     assert!(maximum.buffer_capacity() <= u32::MAX as usize);
 }
+
+#[test]
+fn settings_inheritance() {
+    let defaults = Limits::new();
+    let head = defaults.try_with_max_head_bytes(64).unwrap();
+    assert_eq!(head.max_header_bytes(), defaults.max_header_bytes());
+    assert_eq!(head.max_start_line(), defaults.max_start_line());
+    assert_eq!(head.max_trailer_bytes(), defaults.max_trailer_bytes());
+    assert_eq!(
+        head.max_chunk_extension_bytes(),
+        defaults.max_chunk_extension_bytes()
+    );
+    assert_eq!(head.max_interim_bytes(), defaults.max_interim_bytes());
+    let base = head
+        .try_with_max_headers(20)
+        .unwrap()
+        .try_with_max_header_bytes(64)
+        .unwrap()
+        .try_with_max_start_line(48)
+        .unwrap();
+    for explicit in [None, Some(16), Some(96)] {
+        let l = match explicit {
+            None => base,
+            Some(n) => base
+                .try_with_max_chunk_line(n)
+                .unwrap()
+                .try_with_max_trailer_bytes(n)
+                .unwrap()
+                .try_with_max_trailer_fields(n)
+                .unwrap()
+                .try_with_max_chunk_extension_bytes(n)
+                .unwrap()
+                .try_with_max_interim_bytes(n)
+                .unwrap(),
+        };
+        assert_eq!(l.max_chunk_line(), explicit.unwrap_or(48));
+        assert_eq!(l.max_trailer_fields(), explicit.unwrap_or(20));
+        for value in [
+            l.max_trailer_bytes(),
+            l.max_chunk_extension_bytes(),
+            l.max_interim_bytes(),
+        ] {
+            assert_eq!(value, explicit.unwrap_or(64));
+        }
+    }
+}
+
+#[test]
+fn settings_refusals() {
+    let l = Limits::new()
+        .try_with_max_head_bytes(100)
+        .unwrap()
+        .try_with_max_start_line(101)
+        .unwrap()
+        .try_with_max_header_bytes(102)
+        .unwrap()
+        .try_with_max_headers(103)
+        .unwrap()
+        .try_with_max_field_line(104)
+        .unwrap()
+        .try_with_max_trailer_bytes(105)
+        .unwrap()
+        .try_with_max_trailer_fields(106)
+        .unwrap()
+        .try_with_max_chunk_line(107)
+        .unwrap()
+        .try_with_max_chunk_extension_bytes(108)
+        .unwrap()
+        .try_with_max_interim_bytes(109)
+        .unwrap()
+        .with_max_interim(110);
+    {
+        let PeerError::OverLimit(e) = l.over_head() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::HeadBytes, Setting::HeadBytes, 100)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_start_line() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::StartLine, Setting::StartLine, 101)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_header_bytes() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::HeaderBytes, Setting::HeaderBytes, 102)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_headers() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::Headers, Setting::Headers, 103)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_field_line() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::FieldLine, Setting::FieldLine, 104)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_trailer_bytes() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::TrailerBytes, Setting::TrailerBytes, 105)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_trailer_fields() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::TrailerFields, Setting::TrailerFields, 106)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_chunk_line() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::ChunkLine, Setting::ChunkLine, 107)
+        );
+    }
+    {
+        let PeerError::OverLimit(e) = l.over_chunk_extensions() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (
+                LimitKind::ChunkExtensionBytes,
+                Setting::ChunkExtensionBytes,
+                108
+            )
+        );
+    }
+    #[cfg(feature = "client")]
+    {
+        let PeerError::OverLimit(e) = l.over_interim_bytes() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::InterimBytes, Setting::InterimBytes, 109)
+        );
+    }
+    #[cfg(feature = "client")]
+    {
+        let PeerError::OverLimit(e) = l.over_interim() else {
+            panic!()
+        };
+        assert_eq!(
+            (e.limit(), e.limit().setting(), e.max()),
+            (LimitKind::Interim, Setting::Interim, 110)
+        );
+    }
+}

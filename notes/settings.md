@@ -231,12 +231,6 @@ Put chosen verification limits in the trust inventory, keep the public associate
 
 `tuning::BLOCK` is the public unit of progress in Pace, a buffering unit for web producers, a compression cutoff and the callback threshold for copying a body into the head buffer. Changing a copy threshold should not silently change time allowed per byte. Give independently tunable thresholds their own names even if their defaults are derived from BLOCK.
 
-## SET-027 - Two frames of input is a choice outside the list
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**The input buffer policy escaped the tuning inventory.** `Connection::feed` allows twice the sum of the header and maximum frame sizes. Two frames is a buffering choice described on the method. It is absent from `../tuning.rs`, whose inventory explicitly includes buffer sizes. The numeric text rules miss this form. Put the frame count there, derive the capacity in one place, assert that a complete maximum frame fits and test partial feeds at the cap. A focused text rule can catch a multiplier reintroduced at this site. No need for a public setting just to name the choice.
-
 ## SET-028 - The encoder's exception covers more than its algorithm
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
@@ -290,14 +284,6 @@ The 64 and 1,024 copies in rustdoc, the handbook and the guides already have cov
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
 
 **Copies beyond the owner lint.** Commit 75be4664 removed literal caps from ParseLimit variant docs and added a checked example. The literal "64 extensions" remains in `cert/build.rs`, both CSR creation and reading docs, and the CRL and OCSP readers. `structure_tests.rs`, `cert/build/tests.rs` and `csr.rs` build fixtures with 64 and 65, and the policy test above repeats 256 and 257 in counts and slices. A changed cap requires editing each of these. Link prose to the relevant variant and size boundary fixtures from its max, as `sct/tests.rs` does with MAX_SCTS. Keep a single independent contract assertion per published number. The guide needs readable numbers outside Rust. Keep the settings and tls-evidence checks described by `docs/lints.md` and add a text check for stray numeric cap prose. The existing `tls-trust-limits-owner` checks declarations, skips tests and cannot catch these copies.
-
-## SET-035 - The relation of a setting, its limit and its getter is written several times
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`limits.rs` spreads a setting across Setting, its Display match, bounds, LimitKind, the setting mapping, the over macro's getter, status and message. Exhaustive matches cover missing arms but a pairing with another getter of the same type compiles. The builder tests cover endpoints. The diagnostic test samples three errors. Declare the mapping once and generate a test per limit with distinguishable effective values. Preserve multiple reasons per setting and settings with no peer refusal.
-
-The guide necessarily repeats the public defaults. `straumr-family-tests/tests/settings.rs` already compares its rows with getters. That check cannot establish the prose about inheritance. In particular, lowering only max_head_bytes leaves the separate header, start-line and dependent trailer, extension and interim getters alone. The last sentence below the table in `docs/timeouts-and-errors.md` should name the separate settings that lower other budgets. Extend `limits/tests.rs` with a combined-only change and a matrix of unset, explicitly lower and explicitly higher dependent values. A test can enforce the behavior. Prose still needs review.
 
 ## SET-036 - The table of the client's defaults checks some lines against themselves
 

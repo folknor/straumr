@@ -82,64 +82,125 @@ impl BodyLimit {
     }
 }
 
-/// What a peer can send too much of. Each names one event, and
-/// [`setting`](Self::setting) says what to change for it, which can be the same for
-/// two of them.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum LimitKind {
-    /// A whole head: its start line, its fields, and the empty lines before a request.
-    HeadBytes,
-    /// A request or status line.
-    StartLine,
-    /// The field lines of a head and the line that ends them.
-    HeaderBytes,
-    /// The fields of a head.
-    Headers,
-    /// One field line, in a head or in trailers.
-    FieldLine,
-    /// The trailer section.
-    TrailerBytes,
-    /// The trailer fields.
-    TrailerFields,
-    /// One chunk-size line.
-    ChunkLine,
-    /// The chunk extensions of one message together. Each line is short, but
-    /// without a total a peer could make a small body cost an unbounded amount of
-    /// input (the CVE-2024-22019 pattern).
-    ChunkExtensionBytes,
-    /// The interim heads before one response together, in HTTP/1.1.
-    InterimBytes,
-    /// The number of interim responses before one response.
-    Interim,
-    /// The body, after chunked decoding.
-    Body,
-    /// HTTP/2: one decoded field section.
-    HeaderListSize,
-    /// HTTP/2: the sections of the informational responses to one request
-    /// together.
-    InterimListSize,
-}
-
-impl LimitKind {
-    /// The setting that the limit comes from.
-    #[must_use]
-    pub const fn setting(self) -> Setting {
-        match self {
-            Self::HeadBytes => Setting::HeadBytes,
-            Self::StartLine => Setting::StartLine,
-            Self::HeaderBytes => Setting::HeaderBytes,
-            Self::Headers => Setting::Headers,
-            Self::FieldLine => Setting::FieldLine,
-            Self::TrailerBytes => Setting::TrailerBytes,
-            Self::TrailerFields => Setting::TrailerFields,
-            Self::ChunkLine => Setting::ChunkLine,
-            Self::ChunkExtensionBytes => Setting::ChunkExtensionBytes,
-            Self::InterimBytes => Setting::InterimBytes,
-            Self::Interim => Setting::Interim,
-            Self::Body => Setting::Body,
-            Self::HeaderListSize | Self::InterimListSize => Setting::HeaderListSize,
+// One row per setting, with zero or more peer refusals. The published
+// spelling is also the getter that supplies the effective HTTP/1 budget.
+macro_rules! settings {
+    ($($setting:ident $getter:ident {
+        $($(#[$doc:meta])* $kind:ident $status:ident $message:literal $(=> $(#[$cfg:meta])* $over:ident)?;)*
+    })*) => {
+        /// A setting of [`Limits`] or [`h2::conn::Config`](crate::h2::conn::Config).
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        pub enum Setting { $($setting,)* }
+        impl std::fmt::Display for Setting {
+            fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+                f.write_str(match self { $(Self::$setting => stringify!($getter),)* })
+            }
         }
+        /// What a peer can send too much of. Several reasons can refer to one setting.
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        pub enum LimitKind { $($($(#[$doc])* $kind,)*)* }
+        impl LimitKind {
+            /// The setting that the limit comes from.
+            #[must_use]
+            pub const fn setting(self)->Setting { match self { $($(Self::$kind => Setting::$setting,)*)* } }
+        }
+        impl OverLimit {
+            /// Status for refusing a request. Interim responses never receive an answer.
+            #[must_use]
+            pub const fn status(self)->crate::FinalStatus { match self.limit { $($(LimitKind::$kind => crate::FinalStatus::$status,)*)* } }
+            /// Static text safe for a refusal body.
+            #[must_use]
+            pub const fn message(self)->&'static str { match self.limit { $($(LimitKind::$kind => $message,)*)* } }
+        }
+        impl Limits {
+            $($($(
+                $(#[$cfg])*
+                pub(crate) const fn $over(&self)->PeerError {
+                    PeerError::OverLimit(OverLimit{limit:LimitKind::$kind,max:self.$getter() as u64})
+                }
+            )?)*)*
+        }
+    };
+}
+settings! {
+    HeadBytes max_head_bytes {
+        /// A whole head: its start line, its fields, and the empty lines before a request.
+        HeadBytes REQUEST_HEADER_FIELDS_TOO_LARGE "message head exceeds the configured byte limit" => over_head;
+    }
+    StartLine max_start_line {
+        /// A request or status line.
+        StartLine URI_TOO_LONG "start line exceeds the configured limit" => over_start_line;
+    }
+    HeaderBytes max_header_bytes {
+        /// The field lines of a head and the line that ends them.
+        HeaderBytes REQUEST_HEADER_FIELDS_TOO_LARGE "header section exceeds the configured byte limit" => over_header_bytes;
+    }
+    Headers max_headers {
+        /// The fields of a head.
+        Headers REQUEST_HEADER_FIELDS_TOO_LARGE "more header fields than the configured limit" => over_headers;
+    }
+    FieldLine max_field_line {
+        /// One field line, in a head or in trailers.
+        FieldLine REQUEST_HEADER_FIELDS_TOO_LARGE "a field line exceeds the configured limit" => over_field_line;
+    }
+    TrailerBytes max_trailer_bytes {
+        /// The trailer section.
+        TrailerBytes REQUEST_HEADER_FIELDS_TOO_LARGE "trailer section exceeds the configured byte limit" => over_trailer_bytes;
+    }
+    TrailerFields max_trailer_fields {
+        /// The trailer fields.
+        TrailerFields REQUEST_HEADER_FIELDS_TOO_LARGE "more trailer fields than the configured limit" => over_trailer_fields;
+    }
+    ChunkLine max_chunk_line {
+        /// One chunk-size line.
+        ChunkLine BAD_REQUEST "chunk-size line exceeds the configured limit" => over_chunk_line;
+    }
+    ChunkExtensionBytes max_chunk_extension_bytes {
+        /// The chunk extensions of one message together. Each line is short, but
+        /// without a total a peer could make a small body cost an unbounded amount of
+        /// input (the CVE-2024-22019 pattern).
+        ChunkExtensionBytes BAD_REQUEST "chunk extensions exceed the limit for the message" => over_chunk_extensions;
+    }
+    InterimBytes max_interim_bytes {
+        /// The interim heads before one response together, in HTTP/1.1.
+        InterimBytes BAD_REQUEST "interim heads together exceed the configured byte limit" => #[cfg(feature = "client")] over_interim_bytes;
+    }
+    Interim max_interim {
+        /// The number of interim responses before one response.
+        Interim BAD_REQUEST "more interim responses than the configured limit" => #[cfg(feature = "client")] over_interim;
+    }
+    Body max_body {
+        /// The body, after chunked decoding.
+        Body CONTENT_TOO_LARGE "body exceeds the configured limit";
+    }
+    PipelineDepth pipeline_depth {
+    }
+    ConcurrentStreams max_concurrent_streams {
+    }
+    StreamWindow stream_window {
+    }
+    ConnectionWindow connection_window {
+    }
+    FrameSize max_frame_size {
+    }
+    HeaderTableSize header_table_size {
+    }
+    EncoderTableSize encoder_table_size {
+    }
+    HeaderListSize max_header_list_size {
+        /// HTTP/2: one decoded field section.
+        HeaderListSize REQUEST_HEADER_FIELDS_TOO_LARGE "field section exceeds the configured limit";
+        /// HTTP/2: the sections of the informational responses to one request
+        /// together.
+        InterimListSize BAD_REQUEST "field sections of interim responses together exceed the configured limit";
+    }
+    HeaderBlock max_header_block {
+    }
+    UnreadAnswers max_unread_answers {
+    }
+    Output max_output {
     }
 }
 
@@ -166,52 +227,6 @@ impl OverLimit {
     #[must_use]
     pub const fn max(self) -> u64 {
         self.max
-    }
-
-    /// The status to refuse a request with: `414` for its line, `413` for its body,
-    /// `431` for fields in a head or in trailers, and `400` for the framing of chunks.
-    #[must_use]
-    pub const fn status(self) -> crate::FinalStatus {
-        match self.limit {
-            LimitKind::StartLine => crate::FinalStatus::URI_TOO_LONG,
-            LimitKind::Body => crate::FinalStatus::CONTENT_TOO_LARGE,
-            LimitKind::HeadBytes
-            | LimitKind::HeaderBytes
-            | LimitKind::Headers
-            | LimitKind::FieldLine
-            | LimitKind::TrailerBytes
-            | LimitKind::TrailerFields
-            | LimitKind::HeaderListSize => crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            // The last three are of responses, which nobody answers.
-            LimitKind::ChunkLine
-            | LimitKind::ChunkExtensionBytes
-            | LimitKind::InterimBytes
-            | LimitKind::Interim
-            | LimitKind::InterimListSize => crate::FinalStatus::BAD_REQUEST,
-        }
-    }
-
-    /// Static text safe for a refusal body.
-    #[must_use]
-    pub const fn message(self) -> &'static str {
-        match self.limit {
-            LimitKind::HeadBytes => "message head exceeds the configured byte limit",
-            LimitKind::StartLine => "start line exceeds the configured limit",
-            LimitKind::HeaderBytes => "header section exceeds the configured byte limit",
-            LimitKind::Headers => "more header fields than the configured limit",
-            LimitKind::FieldLine => "a field line exceeds the configured limit",
-            LimitKind::TrailerBytes => "trailer section exceeds the configured byte limit",
-            LimitKind::TrailerFields => "more trailer fields than the configured limit",
-            LimitKind::ChunkLine => "chunk-size line exceeds the configured limit",
-            LimitKind::ChunkExtensionBytes => "chunk extensions exceed the limit for the message",
-            LimitKind::InterimBytes => "interim heads together exceed the configured byte limit",
-            LimitKind::Interim => "more interim responses than the configured limit",
-            LimitKind::Body => "body exceeds the configured limit",
-            LimitKind::HeaderListSize => "field section exceeds the configured limit",
-            LimitKind::InterimListSize => {
-                "field sections of interim responses together exceed the configured limit"
-            }
-        }
     }
 
     /// Over the list size of an HTTP/2 connection with one section.
@@ -252,95 +267,6 @@ impl std::fmt::Display for OverLimit {
 }
 
 impl std::error::Error for OverLimit where Self: Send + Sync + 'static {}
-
-/// The errors for more than each of the budgets, with the number that it is in effect.
-macro_rules! over {
-    ($($name:ident: $limit:ident, $max:ident;)*) => {
-        impl Limits {
-            $(pub(crate) const fn $name(&self) -> PeerError {
-                PeerError::OverLimit(OverLimit {
-                    limit: LimitKind::$limit,
-                    max: self.$max() as u64,
-                })
-            })*
-        }
-    };
-}
-over! {
-    over_head: HeadBytes, max_head_bytes;
-    over_start_line: StartLine, max_start_line;
-    over_header_bytes: HeaderBytes, max_header_bytes;
-    over_headers: Headers, max_headers;
-    over_field_line: FieldLine, max_field_line;
-    over_trailer_bytes: TrailerBytes, max_trailer_bytes;
-    over_trailer_fields: TrailerFields, max_trailer_fields;
-    over_chunk_line: ChunkLine, max_chunk_line;
-    over_chunk_extensions: ChunkExtensionBytes, max_chunk_extension_bytes;
-}
-#[cfg(feature = "client")]
-over! {
-    over_interim_bytes: InterimBytes, max_interim_bytes;
-    over_interim: Interim, max_interim;
-}
-
-/// A setting of [`Limits`] or of [`h2::conn::Config`](crate::h2::conn::Config), after
-/// which `Display` names it.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Setting {
-    HeadBytes,
-    StartLine,
-    HeaderBytes,
-    Headers,
-    FieldLine,
-    TrailerBytes,
-    TrailerFields,
-    ChunkLine,
-    ChunkExtensionBytes,
-    InterimBytes,
-    Interim,
-    Body,
-    PipelineDepth,
-    ConcurrentStreams,
-    StreamWindow,
-    ConnectionWindow,
-    FrameSize,
-    HeaderTableSize,
-    EncoderTableSize,
-    HeaderListSize,
-    HeaderBlock,
-    UnreadAnswers,
-    Output,
-}
-impl std::fmt::Display for Setting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::HeadBytes => "max_head_bytes",
-            Self::StartLine => "max_start_line",
-            Self::HeaderBytes => "max_header_bytes",
-            Self::Headers => "max_headers",
-            Self::FieldLine => "max_field_line",
-            Self::TrailerBytes => "max_trailer_bytes",
-            Self::TrailerFields => "max_trailer_fields",
-            Self::ChunkLine => "max_chunk_line",
-            Self::ChunkExtensionBytes => "max_chunk_extension_bytes",
-            Self::InterimBytes => "max_interim_bytes",
-            Self::Interim => "max_interim",
-            Self::Body => "max_body",
-            Self::PipelineDepth => "pipeline_depth",
-            Self::ConcurrentStreams => "max_concurrent_streams",
-            Self::StreamWindow => "stream_window",
-            Self::ConnectionWindow => "connection_window",
-            Self::FrameSize => "max_frame_size",
-            Self::HeaderTableSize => "header_table_size",
-            Self::EncoderTableSize => "encoder_table_size",
-            Self::HeaderListSize => "max_header_list_size",
-            Self::HeaderBlock => "max_header_block",
-            Self::UnreadAnswers => "max_unread_answers",
-            Self::Output => "max_output",
-        })
-    }
-}
 
 /// A setting outside its [range](Setting::bounds). Only a checked builder of
 /// [`Limits`] or [`h2::conn::Config`](crate::h2::conn::Config) makes one.

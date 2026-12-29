@@ -117,3 +117,10 @@ pub(crate) const MAX_CONTINUATION: u32 = 4;
 pub(crate) const METHOD_ROOM: usize = 32;
 /// The name of a `:protocol` for which the default size of a field list has room.
 pub(crate) const PROTOCOL_ROOM: usize = 21;
+
+/// Leave room for one more complete frame while a driver processes the first.
+const INPUT_FRAMES: usize = 2;
+const _: () = assert!(INPUT_FRAMES >= 1);
+pub(crate) const fn input_capacity(payload: u32) -> usize {
+    INPUT_FRAMES * (crate::h2::frame::HEADER_LEN + payload as usize)
+}

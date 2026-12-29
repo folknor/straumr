@@ -1447,7 +1447,7 @@ impl<R: Role> Connection<R> {
             let _ = self.input.drain(..self.start);
             self.start = 0;
         }
-        let cap = 2 * (frame::HEADER_LEN + self.config.max_frame_size as usize);
+        let cap = crate::tuning::input_capacity(self.config.max_frame_size);
         let room = cap.saturating_sub(self.input.len());
         let n = room.min(bytes.len());
         self.input
@@ -2973,4 +2973,15 @@ impl<R: Role> Connection<R> {
             self.release_connection(s.held);
         }
     }
+}
+
+#[cfg(all(test, feature = "client"))]
+#[test]
+fn settings_partial_feed() {
+    let cfg = Config::new();
+    let cap = crate::tuning::input_capacity(cfg.max_frame_size);
+    let mut conn = ClientConn::new(cfg);
+    assert_eq!(conn.feed(&vec![0; cap - 1]), cap - 1);
+    assert_eq!(conn.feed(&[1, 2]), 1);
+    assert_eq!(conn.feed(&[3]), 0);
 }

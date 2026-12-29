@@ -93,8 +93,10 @@ that `Setting::bounds` gives.
 | `Limits::with_max_body` | 1 MiB | The setting, on HTTP/1.1. The HTTP/2 engine leaves the length of a body to its driver. |
 | `Limits::try_with_pipeline_depth` | 1 | The setting. |
 
-A lower limit for heads lowers the others as the table says, and a higher one does not raise
-them.
+Lowering only `max_head_bytes` leaves the separate settings unchanged. Until explicitly
+set, the chunk line follows a lower `max_start_line`, trailer fields follow a lower
+`max_headers`, and trailer bytes, chunk extension bytes and interim bytes follow a lower
+`max_header_bytes`. Raising those settings does not raise the dependent defaults.
 
 These are the settings of `h2::conn::Config`. `web::Http2` in `straumr-server` has setters of the
 same names for most of them. [Security](security.md#http2-negotiation-and-limits) says what each
