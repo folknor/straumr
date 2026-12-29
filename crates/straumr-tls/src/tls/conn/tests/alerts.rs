@@ -366,16 +366,10 @@ fn tls12_client_closes_on_fatal_alert() {
 #[test]
 fn tls12_server_closes_on_fatal_alert() {
     use crate::tls::codec::write_record;
-    use crate::tls::conn::{ServerConfig12, ServerConnection12};
+    use crate::tls::conn::ServerConnection12;
     use crate::tls::{AlertDescription, ContentType, ProtocolVersion};
 
-    let key = rsa_test_key_a();
-    let name = DistinguishedName::common_name("loopback.example");
-    let validity = validity();
-    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
-    let der = cert.to_der().to_vec();
-    let boxed = key.clone();
-    let server_config = ServerConfig12::with_rsa(alloc::vec![der], boxed);
+    let (server_config, _) = rsa_server12();
     let srng = crate::test_util::drbg(b"alert12-s", b"nonce");
     let mut server = ServerConnection12::new(server_config, srng);
 

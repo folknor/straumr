@@ -22,7 +22,7 @@ fn tls12_server_writes_downgrade_sentinel() {
         session_id: Vec::new(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
-            ext::server_name("loopback.example"),
+            ext::server_name(LOOPBACK),
             ext::signature_algorithms(),
             ext::supported_groups_list(&[NamedGroup::X25519]),
             ext::ec_point_formats(),
@@ -91,7 +91,7 @@ fn check_scsv(fallback: bool) {
             CipherSuite::numbered(0x00ff),
         ],
         extensions: alloc::vec![
-            ext::server_name("loopback.example"),
+            ext::server_name(LOOPBACK),
             ext::signature_algorithms(),
             ext::supported_groups_list(&[NamedGroup::X25519]),
             ext::ec_point_formats(),

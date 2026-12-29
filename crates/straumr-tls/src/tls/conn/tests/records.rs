@@ -721,16 +721,10 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
 #[test]
 fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
     use crate::tls::codec::write_record;
-    use crate::tls::conn::{ClientConnection12, ServerConfig12, ServerConnection12};
+    use crate::tls::conn::{ClientConnection12, ServerConnection12};
     use crate::tls::{ContentType, ProtocolVersion};
 
-    let key = rsa_test_key_a();
-    let name = DistinguishedName::common_name("loopback.example");
-    let validity = validity();
-    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
-    let der = cert.to_der().to_vec();
-    let boxed = key.clone();
-    let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
+    let (server_config, der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
 
@@ -777,7 +771,7 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
 #[test]
 fn tls12_client_drops_application_data_received_before_finished() {
     use crate::tls::codec::{read_record, write_record};
-    use crate::tls::conn::{ClientConnection12, ServerConfig12, ServerConnection12};
+    use crate::tls::conn::{ClientConnection12, ServerConnection12};
     use crate::tls::crypto::aead12::RecordCrypter12;
     use crate::tls::keylog::KeyLog;
     use crate::tls::{ContentType, ProtocolVersion};
@@ -799,13 +793,7 @@ fn tls12_client_drops_application_data_received_before_finished() {
     }
     let capture = alloc::sync::Arc::new(Capture(Mutex::new(None)));
 
-    let key = rsa_test_key_a();
-    let name = DistinguishedName::common_name("loopback.example");
-    let validity = validity();
-    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
-    let der = cert.to_der().to_vec();
-    let boxed = key.clone();
-    let mut server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
+    let (mut server_config, der) = rsa_server12();
     server_config.options().key_log = Some(std::sync::Arc::<Capture>::clone(&capture));
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
@@ -920,7 +908,7 @@ fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
     use crate::x509::{Extension, GeneralName, extension};
     let key = rsa_test_key_a();
     let boxed = key.clone();
-    let name = DistinguishedName::common_name("loopback.example");
+    let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
     // 20 000 bytes of padding as a DER OCTET STRING under a private
     // enterprise arc.
@@ -930,7 +918,7 @@ fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
     value.extend_from_slice(&padding);
     let exts = [
         extension::basic_constraints(false, None).unwrap(),
-        extension::subject_alt_name(&[GeneralName::Dns("loopback.example".into())]).unwrap(),
+        extension::subject_alt_name(&[GeneralName::Dns(LOOPBACK.into())]).unwrap(),
         Extension {
             oid: straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 99999, 1).into(),
             critical: false,

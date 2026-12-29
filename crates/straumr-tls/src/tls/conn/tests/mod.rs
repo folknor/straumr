@@ -19,27 +19,29 @@ use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::rng::{HmacDrbg, RngCore};
 
+fn rsa_identity() -> (Vec<u8>, straumr_crypto::rsa::RsaPrivateKey) {
+    let key = rsa_test_key_a();
+    let name = DistinguishedName::common_name(LOOPBACK);
+    let cert = Certificate::rsa_server_cert(&key, &name, &validity(), LOOPBACK);
+    (cert.to_der().to_vec(), key)
+}
+
 /// An RSA self-signed server config plus its certificate DER (for the
 /// client's trust store).
 fn rsa_server() -> (ServerConfig, Vec<u8>) {
-    let key = rsa_test_key_a();
-    let name = DistinguishedName::common_name("loopback.example");
-    let validity = validity();
-    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
-    let der = cert.to_der().to_vec();
-    let boxed = key.clone();
+    let (der, boxed) = rsa_identity();
     (ServerConfig::with_rsa(alloc::vec![der.clone()], boxed), der)
 }
 
 /// A P-384 self-signed server config plus its certificate DER.
 fn p384_server() -> (ServerConfig, Vec<u8>) {
-    let (der, key) = p384_cert(b"loopback-server", "loopback.example");
+    let (der, key) = p384_cert(b"loopback-server", LOOPBACK);
     (ServerConfig::with_ecdsa(alloc::vec![der.clone()], key), der)
 }
 
 /// The same identity for the TLS 1.2 engine.
 fn p384_server12() -> (ServerConfig12, Vec<u8>) {
-    let (der, key) = p384_cert(b"loopback-server", "loopback.example");
+    let (der, key) = p384_cert(b"loopback-server", LOOPBACK);
     (
         ServerConfig12::with_ecdsa(alloc::vec![der.clone()], key),
         der,
@@ -115,12 +117,7 @@ fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[N
 /// An RSA self-signed server config plus its certificate DER (for the
 /// client's trust store).
 fn rsa_server12() -> (ServerConfig12, Vec<u8>) {
-    let key = rsa_test_key_a();
-    let name = DistinguishedName::common_name("loopback.example");
-    let validity = validity();
-    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
-    let der = cert.to_der().to_vec();
-    let boxed = key.clone();
+    let (der, boxed) = rsa_identity();
     (
         ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed),
         der,
@@ -131,7 +128,7 @@ fn rsa_server12() -> (ServerConfig12, Vec<u8>) {
 fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ec12-key", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let name = DistinguishedName::common_name("loopback.example");
+    let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -139,7 +136,7 @@ fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
         &validity,
         1,
         false,
-        &["loopback.example"],
+        &[LOOPBACK],
     )
     .unwrap();
     let der = cert.to_der().to_vec();

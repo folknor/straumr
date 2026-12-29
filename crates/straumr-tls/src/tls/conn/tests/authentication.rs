@@ -64,7 +64,7 @@ fn rejects_wrong_hostname() {
 
     let mut crng = crate::test_util::drbg(b"hostname-client", b"nonce");
     let srng = crate::test_util::drbg(b"hostname-server", b"nonce");
-    // The server cert is for "loopback.example"; connect to a different name.
+    // The server cert is for the loopback name; connect to a different name.
     let mut client =
         ClientConnection::new(client_config(roots), host("attacker.example"), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
@@ -415,7 +415,7 @@ fn stapled_ocsp_expired_rejected() {
 fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
     let key = rsa_test_key_a();
     let boxed = key.clone();
-    let name = DistinguishedName::common_name("loopback.example");
+    let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
@@ -423,7 +423,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
         &validity,
         1,
         false,
-        &["loopback.example"],
+        &[LOOPBACK],
     )
     .unwrap();
     let der = cert.to_der().to_vec();
@@ -727,7 +727,7 @@ fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, 
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
     let key = rsa_test_key_a();
     let boxed = key.clone();
-    let name = DistinguishedName::common_name("loopback.example");
+    let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
     let cert = match hash {
         Some(hash) => Certificate::self_signed_general(
@@ -736,7 +736,7 @@ fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, 
             &validity,
             1,
             false,
-            &["loopback.example"],
+            &[LOOPBACK],
         ),
         // Absent RSASSA-PSS-params: self-issued (PSS-SHA-256, since a
         // PSS-form anchor key refuses PKCS#1 v1.5) over the unrestricted
@@ -749,7 +749,7 @@ fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, 
             &validity,
             1,
             false,
-            &["loopback.example"],
+            &[LOOPBACK],
         ),
     }
     .unwrap();
@@ -774,12 +774,12 @@ fn ca_signed_p384_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>) {
     let leaf = Certificate::issue_general(
         &CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("loopback.example"),
+        &DistinguishedName::common_name(LOOPBACK),
         &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7, // leaf serial = 7
         false,
-        &["loopback.example"],
+        &[LOOPBACK],
     )
     .unwrap();
 
@@ -805,12 +805,12 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
     let leaf = Certificate::issue_general(
         &CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("loopback.example"),
+        &DistinguishedName::common_name(LOOPBACK),
         &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
         &validity,
         7,
         false,
-        &["loopback.example"],
+        &[LOOPBACK],
     )
     .unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), root.to_der().to_vec()];

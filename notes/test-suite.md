@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Helpers with several copies
 
-## TST-008 - Loopback names and identities are built again and again
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Loopback names and identities are rebuilt.** `conn/mod.rs::loopback` parses a literal that also appears in the RSA and P-384 helpers of `conn/tests/mod.rs`, both client test modules and the alerts, handshake, signing, authentication and records tests. The two RSA server helpers repeat key, common name, validity, SAN and DER setup. Share the name and a deterministic identity factory in `conn/tests/fixtures.rs` or a sibling accessible to all engine tests. Keep independent name bytes where the wire spelling itself is asserted and distinct identities where the test requires them. A text rule can require the fixture name outside those examples. Verify the common identity against the same reference name in both versions.
-
 ## TST-131 - Test trees hide unused helpers behind a blanket exemption
 
 *Found after the SFTP tests had become one binary, 2026-12-29.*

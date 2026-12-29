@@ -185,7 +185,7 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
 fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"loopback-ecdsa-key", b"nonce");
     let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
-    let name = DistinguishedName::common_name("loopback.example");
+    let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -193,7 +193,7 @@ fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
         &validity,
         1,
         false,
-        &["loopback.example"],
+        &[LOOPBACK],
     )
     .unwrap();
     let der = cert.to_der().to_vec();

@@ -699,9 +699,9 @@ fn client12_chain_verification_without_a_clock_fails_closed() {
     let validity = validity();
     let der = crate::x509::Certificate::rsa_server_cert(
         &key,
-        &crate::x509::DistinguishedName::common_name("loopback.example"),
+        &crate::x509::DistinguishedName::common_name(crate::tls::conn::LOOPBACK),
         &validity,
-        "loopback.example",
+        crate::tls::conn::LOOPBACK,
     )
     .to_der()
     .to_vec();
@@ -786,11 +786,11 @@ fn p256_identity() -> (Vec<Vec<u8>>, straumr_crypto::ec::EcdsaPrivateKey) {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("loopback.example"),
+        &DistinguishedName::common_name(crate::tls::conn::LOOPBACK),
         &validity(),
         1,
         false,
-        &["loopback.example"],
+        &[crate::tls::conn::LOOPBACK],
     )
     .unwrap();
     (alloc::vec![cert.to_der().to_vec()], key)

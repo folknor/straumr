@@ -371,16 +371,10 @@ fn tls12_finished_mismatch_is_decrypt_error() {
 #[test]
 fn tls12_client_refuses_a_second_certificate_request() {
     use crate::tls::codec::{CertificateRequest12, SignatureScheme, write_record};
-    use crate::tls::conn::{ClientConnection12, ServerConfig12, ServerConnection12};
+    use crate::tls::conn::{ClientConnection12, ServerConnection12};
     use crate::tls::{ContentType, ProtocolVersion};
 
-    let key = rsa_test_key_a();
-    let name = DistinguishedName::common_name("loopback.example");
-    let validity = validity();
-    let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
-    let der = cert.to_der().to_vec();
-    let boxed = key.clone();
-    let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
+    let (server_config, der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(der).unwrap();
 

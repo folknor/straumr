@@ -62,8 +62,11 @@ fn host(name: &str) -> Option<crate::tls::ReferenceName> {
 }
 
 #[cfg(test)]
+const LOOPBACK: &str = "loopback.example";
+
+#[cfg(test)]
 fn loopback() -> Option<crate::tls::ReferenceName> {
-    host("loopback.example")
+    host(LOOPBACK)
 }
 
 #[cfg(test)]

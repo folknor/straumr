@@ -500,9 +500,9 @@ fn chain_verification_without_a_clock_fails_closed() {
     let validity = validity();
     let der = crate::x509::Certificate::rsa_server_cert(
         &key,
-        &crate::x509::DistinguishedName::common_name("loopback.example"),
+        &crate::x509::DistinguishedName::common_name(crate::tls::conn::LOOPBACK),
         &validity,
-        "loopback.example",
+        crate::tls::conn::LOOPBACK,
     )
     .to_der()
     .to_vec();
