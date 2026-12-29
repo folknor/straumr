@@ -30,9 +30,10 @@ fn byte_range(value: &str, separator: char) -> Option<&str> {
 /// The value of a field that is there once. An entity tag can have bytes that are
 /// no text, so nothing is said of them here.
 fn single(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
-    let mut values = headers.get_all(name).iter();
-    let v = values.next()?;
-    values.next().is_none().then(|| v.as_bytes())
+    let Singleton::One(value) = singleton(headers, name) else {
+        return None;
+    };
+    Some(value.as_bytes())
 }
 fn text(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     std::str::from_utf8(single(headers, name)?).ok()
@@ -81,7 +82,7 @@ pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
 }
 impl Download {
     pub(super) fn validate(&self, req: &Request) -> Result<()> {
-        let range = format!("bytes={}-", self.offset);
+        let range = range_field(self.offset, None).expect("an open range has no upper bound");
         let pinned = req.url == self.url
             && req.method == Method::GET
             && req.body.is_empty()
@@ -103,7 +104,7 @@ impl Download {
         h: &HeaderMap,
     ) -> std::result::Result<u64, ResumeError> {
         if status != 206 {
-            return Err(ResumeError::Status);
+            return Err(ResumeError::Status(status));
         }
         if single(h, ETAG) != Some(self.etag.as_bytes()) {
             return Err(ResumeError::EntityTag);
@@ -193,6 +194,22 @@ pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_range_and_acknowledgement_boundaries() {
+        let req = download("https://a/", u64::MAX, "\"one\"").unwrap();
+        req.resume.as_ref().unwrap().validate(&req).unwrap();
+        assert_eq!(req.headers[RANGE], "bytes=18446744073709551615-");
+        let mut h = HeaderMap::new();
+        assert_eq!(acknowledged(&h, 3).unwrap(), 0);
+        h.insert(RANGE, HeaderValue::from_static("bytes=0-1"));
+        for other in ["bytes=0-1", "bytes=0-2"] {
+            let mut pair = h.clone();
+            pair.append(RANGE, other.parse().unwrap());
+            assert!(acknowledged(&pair, 3).is_err());
+        }
+        h.insert(RANGE, HeaderValue::from_bytes(&[255]).unwrap());
+        assert!(acknowledged(&h, 3).is_err());
+    }
     proptest::proptest! {
         #[test]
         fn intervals_require_exact_coverage(a in 0u64..u64::MAX, b in proptest::num::u64::ANY,
@@ -251,7 +268,18 @@ mod tests {
         let whole = with(CONTENT_LENGTH, b"3");
         assert_eq!(
             pin.length(straumr_http_core::status::OK, &whole),
-            Err(ResumeError::Status)
+            Err(ResumeError::Status(straumr_http_core::status::OK))
+        );
+        let refused = straumr_http_core::status::RANGE_NOT_SATISFIABLE;
+        assert_eq!(
+            pin.length(refused, &whole),
+            Err(ResumeError::Status(refused))
+        );
+        assert!(ResumeError::Status(refused).to_string().contains("416"));
+        assert!(
+            ResumeError::Multipart
+                .to_string()
+                .contains("multipart/byteranges")
         );
     }
 

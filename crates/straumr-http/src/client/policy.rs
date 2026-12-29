@@ -3,8 +3,8 @@ use super::*;
 use crate::transport::http_scheme;
 use straumr_http_core::{Status, h2::conn::Scheme};
 
-fn can_forward_cross_origin(value: &HeaderValue) -> bool {
-    !value.is_sensitive()
+fn can_forward_cross_origin(name: &HeaderName, value: &HeaderValue) -> bool {
+    [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT].contains(name) && !value.is_sensitive()
 }
 
 pub use straumr_http_core::fields::ReservedHeader;
@@ -96,7 +96,7 @@ impl RequestPolicy {
         let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
-            && (!left_origin || can_forward_cross_origin(agent))
+            && (!left_origin || can_forward_cross_origin(&USER_AGENT, agent))
             && !headers.contains_key(USER_AGENT)
         {
             headers
@@ -248,15 +248,14 @@ impl RedirectPolicy {
         if !head.status.is_redirect() {
             return RedirectStep::Final;
         }
-        let mut locations = head.headers.get_all(LOCATION).iter();
-        let Some(location) = locations.next() else {
-            return RedirectStep::Final;
+        let location = match singleton(&head.headers, LOCATION) {
+            Singleton::Missing => return RedirectStep::Final,
+            Singleton::Repeated => return RedirectStep::Refused(RedirectRefusal::InvalidLocation),
+            Singleton::One(value) => value,
         };
-        let url = locations
-            .next()
-            .is_none()
-            .then(|| location.to_str().ok())
-            .flatten()
+        let url = location
+            .to_str()
+            .ok()
             .and_then(|text| sent.url.join(text).ok())
             .filter(|url| well_formed(url, http_scheme(url)));
         let Some(url) = url else {
@@ -290,8 +289,7 @@ impl RedirectPolicy {
         if cross_origin {
             // A list such as Accept can be split over several field lines.
             // Keep their order and apply the policy to each value.
-            let allowed = [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT];
-            headers.retain(|name, value| allowed.contains(name) && can_forward_cross_origin(value));
+            headers.retain(|name, value| can_forward_cross_origin(name, value));
         }
         if rewrite {
             // The GET has no upload. Its fields must not describe or

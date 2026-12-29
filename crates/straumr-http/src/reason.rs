@@ -29,14 +29,14 @@ impl std::error::Error for InvalidSetting where Self: Send + Sync + 'static {}
 
 /// A list of reasons, each with its sentence.
 macro_rules! reasons {
-    ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident => $text:literal,)* }) => {
+    ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident $(($value:ident: $ty:ty))? => $text:literal,)* }) => {
         $(#[$meta])*
         #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($(#[$doc])* $variant,)* }
+        pub enum $name { $($(#[$doc])* $variant $(($ty))?,)* }
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(match self { $(Self::$variant => $text,)* })
+                match self { $(Self::$variant $(($value))? => write!(f,$text $(,$value.as_u16())?),)* }
             }
         }
         impl std::error::Error for $name
@@ -117,7 +117,7 @@ reasons! {
     /// [`ErrorKind::Resume`](crate::ErrorKind::Resume).
     ResumeError {
         /// Another status than 206, such as a 200 that starts again.
-        Status => "the status is not 206",
+        Status(status: straumr_http_core::Status) => "expected status 206, received {}",
         /// `ETag` is missing or is another one: the file changed.
         EntityTag => "the entity tag is not the one asked for",
         ContentEncoding => "the response has a content coding",
@@ -125,7 +125,7 @@ reasons! {
         ContentRange => "the content range is not the one asked for",
         /// Another complete length than the one that was pinned.
         CompleteLength => "the complete length is not the pinned one",
-        Multipart => "the response has several ranges",
+        Multipart => "the response declares multipart/byteranges",
         ContentLength => "the content length is not that of the range",
         TooShort => "the body ended before the range did",
         TooLong => "the body goes on after the range",

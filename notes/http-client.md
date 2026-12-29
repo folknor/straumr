@@ -61,20 +61,6 @@ Use `Attempt::Initial` and `Attempt::Replacement { lost, newer_than }`, and a na
 
 Make session expose an attempt snapshot and put the fold in a call history with explicit Redirected and Lost contributions. Use a named dispatch join instead of depending on enum declaration order. Keep stream, reuse, GOAWAY and silent end on the last attempt only. Keep live handles until their final state can be observed, in particular after reader drop. `From<Unbuilt>` and `Error::of_dial` currently ask the session for `Progress::evidence(None, &[])` to mean nothing sent. Give that fact its own constructor. Separate unknown evidence from known unsent and distinguish dial-only from begun exchanges. The current independent options permit a stream without a connection and a reuse bit with no begun exchange.
 
-## CLI-005 - Which fields may cross to another origin is decided twice
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`RedirectPolicy::next` admits only Accept, Accept-Language, Accept-Encoding and User-Agent with a non-sensitive value. `RequestPolicy::admit` independently lets the configured User-Agent return after leaving the origin if its value passes `can_forward_cross_origin`. That helper knows only the value. These agree today for User-Agent. Dropping the name from the list later would still allow the default back in. Have a field policy decide eligibility from name, value and provenance, used both for retained lines and defaults. Keep the sticky history of crossing an origin separate from the current edge, including on a return to the first origin. The existing tests for sensitive defaults on later hops and ordering of repeated lines are good constraints.
-
-`Request::header` and `headers` already ask core's `fields::is_credential`. TRACE and HPACK consult the same underlying credential classifier even for a directly edited map. Preserve that independent enforcement. There is no reason to recopy the credential vocabulary in the client.
-
-## CLI-006 - Several readers each walk a field that may occur once
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Singleton fields have several readers.** `resume::single`, `request::retry_after` and `RedirectPolicy::next` each walk the first two values. The consequences genuinely differ. Missing Location finishes handling, repeated Location refuses, unusable Retry-After gives None and missing acknowledgement Range means zero while a duplicate fails. Share a byte-level absent/one/repeated result and keep the interpretation at each caller. Test missing, repeated identical, repeated different and unusable text in each role. Keep entity tags byte-oriented.
-
 ## CLI-007 - The range of a pinned download is written twice, and offsets are plain numbers
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -85,29 +71,11 @@ Make session expose an attempt snapshot and put the fold in a call history with 
 
 `Request::range`, `Download::validate`, `Download::length`, `upload`, `probe`, `acknowledged` and `next_expected` exchange offsets, inclusive ends, complete sizes and next offsets as u64. Download renders an open range twice, first via Request and then by formatting a comparison. Those spellings agree. The comparison is intentional evidence that later edits preserved the pin. Generate both from a checked range. Use a checked nonempty span with a named exclusive end where the complete length is known, and retain support for an inclusive u64::MAX in general Range. Model a confirmed prefix separately from an earliest reported gap. The latter is not evidence that every later byte is absent.
 
-## CLI-008 - A resumed download does not say which status it got
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Resume failures lack the observed status.** `Download::length` turns every non-206 answer into the same unit reason before a Response reaches the caller. A full response and a refusal become indistinguishable by status. Carry the typed received status and include it in the safe explanation. Test distinct outcomes for 200 and 416 without retaining response fields. Likewise `ResumeError::Multipart` claims several ranges when the check only knows the media type. Describe the observed media type and test the wording independently of body contents.
-
 ## CLI-009 - An upload in chunks can be changed after its construction
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
 
 `download` installs a private pin that `decode::Plan::prepare` consumes and validates. `put` returns an ordinary mutable request with Manual as a default only. Body, Content-Range and redirect policy can subsequently change independently. Give upload chunks and probes their own request intent if their construction guarantees are to survive edits. `acknowledged` takes only headers and treats missing Range as zero even if the caller supplied a different response status. Offer an operation on an actual 308 response that distinguishes an empty prefix, a confirmed prefix and a refusal. Keep provider-specific JSON gaps separate from HTTP byte-range syntax.
-
-## CLI-010 - The size of a field name is a copy of a private limit
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**A private dependency limit is copied.** `Request::header` uses `u16::MAX` to distinguish a full representation from invalid syntax. The locked `http` 1.6.0 has a private `MAX_HEADER_NAME_LEN = (1 << 16) - 1`. The dependency gives one error for both. The 65,536-byte case in `error/tests.rs` checks evidence and absence of an InvalidRequest source. The explicit HeaderMap kind assertion there concerns `full()`. Classify a rejected but syntactically valid token as a representation failure, or isolate the unavoidable mirror in one adapter. Test both sides of the boundary against the dependency and assert the exact client kind, including an overlong non-token.
-
-## CLI-011 - Fields are inserted in three ways
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Header insertion has three paths.** `Request::header` and `headers` repeat credential marking and map-full translation. `authorization` sets sensitivity and translates the same insertion failure itself. Consolidate checked insertion with replace/append mode, preserving the owned secret buffer. Public mutable headers also permit edits outside these helpers, so any invariant required of all admitted headers belongs at admission. Test single, repeated, pre-marked, edited and helper-built values through the same checks.
 
 ## CLI-012 - Building a request loses the cause of a failure
 

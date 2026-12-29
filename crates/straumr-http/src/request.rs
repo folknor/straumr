@@ -150,44 +150,52 @@ impl Request {
     /// and marks credentials sensitive even if the caller did not.
     pub fn header(mut self, name: &str, value: impl HeaderInput) -> Result<Self> {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-            // The longest that one can be, if nothing else is wrong with it.
-            let long = name.len() > usize::from(u16::MAX)
-                && straumr_http_core::grammar::is_token(name.as_bytes());
-            if long {
+            // A valid token rejected by http exceeds its representation.
+            if straumr_http_core::grammar::is_token(name.as_bytes()) {
                 Unbuilt::HeaderMap
             } else {
                 Unbuilt::Invalid(InvalidRequest::HeaderName)
             }
         })?;
-        let mut value = value
+        let value = value
             .header_value()
             .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
+        self.insert_field(name, value, Insertion::Replace)?;
+        Ok(self)
+    }
+    fn insert_field(
+        &mut self,
+        name: HeaderName,
+        mut value: HeaderValue,
+        mode: Insertion,
+    ) -> Result<()> {
         if straumr_http_core::fields::is_credential(&name) {
             value.set_sensitive(true);
         }
-        self.headers
-            .try_insert(name, value)
-            .map_err(|_| Unbuilt::HeaderMap)?;
-        Ok(self)
+        match mode {
+            Insertion::Replace => self.headers.try_insert(name, value).map(drop),
+            Insertion::Append => self.headers.try_append(name, value).map(drop),
+        }
+        .map_err(|_| Unbuilt::HeaderMap.into())
     }
     /// Each replaces the fields of its name, as [`Self::header`] does. Several values of
     /// one name in `fields` stay together, in their order.
     pub fn headers(mut self, fields: HeaderMap) -> Result<Self> {
         let mut last = None;
-        for (name, mut value) in fields {
+        for (name, value) in fields {
             // Only the first value of a name comes with it.
             let first = name.is_some();
             last = name.or(last);
             let Some(name) = &last else { continue };
-            if straumr_http_core::fields::is_credential(name) {
-                value.set_sensitive(true);
-            }
-            let kept = if first {
-                self.headers.try_insert(name.clone(), value).map(drop)
-            } else {
-                self.headers.try_append(name.clone(), value).map(drop)
-            };
-            kept.map_err(|_| Unbuilt::HeaderMap)?;
+            self.insert_field(
+                name.clone(),
+                value,
+                if first {
+                    Insertion::Replace
+                } else {
+                    Insertion::Append
+                },
+            )?;
         }
         Ok(self)
     }
@@ -218,12 +226,9 @@ impl Request {
     fn authorization(mut self, value: [&[u8]; 2]) -> Result<Self> {
         // The value is the buffer itself, so there is no other copy.
         let value = Bytes::from_owner(Secret::of(value));
-        let mut value = HeaderValue::from_maybe_shared(value)
+        let value = HeaderValue::from_maybe_shared(value)
             .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
-        value.set_sensitive(true);
-        self.headers
-            .try_insert(http::header::AUTHORIZATION, value)
-            .map_err(|_| Unbuilt::HeaderMap)?;
+        self.insert_field(AUTHORIZATION, value, Insertion::Replace)?;
         Ok(self)
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
@@ -260,25 +265,46 @@ impl Request {
         self.body(body).header("content-type", content_type)
     }
     pub fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
-        if end.is_some_and(|n| n < start) {
-            return Err(Unbuilt::Invalid(InvalidRequest::Range).into());
-        }
         self.header(
             "range",
-            format!(
-                "bytes={start}-{}",
-                end.map(|v| v.to_string()).unwrap_or_default()
-            ),
+            range_field(start, end).ok_or(Unbuilt::Invalid(InvalidRequest::Range))?,
         )
     }
 }
 
-pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
-    let mut values = headers.get_all(RETRY_AFTER).iter();
-    let s = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
+enum Insertion {
+    Replace,
+    Append,
+}
+
+pub(crate) fn range_field(start: u64, end: Option<u64>) -> Option<String> {
+    match end {
+        Some(last) if last < start => None,
+        Some(last) => Some(format!("bytes={start}-{last}")),
+        None => Some(format!("bytes={start}-")),
     }
+}
+
+pub(crate) enum Singleton<'a> {
+    Missing,
+    One(&'a HeaderValue),
+    Repeated,
+}
+
+pub(crate) fn singleton(headers: &HeaderMap, name: HeaderName) -> Singleton<'_> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (None, _) => Singleton::Missing,
+        (Some(value), None) => Singleton::One(value),
+        _ => Singleton::Repeated,
+    }
+}
+
+pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let Singleton::One(value) = singleton(headers, RETRY_AFTER) else {
+        return None;
+    };
+    let s = value.to_str().ok()?;
     use straumr_http_core::RetryAfter;
     let unix = now
         .duration_since(std::time::UNIX_EPOCH)
@@ -290,4 +316,60 @@ pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
             .duration_since(now)
             .unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejected_field_names_distinguish_capacity_from_syntax() {
+        let get = || Request::get("https://example.org").unwrap();
+        let name = "a".repeat(65535);
+        get().header(&name, "").unwrap();
+        assert_eq!(
+            get().header(&format!("{name}b"), "").unwrap_err().kind(),
+            ErrorKind::Limit(LimitKind::HeaderMap)
+        );
+        assert_eq!(
+            get().header(&format!("{name} "), "").unwrap_err().kind(),
+            ErrorKind::Invalid
+        );
+    }
+    #[test]
+    fn repeated_credentials_keep_order_and_sensitivity() {
+        let mut fields = HeaderMap::new();
+        fields.append(AUTHORIZATION, HeaderValue::from_static("one"));
+        fields.append(AUTHORIZATION, HeaderValue::from_static("two"));
+        let req = Request::get("https://example.org")
+            .unwrap()
+            .bearer("old")
+            .unwrap();
+        assert!(req.headers[AUTHORIZATION].is_sensitive());
+        let req = req.headers(fields).unwrap();
+        let values = req
+            .headers
+            .get_all(AUTHORIZATION)
+            .iter()
+            .map(|v| (v.as_bytes(), v.is_sensitive()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [(b"one".as_slice(), true), (b"two".as_slice(), true)]
+        );
+    }
+    #[test]
+    fn retry_delay_needs_one_usable_value() {
+        let mut fields = HeaderMap::new();
+        let delay = |h: &HeaderMap| retry_after(h, SystemTime::UNIX_EPOCH);
+        assert_eq!(delay(&fields), None);
+        fields.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        assert_eq!(delay(&fields), Some(Duration::from_secs(1)));
+        for other in ["1", "2"] {
+            let mut pair = fields.clone();
+            pair.append(RETRY_AFTER, other.parse().unwrap());
+            assert_eq!(delay(&pair), None);
+        }
+        fields.insert(RETRY_AFTER, HeaderValue::from_bytes(&[255]).unwrap());
+        assert_eq!(delay(&fields), None);
+    }
 }
