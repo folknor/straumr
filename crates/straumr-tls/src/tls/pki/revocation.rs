@@ -84,7 +84,7 @@ impl OcspResponse {
         if matches!(pair.key, AnyPublicKey::MlDsa(_)) {
             pair.usage = issuer.key_usage()?;
         }
-        Ok(self.check_with_allowance(&pair, opts)?.status)
+        Ok(self.check_with_allowance(&pair, opts)?.into_status())
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -154,7 +154,7 @@ impl OcspResponse {
         }
         let signer = signer?;
         let status = self.checked_status(&pair.serial, pair.issuer_name, pair.spki, opts)?;
-        Ok(VerifiedStaple { status, signer })
+        Ok(VerifiedStaple::authenticated(status, signer))
     }
 
     /// Like [`check_for_cert`](Self::check_for_cert), but additionally
@@ -200,7 +200,7 @@ pub(crate) struct Pair<'a> {
     pub(crate) issuer_name: &'a [u8],
     /// The issuer's name as its own certificate has it, which one for a responder repeats.
     pub(crate) subject: &'a [u8],
-    /// The `SubjectPublicKeyInfo` of the issuer as encoded, since a `CertID` hashes that.
+    /// Original issuer SPKI. A `CertID` hashes the public key bits extracted from it.
     pub(crate) spki: &'a [u8],
     /// The key in it, admitted by the policy for chains.
     pub(crate) key: AnyPublicKey,
@@ -349,8 +349,8 @@ pub(super) struct IssuerView<'a> {
     /// Where the peer sent it, `None` for a local anchor.
     pub(super) position: Option<usize>,
     pub(super) name: &'a [u8],
-    /// The `SubjectPublicKeyInfo` as encoded: a `CertID` hashes these bytes,
-    /// not `key` encoded again.
+    /// Original issuer SPKI. Use its public key bits for `CertID` even when
+    /// the key has other equivalent encodings.
     pub(super) spki: &'a [u8],
     pub(super) key: &'a super::search::IssuerKey,
     pub(super) usage: KeyUsage,

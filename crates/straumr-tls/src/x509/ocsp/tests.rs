@@ -139,7 +139,7 @@ fn good_roundtrip_and_verify() {
     assert_eq!(from_pem, resp);
 
     // Locates the row + reports Good.
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
     assert_eq!(single.status, OcspCertStatus::Good);
     // OCSP carries GeneralizedTime (the 15-byte `YYYYMMDDHHMMSSZ` form);
     // `Time::utc` builds the 13-byte UTCTime repr. Same instant, different
@@ -174,7 +174,7 @@ fn issuer_name_hash_is_over_full_name_tlv() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
 
     // The full Name TLV (what subject_der returns) is the conformant input.
     let full_name_tlv = issuer.subject_der().unwrap();
@@ -208,7 +208,7 @@ fn revoked_with_reason_roundtrip() {
     .sign(&signer)
     .unwrap();
 
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
     match &single.status {
         OcspCertStatus::Revoked {
             revocation_time,
@@ -244,7 +244,7 @@ fn unknown_status_decodes() {
     .sign(&signer)
     .unwrap();
 
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
     assert_eq!(single.status, OcspCertStatus::Unknown);
 }
 
@@ -261,7 +261,7 @@ fn responder_id_by_name() {
 
     resp.verify_signature_with(&signer.public_key()).unwrap();
     // And the row matches the same way.
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
     assert_eq!(single.status, OcspCertStatus::Good);
 }
 
@@ -322,7 +322,7 @@ fn two_phase_external_signing_matches_one_shot() {
 }
 
 #[test]
-fn find_response_for_serial_magnitude() {
+fn responses_for_serial_magnitude() {
     // What a row says of a certificate is found by the magnitude of the serial, in full.
     // A responder can have rows for certificates that nobody here would read.
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
@@ -375,7 +375,13 @@ fn find_response_for_serial_magnitude() {
         let response = respond(&[row(body, &good)]).unwrap();
         let found = |magnitude: &[u8]| {
             let serial = SerialNumber::from_magnitude(magnitude);
-            response.rows_about(&serial, issuer_name, bits).count()
+            response
+                .rows_about(Target {
+                    serial,
+                    issuer: IssuerName(issuer_name),
+                    key: KeyBits(bits),
+                })
+                .count()
         };
         assert_eq!(found(body), 1, "{body:02x?}");
         assert_eq!(found(&[&[1], body].concat()), 0, "{body:02x?}");
@@ -409,7 +415,7 @@ fn find_response_for_serial_magnitude() {
         for rows in [[mine(own), wider(other)], [wider(other), mine(own)]] {
             let response = respond(&rows).unwrap();
             assert_eq!(response.responses().len(), 2);
-            let found = response.find_response_for(&leaf, &issuer).unwrap();
+            let found = response.responses_for(&leaf, &issuer).unwrap().next();
             assert_eq!(&found.unwrap().status, own);
             let status = response.check_for_cert(&leaf, &issuer, &from);
             assert_eq!(status.as_ref(), Ok(own));
@@ -576,6 +582,11 @@ fn every_matching_row_counts() {
                 rows.reverse();
             }
             let response = respond(&rows);
+            let expected_count = rows.iter().filter(|row| **row != other).count();
+            assert_eq!(
+                response.responses_for(&leaf, &issuer).unwrap().count(),
+                expected_count
+            );
             let status = response.check_for_cert(&leaf, &issuer, &now);
             assert_eq!(status, expected);
             let bound = OcspCheckOptions::new(&policy, &now).with_nonce(b"asked");
@@ -1271,7 +1282,7 @@ fn next_update_optional() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
     assert!(single.next_update.is_none());
 }
 
@@ -1284,7 +1295,7 @@ fn sha256_certid_path() {
         .hash_algorithm(OcspHash::Sha256)
         .sign(&signer)
         .unwrap();
-    let single = resp.find_response_for(&leaf, &issuer).unwrap().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
     assert_eq!(single.hash_alg_oid, algorithm_oid::ID_SHA256);
     // 32-byte SHA-256 outputs.
     assert_eq!(single.issuer_name_hash.len(), 32);

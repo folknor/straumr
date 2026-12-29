@@ -504,22 +504,22 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
     let issuer = (name.to_der(), ca.spki_der().unwrap());
     let checked = response.check_for_cert_with_issuer_info(leaf, issuer.0, issuer.1, &options);
     assert_eq!(
-        checked.as_ref().map(|staple| &staple.status),
+        checked.as_ref().map(|staple| staple.status()),
         response.check_for_cert(leaf, ca, &now).as_ref()
     );
     let bound = response.check_for_cert_with_nonce(leaf, ca, &now, fixtures::NONCE);
     if bound.is_ok() {
         assert_eq!(
             bound.as_ref(),
-            checked.as_ref().map(|staple| &staple.status)
+            checked.as_ref().map(|staple| staple.status())
         );
         assert_eq!(response.nonce(), Ok(Some(fixtures::NONCE)));
         marks.reached("nonce");
     }
     let Ok(staple) = checked else { return };
     // Somebody in charge has signed a row about it.
-    assert!(matches!(response.find_response_for(leaf, ca), Ok(Some(_))));
-    let key = match staple.signer {
+    assert!(response.responses_for(leaf, ca).unwrap().next().is_some());
+    let key = match staple.signer() {
         OcspSigner::Issuer => ca.subject_public_key(),
         OcspSigner::Delegated(cert) => {
             let key: Result<AnyPublicKey, _> = cert.subject_public_key();
@@ -530,7 +530,7 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
         }
     };
     assert_eq!(response.verify_signature_with(&key.unwrap()), Ok(()));
-    match staple.status {
+    match staple.status() {
         OcspCertStatus::Good => marks.reached("good"),
         OcspCertStatus::Revoked { .. } => marks.reached("revoked"),
         OcspCertStatus::Unknown => {}

@@ -171,7 +171,7 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
         )
     };
     assert!(direct.check_for_cert(&leaf, &issuer, &now).is_ok());
-    assert_eq!(check(&direct).unwrap().signer, OcspSigner::Issuer);
+    assert_eq!(check(&direct).unwrap().signer(), &OcspSigner::Issuer);
     for (name, usage, accepted) in [
         (issuer.subject().unwrap(), Ku::NON_REPUDIATION, true),
         (issuer.subject().unwrap(), Ku::DIGITAL_SIGNATURE, true),
@@ -213,8 +213,8 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
         );
         if accepted {
             assert_eq!(
-                check(&response).unwrap().signer,
-                OcspSigner::Delegated(cert)
+                check(&response).unwrap().signer(),
+                &OcspSigner::Delegated(cert)
             );
         }
     }

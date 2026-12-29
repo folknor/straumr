@@ -197,14 +197,6 @@ Put candidate iteration, charging, signer-role requirements and failure selectio
 
 Put traversal and termination in one OCSP verifier. Pass a named candidate enum for issuer or embedded delegate, a source of acceptable names, a work provider and a post-authentication judgement that can continue the search. Model terminal exhaustion separately from candidate refusal. Keep issuer usage outside the key memo and local checks inside candidate selection. Applying those checks only to the first authenticated responder would change the answer. Leave platform handling of inconclusive status and the path's requirement for good status with their respective callers.
 
-## CERT-035 - What identifies the target of an OCSP response is put together in several places
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-The same selection is made by `ocsp.rs::CertId::new` for both builders, `find_response_for` for inspection, and the inputs to `checked_status` from `tls/pki/revocation.rs::{check_pair,check_staple}`. `CertId::to_der` and `rows_about` independently hash and pair the inputs. They agree on the leaf's issuer Name TLV, the issuer's original public key bits and the leaf serial. The comments on `Pair::spki` and `IssuerView::spki` say the CertID hashes the encoded SPKI. The code extracts the bits first. CT really does hash the whole SPKI. Keep the issuer's own subject separately for responder identification because the two name encodings can differ.
-
-Introduce a borrowed OCSP target with named, distinct byte types and one operation deriving a hashed identifier. Let a builder own a copy when needed. Reuse the derivation in the per-hash lookup cache. Keep unknown algorithms inspectable without making them eligible for matching. Preserve `ocsp/tests.rs::issuer_name_hash_is_over_full_name_tlv` and `the_certificate_says_what_its_issuer_is_called` as independent checks.
-
 ## CERT-036 - The issuer for OCSP is a set of fields that can be changed one by one
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
@@ -220,14 +212,6 @@ Introduce a borrowed OCSP target with named, distinct byte types and one operati
 Current representation: OCSP row hashes are two vectors beside an OID. `responder_id_by_key` is a bool. Request, response and expected nonces are slices. `max_age` is optional seconds.
 
 Proposed contract: A wire CertID, a responder naming enum, request and response nonce types with respective 32-128 and 1-128 byte ranges, and an explicit missing-next-update age policy. Let a request supply the binding directly. Preserve the exclusive stated end and inclusive fallback ceiling in `check_current`.
-
-## CERT-038 - A checked OCSP answer can be changed, and the first of several rows is not what was checked
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `VerifiedStaple` has public writable fields. `OcspCertStatus` also describes unverified rows. `find_response_for` returns the first match while `checked_status` reduces all matches.
-
-Proposed contract: Private authenticated outcome with accessors for status and signer. Expose matching rows as an iterator for inspection. Preserve all-row evaluation for verification. Equal-weight failures or differing revocation details currently keep the first even though the outcome class is order independent. Specify that distinction.
 
 ## CERT-039 - Reading, building and judging OCSP share a module
 

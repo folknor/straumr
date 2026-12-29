@@ -210,8 +210,29 @@ pub enum OcspSigner {
 /// its local distrust and revocation policy to a delegated responder.
 #[derive(Debug)]
 pub struct VerifiedStaple {
-    pub status: OcspCertStatus,
-    pub signer: OcspSigner,
+    status: OcspCertStatus,
+    signer: OcspSigner,
+}
+
+impl VerifiedStaple {
+    pub(crate) fn authenticated(status: OcspCertStatus, signer: OcspSigner) -> Self {
+        Self { status, signer }
+    }
+
+    /// Status across all matching rows. Among equally ranked results the
+    /// first supplies the details, including any revocation time and reason.
+    pub fn status(&self) -> &OcspCertStatus {
+        &self.status
+    }
+
+    /// The signer whose signature and authority were checked.
+    pub fn signer(&self) -> &OcspSigner {
+        &self.signer
+    }
+
+    pub(crate) fn into_status(self) -> OcspCertStatus {
+        self.status
+    }
 }
 
 /// Whom a response names as its signer. The name says where to look and proves
@@ -807,8 +828,9 @@ impl OcspResponse {
         Ok(nonce.as_ref().map(|nonce| &self.der[nonce.clone()]))
     }
 
-    /// Finds the first `SingleResponse` that names `leaf` under `issuer`. A
-    /// response can hold others: a check of the certificate counts them all.
+    /// Iterates over all matching rows in wire order for inspection.
+    /// These rows have not been authenticated or checked for freshness.
+    /// Use [Self::check_for_cert] for an authenticated decision.
     /// Compares
     /// `(issuerNameHash, issuerKeyHash, serial)` after recomputing the hashes
     /// under the responder's chosen algorithm - this lets a single OCSP
@@ -816,17 +838,12 @@ impl OcspResponse {
     /// (the RFC 6960 §4.3 default) or SHA-256/384/512.
     ///
     /// It fails if one of the two certificates cannot be read.
-    pub fn find_response_for(
-        &self,
-        leaf: &Certificate,
-        issuer: &Certificate,
-    ) -> Result<Option<&OcspSingleResponse>, Error> {
-        // RFC 6960 §4.1.1: issuerNameHash is the hash of the *full* DER `Name`
-        // TLV (tag + length + content) of the certificate's issuer field,
-        // exactly as conformant responders (OpenSSL, Let's Encrypt) compute it.
-        let bits = issuer.subject_public_key_bits()?;
-        let serial = leaf.serial_number()?;
-        Ok(self.rows_about(&serial, leaf.issuer_der()?, bits).next())
+    pub fn responses_for<'r, 'q>(
+        &'r self,
+        leaf: &'q Certificate,
+        issuer: &'q Certificate,
+    ) -> Result<impl Iterator<Item = &'r OcspSingleResponse> + use<'r, 'q>, Error> {
+        Ok(self.rows_about(Target::from_certificates(leaf, issuer)?))
     }
 
     /// Whether the response names whoever has this name and key as its signer.
@@ -912,7 +929,11 @@ impl OcspResponse {
             }
         }
         let status = self
-            .rows_about(serial, issuer_name_der, key_bits(issuer_spki_der)?)
+            .rows_about(Target {
+                serial: serial.clone(),
+                issuer: IssuerName(issuer_name_der),
+                key: KeyBits(key_bits(issuer_spki_der)?),
+            })
             .map(|row| {
                 let window = (&row.this_update, row.next_update.as_ref());
                 check_current(window, opts.max_age, opts.now).map(|()| row.status.clone())
@@ -947,24 +968,20 @@ impl OcspResponse {
     /// inputs of an RFC 6960 §4.1.1 `CertID`.
     fn rows_about<'r, 'q>(
         &'r self,
-        serial: &'q SerialNumber,
-        issuer_name_tlv: &'q [u8],
-        issuer_key_bits: &'q [u8],
+        target: Target<&'q [u8]>,
     ) -> impl Iterator<Item = &'r OcspSingleResponse> + use<'r, 'q> {
         // Rows mostly share an algorithm, so each pair is hashed once.
         let mut hashed = alloc::collections::BTreeMap::new();
         self.rows.iter().filter(move |row| {
-            if row.serial != *serial {
+            if row.serial != target.serial {
                 return false;
             }
             // Unknown wire algorithms cannot match this certificate.
             let Some(hash) = OcspHash::from_oid(row.hash_alg_oid.as_oid()) else {
                 return false;
             };
-            let (name, key) = hashed
-                .entry(hash)
-                .or_insert_with(|| (hash.digest(issuer_name_tlv), hash.digest(issuer_key_bits)));
-            row.issuer_name_hash == *name && row.issuer_key_hash == *key
+            let digests = hashed.entry(hash).or_insert_with(|| target.digests(hash));
+            row.issuer_name_hash == digests.name && row.issuer_key_hash == digests.key
         })
     }
 }
@@ -1139,35 +1156,73 @@ impl OcspHash {
     }
 }
 
+// RFC 6960 §4.1.1 hashes the leaf's complete issuer Name TLV and the
+// original subjectPublicKey bits of the issuer, excluding the unused count.
+#[derive(Clone, Debug)]
+struct IssuerName<T>(T);
+#[derive(Clone, Debug)]
+struct KeyBits<T>(T);
+
+#[derive(Clone, Debug)]
+struct Target<T> {
+    issuer: IssuerName<T>,
+    key: KeyBits<T>,
+    serial: SerialNumber,
+}
+
+struct IssuerDigests {
+    name: Vec<u8>,
+    key: Vec<u8>,
+}
+
+impl<'a> Target<&'a [u8]> {
+    fn from_certificates(leaf: &'a Certificate, issuer: &'a Certificate) -> Result<Self, Error> {
+        Ok(Self {
+            issuer: IssuerName(leaf.issuer_der()?),
+            key: KeyBits(issuer.subject_public_key_bits()?),
+            serial: leaf.serial_number()?,
+        })
+    }
+
+    fn into_owned(self) -> Target<Vec<u8>> {
+        Target {
+            issuer: IssuerName(self.issuer.0.to_vec()),
+            key: KeyBits(self.key.0.to_vec()),
+            serial: self.serial,
+        }
+    }
+}
+
+impl<T: AsRef<[u8]>> Target<T> {
+    fn digests(&self, hash: OcspHash) -> IssuerDigests {
+        IssuerDigests {
+            name: hash.digest(self.issuer.0.as_ref()),
+            key: hash.digest(self.key.0.as_ref()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CertId {
-    // RFC 6960 §4.1.1 hashes the complete issuer Name TLV.
-    issuer_name_tlv: Vec<u8>,
-    issuer_key_bits: Vec<u8>,
-    serial: SerialNumber,
+    target: Target<Vec<u8>>,
     hash: OcspHash,
 }
 
 impl CertId {
     fn new(leaf: &Certificate, issuer: &Certificate) -> Result<Self, Error> {
         Ok(Self {
-            issuer_name_tlv: leaf.issuer_der()?.to_vec(),
-            issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
-            serial: leaf.serial_number()?,
+            target: Target::from_certificates(leaf, issuer)?.into_owned(),
             hash: OcspHash::Sha1,
         })
     }
 
     fn to_der(&self) -> Vec<u8> {
+        let digests = self.target.digests(self.hash);
         // With NULL, the form that historical responders emit.
         let mut body = algorithm_identifier(self.hash.oid(), true);
-        body.extend_from_slice(&encode_octet_string(
-            &self.hash.digest(&self.issuer_name_tlv),
-        ));
-        body.extend_from_slice(&encode_octet_string(
-            &self.hash.digest(&self.issuer_key_bits),
-        ));
-        body.extend_from_slice(&encode_integer(self.serial.magnitude()));
+        body.extend_from_slice(&encode_octet_string(&digests.name));
+        body.extend_from_slice(&encode_octet_string(&digests.key));
+        body.extend_from_slice(&encode_integer(self.target.serial.magnitude()));
         encode_sequence(&body)
     }
 }
@@ -1416,7 +1471,7 @@ impl OcspResponseBuilder {
             .transpose()?;
         let (name, key_bits) = match &responder {
             Some(cert) => (cert.subject_der()?, cert.subject_public_key_bits()?),
-            None => (&self.issuer_subject_tlv[..], &self.id.issuer_key_bits[..]),
+            None => (&self.issuer_subject_tlv[..], &self.id.target.key.0[..]),
         };
         let responder_id = if self.responder_id_by_key {
             // byKey [2] EXPLICIT KeyHash - KeyHash ::= OCTET STRING (SHA-1).
