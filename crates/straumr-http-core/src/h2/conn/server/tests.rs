@@ -1282,6 +1282,38 @@ fn test_close_with_a_code() {
 }
 
 #[test]
+fn stalled_head_output_is_bounded_and_refusals_leave_updates_pending() {
+    let (mut conn, mut reader) = open(Config::new().try_encoder_table_size(0).unwrap());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
+    let limit = crate::tuning::OUTPUT as usize;
+    let big = vec![b'v'; limit];
+    let send = |conn: &mut ServerConn, n: usize| {
+        conn.send_headers(
+            sid(1),
+            crate::status::EARLY_HINTS,
+            &[HeaderField::new(b"x", &big[..n])],
+            false,
+        )
+    };
+    assert_eq!(
+        send(&mut conn, limit),
+        Err(SendError::SectionTooLarge { limit })
+    );
+    assert!(conn.output().is_empty());
+    for _ in 0..16 {
+        if send(&mut conn, 32 * 1024) == Err(SendError::OutputFull) {
+            break;
+        }
+    }
+    let before = conn.output().to_vec();
+    assert_eq!(send(&mut conn, 1), Err(SendError::OutputFull));
+    assert_eq!(conn.output(), before);
+    assert_eq!(before[9], 0x20);
+    assert!(!reader.read(&mut conn).is_empty());
+    assert_eq!(send(&mut conn, 1), Ok(ResponsePlan::Interim));
+}
+
+#[test]
 fn test_large_response_head_is_split_into_continuations() {
     let (mut conn, mut reader) = open(Config::new().try_encoder_table_size(0).unwrap());
     run_ok(&mut conn, &Client::bare().get(1, "/").take());

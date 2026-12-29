@@ -337,7 +337,7 @@ impl Connection<Server> {
         }
         let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
         // The section may end the stream where the caller did not ask to.
-        let end_stream = self.write_section(stream, section);
+        let end_stream = self.write_section(stream, section)?;
         if status.status.is_informational() {
             return Ok(ResponsePlan::Interim);
         }

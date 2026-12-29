@@ -181,7 +181,7 @@ impl Connection<Client> {
             return Err(SendError::Busy);
         }
         let (section, request_length) = Section::request(request, end_stream)?;
-        let end_stream = self.write_section(stream, section);
+        let end_stream = self.write_section(stream, section)?;
         self.next_stream = self.next_stream.saturating_add(2);
         let mut s = self.opening_stream(ClientStream::default(), end_stream);
         s.method = Kind::from(&request.method);

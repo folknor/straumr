@@ -889,6 +889,11 @@ const RESETS_SPENT: &str = "too many streams were reset for the responses comple
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
+    /// The outgoing field list, including pseudo-fields and HPACK per-field
+    /// overhead, exceeds the local section limit.
+    SectionTooLarge { limit: usize },
+    /// Drain output before attempting another field section.
+    OutputFull,
     /// No open stream with this identifier (never opened, reset, or done).
     UnknownStream,
     /// The response head was already sent or is still due, or the stream
@@ -921,6 +926,8 @@ pub enum SendError {
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::SectionTooLarge { .. } => "outgoing HTTP/2 field section too large",
+            Self::OutputFull => "drain HTTP/2 output before sending another section",
             Self::UnknownStream => "no such open stream",
             Self::OutOfOrder => "message parts out of order",
             Self::Ended => "the sending side already ended",
@@ -2849,7 +2856,20 @@ impl<R: Role> Connection<R> {
 
     /// Encodes and writes a field section, the one way any goes out.
     /// Returns whether it ended the stream.
-    fn write_section(&mut self, stream: StreamId, section: Section<'_>) -> bool {
+    fn write_section(
+        &mut self,
+        stream: StreamId,
+        mut section: Section<'_>,
+    ) -> Result<bool, SendError> {
+        // One bounded section may cross the high water mark. Control frames
+        // use their own budget and never have to wait behind this check.
+        let limit = tuning::OUTPUT as usize;
+        if section.size() > limit {
+            return Err(SendError::SectionTooLarge { limit });
+        }
+        if self.out.len() >= limit {
+            return Err(SendError::OutputFull);
+        }
         let end_stream = section.end_stream();
         let mut block = std::mem::take(&mut self.outbound);
         block.clear();
@@ -2857,7 +2877,7 @@ impl<R: Role> Connection<R> {
         self.write_block(stream, &block, end_stream);
         self.mark_stream_output(stream);
         self.outbound = block;
-        end_stream
+        Ok(end_stream)
     }
 
     /// Writes a field block as `HEADERS` and as many `CONTINUATION` frames
@@ -2998,7 +3018,7 @@ impl<R: Role> Connection<R> {
             return Err(SendError::Body);
         }
         let section = Section::trailers(fields, R::CLIENT && s.method == Kind::Trace)?;
-        let _ = self.write_section(stream, section);
+        let _ = self.write_section(stream, section)?;
         self.end_local(stream);
         Ok(())
     }

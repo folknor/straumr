@@ -363,7 +363,7 @@ fn one(enc: &mut Encoder, dec: &mut Decoder, field: HeaderField<'_>) -> (Vec<u8>
 fn test_a_sensitive_field_ignores_what_the_table_holds() {
     let (mut enc, mut dec) = (
         Encoder::new(crate::h2::hpack::TableSize::INITIAL),
-        Decoder::new(4096),
+        Decoder::new(TableSize::INITIAL),
     );
     let mut send = |field| {
         let (block, sensitive) = one(&mut enc, &mut dec, field);
@@ -422,7 +422,7 @@ fn test_static_credential_names_are_never_indexed() {
     assert_eq!(names, want);
     let (mut enc, mut dec) = (
         Encoder::new(crate::h2::hpack::TableSize::INITIAL),
-        Decoder::new(4096),
+        Decoder::new(TableSize::INITIAL),
     );
     for name in want {
         for value in [&b""[..], b"v", b"v"] {

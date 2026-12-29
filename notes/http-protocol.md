@@ -222,12 +222,6 @@ Separate wire DATA octets (including padding), content octets and credit. `Strea
 
 Resolve Config into immutable local policy and role-specific startup settings. Put changing advertised windows in flow state. grow_window currently mutates config, mixing the initial choice with the adaptive result. Give fixed and adaptive operation an explicit choice. Switching between poll_at and poll can abandon an outstanding sample. Keep the supplied clock and sans-IO contract.
 
-## MSG-075 - Heads that nobody drains grow the output without a limit
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Output has no general byte ceiling.** The documented `max_output` is a DATA allowance. `write_section` builds the complete encoded block and copies it to the output. `send_head` allows repeated informational responses without consuming the final response slot. `max_interim` is enforced on receipt only. A direct application producing interim heads without draining can grow output indefinitely on one stream. A single large application head also sets the high-water mark of two buffers. The unread-answer count is not a byte budget. Add a local outgoing section limit and explicit backpressure for queued sections before changing HPACK state, reserving room for mandatory protocol output. Test a stalled sink and resumption, including a pending table size update. This concerns the public core producer contract. It does not establish that the web driver produces such a sequence.
-
 ## MSG-078 - One module owns every part of a connection
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

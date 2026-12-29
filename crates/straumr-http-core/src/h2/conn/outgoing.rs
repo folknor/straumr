@@ -233,8 +233,18 @@ impl<'a> Section<'a> {
         // Begun even for a section without fields: a table size change goes
         // out with the next block, whatever is in it.
         let mut block = encoder.begin(out);
+        self.visit(|f| block.field(f));
+    }
+
+    pub(super) fn size(&mut self) -> usize {
+        let mut bytes = 0usize;
+        self.visit(|field| bytes = bytes.saturating_add(field.size()));
+        bytes
+    }
+
+    fn visit(&mut self, mut visit: impl FnMut(HeaderField<'_>)) {
         let mut pseudo = |name, value, sensitive| {
-            block.field(HeaderField {
+            visit(HeaderField {
                 name,
                 value,
                 sensitive,
@@ -260,7 +270,7 @@ impl<'a> Section<'a> {
             Pseudo::Trailers => {}
         }
         let Ok(()) = self.fields.each(&mut self.name, |field| {
-            block.field(field);
+            visit(field);
             Ok::<_, std::convert::Infallible>(())
         });
     }
