@@ -121,7 +121,6 @@ mod limits;
 mod locks;
 mod memory;
 mod message;
-mod opening;
 mod prepared;
 mod reports;
 mod server;
@@ -153,13 +152,15 @@ pub use error::{
     CallRefusal, ConfigError, DriverAborted, Error, HeadReadError, Interruption, IoFailure,
     IoOperation, RequestRefusal, ResponseRejected, UrlError, WsError,
 };
-pub use head::{HeadReader, Refusal};
+pub use head::HeadReader;
+mod refusal;
+pub use driver::opening::OPENING_TIMEOUT;
 pub use keepalive::{Keepalive, Millis, Tick};
 pub use keys::{AcceptKey, accept_key};
 pub use limits::{Budget, InvalidLimit, Limits};
 pub use message::{Message, MessageKind, Received, Stats};
-pub use opening::OPENING_TIMEOUT;
 pub use prepared::PreparedMessage;
+pub use refusal::Refusal;
 pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_crypto;
@@ -187,8 +188,8 @@ mod tests {
         assert::<crate::ClientOpening>();
         assert::<crate::Opened<'static>>();
         assert::<crate::Limits>();
-        assert::<crate::HeadReader<crate::RequestRefusal>>();
-        assert::<crate::HeadReader<crate::ResponseRejected>>();
+        assert::<crate::HeadReader>();
+        assert::<crate::ResponseReader<'static>>();
         assert::<crate::AcceptPolicy>();
         assert::<crate::OriginPolicy>();
         assert::<crate::Acceptor>();

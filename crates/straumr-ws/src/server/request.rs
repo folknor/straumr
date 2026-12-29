@@ -501,7 +501,7 @@ impl ServerHandshake {
     }
 }
 
-impl HeadReader<RequestRefusal> {
+impl HeadReader {
     /// Sets how large a request may be, as
     /// [`AcceptPolicy::try_with_max_request_head`] does for an
     /// [`Acceptor`](crate::Acceptor).

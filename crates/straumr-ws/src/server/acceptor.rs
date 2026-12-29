@@ -182,7 +182,7 @@ pub fn accept(bytes: &[u8]) -> Result<Option<Accepted<'_>>, RequestRefusal> {
 pub struct Acceptor {
     /// The number of the connection.
     connection: crate::conn::Id,
-    reader: HeadReader<RequestRefusal>,
+    reader: HeadReader,
     terminal: Option<HeadReadError<RequestRefusal>>,
     policy: AcceptPolicy,
 }
@@ -225,7 +225,7 @@ impl Acceptor {
         }
     }
 
-    pub(crate) fn reply(
+    fn reply(
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<Accepted<'static>>, (RequestRefusal, Vec<u8>)> {
@@ -299,5 +299,31 @@ impl Acceptor {
             connection,
             handshake,
         }))
+    }
+}
+
+/// The transport supplies bounded chunks. Only this owner grows the opening
+/// buffer and transfers the suffix into the accepted connection.
+pub(crate) struct ServerOpening {
+    acceptor: Acceptor,
+    bytes: crate::memory::WipedVec,
+}
+impl ServerOpening {
+    pub(crate) fn new(policy: &AcceptPolicy, connection: crate::conn::Id) -> Self {
+        Self {
+            acceptor: Acceptor::numbered(policy.clone(), connection),
+            bytes: Default::default(),
+        }
+    }
+    pub(crate) fn feed(
+        &mut self,
+        chunk: &[u8],
+    ) -> Option<Result<Accepted<'static>, (RequestRefusal, Vec<u8>)>> {
+        // budget: max_head: one final transport chunk can contain frames
+        let max = self.acceptor.policy.max_request_head() + crate::tuning::STACK_READ;
+        if self.bytes.append_head(chunk, max).is_err() {
+            return Some(Err((RequestRefusal::AllocationFailed, Vec::new())));
+        }
+        self.acceptor.reply(&self.bytes).transpose()
     }
 }

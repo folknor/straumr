@@ -26,8 +26,8 @@ use straumr_time::{Clock, Cutoff, over, poll_stream};
 use crate::{
     ClientOpening, Refusal,
     conn::Connection,
+    driver::opening::{self, OpeningIo},
     error::{ConfigError, ResponseRejected, UrlError},
-    opening::{self, OpeningIo},
     url::WsUrl,
 };
 

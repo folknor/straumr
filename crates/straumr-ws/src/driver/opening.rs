@@ -15,8 +15,7 @@ use straumr_time::{
 
 use crate::IoOperation;
 use crate::{
-    AcceptPolicy, Accepted, Acceptor, ClientOpening, ClientOptions, Connection, Error,
-    RequestRefusal,
+    AcceptPolicy, Accepted, ClientOpening, ClientOptions, Connection, Error, RequestRefusal,
     error::{is_timeout, peer_explained},
 };
 
@@ -216,18 +215,8 @@ pub(crate) async fn accept(
     policy: &AcceptPolicy,
     connection: crate::conn::Id,
 ) -> Result<Accepted<'static>, Unopened> {
-    let mut acceptor = Acceptor::numbered(policy.clone(), connection);
-    let mut bytes = crate::memory::WipedVec::default();
-    let answer = receive(io, Listen::No, |chunk| {
-        // budget: max_head: at most one read beyond the head.
-        if bytes
-            .append_head(chunk, policy.max_request_head() + crate::tuning::STACK_READ)
-            .is_err()
-        {
-            return Some(Err((RequestRefusal::AllocationFailed, Vec::new())));
-        }
-        acceptor.reply(&bytes).transpose()
-    });
+    let mut opening = crate::server::ServerOpening::new(policy, connection);
+    let answer = receive(io, Listen::No, |chunk| opening.feed(chunk));
     let answer = match answer.await {
         Ok((answer, _)) => answer,
         Err(Cut::Failed(error) | Cut::Lost(error)) => return Err(error.into()),
@@ -246,6 +235,28 @@ pub(crate) async fn accept(
     }
 }
 
+/// Decide the outcome after the adapter's deadline race. A refusal
+/// survives any later timeout or cleanup failure.
+pub(crate) async fn complete_accept(
+    io: &mut impl RefusingIo,
+    connection: crate::conn::Id,
+    opened: Result<Accepted<'static>, Unopened>,
+) -> Result<Accepted<'static>, Error> {
+    match opened {
+        Ok(accepted) => Ok(accepted),
+        Err(Unopened::Failed(error)) => Err(error),
+        Err(Unopened::Refused(refused, response)) => {
+            refuse(
+                io,
+                &response,
+                connection,
+                straumr_http_core::RefusalDrain::DEFAULT,
+            )
+            .await;
+            Err(Error::Request(refused))
+        }
+    }
+}
 /// Whether a refusal went out. The refusal is the error that matters, so a failure to say
 /// it is only reported.
 fn told(sent: &io::Result<()>, connection: crate::conn::Id) -> bool {

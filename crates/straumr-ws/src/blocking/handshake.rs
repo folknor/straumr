@@ -1,6 +1,6 @@
 use super::*;
 use crate::Negotiated;
-use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
+use crate::driver::opening::{self, OpeningIo, RefusingIo};
 use std::task::Context;
 use straumr_time::{Cutoff, Way, over};
 
@@ -278,25 +278,12 @@ fn accept_by<S: Punctual>(
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
     let mut opening = By::new(&mut stream, end, &mode);
     let connection = crate::conn::fresh_id();
-    let accepted = match complete(opening::accept(&mut opening, policy, connection)) {
-        Ok(accepted) => {
-            // The time can run out behind the last write.
-            opening
-                .in_time()
-                .map_err(|e| Error::opening(crate::IoOperation::Opening, e))?;
-            accepted
-        }
-        Err(Unopened::Failed(error)) => return Err(error),
-        Err(Unopened::Refused(refused, response)) => {
-            complete(opening::refuse(
-                &mut opening,
-                &response,
-                connection,
-                straumr_http_core::RefusalDrain::DEFAULT,
-            ));
-            return Err(Error::Request(refused));
-        }
-    };
+    let opened = complete(opening::accept(&mut opening, policy, connection));
+    let accepted = complete(opening::complete_accept(&mut opening, connection, opened))?;
+    // The time can run out behind the last write.
+    opening
+        .in_time()
+        .map_err(|e| Error::opening(crate::IoOperation::Opening, e))?;
     let ws = mode.upgraded(stream, accepted.connection);
     Ok((ws, accepted.handshake))
 }

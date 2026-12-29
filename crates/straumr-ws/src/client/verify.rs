@@ -1,6 +1,6 @@
 use crate::fields;
 use crate::{
-    ClientHandshake, HeadReader, Refusal, ResponseRejected,
+    ClientHandshake, Refusal, ResponseRejected,
     grammar::{Listed, Singleton, Subprotocol},
 };
 use straumr_http_core::{Limits, Method, OwnedResponseHead, ResponseHead};
@@ -154,7 +154,7 @@ impl ClientHandshake {
         &self,
         bytes: &[u8],
     ) -> Result<Option<(OpeningResponse<'_>, usize)>, ResponseRejected> {
-        HeadReader::new().read_client(self, bytes)
+        super::opening::ResponseScan::default().read_client(self, bytes)
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::{
-    ClientHandshake, Connection, Error, HeadReadError, HeadReader, OpeningResponse,
-    ResponseRejected, WsError, head, memory::WipedVec,
+    ClientHandshake, Connection, Error, HeadReadError, OpeningResponse, ResponseRejected, WsError,
+    head, memory::WipedVec,
 };
 use std::sync::Arc;
 use straumr_crypto::{Zeroizing, rng::EntropySource};
@@ -10,7 +10,7 @@ use straumr_http_core::{Method, Parsed};
 #[derive(Debug)]
 pub struct ResponseReader<'a> {
     handshake: &'a ClientHandshake,
-    reader: HeadReader<ResponseRejected>,
+    reader: ResponseScan,
 }
 
 impl ClientHandshake {
@@ -19,7 +19,7 @@ impl ClientHandshake {
     pub fn reader(&self) -> ResponseReader<'_> {
         ResponseReader {
             handshake: self,
-            reader: HeadReader::new(),
+            reader: ResponseScan::default(),
         }
     }
 }
@@ -27,7 +27,7 @@ impl ClientHandshake {
 impl<'c> ResponseReader<'c> {
     /// Restart scanning with the same challenge and budget.
     pub fn reset(&mut self) {
-        self.reader.reset();
+        self.reader = ResponseScan::default();
     }
 
     /// Reads a server's response head from `bytes` (the same buffer as on
@@ -61,12 +61,18 @@ impl<'c> ResponseReader<'c> {
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<(OpeningResponse<'c>, usize)>, HeadReadError<ResponseRejected>> {
-        self.reader.read(bytes.len(), |reader| {
-            reader.read_client(self.handshake, bytes)
-        })
+        self.reader.progress.check(bytes.len())?;
+        let result = self.reader.read_client(self.handshake, bytes);
+        self.reader.progress.record(result)
     }
 }
-impl HeadReader<ResponseRejected> {
+#[derive(Debug, Default)]
+pub(super) struct ResponseScan {
+    scan: straumr_http_core::UpgradeHeadScan,
+    interim: usize,
+    progress: head::Progress<ResponseRejected>,
+}
+impl ResponseScan {
     pub(crate) fn read_client<'c>(
         &mut self,
         handshake: &'c ClientHandshake,
@@ -319,7 +325,7 @@ impl ClientOpening {
 #[derive(Default)]
 struct ResponseBuffer {
     bytes: WipedVec,
-    reader: HeadReader<ResponseRejected>,
+    reader: ResponseScan,
 }
 
 impl ResponseBuffer {

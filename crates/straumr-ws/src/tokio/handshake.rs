@@ -1,6 +1,6 @@
 use super::*;
 use crate::Negotiated;
-use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
+use crate::driver::opening::{self, OpeningIo, RefusingIo, Unopened};
 use straumr_time::{Cutoff, over};
 
 /// A stream that is polled waits with `Pending`. What it calls a timeout itself
@@ -154,20 +154,7 @@ where
         let opening = pin!(opening::accept(&mut io, policy, connection));
         deadline.race(opening, Unopened::Failed(too_late())).await
     };
-    let accepted = match opened {
-        Ok(accepted) => accepted,
-        Err(Unopened::Failed(error)) => return Err(error),
-        Err(Unopened::Refused(refused, response)) => {
-            opening::refuse(
-                &mut io,
-                &response,
-                connection,
-                straumr_http_core::RefusalDrain::DEFAULT,
-            )
-            .await;
-            return Err(Error::Request(refused));
-        }
-    };
+    let accepted = opening::complete_accept(&mut io, connection, opened).await?;
     let ws = WebSocket::from_upgraded_with_clock(
         stream,
         &[],
