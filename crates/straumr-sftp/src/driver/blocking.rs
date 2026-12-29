@@ -103,12 +103,22 @@ impl State {
     }
 }
 
-#[derive(Default)]
 struct Shared {
     /// The number of the session.
     session: straumr_diagnostics::SessionId,
     state: PipesLock<State>,
     changed: Signal,
+}
+
+#[cfg(test)]
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            session: next_id(),
+            state: Default::default(),
+            changed: Default::default(),
+        }
+    }
 }
 
 impl Watched for Shared {
@@ -432,7 +442,8 @@ impl Pipes {
     fn new(clock: Arc<dyn Clock>, session: crate::session::SessionId) -> Self {
         let shared = Arc::new(Shared {
             session,
-            ..Shared::default()
+            state: Default::default(),
+            changed: Default::default(),
         });
         Self {
             id: session,

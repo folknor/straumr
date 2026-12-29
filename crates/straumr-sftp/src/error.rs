@@ -59,7 +59,7 @@ impl fmt::Display for LocalOp {
 /// that is known to quote nobody. The payload is there for who asks
 /// with `get_ref()`.
 #[derive(Clone)]
-pub struct IoCause(Arc<io::Error>, Option<u64>);
+pub struct IoCause(Arc<io::Error>, Option<straumr_diagnostics::SessionId>);
 
 impl From<io::Error> for IoCause {
     fn from(error: io::Error) -> Self {
