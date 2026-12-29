@@ -57,10 +57,10 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
             source: cause(),
         },
         Error::Closed(Failure {
-            io: Some(PipeFailure::untold(
+            io: Some(Box::new(PipeFailure::untold(
                 PipeOp::ReadOutput,
                 io::Error::other("sent1nel\nsecond line"),
-            )),
+            ))),
             ..failure("one\r\ntwo\u{2028}three")
         }),
         Error::Unconfirmed {
@@ -149,14 +149,14 @@ fn setup_and_cleanup_retain_separate_causes() {
         );
     }
     let f = Failure {
-        io: Some(PipeFailure::untold(
+        io: Some(Box::new(PipeFailure::untold(
             PipeOp::ReadOutput,
             io::ErrorKind::BrokenPipe.into(),
-        )),
-        cleanup: Some(StopFailure {
+        ))),
+        cleanup: Some(Box::new(StopFailure {
             operation: StopOp::Kill,
             source: io::Error::from(io::ErrorKind::PermissionDenied).into(),
-        }),
+        })),
         ..Failure::default()
     };
     assert_eq!(

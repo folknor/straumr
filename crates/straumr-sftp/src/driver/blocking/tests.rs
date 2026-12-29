@@ -270,7 +270,7 @@ fn lost_workers_publish_failure_and_preserve_possible_bytes() {
             writer.lock().outgoing.push(1);
         }
         writer.guarded(PipeOp::WriteInput, || {
-            writer.write_loop(Broken(destructor), None)
+            writer.write_loop(Broken(destructor), None);
         });
         let state = writer.lock();
         assert!(state.news && state.writer_gone && state.write_failed && state.failure.is_some());

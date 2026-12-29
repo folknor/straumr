@@ -107,12 +107,10 @@ impl Child {
     /// Kill the process, and see to it that it is reaped, whatever becomes of the runtime.
     /// Return the first error.
     pub(super) fn stop(&mut self) -> Option<StopFailure> {
+        // The lease is consumed at most once, together with the child.
+        let reaper = self.reaper.take()?;
         let process = self.take()?;
-        crate::process::stop(
-            self.reaper.take().expect("one child"),
-            process,
-            self.session,
-        )
+        crate::process::stop(reaper, process, self.session)
     }
 
     /// Leave the process alone. There is none any more.

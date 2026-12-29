@@ -161,7 +161,7 @@ fn a_receipt_keeps_only_settable_attributes() {
     ] {
         match prepared.receipt() {
             Mutation::Open { attrs, .. } | Mutation::SetAttrs { attrs, .. } => {
-                assert_eq!(*attrs, AttrPatch::with_size(7))
+                assert_eq!(*attrs, AttrPatch::with_size(7));
             }
             other => panic!("{other:?}"),
         }

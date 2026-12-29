@@ -549,9 +549,9 @@ pub struct Failure {
     /// are left out. Empty where standard error went to a file of yours.
     pub message: ForeignText,
     /// The first transport I/O failure, when one was observed.
-    pub io: Option<PipeFailure>,
+    pub io: Option<Box<PipeFailure>>,
     /// The first error stopping or reaping the process, if observed.
-    pub cleanup: Option<StopFailure>,
+    pub cleanup: Option<Box<StopFailure>>,
 }
 
 /// A step in ending the process that failed.

@@ -318,8 +318,9 @@ impl Transport for Pipes {
             let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
             failure = state.last_words();
         }
-        failure.io = PipeFailure::first(self.failure.clone(), failure.io);
-        failure.cleanup = self.stop();
+        failure.io = PipeFailure::first(self.failure.clone(), failure.io.map(|failure| *failure))
+            .map(Box::new);
+        failure.cleanup = self.stop().map(Box::new);
         failure
     }
 

@@ -125,7 +125,7 @@ async fn session_events() {
                     Error::Closed(_) => assert_eq!(reason, SftpEnd::Transport),
                     Error::Protocol { .. } => assert_eq!(reason, SftpEnd::Protocol),
                     Error::TimedOut { limit, .. } => {
-                        assert_eq!(reason, SftpEnd::TimedOut(limit.kind()))
+                        assert_eq!(reason, SftpEnd::TimedOut(limit.kind()));
                     }
                     other => panic!("{other:?}"),
                 }

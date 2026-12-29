@@ -192,7 +192,7 @@ fn cancelled_jobs_hold_their_permit_until_dispatch() {
         drop(first);
         assert_eq!(ONE.available_permits(), 0);
         for _ in 0..100 {
-            let mut next = Box::pin(submit(&ONE, || -> () {
+            let mut next = std::pin::pin!(submit(&ONE, || -> () {
                 panic!("cancelled before admission")
             }));
             assert!(next.as_mut().poll(&mut cx).is_pending());

@@ -308,6 +308,7 @@ impl<'a> Options<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Inherited<'a>(&'a [String]);
 impl<'a> Inherited<'a> {
     fn check(names: &'a [String]) -> Result<Self> {

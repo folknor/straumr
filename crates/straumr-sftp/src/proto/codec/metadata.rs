@@ -31,7 +31,7 @@ impl AttrPatch {
         }
         if self.extended.iter().len() != 0 {
             out.length(self.extended.iter().len())?;
-            for record in self.extended.iter() {
+            for record in &self.extended {
                 out.bytes(&record.name)?;
                 out.bytes(&record.data)?;
             }

@@ -42,7 +42,7 @@ pub(crate) const MOST_KEPT: usize = 1024;
 // fields and the handle even when the configured chunk grows.
 pub(crate) const UNSTATED_LIMIT: u32 = 32 * 1024;
 /// Room for everything in a write request besides its data.
-pub(crate) const OVERHEAD: u64 = 1024;
+pub(crate) const OVERHEAD: u32 = 1024;
 
 /// How many requests may await a reply.
 pub const MAX_OUTSTANDING: usize = 1024;
@@ -60,7 +60,8 @@ pub(crate) const OUTPUT_COMPACT_AT: usize =
     MAX_OUTSTANDING * proto::frame_len(proto::MAX_PACKET) + CLOSE_RESERVE * proto::MAX_CLOSE_FRAME;
 
 /// The largest message accepted, excluding its four-byte length prefix.
-pub const MAX_PACKET: usize = 256 * 1024;
+pub const MAX_PACKET: usize = MAX_PACKET_BYTES as usize;
+const MAX_PACKET_BYTES: u32 = 256 * 1024;
 /// The longest handle the protocol allows.
 pub const MAX_HANDLE: usize = 256;
 // Recycle a few large DATA buffers to avoid an allocation per read reply.
@@ -73,15 +74,15 @@ pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 
 // A full default window of framed writes fits in the blocking send buffer.
 const _: () = assert!(
-    DEFAULT_WINDOW as u64 * (proto::frame_len(DEFAULT_CHUNK as usize) as u64 + OVERHEAD)
+    DEFAULT_WINDOW as u64 * (proto::frame_len(DEFAULT_CHUNK as usize) as u64 + OVERHEAD as u64)
         <= SEND_BUFFER as u64
 );
 pub(crate) const MAX_WINDOW: usize = MAX_OUTSTANDING / 2;
-pub(crate) const MAX_CHUNK: u32 = (MAX_PACKET as u64 - OVERHEAD) as u32;
+pub(crate) const MAX_CHUNK: u32 = MAX_PACKET_BYTES - OVERHEAD;
 // CLOSE already includes the length, type, request id and counted handle.
 // WRITE adds the offset and the byte count.
 const WRITE_FRAMING: usize = proto::MAX_CLOSE_FRAME + size_of::<u64>() + size_of::<u32>();
-const _: () = assert!(OVERHEAD >= WRITE_FRAMING as u64);
+const _: () = assert!(OVERHEAD as usize >= WRITE_FRAMING);
 const _: () = assert!(WRITE_FRAMING + UNSTATED_LIMIT as usize <= 34_000);
 const _: () = assert!(MAX_PACKET <= u32::MAX as usize);
 

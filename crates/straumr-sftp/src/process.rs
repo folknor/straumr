@@ -379,7 +379,7 @@ impl ProcessFailure {
             login_evidence: self.login.as_ref().map(Login::evidence),
             login_marks: self.login.as_ref().map(|login| login.marks),
             rejected_option: self.login.as_ref().and_then(|login| login.hint),
-            io: PipeFailure::first(read, wait),
+            io: PipeFailure::first(read, wait).map(Box::new),
             cleanup: None,
         }
     }
@@ -621,9 +621,9 @@ mod tests {
             if retired {
                 retire(&state);
             }
-            drop(Worker::Collector(state.clone()));
+            drop(Worker::Collector(std::sync::Arc::clone(&state)));
             #[cfg(feature = "tokio")]
-            drop(Worker::Watcher(state.clone()));
+            drop(Worker::Watcher(std::sync::Arc::clone(&state)));
             let report = state.lock().failure();
             assert_eq!(
                 report.capture,

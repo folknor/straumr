@@ -12,7 +12,7 @@ thread_local! {
 
 fn observe() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
-    NEXT.set(Some(flag.clone()));
+    NEXT.set(Some(std::sync::Arc::clone(&flag)));
     flag
 }
 

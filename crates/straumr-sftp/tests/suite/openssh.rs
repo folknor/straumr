@@ -123,7 +123,7 @@ fn cleanup(result: std::io::Result<()>) {
             panic!("sshd cleanup: {error}");
         }
         use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "sshd cleanup: {error}");
+        let _result = writeln!(std::io::stderr(), "sshd cleanup: {error}");
     }
 }
 
@@ -244,7 +244,11 @@ struct World {
 fn log_tail(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: u64 = 4096;
-    let mut file = fs::File::open(path)?;
+    let mut file = fs::File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
     file.seek(SeekFrom::Start(
         file.metadata()?.len().saturating_sub(LIMIT),
     ))?;
@@ -273,7 +277,7 @@ impl Drop for World {
             use std::io::Write;
             let log = log_tail(&self.dir.path("sshd_log"))
                 .unwrap_or_else(|error| format!("cannot read log: {error}"));
-            let _ = writeln!(std::io::stderr(), "sshd log tail: {log}");
+            let _result = writeln!(std::io::stderr(), "sshd log tail: {log}");
         }
     }
 }

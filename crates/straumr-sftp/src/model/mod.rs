@@ -170,9 +170,9 @@ impl Handle {
 }
 
 macro_rules! unit {
-    ($name:ident, $raw:ty, $doc:literal) => {
+    ($name:ident, $raw:ty, $doc:literal $(, $extra:ident)?) => {
         #[doc=$doc]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash $(, $extra)?)]
         pub struct $name(pub $raw);
         impl From<$raw> for $name {
             fn from(value: $raw) -> Self {
@@ -190,9 +190,14 @@ macro_rules! unit {
 unit!(UserId, u32, "Remote numeric user ID.");
 unit!(GroupId, u32, "Remote numeric group ID.");
 unit!(UnixSeconds, u32, "Whole seconds since the Unix epoch.");
-unit!(ByteCount, u64, "A byte length in filesystem statistics.");
-unit!(BlockCount, u64, "A count of filesystem fragments.");
-unit!(FileCount, u64, "A count of filesystem entries.");
+unit!(
+    ByteCount,
+    u64,
+    "A byte length in filesystem statistics.",
+    Default
+);
+unit!(BlockCount, u64, "A count of filesystem fragments.", Default);
+unit!(FileCount, u64, "A count of filesystem entries.", Default);
 unit!(
     PacketLimit,
     std::num::NonZeroU64,
@@ -426,23 +431,5 @@ impl StatVfs {
         self.blocks_available
             .get()
             .saturating_mul(self.fragment_size.get())
-    }
-}
-
-impl Default for ByteCount {
-    fn default() -> Self {
-        Self(0)
-    }
-}
-
-impl Default for BlockCount {
-    fn default() -> Self {
-        Self(0)
-    }
-}
-
-impl Default for FileCount {
-    fn default() -> Self {
-        Self(0)
     }
 }

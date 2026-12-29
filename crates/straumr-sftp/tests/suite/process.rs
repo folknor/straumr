@@ -63,7 +63,7 @@ fn the_file_for_stderr_is_not_kept() {
                     .unwrap()
                     .close()
                     .await
-                    .unwrap()
+                    .unwrap();
             }),
         }
     }

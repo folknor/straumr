@@ -61,7 +61,10 @@ where
 
 fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> io::Error {
     move |error| {
-        if error.get_ref().is_some_and(|cause| cause.is::<Step>()) {
+        if error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Step>)
+        {
             return error;
         }
         io::Error::new(
@@ -336,7 +339,16 @@ mod open_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
-            let directory = File::open(dir.path()).unwrap();
+            let directory = File::from(
+                rustix::fs::open(
+                    dir.path(),
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .unwrap(),
+            );
             symlink("target", dir.path().join("link")).unwrap();
             for bad in [
                 "target",

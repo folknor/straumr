@@ -388,7 +388,7 @@ fn exclusive_attempts_share_one_witness_until_reset() {
     let mut checkpoint = UploadCheckpoint::default();
     let before = checkpoint.clone();
     let first = checkpoint.witness();
-    checkpoint.asked(first.clone());
+    checkpoint.asked(std::sync::Arc::clone(&first));
     let bound = checkpoint.clone();
     for _ in 0..2048 {
         let next = checkpoint.witness();

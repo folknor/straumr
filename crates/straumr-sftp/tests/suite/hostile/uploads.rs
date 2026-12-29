@@ -337,13 +337,13 @@ fn missing_file_evidence_survives_optional_checks() {
             match sftp.file_evidence().unwrap() {
                 FileEvidence::Reported { size: None, .. } => assert_eq!(code, StatusCode::Ok),
                 FileEvidence::Failed(s) => {
-                    assert_eq!((code, s.code), (StatusCode::Failure, StatusCode::Failure))
+                    assert_eq!((code, s.code), (StatusCode::Failure, StatusCode::Failure));
                 }
                 FileEvidence::Unsupported(s) => {
                     assert_eq!(
                         (code, s.code),
                         (StatusCode::OpUnsupported, StatusCode::OpUnsupported)
-                    )
+                    );
                 }
                 other => panic!("{other:?}"),
             }

@@ -466,7 +466,7 @@ impl Pipes {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         Ok((
             worker(ThreadRole::Read, move |read: R| {
-                reader.guarded(PipeOp::ReadOutput, || reader.read_loop(read))
+                reader.guarded(PipeOp::ReadOutput, || reader.read_loop(read));
             })?,
             worker(ThreadRole::Write, move |(write, end): (W, _)| {
                 writer.guarded(PipeOp::WriteInput, || writer.write_loop(write, end));
@@ -487,8 +487,8 @@ impl Pipes {
             straumr_base::panics::contain(|| {
                 let _notify = Notify(&shared);
                 let _guard = crate::process::Worker::Collector(Arc::clone(&tail));
-                shared.collect(stderr, &tail)
-            })
+                shared.collect(stderr, &tail);
+            });
         })
     }
 
@@ -751,8 +751,8 @@ impl Transport for Pipes {
         };
         // Before stopping, which can make the threads fail as well.
         let own = self.shared.lock().failure.clone();
-        failure.io = PipeFailure::first(own, failure.io);
-        failure.cleanup = self.stop();
+        failure.io = PipeFailure::first(own, failure.io.map(|failure| *failure)).map(Box::new);
+        failure.cleanup = self.stop().map(Box::new);
         failure
     }
 
@@ -832,7 +832,7 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         WORKERS.reserve().and_then(|place| {
             straumr_diagnostics::NamedThread::new(role).spawn(move || {
                 let _place = place;
-                body()
+                body();
             })
         })
     };
@@ -972,7 +972,7 @@ impl Sftp {
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
-        if deadline.passed(pipes.now()) {
+        if deadline.passed(pipes.sleeper.now()) {
             return Err(connect_expired(session, options.connect_timeout));
         }
         let child = command
@@ -1078,7 +1078,7 @@ impl Sftp {
                                             session: self.0,
                                             role: ThreadRole::Intr
                                         }
-                                    )
+                                    );
                                 });
                             }
                         }

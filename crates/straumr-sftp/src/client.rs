@@ -173,12 +173,8 @@ impl<T: Transport> Drop for Wait<'_, T> {
     fn drop(&mut self) {
         self.client.connection.transport.disarm();
         if let Some(since) = self.since {
-            let spent = self
-                .client
-                .connection
-                .transport
-                .now()
-                .saturating_duration_since(since);
+            let transport = &self.client.connection.transport;
+            let spent = transport.now().saturating_duration_since(since);
             self.client.account(spent);
         }
         if !self.over {
@@ -720,7 +716,7 @@ impl<T: Transport> Client<T> {
             .map(|value| value.0.get())
             .unwrap_or(MAX_PACKET as u64);
         let packet = packet
-            .saturating_sub(OVERHEAD)
+            .saturating_sub(u64::from(OVERHEAD))
             .min(u64::from(crate::limits::MAX_CHUNK));
         let limit = self
             .limits()
