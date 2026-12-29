@@ -69,12 +69,6 @@ Use one exit constant, pass an explicit test identity from the test harness, and
 
 Family no_descriptors restores the process file limit only on normal return. Entropy uses one process-wide observer and an unbounded event vector. Wiped credentials relies on the allocator's single-test convention. Enforce process-global tests in dedicated child entry points, restore mutable limits by guard, bound event capture and have the gate check binary isolation. Test panic restoration. In dialling the resolver callback holds the receiver mutex across recv. Move the receiver out of an Option first and give the wait a bound.
 
-## TST-005 - Heads of HTTP are read by helpers of each test
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**HTTP head readers are still local in integration tests.** `tests/dials.rs::an_origin_that_makes_room` reads a Tokio byte at a time up to the terminator. `tests/protocols.rs::head` has a blocking variant allowing clean EOF only before the first byte. `straumr-test-support/src/head.rs` has strict and partial blocking readers, neither matching both contracts. Share termination and EOF handling with explicit modes and thin async and blocking readers. Check initial EOF, partial EOF, read failure and preservation of the first body byte. A text rule can flag new terminator loops outside the helper.
-
 ## TST-007 - Tests read the thread names of the system in several ways
 
 *Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*

@@ -25,7 +25,7 @@ mod server;
 pub use clock::{AskedClock, HandClock, SkewedClock};
 pub use dates::{EXPIRED, VALID_FROM, VALID_UNTIL, recent_validity};
 pub use full::{Connection, arrived, fill};
-pub use head::{head_so_far, read_head};
+pub use head::{head_so_far, next_head, read_head, read_head_async};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{TEST_ROOT, bundle, is_test_machine, on_test_machine, with_bundle};
 pub use net::ClosedPort;

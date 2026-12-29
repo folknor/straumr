@@ -197,10 +197,7 @@ async fn an_origin_that_makes_room() {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = async {
             let (mut peer, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(peer.read_u8().await.unwrap());
-            }
+            straumr_test_support::read_head_async(async |buf| peer.read(buf).await).await;
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
             peer.write_all(reply).await.unwrap();
             peer

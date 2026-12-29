@@ -11,7 +11,7 @@ use std::{
     thread,
 };
 use straumr_http::*;
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::{Peer, next_head as head, patience};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{Connection, RootCertStore, ServerConfig, ServerPolicy, Trust};
 
@@ -30,19 +30,6 @@ fn secure(name: &str, alpn: &[&[u8]]) -> (ServerConfig, RootCertStore) {
         .build()
         .unwrap();
     (config, own.roots())
-}
-/// The next request head, or `None` once the client has hung up.
-fn head(s: &mut impl Read) -> Option<String> {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        if s.read(&mut byte).unwrap() == 0 {
-            assert!(head.is_empty());
-            return None;
-        }
-        head.push(byte[0]);
-    }
-    Some(String::from_utf8(head).unwrap())
 }
 fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
     let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
