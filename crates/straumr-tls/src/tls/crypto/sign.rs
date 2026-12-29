@@ -117,6 +117,7 @@ impl SigningSeed {
     }
 }
 
+#[cfg(test)]
 /// What a leaf certificate's SPKI says about the RSA-PSS scheme family an
 /// identity may sign under. RFC 8446 §4.2.3 defines `rsa_pss_rsae_*` for a
 /// key certified as `rsaEncryption` and `rsa_pss_pss_*` for one certified
@@ -153,6 +154,7 @@ fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     }
 }
 
+#[cfg(test)]
 /// Whether a leaf of `form` permits this signature in a handshake (RFC 8446
 /// §4.2.3): an `rsaEncryption` leaf excludes `rsa_pss_pss_*`, an
 /// `id-RSASSA-PSS` leaf excludes every other RSA signature and, when restricted,
@@ -196,47 +198,45 @@ impl SigningKey {
         }
     }
 
-    /// Handshake schemes in signing preference order. A standalone signer
-    /// (`None`) can serve either RSA SPKI family. When installed without a
-    /// parseable leaf, a local RSA key defaults to rsaEncryption.
-    pub(crate) fn schemes(
-        &self,
-        version: ProtocolVersion,
-        leaf: Option<LeafRsaForm>,
-    ) -> Vec<SignatureScheme> {
+    /// Intrinsic preferences, before the registry binds them to a certified key.
+    pub(crate) fn preferences(&self, version: ProtocolVersion) -> Vec<SignatureScheme> {
         if !self.supports_signing_version(version) {
             return Vec::new();
         }
         match self {
-            Self::Rsa(key) => {
-                let form = match leaf {
-                    Some(LeafRsaForm::Other) => LeafRsaForm::RsaEncryption,
-                    other => other.unwrap_or(LeafRsaForm::Other),
-                };
-                // PSS comes before PKCS#1 v1.5, which only TLS 1.2 has in handshakes.
-                SCHEMES
-                    .into_iter()
-                    .filter(|&scheme| {
-                        named(version, scheme).is_some_and(|operation| {
-                            leaf_permits(form, operation)
-                                && rsa_fits(Use::Handshake, operation, key.public_key(), 0)
-                        })
-                    })
-                    .collect()
-            }
+            Self::Rsa(key) => SCHEMES
+                .into_iter()
+                .filter(|&scheme| {
+                    named(version, scheme)
+                        .is_some_and(|op| rsa_fits(Use::Handshake, op, key.public_key(), 0))
+                })
+                .collect(),
             Self::Ecdsa(key) => alloc::vec![ecdsa_scheme(key.curve().natural_hash())],
             Self::MlDsa(key) => alloc::vec![mldsa_scheme(key.parameter_set())],
             Self::External { schemes } => schemes
                 .iter()
                 .copied()
-                .filter(|&s| {
-                    // In TLS 1.3, the only version here, every scheme settles the curve.
-                    named(version, s).is_some_and(|operation| {
-                        leaf.is_none_or(|form| leaf_permits(form, operation))
-                    })
-                })
+                .filter(|&s| named(version, s).is_some())
                 .collect(),
         }
+    }
+
+    /// Key-only fixtures can lack a parseable leaf. Those use rsaEncryption
+    /// for a local RSA key, and leave a device's family unspecified.
+    #[cfg(test)]
+    pub(crate) fn schemes(
+        &self,
+        version: ProtocolVersion,
+        leaf: Option<LeafRsaForm>,
+    ) -> Vec<SignatureScheme> {
+        let mut schemes = self.preferences(version);
+        if let Some(mut form) = leaf {
+            if matches!(self, Self::Rsa(_)) && form == LeafRsaForm::Other {
+                form = LeafRsaForm::RsaEncryption;
+            }
+            schemes.retain(|&s| named(version, s).is_none_or(|op| leaf_permits(form, op)));
+        }
+        schemes
     }
 
     #[cfg(test)]
@@ -260,7 +260,7 @@ impl SigningKey {
         content: &[u8],
         rng: Option<&mut (impl RngCore + CryptoRng)>,
     ) -> Result<Vec<u8>, Error> {
-        if !self.schemes(version, None).contains(&scheme) {
+        if !self.preferences(version).contains(&scheme) {
             return Err(Error::UnsupportedSignatureScheme(scheme));
         }
         match self {

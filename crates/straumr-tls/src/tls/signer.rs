@@ -359,7 +359,7 @@ impl HandshakeSigner for LocalSigner {
     }
 
     fn schemes(&self) -> Vec<SignatureScheme> {
-        self.key.schemes(super::ProtocolVersion::TLSv1_3, None)
+        self.key.preferences(super::ProtocolVersion::TLSv1_3)
     }
 
     fn start_sign(

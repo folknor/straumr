@@ -360,7 +360,7 @@ impl Identity {
         }
         // Intrinsic preferences first. The registry binds each operation to the
         // checked leaf, including its RSA family and PSS restrictions.
-        let mut schemes = self.key.schemes(version, None);
+        let mut schemes = self.key.preferences(version);
         schemes.retain(|&scheme| {
             find_by_tls_scheme(version, Use::Handshake, scheme)
                 .is_some_and(|algo| policy.permits(Use::Handshake, algo, &self.leaf))
