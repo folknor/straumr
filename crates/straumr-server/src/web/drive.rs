@@ -1,6 +1,7 @@
 use super::{
     ahead::Ahead,
     blocks::{Block, Blocks, Owed},
+    producer::Outcome,
     quiet::{Patience, Silent, Wait},
     stage::{Stage, Started, furnish},
     *,
@@ -17,7 +18,7 @@ use crate::{
         Exchange, Head, HeadFailure, UploadNeed, UploadPump, UploadState, UploadStep, Waiting,
         instead, prepare,
     },
-    failure::{Failed, Kept, departed},
+    failure::{Failed, departed},
     goodbye::Goodbye,
     time::Deadline,
 };
@@ -1138,34 +1139,15 @@ struct Sink<'a, W> {
     buf: Vec<u8>,
     out: Vec<u8>,
     /// The first failure counts, whatever the producer makes of it.
-    failed: Option<Broken>,
-}
-enum Broken {
-    /// A panic came through here, with the block half gone.
-    Unwound,
-    Failed(FailureCause, Kept),
+    outcome: Outcome,
 }
 impl<W: Wire> Sink<'_, W> {
-    /// Keep a failure, and return what the producer is told of it.
-    fn latch(&mut self, failed: Failed) -> io::Error {
-        let first = Kept::new(failed.error);
-        let told = first.told();
-        self.failed = Some(Broken::Failed(failed.cause, first));
-        told
-    }
-    fn open(&self) -> io::Result<()> {
-        match &self.failed {
-            None => Ok(()),
-            Some(Broken::Unwound) => Err(filter::broken_off()),
-            Some(Broken::Failed(_, first)) => Err(first.told()),
-        }
-    }
     fn send(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
         // A producer may catch it.
-        self.failed = Some(Broken::Unwound);
+        self.outcome.begin()?;
         self.out.clear();
         let framed = self.c.send_body(self.token, &self.buf, &mut self.out);
         let sent = match framed {
@@ -1175,15 +1157,12 @@ impl<W: Wire> Sink<'_, W> {
                 block_on(self.w.write(&self.out, end)).map_err(Failed::wire)
             }
         };
-        if let Err(failed) = sent {
-            return Err(self.latch(failed));
-        }
-        self.failed = None;
+        self.outcome.returned(sent)?;
         self.buf.clear();
         Ok(())
     }
     fn counted(&mut self, counted: io::Result<()>) -> io::Result<()> {
-        counted.map_err(|wrong| self.latch(Failed::application(wrong)))
+        counted.map_err(|wrong| self.outcome.latch(Failed::application(wrong)))
     }
     fn finish(&mut self) -> io::Result<()> {
         self.counted(self.owed.finish())?;
@@ -1192,23 +1171,15 @@ impl<W: Wire> Sink<'_, W> {
     /// The end of a body whose producer has returned `done`.
     fn end(mut self, done: io::Result<()>) -> Result<(), Failed> {
         let done = match done {
-            Ok(()) if self.failed.is_none() => self.finish(),
+            Ok(()) if matches!(self.outcome, Outcome::Open) => self.finish(),
             done => done,
         };
-        match self.failed {
-            None => done.map_err(Failed::application),
-            Some(Broken::Unwound) => Err(Failed::application(filter::broken_off())),
-            Some(Broken::Failed(cause, first)) => {
-                // It may be what the producer was told.
-                drop(done);
-                Err(Failed::new(cause, first.into_error()))
-            }
-        }
+        self.outcome.end(done)
     }
 }
 impl<W: Wire> io::Write for Sink<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.open()?;
+        self.outcome.open()?;
         // All of it, before anything that waits is sent: once a producer has said
         // too much, nothing more of it goes out.
         self.counted(self.owed.check(data.len()))?;
@@ -1225,7 +1196,7 @@ impl<W: Wire> io::Write for Sink<'_, W> {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.open()?;
+        self.outcome.open()?;
         if self.owed.is_done() {
             return Ok(());
         }
@@ -1234,8 +1205,10 @@ impl<W: Wire> io::Write for Sink<'_, W> {
 }
 impl<W: Wire> filter::BodySink for Sink<'_, W> {
     fn alive(&mut self) -> io::Result<()> {
-        self.open()?;
-        self.w.alive().map_err(|gone| self.latch(gone.into()))
+        self.outcome.open()?;
+        self.w
+            .alive()
+            .map_err(|gone| self.outcome.latch(gone.into()))
     }
 }
 
@@ -1557,7 +1530,7 @@ async fn answer<W: Wire>(
                         owed: Owed::of(&reply.response),
                         buf: Vec::new(),
                         out: Vec::new(),
-                        failed: None,
+                        outcome: Outcome::Open,
                     };
                     let done = work.run(chain, &mut sink);
                     sink.end(done)?;

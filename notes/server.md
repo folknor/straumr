@@ -336,12 +336,6 @@ Keep SSE framing and its prefix scanner in `sse.rs`, timing in `quiet::Patience`
 
 Give the reader one timed poll operation with explicit outcomes for data, own error, silence and pending. Pass a liveness observation where available. Make joining a caller with a bounded effort and no wait. Decide explicitly whether a Pending attempt starts a wait or releases the current block. Preserve the last-byte hold until EOF and trailer sequencing in `Blocks`. Exercise a manual clock crossing a connection deadline inside the second ready read, in addition to the existing first-poll cases in drive and runtime tests.
 
-## SRV-054 - Which failure wins when a producer catches one is written three times
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`reply::run_empty`'s Nothing/check and final result, `filter::FilterWriter::guard` with `Work::run`, and `drive::Sink::{open,latch,send,end}` implement first failure over producer return, with a special answer for an unwound operation. They agree on precedence. The first and last retain FailureCause, the filter retains Kept alone. Share a producer outcome state with open, in-call/unwound and failed variants, and one finalization rule. Preserve the cause where known and drop a returned copy before reclaiming the original. Keep sink-specific length and liveness checks. The `Chain`'s suppression of partial filter output is a different responsibility.
-
 ## SRV-059 - Reply, filters and driver parts import each other
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

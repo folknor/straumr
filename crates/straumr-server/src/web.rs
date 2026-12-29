@@ -68,6 +68,7 @@ pub mod extract;
 mod filter;
 pub mod forwarded;
 mod params;
+mod producer;
 pub(crate) mod quiet;
 mod refusal;
 mod reply;

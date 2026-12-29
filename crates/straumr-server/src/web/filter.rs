@@ -2,9 +2,11 @@
 //! list beside its source and start with it. A synchronous source feeds them
 //! where it runs, on its worker or on the connection's thread, and any other
 //! is read through them.
-use super::{Producer, Reader, SyncReader, blocks::Owed, drive::BLOCK, sync::terminal};
+use super::{
+    Producer, Reader, SyncReader, blocks::Owed, drive::BLOCK, producer::Outcome, sync::terminal,
+};
 use crate::{
-    failure::Kept,
+    failure::Failed,
     tuning::web::{JOINED_READS, JOINING},
 };
 use futures_lite::{AsyncRead, AsyncReadExt, future::block_on, io::Cursor};
@@ -66,11 +68,6 @@ pub trait BodyFilter: Send + 'static {
         let _ = source;
         None
     }
-}
-
-/// Somebody has caught a panic, and what it left out is missing.
-pub(super) fn broken_off() -> io::Error {
-    io::Error::other("a panic has broken off the body")
 }
 
 struct Stage {
@@ -312,21 +309,12 @@ impl Work {
             sink,
             input: Vec::new(),
             output: Vec::new(),
-            failed: None,
-            broken: false,
+            outcome: Outcome::Open,
         };
         let fed = self.feed(&mut out);
-        // The first failure counts, also if the source has made something
-        // else of it, or nothing.
-        if let Some(first) = out.failed {
-            // It may have come back through the source.
-            drop(fed);
-            return Err(first.into_error());
-        }
-        if out.broken {
-            return Err(broken_off());
-        }
-        fed?;
+        std::mem::take(&mut out.outcome)
+            .end(fed)
+            .map_err(|failed| failed.error)?;
         out.finish()
     }
 }
@@ -343,25 +331,13 @@ struct FilterWriter<'a> {
     /// A filter should not have to deal with every byte by itself.
     input: Vec<u8>,
     output: Vec<u8>,
-    /// What the body has failed with, kept with its cause for whoever waits
-    /// for it.
-    failed: Option<Kept>,
-    /// Set during every call, since a source may catch a panic after which
-    /// output is missing.
-    broken: bool,
+    outcome: Outcome,
 }
 impl FilterWriter<'_> {
     fn guard<T>(&mut self, call: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
-        if let Some(first) = &self.failed {
-            return Err(first.told());
-        }
-        if self.broken {
-            return Err(broken_off());
-        }
-        self.broken = true;
+        self.outcome.begin()?;
         let result = call(self);
-        self.broken = false;
-        result.map_err(|error| self.failed.insert(Kept::new(error)).told())
+        self.outcome.returned(result.map_err(Failed::application))
     }
     fn pass(&mut self) -> io::Result<()> {
         self.sink.alive()?;

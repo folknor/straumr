@@ -2,13 +2,12 @@ use super::{
     NoPlace, NoValue, NoWorker, Refusal, Upgraded, Values, blocking,
     blocks::Owed,
     chunks::Chunks,
-    filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work, broken_off},
+    filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work},
+    producer::Outcome,
     sse, sync,
 };
 use crate::{
-    BodyError, Bytes, FailureCause, Method, OutgoingBody, Response,
-    exchange::UploadState,
-    failure::{Failed, Kept},
+    BodyError, Bytes, Method, OutgoingBody, Response, exchange::UploadState, failure::Failed,
 };
 use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
@@ -177,25 +176,13 @@ pub(super) fn run_empty(
 ) -> Result<(), Failed> {
     struct Nothing<'a> {
         alive: &'a dyn Fn() -> Result<(), Failed>,
-        failed: Option<(FailureCause, Kept)>,
-        /// Set while it is asked, since the producer may catch a panic.
-        broken: bool,
+        outcome: Outcome,
     }
     impl Nothing<'_> {
         fn check(&mut self, call: impl FnOnce(&Self) -> Result<(), Failed>) -> io::Result<()> {
-            if let Some((_, first)) = &self.failed {
-                return Err(first.told());
-            }
-            if self.broken {
-                return Err(broken_off());
-            }
-            self.broken = true;
+            self.outcome.begin()?;
             let result = call(self);
-            self.broken = false;
-            result.map_err(|failed| {
-                let (_, first) = self.failed.insert((failed.cause, Kept::new(failed.error)));
-                first.told()
-            })
+            self.outcome.returned(result)
         }
     }
     impl io::Write for Nothing<'_> {
@@ -212,18 +199,10 @@ pub(super) fn run_empty(
     }
     let mut sink = Nothing {
         alive,
-        failed: None,
-        broken: false,
+        outcome: Outcome::Open,
     };
     let done = producer(&mut sink);
-    if let Some((cause, first)) = sink.failed {
-        drop(done);
-        return Err(Failed::new(cause, first.into_error()));
-    }
-    if sink.broken {
-        return Err(Failed::application(broken_off()));
-    }
-    done.map_err(Failed::application)
+    sink.outcome.end(done)
 }
 /// A driver makes its own [`Handoff`](super::drive::Wire::Handoff) of those that it takes, and
 /// refuses the others before the head is out.
