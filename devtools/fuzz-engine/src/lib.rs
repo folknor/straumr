@@ -1,0 +1,36 @@
+//! A small coverage-guided fuzzer: mutate an input from the corpus, run it,
+//! and keep it when it reached an edge, or an order of magnitude of visits to
+//! one, that no input did before. The counters are LLVM's (see a fuzz
+//! package's `.cargo/config.toml`); every instrumented module hands its own
+//! to `__sanitizer_cov_8bit_counters_init` before `main`.
+//!
+//! Shared by every fuzz package in the tree: libFuzzer and honggfuzz are
+//! C and C++, so this does their part in Rust. [`main`] is the command line
+//! each package's binary hands its targets to. Run `minimise TARGET` with
+//! the same instrumented binary to prune redundant files in corpus/TARGET.
+//! Leave that directory idle during the pass. Only the observed edge buckets
+//! of disk inputs count, and all files are replayed before deletion starts.
+//!
+//! A target that refuses every input at the door passes as well as one that reads them, and
+//! edges do not tell the two apart. So a target says by [`Marks`] how far an input got, and
+//! each [`Seed`] states the marks that it reaches. They are checked before every run and,
+//! by [`smoke`], in the tests.
+//!
+//! `target` has what a package writes, `execution` runs one input and judges it, `coverage` counts,
+//! `mutation` makes new inputs, `corpus` keeps and prunes them, `run` puts these together, and `cli`
+//! talks. [`wire`] is a stream for targets that need one.
+
+mod cli;
+mod corpus;
+mod coverage;
+mod execution;
+mod mutation;
+mod run;
+mod target;
+pub mod wire;
+
+pub use cli::{MAX_SECONDS, main};
+pub use execution::INPUT_LIMIT;
+pub use mutation::{MAX_INPUT, Rng, edit};
+pub use run::smoke;
+pub use target::{Marks, Mutate, Seed, Target};

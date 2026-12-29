@@ -1,13 +1,13 @@
 //! An independent reference parser for one server connection, written straight
 //! from the RFC 9112 / RFC 9110 ABNF with no incremental state and its own
 //! character classes, and the obsolete line folding a lenient client undoes.
-//! The property tests (`tests/prop_reference.rs`) and the `field_section`,
+//! The property tests (`tests/prop_reference.rs` of straumr-http-core) and the `field_section`,
 //! `obs_fold`, `reference_diff` and `chunk_line` fuzz targets and those for
 //! single heads (`devtools/fuzz`)
-//! all use this one file, so they test one contract; it must follow the crate
+//! all use this one module, so they test one contract; it must follow the crate
 //! when the crate's rules change. Nothing here may call the crate's own parsing
 //! code: what the crate reads is observed next to it, in
-//! [`observe_server`](super::observe_server).
+//! [`observe_server`](crate::observe_server).
 
 use std::ops::Range;
 

@@ -8,6 +8,7 @@ publish = false
 license.workspace = true
 
 [dependencies]
+straumr-base.workspace = true
 straumr-time.workspace = true
 
 [lints]

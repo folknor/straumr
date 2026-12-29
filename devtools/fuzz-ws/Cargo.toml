@@ -1,5 +1,5 @@
 # Coverage-guided fuzzing of straumr-ws, in Rust alone: libFuzzer is C++, so
-# the shared engine in devtools/fuzz/engine does its part. A workspace member,
+# the shared engine in devtools/fuzz-engine does its part. A workspace member,
 # so the gate lints and builds it; the coverage instrumentation comes only
 # from this directory's .cargo/config.toml, which cargo reads when a fuzz run
 # starts here. No part of any published crate.
@@ -17,6 +17,7 @@ futures-lite.workspace = true
 straumr-http.workspace = true
 straumr-http-core.workspace = true
 straumr-fuzz-engine.workspace = true
+straumr-test-ws.workspace = true
 straumr-time.workspace = true
 straumr-ws = { workspace = true, features = ["dial", "tokio"] }
 tokio = { workspace = true, features = ["rt", "time", "test-util"] }

@@ -5,14 +5,14 @@
 
 use std::{future::poll_fn, io, pin::Pin, sync::Arc};
 
-use straumr_fuzz_engine::{Marks, Seed, wire::Way};
+use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, Cutoff, Deadline, DialError,
     Error, HeadReadError, Keepalive, Message, blocking, tokio as ws,
 };
 
 use crate::{
-    drivers,
+    drivers, heads,
     line::{
         Blocking, Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual,
         drive, loss_of, ms, read_by, read_of, told,
@@ -518,7 +518,7 @@ fn messages(conn: &mut Connection, bytes: &[u8]) -> Vec<Message> {
     messages
 }
 
-pub fn openings(data: &[u8], marks: &mut Marks) {
+fn openings(data: &[u8], marks: &mut Marks) {
     let mut input = Input(data);
     let mode = match input.byte() % 5 {
         0 => Mode::Connect,
@@ -638,7 +638,7 @@ fn answered(
     seed
 }
 
-pub fn seeds() -> Vec<Seed> {
+fn seeds() -> Vec<Seed> {
     let mut seeds = Vec::new();
     let mut add = |name, input, marks| seeds.push(Seed::new(name, input, marks));
     let eof = [0, 0, 0, 0, 1, 9, 0, 0, 0, 0];
@@ -731,3 +731,11 @@ pub fn seeds() -> Vec<Seed> {
     );
     seeds
 }
+
+pub const TARGETS: &[Target] = &[Target {
+    name: "openings",
+    run: openings,
+    words: heads::WORDS,
+    seeds,
+    mutate: None,
+}];

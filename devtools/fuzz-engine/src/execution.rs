@@ -1,0 +1,212 @@
+//! One input through one target: how long it took, and what became of it. Whatever runs an input
+//! does it here, so that all of them mean the same by a failure.
+//!
+//! A failure ends whatever the input was run for. The target may have left anything behind.
+
+use std::{
+    collections::BTreeSet,
+    fmt, io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::{Duration, Instant},
+};
+
+use straumr_base::panics::discard;
+
+use crate::target::{Marks, Seed, Target};
+
+/// A target taking longer than this fails the run.
+pub const INPUT_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failure {
+    /// The hook has said how by then.
+    Panicked,
+    TooSlow,
+    /// The target reports something that nobody has seen it do.
+    Unstated(&'static str),
+}
+
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) why: Failure,
+    pub(crate) took: Duration,
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.why {
+            Failure::Panicked => f.write_str("panicked")?,
+            Failure::TooSlow => f.write_str("was too slow")?,
+            Failure::Unstated(mark) => write!(f, "reached {mark:?}, which no seed states")?,
+        }
+        write!(f, " ({:?})", self.took)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Ran {
+    pub(crate) marks: BTreeSet<&'static str>,
+    pub(crate) took: Duration,
+}
+
+/// The time is that of the target alone.
+fn execute(target: &Target, input: &[u8]) -> Result<Ran, Failed> {
+    let mut marks = Marks::default();
+    let start = Instant::now();
+    let result = catch_unwind(AssertUnwindSafe(|| (target.run)(input, &mut marks)));
+    let took = start.elapsed();
+    let why = match result {
+        Err(panic) => {
+            discard(panic);
+            Failure::Panicked
+        }
+        Ok(()) if took > INPUT_LIMIT => Failure::TooSlow,
+        Ok(()) => {
+            return Ok(Ran {
+                marks: marks.0,
+                took,
+            });
+        }
+    };
+    Err(Failed { why, took })
+}
+
+/// Runs an input that is not a seed. Every mark of the target is one that a seed states.
+pub(crate) fn run_other(
+    target: &Target,
+    stated: &BTreeSet<&'static str>,
+    input: &[u8],
+) -> Result<Ran, Failed> {
+    let ran = execute(target, input)?;
+    match ran.marks.difference(stated).next() {
+        Some(mark) => Err(Failed {
+            why: Failure::Unstated(mark),
+            took: ran.took,
+        }),
+        None => Ok(ran),
+    }
+}
+
+/// Runs every seed of `target`, which has to reach what it states, and returns all the marks
+/// that they state together. Each is named before it runs, for one that ends the process.
+pub(crate) fn check_seeds(target: &Target, seeds: &[Seed]) -> io::Result<BTreeSet<&'static str>> {
+    let mut stated = BTreeSet::new();
+    for seed in seeds {
+        eprintln!("{}: seed {}", target.name, seed.name);
+        let expected: BTreeSet<_> = seed.reaches.iter().copied().collect();
+        let reached = execute(target, &seed.input)
+            .map_err(|failed| {
+                io::Error::other(format!("{}: seed {} {failed}", target.name, seed.name))
+            })?
+            .marks;
+        if reached != expected {
+            return Err(io::Error::other(format!(
+                "{}: seed {} misses {:?} and reaches {:?} unexpectedly",
+                target.name,
+                seed.name,
+                expected.difference(&reached).collect::<Vec<_>>(),
+                reached.difference(&expected).collect::<Vec<_>>(),
+            )));
+        }
+        stated.extend(expected);
+    }
+    if stated.is_empty() {
+        return Err(io::Error::other(format!(
+            "{}: no seed reaches anything",
+            target.name
+        )));
+    }
+    Ok(stated)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::panic_any;
+
+    use super::*;
+
+    const TARGET: Target = Target {
+        name: "t",
+        run: |input, marks| {
+            struct Bomb;
+            impl Drop for Bomb {
+                fn drop(&mut self) {
+                    panic!("again");
+                }
+            }
+            marks.reached("read");
+            match input {
+                [0] => panic!("a panic"),
+                [1] => panic_any(Bomb),
+                [2] => marks.reached("other"),
+                _ => {}
+            }
+        },
+        words: &[],
+        seeds: Vec::new,
+        mutate: None,
+    };
+
+    #[test]
+    fn whatever_becomes_of_an_input_is_a_failure_with_a_name() {
+        let stated = BTreeSet::from(["read"]);
+        let why = |input| run_other(&TARGET, &stated, &[input]).map_err(|failed| failed.why);
+        assert_eq!(why(0).unwrap_err(), Failure::Panicked);
+        assert_eq!(why(1).unwrap_err(), Failure::Panicked);
+        assert_eq!(why(2).unwrap_err(), Failure::Unstated("other"));
+        assert_eq!(why(3).unwrap().marks, stated);
+        let seeds = [Seed::new("bad", [0], &["read"])];
+        let error = check_seeds(&TARGET, &seeds).unwrap_err().to_string();
+        assert!(error.starts_with("t: seed bad panicked ("), "{error}");
+    }
+
+    /// A target that turns its input away does not pass for one that reads it, and
+    /// neither does a mark that no seed stands for.
+    #[test]
+    fn a_seed_reaches_what_it_states_and_nothing_else() {
+        const fn target(seeds: fn() -> Vec<Seed>) -> Target {
+            Target {
+                name: "t",
+                run: |input, marks| {
+                    if let [first, rest @ ..] = input {
+                        marks.reached("read");
+                        if *first == 1 && rest.is_empty() {
+                            marks.reached("one");
+                        }
+                    }
+                },
+                words: &[],
+                seeds,
+                mutate: None,
+            }
+        }
+        let check = |seeds| {
+            let target = target(seeds);
+            check_seeds(&target, &seeds()).map_err(|error| error.to_string())
+        };
+        let good = check(|| {
+            vec![
+                Seed::new("a", [1], &["one", "read"]),
+                Seed::new("b", [], &[]),
+            ]
+        });
+        assert_eq!(good.unwrap(), BTreeSet::from(["one", "read"]));
+        for (seeds, said) in [
+            (
+                (|| vec![Seed::new("a", [], &["read"])]) as fn() -> Vec<Seed>,
+                "t: seed a misses [\"read\"] and reaches [] unexpectedly",
+            ),
+            (
+                || vec![Seed::new("a", [1], &["read"])],
+                "t: seed a misses [] and reaches [\"one\"] unexpectedly",
+            ),
+            (
+                || vec![Seed::new("a", [], &[])],
+                "t: no seed reaches anything",
+            ),
+            (Vec::new, "t: no seed reaches anything"),
+        ] {
+            assert_eq!(check(seeds).unwrap_err(), said);
+        }
+    }
+}

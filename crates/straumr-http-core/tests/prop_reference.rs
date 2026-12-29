@@ -2,7 +2,7 @@
 
 //! Differential test against a reference parser.
 //!
-//! The reference (`tests/common/reference.rs`, shared with the fuzz
+//! The reference (`straumr_test_http1::reference`, shared with the fuzz
 //! targets in `devtools/fuzz`) is written straight from the RFC 9112 / RFC 9110
 //! ABNF, independently of the crate's code: it takes everything a connection
 //! receives, splits it into lines, and checks each rule in the most obvious
@@ -13,14 +13,12 @@
 //! body and trailers, where both end, whether another request may follow, and
 //! why none does.
 
-mod common;
-
-use common::{
+use proptest::prelude::*;
+use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
+use straumr_test_http1::{
     observe_server,
     reference::{Seen, Stop, ip_literal_ok, reference},
 };
-use proptest::prelude::*;
-use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
 
 const SEEDS: &[&[u8]] = &[
     b"GET /index.html?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
@@ -256,7 +254,7 @@ proptest! {
         end in proptest::sample::select(SECTION_ENDS),
         ops in proptest::collection::vec(op(), 0..4),
     ) {
-        common::sections::check(&mutate(&[&lines.concat(), end].concat(), &ops));
+        straumr_test_http1::sections::check(&mutate(&[&lines.concat(), end].concat(), &ops));
     }
 
     /// A client that undoes folds reads a section the way the reference reads
@@ -273,7 +271,7 @@ proptest! {
         end in proptest::sample::select(SECTION_ENDS),
         ops in proptest::collection::vec(op(), 0..4),
     ) {
-        common::sections::check_folded(&mutate(&[&lines.concat(), end].concat(), &ops));
+        straumr_test_http1::sections::check_folded(&mutate(&[&lines.concat(), end].concat(), &ops));
     }
 }
 
@@ -292,8 +290,8 @@ const FOLDED_LINES: &[&[u8]] = &[
 /// the input.
 #[test]
 fn test_folded_sections_read_as_the_rules_say() {
-    use common::reference::{Section, field_section, name_values, unfold};
     use straumr_http_core::PeerError;
+    use straumr_test_http1::reference::{Section, field_section, name_values, unfold};
     let one = |value: &[u8]| Ok(Some(vec![(b"X".to_vec(), value.to_vec())]));
     for (data, expected) in [
         (&b"Bad\r\n"[..], Err(PeerError::InvalidHeaderName)),
@@ -319,7 +317,7 @@ fn test_folded_sections_read_as_the_rules_say() {
             Section::Incomplete { .. } => Ok(None),
         };
         assert_eq!(read, expected, "{:?}", String::from_utf8_lossy(data));
-        common::sections::check_folded(data);
+        straumr_test_http1::sections::check_folded(data);
     }
 }
 
@@ -356,8 +354,8 @@ fn test_refused_field_lines_agree_everywhere() {
         for before in [&b""[..], b"A: 1\r\n"] {
             for after in [&b"\r\n\r\n"[..], b"\n", b"\r", b""] {
                 let section = [before, line, after].concat();
-                common::sections::check(&section);
-                common::sections::check_folded(&section);
+                straumr_test_http1::sections::check(&section);
+                straumr_test_http1::sections::check_folded(&section);
             }
         }
     }

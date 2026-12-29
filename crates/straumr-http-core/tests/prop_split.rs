@@ -10,11 +10,11 @@
 //! wherever a read happens to end: on the fast path, on the general path,
 //! whole, in two pieces at every offset, and one byte at a time.
 
-mod common;
-
-use common::{Ev, Opts, drive_client, drive_client_opts, drive_server, drive_server_opts, split};
 use proptest::prelude::*;
 use straumr_http_core::{ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request};
+use straumr_test_http1::{
+    Ev, Opts, drive_client, drive_client_opts, drive_server, drive_server_opts, split,
+};
 
 const RESP_DICT: &[&[u8]] = &[
     b"HTTP/1.1 200 OK\r\n",

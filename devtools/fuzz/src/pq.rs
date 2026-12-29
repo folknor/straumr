@@ -23,7 +23,7 @@ pub(super) const TARGETS: &[Target] = &[
     Target {
         name: "mldsa_keys",
         run: keys,
-        words: super::DER_WORDS,
+        words: crate::der::WORDS,
         seeds: || {
             vec![
                 Seed::new("whole", [1], &["expanded", "public"]),
@@ -48,7 +48,7 @@ pub(super) const TARGETS: &[Target] = &[
     Target {
         name: "mldsa_der",
         run: der,
-        words: super::DER_WORDS,
+        words: crate::der::WORDS,
         seeds: || {
             // The first is ML-DSA-44, and the next form of it is three further on.
             vec![
@@ -64,7 +64,7 @@ pub(super) const TARGETS: &[Target] = &[
     Target {
         name: "p384_mlkem1024_client_share",
         run: client_share,
-        words: super::TLS_WORDS,
+        words: crate::client_hello::WORDS,
         seeds: || {
             vec![
                 Seed::new("whole", [], &["accepted"]),
@@ -76,7 +76,7 @@ pub(super) const TARGETS: &[Target] = &[
     Target {
         name: "p384_mlkem1024_server_share",
         run: server_share,
-        words: super::TLS_WORDS,
+        words: crate::client_hello::WORDS,
         seeds: || {
             vec![
                 Seed::new("whole", [], &["accepted"]),

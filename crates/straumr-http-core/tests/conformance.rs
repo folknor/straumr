@@ -10,13 +10,11 @@
 //!
 //! One test runs every row and reports each failing row by section.
 
-mod common;
-
-use common::{Ev, drive_client, drive_server, server_error};
 use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Request, Response,
     ServerConn, ServerEvent, UsageError, Version,
 };
+use straumr_test_http1::{Ev, drive_client, drive_server, server_error};
 
 struct Row {
     section: &'static str,

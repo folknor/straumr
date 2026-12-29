@@ -4,13 +4,11 @@
 //! rules of a connection: HTTP/2 preface detection and the opt-in client
 //! obs-fold tolerance.
 
-mod common;
-
-use common::{Ev, Opts, drive_client_heads, drive_server};
 use straumr_http_core::{
     BodyFraming, ClientConn, ClientEvent, ClientLeniency, LimitKind, Limits, PeerError, Request,
     Response, ServerConn, ServerEvent, UsageError,
 };
+use straumr_test_http1::{Ev, Opts, drive_client_heads, drive_server};
 
 /// A response's head fields, or the error, as a client with `lenient`
 /// obs-fold tolerance reads `pieces`.

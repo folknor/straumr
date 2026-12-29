@@ -9,8 +9,6 @@
 //! request, header-name case, and integer edges. Vectors already covered
 //! by `smuggling.rs` and `rfc_cases.rs` are not repeated here.
 
-mod common;
-
 #[path = "adversarial/chunked.rs"]
 mod chunked;
 #[path = "adversarial/early_responses.rs"]
@@ -20,11 +18,11 @@ mod request_line;
 #[path = "adversarial/upgrade.rs"]
 mod upgrade;
 
-use common::{Ev, drive_client, drive_server, server_error};
 use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Progress,
     Request, Response, ServerConn, ServerEvent, UsageError,
 };
+use straumr_test_http1::{Ev, drive_client, drive_server, server_error};
 
 // ---------------------------------------------------------------------------
 // Client side

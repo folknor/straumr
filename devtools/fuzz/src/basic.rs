@@ -49,7 +49,7 @@ fn basic(data: &[u8], marks: &mut Marks) {
         }
     }
     // The other way round: the input is the login, and what has to come out is known.
-    let login = crate::text(&data[..data.len().min(straumr_fuzz_engine::MAX_INPUT)]);
+    let login = crate::text::text(&data[..data.len().min(straumr_fuzz_engine::MAX_INPUT)]);
     if let Some((user, password)) = login.split_once(':')
         && !login.contains(char::is_control)
     {

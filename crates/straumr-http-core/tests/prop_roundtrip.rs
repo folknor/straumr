@@ -16,13 +16,11 @@
 //! - Absolute-form targets round-trip with `host()` naming their
 //!   authority, and keep-alive intent survives serialization.
 
-mod common;
-
-use common::{Ev, drive_client, drive_server, split};
 use proptest::prelude::*;
 use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, Limits, Request, Response, ServerConn, ServerEvent,
 };
+use straumr_test_http1::{Ev, drive_client, drive_server, split};
 
 const RESERVED: &[&str] = &[
     "host",
@@ -532,7 +530,7 @@ proptest! {
 
 fn trailer_name() -> impl Strategy<Value = String> {
     token().prop_filter("not allowed in trailers", |n| {
-        !common::reference::is_dropped_trailer(n.as_bytes())
+        !straumr_test_http1::reference::is_dropped_trailer(n.as_bytes())
     })
 }
 
@@ -574,8 +572,8 @@ proptest! {
             client.send_body(token, piece, &mut wire).unwrap();
         }
         client.end_body_with_trailers(token, &as_pairs(&trailers), &mut wire).unwrap();
-        let opts = common::Opts { report_trailers: true, report_informational: false, unfold: false };
-        let events = common::drive_server_opts(&split(&wire, &cuts), Limits::new(), opts);
+        let opts = straumr_test_http1::Opts { report_trailers: true, report_informational: false, unfold: false };
+        let events = straumr_test_http1::drive_server_opts(&split(&wire, &cuts), Limits::new(), opts);
         prop_assert_eq!(body_of(&events), body);
         if trailers.is_empty() {
             prop_assert!(trailers_of(&events).is_none());
@@ -606,9 +604,9 @@ proptest! {
             server.send_body(token, piece, &mut wire).unwrap();
         }
         server.end_body_with_trailers(token, &as_pairs(&trailers), &mut wire).unwrap();
-        let opts = common::Opts { report_trailers: true, report_informational: false, unfold: false };
+        let opts = straumr_test_http1::Opts { report_trailers: true, report_informational: false, unfold: false };
         let request = Request::get("/").header("host", "a");
-        let events = common::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), opts);
+        let events = straumr_test_http1::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), opts);
         prop_assert_eq!(body_of(&events), body);
         prop_assert_eq!(trailers_of(&events), Some(&trailers));
         prop_assert!(events.contains(&Ev::End));
@@ -638,8 +636,8 @@ proptest! {
         }
         server.respond(&Response::text(straumr_http_core::FinalStatus::OK, "final"), &mut wire).unwrap();
         let request = Request::get("/").header("host", "a");
-        let on = common::Opts { report_trailers: false, report_informational: true, unfold: false };
-        let reported = common::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), on);
+        let on = straumr_test_http1::Opts { report_trailers: false, report_informational: true, unfold: false };
+        let reported = straumr_test_http1::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), on);
         let seen: Vec<Interim> = reported
             .iter()
             .filter_map(|e| match e {

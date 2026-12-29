@@ -23,7 +23,7 @@ use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
 use straumr_tls::x509::{CtLog, SignatureAlgorithmIdentifier};
 
 use crate::{
-    DER_WORDS,
+    der::WORDS as DER_WORDS,
     fixtures::{self, KEYS, PASSWORD},
     tree,
 };

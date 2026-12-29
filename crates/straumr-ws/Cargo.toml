@@ -65,6 +65,7 @@ required-features = ["tls"]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true
+straumr-test-ws.workspace = true
 # A caller can bring its TLS without the feature `tls`, so the tests do too.
 straumr-tls = { workspace = true, features = ["tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector"] }

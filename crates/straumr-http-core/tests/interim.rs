@@ -2,13 +2,11 @@
 
 //! Interim (1xx) responses and `Expect: 100-continue`, both sides.
 
-mod common;
-
-use common::{Ev, Opts, drive_client_opts};
 use straumr_http_core::{
     ClientConn, ClientEvent, LimitKind, Limits, Request, Response, ServerConn, ServerEvent,
     UsageError,
 };
+use straumr_test_http1::{Ev, Opts, drive_client_opts};
 
 const INFORMATIONAL: Opts = Opts {
     report_trailers: false,

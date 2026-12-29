@@ -6,8 +6,8 @@ use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, PeerError, Request
 use straumr_server::Method;
 
 use super::{Entry, Fields, Got, Outcome, SETUP, UPGRADE};
-pub use crate::http1::common::reference::MAX_BODY;
-use crate::http1::common::reference::{Seen, Stop, reference};
+pub use straumr_test_http1::reference::MAX_BODY;
+use straumr_test_http1::reference::{Seen, Stop, reference};
 
 /// A request in the input.
 struct Asked {

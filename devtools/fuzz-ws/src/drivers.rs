@@ -13,7 +13,7 @@ use std::{
 
 use futures_lite::{AsyncRead, AsyncWrite};
 use straumr_fuzz_engine::{
-    Marks, Seed,
+    Marks, Seed, Target,
     wire::{End as Over, Wire},
 };
 use straumr_ws::{
@@ -22,7 +22,10 @@ use straumr_ws::{
     tokio as ws,
 };
 
-use crate::line::{Line, Virtual};
+use crate::{
+    frames,
+    line::{Line, Virtual},
+};
 
 /// For the blocking driver, which hears of "not now" as an error and asks again.
 struct Direct(Line);
@@ -117,12 +120,12 @@ fn check(input: &[u8], messages: &[Message], end: End, output: &[u8], marks: &mu
 }
 
 /// A message, with all the kinds of answers before it.
-pub fn seeds() -> Vec<Seed> {
+fn seeds() -> Vec<Seed> {
     let input = b"\x03\x10\x80\x30\xff\x81\x81\0\0\0\0a";
     vec![Seed::new("text", input, &["message"])]
 }
 
-pub fn blocking(data: &[u8], marks: &mut Marks) {
+fn blocking(data: &[u8], marks: &mut Marks) {
     let Some((line, input)) = stream(data) else {
         return;
     };
@@ -146,7 +149,7 @@ pub fn blocking(data: &[u8], marks: &mut Marks) {
     panic!("no end");
 }
 
-pub fn async_driver(data: &[u8], marks: &mut Marks) {
+fn async_driver(data: &[u8], marks: &mut Marks) {
     thread_local! {
         static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -336,3 +339,20 @@ fn dialled(line: Line) {
     }
     let _outcome = ws.get_mut().shutdown();
 }
+
+pub const TARGETS: &[Target] = &[
+    Target {
+        name: "blocking_driver",
+        run: blocking,
+        words: frames::WORDS,
+        seeds,
+        mutate: None,
+    },
+    Target {
+        name: "async_driver",
+        run: async_driver,
+        words: frames::WORDS,
+        seeds,
+        mutate: None,
+    },
+];

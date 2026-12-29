@@ -26,7 +26,7 @@ use straumr_tls::{
 };
 
 use crate::{
-    DER_WORDS,
+    der::WORDS as DER_WORDS,
     fixtures::{self, CERTIFICATES, KEYS, LOG, framed},
     tree,
 };

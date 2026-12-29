@@ -1,7 +1,7 @@
 //! One arbitrary field section, read by every parser in every place a field
 //! section can be, against the reference reading of it
-//! ([`super::reference::field_section`]). Used by the property test in
-//! `tests/prop_reference.rs` and the `field_section` fuzz target.
+//! ([`crate::reference::field_section`]). Used by the property test in
+//! `tests/prop_reference.rs` of straumr-http-core and the `field_section` fuzz target.
 //!
 //! The parsers scan a head before they interpret it. A section the reference
 //! refuses must be refused with the same error, and one it finds incomplete
@@ -21,11 +21,11 @@ use straumr_http_core::{
     parse_request_head, parse_response_head,
 };
 
-use super::reference::{
+use crate::reference::{
     FieldRanges, Framing, NameValue, ResponseVerdict, Section, Then, field_section, framing,
     is_dropped_trailer, name_values, response_verdict, unfold,
 };
-use super::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
+use crate::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
 
 const REPORT: Opts = Opts {
     report_trailers: true,
@@ -101,14 +101,8 @@ fn is_framing(error: PeerError) -> bool {
 /// Budgets no input of `len` bytes reaches.
 fn roomy(len: usize) -> Limits {
     let bytes = len + 1024;
-    Limits::new()
-        .try_with_max_head_bytes(bytes)
-        .and_then(|l| l.try_with_max_start_line(bytes))
-        .and_then(|l| l.try_with_max_header_bytes(bytes))
-        .and_then(|l| l.try_with_max_field_line(bytes))
+    Limits::for_head(bytes)
         .and_then(|l| l.try_with_max_trailer_bytes(bytes))
-        .and_then(|l| l.try_with_max_interim_bytes(bytes))
-        .and_then(|l| l.try_with_max_headers(bytes))
         .and_then(|l| l.try_with_max_trailer_fields(bytes))
         .expect("budgets in range")
         .with_max_body(BodyLimit(u64::MAX))

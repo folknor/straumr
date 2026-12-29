@@ -707,7 +707,7 @@ fn clean(clock: Arc<Virtual>) -> Line {
     })
 }
 
-pub fn pump(data: &[u8], marks: &mut Marks) {
+fn pump(data: &[u8], marks: &mut Marks) {
     let mut input = Input(data);
     let plan = Plan::read(&mut input);
     let pieces = usize::from(input.byte() % 5);
@@ -1593,7 +1593,15 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
     ]
 }
 
-pub fn seeds() -> Vec<Seed> {
+fn seeds() -> Vec<Seed> {
     let of = |(name, input, marks)| Seed::new(name, input, marks);
     cases().into_iter().map(of).collect()
 }
+
+pub const TARGETS: &[straumr_fuzz_engine::Target] = &[straumr_fuzz_engine::Target {
+    name: "http_pump",
+    run: pump,
+    words: &[],
+    seeds,
+    mutate: None,
+}];

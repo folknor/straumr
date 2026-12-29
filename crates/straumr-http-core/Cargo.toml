@@ -26,6 +26,7 @@ straumr-base.workspace = true
 [dev-dependencies]
 httparse.workspace = true
 proptest = { workspace = true, features = ["std"] }
+straumr-test-http1.workspace = true
 straumr-test-support.workspace = true
 
 [lints]

@@ -6,15 +6,15 @@
 //! has to read the same from it, and the reference has to say the same of it. What the
 //! scanner has to answer is worked out line by line, with the reference's field lines.
 
-use crate::http1::common::reference::{
-    Framing, ResponseBody, ResponseVerdict, Section, Seen, Then, field_section, request_head,
-    response_verdict, target_ok,
-};
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
 use straumr_http_core::{
     BodyFraming, FieldSpan, HandOff, LimitKind, Limits, Method, OwnedRequestHead,
     OwnedResponseHead, ParseError, Parsed, PeerError, Persistence, ResponseHead, Status,
     UpgradeHeadScan, UsageError, Version, parse_request_head, parse_response_head,
+};
+use straumr_test_http1::reference::{
+    Framing, ResponseBody, ResponseVerdict, Section, Seen, Then, field_section, request_head,
+    response_verdict, target_ok,
 };
 
 /// Between a name and its value. A name without one has no value.

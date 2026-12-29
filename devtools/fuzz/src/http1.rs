@@ -1,18 +1,15 @@
 //! HTTP/1.1 targets: the field grammar, with and without line folds, and a
-//! whole server connection against the independent reference parser of
-//! straumr-http-core's tests, and both connections against themselves under
+//! whole server connection against the independent reference parser that the
+//! tests of straumr-http-core have too, and both connections against themselves under
 //! other splits of the same input.
 
-use common::{
-    Ev, Opts, drive_client_opts, drive_server_opts, observe_server,
-    reference::{Section, Seen, Stop, chunk_size, field_section, reference, unfold},
-    split,
-};
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, Limits, PeerError, Request};
-
-#[path = "../../../crates/straumr-http-core/tests/common/mod.rs"]
-pub mod common;
+use straumr_test_http1::{
+    Ev, Opts, drive_client_opts, drive_server_opts, observe_server,
+    reference::{Section, Seen, Stop, chunk_size, field_section, reference, unfold},
+    sections, split,
+};
 
 /// What a target reads of its input: less than any default byte budget, which
 /// the reference does not model. The engine's own inputs are no longer; a file to
@@ -22,9 +19,9 @@ fn capped(data: &[u8]) -> &[u8] {
 }
 
 /// One field section, everywhere one can be.
-fn sections(data: &[u8], marks: &mut Marks) {
+fn everywhere(data: &[u8], marks: &mut Marks) {
     let data = capped(data);
-    common::sections::check(data);
+    sections::check(data);
     complete(data, marks);
 }
 
@@ -40,7 +37,7 @@ fn complete(section: &[u8], marks: &mut Marks) {
 /// One field section, everywhere a client that undoes folds reads one.
 fn obs_fold(data: &[u8], marks: &mut Marks) {
     let data = capped(data);
-    common::sections::check_folded(data);
+    sections::check_folded(data);
     let unfolded = unfold(data);
     if unfolded != data {
         complete(&unfolded, marks);
@@ -250,7 +247,7 @@ const WORDS: &[&[u8]] = &[
 pub const TARGETS: &[Target] = &[
     Target {
         name: "field_section",
-        run: sections,
+        run: everywhere,
         words: WORDS,
         seeds: || {
             let fields = b"X-A: 1\r\nX-B: \t two words \r\nObs: \xc3\xa9\r\n\r\n";

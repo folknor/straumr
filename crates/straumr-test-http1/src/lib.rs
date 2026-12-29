@@ -1,8 +1,12 @@
-//! Drivers shared by the integration tests: run a connection over input
+//! Drivers for HTTP/1.1 connections, shared by the integration tests of straumr-http-core and the
+//! fuzz targets: run a connection over input
 //! split into arbitrary pieces and record what it reports, with body runs
-//! merged so the record does not depend on where the input was split.
-
-#![allow(dead_code)]
+//! merged so the record does not depend on where the input was split. Beside them is a reading of
+//! the same input that has nothing from the crate, in [`mod@reference`], and in [`sections`] what holds
+//! every parser to it.
+//!
+//! This stands on the finished library. The unit tests of straumr-http-core have other types than it.
+#![forbid(unsafe_code)]
 
 pub mod reference;
 pub mod sections;

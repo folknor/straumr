@@ -6,7 +6,6 @@ use straumr_http_core::ContentCoding;
 mod deflate;
 #[cfg(test)]
 mod deflate_tests;
-mod huffman;
 mod spares;
 
 use spares::Idle;

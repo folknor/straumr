@@ -1,0 +1,9 @@
+http-net | https://github.com/jamesgober/http-net
+Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
+License: Apache-2.0 OR MIT (LICENSES/http-net-APACHE, LICENSES/http-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+src/lib.rs and src/reference.rs come from its tests/common/, by way of the integration tests of
+straumr-http-core. Changed with the rules of straumr-http-core and its API; the drivers also look at
+raw heads, offsets, interim responses and idle memory, and the reference judges single heads,
+responses and line folds. New: src/sections.rs.

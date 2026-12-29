@@ -14,14 +14,18 @@ use straumr_server::{
 };
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+/// The encoder of the server, compiled here once more. It is private there, and nothing of a
+/// published crate is made public for a fuzz target. With it comes the code builder that it has.
+///
+/// `gzip` holds what the server sends to the bytes that this gives, for the bodies that it makes. That
+/// says nothing about the code builder, so whoever gives the server another encoder, or the
+/// encoder another builder, has to bring this along.
 #[expect(
     dead_code,
     reason = "what one takes in memory is for the server to count"
 )]
-#[path = "../../../crates/straumr-server/src/web/compress/deflate.rs"]
+#[path = "../../../crates/straumr-server/src/web/compress/deflate/mod.rs"]
 mod deflate;
-#[path = "../../../crates/straumr-server/src/web/compress/huffman.rs"]
-mod huffman;
 
 /// Of all the bodies of an input. Several blocks, so that positions wrap.
 const MAX_BYTES: usize = 256 * 1024;
@@ -343,9 +347,9 @@ fn huffman(data: &[u8], marks: &mut Marks) {
         }
     }
     let mut lens = vec![0xFF; symbols];
-    huffman::lengths(&freq, limit, &mut lens);
+    deflate::huffman::lengths(&freq, limit, &mut lens);
     let mut codes = vec![0xFFFF; symbols];
-    huffman::codes(&lens, &mut codes);
+    deflate::huffman::codes(&lens, &mut codes);
 
     for symbol in 0..symbols {
         assert_eq!(lens[symbol] == 0, freq[symbol] == 0, "{symbol}");

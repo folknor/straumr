@@ -6,13 +6,11 @@
 //! with its specific error, whole or split, and the connection must not
 //! produce a second request from the leftover bytes.
 
-mod common;
-
-use common::{Ev, drive_server};
 use straumr_http_core::{
     BodyFraming, ClientConn, FieldSpan, Limits, Method, ParseError, Parsed, PeerError, Request,
     Response, ServerConn, ServerEvent, UsageError, parse_request_head,
 };
+use straumr_test_http1::{Ev, drive_server};
 
 const VECTORS: &[(&str, &[u8], PeerError)] = &[
     (

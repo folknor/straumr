@@ -5,18 +5,16 @@
 //! each must produce. Every case is run fed whole and fed one byte at a
 //! time, and both runs must agree.
 
-mod common;
-
 #[path = "rfc_cases/request_head.rs"]
 mod request_head;
 #[path = "rfc_cases/responses.rs"]
 mod responses;
 
-use common::{Ev, drive_client, drive_server};
 use straumr_http_core::{
     BodyFraming, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request, Response,
     ServerConn, ServerEvent, TargetForm, Version,
 };
+use straumr_test_http1::{Ev, drive_client, drive_server};
 
 struct Accept {
     name: &'static str,
@@ -645,7 +643,7 @@ fn test_limit_cases_at_the_boundary() {
         Ev::Head { .. }
     ));
     assert_eq!(
-        common::server_error(&too_many).and_then(PeerError::limit),
+        straumr_test_http1::server_error(&too_many).and_then(PeerError::limit),
         Some(LimitKind::Headers)
     );
 
@@ -662,7 +660,7 @@ fn test_limit_cases_at_the_boundary() {
         Ev::Head { .. }
     ));
     assert_eq!(
-        common::server_error(&line(fit + 1)).and_then(PeerError::limit),
+        straumr_test_http1::server_error(&line(fit + 1)).and_then(PeerError::limit),
         Some(LimitKind::StartLine)
     );
 
@@ -687,7 +685,7 @@ fn test_limit_cases_at_the_boundary() {
     // With the default 8 KiB field-line budget the same line is refused as a
     // line, before the section budget is reached.
     assert_eq!(
-        common::server_error(&section(16 * 1024)).and_then(PeerError::limit),
+        straumr_test_http1::server_error(&section(16 * 1024)).and_then(PeerError::limit),
         Some(LimitKind::FieldLine)
     );
 

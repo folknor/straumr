@@ -3,14 +3,12 @@
 //! What a driver controls and observes on a live connection, the
 //! per-line field budget, and the 0.4 reserved field names.
 
-mod common;
-
-use common::{Ev, drive_server};
 use straumr_http_core::{
     BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, LimitKind,
     Limits, OutgoingBody, PeerError, Persistence, Progress, Request, Response, ResponseHeadRef,
     ServerConn, ServerEvent, UsageError,
 };
+use straumr_test_http1::{Ev, drive_server};
 
 fn at_request_end(conn: &mut ServerConn) {
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
@@ -368,7 +366,7 @@ fn test_error_answers_know_head_behind_empty_lines() {
         (99, "\r\n", PeerError::MissingHost, true),
         (99, "\r", PeerError::UnexpectedEof, true),
         (19, "", PeerError::UnexpectedEof, true),
-        (18, "", common::over_start_line(18), false),
+        (18, "", straumr_test_http1::over_start_line(18), false),
     ] {
         let limits = Limits::new().try_with_max_start_line(start).unwrap();
         let wire = format!("\r\nHEAD / HTTP/1.1\r\n{rest}");

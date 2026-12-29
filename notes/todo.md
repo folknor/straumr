@@ -139,7 +139,7 @@ Tests and tools, which are not in the published packages except for the first:
   Bench: N/A
 - [ ] `straumr-family-tests/tests/signals.rs`: `signal` and `pthread_kill`.
   Bench: N/A
-- [ ] `devtools/fuzz/engine/src/lib.rs`: the coverage counters that the compiler puts
+- [ ] `devtools/fuzz-engine/src/coverage.rs`: the coverage counters that the compiler puts
   into the binary.
   Bench: N/A
 

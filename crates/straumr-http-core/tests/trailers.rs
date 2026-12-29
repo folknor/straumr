@@ -10,12 +10,12 @@
 //! chunked, and dropped (after validation) when the peer forced a body that
 //! cannot carry them.
 
-mod common;
-
-use common::{Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split};
 use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request,
     Response, ServerConn, ServerEvent, UsageError,
+};
+use straumr_test_http1::{
+    Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split,
 };
 
 const REPORT: Opts = Opts {
@@ -221,9 +221,10 @@ fn test_client_trailers_reported_when_on_and_absent_when_off() {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nServer-Timing: db;dur=5\r\n\r\n";
     let request = Request::get("/").header("host", "a");
     for (opts, expect) in [(REPORT, true), (Opts::default(), false)] {
-        let whole = common::drive_client_opts(&request, &[response], Limits::new(), opts);
+        let whole =
+            straumr_test_http1::drive_client_opts(&request, &[response], Limits::new(), opts);
         let bytes: Vec<&[u8]> = response.chunks(1).collect();
-        let bytewise = common::drive_client_opts(&request, &bytes, Limits::new(), opts);
+        let bytewise = straumr_test_http1::drive_client_opts(&request, &bytes, Limits::new(), opts);
         assert_eq!(whole, bytewise);
         let reported = whole.contains(&Ev::Trailers(vec![(
             "Server-Timing".into(),
@@ -529,11 +530,11 @@ fn test_header_list_quoted_commas_do_not_split_elements() {
 fn test_transfer_encoding_quoted_parameter_still_refused() {
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;x=\"a,b\"\r\n\r\n";
     assert_eq!(
-        common::server_error(input),
+        straumr_test_http1::server_error(input),
         Some(PeerError::InvalidTransferEncoding)
     );
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip;q=\"1,chunked\"\r\n\r\n";
-    assert!(common::server_error(input).is_some());
+    assert!(straumr_test_http1::server_error(input).is_some());
 }
 
 /// RFC 9110 section 6.5.1: every field that may not be sent in trailers is
@@ -559,8 +560,12 @@ fn test_trailers_drop_each_forbidden_field() {
                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n{section}\r\n"
                 );
                 let get = Request::get("/").header("host", "a");
-                let events =
-                    common::drive_client_opts(&get, &[input.as_bytes()], Limits::new(), REPORT);
+                let events = straumr_test_http1::drive_client_opts(
+                    &get,
+                    &[input.as_bytes()],
+                    Limits::new(),
+                    REPORT,
+                );
                 assert_eq!(events[1..=expected.len()], expected, "{section}");
             }
         }

@@ -1,4 +1,4 @@
-//! Apart from the encoder, since the fuzzers take that file as it is.
+//! Apart from the encoder, since the fuzzers take that module as it is.
 use super::deflate::{BLOCK, Deflater};
 use proptest::prelude::*;
 use zlib_rs::{Inflate, InflateFlush, Status};

@@ -1,11 +1,11 @@
-"""Runs the targets of this package with the runner of devtools/fuzz, which has the usage."""
+"""Runs the targets of this package: run_all.py --help."""
 
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
-from fuzz import run_all
+sys.path.insert(0, str(HERE.parent / "fuzz-runner"))
+import fuzz_runner
 
 if __name__ == "__main__":
-    sys.exit(run_all.main(sys.argv, "straumr-ws-fuzz", HERE))
+    sys.exit(fuzz_runner.main(sys.argv, "straumr-ws-fuzz", HERE))

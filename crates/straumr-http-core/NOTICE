@@ -12,7 +12,8 @@ polling during an early streamed response, the IP-literal and
 Transfer-Encoding grammars, combined request head limits, and the tests that
 cover them. Removed the wiping of buffers and heads. The HTTP/1 protocol
 integration suites under tests/ were moved from straumr-http, updated to import this crate directly, and gated on the
-client feature. The moved suites retain the proptest replay inputs. They are
+client feature. The moved suites retain the proptest replay inputs. Their drivers and their
+reference parser are in crates/straumr-test-http1. All of that is
 in the repository and not in the published package.
 The unit tests in src/grammar/corpus.rs state the rules by themselves and hold
 no copy of the upstream grammar.

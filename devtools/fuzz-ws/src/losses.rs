@@ -14,7 +14,8 @@ use std::{
     time::Duration,
 };
 
-use straumr_fuzz_engine::{Marks, Seed, wire::Way};
+use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
+use straumr_test_ws::client;
 use straumr_ws::{
     CloseCode, Connection, Error, Keepalive, Message, WsError, blocking,
     frame::{FrameHeader, Opcode, apply_mask},
@@ -22,11 +23,11 @@ use straumr_ws::{
 };
 
 use crate::{
+    frames,
     line::{
         Call, Came, FAULTS, Faults, Input, Last, Line, Parts, Said, Story, Virtual, drive, ms,
         read_of, told,
     },
-    masks,
 };
 
 const IDLE: u64 = 30_000;
@@ -153,7 +154,7 @@ impl Plan {
         let connection = if self.server {
             Connection::server()
         } else {
-            masks::client([0; 32])
+            client([0; 32])
         };
         connection.with_keepalive(keepalive())
     }
@@ -1192,11 +1193,11 @@ fn run(data: &[u8], marks: &mut Marks, dialled: bool) {
     case.check(marks);
 }
 
-pub fn async_driver(data: &[u8], marks: &mut Marks) {
+fn async_driver(data: &[u8], marks: &mut Marks) {
     run(data, marks, false);
 }
 
-pub fn blocking_driver(data: &[u8], marks: &mut Marks) {
+fn blocking_driver(data: &[u8], marks: &mut Marks) {
     run(data, marks, true);
 }
 
@@ -1387,12 +1388,29 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked, Marked)> {
     ]
 }
 
-pub fn polled_seeds() -> Vec<Seed> {
+fn polled_seeds() -> Vec<Seed> {
     let of = |(name, input, marks, _)| Seed::new(name, input, marks);
     cases().into_iter().map(of).collect()
 }
 
-pub fn blocking_seeds() -> Vec<Seed> {
+fn blocking_seeds() -> Vec<Seed> {
     let of = |(name, input, _, marks)| Seed::new(name, input, marks);
     cases().into_iter().map(of).collect()
 }
+
+pub const TARGETS: &[Target] = &[
+    Target {
+        name: "blocking_losses",
+        run: blocking_driver,
+        words: frames::WORDS,
+        seeds: blocking_seeds,
+        mutate: None,
+    },
+    Target {
+        name: "async_losses",
+        run: async_driver,
+        words: frames::WORDS,
+        seeds: polled_seeds,
+        mutate: None,
+    },
+];

@@ -7,16 +7,19 @@ oldest first. Each run adds a line and none is taken out or overwritten.
 user asks for a run. Agents start none on their own. Between releases the gate replays the seeds
 and the saved inputs of every target.
 
-**Who writes it.** `run_all.py` does, when a run ends, and it reads the lines back. It skips a target that
+**Who writes it.** `run_all.py` of the package does, when a run ends, and it reads the lines back. It skips a target that
 has passed for at least the seconds asked for if nothing the target is built from has changed
 since: its package, the workspace crates that this depends on, the manifest and the lockfile of the
-workspace. `--again` runs it all the same. The table has to stay the last thing in this file. Commit the
+workspace. The rules by which the script calls a run passed have a number, in `devtools/fuzz-runner/rules`,
+which counts as such a source: with a new number every target runs again. The script has the same number in it
+and says when to take the next one. Any other change of it leaves the passes as they are.
+`--again` runs a target all the same. The table has to stay the last thing in this file. Commit the
 new lines. Whoever finds out what a failure was adds that to its notes.
 
 - **Ended** is in UTC.
 - **Commit** is the one that was checked out when the run was started.
-- **Uncommitted** says whether anything that the target is built from differed from that commit.
-  It is `unknown` if that changed between the start of the script and the end of the run, as it can
+- **Uncommitted** says whether anything that the target is built from, or the number of the rules, differed from that commit.
+  It is `unknown` if that changed between the target's turn in the script and the end of the run, as it can
   while it waits for the lock. Only a run with `no` is a reason to skip a later one.
 - **Result** is `passed`, `failed` if an input broke the target, or `no result` if it was not
   built, was stopped, or died without a word.

@@ -162,7 +162,7 @@ fn join(now: Option<u64>, text: &str) -> Vec<u8> {
 
 fn http_date(data: &[u8], marks: &mut Marks) {
     let (now, text) = split(data);
-    let text = crate::text(text);
+    let text = crate::text::text(text);
     let expected = date(text.as_bytes(), now);
     let seconds = expected.map(|(_, seconds)| seconds);
     assert_eq!(HttpDate::parse_unix_seconds(text, now), seconds);

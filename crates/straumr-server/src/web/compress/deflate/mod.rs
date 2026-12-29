@@ -11,13 +11,17 @@
 //! For each position there is one look into a table for an earlier one with the
 //! same five bytes. Shorter matches hardly pay in what replies are made of, digits
 //! above all, and cost as much time as the others.
+//!
+//! The fuzzers compile this module and what it declares by its path, since nothing of it is public.
+//! So it takes nothing from the rest of the crate, and its code builder is its child: they get
+//! the one that the encoder has.
 
 #![allow(
     clippy::cast_possible_truncation,
     reason = "offsets in a block and symbol widths are bounded by the format, positions are kept modulo 2^16, and bit output takes the low bits"
 )]
 
-use super::huffman;
+pub(super) mod huffman;
 
 /// As far back as a match may reach.
 const HISTORY: usize = 32 * 1024;
