@@ -413,7 +413,7 @@ fn authority_and_its_parts_hide_the_host() {
         let origin = Origin {
             scheme: b"https",
             host: endpoint.host,
-            port: endpoint.port,
+            port: endpoint.port(),
         };
         [
             both(&authority),
