@@ -391,6 +391,12 @@ fn test_settings_rules() {
             }
         );
         assert_eq!(e.code(), code);
+        let id = SettingId::new(id);
+        assert_eq!(SettingValues::default().set(id, value), Err(e.clone()));
+        assert_eq!(
+            settings_frame(&[(id, value)], 16_384, &mut Vec::new()),
+            Err(e)
+        );
     }
     // The edges of each range are accepted.
     for (id, value) in [
@@ -416,7 +422,24 @@ fn test_setting_values_apply_in_order() {
     v.apply(&s);
     assert_eq!(v.max_concurrent_streams, Some(2));
     assert!(!v.enable_push);
-    v.set(SettingId::MAX_FRAME_SIZE, 1);
+    assert!(v.set(SettingId::MAX_FRAME_SIZE, 1).is_err());
+    let before = v;
+    v.set(SettingId::new(0xffff), u32::MAX).unwrap();
+    assert_eq!(before, v);
+    let mut entries = s.iter();
+    for left in (0..3).rev() {
+        let _ = entries.next().unwrap();
+        assert_eq!(entries.len(), left);
+    }
+    for max in [17, 18, 19] {
+        let mut raw = Vec::new();
+        let mut framed = Vec::new();
+        assert_eq!(
+            settings_frame(&s.iter().collect::<Vec<_>>(), max, &mut raw),
+            encode(&Frame::Settings(s), max, &mut framed)
+        );
+        assert_eq!(raw, framed);
+    }
     assert_eq!(v.max_frame_size, DEFAULT_MAX_FRAME_SIZE);
 }
 

@@ -609,29 +609,13 @@ Retain a small conductor that runs one transition and lends its result. Today St
 
 # Frames, settings and HPACK
 
-## MSG-080 - What a frame's number means is written in several directions, and its size is refused in two places
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**The same frame size refusal is built twice.** `frame/mod.rs::check` and `frame/settings.rs::settings_frame` independently clamp to the 24-bit maximum, convert a host length, saturate the reported length and construct `FrameError::TooLarge`. They agree. Use a checked payload-length constructor that both writers need to build a frame header. The SETTINGS entry width is separately 6 in payload validation, length, iterator splitting, size hint and serialization. Derive it once from the id and value widths. Test both writers at the same size boundaries and verify the iterator's remaining count after each item.
+## MSG-080 - What a frame's number means is written in several directions
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `h2/mod.rs::codepoints!` owns names and constants only. In `frame/mod.rs`, Frame::kind and parse independently map variants to numbers in opposite directions. Frame::stream, check's on_stream set and parse's need_stream/need_connection calls know the target rules. parse and check separately decide self-dependency, zero increments and priority-update target zero. check_push is already shared. Frame::payload_len, flow_len, parse/unpad and encode separately know the fixed widths and padding overhead. Flag extraction and flag emission are separate matches with fallbacks on emission. Existing round trips and `test_encode_refuses_what_decode_refuses` cover examples. I saw no present mismatch in the shared shapes.
 
 Apply the pattern from 80782dea here. Keep open wire numbers, convert once to KnownFrame or an opaque unknown value that cannot name a known frame. Generate the forward and reverse association from the same rows with duplicate patterns denied. Give each known payload a typed target, flag codec and measured writer. Require exhaustive dispatch for known frames. Keep error scope explicit, including the deliberate difference between self-dependency inside HEADERS and standalone PRIORITY. A wildcard should be confined to classifying a genuinely unknown wire number.
-
-## MSG-081 - A known setting with a bad value disappears on one path
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**An invalid known setting disappears through one public path.** `SettingValues::set` returns silently when `SettingId::check` fails. `Settings::from_payload` and `settings_frame` report the offending id and value. Ignoring unknown extensions is distinct from ignoring an invalid known value. The connection already iterates checked settings. Expose a fallible raw setter and an internal application function taking a validated pair. Test all three paths against one table of valid, invalid and unknown cases. For repeated parameters preserve the connection's intermediate evictions and window peaks. A snapshot's last value alone cannot replace that processing.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-In `frame/settings.rs` the setting rows, SettingId::check, SettingValues fields, Default and set are independent. In `conn/mod.rs` send_preface, grow_window and handle's Settings branch know advertisement, role, evolution and effects. `error.rs::FrameError::code` independently knows the exceptional initial-window fault. They agree on the current known values. A newly named setting can pass the wildcard check, be silently ignored by set, and have no negotiation behavior. Even today public set silently ignores a bad known value just as it ignores an unknown ID, and public SettingValues fields allow bypassing validation.
-
-Decode to typed ordered changes with an unknown arm. Associate each known ID with its value domain, default and failure classification. Require explicit application and advertisement decisions. Keep local policy in `../limits.rs::Setting::bounds` distinct from legal peer values, especially a peer's zero initial window. Fold a frame in order into pending settings and effects. Preserve peak initial window and minimum table size across duplicates. The connection currently computes the minimum and replays it and the final value into Encoder::set_peer_max_size, which computes another minimum across blocks. One reusable table-size change accumulator can express both time spans. Keep the intermediate-limit and rebound tests.
 
 ## MSG-082 - The sizes of list entries and smallest frames are computed by hand
 

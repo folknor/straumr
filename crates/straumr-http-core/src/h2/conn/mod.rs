@@ -2437,7 +2437,7 @@ impl<R: Role> Connection<R> {
                         }
                         _ => {}
                     }
-                    self.peer.set(id, value);
+                    self.peer.apply_checked(id, value);
                     low = low.min(self.peer.header_table_size);
                     peak = peak.max(self.peer.initial_window_size);
                 }

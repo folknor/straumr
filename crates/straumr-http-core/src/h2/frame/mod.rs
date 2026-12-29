@@ -932,7 +932,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
 
 /// Checks a frame against every rule [`decode`] applies, so nothing is
 /// written that a peer would refuse.
-fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
+fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<u32, FrameError> {
     let kind = frame.kind();
     let stream = frame.stream();
     let on_stream = matches!(
@@ -971,14 +971,16 @@ fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
         }
         _ => {}
     }
-    let len = frame.payload_len();
-    match u32::try_from(len) {
-        Ok(len) if len <= max_frame_size.min(MAX_FRAME_SIZE_LIMIT) => Ok(()),
-        _ => Err(FrameError::TooLarge {
-            len: u32::try_from(len).unwrap_or(u32::MAX),
-            max: max_frame_size.min(MAX_FRAME_SIZE_LIMIT),
-        }),
+    checked_len(frame.payload_len(), max_frame_size)
+}
+
+fn checked_len(len: usize, max_frame_size: u32) -> Result<u32, FrameError> {
+    let max = max_frame_size.min(MAX_FRAME_SIZE_LIMIT);
+    let len = u32::try_from(len).unwrap_or(u32::MAX);
+    if len > max {
+        return Err(FrameError::TooLarge { len, max });
     }
+    Ok(len)
 }
 
 /// Appends one frame to `out`. Undefined flags are never set; padding is
@@ -1009,7 +1011,7 @@ fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
 /// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 pub fn encode(frame: &Frame<'_>, max_frame_size: u32, out: &mut Vec<u8>) -> Result<(), FrameError> {
-    check(frame, max_frame_size)?;
+    let len = check(frame, max_frame_size)?;
     let mut flags = 0u8;
     let set = |flags: &mut u8, on: bool, f: u8| {
         if on {
@@ -1053,11 +1055,9 @@ pub fn encode(frame: &Frame<'_>, max_frame_size: u32, out: &mut Vec<u8>) -> Resu
         Frame::Unknown { flags: f, .. } => flags = *f,
         _ => {}
     }
-    let len = frame.payload_len();
-    out.reserve(HEADER_LEN + len);
+    out.reserve(HEADER_LEN + len as usize);
     FrameHeader {
-        // Checked against the maximum above.
-        len: u32::try_from(len).unwrap_or(MAX_FRAME_SIZE_LIMIT),
+        len,
         kind: frame.kind(),
         flags,
         stream: frame.stream(),

@@ -143,7 +143,7 @@ impl<'a> Settings<'a> {
     /// 6-byte parameters; [`FrameError::SettingValue`] for the first value
     /// out of its range.
     pub fn from_payload(payload: &'a [u8]) -> Result<Self, FrameError> {
-        if !payload.len().is_multiple_of(6) {
+        if !payload.len().is_multiple_of(PARAMETER_WIDTH) {
             return Err(FrameError::BadLength {
                 kind: FrameType::SETTINGS,
                 len: u32::try_from(payload.len()).unwrap_or(u32::MAX),
@@ -174,7 +174,7 @@ impl<'a> Settings<'a> {
     /// The number of parameters.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.payload.len() / 6
+        self.payload.len() / PARAMETER_WIDTH
     }
 
     /// Whether there are no parameters.
@@ -219,7 +219,7 @@ impl Iterator for SettingsIter<'_> {
     type Item = (SettingId, u32);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (p, rest) = self.rest.split_first_chunk::<6>()?;
+        let (p, rest) = self.rest.split_first_chunk::<PARAMETER_WIDTH>()?;
         self.rest = rest;
         Some((
             SettingId(u16::from_be_bytes([p[0], p[1]])),
@@ -228,7 +228,7 @@ impl Iterator for SettingsIter<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.rest.len() / 6;
+        let n = self.rest.len() / PARAMETER_WIDTH;
         (n, Some(n))
     }
 }
@@ -264,17 +264,7 @@ pub fn settings_frame(
     for (id, value) in params {
         id.check(*value)?;
     }
-    let len = params.len().saturating_mul(6);
-    let max = max_frame_size.min(MAX_FRAME_SIZE_LIMIT);
-    let len = match u32::try_from(len) {
-        Ok(len) if len <= max => len,
-        _ => {
-            return Err(FrameError::TooLarge {
-                len: u32::try_from(len).unwrap_or(u32::MAX),
-                max,
-            });
-        }
-    };
+    let len = super::checked_len(params.len().saturating_mul(PARAMETER_WIDTH), max_frame_size)?;
     out.reserve(super::HEADER_LEN + len as usize);
     FrameHeader {
         len,
@@ -347,16 +337,22 @@ impl SettingValues {
     /// changes take effect even when a later entry overrides them.
     pub fn apply(&mut self, settings: &Settings<'_>) {
         for (id, value) in settings.iter() {
-            self.set(id, value);
+            self.apply_checked(id, value);
         }
     }
 
-    /// Sets one parameter. Unknown parameters are ignored; a value out of
-    /// range is ignored too (a [`Settings`] never carries one).
-    pub fn set(&mut self, id: SettingId, value: u32) {
-        if id.check(value).is_err() {
-            return;
-        }
+    /// Sets one parameter. Unknown extensions are ignored.
+    ///
+    /// # Errors
+    /// Returns [FrameError::SettingValue] without changing the snapshot if
+    /// the supplied value is outside the known parameter's range.
+    pub fn set(&mut self, id: SettingId, value: u32) -> Result<(), FrameError> {
+        id.check(value)?;
+        self.apply_checked(id, value);
+        Ok(())
+    }
+
+    pub(crate) fn apply_checked(&mut self, id: SettingId, value: u32) {
         match id {
             SettingId::HEADER_TABLE_SIZE => self.header_table_size = value,
             SettingId::ENABLE_PUSH => self.enable_push = value == 1,
@@ -370,3 +366,5 @@ impl SettingValues {
         }
     }
 }
+
+const PARAMETER_WIDTH: usize = size_of::<u16>() + size_of::<u32>();
