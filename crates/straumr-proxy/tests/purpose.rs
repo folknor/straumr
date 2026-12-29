@@ -127,7 +127,7 @@ fn each_handshake_says_whose_it_is() {
             Event::HttpTlsEstablished {
                 connection,
                 handshake,
-            } if handshake.version == version => {
+            } if handshake.version.0 == version => {
                 is_about(event, connection);
                 Some(connection)
             }

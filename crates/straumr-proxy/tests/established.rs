@@ -80,7 +80,7 @@ fn each_version_is_told_and_nothing_of_a_proxy_without_tls() {
         let [(route, handshake)] = with_proxy(&told)[..] else {
             panic!("{told:?}")
         };
-        assert_eq!(handshake.version, number);
+        assert_eq!(handshake.version.0, number);
         assert_eq!((route.position.index(), route.position.count()), (0, 1));
         assert_eq!(route.proxy, Some(ProxyScheme::Https));
     }
@@ -166,7 +166,7 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
         let target = Target::new("x", "o.test", 1).unwrap();
         let (tunnel, told) = observed(|| connector.connect_blocking(&target));
         assert!(tunnel.is_err());
-        let settled: Vec<_> = with_proxy(&told).iter().map(|(_, h)| h.version).collect();
+        let settled: Vec<_> = with_proxy(&told).iter().map(|(_, h)| h.version.0).collect();
         assert_eq!(settled, versions, "{told:?}");
         let failed = |event: &Event| matches!(event, Event::ProxyRouteFailed { .. });
         assert!(told.iter().any(failed), "{told:?}");
@@ -214,13 +214,13 @@ fn the_proxy_and_the_origin_are_told_apart() {
         panic!("{told:?}")
     };
     assert_eq!(route.connection, connection);
-    assert_eq!((handshake.version, inner.version), (0x0303, 0x0304));
+    assert_eq!((handshake.version.0, inner.version.0), (0x0303, 0x0304));
 
     let told = run(forwarding, format!("http://localhost:{}/", plain.port()));
     let [(_, handshake)] = with_proxy(&told)[..] else {
         panic!("{told:?}")
     };
-    assert_eq!(handshake.version, 0x0303);
+    assert_eq!(handshake.version.0, 0x0303);
 }
 
 /// A socket whose calls wait, so that the attempt is polled once and nothing comes between.

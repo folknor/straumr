@@ -160,9 +160,9 @@ impl HandshakeInfo {
     /// connection does, and says with it which connection that was.
     pub fn diagnostic(&self) -> straumr_diagnostics::TlsHandshake {
         straumr_diagnostics::TlsHandshake {
-            version: self.version.as_u16(),
-            cipher_suite: self.cipher_suite.codepoint(),
-            group: self.group.codepoint(),
+            version: straumr_diagnostics::TlsVersionCode(self.version.as_u16()),
+            cipher_suite: straumr_diagnostics::TlsSuiteCode(self.cipher_suite.codepoint()),
+            group: straumr_diagnostics::TlsGroupCode(self.group.codepoint()),
             retried: self.retried,
         }
     }
@@ -679,7 +679,7 @@ impl Connection {
     /// OpenSSL verify callback makes the peer see `tlsv1 alert unknown ca`
     /// instead of an unexpected EOF.
     ///
-    /// Closure codes (0 and 90, including their `Unknown` encodings)
+    /// Closure codes (0 and 90)
     /// cannot signal failure and are replaced with `internal_error`.
     ///
     /// Works in either role, during the handshake or after it, though

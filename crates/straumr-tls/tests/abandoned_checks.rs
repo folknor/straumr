@@ -311,7 +311,7 @@ async fn both_limits_hold(versions: [Ends; 2]) {
         [Event::TlsPeerRefused {
             role: TlsRole::Client,
             cause: CertificateRejection::Verifier,
-            alert: 49,
+            alert: straumr_diagnostics::TlsAlertCode(49),
             ..
         }]
     );

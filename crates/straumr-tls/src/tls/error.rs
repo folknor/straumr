@@ -20,51 +20,7 @@ pub(crate) struct Alert {
     pub(crate) description: AlertDescription,
 }
 
-super::version::wire_ids! {
-    /// TLS alert description codes (RFC 8446 §6).
-    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-    #[non_exhaustive]
-    pub enum AlertDescription(u8, as_u8, from_u8) {
-        CloseNotify = 0 => "close_notify",
-        UnexpectedMessage = 10 => "unexpected_message",
-        BadRecordMac = 20 => "bad_record_mac",
-        /// RFC 8446 §6: ciphertext > `2^14 + 256` or
-        /// post-decrypt plaintext > `2^14` bytes.
-        RecordOverflow = 22 => "record_overflow",
-        HandshakeFailure = 40 => "handshake_failure",
-        BadCertificate = 42 => "bad_certificate",
-        UnsupportedCertificate = 43 => "unsupported_certificate",
-        CertificateRevoked = 44 => "certificate_revoked",
-        CertificateExpired = 45 => "certificate_expired",
-        CertificateUnknown = 46 => "certificate_unknown",
-        IllegalParameter = 47 => "illegal_parameter",
-        UnknownCa = 48 => "unknown_ca",
-        /// A valid certificate failed access control.
-        AccessDenied = 49 => "access_denied",
-        DecodeError = 50 => "decode_error",
-        DecryptError = 51 => "decrypt_error",
-        ProtocolVersion = 70 => "protocol_version",
-        InternalError = 80 => "internal_error",
-        /// RFC 7507 §3.
-        InappropriateFallback = 86 => "inappropriate_fallback",
-        MissingExtension = 109 => "missing_extension",
-        UnsupportedExtension = 110 => "unsupported_extension",
-        UnrecognizedName = 112 => "unrecognized_name",
-        /// RFC 6066 §8 and RFC 8446 §6.2:
-        /// the server's OCSP response is invalid or not acceptable.
-        BadCertificateStatusResponse = 113 => "bad_certificate_status_response",
-        NoApplicationProtocol = 120 => "no_application_protocol",
-        /// RFC 8446 §6: server demanded a client
-        /// certificate but the client offered none.
-        CertificateRequired = 116 => "certificate_required",
-        /// Benign at warning level in TLS 1.2
-        /// (RFC 5246 §7.2.2) and at either level in TLS 1.3 (RFC 8446 §6.1).
-        UserCanceled = 90 => "user_canceled",
-        /// Benign only at warning level in
-        /// TLS 1.2 (RFC 5246 §7.2.2).
-        NoRenegotiation = 100 => "no_renegotiation",
-    }
-}
+pub use super::version::AlertDescription;
 
 impl core::fmt::Display for AlertDescription {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -74,9 +30,9 @@ impl core::fmt::Display for AlertDescription {
 
 impl AlertDescription {
     /// RFC 8446 section 6.1 gives closure codes their meaning even at
-    /// fatal level. Check the wire value so Unknown cannot alias one.
+    /// fatal level. Decoding canonicalizes every recognized code.
     pub(crate) fn for_abort(self) -> Self {
-        match Self::from_u8(self.as_u8()) {
+        match self {
             Self::CloseNotify | Self::UserCanceled => Self::InternalError,
             _ => self,
         }
@@ -113,7 +69,8 @@ pub enum RetryRequest {
 /// [`Error::OfferRefused`].
 ///
 /// An alert has no words for what was wrong. This has what there is to go by: the alert,
-/// what was offered, and how far the server came.
+/// what was offered, and how far the server came. Alternate display (`{:#}`)
+/// includes the full offer, including the first shares and certificate schemes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct OfferRefused {
     alert: AlertDescription,
@@ -159,12 +116,16 @@ impl core::fmt::Display for OfferRefused {
             self.alert
         )?;
         match self.after_retry {
-            None => f.write_str(". Offered: ")?,
-            Some(RetryRequest::Cookie) => f.write_str(" after a retry for a cookie. Offered: ")?,
+            None => {}
+            Some(RetryRequest::Cookie) => f.write_str(" after a retry for a cookie")?,
             Some(RetryRequest::Group(group)) => {
-                write!(f, " after a retry for {}. Offered: ", group.name())?;
+                write!(f, " after a retry for {}", group.name())?;
             }
         }
+        if !f.alternate() {
+            return Ok(());
+        }
+        write!(f, ". First shares {:?}. Offered ", self.offer.first_shares)?;
         for version in &self.offer.versions {
             write!(f, "{version}, ")?;
         }
@@ -185,7 +146,11 @@ impl core::fmt::Display for OfferRefused {
             }
             write!(f, "{scheme}")?;
         }
-        f.write_str("]")
+        write!(
+            f,
+            "], certificate schemes {:?}",
+            self.offer.certificate_schemes
+        )
     }
 }
 
@@ -782,10 +747,22 @@ impl Error {
     pub fn diagnostic(&self) -> TlsFailure {
         use straumr_diagnostics::TlsMismatch as Mismatch;
         match self {
-            Self::AlertReceived(alert) => TlsFailure::PeerAlert(alert.as_u8()),
-            Self::OfferRefused(refusal) => TlsFailure::OfferRefused(refusal.alert().as_u8()),
+            Self::AlertReceived(alert) => {
+                TlsFailure::PeerAlert(straumr_diagnostics::TlsAlertCode(alert.as_u8()))
+            }
+            Self::OfferRefused(refusal) => TlsFailure::OfferRefused {
+                alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
+                retry: refusal.after_retry().map(|retry| match retry {
+                    RetryRequest::Cookie => straumr_diagnostics::TlsRetry::Cookie,
+                    RetryRequest::Group(group) => straumr_diagnostics::TlsRetry::Group(
+                        straumr_diagnostics::TlsGroupCode(group.codepoint()),
+                    ),
+                }),
+            },
             Self::Certificate(refusal) => TlsFailure::Certificate {
                 judgement: refusal.judgement(),
+                index: refusal.position(),
+                ocsp_index: refusal.ocsp_position(),
                 cause: refusal.reason().diagnostic(),
             },
             Self::CertificateRequired => TlsFailure::CertificateRequired,
@@ -803,7 +780,7 @@ impl Error {
             Self::InappropriateFallback => TlsFailure::InappropriateFallback,
             Self::NotTls => TlsFailure::NotTls,
             Self::Protocol(fault) => TlsFailure::Protocol {
-                alert: fault.alert().as_u8(),
+                alert: straumr_diagnostics::TlsAlertCode(fault.alert().as_u8()),
             },
             Self::BadRecordMac => TlsFailure::RecordAuthentication,
             Self::PeerSignatureInvalid(_) => TlsFailure::PeerSignature,

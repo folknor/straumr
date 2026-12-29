@@ -45,9 +45,7 @@ impl CertificateError {
     /// that chooses `internal_error` itself says that it could not check, see
     /// [`VerifierError`].
     pub fn with_alert(mut self, alert: AlertDescription) -> Self {
-        // One spelling for each code, or `Unknown(48)` would not be the
-        // `UnknownCa` that it is.
-        Arc::make_mut(&mut self.detail).alert = AlertDescription::from_u8(alert.as_u8());
+        Arc::make_mut(&mut self.detail).alert = alert;
         self
     }
 
@@ -197,7 +195,14 @@ impl core::fmt::Debug for CertificateError {
 
 impl core::fmt::Display for CertificateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the peer was not authenticated: {}", self.detail.reason)
+        f.write_str("the peer was not authenticated")?;
+        if let Some(index) = self.position() {
+            write!(f, " (attempted path, peer certificate index {index})")?;
+        }
+        if let Some(index) = self.ocsp_position() {
+            write!(f, " (OCSP entry index {index})")?;
+        }
+        write!(f, ": {}", self.detail.reason)
     }
 }
 
@@ -389,12 +394,12 @@ mod tests {
         use AlertDescription as A;
         for (chosen, sent, unavailable) in [
             (A::InternalError, A::InternalError, true),
-            (A::Unknown(80), A::InternalError, true),
+            (A::from_u8(80), A::InternalError, true),
             (A::CloseNotify, A::InternalError, false),
-            (A::Unknown(0), A::InternalError, false),
+            (A::from_u8(0), A::InternalError, false),
             (A::UserCanceled, A::InternalError, false),
-            (A::Unknown(90), A::InternalError, false),
-            (A::Unknown(48), A::UnknownCa, false),
+            (A::from_u8(90), A::InternalError, false),
+            (A::from_u8(48), A::UnknownCa, false),
             (A::AccessDenied, A::AccessDenied, false),
         ] {
             let VerifierError::Refused(refusal) = VerifierError::from(chosen) else {
@@ -404,7 +409,7 @@ mod tests {
             assert_eq!(refusal.chose_internal_error(), unavailable, "{chosen:?}");
         }
         assert_eq!(
-            VerifierError::from(A::Unknown(48)),
+            VerifierError::from(A::from_u8(48)),
             VerifierError::from(A::UnknownCa)
         );
     }
@@ -461,6 +466,26 @@ mod tests {
     }
 
     /// Each step of the chain says one thing, once.
+    #[test]
+    fn attempted_path_positions_remain_distinct() {
+        for (index, entry) in [(0, 0), (1, 3)] {
+            let error = Error::Certificate(
+                CertificateError::new(CertificateReason::Expired)
+                    .at(index)
+                    .with_ocsp_position(entry),
+            );
+            let text = format!("{error}");
+            assert!(text.contains(&format!("certificate index {index}")));
+            assert!(text.contains(&format!("OCSP entry index {entry}")));
+            assert!(
+                matches!(error.diagnostic(), straumr_diagnostics::TlsFailure::Certificate { index: Some(i), ocsp_index: Some(j), .. } if (i,j) == (index,entry))
+            );
+        }
+        assert!(
+            !format!("{}", CertificateError::new(CertificateReason::Expired)).contains("index")
+        );
+    }
+
     #[test]
     fn a_chain_of_causes_repeats_nothing() {
         let chain = |error: &Error| {

@@ -28,7 +28,7 @@ fn refused_once<'a>(events: &'a [Event], role: TlsRole, error: &Error) -> &'a [E
         judgement: number,
         role,
         cause: refusal.reason().diagnostic(),
-        alert: refusal.alert().as_u8(),
+        alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
         index: refusal.position(),
         ocsp_index: refusal.ocsp_position(),
     };

@@ -57,9 +57,10 @@ pub use http::{
     HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement,
 };
 pub use proxy::{
-    ForwardDispatch, ForwardLogin, ProxyBypassList, ProxyHelperExit, ProxyHelperQuery,
-    ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRoute, ProxyRouteFailure,
-    ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, RoutePosition,
+    ForwardDispatch, ForwardLogin, HttpStatusCode, ProxyBypassList, ProxyHelperExit,
+    ProxyHelperQuery, ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRoute,
+    ProxyRouteFailure, ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin,
+    RoutePosition,
 };
 pub use server::{
     HandlerWaitFailure, ServerCause, ServerConnection, ServerIdentityStage, ServerPhase,
@@ -72,8 +73,8 @@ pub use subject::EventSubject;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
 pub use tls::{
-    CertificateFault, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit, TlsHandshake,
-    TlsMismatch,
+    CertificateFault, TlsAlertCode, TlsCause, TlsFailure, TlsFailureClass, TlsFailureLimit,
+    TlsGroupCode, TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode,
 };
 pub use tls_events::{
     CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsSystemVerdict,

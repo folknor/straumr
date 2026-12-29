@@ -45,7 +45,7 @@ impl Judgement {
                 judgement,
                 role,
                 cause: refusal.reason().diagnostic(),
-                alert: refusal.alert().as_u8(),
+                alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
                 index: refusal.position(),
                 ocsp_index: refusal.ocsp_position(),
             });
@@ -137,7 +137,10 @@ mod tests {
         else {
             panic!("{events:?}");
         };
-        assert_eq!((role, cause, alert), (TlsRole::Server, Cause::Revoked, 44));
+        assert_eq!(
+            (role, cause, alert.0),
+            (TlsRole::Server, Cause::Revoked, 44)
+        );
         assert_eq!((index, ocsp_index), (Some(1), Some(2)));
     }
 

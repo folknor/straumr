@@ -236,13 +236,18 @@ impl core::fmt::Display for CertificateReason {
             Self::UnsupportedCritical(_) => "a critical extension is not supported",
             Self::RejectedIssuerCandidate(_) => "an issuer certificate the peer sent is unusable",
             Self::NotCa => "the issuer is not a CA",
-            Self::MissingKeyUsage(_) => "the key usage does not allow what the key is used for",
-            Self::ForbiddenKeyUsage(_) => "the certificate asserts a forbidden key usage",
+            Self::MissingKeyUsage(rule) => return write!(f, "missing key usage ({rule:?})"),
+            Self::ForbiddenKeyUsage(rule) => return write!(f, "forbidden key usage ({rule:?})"),
             Self::Purpose => "the certificate is not meant for this use",
             Self::CaExtensionOnLeaf => "the peer's own certificate has an extension for CAs",
             Self::ExactAnchorRequired => "the certificate is not trusted as itself",
             Self::PathLen => "the path is longer than an issuer allows",
-            Self::NameConstraint(_) => "a name is outside what the issuer may certify",
+            Self::NameConstraint(rule) => {
+                return write!(
+                    f,
+                    "a name is outside what the issuer may certify ({rule:?})"
+                );
+            }
             Self::Policy => "the path is valid for no certificate policy",
             Self::PathDepth => "the path has too many certificates",
             Self::Distrusted => "the certificate or its key is distrusted",
@@ -259,7 +264,7 @@ impl core::fmt::Display for CertificateReason {
             Self::Revoked => "the certificate is revoked",
             Self::UnknownIssuer => "the issuer is unknown",
             Self::SelfSigned => "the certificate is self-signed and not trusted",
-            Self::Limit(_) => "the verification took too much work",
+            Self::Limit(rule) => return write!(f, "verification work limit reached ({rule:?})"),
             Self::NameMismatch => "the certificate is not valid for the requested name",
             Self::Missing => "the peer sent no certificate",
             Self::StapledCrl(_) => "the stapled CRL cannot be read",
@@ -566,7 +571,7 @@ impl core::fmt::Display for StoreError {
             Self::UnsupportedCritical(_) => {
                 "the trust anchor has an unsupported critical extension"
             }
-            Self::ForbiddenKeyUsage(_) => "the trust anchor asserts a forbidden key usage",
+            Self::ForbiddenKeyUsage(rule) => return write!(f, "forbidden key usage ({rule:?})"),
             Self::Crl(_) => "the CRL cannot be used",
         })
     }

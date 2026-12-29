@@ -1,4 +1,6 @@
 use crate::TlsCause;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpStatusCode(pub u16);
 
 /// Zero-based position in resolver order, including direct routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,12 +269,10 @@ pub enum ProxyRouteFailure {
     Timeout,
     ProxyTls(TlsCause),
     Authentication,
-    HttpRefusal(u16),
+    HttpRefusal(HttpStatusCode),
     /// The reply code of a SOCKS proxy, whose meaning depends on the version.
-    SocksRefusal {
-        version: u8,
-        code: u8,
-    },
+    Socks4Refusal(u8),
+    Socks5Refusal(u8),
     Closed,
     Protocol,
     /// A target, a setting or a credential that cannot be used.

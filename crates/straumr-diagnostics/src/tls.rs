@@ -1,5 +1,23 @@
 //! How TLS with a peer failed, in the words that the events of every crate share.
 use crate::{CertificateRejection, Level};
+/// Wire value, including unknown codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsVersionCode(pub u16);
+/// Wire value, including unknown codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsSuiteCode(pub u16);
+/// Wire value, including unknown codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsGroupCode(pub u16);
+/// Wire value, including unknown codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsAlertCode(pub u8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsRetry {
+    Cookie,
+    Group(TlsGroupCode),
+}
 
 /// How TLS failed, on whichever side and in whichever version, in the handshake or later.
 ///
@@ -12,15 +30,21 @@ use crate::{CertificateRejection, Level};
 pub enum TlsFailure {
     /// The peer ended the connection with this alert. Before the peer's hello is confirmed it
     /// can be from anybody on the path.
-    PeerAlert(u8),
+    PeerAlert(TlsAlertCode),
     /// The server answered the first hello with this alert, and not with a hello of its own. As a
     /// rule something in the offer did not suit it.
-    OfferRefused(u8),
+    OfferRefused {
+        alert: TlsAlertCode,
+        retry: Option<TlsRetry>,
+    },
     /// This side refused the certificate of the peer.
     Certificate {
         /// The number in [`Event::TlsPeerRefused`](crate::Event::TlsPeerRefused) and in the
         /// details of that judgement. `None` if nobody listened as it began.
         judgement: Option<u64>,
+        /// Zero-based peer certificate and response entry on the attempted path.
+        index: Option<usize>,
+        ocsp_index: Option<usize>,
         cause: CertificateRejection,
     },
     /// The client has to have a certificate, and sent none.
@@ -33,7 +57,7 @@ pub enum TlsFailure {
     /// The first byte was none of TLS, as from a peer that speaks plain HTTP.
     NotTls,
     /// The peer broke a rule of TLS. The alert that goes with that rule.
-    Protocol { alert: u8 },
+    Protocol { alert: TlsAlertCode },
     /// A record of the peer does not open.
     RecordAuthentication,
     /// The peer's signature on the handshake is none by the key of its certificate.
@@ -83,7 +107,7 @@ impl TlsFailure {
             | Self::Configuration
             | Self::Misuse => Level::Warn,
             Self::PeerAlert(_)
-            | Self::OfferRefused(_)
+            | Self::OfferRefused { .. }
             | Self::Certificate { .. }
             | Self::CertificateRequired
             | Self::NothingInCommon(_)
@@ -105,7 +129,7 @@ impl TlsFailure {
             Self::Truncated => TlsFailureClass::Truncated,
             Self::Limit(limit) => limit.class(),
             Self::PeerAlert(_)
-            | Self::OfferRefused(_)
+            | Self::OfferRefused { .. }
             | Self::Certificate { .. }
             | Self::CertificateRequired
             | Self::NothingInCommon(_)
@@ -162,10 +186,10 @@ pub enum TlsFailureClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsHandshake {
     /// 0x0303 is TLS 1.2, and 0x0304 is TLS 1.3.
-    pub version: u16,
-    pub cipher_suite: u16,
+    pub version: TlsVersionCode,
+    pub cipher_suite: TlsSuiteCode,
     /// Of the key exchange.
-    pub group: u16,
+    pub group: TlsGroupCode,
     /// There was a HelloRetryRequest of TLS 1.3, which costs a round trip. Another connection is
     /// not meant.
     pub retried: bool,

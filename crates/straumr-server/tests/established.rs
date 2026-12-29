@@ -222,7 +222,7 @@ fn a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
         ]
         .map(|(policy, version, retried)| {
             let settled = ask(running.secure, &trusting(policy, &identity)).unwrap();
-            assert_eq!((settled.version, settled.retried), (version, retried));
+            assert_eq!((settled.version.0, settled.retried), (version, retried));
             settled
         });
         // This client does not go on.

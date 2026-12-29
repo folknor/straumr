@@ -109,10 +109,12 @@ pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyR
         | Error::AuthenticationRejected { .. }
         | Error::LoginDenied(_)
         | Error::LoginProvider(_) => Cause::Authentication,
-        Error::Refused { status } => Cause::HttpRefusal(status.as_u16()),
-        Error::Socks(reply) => Cause::SocksRefusal {
-            version: reply.version(),
-            code: reply.code(),
+        Error::Refused { status } => {
+            Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(status.as_u16()))
+        }
+        Error::Socks(reply) => match reply {
+            crate::SocksReply::V4(_) => Cause::Socks4Refusal(reply.code()),
+            crate::SocksReply::V5(_) => Cause::Socks5Refusal(reply.code()),
         },
         Error::Closed => Cause::Closed,
         Error::Protocol(_) => Cause::Protocol,

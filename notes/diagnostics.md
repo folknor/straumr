@@ -115,12 +115,6 @@ and rejected self-connections inside one address attempt are not counted.
 
 diagnostics/src/tls.rs CertificateFault is an optional static string and another static string. tls/src/tls/pki/rule.rs painstakingly deconstructs typed Fault::Time, Name, Extensions, Constraint and others into this pair. A consumer has to recognise strings such as `Time.Day`, and can receive a field from the wrong family. The name macro also makes a Rust rename an observable change. Move the small field and rule enums into a dependency leaf shared by X.509 and the event model. Use variants such as Time(TimeField, TimeRule), Der(DerRule), Unspecified and explicit other cases for open upstream families. Generate stable display names from the declarations. Keep the rich source error in TLS. No allocation or foreign text is needed to make this branchable.
 
-## DIAG-022 - Codes of the protocols are plain integers
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-tls/src/tls/connection/mod.rs diagnostic takes a typed version, suite and group and places three u16s side by side in TlsHandshake. Use distinct wire code types with explicit numeric access, also for the u8 alert used in TlsFailure and TlsPeerRefused. Leave support and negotiation in TLS. Similarly split ProxyRouteFailure::SocksRefusal by protocol version and use an HTTP status type for HttpRefusal. Numeric unknown codes must survive.
-
 ## DIAG-026 - The model of events, their levels and their delivery are one module
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
@@ -147,16 +141,6 @@ Keep the opened/retired pairing, distinguish startup refusal, cancellation and c
 
 `known.rs` is a hand-maintained list of types safe to show. The crypto error implementations I inspected are represented. Keep explicit review of what can be printed. Tie each admitted type to a generated registration test for the erased error path. `RngError::System` holds a private `SystemFailure` with a foreign source, while `Os` carries an actionable code. Avoid promising finer machine distinctions for the former unless the provider actually exposes them.
 
-## DIAG-038 - The refusal of a certificate does not say where in the chain, or by which rule
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`refusal.rs::CertificateError` keeps certificate position, OCSP entry, alert and judgement. Debug shows them. Display prints only the reason after a generic prefix, and `Error::diagnostic` passes the judgement and cause without the two positions. A caller printing a cause chain cannot distinguish which entry the verifier reported. Add available numeric positions to the owning display and structured event, describing them as the attempted path evidence documented by `position()`. Test absent, equal and differing positions and keep the foreign-cause and no-repetition tests. No names or certificate bytes are needed.
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Plain error reports lose useful non-sensitive fields.** In `error.rs`, all seven `PathLimit` values display as too much work. Name constraints omit the form, key usage omits the bit, and `StoreError::ForbiddenKeyUsage` also drops the bit in text. None of these fields is recovered by walking the source chain. `src/tls/refusal.rs::CertificateError` prints the reason without the certificate or OCSP positions. They survive in accessors and Debug. Render the safe discriminants and available ordinals once in the owning formatters and test the full error chain with distinct certificate and response positions. Keep names, DER and arbitrary extension contents out.
-
 ## DIAG-039 - An error of a TLS limit has no number
 
 *Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -164,12 +148,6 @@ Keep the opened/retired pairing, distinguish startup refusal, cancellation and c
 `Bound::accept` returns only the tag. `TlsLimit::Display` reconstructs most fixed maxima, but `CertificateMessage` cannot recover the configured bound, `WriteKeyRecords` cannot recover the selected bound, and both early-data variants omit even the fixed budget. `error/tests.rs::a_limit_says_which_it_is` explicitly expects no number for these. `straumr-diagnostics/src/tls.rs` points readers back to TLS for the sizes.
 
 Keep the stable tag for aggregation and carry the actual maximum with the error from the bound or budget owner. Include the measured amount where available without overflowing a counter. Test two configured certificate limits, both early-data cases and different record limits. Keep independent numeric expectations for published defaults where intentional.
-
-## DIAG-040 - A refused offer prints much and leaves out the first shares
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`error.rs::OfferRefused::fmt` always prints every version, group, suite and handshake scheme. Two offers differing only in first shares render identically for the same initial alert. The structured offer retains shares and certificate schemes. `Error::diagnostic` reduces the refusal to the alert code, losing even whether a retry occurred. Keep a short default summary with retry information and expose detailed formatting of the full offer including first shares. Test two offers with identical supported groups and different shares, plus cookie and group retries. A length test can bound default output. Readability itself needs review.
 
 ## DIAG-041 - Errors in lists of X.509 have no position
 

@@ -112,9 +112,9 @@ fn a_connection_tells_once_what_its_tls_has_settled() {
         else {
             panic!("{established:?}")
         };
-        assert_eq!((handshake.version, handshake.retried), (version, retried));
+        assert_eq!((handshake.version.0, handshake.retried), (version, retried));
         if retried {
-            assert_eq!(handshake.group, NamedGroup::X25519.codepoint());
+            assert_eq!(handshake.group.0, NamedGroup::X25519.codepoint());
         }
         assert_eq!(
             event.subject(),

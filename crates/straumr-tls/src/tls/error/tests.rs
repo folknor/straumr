@@ -59,12 +59,14 @@ fn the_diagnostics_tell_whose_failure_it_was() {
     for (error, expected, level) in [
         (
             Error::AlertReceived(A::UnknownCa),
-            F::PeerAlert(48),
+            F::PeerAlert(straumr_diagnostics::TlsAlertCode(48)),
             Level::Debug,
         ),
         (
             Error::Certificate(Reason::Expired.into()),
             F::Certificate {
+                index: None,
+                ocsp_index: None,
                 judgement: None,
                 cause: CertificateRejection::Expired,
             },
@@ -361,9 +363,46 @@ fn descriptions_preserve_wire_codes() {
     }
     assert_eq!(format!("{}", A::UnknownCa), "unknown_ca (48)");
     assert!(format!("{}", Error::AlertReceived(A::UnknownCa)).ends_with("unknown_ca (48)"));
-    assert_eq!(format!("{}", A::Unknown(115)), "unknown (115)");
+    assert_eq!(format!("{}", A::from_u8(115)), "unknown (115)");
     for code in 0..=u16::MAX {
         assert_eq!(ProtocolVersion::from_u16(code).as_u16(), code);
     }
     assert_eq!(format!("{}", ProtocolVersion::TLSv1_3), "TLS 1.3 (0x0304)");
+}
+
+#[test]
+fn refused_offers_keep_retry_and_first_share_details() {
+    use super::{OfferRefused, RetryRequest};
+    use crate::tls::{NamedGroup, Offer};
+    use straumr_diagnostics::{TlsFailure, TlsRetry};
+    let group = NamedGroup::X25519;
+    let refusal = |shares, retry| {
+        Error::OfferRefused(OfferRefused::new(
+            A::HandshakeFailure,
+            alloc::sync::Arc::new(Offer {
+                versions: vec![],
+                groups: vec![group],
+                first_shares: shares,
+                cipher_suites: vec![],
+                signature_schemes: vec![],
+                certificate_schemes: None,
+            }),
+            retry,
+        ))
+    };
+    let first = refusal(vec![group], None);
+    assert!(first.to_string().len() < 150);
+    assert_ne!(format!("{first:#}"), format!("{:#}", refusal(vec![], None)));
+    let cookie = refusal(vec![], Some(RetryRequest::Cookie));
+    let requested = refusal(vec![], Some(RetryRequest::Group(group)));
+    assert!(matches!(
+        cookie.diagnostic(),
+        TlsFailure::OfferRefused {
+            retry: Some(TlsRetry::Cookie),
+            ..
+        }
+    ));
+    assert!(
+        matches!(requested.diagnostic(), TlsFailure::OfferRefused {retry: Some(TlsRetry::Group(code)),..} if code.0 == group.codepoint())
+    );
 }
