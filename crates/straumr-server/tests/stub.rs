@@ -574,3 +574,70 @@ fn stub_listener_is_loopback_only_and_urls_follow_the_bound_family() {
         std::io::ErrorKind::InvalidInput
     );
 }
+
+#[test]
+fn stub_verification_bounds_the_report_and_omits_extension_tokens() {
+    let rules = (0..1024)
+        .map(|_| Rule::new(1, |_| false, |_| unreachable!()))
+        .collect();
+    let stub = Stub::start_with_retention(rules, Default::default(), 0).unwrap();
+    let mut client = connect(stub.addr);
+    let method = "PRIVATE".repeat(128);
+    write!(client, "{method} / HTTP/1.1\r\nHost: stub\r\n\r\n").unwrap();
+    drop(support::until_over(&mut client));
+    let report = stub.verification();
+    assert_eq!(report.outstanding_rules, 1024);
+    assert_eq!(report.sample, (1..=8).map(|i| (i, 1)).collect::<Vec<_>>());
+    let first = report.first_unmatched.unwrap();
+    assert_eq!(first.method, "extension");
+    assert!(!first.retained);
+    assert_eq!(stub.remaining(), vec![1; 1024]);
+    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stub))).unwrap_err();
+    let text = error.downcast_ref::<String>().unwrap();
+    assert!(!text.contains("PRIVATE"));
+    assert!(text.len() < 512);
+}
+
+#[test]
+fn stub_captures_before_matching_and_reserves_afterwards() {
+    use std::sync::{Mutex, mpsc};
+    use straumr_server::stub::Selection;
+    let (entered, first) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let stub = Stub::start(vec![
+        Rule::new(
+            1,
+            move |call| {
+                if call.sequence == 1 {
+                    entered.send(()).unwrap();
+                    gate.lock().unwrap().recv_timeout(patience()).unwrap();
+                }
+                true
+            },
+            |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
+        ),
+        Rule::new(
+            1,
+            |_| true,
+            |_| Response::new(straumr_server::FinalStatus::NOT_FOUND),
+        ),
+    ])
+    .unwrap();
+    let request = || {
+        let mut client = connect(stub.addr);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+            .unwrap();
+        client
+    };
+    let mut earlier = request();
+    first.recv_timeout(patience()).unwrap();
+    let snapshot = stub.calls();
+    assert_eq!(snapshot[0].selection(), None);
+    drop(support::until_over(&mut request()));
+    release.send(()).unwrap();
+    drop(support::until_over(&mut earlier));
+    assert_eq!(snapshot[0].selection(), Some(Selection::Rule(2)));
+    assert_eq!(stub.calls()[1].selection(), Some(Selection::Rule(1)));
+}

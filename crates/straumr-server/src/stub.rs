@@ -44,7 +44,28 @@ use straumr_base::panics::discard;
 pub struct Call {
     pub head: OwnedRequestHead,
     pub body: Vec<u8>,
+    /// One-based capture order, before matching.
+    pub sequence: u64,
+    selection: Arc<std::sync::OnceLock<Selection>>,
 }
+/// Result of matching a captured call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// One-based rule number, reserved before running its reply.
+    Rule(usize),
+    Unmatched,
+}
+impl Call {
+    /// None while matching or if the matcher panicked.
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection.get().copied()
+    }
+}
+/// Matchers may run concurrently even for a single remaining use. A
+/// successful matcher reserves that use only if it is still available.
+/// Reservation order can differ from capture order. Only the winner
+/// runs the reply. Keep side effects in the reply.
+
 pub struct Rule {
     pub matches: Box<dyn Fn(&Call) -> bool + Send + Sync>,
     pub reply: Box<dyn Fn(&Call) -> Reply + Send + Sync>,
@@ -262,10 +283,63 @@ struct Counts {
     incomplete: usize,
     incomplete_cause: Option<io::ErrorKind>,
     unmatched: usize,
-    first_unmatched_method: Option<crate::Method>,
+    first_unmatched: Option<Unmatched>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Unmatched {
+    pub sequence: u64,
+    pub retained: bool,
+    /// Standard method name or "extension". Never contains arbitrary request bytes.
+    pub method: &'static str,
+}
+
+fn method_name(method: &crate::Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "HEAD" => "HEAD",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        "QUERY" => "QUERY",
+        _ => "extension",
+    }
+}
+
+/// Bounded verification summary. See [Stub::remaining] for every rule.
+#[derive(Debug)]
+pub struct Verification {
+    pub incomplete: usize,
+    pub incomplete_cause: Option<io::ErrorKind>,
+    pub unmatched: usize,
+    pub first_unmatched: Option<Unmatched>,
+    pub outstanding_rules: usize,
+    /// The first eight outstanding rules as (one-based index, count).
+    pub sample: Vec<(usize, usize)>,
 }
 
 impl Counts {
+    fn snapshot(&self) -> Verification {
+        let pending = self
+            .remaining
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, left)| left != 0);
+        Verification {
+            incomplete: self.incomplete,
+            incomplete_cause: self.incomplete_cause,
+            unmatched: self.unmatched,
+            first_unmatched: self.first_unmatched,
+            outstanding_rules: pending.clone().count(),
+            sample: pending.take(8).map(|(i, left)| (i + 1, left)).collect(),
+        }
+    }
+
     fn verified(&self) -> bool {
         self.incomplete == 0 && self.unmatched == 0 && self.remaining.iter().all(|n| *n == 0)
     }
@@ -275,7 +349,12 @@ pub use crate::tuning::DEFAULT_RETAINED_CALLS;
 
 struct CallLog {
     limit: usize,
-    calls: CallsLock<Vec<Arc<Call>>>,
+    calls: CallsLock<Captured>,
+}
+#[derive(Default)]
+struct Captured {
+    total: u64,
+    retained: Vec<Arc<Call>>,
 }
 
 pub struct Stub {
@@ -300,7 +379,7 @@ impl Stub {
         Self::start_with_retention(rules, config, DEFAULT_RETAINED_CALLS)
     }
 
-    /// Retain up to `limit` complete calls in the order they finish for inspection.
+    /// Retain up to `limit` complete calls in capture order before matching.
     /// Rule matching and verification continue after the retention limit.
     pub fn start_with_retention(
         rules: Vec<Rule>,
@@ -345,7 +424,7 @@ impl Stub {
         let drain = config.admission.drain_timeout;
         let calls = Arc::new(CallLog {
             limit,
-            calls: CallsLock::new(Vec::new()),
+            calls: CallsLock::new(Captured::default()),
         });
         let log = std::sync::Arc::<_>::clone(&calls);
         let counts = Arc::new(CountsLock::new(Counts {
@@ -353,7 +432,7 @@ impl Stub {
             incomplete: 0,
             incomplete_cause: None,
             unmatched: 0,
-            first_unmatched_method: None,
+            first_unmatched: None,
         }));
         let tracker = std::sync::Arc::<_>::clone(&counts);
         let worker = straumr_diagnostics::NamedThread::new("stub").spawn(move || {
@@ -396,7 +475,14 @@ impl Stub {
     /// Snapshot the first complete requests, up to the configured retention limit.
     /// Holding the snapshot leaves the stub free to record further calls.
     pub fn calls(&self) -> Vec<Arc<Call>> {
-        self.calls.calls.lock().clone()
+        self.calls.calls.lock().retained.clone()
+    }
+    pub fn verification(&self) -> Verification {
+        self.counts.lock().snapshot()
+    }
+    /// Remaining uses in declaration order, including exhausted rules.
+    pub fn remaining(&self) -> Vec<usize> {
+        self.counts.lock().remaining.clone()
     }
     pub fn verified(&self) -> bool {
         self.counts.lock().verified()
@@ -440,26 +526,13 @@ impl Drop for Stub {
                 Ok(Err(error)) => panic!("HTTP stub listener failed: {error}"),
                 Err(()) => panic!("HTTP stub listener panicked"),
             }
-            let counts = self.counts.lock();
-            let failed = (!counts.verified()).then(|| format!(
-                "HTTP stub has {} incomplete calls (first cause {:?}), {} unmatched calls (first method {:?}, targets omitted for privacy, inspect Stub::calls() before drop), and remaining calls (one-based rule, count) {:?}",
-                counts.incomplete,
-                counts.incomplete_cause,
-                counts.unmatched,
-                counts.first_unmatched_method,
-                counts
-                    .remaining
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .filter(|&(_, left)| left != 0)
-                    .map(|(index, left)| (index + 1, left))
-                    .collect::<Vec<_>>(),
-            ));
-            drop(counts);
-            // A panic runs a hook of the application's.
-            if let Some(failed) = failed {
-                panic!("{failed}");
+            let failed = {
+                let counts = self.counts.lock();
+                (!counts.verified()).then(|| counts.snapshot())
+            };
+            // Formatting and the panic hook both run after unlocking.
+            if let Some(summary) = failed {
+                panic!("HTTP stub verification failed {summary:?}");
             }
         }
     }
@@ -512,13 +585,21 @@ impl<'a> Incomplete<'a> {
                 return Reply::new(Response::new(error.status()));
             }
         };
-        let call = Arc::new(Call { head, body });
-        {
+        let (call, retained) = {
             let mut calls = log.calls.lock();
-            if calls.len() < log.limit {
-                calls.push(Arc::clone(&call));
+            calls.total += 1;
+            let call = Arc::new(Call {
+                head,
+                body,
+                sequence: calls.total,
+                selection: Arc::default(),
+            });
+            let retained = calls.retained.len() < log.limit;
+            if retained {
+                calls.retained.push(Arc::clone(&call));
             }
-        }
+            (call, retained)
+        };
         let chosen = rules.iter().enumerate().find(|(i, rule)| {
             if counts.lock().remaining[*i] == 0 || !(rule.matches)(&call) {
                 return false;
@@ -531,6 +612,8 @@ impl<'a> Incomplete<'a> {
             *left -= 1;
             true
         });
+        call.selection
+            .get_or_init(|| chosen.map_or(Selection::Unmatched, |(i, _)| Selection::Rule(i + 1)));
         let reply = chosen.map_or_else(
             || Reply::new(Response::new(crate::FinalStatus::NOT_FOUND)),
             |(_, rule)| (rule.reply)(&call),
@@ -541,9 +624,11 @@ impl<'a> Incomplete<'a> {
             self.active = false;
             if chosen.is_none() {
                 counts.unmatched += 1;
-                counts
-                    .first_unmatched_method
-                    .get_or_insert(call.head.view().method());
+                counts.first_unmatched.get_or_insert_with(|| Unmatched {
+                    sequence: call.sequence,
+                    retained,
+                    method: method_name(&call.head.view().method()),
+                });
             }
         }
         if chosen.is_none() {

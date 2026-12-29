@@ -820,23 +820,11 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 
 **The one late warning bypasses diagnostics.** The same drop path uses `eprintln!` from a shipped feature. It lacks the stub or server number, and a stderr failure can itself panic during teardown. The event-owner rule exempts `stub.rs`, although it already uses structured stub events elsewhere. Add a typed waiting event with server number, phase and active count. If tests need an unconditional message without an observer, use a single fallible fixture reporter and ignore only its write failure. Enforce the exception narrowly with the print lint or a text rule and test a failing sink during unwind.
 
-## SRV-111 - The text of a failed verification has no bound
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Verification diagnostics are unbounded in rule count and echo a request token.** The destructor builds a vector of every outstanding rule and formats it while holding the counts lock. It prints the first unmatched `http::Method`, which can be an arbitrary extension token, even though it omits targets. The suggestion to inspect `calls()` cannot recover a call beyond retention, including retention zero. Snapshot a bounded summary, release the lock before formatting, show a total and a few rule indices, classify unknown methods as extensions and say whether the offending call was retained. Test a long extension, a large rule set and zero retention. Keep full details available by deliberate inspection.
-
 ## SRV-112 - A stub verifies although its answer failed
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
 
 **Fixture success and response failure reach different channels.** `Incomplete::complete` settles the count when the reply callback returns. `Reply::reply` can subsequently substitute a 500 for an invalid response or fail while framing a stream. Both its failure callback and the outer driver in `Stub::start_on` reduce `Failed` to `ServerStubFailed { connection, kind }`. This loses phase and cause, and even application failures are Debug here while ordinary `ServerFailed` application failures are Warn. A fixture can verify while its response was invalid. The existing invalid-head test deliberately exercises substitution. Retain independent match and delivery outcomes, distinguish scripted transport faults, and route unexpected failures through one phase-aware conversion. Check the event and verification result together for invalid head, bad length, cutoff and client departure.
-
-## SRV-113 - Two calls can run one matcher, and the log has another order
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Concurrent matching and inspection have different orderings.** `Incomplete::complete` appends to the capped call log before invoking matchers. The remaining count is checked before a matcher and checked again before reservation. Two calls can both run the same single-use matcher, and the later logged call can claim the rule first. The second check protects the count. It does not make matcher side effects run once or make log order equal reservation order. Document that distinction, assign a sequence at capture and store the eventual rule alongside it if callers need correlation. Use barrier-controlled matchers to pin the contract. Keep application callbacks outside the locks.
 
 ## SRV-115 - A disconnect of the stub is a made-up 200
 
