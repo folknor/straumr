@@ -95,7 +95,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     after.all_by(&before, "connect", following + 1)?;
     if unanswered {
         is_silent(silent)?;
-    } else if after.since(&before, "mute") != asked {
+    } else if after.since(&before, "mute")? != asked {
         return Err("the mute proxy was not sent a CONNECT for every dial".to_owned());
     }
     drop(client);

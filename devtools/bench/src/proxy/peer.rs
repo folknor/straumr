@@ -140,21 +140,48 @@ pub struct Peer {
     pub ports: Ports,
 }
 
+const SCALARS: &[&str] = &[
+    "accepted",
+    "direct",
+    "connect",
+    "forward",
+    "socks4",
+    "socks5",
+    "warm_direct",
+    "warm_connect",
+    "warm_forward",
+    "warm_socks4",
+    "warm_socks5",
+    "mute",
+    "bad",
+    "paths",
+    "dns_a",
+    "dns_aaaa",
+    "dns_other",
+    "dns_names",
+    "dns_most",
+];
+
 /// One answer to a question for the counts.
 pub struct Reading(BTreeMap<String, u64>);
 
 impl Reading {
     pub fn get(&self, name: &str) -> u64 {
-        self.0.get(name).copied().unwrap_or_default()
+        *self.0.get(name).expect("validated peer scalar")
     }
     /// How much `name` has grown since `earlier`.
-    pub fn since(&self, earlier: &Self, name: &str) -> u64 {
-        self.get(name) - earlier.get(name)
+    pub fn since(&self, earlier: &Self, name: &str) -> Result<u64, Failure> {
+        if name == "dns_most" {
+            return Err("dns_most is a resettable maximum".to_owned());
+        }
+        self.get(name)
+            .checked_sub(earlier.get(name))
+            .ok_or_else(|| format!("peer counter {name} decreased"))
     }
     /// Fails unless `requests` were served since `earlier`, all by `route`.
     pub fn all_by(&self, earlier: &Self, route: &str, requests: u64) -> Outcome {
         for other in ROUTES {
-            let served = self.since(earlier, other);
+            let served = self.since(earlier, other)?;
             let expected = if other == route { requests } else { 0 };
             if served != expected {
                 return Err(format!("{served} requests came by {other}, not {expected}"));
@@ -194,7 +221,7 @@ impl Peer {
                 pair: 0,
             },
         };
-        let said = peer.line()?;
+        let said = peer.line(&PORTS)?;
         let port = |name| {
             let port = u16::try_from(said.get(name)).unwrap_or_default();
             (port != 0)
@@ -212,20 +239,15 @@ impl Peer {
         Ok(peer)
     }
 
-    fn line(&mut self) -> Result<Reading, Failure> {
+    fn line(&mut self, required: &[&str]) -> Result<Reading, Failure> {
         let mut line = String::new();
         self.stdout
             .read_line(&mut line)
             .map_err(io_text("reading from the peer"))?;
-        line.split_whitespace()
-            .map(|pair| {
-                let (name, value) = pair.split_once('=')?;
-                Some((name.to_owned(), value.parse().ok()?))
-            })
-            .collect::<Option<BTreeMap<_, _>>>()
-            .filter(|all| !all.is_empty())
-            .map(Reading)
-            .ok_or_else(|| format!("the peer said {line:?}"))
+        if !line.ends_with('\n') {
+            return Err("truncated proxy peer record".to_owned());
+        }
+        crate::common::counters(&line, required, &[]).map(Reading)
     }
 
     /// What it has counted so far.
@@ -243,7 +265,7 @@ impl Peer {
         stdin
             .write_all(what.as_bytes())
             .map_err(io_text("asking the peer"))?;
-        self.line()
+        self.line(SCALARS)
     }
 }
 
@@ -374,6 +396,9 @@ pub fn run(args: &mut Args) -> Outcome {
     say(&said.join(" "))?;
     for line in io::stdin().lines() {
         let line = line.map_err(io_text("stdin"))?;
+        if !matches!(line.as_str(), "counts" | "restart") {
+            return Err(format!("unknown proxy peer command {line:?}"));
+        }
         let shown = counts.show();
         if line == "restart" {
             let mut dns = lock(&counts.dns);
@@ -745,4 +770,16 @@ fn resolve(question: &[u8]) -> Option<(String, u16, Vec<u8>)> {
         answer.extend(Ipv4Addr::LOCALHOST.octets());
     }
     Some((name, kind, answer))
+}
+
+#[test]
+fn peer_record_requires_even_zero_counters() {
+    let line = Counts::default().show();
+    let parse = |text: &str| crate::common::counters(text, SCALARS, &[]).map(Reading);
+    let zero = parse(&line).unwrap();
+    assert!(parse(&line.replace(" bad=0", "")).is_err());
+    assert!(parse(&format!("{line} bad=1")).is_err());
+    let earlier = parse(&line.replace("bad=0", "bad=1")).unwrap();
+    assert!(zero.since(&earlier, "bad").is_err());
+    assert!(zero.since(&earlier, "dns_most").is_err());
 }

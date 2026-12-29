@@ -42,6 +42,10 @@ macro_rules! counts {
             pub data_sizes: Sizes,
         }
 
+        const REQUIRED: &[&str] = &[
+            $(stringify!($name),)* "cpu_ticks", "epoch", "used", "peak_open", "late_pending", "stream_window"
+        ];
+
         impl Counts {
             pub fn add(&mut self, other: &Self) {
                 $(self.$name += other.$name;)*
@@ -128,14 +132,7 @@ impl Snapshot {
         let words = line
             .strip_prefix("snapshot ")
             .ok_or_else(|| format!("the peer said {line:?}"))?;
-        let values = words
-            .split_whitespace()
-            .map(|word| {
-                let (name, value) = word.split_once('=')?;
-                Some((name.to_owned(), value.parse().ok()?))
-            })
-            .collect::<Option<_>>()
-            .ok_or_else(|| format!("the peer said {line:?}"))?;
+        let values = crate::common::counters(words, REQUIRED, &["update", "data"])?;
         Ok(Self {
             at: Instant::now(),
             values,
@@ -143,19 +140,43 @@ impl Snapshot {
     }
 
     pub fn get(&self, name: &str) -> u64 {
-        self.values.get(name).copied().unwrap_or(0)
+        self.values.get(name).copied().unwrap_or_else(|| {
+            assert!(name.starts_with("update_bits_") || name.starts_with("data_bits_"));
+            0
+        })
     }
 }
 
 /// What the peer counted between two snapshots.
 pub struct Span {
-    pub from: Snapshot,
+    from: Snapshot,
     pub to: Snapshot,
 }
 
 impl Span {
+    const ENDPOINTS: &[&str] = &[
+        "epoch",
+        "used",
+        "peak_open",
+        "late_pending",
+        "stream_window",
+    ];
+
+    pub fn new(from: Snapshot, to: Snapshot) -> Result<Self, Failure> {
+        if from.get("epoch").checked_add(1) != Some(to.get("epoch")) {
+            return Err("nonconsecutive peer snapshots".to_owned());
+        }
+        for (name, before) in &from.values {
+            if !Self::ENDPOINTS.contains(&name.as_str()) && to.get(name) < *before {
+                return Err(format!("peer counter {name} decreased"));
+            }
+        }
+        Ok(Self { from, to })
+    }
+
     pub fn get(&self, name: &str) -> u64 {
-        self.to.get(name).saturating_sub(self.from.get(name))
+        assert!(!Self::ENDPOINTS.contains(&name));
+        self.to.get(name) - self.from.get(name)
     }
 
     /// Puts `peer_NAME` for each of `names`.
@@ -165,12 +186,12 @@ impl Span {
         }
     }
 
-    /// How busy the peer was, all of its threads together. Linux has 100 ticks a
-    /// second, whatever the kernel's own rate.
-    pub fn put_cpu(&self, report: &mut Report) {
+    /// The peer shares the measuring process's kernel tick rate.
+    pub fn put_cpu(&self, report: &mut Report) -> crate::common::Outcome {
         let seconds = (self.to.at - self.from.at).as_secs_f64();
-        let busy = self.get("cpu_ticks") as f64 / 100.0;
+        let busy = self.get("cpu_ticks") as f64 / crate::common::tick_rate()?;
         report.put("peer_cores", format!("{:.2}", busy / seconds.max(1e-9)));
+        Ok(())
     }
 
     /// The upper end of the power of two that the median size is in, or 0
@@ -231,4 +252,25 @@ pub fn per(part: u64, whole: u64) -> String {
         return "0".to_owned();
     }
     format!("{:.3}", part as f64 / whole as f64)
+}
+
+#[test]
+fn peer_snapshots_require_scalars_and_consecutive_epochs() {
+    let line = format!("snapshot cpu_ticks=0 epoch=1{}", Counts::default());
+    let next = line.replace("epoch=1", "epoch=2");
+    let parse = Snapshot::parse;
+    assert!(parse("snapshot ").is_err());
+    assert!(parse(&line.replace(" sent=0", "")).is_err());
+    assert!(parse(&format!("{line} sent=1")).is_err());
+    assert!(parse(&format!("{line} update_bits_33=1")).is_err());
+    let span = |a: &str, b: &str| Span::new(parse(a).unwrap(), parse(b).unwrap());
+    assert!(span(&line, &line).is_err());
+    assert!(span(&line.replace("sent=0", "sent=1"), &next).is_err());
+    assert!(span(&format!("{line} data_bits_2=1"), &next).is_err());
+    assert_eq!(
+        span(&line.replace("used=0", "used=1"), &next)
+            .unwrap()
+            .median("data"),
+        0
+    );
 }

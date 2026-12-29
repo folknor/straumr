@@ -183,6 +183,7 @@ pub trait Machine: Send {
 }
 
 /// What a connection shows to the rest of the process.
+#[derive(Default)]
 struct Slot {
     counts: Mutex<Counts>,
     waker: Mutex<Option<Waker>>,
@@ -193,7 +194,8 @@ struct Slot {
 
 impl Slot {
     fn wake(&self) {
-        if let Some(waker) = lock(&self.waker).take() {
+        let pending = lock(&self.waker).take();
+        if let Some(waker) = pending {
             waker.wake();
         }
     }
@@ -213,7 +215,8 @@ struct Gathering {
     since: Option<Instant>,
 }
 
-/// What the connections share.
+/// What the connections share. Lock order is connections, slot counts, gathering.
+/// Release all three before output or invoking a waker.
 pub struct Shared {
     pub script: Script,
     pub heads: Heads,
@@ -250,9 +253,6 @@ impl Shared {
             *gathering = Gathering::default();
             self.round.store(round + 1, SeqCst);
             drop(gathering);
-            if self.script.ends == Ends::Never {
-                say(&format!("gathered {}", round + 1));
-            }
             self.gathered.store(true, SeqCst);
         }
         round + 1
@@ -262,7 +262,15 @@ impl Shared {
     /// [`Self::arrived`], whose caller holds the lock on its own counters.
     fn announce(&self) {
         if self.gathered.swap(false, SeqCst) {
-            for slot in lock(&self.connections).live.values() {
+            // The receiver watches the latest completed round. Serialize notices
+            // independently so concurrent publishers cannot move it backwards.
+            if self.script.ends == Ends::Never {
+                static OUTPUT_ORDER: Mutex<()> = Mutex::new(());
+                let _order = lock(&OUTPUT_ORDER);
+                say(&format!("gathered {}", self.round()));
+            }
+            let live: Vec<_> = lock(&self.connections).live.values().cloned().collect();
+            for slot in live {
                 slot.wake();
             }
         }
@@ -427,7 +435,11 @@ pub fn run(args: &mut Args) -> Outcome {
             shared.fence(fences)?;
         }
         let totals = shared.totals();
-        say(&format!("snapshot cpu_ticks={}{totals}", cpu_ticks()?));
+        say(&format!(
+            "snapshot epoch={} cpu_ticks={}{totals}",
+            fences / 2,
+            cpu_ticks()?
+        ));
     }
     // The connections go with the process.
     std::process::exit(0);
@@ -517,7 +529,9 @@ async fn drive(
         broken: false,
     };
     std::future::poll_fn(move |cx| {
-        *lock(&slot.waker) = Some(cx.waker().clone());
+        let next = cx.waker().clone();
+        let old = lock(&slot.waker).replace(next);
+        drop(old);
         for _ in 0..TURNS {
             match link.turn(cx, shared, slot) {
                 Ok(Turn::Again) => {}
@@ -621,4 +635,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
         }
         Ok(if progress { Turn::Again } else { Turn::Wait })
     }
+}
+
+#[test]
+fn peer_waker_can_register_again() {
+    struct Register(Arc<Slot>);
+    impl std::task::Wake for Register {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.waker.try_lock().unwrap().is_none());
+        }
+    }
+    let slot = Arc::new(Slot::default());
+    *lock(&slot.waker) = Some(Waker::from(Arc::new(Register(Arc::clone(&slot)))));
+    slot.wake();
 }

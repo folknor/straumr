@@ -73,7 +73,7 @@ fn resolver(kind: &str, route: &str, port: u16) -> Result<Resolver, Failure> {
 }
 
 /// How many requests of the second origin came by `route` since `earlier`.
-fn warmed(now: &Reading, earlier: &Reading, route: &str) -> u64 {
+fn warmed(now: &Reading, earlier: &Reading, route: &str) -> Result<u64, crate::common::Failure> {
     now.since(earlier, &format!("warm_{route}"))
 }
 
@@ -115,7 +115,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         exchange(&client, &warm(0, below))?;
     }
     let settled = peer.counts()?;
-    if warmed(&settled, &start, &route) != WARMUP {
+    if warmed(&settled, &start, &route)? != WARMUP {
         return Err(format!("the warm-up did not come by {route}"));
     }
     if kind == "script" {
@@ -125,7 +125,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         } else {
             "direct"
         };
-        if warmed(&peer.counts()?, &settled, other) != 1 {
+        if warmed(&peer.counts()?, &settled, other)? != 1 {
             return Err("the script was not asked about a path of its own".to_owned());
         }
     }
@@ -146,7 +146,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let dialled = dials.all() - dialled;
     let after = peer.counts()?;
     after.all_by(&before, &route, requests)?;
-    let accepted = after.since(&before, "accepted");
+    let accepted = after.since(&before, "accepted")?;
     if accepted == 0 || dialled == 0 {
         return Err("the measured origin was connected to before the window".to_owned());
     }

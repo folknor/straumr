@@ -81,24 +81,6 @@ HTTP, HTTP client, WS, TLS idle, proxy, server idle and server load independentl
 
 Reading the HTTP or WS peer port and proxy counts can block indefinitely and grow a String until newline. WS finish reads everything to EOF. HTTP client's `map_while(Result::ok)` drops the read error, forwards to an unbounded channel, and reports timeout and disconnect alike. Give control records byte, queue and time limits, preserve the I/O cause and child status, and test truncated, oversized, delayed and missing lines. An outer brokkr deadline cannot explain which exchange failed.
 
-## KIT-011 - A missing counter is read as zero
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`http_client/stats.rs::Snapshot` accepts an empty snapshot body. Both it and `proxy/peer.rs::Reading` collect pairs into a map that overwrites duplicates and returns zero for absent fields. A missing bad counter can therefore pass a zero assertion. Span saturates a backwards count, Reading subtracts unchecked. The proxy peer treats every command other than restart like counts. Require typed commands and distinct required cumulative counters, resettable gauges and sparse size buckets. Only the sparse bins should default to zero. Round-trip the serializers and reject duplicates, missing fields, regressions and unknown commands.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-**A missing reading is currently a number.** `http_client/stats.rs` already has a useful `counts!` declaration for cumulative fields. `http_client/peer.rs` sends those fields plus ticks and special counters. `Snapshot::parse` collects arbitrary names into a map, overwriting duplicates. `get` substitutes zero for absence and `Span::get` saturates a decrease to zero. A missing final `sent` can therefore appear as zero encoded bytes per request in `body.rs`. A missing initial value instead charges all earlier traffic to the window. Sparse histogram buckets really do omit zeros. Scalar fields are always printed.
-
-Extend the declaration through decoding, aggregation and reporting. Distinguish cumulative counters with checked deltas, resettable maxima and usage, point observations such as pending frames and stream window, and sparse bucket arrays. Require each scalar exactly once. Only bucket absence means zero. Give restart an epoch so a delta cannot straddle an unintended reset. `callers.rs`, `cancel.rs` and `body.rs` already know which fields require endpoint reads. Make subtraction unavailable for those fields.
-
-## KIT-012 - The HTTP peer wakes and writes with locks held
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`http_client/peer.rs::Shared::announce` wakes under the connections mutex, unlike `fence`, which takes a list first. `Slot::wake` takes a waker in an if-let scrutinee and calls it in the success arm while the temporary guard can remain alive. `arrived` can flush stdout while its caller holds counters, and totals takes the connections lock before counters. Extract callbacks and announcements under lock and perform them after release. Test a reentrant waker and a blocked output sink. Document and check the lock order in debug builds.
-
 ## KIT-013 - The markers can block or be lost without a word
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
@@ -120,12 +102,6 @@ Extend the declaration through decoding, aggregation and reporting. Distinguish 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
 Errors lose causes through `common::Failure = String`, SFTP `open::say`, WS idle's conversion and many bare I/O conversions. Proxy settings already uses WithCauses. HTTP peer logs errors from detached workers, while HTTP client peer has a fatal give_up path. A line saying error does not reliably invalidate a sample. Preserve typed causes until a single rendering boundary with the operation and safe subject. Classify expected disconnects explicitly and return peer failures to the measured parent. Test nested errors and the exit result, and lint direct diagnostic writes outside the boundary. Whether an individual message is helpful still needs review.
-
-## KIT-016 - Several instruments read procfs, and drop what they cannot read
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`common.rs`, `server/load/stats.rs`, TLS idle Resident and proxy PAC separately parse procfs or reset peak memory. Both stat parsers use rsplit(...).next(), which also succeeds without a closing parenthesis. Thread enumeration silently discards every comm/stat read failure as an exited thread. Server load's TCP diagnostic turns unreadable procfs into an empty table. Centralize a Linux sampler with injected files and tick rate, check units and structure, tolerate only confirmed vanished tasks, and test permission errors, malformed data, names with parentheses and a non-100 rate.
 
 ## KIT-017 - Benches find threads by names written by hand
 

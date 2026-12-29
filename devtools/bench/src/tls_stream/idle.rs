@@ -355,12 +355,7 @@ struct Resident {
 impl Resident {
     fn now() -> Result<Self, Failure> {
         let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
-        let field = |name: &str| -> Result<u64, Failure> {
-            let line = status.lines().find(|line| line.starts_with(name));
-            let value = line.and_then(|line| line.split_whitespace().nth(1));
-            let value = value.ok_or_else(|| format!("no {name}"))?;
-            value.parse().map_err(|e| format!("{name} {value}: {e}"))
-        };
+        let field = |name| crate::common::kib(&status, name);
         Ok(Self {
             all: field("VmRSS:")?,
             anonymous: field("RssAnon:")?,

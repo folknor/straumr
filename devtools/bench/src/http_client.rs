@@ -759,14 +759,11 @@ impl Bench {
     }
 
     /// Puts the client's counts, and returns the peer's.
-    fn span(&self, from: Edge, to: Edge, report: &mut Report) -> Span {
+    fn span(&self, from: Edge, to: Edge, report: &mut Report) -> Result<Span, Failure> {
         to.tally.since(from.tally).put(report);
-        let span = Span {
-            from: from.snapshot,
-            to: to.snapshot,
-        };
-        span.put_cpu(report);
-        span
+        let span = Span::new(from.snapshot, to.snapshot)?;
+        span.put_cpu(report)?;
+        Ok(span)
     }
 }
 

@@ -214,7 +214,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     report.put("dials_held", parked);
     latencies.put(report, "");
-    let span = bench.span(before, after, report);
+    let span = bench.span(before, after, report)?;
     span.put(
         report,
         &[
@@ -345,7 +345,7 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     );
     rounds.put(report, "burst_");
     latencies.put(report, "");
-    let span = bench.span(before, after, report);
+    let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "closed", "requests"]);
     drop(bench);
     phases.finish(report);

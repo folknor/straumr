@@ -247,7 +247,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         opened = 0;
     }
     let writes = after.tally.writes - before.tally.writes;
-    let span = bench.span(before, after, report);
+    let span = bench.span(before, after, report)?;
     span.put(
         report,
         &[
@@ -344,7 +344,7 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     report.put("coding", coding);
     report.put("requests", requests);
     report.put("decoded_bytes", content.len());
-    let span = bench.span(before, after, report);
+    let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests", "sent"]);
     report.put("encoded_bytes", span.get("sent") / requests);
     let mib = content.len() as f64 * requests as f64 / f64::from(1 << 20);

@@ -202,7 +202,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         "direct"
     };
     after.all_by(&before, route, opens)?;
-    let accepted = after.since(&before, "accepted");
+    let accepted = after.since(&before, "accepted")?;
     if accepted != opens {
         return Err(format!("{opens} requests on {accepted} connections"));
     }
@@ -233,7 +233,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("open_ms_max", millis(longest));
     report.put("resolver_calls", lab.asked.load(Relaxed) - asked);
     for name in ["dns_a", "dns_aaaa", "dns_other", "dns_names"] {
-        report.put(name, after.since(&before, name));
+        report.put(name, after.since(&before, name)?);
     }
     report.put("dns_most", most);
     report.put("silent_drops", drops);

@@ -289,7 +289,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let each = window.as_secs_f64() * 1e6 / requests as f64;
     report.put("us_per_request", format!("{each:.3}"));
     latencies.put(report, "");
-    let span = bench.span(before, after, report);
+    let span = bench.span(before, after, report)?;
     span.put(
         report,
         &[

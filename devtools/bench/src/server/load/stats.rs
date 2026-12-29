@@ -169,40 +169,12 @@ impl Drop for Inside<'_> {
     }
 }
 
-fn read(path: &str) -> Result<String, Failure> {
-    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
-}
-
-/// Clock ticks in a second, as the kernel tells every process.
-fn tick_rate() -> Result<f64, Failure> {
-    const AT_CLKTCK: usize = 17;
-    const WORD: usize = size_of::<usize>();
-    let words = std::fs::read("/proc/self/auxv").map_err(|e| format!("auxv: {e}"))?;
-    let (words, _) = words.as_chunks::<WORD>();
-    let words: Vec<usize> = words
-        .iter()
-        .map(|word| usize::from_ne_bytes(*word))
-        .collect();
-    let (pairs, _) = words.as_chunks::<2>();
-    pairs
-        .iter()
-        .find_map(|[kind, value]| (*kind == AT_CLKTCK).then_some(*value as f64))
-        .ok_or_else(|| "the kernel does not say how long a tick is".to_owned())
-}
-
-/// User and system time out of a `stat` file.
-fn cpu_ticks(stat: &str) -> Result<u64, Failure> {
-    let fields = stat.rsplit(')').next().ok_or("no stat")?;
-    let ticks = |field| -> Result<u64, Failure> {
-        let text = fields.split_whitespace().nth(field).ok_or("a short stat")?;
-        text.parse().map_err(|e| format!("stat {text:?}: {e}"))
-    };
-    Ok(ticks(11)? + ticks(12)?)
-}
+pub use crate::common::{peak_kib, reset_peak};
+use crate::common::{stat_ticks, task_file, tick_rate};
 
 /// CPU seconds this process has had, those of threads that have ended included.
 pub fn cpu_seconds() -> Result<f64, Failure> {
-    Ok(cpu_ticks(&read("/proc/self/stat")?)? as f64 / tick_rate()?)
+    Ok(crate::common::cpu_ticks()? as f64 / tick_rate()?)
 }
 
 /// CPU seconds of each live thread of this process, by its number.
@@ -213,32 +185,14 @@ pub fn thread_seconds() -> Result<std::collections::HashMap<String, f64>, Failur
     for task in tasks {
         let path = task.map_err(|e| e.to_string())?.path();
         // One that has just ended has none.
-        if let Ok(stat) = std::fs::read_to_string(path.join("stat")) {
+        if let Some(stat) = task_file(&path, "stat")? {
             let name = path.display().to_string();
-            seconds.insert(name, cpu_ticks(&stat)? as f64 / rate);
+            seconds.insert(name, stat_ticks(&stat)? as f64 / rate);
         }
     }
     Ok(seconds)
 }
 
-fn status_kib(field: &str) -> Result<u64, Failure> {
-    let status = read("/proc/self/status")?;
-    let line = status.lines().find_map(|line| line.strip_prefix(field));
-    let value = line.and_then(|rest| rest.split_whitespace().next());
-    let value = value.ok_or_else(|| format!("no {field} in the status"))?;
-    value.parse().map_err(|e| format!("{field} {value:?}: {e}"))
-}
-
-/// Resident memory of this process now.
 pub fn resident_kib() -> Result<u64, Failure> {
-    status_kib("VmRSS:")
-}
-
-/// The most it has been since [`reset_peak`].
-pub fn peak_kib() -> Result<u64, Failure> {
-    status_kib("VmHWM:")
-}
-
-pub fn reset_peak() -> Result<(), Failure> {
-    std::fs::write("/proc/self/clear_refs", "5").map_err(|e| format!("clear_refs: {e}"))
+    crate::common::status_kib("VmRSS:")
 }

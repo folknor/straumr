@@ -160,7 +160,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let each = making.as_secs_f64() * 1e6 / connections as f64;
     report.put("client_new_us", format!("{each:.3}"));
     latencies.put(report, "");
-    let span = bench.span(before, after, report);
+    let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests"]);
     drop(bench);
     phases.finish(report);

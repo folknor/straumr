@@ -96,6 +96,37 @@ impl Args {
     }
 }
 
+/// A complete scalar record with optional sparse histogram bins.
+pub fn counters(
+    line: &str,
+    required: &[&str],
+    histograms: &[&str],
+) -> Result<BTreeMap<String, u64>, Failure> {
+    let mut values = BTreeMap::new();
+    for word in line.split_whitespace() {
+        let (name, value) = word.split_once('=').ok_or("missing counter value")?;
+        let bucket = name.split_once("_bits_").is_some_and(|(prefix, bits)| {
+            histograms.contains(&prefix)
+                && bits
+                    .parse::<u32>()
+                    .is_ok_and(|n| n <= 32 && n.to_string() == bits)
+        });
+        if !bucket && !required.contains(&name) {
+            return Err(format!("unknown counter {name}"));
+        }
+        let n = value.parse().map_err(|e| format!("counter {name}: {e}"))?;
+        if values.insert(name.to_owned(), n).is_some() {
+            return Err(format!("duplicate counter {name}"));
+        }
+    }
+    for &name in required {
+        if !values.contains_key(name) {
+            return Err(format!("missing counter {name}"));
+        }
+    }
+    Ok(values)
+}
+
 /// The result block, printed in insertion order when the instrument returns.
 /// A key given twice is a bug in the instrument and fails it.
 #[derive(Default)]
@@ -293,7 +324,7 @@ fn count_threads(matches: impl Fn(&str) -> bool) -> Result<u64, Failure> {
     let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
     for task in tasks {
         let dir = task.map_err(|e| e.to_string())?.path();
-        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+        let Some(comm) = task_file(&dir, "comm")? else {
             continue; // the thread ended while we looked
         };
         if matches(comm.trim_end()) {
@@ -310,20 +341,102 @@ pub fn read_fixture(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
 
 /// Resident memory of this process in KiB.
 pub fn resident_kib() -> Result<usize, Failure> {
-    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
-    let line = status.lines().find(|l| l.starts_with("VmRSS:"));
-    let value = line.and_then(|l| l.split_whitespace().nth(1));
-    let value = value.ok_or("no VmRSS")?;
-    value.parse().map_err(|e| format!("VmRSS {value:?}: {e}"))
+    usize::try_from(status_kib("VmRSS:")?).map_err(|e| e.to_string())
+}
+
+pub fn task_file(dir: &std::path::Path, field: &str) -> Result<Option<String>, Failure> {
+    let path = dir.join(field);
+    match std::fs::read_to_string(&path) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if matches!(dir.try_exists(), Ok(false)) => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn kib(status: &str, field: &str) -> Result<u64, Failure> {
+    let mut fields = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .ok_or_else(|| format!("no {field}"))?
+        .split_whitespace();
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(value), Some("kB"), None) => value.parse().map_err(|e| format!("{field}: {e}")),
+        _ => Err(format!("invalid KiB field {field}")),
+    }
+}
+
+pub fn status_kib(field: &str) -> Result<u64, Failure> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").map_err(|e| format!("status: {e}"))?;
+    kib(&status, field)
+}
+
+#[cfg(target_os = "linux")]
+pub fn peak_kib() -> Result<u64, Failure> {
+    status_kib("VmHWM:")
+}
+
+#[cfg(target_os = "linux")]
+pub fn reset_peak() -> Outcome {
+    std::fs::write("/proc/self/clear_refs", "5").map_err(|e| format!("clear_refs: {e}"))
+}
+
+/// Clock ticks in a second, as the kernel tells every process.
+pub fn tick_rate() -> Result<f64, Failure> {
+    let words = std::fs::read("/proc/self/auxv").map_err(|e| format!("auxv: {e}"))?;
+    parse_rate(&words)
+}
+
+fn parse_rate(words: &[u8]) -> Result<f64, Failure> {
+    const AT_CLKTCK: usize = 17;
+    const WORD: usize = size_of::<usize>();
+    if !words.len().is_multiple_of(2 * WORD) {
+        return Err("truncated auxv".to_owned());
+    }
+    let (words, _) = words.as_chunks::<WORD>();
+    let words: Vec<usize> = words
+        .iter()
+        .map(|word| usize::from_ne_bytes(*word))
+        .collect();
+    let (pairs, _) = words.as_chunks::<2>();
+    pairs
+        .iter()
+        .find_map(|[kind, value]| (*kind == AT_CLKTCK && *value != 0).then_some(*value as f64))
+        .ok_or_else(|| "the kernel does not say how long a tick is".to_owned())
 }
 
 /// CPU time of this process in clock ticks (the duration depends on the host).
 pub fn cpu_ticks() -> Result<u64, Failure> {
     let stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string())?;
-    let fields = stat.rsplit(')').next().ok_or("no stat")?;
+    stat_ticks(&stat)
+}
+
+pub fn stat_ticks(stat: &str) -> Result<u64, Failure> {
+    let (pid, tail) = stat.split_once(" (").ok_or("missing stat name")?;
+    pid.parse::<u32>().map_err(|e| format!("stat pid: {e}"))?;
+    let (_, fields) = tail.rsplit_once(") ").ok_or("unterminated stat name")?;
     let ticks = |field| -> Result<u64, Failure> {
         let text = fields.split_whitespace().nth(field).ok_or("a short stat")?;
         text.parse().map_err(|e| format!("stat {text:?}: {e}"))
     };
-    Ok(ticks(11)? + ticks(12)?)
+    ticks(11)?
+        .checked_add(ticks(12)?)
+        .ok_or_else(|| "stat tick overflow".to_owned())
+}
+
+#[test]
+fn peer_cpu_and_memory_units() {
+    let rate: Vec<_> = [17usize, 250, 0, 0]
+        .into_iter()
+        .flat_map(usize::to_ne_bytes)
+        .collect();
+    let stat = "17 (name ) more) S 1 2 3 4 5 6 7 8 9 10 100 400";
+    assert_eq!(
+        stat_ticks(stat).unwrap() as f64 / parse_rate(&rate).unwrap(),
+        2.0
+    );
+    assert!(stat_ticks(&stat.replace(')', "")).is_err());
+    assert!(parse_rate(&[]).is_err());
+    assert!(kib("VmRSS: 42 B", "VmRSS:").is_err());
+    assert_eq!(kib("VmRSS: 42 kB", "VmRSS:").unwrap(), 42);
 }

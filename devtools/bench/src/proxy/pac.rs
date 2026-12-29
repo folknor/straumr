@@ -114,20 +114,7 @@ fn questions(text: &str) -> Result<Vec<Question>, Failure> {
     Ok(found)
 }
 
-/// Has the kernel start the peak over from what is resident now.
-fn reset_peak() -> Outcome {
-    std::fs::write("/proc/self/clear_refs", "5").map_err(|e| format!("clear_refs: {e}"))
-}
-
-fn peak_kib() -> Result<u64, Failure> {
-    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| "no VmHWM".to_owned())
-}
+use crate::common::{peak_kib, reset_peak};
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     isolate::enter(args, None)?;
