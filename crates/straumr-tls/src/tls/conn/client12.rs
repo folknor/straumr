@@ -366,7 +366,8 @@ impl Client12 {
         }
         if let Some(limit) = self.config.common.record_size_limit {
             extensions.push(ext::record_size_limit(
-                limit.announced(ProtocolVersion::TLSv1_2),
+                limit,
+                crate::tls::version::Version::Tls12,
             ));
         }
         // RFC 6066 §8: advertise OCSP stapling. The server echoes an empty
@@ -782,7 +783,7 @@ fn answer_to(
     if !request.cert_types.contains(&cert_type) || !own.chain_is_listed(&request.sig_schemes) {
         return Ok(CertificateAnswer12::Without);
     }
-    let scheme = own.negotiate(ProtocolVersion::TLSv1_2, &request.sig_schemes);
+    let scheme = own.negotiate(crate::tls::version::Version::Tls12, &request.sig_schemes);
     Ok(scheme.map_or(CertificateAnswer12::Without, |scheme| {
         CertificateAnswer12::Under(scheme, Arc::clone(own))
     }))

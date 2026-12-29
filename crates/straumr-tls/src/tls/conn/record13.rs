@@ -86,7 +86,9 @@ impl ReadEpoch {
             Self::Application { inbound_limit, .. } => *inbound_limit,
             Self::AwaitingHello | Self::Plaintext { .. } => return Err(Error::InappropriateState),
         };
-        if limit.is_some_and(|limit| !limit.accepts_inbound(ProtocolVersion::TLSv1_3, len)) {
+        if limit
+            .is_some_and(|limit| !limit.accepts_inbound(crate::tls::version::Version::Tls13, len))
+        {
             return Err(RecordRule::NegotiatedLength.into());
         }
         Ok(())
@@ -422,7 +424,7 @@ impl ConnectionCore {
         else {
             return Err(Error::InappropriateState);
         };
-        if !limit.accepts_inbound(ProtocolVersion::TLSv1_3, *largest) {
+        if !limit.accepts_inbound(crate::tls::version::Version::Tls13, *largest) {
             return Err(RecordRule::NegotiatedLength.into());
         }
         *inbound_limit = Some(limit);
@@ -740,7 +742,9 @@ impl ConnectionCore {
     /// below 64, so the cap is never zero.
     fn outbound_fragment_cap(&self) -> usize {
         match self.peer_record_size_limit {
-            Some(limit) if self.write.is_some() => limit.send_cap(ProtocolVersion::TLSv1_3),
+            Some(limit) if self.write.is_some() => {
+                limit.send_cap(crate::tls::version::Version::Tls13)
+            }
             _ => MAX_PLAINTEXT_FRAGMENT,
         }
     }

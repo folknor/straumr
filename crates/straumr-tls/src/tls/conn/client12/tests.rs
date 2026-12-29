@@ -196,7 +196,7 @@ fn client12_does_not_report_a_limit_from_a_refused_server_hello() {
     let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
     let hello = synth_sh_record(
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        alloc::vec![ext::renegotiation_info_empty(), ext::record_size_limit(512)],
+        alloc::vec![ext::renegotiation_info_empty(), ext::test_record_limit(512)],
     );
     client.read_tls(&hello);
     assert_eq!(

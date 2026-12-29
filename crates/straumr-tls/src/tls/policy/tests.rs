@@ -515,10 +515,10 @@ fn the_first_fault_is_told() {
             public().versions(&[TLSv1_2]).tls13_only(),
             ConfigError::NoUsableVersions,
         ),
-        // Not by its number: that is not a version this crate has.
+        // A genuinely unknown code cannot silently vanish from a mixed list.
         (
-            public().versions(&[TLSv1_3, ProtocolVersion::Unknown(0x0304)]),
-            beyond(Versions(ProtocolVersion::Unknown(0x0304))),
+            public().versions(&[TLSv1_3, ProtocolVersion::from_u16(0xaaaa)]),
+            beyond(Versions(ProtocolVersion::from_u16(0xaaaa))),
         ),
         (
             public().versions(&[ProtocolVersion::TLSv1_1]),

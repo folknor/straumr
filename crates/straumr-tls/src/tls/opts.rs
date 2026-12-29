@@ -248,13 +248,12 @@ impl EngineIdentity {
     /// nothing in common a client sends no certificate, and a server refuses.
     pub(crate) fn negotiate(
         &self,
-        version: ProtocolVersion,
+        version: super::version::Version,
         offered: &[SignatureScheme],
     ) -> Option<SignatureScheme> {
-        let own = if version == ProtocolVersion::TLSv1_2 {
-            &self.schemes12
-        } else {
-            &self.schemes13
+        let own = match version {
+            super::version::Version::Tls12 => &self.schemes12,
+            super::version::Version::Tls13 => &self.schemes13,
         };
         #[cfg(test)]
         if self.insists {

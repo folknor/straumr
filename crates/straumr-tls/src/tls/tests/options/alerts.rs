@@ -536,11 +536,16 @@ fn server_certificate_verifier_chooses_the_alert() {
 
 #[test]
 fn closure_codes_cannot_turn_an_abort_into_eof_or_continuation() {
-    use AlertDescription::{CloseNotify, InternalError, Unknown, UserCanceled};
+    use AlertDescription::{CloseNotify, InternalError, UserCanceled};
     let v = ProtocolVersion::TLSv1_3;
     let (chain, key) = ecdsa_identity();
     let server_cfg = server_builder(v, v, chain, key).build().unwrap();
-    for code in [CloseNotify, Unknown(0), UserCanceled, Unknown(90)] {
+    for code in [
+        CloseNotify,
+        AlertDescription::from_u8(0),
+        UserCanceled,
+        AlertDescription::from_u8(90),
+    ] {
         let client_cfg = unverifying_client(v, v).build().unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg);

@@ -355,10 +355,13 @@ impl Client13 {
             extensions.push(ext::try_alpn_protocols(&protocols)?);
         }
         if let Some(limit) = self.config.common.record_size_limit {
-            let bytes = limit.bytes();
+            let extension = ext::record_size_limit(limit, crate::tls::version::Version::Tls13);
             #[cfg(test)]
-            let bytes = self.config.test_wire_record_limit.unwrap_or(bytes);
-            extensions.push(ext::record_size_limit(bytes));
+            let extension = self
+                .config
+                .test_wire_record_limit
+                .map_or(extension, ext::test_record_limit);
+            extensions.push(extension);
         }
         // RFC 6066 §8: opt into OCSP stapling. The server staples only if it has a
         // response provisioned, and on
@@ -786,7 +789,10 @@ fn on_certificate(
         }
         let request = super::peer::parse_certificate_request_13(message.body())?;
         let answer = cx.side.config.common.identity.as_ref().and_then(|own| {
-            let scheme = own.negotiate(ProtocolVersion::TLSv1_3, &request.signature_algorithms)?;
+            let scheme = own.negotiate(
+                crate::tls::version::Version::Tls13,
+                &request.signature_algorithms,
+            )?;
             Some(CertificateAnswer::Under(scheme, Arc::clone(own)))
         });
         #[cfg(test)]

@@ -143,7 +143,8 @@ impl ServerConfig {
 
     /// No overlap with the client offer aborts the certificate handshake.
     fn negotiate_sig_scheme(&self, offered: &[SignatureScheme]) -> Option<SignatureScheme> {
-        self.identity.negotiate(ProtocolVersion::TLSv1_3, offered)
+        self.identity
+            .negotiate(crate::tls::version::Version::Tls13, offered)
     }
 }
 
@@ -745,7 +746,10 @@ fn start_flight<R: RngCore + CryptoRng>(
         extensions.push(ext::alpn_protocols(&[p.as_slice()]));
     }
     if let Some(limit) = inbound_limit {
-        extensions.push(ext::record_size_limit(limit.bytes()));
+        extensions.push(ext::record_size_limit(
+            limit,
+            crate::tls::version::Version::Tls13,
+        ));
     }
     let extensions = EncryptedExtensions(extensions).encode();
     send(cx.records, &mut transcript, &extensions)?;

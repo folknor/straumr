@@ -341,7 +341,19 @@ pub(crate) fn check_empty(
 
 /// `record_size_limit` (RFC 8449): a single u16 in `64..=2^14+1` advertising
 /// the maximum plaintext fragment the peer may send us.
-pub(crate) fn record_size_limit(limit: u16) -> RawExtension {
+pub(crate) fn record_size_limit(
+    limit: crate::tls::RecordSizeLimit,
+    version: crate::tls::version::Version,
+) -> RawExtension {
+    encode_record_limit(limit.announced(version))
+}
+
+#[cfg(test)]
+pub(crate) fn test_record_limit(limit: u16) -> RawExtension {
+    encode_record_limit(limit)
+}
+
+fn encode_record_limit(limit: u16) -> RawExtension {
     let mut body = Vec::new();
     put_u16(&mut body, limit);
     (ExtensionType::RECORD_SIZE_LIMIT, body)
@@ -970,10 +982,10 @@ mod tests {
 
     #[test]
     fn client_versions_preserve_unknowns_and_check_the_entire_vector() {
-        use ProtocolVersion::{TLSv1_2, TLSv1_3, Unknown};
+        use ProtocolVersion::{TLSv1_2, TLSv1_3};
         assert_eq!(
             parse_client_versions(&[6, 3, 4, 0xaa, 0xaa, 3, 3]).unwrap(),
-            [TLSv1_3, Unknown(0xaaaa), TLSv1_2]
+            [TLSv1_3, ProtocolVersion::from_u16(0xaaaa), TLSv1_2]
         );
         // RFC 8446 §4.2.1. Repeats survive decoding in wire order.
         assert_eq!(

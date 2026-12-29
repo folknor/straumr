@@ -136,7 +136,7 @@ impl ServerConfig12 {
     /// RFC 5246 §7.4.3 requires a pair from the client's signature_algorithms.
     fn signature_scheme(&self, offered: &[SignatureScheme]) -> Result<SignatureScheme, Error> {
         self.identity
-            .negotiate(ProtocolVersion::TLSv1_2, offered)
+            .negotiate(crate::tls::version::Version::Tls12, offered)
             .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))
     }
 }
@@ -515,7 +515,8 @@ impl ServerConfig12 {
         }
         if let (Some(limit), true) = (self.common.record_size_limit, wants.limit) {
             extensions.push(ext::record_size_limit(
-                limit.announced(ProtocolVersion::TLSv1_2),
+                limit,
+                crate::tls::version::Version::Tls12,
             ));
         }
         if wants.ocsp {

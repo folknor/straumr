@@ -59,22 +59,6 @@ Keep the original request for `to_builder`. Replacing a server identity must res
 
 Move `Resolved`, the compilation part of `connection/translate.rs` and the immutable engine options into a configuration compiler. Let its output own the executable offer, verification plan, identity capabilities and per-version projections. The client also retains separate vectors for public offer and plan, and clones ALPN into common options. Use a read-only offer backed by the plan. Keep server ALPN independently replaceable as `with_alpn` permits.
 
-## HND-014 - Two values can mean one code, and no type holds only the versions that are spoken
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`version.rs::wire_ids!` permits two values with the same encoding. For example `ProtocolVersion::Unknown(0x0304)` encodes as TLS 1.3 but fails the profile membership test and registry lookup. `AlertDescription::Unknown(48)` and `UnknownCa` also compare unequal. Use a private numeric representation with named constants and canonical decoding, or make the unknown payload constructible only for unassigned numbers. Separately introduce a closed supported version for planning and engines. Keep the wider wire type at decode and diagnostic boundaries. `Versions` already expresses the nonempty set well.
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Wire identifier macros repeat the known-number rule.** `codec/primitives.rs` has separate `signature_schemes!` and `extension_types!` expansions for constants and `from_codepoint` alongside shared `wire_id!`. The distinction worth keeping is their display vocabulary and radix. Factor the common expansion, retain the two renderers, and test known and unknown display plus round trips. A macro enforces identical lookup behavior. Whether two display forms are useful requires human review.
-
-## HND-015 - A version that is not supported gets a different default in each place
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-More generally unsupported versions have inconsistent fallback meanings. `EngineIdentity::negotiate` and `CertificateRequestPlan::new` take the non-1.2 branch, the record methods count no inner byte, and `AlgorithmId::tls_scheme` rejects such versions. This is a domain discrepancy, not a reachable negotiated legacy version. A closed version type removes all three defaults.
-
 ## HND-016 - Modules of the configuration do several jobs
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
@@ -207,16 +191,6 @@ In `conn/opening.rs`, `Opening::read` returns a free-standing `DecodedHello`. La
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
 `peek.rs` has a different contract. `ClientHelloPeeker::feed` relies on an unchanged growing prefix and on being discarded after a result. Offer a chunk-consuming inspection cursor returning a consumed count and a terminal routing result. Keep the one-shot borrowed API. A caller needing to replay the original bytes can still retain them. A routing result proves only SNI and ALPN framing. `codec/extension.rs::parse_server_name` checks UTF-8 and framing and explicitly leaves DNS policy to others. An offered host should have a distinct type from a reference identity. Preserve that distinction through `ClientHelloInfo`, observations and `Connection::peer_server_name`. Redacted Debug is worth keeping.
-
-## HND-039 - The limit on records is announced in two ways
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Two ways to announce one setting.** Both TLS 1.3 roles pass `RecordSizeLimit::bytes()` to `ext::record_size_limit`, both TLS 1.2 roles pass `announced(TLSv1_2)`. The existing `announced` already covers both and the current results agree for 1.3. Make the encoder accept a limit and the version of the announcement. A spanning hello uses the 1.3 rule. Confine arbitrary integer encoding to the codec and test fixtures, including `test_wire_record_limit`. The signature enforces ownership. Keep `a_record_size_limit_is_announced_as_its_version_has_it` and cover both endpoints at the upper endpoint.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`RecordSizeLimit::{announced,send_cap,accepts_inbound}` each decide the TLS 1.3 inner byte adjustment. `limits.rs::MAX_RECORD_SIZE_LIMIT` defines the maximum with that byte. TLS 1.2 client and server writers use `announced`, while the 1.3 paths can use the configured bytes directly. These agree on supported versions. Introduce a version-specific record budget with an advertised protected plaintext bound and a derived unpadded content room. Check received length against the former including padding. Preserve the intentional different treatment of large peer values in the client and server extension parsers.
 
 ## HND-040 - ALPN names are checked, taken apart, built again and checked again
 

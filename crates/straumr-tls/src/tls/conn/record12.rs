@@ -231,7 +231,9 @@ impl Records12 {
     /// `record_size_limit` we advertised is a fatal `record_overflow`.
     fn check_inbound_record_size_limit(&self, plaintext_len: usize) -> Result<(), Error> {
         match self.inbound_record_size_limit {
-            Some(limit) if !limit.accepts_inbound(ProtocolVersion::TLSv1_2, plaintext_len) => {
+            Some(limit)
+                if !limit.accepts_inbound(crate::tls::version::Version::Tls12, plaintext_len) =>
+            {
                 Err(RecordRule::NegotiatedLength.into())
             }
             _ => Ok(()),
@@ -351,7 +353,7 @@ impl RecordLayer for Records12 {
         let cap = self
             .peer_record_size_limit
             .map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
-                l.send_cap(ProtocolVersion::TLSv1_2)
+                l.send_cap(crate::tls::version::Version::Tls12)
             });
         let chunks = fragments(data, cap);
         let write = self.write.as_ref().ok_or(Error::InappropriateState)?;

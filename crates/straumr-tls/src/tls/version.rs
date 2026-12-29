@@ -1,5 +1,32 @@
 //! TLS wire identifiers. Connections accept only TLS 1.2 and TLS 1.3.
 
+/// A code without a protocol spelling. The identifier type prevents
+/// moving an unknown code from one registry to another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct UnknownCode<I, T>(T, core::marker::PhantomData<fn() -> I>);
+
+impl<I, T: core::fmt::Debug> core::fmt::Debug for UnknownCode<I, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A version for which a connection can actually install keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Version {
+    Tls12,
+    Tls13,
+}
+
+impl Version {
+    pub(crate) const fn inner_type(self) -> u16 {
+        match self {
+            Self::Tls12 => 0,
+            Self::Tls13 => 1,
+        }
+    }
+}
+
 // Each wire identifier has one code and one protocol spelling. Preserve
 // unknown values for round trips and diagnostics.
 macro_rules! wire_ids {
@@ -14,7 +41,7 @@ macro_rules! wire_ids {
                 $variant,
             )*
             /// An unrecognized wire value.
-            Unknown($ty),
+            Unknown(UnknownCode<$id, $ty>),
         }
 
         impl $id {
@@ -22,7 +49,7 @@ macro_rules! wire_ids {
             $vis fn $encode(self) -> $ty {
                 match self {
                     $(Self::$variant => $code,)*
-                    Self::Unknown(value) => value,
+                    Self::Unknown(value) => value.0,
                 }
             }
 
@@ -30,7 +57,7 @@ macro_rules! wire_ids {
             $vis fn $decode(value: $ty) -> Self {
                 match value {
                     $($code => Self::$variant,)*
-                    other => Self::Unknown(other),
+                    other => Self::Unknown(UnknownCode(other, core::marker::PhantomData)),
                 }
             }
 
@@ -44,7 +71,6 @@ macro_rules! wire_ids {
         }
     };
 }
-pub(crate) use wire_ids;
 
 wire_ids! {
     /// A TLS protocol version, as carried on the wire (a `u16`).
@@ -84,4 +110,60 @@ impl core::fmt::Display for ContentType {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} ({})", self.name(), self.as_u8())
     }
+}
+
+wire_ids! {
+    /// TLS alert description codes (RFC 8446 §6).
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    #[non_exhaustive]
+    pub enum AlertDescription(u8, as_u8, from_u8) {
+        CloseNotify = 0 => "close_notify",
+        UnexpectedMessage = 10 => "unexpected_message",
+        BadRecordMac = 20 => "bad_record_mac",
+        /// RFC 8446 §6: ciphertext > `2^14 + 256` or
+        /// post-decrypt plaintext > `2^14` bytes.
+        RecordOverflow = 22 => "record_overflow",
+        HandshakeFailure = 40 => "handshake_failure",
+        BadCertificate = 42 => "bad_certificate",
+        UnsupportedCertificate = 43 => "unsupported_certificate",
+        CertificateRevoked = 44 => "certificate_revoked",
+        CertificateExpired = 45 => "certificate_expired",
+        CertificateUnknown = 46 => "certificate_unknown",
+        IllegalParameter = 47 => "illegal_parameter",
+        UnknownCa = 48 => "unknown_ca",
+        /// A valid certificate failed access control.
+        AccessDenied = 49 => "access_denied",
+        DecodeError = 50 => "decode_error",
+        DecryptError = 51 => "decrypt_error",
+        ProtocolVersion = 70 => "protocol_version",
+        InternalError = 80 => "internal_error",
+        /// RFC 7507 §3.
+        InappropriateFallback = 86 => "inappropriate_fallback",
+        MissingExtension = 109 => "missing_extension",
+        UnsupportedExtension = 110 => "unsupported_extension",
+        UnrecognizedName = 112 => "unrecognized_name",
+        /// RFC 6066 §8 and RFC 8446 §6.2:
+        /// the server's OCSP response is invalid or not acceptable.
+        BadCertificateStatusResponse = 113 => "bad_certificate_status_response",
+        NoApplicationProtocol = 120 => "no_application_protocol",
+        /// RFC 8446 §6: server demanded a client
+        /// certificate but the client offered none.
+        CertificateRequired = 116 => "certificate_required",
+        /// Benign at warning level in TLS 1.2
+        /// (RFC 5246 §7.2.2) and at either level in TLS 1.3 (RFC 8446 §6.1).
+        UserCanceled = 90 => "user_canceled",
+        /// Benign only at warning level in
+        /// TLS 1.2 (RFC 5246 §7.2.2).
+        NoRenegotiation = 100 => "no_renegotiation",
+    }
+}
+
+#[test]
+fn wire_decoding_is_canonical() {
+    for code in 0..=u8::MAX {
+        assert_eq!(AlertDescription::from_u8(code).as_u8(), code);
+        assert_eq!(ContentType::from_u8(code).as_u8(), code);
+    }
+    assert_eq!(ProtocolVersion::from_u16(0x0304), ProtocolVersion::TLSv1_3);
+    assert_eq!(AlertDescription::from_u8(48), AlertDescription::UnknownCa);
 }

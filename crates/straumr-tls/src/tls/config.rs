@@ -1416,19 +1416,18 @@ impl RecordSizeLimit {
     /// What to tell the peer in a message of `version` alone. TLS 1.2 has no inner
     /// content type to count, and more than its records hold may not be named
     /// (RFC 8449 §4). A hello for both versions names what TLS 1.3 allows.
-    pub(crate) fn announced(self, version: ProtocolVersion) -> u16 {
-        let inner = u16::from(version == ProtocolVersion::TLSv1_3);
-        self.0.min(super::limits::MAX_RECORD_SIZE_LIMIT - 1 + inner)
+    pub(crate) fn announced(self, version: super::version::Version) -> u16 {
+        self.0
+            .min(super::limits::MAX_RECORD_SIZE_LIMIT - 1 + version.inner_type())
     }
 
-    pub(crate) fn send_cap(self, version: ProtocolVersion) -> usize {
-        let inner = usize::from(version == ProtocolVersion::TLSv1_3);
-        (usize::from(self.0) - inner).min(super::codec::MAX_PLAINTEXT_FRAGMENT)
+    pub(crate) fn send_cap(self, version: super::version::Version) -> usize {
+        usize::from(self.announced(version) - version.inner_type())
     }
 
     /// TLS 1.3 counts the entire inner plaintext, including any padding.
-    pub(crate) fn accepts_inbound(self, version: ProtocolVersion, len: usize) -> bool {
-        len <= self.send_cap(version) + usize::from(version == ProtocolVersion::TLSv1_3)
+    pub(crate) fn accepts_inbound(self, version: super::version::Version, len: usize) -> bool {
+        len <= usize::from(self.announced(version))
     }
 }
 
@@ -1472,8 +1471,8 @@ fn configured_limits() {
         assert_eq!(RecordSizeLimit::new(n), Err(ConfigError::RecordSizeLimit));
     }
     for (version, min_cap, max_len) in [
-        (ProtocolVersion::TLSv1_2, 64, 16384),
-        (ProtocolVersion::TLSv1_3, 63, 16385),
+        (super::version::Version::Tls12, 64, 16384),
+        (super::version::Version::Tls13, 63, 16385),
     ] {
         let min = RecordSizeLimit::new(64).unwrap();
         assert_eq!(min.send_cap(version), min_cap);

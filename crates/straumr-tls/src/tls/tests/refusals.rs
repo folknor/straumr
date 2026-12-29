@@ -338,14 +338,14 @@ fn a_verifier_that_cannot_check_is_told_from_one_that_refuses() {
     // check.
     for (answer, code, checked) in [
         (alert(A::InternalError), 80, false),
-        (alert(A::Unknown(80)), 80, false),
+        (alert(A::from_u8(80)), 80, false),
         (reasoned.into(), 80, false),
         (VerifierError::unavailable("broken"), 80, false),
         (alert(A::CloseNotify), 80, true),
-        (alert(A::Unknown(0)), 80, true),
+        (alert(A::from_u8(0)), 80, true),
         (alert(A::UserCanceled), 80, true),
-        (alert(A::Unknown(90)), 80, true),
-        (alert(A::Unknown(48)), 48, true),
+        (alert(A::from_u8(90)), 80, true),
+        (alert(A::from_u8(48)), 48, true),
         (alert(A::AccessDenied), 49, true),
         // Its own choice, in TLS 1.2 too.
         (alert(A::CertificateRequired), 116, true),
@@ -484,7 +484,7 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
     let coded = Reason::Verifier { code: Some(7) };
     for (answer, refined) in [
         (VerifierError::from(A::UnknownCa), true),
-        (A::Unknown(48).into(), true),
+        (A::from_u8(48).into(), true),
         (Reason::UnknownIssuer.into(), true),
         (with(Reason::UnknownIssuer).at(0).into(), true),
         (with(Reason::UnknownIssuer).at(1).into(), false),

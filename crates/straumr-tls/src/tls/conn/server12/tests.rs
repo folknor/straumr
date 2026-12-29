@@ -667,7 +667,7 @@ fn server12_does_not_report_a_limit_without_a_server_hello() {
         .retain(|p| p.suite != CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
     let rng = crate::test_util::drbg(b"s12-no-suite", b"nonce");
     let mut server = ServerConnection12::new(config, rng);
-    let hello = rsa_hello(Some(ext::record_size_limit(512)));
+    let hello = rsa_hello(Some(ext::test_record_limit(512)));
     assert_eq!(
         server.handle_handshake_for_test(&hello),
         Err(Error::NothingInCommon(Negotiated::CipherSuite))
@@ -694,7 +694,7 @@ fn server12_clamps_record_size_limit_above_protocol_max() {
                 ext::supported_groups_list(&[NamedGroup::X25519]),
                 ext::ec_point_formats(),
                 ext::extended_master_secret_empty(),
-                ext::record_size_limit(limit),
+                ext::test_record_limit(limit),
             ],
         }
         .encode();

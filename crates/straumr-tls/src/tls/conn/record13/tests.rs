@@ -677,7 +677,7 @@ fn what_a_protected_record_may_not_have() {
             RecordRule::ProtectedChangeCipherSpec,
             10,
         ),
-        (ContentType::Unknown(99), &[1], RecordRule::UnknownType, 10),
+        (ContentType::from_u8(99), &[1], RecordRule::UnknownType, 10),
     ] {
         for mut core in [handshake_reader(&secret), application_core(&secret)] {
             core.read_tls(&crypter(&secret).encrypt(content_type, content).unwrap());

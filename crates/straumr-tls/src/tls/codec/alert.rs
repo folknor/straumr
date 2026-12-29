@@ -145,7 +145,7 @@ mod tests {
                     policy.classify(alert(CloseNotify), false),
                     Fatal(CloseNotify)
                 );
-                for desc in [BadRecordMac, Unknown(255)] {
+                for desc in [BadRecordMac, crate::tls::AlertDescription::from_u8(255)] {
                     assert_eq!(policy.classify(alert(desc), true), Fatal(desc));
                 }
             }
