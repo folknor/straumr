@@ -120,7 +120,7 @@ impl Load {
         match (received, self.plan.content) {
             (Received::Data(MessageKind::Text), Content::Text | Content::Wide)
             | (Received::Data(MessageKind::Binary), Content::Binary) => self.check_len(buf.len()),
-            (Received::Control(message), _) => self.check(message),
+            (Received::Ping(data), Content::Ping) => self.check_len(data.as_ref().len()),
             _ => Err(format!("received {received:?}")),
         }
     }

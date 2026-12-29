@@ -101,9 +101,10 @@ impl fmt::Debug for Event<'_> {
 impl Event<'_> {
     /// An owned copy of a message, control frame, or Close; `None` for
     /// [`NeedInput`](Event::NeedInput) and [`Closed`](Event::Closed).
-    /// Also returns `None` for a manually constructed Ping or Pong over
-    /// 125 bytes. The parser rejects those before emitting an event.
-    /// A data copy also returns `None` when the allocation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an oversized caller-built control or failed allocation.
     ///
     /// # Examples
     ///
@@ -112,43 +113,59 @@ impl Event<'_> {
     ///
     /// let mut conn = Connection::server();
     /// assert_eq!(conn.feed(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']), 8);
-    /// assert_eq!(conn.poll()?.to_message(), Some(Message::from("hi")));
-    /// assert_eq!(conn.poll()?.to_message(), None); // NeedInput
+    /// assert_eq!(conn.poll()?.to_message()?, Some(Message::from("hi")));
+    /// assert_eq!(conn.poll()?.to_message()?, None); // NeedInput
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
-    #[must_use]
-    pub fn to_message(&self) -> Option<Message> {
-        Some(match self {
+    pub fn to_message(&self) -> Result<Option<Message>, WsError> {
+        Ok(Some(match self {
             Event::Text(text) => {
                 // budget: max_message: validated text, or a caller-built event
                 let mut owned = String::new();
-                owned.try_reserve_exact(text.len()).ok()?;
+                owned
+                    .try_reserve_exact(text.len())
+                    .map_err(|_| WsError::AllocationFailed)?;
                 owned.push_str(text);
                 Message::Text(owned)
             }
             Event::Binary(data) => {
                 // budget: max_message: validated data, or a caller-built event
                 let mut bytes = Vec::new();
-                bytes.try_reserve_exact(data.len()).ok()?;
+                bytes
+                    .try_reserve_exact(data.len())
+                    .map_err(|_| WsError::AllocationFailed)?;
                 bytes.extend_from_slice(data);
                 Message::Binary(bytes)
             }
-            Event::Ping(data) => Message::Ping(ControlPayload::new(data).ok()?),
-            Event::Pong(data) => Message::Pong(ControlPayload::new(data).ok()?),
-            Event::Close(frame) => owned_close(*frame),
-            Event::NeedInput | Event::Closed => return None,
-        })
+            Event::Ping(data) => Message::Ping(ControlPayload::new(data)?),
+            Event::Pong(data) => Message::Pong(ControlPayload::new(data)?),
+            Event::Close(frame) => Message::Close(owned_close(*frame)?),
+            Event::NeedInput | Event::Closed => return Ok(None),
+        }))
     }
 }
 
-fn owned_close(frame: Option<CloseFrame<'_>>) -> Message {
-    Message::Close(frame.map(Into::into))
+fn owned_close(frame: Option<CloseFrame<'_>>) -> Result<Option<crate::OwnedCloseFrame>, WsError> {
+    let Some(frame) = frame else { return Ok(None) };
+    if frame.reason.len() > 123 {
+        return Err(WsError::Refused(crate::CallRefusal::ReasonTooLong));
+    }
+    // budget: fixed: at most 123 bytes
+    let mut reason = String::new();
+    reason
+        .try_reserve_exact(frame.reason.len())
+        .map_err(|_| WsError::AllocationFailed)?;
+    reason.push_str(frame.reason);
+    Ok(Some(crate::OwnedCloseFrame {
+        code: frame.code,
+        reason,
+    }))
 }
 
 #[derive(Debug)]
 pub(crate) enum Polled<T> {
     Message(T),
-    Close(Message),
+    Close(Option<crate::OwnedCloseFrame>),
     Discarded,
     NeedInput,
     Closed,
@@ -207,7 +224,7 @@ impl Endpoint {
 ///
 /// client.send_text("hello").unwrap();
 /// let wire = client.output().to_vec();
-/// client.advance_output(wire.len());
+/// client.advance_output(wire.len()).unwrap();
 ///
 /// assert_eq!(server.feed(&wire), wire.len());
 /// match server.poll().unwrap() {
@@ -412,7 +429,7 @@ impl Connection {
     /// conn.release_memory();
     /// assert!(conn.memory_in_use() >= 100_000); // still pending: kept
     /// let n = conn.output().len();
-    /// conn.advance_output(n);
+    /// conn.advance_output(n).unwrap();
     /// conn.release_memory();
     /// assert_eq!(conn.memory_in_use(), 0);
     /// # Ok::<(), straumr_ws::WsError>(())

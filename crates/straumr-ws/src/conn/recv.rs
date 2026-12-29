@@ -692,6 +692,7 @@ enum Delivery {
 /// A complete reassembly can move into an owned message. Input slices
 /// already carry validation, including the UTF-8 proof for text.
 enum Parsed<'a> {
+    Loan(Lent),
     Event(Event<'a>),
     Text(&'a mut WipedText),
     Binary(&'a mut WipedVec),
@@ -701,6 +702,7 @@ impl<'a> Parsed<'a> {
     fn event(self) -> Event<'a> {
         match self {
             Self::Event(event) => event,
+            Self::Loan(_) => unreachable!("a reusable loan must be detached before conversion"),
             Self::Text(text) => Event::Text(text),
             Self::Binary(bytes) => Event::Binary(bytes),
         }
@@ -818,7 +820,10 @@ fn poll_inner<'r>(
                 }
                 reader.message = Reassembly::Delivered;
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                if delivery != Delivery::Own {
+                if delivery == Delivery::Reuse {
+                    return Ok(Parsed::Loan(Lent::Reassembled(f.kind)));
+                }
+                if delivery == Delivery::Borrow {
                     reader.lent = Some(Lent::Reassembled(f.kind));
                 }
                 return Ok(match f.kind {
@@ -950,7 +955,10 @@ fn poll_inner<'r>(
                     MessageKind::Binary => Event::Binary(payload),
                 };
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                if delivery != Delivery::Own {
+                if delivery == Delivery::Reuse {
+                    return Ok(Parsed::Loan(Lent::Input(kind, start, end)));
+                }
+                if delivery == Delivery::Borrow {
                     reader.lent = Some(Lent::Input(kind, start, end));
                 }
                 return Ok(Parsed::Event(event));
@@ -1018,13 +1026,22 @@ impl Connection {
             }
             other => match other.event() {
                 Event::NeedInput => return Ok(Polled::NeedInput),
-                Event::Close(frame) => return Ok(Polled::Close(owned_close(frame))),
+                Event::Close(frame) => {
+                    return Ok(Polled::Close(
+                        owned_close(frame).map_err(|e| self.writer.fail(e))?,
+                    ));
+                }
                 Event::Closed => return Ok(Polled::Closed),
-                Event::Ping(data) => Message::Ping(ControlPayload::new(data)?),
-                Event::Pong(data) => Message::Pong(ControlPayload::new(data)?),
+                Event::Ping(data) => {
+                    Message::Ping(ControlPayload::new(data).map_err(|e| self.writer.fail(e))?)
+                }
+                Event::Pong(data) => {
+                    Message::Pong(ControlPayload::new(data).map_err(|e| self.writer.fail(e))?)
+                }
                 data @ (Event::Text(_) | Event::Binary(_)) => data
                     .to_message()
-                    .ok_or_else(|| self.writer.fail(WsError::AllocationFailed))?,
+                    .map_err(|e| self.writer.fail(e))?
+                    .expect("data event"),
             },
         };
         Ok(Polled::Message(message))
@@ -1032,29 +1049,31 @@ impl Connection {
 
     pub(crate) fn poll_into(&mut self, into: &mut Vec<u8>) -> Result<Polled<Received>, WsError> {
         let parsed = poll_inner(&mut self.reader, &mut self.writer, Delivery::Reuse)?;
+        if let Parsed::Loan(lent) = parsed {
+            let kind = self.detach(lent, into).map_err(|e| self.writer.fail(e))?;
+            return Ok(Polled::Message(Received::Data(kind)));
+        }
         Ok(match parsed.event() {
-            Event::Text(_) | Event::Binary(_) => {
-                let Some(lent) = self.reader.lent.take() else {
-                    unreachable!("data delivery registered a loan")
-                };
-                let kind = self.detach(lent, into).map_err(|e| self.writer.fail(e))?;
-                Polled::Message(Received::Data(kind))
+            Event::Text(_) | Event::Binary(_) => unreachable!("data was detached above"),
+            Event::Close(frame) => {
+                Polled::Close(owned_close(frame).map_err(|e| self.writer.fail(e))?)
             }
-            Event::Close(frame) => Polled::Close(owned_close(frame)),
             Event::NeedInput => Polled::NeedInput,
             Event::Closed => Polled::Closed,
-            Event::Ping(data) => {
-                Polled::Message(Received::Control(Message::Ping(ControlPayload::new(data)?)))
-            }
-            Event::Pong(data) => {
-                Polled::Message(Received::Control(Message::Pong(ControlPayload::new(data)?)))
-            }
+            Event::Ping(data) => Polled::Message(Received::Ping(
+                ControlPayload::new(data).map_err(|e| self.writer.fail(e))?,
+            )),
+            Event::Pong(data) => Polled::Message(Received::Pong(
+                ControlPayload::new(data).map_err(|e| self.writer.fail(e))?,
+            )),
         })
     }
 
     pub(crate) fn poll_close_search<T>(&mut self) -> Result<Polled<T>, WsError> {
         Ok(match self.poll()? {
-            Event::Close(frame) => Polled::Close(owned_close(frame)),
+            Event::Close(frame) => {
+                Polled::Close(owned_close(frame).map_err(|e| self.writer.fail(e))?)
+            }
             Event::NeedInput => Polled::NeedInput,
             Event::Closed => Polled::Closed,
             _ => Polled::Discarded,
@@ -1071,8 +1090,11 @@ impl Connection {
     ///
     /// Returns `None`, changing nothing, when the last poll returned no data
     /// message, or when input was fed since. [`read_buf`](Self::read_buf) can
-    /// end the loan as well, so take the message before it. If the copy cannot allocate,
-    /// this returns `None` and the next poll reports [`WsError::AllocationFailed`].
+    /// end the loan as well, so take the message before it.
+    ///
+    /// # Errors
+    ///
+    /// A failed copy ends the connection and returns [`WsError::AllocationFailed`].
     ///
     /// # Examples
     ///
@@ -1083,16 +1105,18 @@ impl Connection {
     /// assert_eq!(conn.feed(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']), 8); // masked "hi"
     /// assert!(matches!(conn.poll()?, Event::Text(_)));
     /// let mut owned = Vec::new();
-    /// assert_eq!(conn.detach_message(&mut owned), Some(MessageKind::Text));
+    /// assert_eq!(conn.detach_message(&mut owned).unwrap(), Some(MessageKind::Text));
     /// assert_eq!(owned, b"hi");
-    /// assert_eq!(conn.detach_message(&mut owned), None); // already taken
+    /// assert_eq!(conn.detach_message(&mut owned).unwrap(), None); // already taken
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
-    pub fn detach_message(&mut self, into: &mut Vec<u8>) -> Option<MessageKind> {
-        let lent = self.reader.lent.take()?;
+    pub fn detach_message(&mut self, into: &mut Vec<u8>) -> Result<Option<MessageKind>, WsError> {
+        let Some(lent) = self.reader.lent.take() else {
+            return Ok(None);
+        };
         self.detach(lent, into)
-            .inspect_err(|_| self.reader.allocation_failed = true)
-            .ok()
+            .map(Some)
+            .map_err(|e| self.writer.fail(e))
     }
 
     fn detach(&mut self, lent: Lent, into: &mut Vec<u8>) -> Result<MessageKind, WsError> {

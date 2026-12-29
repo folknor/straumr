@@ -254,7 +254,7 @@ fn test_streamed_text_detach_moves_without_copy() {
                 Event::NeedInput => break,
                 Event::Text(_) => {
                     assert_eq!(
-                        conn.detach_message(&mut owned),
+                        conn.detach_message(&mut owned).unwrap(),
                         Some(straumr_ws::MessageKind::Text)
                     );
                 }
@@ -273,7 +273,7 @@ fn test_invalid_text_not_lent_for_detach() {
     let _feed_result = conn.feed(&[0x81, 0x82, 0, 0, 0, 0, 0xc0, 0x80]);
     assert_eq!(conn.poll().err(), Some(WsError::InvalidUtf8));
     let mut owned = Vec::new();
-    assert_eq!(conn.detach_message(&mut owned), None);
+    assert_eq!(conn.detach_message(&mut owned).unwrap(), None);
     assert!(owned.is_empty());
 }
 
@@ -285,5 +285,5 @@ fn test_detach_none_after_feed() {
     let _feed_result = conn.feed(&client_frame(0x1, true, b"abc"));
     assert!(matches!(conn.poll(), Ok(Event::Text("abc"))));
     let _feed_result = conn.feed(&client_frame(0x9, true, b""));
-    assert_eq!(conn.detach_message(&mut Vec::new()), None);
+    assert_eq!(conn.detach_message(&mut Vec::new()).unwrap(), None);
 }

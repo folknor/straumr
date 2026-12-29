@@ -16,7 +16,7 @@ fn test_close_server_initiated_completes() {
         decode_frames(server.output()),
         [(Opcode::Close, true, close_payload(1001, "restart"))]
     );
-    server.advance_output(usize::MAX);
+    server.advance_output(usize::MAX).unwrap();
     // The application may not send anything after a Close frame.
     assert!(matches!(
         server.send_text("x"),
@@ -89,7 +89,7 @@ fn buffered_peer_close_survives_eof_until_echo_drains() {
     assert!(matches!(client.poll(), Ok(Event::Close(Some(_)))));
     assert_eq!(client.state(), State::Closed);
     assert!(!client.should_close_transport());
-    client.advance_output(usize::MAX);
+    client.advance_output(usize::MAX).unwrap();
     assert!(client.should_close_transport());
     assert_eq!(client.next_deadline(), None);
 }
@@ -100,7 +100,7 @@ fn test_close_client_initiated_completes() {
     let mut server = Connection::server();
     client.close(CloseCode::NORMAL, "done").unwrap();
     let wire = client.output().to_vec();
-    client.advance_output(wire.len());
+    client.advance_output(wire.len()).unwrap();
     let (events, reply) = drive(&mut server, &[&wire], false);
     assert_eq!(events, [Ev::Close(Some((1000, "done".into())))]);
     let (events, out) = drive(&mut client, &[&reply], false);
@@ -148,7 +148,7 @@ fn test_pong_pending_written_before_close() {
 fn test_eof_while_closing_reports_1006() {
     let mut server = Connection::server();
     server.close(CloseCode::NORMAL, "").unwrap();
-    server.advance_output(usize::MAX);
+    server.advance_output(usize::MAX).unwrap();
     let (events, out) = drive(&mut server, &[], true);
     assert_eq!(events, [Ev::Err(WsError::UnexpectedEof)]);
     assert!(out.is_empty());
@@ -170,7 +170,7 @@ fn test_failure_after_close_sent_queues_nothing() {
     // second Close frame.
     let mut server = Connection::server();
     server.close(CloseCode::NORMAL, "").unwrap();
-    server.advance_output(usize::MAX);
+    server.advance_output(usize::MAX).unwrap();
     let (events, out) = drive(&mut server, &[&server_frame(0x1, true, b"x")], false);
     assert_eq!(events, [Ev::Err(WsError::UnmaskedFrame)]);
     assert!(out.is_empty());

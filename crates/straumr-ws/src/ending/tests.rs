@@ -1,4 +1,5 @@
 use super::*;
+use crate::Message;
 
 #[test]
 fn test_ending_search_is_bounded_in_bytes_and_reads() {
@@ -17,7 +18,7 @@ const NOW: Duration = Duration::ZERO;
 const LATE: Duration = Duration::from_secs(5);
 
 fn receive(driver: &mut Driver, now: Duration, turn: &mut Attempts) -> Step<Message> {
-    driver.receive(now, turn, Connection::poll_message, core::convert::identity)
+    driver.receive(now, turn, Connection::poll_message, Message::Close)
 }
 
 fn closing(allowance: usize, leftover: &[u8]) -> Driver {
@@ -1255,7 +1256,8 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
         .with_keepalive(crate::Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
     conn.on_time(Millis(60_000)).unwrap();
     conn.send_text("x").unwrap();
-    conn.advance_output(conn.output().len());
+    let len = conn.output().len();
+    conn.advance_output(len).unwrap();
     let start = std::time::Instant::now();
     let epoch = Epoch::new(&conn, start);
     let driver = Driver::new(conn, &[]);

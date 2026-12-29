@@ -159,7 +159,7 @@ pub fn drive(conn: &mut Connection, pieces: &[&[u8]], eof: bool) -> (Vec<Ev>, Ve
             }
         };
         let o = conn.output().to_vec();
-        conn.advance_output(o.len());
+        conn.advance_output(o.len()).unwrap();
         out.extend_from_slice(&o);
         if stop {
             return (events, out);

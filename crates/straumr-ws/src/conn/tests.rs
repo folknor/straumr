@@ -100,7 +100,7 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
     assert!(matches!(server.poll(), Ok(Event::Close(None))));
     server.start_ending(Duration::ZERO);
     assert!(!server.should_close_transport());
-    server.advance_output(usize::MAX);
+    server.advance_output(usize::MAX).unwrap();
     assert!(server.should_close_transport());
     assert_eq!(server.next_deadline(), None);
     assert_eq!(server.close_deadline(), Some(Millis(5000)));
@@ -110,7 +110,7 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
     let mut client = Connection::try_client().unwrap();
     assert_eq!(client.feed(&[0x88, 0]), 2);
     assert!(matches!(client.poll(), Ok(Event::Close(None))));
-    client.advance_output(usize::MAX);
+    client.advance_output(usize::MAX).unwrap();
     assert!(!client.transport_end(Drain::Drained));
     assert!(client.transport_end(Drain::Abandoned));
     assert_eq!(client.on_time(Millis(7)), Ok(Tick::Nothing));
@@ -290,9 +290,9 @@ fn test_output_advance_compacts_written_prefix() {
         conn.send_binary(&[0u8; 1000]).unwrap();
     }
     let total = conn.output().len();
-    conn.advance_output(70_000);
+    conn.advance_output(70_000).unwrap();
     assert_eq!(conn.output().len(), total - 70_000);
-    conn.advance_output(usize::MAX);
+    conn.advance_output(usize::MAX).unwrap();
     assert!(conn.output().is_empty());
 }
 
@@ -459,7 +459,7 @@ fn protocol_contract_release_abandoned_input() {
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     conn.feed_all(&[masked(8, true, b""), masked(1, true, b"ignored")].concat());
     assert!(matches!(conn.poll(), Ok(Event::Close(None))));
-    conn.advance_output(usize::MAX);
+    conn.advance_output(usize::MAX).unwrap();
     conn.release_memory();
     assert_eq!(conn.memory_in_use(), 0);
     assert_eq!(conn.feed(b"ignored"), 0);
@@ -500,7 +500,7 @@ fn output_accepted_before_a_mask_failure_still_leaves() {
         assert!(conn.poll().is_err());
         assert_eq!(conn.output(), queued);
         assert!(!conn.should_close_transport());
-        conn.advance_output(queued.len());
+        conn.advance_output(queued.len()).unwrap();
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());
     }
@@ -514,15 +514,15 @@ fn an_unwritten_pong_ends_with_the_peers_close() {
     for (written, left) in [(0, &b""[..]), (1, b"\x01p")] {
         let mut conn = Connection::server();
         conn.close(CloseCode::NORMAL, "").unwrap();
-        conn.advance_output(usize::MAX);
+        conn.advance_output(usize::MAX).unwrap();
         conn.feed_all(&wire);
         assert!(matches!(conn.poll(), Ok(Event::Ping(b"p"))));
         assert_eq!(conn.output(), b"\x8a\x01p");
-        conn.advance_output(written);
+        conn.advance_output(written).unwrap();
         assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
         // A frame that has begun to leave is never cut.
         assert_eq!(conn.output(), left);
-        conn.advance_output(usize::MAX);
+        conn.advance_output(usize::MAX).unwrap();
         assert!(conn.should_close_transport());
     }
 }
@@ -539,7 +539,7 @@ fn a_deferred_pong_never_follows_the_last_close() {
             conn.feed_all(&masked(9, true, &[byte; 125]));
             assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
             if byte == 1 {
-                conn.advance_output(1);
+                conn.advance_output(1).unwrap();
             } else if byte == 2 {
                 conn.send_text("").unwrap();
             }
@@ -552,7 +552,7 @@ fn a_deferred_pong_never_follows_the_last_close() {
             Ok(Event::Close(_)) | Err(WsError::UnmaskedFrame)
         ));
         assert_eq!(conn.output(), [&before[..], &close].concat());
-        conn.advance_output(usize::MAX);
+        conn.advance_output(usize::MAX).unwrap();
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());
     }
@@ -610,7 +610,7 @@ fn protocol_contract_latest_pong_survives_backpressure() {
         assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
     };
     ping(&mut conn, 1);
-    conn.advance_output(1);
+    conn.advance_output(1).unwrap();
     ping(&mut conn, 2);
     conn.send_text("").unwrap();
     let before = conn.output().to_vec();
@@ -618,7 +618,7 @@ fn protocol_contract_latest_pong_survives_backpressure() {
         ping(&mut conn, byte);
         assert_eq!(conn.output(), before);
     }
-    conn.advance_output(before.len());
+    conn.advance_output(before.len()).unwrap();
     assert_eq!(conn.output(), [&[0x8a, 125][..], &[7; 125]].concat());
 }
 
@@ -721,14 +721,17 @@ fn a_drained_input_window_follows_retain() {
         assert_eq!(conn.memory_in_use(), 0);
         let mut conn = used();
         assert_eq!(conn.read_buf().len(), 4096);
-        assert_eq!(conn.detach_message(&mut Vec::new()), None);
+        assert_eq!(conn.detach_message(&mut Vec::new()).unwrap(), None);
         let mut conn = used();
         assert_eq!(conn.feed(&masked(9, true, b"")), 6);
         assert_eq!(conn.memory_in_use(), 4096);
         assert!(matches!(conn.poll(), Ok(Event::Ping(b""))));
         let mut conn = used();
         let mut into = Vec::new();
-        assert_eq!(conn.detach_message(&mut into), Some(MessageKind::Binary));
+        assert_eq!(
+            conn.detach_message(&mut into).unwrap(),
+            Some(MessageKind::Binary)
+        );
         assert_eq!(into, [7; 50_000]);
     }
     // One that is not over it stays, and so does no input past the limit of the buffer.
@@ -746,7 +749,10 @@ fn a_drained_input_window_follows_retain() {
     assert!(matches!(conn.poll(), Ok(Event::Text("ab"))));
     let _ = conn.read_buf();
     let mut into = Vec::new();
-    assert_eq!(conn.detach_message(&mut into), Some(MessageKind::Text));
+    assert_eq!(
+        conn.detach_message(&mut into).unwrap(),
+        Some(MessageKind::Text)
+    );
     assert_eq!(into, b"ab");
 }
 
@@ -781,7 +787,7 @@ fn an_input_window_grows_within_a_message_whatever_retain_is() {
     assert_eq!(conn.read_buf().len(), 8192);
     assert_eq!(conn.feed(&masked(9, true, b"hi")), 8);
     assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
-    conn.advance_output(usize::MAX);
+    conn.advance_output(usize::MAX).unwrap();
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.read_buf().len(), 8192);
     assert_eq!(conn.feed(&masked(0, true, b"")), 6);
@@ -847,7 +853,7 @@ fn receive_owned_text_across_move_threshold() {
             assert!(
                 matches!(conn.poll_message(), Ok(Polled::Message(Message::Text(s))) if s == text)
             );
-            assert_eq!(conn.detach_message(&mut Vec::new()), None);
+            assert_eq!(conn.detach_message(&mut Vec::new()).unwrap(), None);
         }
     }
 }

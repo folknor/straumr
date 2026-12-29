@@ -49,7 +49,7 @@ fn run_reads(conn: &mut Connection, reads: &[&[u8]], expected: &[Ev]) -> Vec<u8>
             let output = conn.output();
             out.extend_from_slice(output);
             let written = output.len();
-            conn.advance_output(written);
+            conn.advance_output(written).unwrap();
             if stop {
                 break;
             }

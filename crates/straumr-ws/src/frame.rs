@@ -190,7 +190,12 @@ impl ControlPayload {
             return Err(WsError::Refused(CallRefusal::ControlTooLong));
         }
         // budget: fixed: at most MAX_CONTROL_PAYLOAD bytes
-        Ok(Self(bytes.into()))
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| WsError::AllocationFailed)?;
+        payload.extend_from_slice(bytes);
+        Ok(Self(payload.into_boxed_slice()))
     }
 }
 

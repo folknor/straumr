@@ -48,7 +48,7 @@ fn frames(rounds: usize) -> Vec<u8> {
             .unwrap();
         let n = client.output().len();
         wire.extend_from_slice(client.output());
-        client.advance_output(n);
+        client.advance_output(n).unwrap();
     }
     wire
 }

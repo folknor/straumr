@@ -101,7 +101,7 @@ fn test_memory_per_connection_matches_formula() {
     drive(&mut conn, &small, 1, "idle release");
     conn.send_text("reply").unwrap();
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     conn.release_memory();
     assert_eq!(conn.memory_in_use(), 0);
     assert_eq!(GLOBAL.current(), base);
@@ -122,7 +122,7 @@ fn test_memory_per_connection_matches_formula() {
         conn.send_text("ok").unwrap();
     }
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     let before = GLOBAL.allocations();
     for _ in 0..10 {
         drive(&mut conn, &wire, 3_000, "small messages");
@@ -130,7 +130,7 @@ fn test_memory_per_connection_matches_formula() {
             conn.send_text("ok").unwrap();
         }
         let n = conn.output().len();
-        conn.advance_output(n);
+        conn.advance_output(n).unwrap();
     }
     assert_eq!(
         GLOBAL.allocations() - before,
@@ -180,7 +180,7 @@ fn test_memory_per_connection_matches_formula() {
         conn.send_prepared(&prepared).unwrap();
     }
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     let before = GLOBAL.allocations();
     for round in 0..10 {
         drive(&mut conn, &fragments, 200, "fragments and pings");
@@ -189,7 +189,7 @@ fn test_memory_per_connection_matches_formula() {
             conn.send_prepared(&prepared).unwrap();
         }
         let n = conn.output().len();
-        conn.advance_output(n);
+        conn.advance_output(n).unwrap();
     }
     assert_eq!(
         GLOBAL.allocations() - before,
@@ -283,8 +283,7 @@ fn test_memory_per_connection_matches_formula() {
     assert_eq!(FAILURES.load(Relaxed), 2);
 
     // Lowering the budget behind queued data defers a Pong. Making room
-    // for it fails in advance_output. Poll only delivers the latched error.
-    // Releasing memory before that poll does not lose it, and a wipe does.
+    // for it fails in advance_output. Poll must not deliver that error a second time.
     for (release, wipe) in [(false, false), (true, false), (true, true)] {
         let before = FAILURES.load(Relaxed);
         let mut conn = Connection::server();
@@ -293,7 +292,7 @@ fn test_memory_per_connection_matches_formula() {
         conn.feed_all(&common::client_frame(9, true, &[1; 125]));
         assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
         GLOBAL.fail_above(400);
-        conn.advance_output(200);
+        let failed = conn.advance_output(200);
         GLOBAL.fail_above(usize::MAX);
         assert_eq!(FAILURES.load(Relaxed), before + 1);
         if release {
@@ -302,12 +301,24 @@ fn test_memory_per_connection_matches_formula() {
         if wipe {
             conn.wipe();
             assert_eq!(conn.memory_in_use(), 0);
-        } else {
-            assert_eq!(conn.poll().unwrap_err(), WsError::AllocationFailed);
         }
+        assert_eq!(failed, Err(WsError::AllocationFailed));
         assert!(matches!(conn.poll(), Ok(Event::Closed)));
         assert_eq!(FAILURES.load(Relaxed), before + 1);
     }
+
+    let mut conn = Connection::server();
+    conn.feed_all(&common::client_frame(2, true, &[7; 1024]));
+    let event = conn.poll().unwrap();
+    let before = FAILURES.load(Relaxed);
+    GLOBAL.fail_above(512);
+    let copied = event.to_message();
+    let detached = conn.detach_message(&mut Vec::new());
+    GLOBAL.fail_above(usize::MAX);
+    assert_eq!(copied, Err(WsError::AllocationFailed));
+    assert_eq!(detached, Err(WsError::AllocationFailed));
+    assert!(matches!(conn.poll(), Ok(Event::Closed)));
+    assert_eq!(FAILURES.load(Relaxed), before + 1);
 
     // A doubled output allocation fails, but the additional frame still fits.
     let mut conn = Connection::server();

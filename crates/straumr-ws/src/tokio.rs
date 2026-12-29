@@ -529,7 +529,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_recv(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Option<Result<Message, Error>>> {
-        self.poll_receive(turn, Connection::poll_message, core::convert::identity)
+        self.poll_receive(turn, Connection::poll_message, Message::Close)
     }
 
     fn poll_recv_into(
@@ -537,14 +537,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         turn: &mut Turn<'_, '_>,
         into: &mut Vec<u8>,
     ) -> Poll<Option<Result<Received, Error>>> {
-        self.poll_receive(turn, |conn| conn.poll_into(into), Received::Control)
+        self.poll_receive(turn, |conn| conn.poll_into(into), Received::Close)
     }
 
     fn poll_receive<T>(
         &mut self,
         turn: &mut Turn<'_, '_>,
         mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
-        wrap_close: impl Fn(Message) -> T,
+        wrap_close: impl Fn(Option<crate::OwnedCloseFrame>) -> T,
     ) -> Poll<Option<Result<T, Error>>> {
         let result = self.pump(turn, |driver, now, attempts| {
             driver.receive(now, attempts, &mut poll_message, &wrap_close)

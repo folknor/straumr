@@ -65,25 +65,13 @@ Keep a raw header inspection API. Give the engine a checked header with a data s
 
 ## WSK-019 - Control messages can hold data
 
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`ControlPayload` already bounds owned Ping and Pong. Carry its borrowed equivalent through `Event`, automatic replies and manual sends. `Received::Control(Message)` can hold text or binary. `Polled::Close(Message)` can hold a Ping. Use a control-only enum and carry a close payload directly in the terminal result. Represent data as text or bytes until the encoding boundary instead of a kind and unrelated byte slice.
+Received and terminal delivery now distinguish every control from data. Borrowed Ping and Pong still use arbitrary slices. Local sends still pair a data kind with unrelated bytes.
 
 ## WSK-020 - A close can have a reason without a code, and a code that may not be sent
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
 
 `CloseCode::new` admits every integer. `CloseFrame` and `OwnedCloseFrame` admit reporting codes and unbounded reasons. `Writer::close` accepts an optional code beside a reason, although its only no-code caller passes an empty reason. `ReasonWithoutCode` is consequently unreachable through today's public calls. Use empty or status with a bounded UTF-8 reason, distinguish a wire status from a reported outcome, and authorize initiation separately from echo. `parse_close` currently uses None for both an empty Close and an inconclusive prefix, and can return a frame for a valid but unfinished prefix. Its prefix caller correctly discards success. Split prefix validation from completed construction so only the latter can produce a frame.
-
-## WSK-021 - No message, a closed connection and a failed allocation read alike
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Owned delivery conflates absence and failure.** Event::to_message returns None for NeedInput, Closed, invalid manually built controls and failed data allocation. The internal poll_message path recovers the distinction by matching other variants first. detach_message returns None on allocation failure and stores a flag for a later poll. `advance_output` also stores that reader flag if moving a deferred Pong into output fails, after failing the writer immediately. Return Result<Option<_>, _> for optional copies and detachment, and a Result from advancement, with one connection-owned terminal error if delayed delivery is needed. Test direct and driver use with a failing allocator and assert one failure event. ControlPayload::new and owned_close still use infallible small allocations. A fixed-size owned control representation would remove that difference.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`Event::to_message` folds need-input, closed, invalid caller-built control and failed data allocation into None. `detach_message` similarly conflates an absent loan with failed allocation, reporting the latter on a later poll. Return a fallible conversion on a message event and a fallible optional detach. For reusable delivery, have the parsed data carry the loan location directly. `poll_into` currently recovers it from a side slot with an unreachable branch.
 
 ## WSK-022 - What an opcode, a length and a mask mean is written several times
 

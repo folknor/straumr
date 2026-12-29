@@ -221,7 +221,7 @@ impl Connection {
     /// let _ = server.poll()?;
     /// assert!(!server.should_close_transport()); // our Close is not written yet
     /// let n = server.output().len();
-    /// server.advance_output(n);
+    /// server.advance_output(n).unwrap();
     /// assert!(server.should_close_transport());
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```

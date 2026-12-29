@@ -1129,7 +1129,8 @@ fn test_driver_opening_debug_omits_wire_values() {
     let accepted = straumr_ws::Acceptor::with_policy(policy.clone())
         .accept(opening.request())
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .buffered();
     assert_eq!(accepted.handshake.selected_protocol(), Some("token42"));
     let decision = policy.check(&accepted.handshake).unwrap();
     let (answer, _) = client.verify_head(&accepted.response).unwrap().unwrap();

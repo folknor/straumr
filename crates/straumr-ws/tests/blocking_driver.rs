@@ -505,7 +505,7 @@ fn test_blocking_nothing_is_written_after_the_close_deadline() {
             let mut buffer = b"keep this".to_vec();
             assert!(matches!(
                 ws.read_into(&mut buffer),
-                Ok(straumr_ws::Received::Control(message)) if message.is_close()
+                Ok(straumr_ws::Received::Close(_))
             ));
             assert_eq!(buffer, b"keep this");
         }

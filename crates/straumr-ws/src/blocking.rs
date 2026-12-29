@@ -674,7 +674,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See [`from_upgraded`](Self::from_upgraded).
     pub fn read(&mut self) -> Result<Message, Error> {
-        self.receive(Connection::poll_message, core::convert::identity)
+        self.receive(Connection::poll_message, Message::Close)
     }
 
     /// As [`read`](Self::read), with a data message moved into `into`
@@ -701,13 +701,13 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn read_into(&mut self, into: &mut Vec<u8>) -> Result<Received, Error> {
-        self.receive(|conn| conn.poll_into(into), Received::Control)
+        self.receive(|conn| conn.poll_into(into), Received::Close)
     }
 
     fn receive<T>(
         &mut self,
         mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
-        wrap_close: impl Fn(Message) -> T,
+        wrap_close: impl Fn(Option<crate::OwnedCloseFrame>) -> T,
     ) -> Result<T, Error> {
         let mut turn = Attempts::blocking();
         let message = self.pump(&mut turn, |driver, now, turn| {

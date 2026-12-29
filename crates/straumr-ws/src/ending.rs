@@ -8,11 +8,11 @@ use std::{io, sync::Arc, task::Poll, time::Duration};
 use straumr_time::{LAST_ANSWER_TIME, is_news_of_loss, over};
 
 use crate::{
+    OwnedCloseFrame,
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
     error::{Error, WsError, is_timeout, said_by_peer},
     keepalive::Millis,
-    message::Message,
     tuning::{SEARCH_READ, SEARCH_RETRIES},
 };
 
@@ -214,7 +214,7 @@ impl Attempts {
 enum Delivery {
     Reading,
     /// No more parsing. Hold the outcome across pending writes and shutdown.
-    Last(Result<Message, Error>),
+    Last(Result<Option<OwnedCloseFrame>, Error>),
     /// One remaining error at most, including a failed echo or shutdown. It stays here
     /// while [`finish`](Driver::finish) or [`end`](Driver::end) tears the stream down, so a
     /// receive can still tell it if that call is given up.
@@ -478,7 +478,11 @@ impl Driver {
         match result {
             Ok(0) => self.write_error(now, turn, io::ErrorKind::WriteZero.into()),
             Ok(n) => {
-                self.conn.advance_output(n);
+                if let Err(error) = self.conn.advance_output(n) {
+                    if matches!(self.delivery, Delivery::Reading) {
+                        self.hold(now, Err(error));
+                    }
+                }
                 self.dirty = true;
             }
             Err(e) => self.write_error(now, turn, e),
@@ -631,7 +635,7 @@ impl Driver {
         self.drain(now, turn)
     }
 
-    fn hold(&mut self, now: Duration, outcome: Result<Message, WsError>) {
+    fn hold(&mut self, now: Duration, outcome: Result<Option<OwnedCloseFrame>, WsError>) {
         self.conn.start_ending(now);
         self.delivery =
             Delivery::Last(outcome.map_err(|e| self.write_failure().unwrap_or(Error::Protocol(e))));
@@ -797,7 +801,7 @@ impl Driver {
         now: Duration,
         turn: &mut Attempts,
         mut poll: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
-        wrap_close: impl FnOnce(Message) -> T,
+        wrap_close: impl FnOnce(Option<OwnedCloseFrame>) -> T,
     ) -> Step<T> {
         let late = self.watch(now);
         let fresh = matches!(turn.read, Some(ReadFeedback::Bytes(_)));
@@ -866,7 +870,7 @@ impl Driver {
         self.deliver(now, turn).map(|result| result.map(wrap_close))
     }
 
-    fn deliver(&mut self, now: Duration, turn: &mut Attempts) -> Step<Message> {
+    fn deliver(&mut self, now: Duration, turn: &mut Attempts) -> Step<Option<OwnedCloseFrame>> {
         if let Delivery::Ended(error) = &mut self.delivery {
             if let Some(e) = error.take() {
                 return Ok(Err(e));

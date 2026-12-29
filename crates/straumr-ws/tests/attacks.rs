@@ -367,7 +367,7 @@ fn test_attack_injected_masks_follow_source_across_refills() {
         conn.send_binary(b"x").unwrap();
         let [a, b, c, d] = word.to_le_bytes();
         assert_eq!(conn.output(), [0x82, 0x81, a, b, c, d, b'x' ^ a]);
-        conn.advance_output(7);
+        conn.advance_output(7).unwrap();
     }
     // Debug hides the masking batch.
     let text = format!("{conn:?}");
@@ -544,7 +544,7 @@ fn test_attack_extreme_arguments_never_panic() {
             .with_retain(usize::MAX),
     );
     conn.commit(usize::MAX);
-    conn.advance_output(usize::MAX);
+    conn.advance_output(usize::MAX).unwrap();
     let _on_time_result = conn.on_time(Millis(u64::MAX));
     let _send_binary_result = conn.send_binary(&[]);
     let _close_result = conn.close(CloseCode::new(u16::MAX), "");

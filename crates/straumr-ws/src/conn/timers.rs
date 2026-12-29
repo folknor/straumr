@@ -62,7 +62,6 @@ pub(super) struct Clock {
     stuck: Option<Point>,
     /// That was seen with nothing queued: it is a flush that waits.
     flush_waits: bool,
-    pub(super) advanced: bool,
     /// When new input bytes were last noticed: by a driver as it reads them,
     /// otherwise by the tick after them. The start, before there were any.
     last_rx: Option<Point>,
@@ -89,7 +88,6 @@ impl Default for Clock {
             write: Timeout::Off,
             stuck: None,
             flush_waits: false,
-            advanced: false,
             last_rx: None,
             ping_attempted: false,
             message_timer: ProgressTimer::default(),
@@ -320,7 +318,7 @@ impl Connection {
     /// let mut conn = Connection::server().with_write_timeout(Duration::from_secs(10));
     /// conn.send_text("hi")?;
     /// conn.output_blocked(Millis(0))?;
-    /// conn.advance_output(1); // some room after all
+    /// conn.advance_output(1).unwrap(); // some room after all
     /// conn.output_blocked(Millis(7_000))?;
     /// assert_eq!(conn.next_deadline(), Some(Millis(17_000)));
     /// assert_eq!(conn.output_blocked(Millis(17_000)), Err(WsError::WriteTimeout));
@@ -453,7 +451,7 @@ impl Connection {
             self.start_ending(self.last_sample());
         }
         // A previous writer cannot furnish evidence of a transport flush.
-        self.clock.advanced
+        self.stats().bytes_out != 0
     }
 
     /// A driver knows when the bytes arrived, even when it returns an

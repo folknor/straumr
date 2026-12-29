@@ -217,7 +217,7 @@ impl End {
             }
             self.assert_bounds();
         }
-        from.conn.advance_output(take);
+        from.conn.advance_output(take).unwrap();
         from.assert_bounds();
         self.assert_bounds();
         messages

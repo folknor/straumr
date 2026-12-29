@@ -293,7 +293,7 @@ fn run(seed: u64, constrained: bool) -> bool {
                     p.input.extend(&peer.output()[..n]);
                     p.reader.take()
                 };
-                peer.advance_output(n);
+                peer.advance_output(n).unwrap();
                 if let Some(w) = waker {
                     w.wake();
                 }

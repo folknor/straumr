@@ -23,7 +23,7 @@ fn editor_tool() -> Keepalive {
 
 fn drain(conn: &mut Connection) -> Vec<(Opcode, bool, Vec<u8>)> {
     let out = conn.output().to_vec();
-    conn.advance_output(out.len());
+    conn.advance_output(out.len()).unwrap();
     decode_frames(&out)
 }
 
@@ -266,7 +266,7 @@ fn test_close_timeout_without_keepalive() {
     let mut conn = Connection::server();
     conn.close(CloseCode::NORMAL, "").unwrap();
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     assert_eq!(conn.on_time(Millis(0)), Ok(straumr_ws::Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(5_000)));
     assert_eq!(conn.on_time(Millis(5_000)), Err(WsError::CloseTimeout));

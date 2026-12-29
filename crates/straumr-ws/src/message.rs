@@ -168,8 +168,12 @@ pub enum MessageKind {
 pub enum Received {
     /// A data message, now in the caller's buffer. Text is valid UTF-8.
     Data(MessageKind),
-    /// A Ping, Pong or Close.
-    Control(Message),
+    /// A received Ping.
+    Ping(ControlPayload),
+    /// A received Pong.
+    Pong(ControlPayload),
+    /// The peer's Close, possibly without a status.
+    Close(Option<OwnedCloseFrame>),
 }
 
 /// A connection's counters, for metrics and rate limiting (frame floods,

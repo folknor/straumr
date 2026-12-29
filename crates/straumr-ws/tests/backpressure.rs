@@ -79,7 +79,7 @@ fn test_output_budget_drain_then_send_again() {
     let mut conn = budgeted(1000);
     conn.send_binary(&[0; 996]).unwrap();
     assert_eq!(conn.send_text("x"), Err(WsError::OutputFull));
-    conn.advance_output(500);
+    conn.advance_output(500).unwrap();
     conn.send_text("x").unwrap();
     // Fragments are refused whole too.
     assert_eq!(
@@ -97,7 +97,7 @@ fn test_output_budget_exact_after_the_queue_was_compacted() {
     for _ in 0..99 {
         conn.send_binary(&[0; 1000]).unwrap();
     }
-    conn.advance_output(70_000);
+    conn.advance_output(70_000).unwrap();
     let pending = 99 * 1004 - 70_000;
     let _feed_result = conn.feed(&client_frame(0x9, true, &[7; 125]));
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
@@ -139,7 +139,10 @@ fn test_detach_message_matches_event_both_paths() {
     let _feed_result = conn.feed(&client_frame(0x2, true, &[1, 2, 3]));
     assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
     let mut owned = vec![9; 10];
-    assert_eq!(conn.detach_message(&mut owned), Some(MessageKind::Binary));
+    assert_eq!(
+        conn.detach_message(&mut owned).unwrap(),
+        Some(MessageKind::Binary)
+    );
     assert_eq!(owned, [1, 2, 3]);
     // Reassembled: swapped, no copy.
     let mut conn = Connection::server();
@@ -149,13 +152,16 @@ fn test_detach_message_matches_event_both_paths() {
     assert!(matches!(conn.poll(), Ok(Event::Text("Hello"))));
     let mut owned = Vec::with_capacity(1000);
     let old = owned.as_ptr();
-    assert_eq!(conn.detach_message(&mut owned), Some(MessageKind::Text));
+    assert_eq!(
+        conn.detach_message(&mut owned).unwrap(),
+        Some(MessageKind::Text)
+    );
     assert_eq!(owned, b"Hello");
     assert_ne!(owned.as_ptr(), old);
     // Not after a control frame, and not twice.
     let _feed_result = conn.feed(&client_frame(0x9, true, b""));
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
-    assert_eq!(conn.detach_message(&mut owned), None);
+    assert_eq!(conn.detach_message(&mut owned).unwrap(), None);
     assert_eq!(owned, b"Hello", "nothing changes on None");
     // The next message still arrives whole after a swap.
     let _feed_result = conn.feed(&client_frame(0x1, false, b"a"));
@@ -180,7 +186,7 @@ fn test_detach_message_after_feed_refused() {
     // Feeding may compact the buffer under the lent bytes.
     let _feed_result = conn.feed(&[0; 200]);
     let mut owned = Vec::new();
-    assert_eq!(conn.detach_message(&mut owned), None);
+    assert_eq!(conn.detach_message(&mut owned).unwrap(), None);
 }
 
 #[test]
@@ -256,7 +262,7 @@ fn test_send_owned_messages_and_to_message() {
     let _feed_result = server.feed(&client_frame(0x8, true, &[0x03, 0xE8, b'o', b'k']));
     let event = server.poll().unwrap();
     assert_eq!(
-        event.to_message(),
+        event.to_message().unwrap(),
         Some(Message::Close(Some(OwnedCloseFrame {
             code: CloseCode::NORMAL,
             reason: "ok".into()
@@ -276,7 +282,7 @@ fn test_stats_count_both_directions() {
     assert_eq!(events.len(), 4);
     conn.send_text("reply").unwrap();
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     let s = conn.stats();
     assert_eq!(s.bytes_in, wire.len() as u64);
     assert_eq!(
@@ -320,7 +326,7 @@ fn test_release_memory_keeps_pending_frees_idle() {
     let _feed_result = conn.feed(&client_frame(0x0, true, b"b"));
     assert!(matches!(conn.poll(), Ok(Event::Text(_))));
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     conn.release_memory();
     assert_eq!(conn.memory_in_use(), 0);
     // And the connection still works afterwards.
@@ -334,7 +340,7 @@ fn test_retain_shrinks_buffers_after_burst() {
     let mut conn = Connection::server().with_limits(limits);
     conn.send_binary(&[0; 100_000]).unwrap();
     let n = conn.output().len();
-    conn.advance_output(n);
+    conn.advance_output(n).unwrap();
     assert!(
         conn.memory_in_use() <= 64 * 1024,
         "output shrunk after drain"
@@ -433,8 +439,14 @@ fn control_payload_checks_the_wire_limit_before_queueing() {
         ControlPayload::new(&[0; 126]),
         Err(WsError::Refused(CallRefusal::ControlTooLong))
     );
-    assert_eq!(Event::Ping(&[0; 126]).to_message(), None);
-    assert_eq!(Event::Pong(&[0; 126]).to_message(), None);
+    assert_eq!(
+        Event::Ping(&[0; 126]).to_message(),
+        Err(WsError::Refused(CallRefusal::ControlTooLong))
+    );
+    assert_eq!(
+        Event::Pong(&[0; 126]).to_message(),
+        Err(WsError::Refused(CallRefusal::ControlTooLong))
+    );
     let mut server = Connection::server();
     for message in [Message::Ping(max.clone()), Message::Pong(max)] {
         server.send(&message).unwrap();
@@ -493,8 +505,8 @@ fn test_commit_and_advance_huge_counts_saturate() {
 
     let mut conn = Connection::server();
     conn.send_text("abc").unwrap();
-    conn.advance_output(1);
-    conn.advance_output(usize::MAX);
+    conn.advance_output(1).unwrap();
+    conn.advance_output(usize::MAX).unwrap();
     assert!(conn.output().is_empty());
 }
 
@@ -530,7 +542,7 @@ fn test_pong_behind_user_frame_kept() {
         [0x8A, 0x01, b'1', 0x81, 0x01, b'x', 0x8A, 0x01, b'2']
     );
     // A partly written Pong is never rewritten either.
-    conn.advance_output(7);
+    conn.advance_output(7).unwrap();
     let _feed_result = conn.feed(&client_frame(0x9, true, b"3"));
     assert!(matches!(conn.poll().unwrap(), Event::Ping(b"3")));
     assert_eq!(conn.output(), [0x01, b'2', 0x8A, 0x01, b'3']);

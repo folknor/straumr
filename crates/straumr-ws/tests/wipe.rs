@@ -126,12 +126,12 @@ fn test_freed_buffers_hold_no_message_bytes() {
         // written, then is freed once the output is.
         conn.send_text(&big).unwrap();
         let n = conn.output().len();
-        conn.advance_output(n);
+        conn.advance_output(n).unwrap();
         // A small message kept for reuse, then `release_memory`.
         assert_eq!(receive(&mut conn, &single), small.len());
         conn.send_text(&small).unwrap();
         let n = conn.output().len();
-        conn.advance_output(n);
+        conn.advance_output(n).unwrap();
         conn.release_memory();
         // The current buffers, at the end.
         assert_eq!(receive(&mut conn, &single), small.len());

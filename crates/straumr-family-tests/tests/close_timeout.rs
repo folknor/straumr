@@ -102,7 +102,7 @@ fn engine(role: Role, room: Room) {
     assert_eq!(conn.state(), State::Closed);
     if room == Room::Everything {
         let n = conn.output().len();
-        conn.advance_output(n);
+        conn.advance_output(n).unwrap();
     }
     let limit = u64::try_from(Keepalive::DEFAULT_CLOSE_TIMEOUT.as_millis()).unwrap();
     conn.on_time(Millis(0)).unwrap();

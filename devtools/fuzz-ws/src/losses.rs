@@ -362,7 +362,7 @@ fn reference(plan: Plan, input: &[u8]) -> Found {
         conn.feed_all(&[*byte]);
         loop {
             match conn.poll() {
-                Ok(event) => match event.to_message() {
+                Ok(event) => match event.to_message().unwrap() {
                     Some(message) => messages.push_back((at + 1, message)),
                     None => break,
                 },

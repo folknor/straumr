@@ -105,7 +105,7 @@ fn send_all(sender: &mut Connection, msgs: &[Msg]) -> Vec<u8> {
         }
     }
     let wire = sender.output().to_vec();
-    sender.advance_output(wire.len());
+    sender.advance_output(wire.len()).unwrap();
     wire
 }
 
@@ -627,7 +627,7 @@ proptest! {
                 Op::Close => conn.close(straumr_ws::CloseCode::NORMAL, "bye"),
                 Op::Drain(n) => {
                     written.extend_from_slice(&before[..n.min(before.len())]);
-                    conn.advance_output(n);
+                    conn.advance_output(n).unwrap();
                     Ok(())
                 }
                 Op::PeerPing => {
@@ -681,7 +681,7 @@ proptest! {
             prop_assert!(conn.buffered_output() as u64 <= budget + Limits::AUTOMATIC_HEADROOM);
             let n = written.min(conn.output().len());
             wire.extend_from_slice(&conn.output()[..n]);
-            conn.advance_output(n);
+            conn.advance_output(n).unwrap();
         }
         let header = if client { 6 } else { 2 };
         let fits = usize::try_from(budget).unwrap().saturating_sub(header).min(125);
@@ -717,7 +717,7 @@ proptest! {
                     };
                     if let Some(bytes) = seen {
                         let mut owned = Vec::new();
-                        prop_assert!(server.detach_message(&mut owned).is_some());
+                        prop_assert!(server.detach_message(&mut owned).unwrap().is_some());
                         prop_assert_eq!(&owned, &bytes);
                         got.push(owned);
                     }

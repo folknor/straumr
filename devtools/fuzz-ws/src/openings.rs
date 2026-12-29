@@ -520,7 +520,7 @@ fn messages(conn: &mut Connection, bytes: &[u8]) -> Vec<Message> {
     let mut messages = Vec::new();
     conn.feed_all(bytes);
     while let Ok(event) = conn.poll() {
-        match event.to_message() {
+        match event.to_message().unwrap() {
             Some(message) => messages.push(message),
             None => break,
         }

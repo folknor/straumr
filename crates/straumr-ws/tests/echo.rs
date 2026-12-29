@@ -76,7 +76,7 @@ fn flush(conn: &mut Connection, stream: &mut Peer) {
     let out = conn.output();
     if !out.is_empty() && stream.write_all(out).is_ok() {
         let n = out.len();
-        conn.advance_output(n);
+        conn.advance_output(n).unwrap();
     }
 }
 

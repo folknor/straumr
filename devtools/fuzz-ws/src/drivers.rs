@@ -74,7 +74,7 @@ fn reference(input: &[u8]) -> (Vec<Message>, End, Frames) {
     let mut messages = Vec::new();
     let end = loop {
         match conn.poll() {
-            Ok(event) => match event.to_message() {
+            Ok(event) => match event.to_message().unwrap() {
                 Some(m) => messages.push(m),
                 None => break None,
             },

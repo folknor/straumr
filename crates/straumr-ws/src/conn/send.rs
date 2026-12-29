@@ -545,8 +545,7 @@ impl Writer {
     /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
     /// error's code unless one was sent or the transport is already gone.
     pub(super) fn fail(&mut self, e: WsError) -> WsError {
-        // advance_output can fail here and latch that same error for poll.
-        // Deliver it again without changing or reporting the outcome twice.
+        // A terminal transition must only report the first failure.
         if matches!(self.phase, Phase::Closed { .. }) {
             return e;
         }
@@ -728,25 +727,27 @@ impl Connection {
 
     /// Marks `n` bytes of [`output`](Self::output) as written.
     ///
+    /// # Errors
+    ///
+    /// The bytes remain written if appending an owed Pong fails. The
+    /// connection ends and reports that failure here exactly once.
+    ///
     /// # Examples
     ///
     /// ```
     /// let mut conn = straumr_ws::Connection::server();
     /// conn.send_text("abc").unwrap(); // 2 header bytes + "abc"
-    /// conn.advance_output(3);
+    /// conn.advance_output(3).unwrap();
     /// assert_eq!(conn.output(), b"bc");
     /// ```
-    pub fn advance_output(&mut self, n: usize) {
+    pub fn advance_output(&mut self, n: usize) -> Result<(), WsError> {
         if n > 0 {
-            self.clock.advanced = true;
             self.output_moved();
         }
-        if let Err(error) = self.writer.queue.advance(n) {
-            // This cannot return the error. Without a note of it the next poll
-            // would report a connection that closed for no reason.
-            let _ = self.writer.fail(error);
-            self.reader.allocation_failed = true;
-        }
+        self.writer
+            .queue
+            .advance(n)
+            .map_err(|e| self.writer.fail(e))
     }
 
     /// For a driver past the close deadline, which writes nothing more: a
