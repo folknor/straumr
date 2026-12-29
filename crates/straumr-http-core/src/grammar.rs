@@ -614,11 +614,39 @@ pub(crate) fn is_upgrade_protocol(element: &[u8]) -> bool {
 
 #[test]
 fn upgrade_selection_direction() {
-    let bare = Protocol::parse(b"ws").unwrap();
-    let versioned = Protocol::parse(b"WS/13").unwrap();
-    assert!(!versioned.answers(bare, Selection::Send));
-    assert!(versioned.answers(bare, Selection::Receive));
-    assert!(bare.answers(versioned, Selection::Send));
+    for (chosen, offers, send, receive) in [
+        ("websocket", "websocket", true, true),
+        ("WebSocket", "websocket", true, true),
+        ("websocket", "websocket/13", true, true),
+        ("WS/13", "ws", false, true),
+        ("foo/2", "FOO/2", true, true),
+        ("foo/2", "foo/3", false, false),
+        ("foo/2", "foo", false, true),
+        ("ws", "websocket", false, false),
+        ("foo/2", "ws,foo/2", true, true),
+        ("h2c", "h2c", false, false),
+        ("H2C", "h2c", false, false),
+    ] {
+        for (sending, expected) in [(true, send), (false, receive)] {
+            let matched = Protocol::parse(chosen.as_bytes()).is_ok_and(|token| {
+                offers
+                    .split(',')
+                    .filter_map(|o| Protocol::parse(o.as_bytes()).ok())
+                    .any(|offer| {
+                        token.answers(
+                            offer,
+                            if sending {
+                                Selection::Send
+                            } else {
+                                Selection::Receive
+                            },
+                        )
+                    })
+            });
+            assert_eq!(matched, expected, "{chosen} against {offers}");
+        }
+    }
+    assert!(is_h2c(b"h2c/1") && is_h2c(b"H2c") && !is_h2c(b"h2"));
     assert_eq!(
         Protocol::parse(b"h2c/1").err(),
         Some(crate::UsageError::DeprecatedProtocol)

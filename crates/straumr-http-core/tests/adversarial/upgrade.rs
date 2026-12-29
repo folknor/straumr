@@ -248,3 +248,44 @@ fn test_server_101_before_the_upgrade_request_body_is_read_is_refused() {
     assert!(conn.is_upgraded());
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Upgraded));
 }
+
+#[test]
+fn upgrade_required_has_the_same_contract_on_each_response_path() {
+    use straumr_http_core::{FinalStatus, InvalidState, OutgoingBody, ResponseHeadRef};
+    let missing = UsageError::InvalidState(InvalidState::MissingUpgrade);
+    let status = FinalStatus::UPGRADE_REQUIRED;
+    for (list, expected) in [
+        (Some("WebSocket"), Ok(BodyPlan::None)),
+        (Some("foo/2, websocket/13"), Ok(BodyPlan::None)),
+        (Some("a,,b"), Err(UsageError::InvalidHeaderValue)),
+        (Some("a, H2C"), Err(UsageError::DeprecatedProtocol)),
+        (None, Err(missing)),
+    ] {
+        let owned = list.map_or_else(|| Response::new(status), Response::upgrade_required);
+        let mut borrowed = ResponseHeadRef::new(status, &[], OutgoingBody::Empty);
+        borrowed.upgrade = list;
+        let mut outputs = [vec![], vec![], vec![]];
+        for (path, out) in outputs.iter_mut().enumerate() {
+            let mut conn = ServerConn::new();
+            let request = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            assert_eq!(conn.feed(request), request.len());
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
+            for name in ["Connection", "Upgrade"] {
+                let removed = Response::upgrade_required("ws").without_header(name);
+                assert_eq!(conn.respond(&removed, out), Err(missing));
+                assert!(out.is_empty());
+            }
+            let result = match path {
+                0 => conn.respond(&owned, out),
+                1 => conn.write_head(&borrowed, None, out),
+                _ => conn.prepare_response(&owned).map(|p| p.commit(None, out)),
+            };
+            assert_eq!(result, expected, "{list:?} path {path}");
+            assert_eq!(out.is_empty(), expected.is_err());
+            assert!(!conn.is_upgraded());
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        assert_eq!(outputs[0], outputs[2]);
+    }
+}

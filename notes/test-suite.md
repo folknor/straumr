@@ -35,16 +35,6 @@ place is said in the hygiene accounts.
 
 # HTTP
 
-## TST-073 - Decisions of HTTP/1.1 to test at their boundaries
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-* Keep the independently written grammar oracle in `crates/straumr-test-http1/src/reference.rs`, split-input properties, allocation checks, linearity tests and external parser comparisons independent of production registries. They test different things from completeness of a closed classification.
-* Move the protocol comparison examples from `parse/interpret.rs` beside the offer relation. Use one matrix with explicit send and receive expectations for bare, versioned, mixed-case, multiple and deprecated products. Run the same advertisement cases through borrowed, owned, prepared and removed-field response paths, including bare 426.
-* Add QUERY to the method policy cases and compare the exact Method semantics with the projection. Test zero-length defaults through all three producers. Keep explicit-zero and absent inputs separate. For persistence, vary direct and absolute GET as well as CONNECT across stateless, incremental and queued parsing, including HTTP/1.0 proxy keep-alive.
-* Extend the structural corruption cases in `raw/tests.rs` with valid-layout edits that change semantics. Verify imports recompute facts and immutable pooled copies remain allocation-reusable. Test the upgrade scanner's ownership boundary independently from its existing shorter-buffer, changing-budget and re-interpretation cases.
-* Keep `tests/pipelining_reuse.rs`, `tests/interim.rs`, `tests/trailers.rs` and `tests/adversarial/early_responses.rs` as externally observable exchange tests. Add transition cases for a last payload byte before end notification, pending trailer release, an early final response during upload and an error reply still streaming. Check events, progress, untouched output on refusal, residual input and reuse together. A shared state representation should remove impossible combinations without hiding any of those observable distinctions.
-
 ## TST-078 - HTTP/2 tests should follow contracts
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

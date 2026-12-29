@@ -513,26 +513,6 @@ pub(crate) fn interpret_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grammar::{Protocol, Selection, is_h2c};
-    fn protocol_matches(chosen: &[u8], offer: &[u8]) -> bool {
-        Protocol::parse(chosen).is_ok_and(|token| {
-            Protocol::parse(offer).is_ok_and(|o| token.answers(o, Selection::Send))
-        })
-    }
-    #[test]
-    fn test_protocol_matching_rules() {
-        assert!(protocol_matches(b"websocket", b"websocket"));
-        assert!(protocol_matches(b"WebSocket", b"websocket"));
-        assert!(protocol_matches(b"websocket", b"websocket/13"));
-        assert!(protocol_matches(b"foo/2", b"FOO/2"));
-        assert!(!protocol_matches(b"foo/2", b"foo/3"));
-        assert!(!protocol_matches(b"foo/2", b"foo"));
-        assert!(!protocol_matches(b"ws", b"websocket"));
-        assert!(!protocol_matches(b"h2c", b"h2c"));
-        assert!(!protocol_matches(b"H2C", b"h2c"));
-        assert!(is_h2c(b"h2c/1") && is_h2c(b"H2c") && !is_h2c(b"h2"));
-    }
-
     #[test]
     fn test_authority_targets_refuse_empty_host_and_bad_escapes() {
         assert!(check_target(Kind::Connect, b"a%41:443").is_ok());
