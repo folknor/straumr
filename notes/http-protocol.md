@@ -33,18 +33,6 @@ place is said in the hygiene accounts.
 
 # Writing and state of HTTP/1.1
 
-## MSG-039 - A refused field loses its position
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`out/request.rs` keeps an error and a separate rejected_field. `out/response.rs` boxes a Fault with both. Both expose rejected_field_index but the sending APIs return UsageError alone. `straumr-http/src/session/http1.rs` builds a temporary head and passes the error to not_begun without reading the index. The caller cannot recover it from that temporary. Borrowed response fields, CONNECT and trailers have no builder to consult. `http_types.rs::collect` likewise loses the current position on a map conversion error. A map capacity refusal and an already oversized HeaderList have the same message.
-
-Use one structured field failure with section, insertion or input index and cause. Label generated fields separately from application positions. Return it from the writer and preserve it through the outer source chain. Expose a way to finish validation before dispatch for reusable messages. Leave connection-dependent checks at admission. Test the second of several fields through the public error chain, including removal after a sticky failure and a generated Host. Check that diagnostics contain no value. Keep oversized input distinct from map capacity.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`fields::ReservedHeader` already describes why a request field is reserved. `check_field` takes a bool and returns the unit `UsageError::ReservedHeader`. Retain the role and field position in the failure. The two builders already track the first rejected position separately, in `Request` and `Response::Fault`. A caller receiving just the send error loses it. Likewise avoid mapping any future `PeerError` to InvalidHeaderValue by wildcard in `check_field`. Give field validation its own small exhaustive error set.
-
 ## MSG-044 - What a message means depends on modules of one protocol
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*

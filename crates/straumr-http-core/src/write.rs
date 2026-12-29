@@ -488,7 +488,7 @@ mod tests {
             let head = ResponseHeadRef::new(crate::FinalStatus::OK, fields, OutgoingBody::Empty);
             assert_eq!(
                 conn.write_head(&head, None, &mut out),
-                Err(err),
+                Err(err.at(crate::FieldSection::Response, 0)),
                 "{fields:?}"
             );
             assert!(out.is_empty());

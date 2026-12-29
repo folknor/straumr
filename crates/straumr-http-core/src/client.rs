@@ -834,9 +834,7 @@ impl ClientConn {
         request: &Request,
         out: &mut Vec<u8>,
     ) -> Result<Option<BodyToken>, UsageError> {
-        if let Some(e) = request.error() {
-            return Err(e);
-        }
+        request.validate()?;
         let admission = self.admission()?;
         let plan = write_request(request, admission, out)?;
         let token = match plan.upload {
@@ -895,9 +893,18 @@ impl ClientConn {
         let host = ("Host", target);
         let (mut has_host, mut expects) = (false, false);
         let mut len = 0usize;
-        for &(name, value) in std::iter::once(&host).chain(fields) {
-            has_host |= check_request_field(name, value, has_host)?;
-            len = field_layout(len, name.len(), value.len(), usize::MAX)?.1;
+        for (index, &(name, value)) in std::iter::once(&host).chain(fields).enumerate() {
+            let locate = |e: UsageError| {
+                if index == 0 {
+                    e.at(crate::FieldSection::Generated, 0)
+                } else {
+                    e.at(crate::FieldSection::Connect, index - 1)
+                }
+            };
+            has_host |= check_request_field(name, value, has_host).map_err(locate)?;
+            len = field_layout(len, name.len(), value.len(), usize::MAX)
+                .map_err(locate)?
+                .1;
             expects |= name.eq_ignore_ascii_case("expect") && list_elements(value).any(is_continue);
         }
         let admission = self.admission()?;

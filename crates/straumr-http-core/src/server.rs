@@ -1899,8 +1899,9 @@ impl HeadSource for ResponseHeadRef<'_> {
             }
         }
         let mut has_date = false;
-        for &(name, value) in self.fields {
-            has_date |= check_response_field(name, value)?;
+        for (index, &(name, value)) in self.fields.iter().enumerate() {
+            has_date |= check_response_field(name, value)
+                .map_err(|e| e.at(crate::FieldSection::Response, index))?;
         }
         Ok(has_date)
     }

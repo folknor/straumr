@@ -290,10 +290,64 @@ pub enum UpgradeRefusal {
     NotOffered,
 }
 
+/// Where a field was supplied. Generated fields have their own numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldSection {
+    Request,
+    Response,
+    Connect,
+    Trailers,
+    Generated,
+}
+
+/// A zero-based position and a value-free refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldFailure {
+    pub section: FieldSection,
+    pub index: usize,
+    pub cause: &'static UsageError,
+}
+impl fmt::Display for FieldFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} field {} was refused", self.section, self.index)
+    }
+}
+impl Error for FieldFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.cause)
+    }
+}
+
+impl UsageError {
+    /// Attach the position of a checked field. Errors unrelated to a field
+    /// keep their original meaning.
+    #[must_use]
+    pub const fn at(self, section: FieldSection, index: usize) -> Self {
+        let cause = match self {
+            Self::BareCr => &Self::BareCr,
+            Self::InvalidHeaderName => &Self::InvalidHeaderName,
+            Self::InvalidHeaderValue => &Self::InvalidHeaderValue,
+            Self::InvalidHost => &Self::InvalidHost,
+            Self::DuplicateHost => &Self::DuplicateHost,
+            Self::HeadersTooLarge => &Self::HeadersTooLarge,
+            Self::ReservedHeader => &Self::ReservedHeader,
+            Self::TraceCredential => &Self::TraceCredential,
+            Self::ForbiddenTrailer => &Self::ForbiddenTrailer,
+
+            _ => return self,
+        };
+        Self::Field(FieldFailure {
+            section,
+            index,
+            cause,
+        })
+    }
+}
 /// A rejected local operation or invalid outgoing message.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UsageError {
+    Field(FieldFailure),
     /// The target is malformed or incompatible with the method.
     InvalidTarget,
     BareCr,
@@ -448,6 +502,7 @@ impl fmt::Display for InvalidHead {
 impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Field(field) => return field.fmt(f),
             Self::InvalidTarget => PeerError::InvalidTarget.message(),
             Self::UnexpectedData => PeerError::UnexpectedData.message(),
             Self::BareCr => "carriage return in outgoing field value",
@@ -496,6 +551,7 @@ where
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidRequest(rule) => Some(rule),
+            Self::Field(field) => Some(field.cause),
             _ => None,
         }
     }

@@ -279,8 +279,8 @@ pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, Usa
 /// body whose trailers are dropped (HTTP/1.0 close-delimited), so a
 /// call fails the same way whatever framing the peer forced.
 pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), UsageError> {
-    for &(name, value) in trailers {
-        validate_trailer(name, value)?;
+    for (index, &(name, value)) in trailers.iter().enumerate() {
+        validate_trailer(name, value).map_err(|e| e.at(crate::FieldSection::Trailers, index))?;
     }
     Ok(())
 }
@@ -318,11 +318,11 @@ fn trailer_errors_follow_field_order_then_name_before_value() {
     let other = ("bad name", b"".as_slice());
     assert_eq!(
         check_trailers(&[bad, other]),
-        Err(UsageError::ForbiddenTrailer)
+        Err(UsageError::ForbiddenTrailer.at(crate::FieldSection::Trailers, 0))
     );
     assert_eq!(
         check_trailers(&[other, bad]),
-        validate_field(other.0, other.1)
+        validate_field(other.0, other.1).map_err(|e| e.at(crate::FieldSection::Trailers, 0))
     );
 }
 

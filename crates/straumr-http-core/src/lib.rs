@@ -89,7 +89,8 @@ pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;
 pub use error::{
-    InterimRefusal, InvalidHead, InvalidState, ParseError, PeerError, UpgradeRefusal, UsageError,
+    FieldFailure, FieldSection, InterimRefusal, InvalidHead, InvalidState, ParseError, PeerError,
+    UpgradeRefusal, UsageError,
 };
 pub use grammar::{Authority, OriginForm};
 mod scheme;

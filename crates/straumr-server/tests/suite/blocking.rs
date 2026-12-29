@@ -803,7 +803,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     // Two failures, and that the server stops and has drained.
     assert_eq!(stop.stats().dropped_events(), 4);
     assert!(
-        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName))
+        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response,0)))
     );
 }
 

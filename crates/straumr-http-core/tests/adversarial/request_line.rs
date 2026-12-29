@@ -229,7 +229,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let request = Request::get("/").header("host", bad);
         assert_eq!(
             conn.send_request(&request, &mut Vec::new()),
-            Err(UsageError::InvalidHost),
+            Err(UsageError::InvalidHost.at(straumr_http_core::FieldSection::Request, 0)),
             "host {bad}"
         );
     }

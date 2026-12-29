@@ -44,22 +44,7 @@ pub struct Response<S = crate::FinalStatus> {
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     /// Boxed, since few have one and responses are moved around.
-    error: Option<Box<Fault>>,
-}
-
-/// The first thing that a response cannot be written with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Fault {
-    error: UsageError,
-    /// Its place, if it is a field that was added.
-    field: Option<u32>,
-}
-
-impl Fault {
-    /// Of the response itself.
-    fn own(error: UsageError) -> Box<Self> {
-        Box::new(Self { error, field: None })
-    }
+    error: Option<Box<UsageError>>,
 }
 
 impl Response {
@@ -199,7 +184,7 @@ impl Response {
         r.error = check_upgrade_protocol(protocol.as_bytes())
             .and_then(|()| r.fields.push_upgrade(protocol))
             .err()
-            .map(Fault::own);
+            .map(Box::new);
         r
     }
 
@@ -238,7 +223,7 @@ impl Response {
         r.error = check_advertised_protocols(protocols.as_bytes())
             .and_then(|()| r.fields.push_upgrade(protocols))
             .err()
-            .map(Fault::own);
+            .map(Box::new);
         r
     }
 }
@@ -261,7 +246,7 @@ impl<S: Copy> Response<S> {
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// let _ = conn.poll();
-    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(UsageError::ReservedHeader));
+    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response,0)));
     /// ```
     #[must_use]
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
@@ -270,29 +255,21 @@ impl<S: Copy> Response<S> {
             let added =
                 check_response_field(name, value).and_then(|_| self.fields.push(name, value));
             if let Err(error) = added {
-                let field = Some(self.fields.count());
-                self.error = Some(Box::new(Fault { error, field }));
+                self.error = Some(Box::new(
+                    error.at(crate::FieldSection::Response, self.fields.count() as usize),
+                ));
             }
         }
         self
     }
 
-    /// Zero-based position of the first rejected header at insertion time,
-    /// including fields already installed by the builder. Later removals
-    /// preserve the original position.
-    // Not in `UsageError`: that is also what a connection says of a message
-    // that has no such field, and is compared as a value everywhere. The
-    // name is not kept either, since what is refused can be a secret in the
-    // wrong place.
-    #[must_use]
-    pub const fn rejected_field_index(&self) -> Option<usize> {
-        match &self.error {
-            Some(fault) => match fault.field {
-                Some(index) => Some(index as usize),
-                None => None,
-            },
-            None => None,
-        }
+    /// Check the sticky construction error before dispatch. The connection
+    /// checks admission and message framing when the message is sent.
+    ///
+    /// # Errors
+    /// Returns the first failed operation, including its original field position.
+    pub fn validate(&self) -> Result<(), UsageError> {
+        self.error().map_or(Ok(()), Err)
     }
 }
 impl Response {
@@ -585,7 +562,7 @@ impl<S: Copy> Response<S> {
     }
 
     pub(crate) fn error(&self) -> Option<UsageError> {
-        self.error.as_ref().map(|fault| fault.error)
+        self.error.as_deref().copied()
     }
 
     pub(crate) fn fields(&self) -> &[u8] {
@@ -630,36 +607,42 @@ mod tests {
             Response::new(crate::FinalStatus::OK)
                 .header("Transfer-Encoding", "chunked")
                 .error(),
-            Some(UsageError::ReservedHeader)
+            Some(UsageError::ReservedHeader.at(crate::FieldSection::Response, 0))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("bad name", "x")
                 .error(),
-            Some(UsageError::InvalidHeaderName)
+            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response, 0))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("x", "a\r\nInjected: 1")
                 .error(),
-            Some(UsageError::BareCr)
+            Some(UsageError::BareCr.at(crate::FieldSection::Response, 0))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("x", " padded")
                 .error(),
-            Some(UsageError::InvalidHeaderValue)
+            Some(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response, 0))
         );
         // The first error sticks.
         let r = Response::new(crate::FinalStatus::OK)
             .header("a b", "1")
             .header("connection", "close");
-        assert_eq!(r.error(), Some(UsageError::InvalidHeaderName));
+        assert_eq!(
+            r.error(),
+            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response, 0))
+        );
         let bad = Response::new(crate::FinalStatus::OK)
             .header("x", "ok")
             .header("y", " padded")
             .header("z", " padded");
-        assert_eq!(bad.rejected_field_index(), Some(1));
+        assert_eq!(
+            bad.validate(),
+            Err(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response, 1))
+        );
     }
 
     #[test]
@@ -748,7 +731,10 @@ mod tests {
             .header("x", "1")
             .header("content-length", "4")
             .without_header("upgrade");
-        assert_eq!(r.rejected_field_index(), Some(3));
+        assert_eq!(
+            r.validate(),
+            Err(UsageError::ReservedHeader.at(crate::FieldSection::Response, 3))
+        );
         assert_eq!(r.fields(), b"x: 1\r\n");
     }
 

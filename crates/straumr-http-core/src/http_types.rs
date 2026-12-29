@@ -24,34 +24,35 @@ impl TryFrom<http::StatusCode> for Status {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum HeaderMapError {
-    Name(InvalidHeaderName),
-    Value(InvalidHeaderValue),
-    /// There are more fields than a map holds.
-    Capacity,
-    /// The decode budget discarded part of the section.
+    Name {
+        index: usize,
+        source: InvalidHeaderName,
+    },
+    Value {
+        index: usize,
+        source: InvalidHeaderValue,
+    },
+    Capacity {
+        index: usize,
+    },
     Incomplete,
 }
-
 impl std::fmt::Display for HeaderMapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Name(_) => "a header map does not take the name of a field",
-            Self::Value(_) => "a header map does not take the value of a field",
-            Self::Incomplete => "the field section exceeded the decode budget",
-            Self::Capacity => "a header map does not hold so many fields",
-        })
+        match self {
+            Self::Name { index, .. } => write!(f, "header map refused the name of field {index}"),
+            Self::Value { index, .. } => write!(f, "header map refused the value of field {index}"),
+            Self::Capacity { index } => write!(f, "header map filled before field {index}"),
+            Self::Incomplete => f.write_str("the field section exceeded the decode budget"),
+        }
     }
 }
-
-impl std::error::Error for HeaderMapError
-where
-    Self: Send + Sync + 'static,
-{
+impl std::error::Error for HeaderMapError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Name(error) => Some(error),
-            Self::Value(error) => Some(error),
-            Self::Capacity | Self::Incomplete => None,
+            Self::Name { source, .. } => Some(source),
+            Self::Value { source, .. } => Some(source),
+            Self::Capacity { .. } | Self::Incomplete => None,
         }
     }
 }
@@ -68,12 +69,17 @@ impl<'a> From<(&'a HeaderName, &'a HeaderValue)> for HeaderField<'a> {
 
 fn collect<'a>(fields: impl Iterator<Item = HeaderField<'a>>) -> Result<HeaderMap, HeaderMapError> {
     let mut map = HeaderMap::new();
-    for field in fields {
-        let name = HeaderName::from_bytes(field.name).map_err(HeaderMapError::Name)?;
-        let mut value = HeaderValue::from_bytes(field.value).map_err(HeaderMapError::Value)?;
+    for (index, field) in fields.enumerate() {
+        if field.name.starts_with(b":") {
+            continue;
+        }
+        let name = HeaderName::from_bytes(field.name)
+            .map_err(|source| HeaderMapError::Name { index, source })?;
+        let mut value = HeaderValue::from_bytes(field.value)
+            .map_err(|source| HeaderMapError::Value { index, source })?;
         value.set_sensitive(field.sensitive || crate::fields::is_credential(&name));
         map.try_append(name, value)
-            .map_err(|_| HeaderMapError::Capacity)?;
+            .map_err(|_| HeaderMapError::Capacity { index })?;
     }
     Ok(map)
 }
@@ -91,7 +97,7 @@ impl TryFrom<&HeaderList> for HeaderMap {
     type Error = HeaderMapError;
     fn try_from(fields: &HeaderList) -> Result<Self, Self::Error> {
         let fields = fields.complete().ok_or(HeaderMapError::Incomplete)?;
-        collect(fields.iter().filter(|field| !field.name.starts_with(b":")))
+        collect(fields.iter())
     }
 }
 
@@ -103,12 +109,27 @@ mod tests {
     fn a_field_that_a_map_refuses_is_said_once() {
         use std::error::Error;
         for error in [
-            HeaderMapError::Name(HeaderName::from_bytes(b" ").unwrap_err()),
-            HeaderMapError::Value(HeaderValue::from_bytes(b"\n").unwrap_err()),
+            HeaderMapError::Name {
+                index: 1,
+                source: HeaderName::from_bytes(b" ").unwrap_err(),
+            },
+            HeaderMapError::Value {
+                index: 1,
+                source: HeaderValue::from_bytes(b"\n").unwrap_err(),
+            },
         ] {
             let source = error.source().unwrap().to_string();
             assert!(!error.to_string().contains(&source), "{error} / {source}");
         }
+    }
+    #[test]
+    fn map_errors_count_input_positions_including_pseudo_fields() {
+        let mut fields = HeaderList::new(200);
+        assert!(fields.push(HeaderField::new(b":status", b"200")));
+        assert!(fields.push(HeaderField::new(b"bad name", b"secret")));
+        let err = HeaderMap::try_from(&fields).unwrap_err();
+        assert!(matches!(err, HeaderMapError::Name { index: 1, .. }));
+        assert!(!format!("{err:?} {err}").contains("secret"));
     }
     #[test]
     fn regular_fields_keep_order_and_sensitivity_and_never_truncate() {

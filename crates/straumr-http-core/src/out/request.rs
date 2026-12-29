@@ -50,7 +50,7 @@ pub struct Request {
     target: String,
     pub(crate) form: Option<crate::TargetForm>,
     fields: FieldBlock,
-    rejected_field: Option<u32>,
+
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) has_host: bool,
@@ -80,7 +80,7 @@ impl Request {
             target: target.into(),
             form,
             fields: FieldBlock::default(),
-            rejected_field: None,
+
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
             has_host: false,
@@ -340,26 +340,20 @@ impl Request {
                     }
                 }
             }
-            if self.error.is_some() {
-                self.rejected_field = Some(self.fields.count());
-            }
+            self.error = self
+                .error
+                .map(|e| e.at(crate::FieldSection::Request, self.fields.count() as usize));
         }
         self
     }
 
-    /// Zero-based position of the first rejected header at insertion time,
-    /// including fields already installed by the builder. Later removals
-    /// preserve the original position.
-    // Not in `UsageError`: that is also what a connection says of a message
-    // that has no such field, and is compared as a value everywhere. The
-    // name is not kept either, since what is refused can be a secret in the
-    // wrong place.
-    #[must_use]
-    pub const fn rejected_field_index(&self) -> Option<usize> {
-        match self.rejected_field {
-            Some(index) => Some(index as usize),
-            None => None,
-        }
+    /// Check the sticky construction error before dispatch. The connection
+    /// checks admission and message framing when the message is sent.
+    ///
+    /// # Errors
+    /// Returns the first failed operation, including its original field position.
+    pub fn validate(&self) -> Result<(), UsageError> {
+        self.error().map_or(Ok(()), Err)
     }
 
     /// Sets the whole body, sent with `content-length`. It takes what
@@ -572,7 +566,6 @@ impl fmt::Debug for Request {
             .field("fields", &self.fields)
             .field("body", &self.body)
             .field("error", &self.error)
-            .field("rejected_field", &self.rejected_field)
             .finish()
     }
 }
@@ -608,6 +601,31 @@ mod tests {
     }
 
     #[test]
+    fn rejected_field_survives_dispatch_without_its_value() {
+        let request = Request::get("/").header("host", "a").header("x", " secret");
+        let mut out = Vec::new();
+        let error = crate::ClientConn::new()
+            .send_request(&request, &mut out)
+            .unwrap_err();
+        assert_eq!(request.validate(), Err(error));
+        assert!(matches!(
+            error,
+            UsageError::Field(crate::FieldFailure {
+                section: crate::FieldSection::Request,
+                index: 1,
+                ..
+            })
+        ));
+        assert_eq!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<UsageError>(),
+            Some(&UsageError::InvalidHeaderValue)
+        );
+        assert!(!format!("{error:?} {error}").contains("secret"));
+        assert!(out.is_empty());
+    }
+    #[test]
     fn test_request_validates_method_target_and_host() {
         assert!(Method::from_bytes(b"G T").is_err());
         assert_eq!(
@@ -619,11 +637,11 @@ mod tests {
                 .header("host", "a")
                 .header("Host", "b")
                 .error(),
-            Some(UsageError::DuplicateHost)
+            Some(UsageError::DuplicateHost.at(crate::FieldSection::Request, 1))
         );
         assert_eq!(
             Request::get("/").header("host", "a b").error(),
-            Some(UsageError::InvalidHost)
+            Some(UsageError::InvalidHost.at(crate::FieldSection::Request, 0))
         );
         assert!(Request::get("/").header("host", "a").has_host);
         assert_eq!(

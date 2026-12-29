@@ -338,6 +338,7 @@ impl Engine for H1Engine {
                 value.as_bytes(),
             );
         }
+        let generated = 1 + usize::from(prepared.as_ref().is_some_and(|p| p.header.is_some()));
         for (k, v) in &r.headers {
             head = head.header(k.as_str(), v.as_bytes());
         }
@@ -354,7 +355,16 @@ impl Engine for H1Engine {
         let token = self
             .conn
             .send_request(&head, &mut self.out.bytes)
-            .map_err(not_begun)?;
+            .map_err(|mut error| {
+                if let h1::UsageError::Field(field) = &mut error {
+                    if field.index < generated {
+                        field.section = h1::FieldSection::Generated;
+                    } else {
+                        field.index -= generated;
+                    }
+                }
+                not_begun(error)
+            })?;
         if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
             through.exchange = Some(prepared.exchange);
         }
@@ -686,7 +696,10 @@ mod tests {
                 let error = begun.unwrap();
                 let source = std::error::Error::source(&error).unwrap();
                 let source = source.downcast_ref::<h1::UsageError>();
-                assert_eq!(source, Some(&h1::UsageError::TraceCredential));
+                assert_eq!(
+                    source,
+                    Some(&h1::UsageError::TraceCredential.at(h1::FieldSection::Generated, 1))
+                );
             }
             assert_eq!(wire.output().is_empty(), failure.is_some(), "{end:?}");
             if end == End::Answered {

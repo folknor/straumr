@@ -553,13 +553,11 @@ pub(crate) fn request_path(url: &Url) -> &str {
 fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
     use straumr_http_core::HeaderMapError;
     let full = ErrorKind::Limit(LimitKind::HeaderMap);
-    match error {
-        // The engines have checked the characters, so it can only be too long.
-        HeaderMapError::Name(e) => Error::with_source(full, e),
-        HeaderMapError::Value(e) => Error::with_source(ErrorKind::Protocol, e),
-        HeaderMapError::Capacity => Error::new(full),
-        error => Error::with_source(full, error),
-    }
+    let kind = match &error {
+        HeaderMapError::Value { .. } => ErrorKind::Protocol,
+        _ => full,
+    };
+    Error::with_source(kind, error)
 }
 
 struct Session<E: Engine> {

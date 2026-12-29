@@ -247,7 +247,11 @@ fn test_outgoing_messages_cannot_inject_framing() {
             UsageError::InvalidHeaderName,
         ),
     ] {
-        assert_eq!(conn.respond(&bad, &mut out), Err(expected), "{bad:?}");
+        assert_eq!(
+            conn.respond(&bad, &mut out),
+            Err(expected.at(straumr_http_core::FieldSection::Response, 0)),
+            "{bad:?}"
+        );
         assert!(out.is_empty(), "nothing is written for a refused response");
     }
     conn.respond(&Response::new(straumr_http_core::FinalStatus::OK), &mut out)
@@ -287,7 +291,7 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
         let request = request.header("host", "a");
         assert_eq!(
             client.send_request(&request, &mut out),
-            Err(expected),
+            Err(expected.at(straumr_http_core::FieldSection::Request, 0)),
             "{request:?}"
         );
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
@@ -313,7 +317,7 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
         let response = Response::new(straumr_http_core::FinalStatus::OK).header("x-value", value);
         assert_eq!(
             conn.respond(&response, &mut out),
-            Err(expected),
+            Err(expected.at(straumr_http_core::FieldSection::Response, 0)),
             "{:?}",
             String::from_utf8_lossy(value)
         );
@@ -353,7 +357,7 @@ fn test_request_builder_refuses_framing_fields_in_any_case() {
             let request = Request::get("/").header("host", "a").header(&spelled, "x");
             assert_eq!(
                 conn.send_request(&request, &mut out),
-                Err(UsageError::ReservedHeader),
+                Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Request, 1)),
                 "{spelled}"
             );
             assert!(
