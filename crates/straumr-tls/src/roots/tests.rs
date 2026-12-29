@@ -88,7 +88,7 @@ fn a_root_that_is_added_by_hand_loses_the_limit_of_mozilla() {
     let subject = crate::x509::Certificate::decode_checked(limited)
         .unwrap()
         .fields
-        .subject;
+        .subject_der();
     let names = |store: &super::RootCertStore| {
         let anchors = store.anchors_with_subject(subject);
         anchors.map(|a| a.names().count()).sum::<usize>()
