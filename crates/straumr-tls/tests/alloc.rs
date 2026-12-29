@@ -475,3 +475,31 @@ fn test_a_chain_is_held_once_by_whoever_received_it() {
         assert_eq!(server, 0, "{version:?}");
     }
 }
+
+#[test]
+fn x509_document_budget_rejects_before_allocating() {
+    use straumr_tls::x509::{
+        Certificate, CertificateRevocationList, CertificationRequest, OcspResponse, ParseBudget,
+    };
+    let budget = ParseBudget {
+        bytes: 1,
+        records: 1,
+    };
+    let pem = " ".repeat(131);
+    macro_rules! check {
+        ($ty:ty) => {{
+            let der = vec![0x30, 0];
+            assert_eq!(
+                allocations(|| {
+                    assert!(<$ty>::from_der_with_budget(der, budget).is_err());
+                    assert!(<$ty>::from_pem_with_budget(&pem, budget).is_err());
+                }),
+                0
+            );
+        }};
+    }
+    check!(Certificate);
+    check!(CertificationRequest);
+    check!(CertificateRevocationList);
+    check!(OcspResponse);
+}

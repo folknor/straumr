@@ -101,3 +101,58 @@ pub(crate) const ROOT_LOAD_ENTRIES: usize = 65_536;
 pub(crate) const ROOT_LOAD_CERTIFICATES: usize = 16_384;
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub(crate) const ROOT_LOAD_DETAILS: usize = 64;
+
+/// Per-document admission limits. Bound acquisition separately. The PEM
+/// envelope (including whitespace) may take twice the DER allowance plus
+/// 128 bytes. Record limits count CRL entries, OCSP rows and embedded
+/// certificates together, or requested extensions in a CSR. Certificate
+/// inspection stays lazy with separate fixed limits on its extension lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseBudget {
+    pub bytes: usize,
+    pub records: usize,
+}
+
+impl ParseBudget {
+    pub const STANDARD: Self = Self {
+        bytes: 16 * 1024 * 1024,
+        records: 262_144,
+    };
+    pub const LARGE_CRL: Self = Self {
+        bytes: 256 * 1024 * 1024,
+        records: 4_194_304,
+    };
+
+    pub(super) fn admit(self, bytes: usize, records: usize) -> Result<(), super::Error> {
+        if bytes > self.bytes || records > self.records {
+            return Err(super::Error::DocumentLimit {
+                bytes: self.bytes,
+                records: self.records,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn pem(self, text: &str) -> Result<(), super::Error> {
+        if text.len() > self.bytes.saturating_mul(2).saturating_add(128) {
+            return Err(super::Error::DocumentLimit {
+                bytes: self.bytes,
+                records: self.records,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn document_budget_boundaries() {
+    let budget = ParseBudget {
+        bytes: 5,
+        records: 3,
+    };
+    assert!(budget.admit(5, 3).is_ok());
+    assert!(budget.admit(6, 3).is_err());
+    assert!(budget.admit(5, 4).is_err());
+    assert!(budget.pem(&" ".repeat(138)).is_ok());
+    assert!(budget.pem(&" ".repeat(139)).is_err());
+}

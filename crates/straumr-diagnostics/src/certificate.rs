@@ -13,6 +13,7 @@ macro_rules! vocabulary {
     };
 }
 vocabulary! { ParseLimit {
+    Document => "Limit.Document",
     Extensions => "Limit.Extensions",
     CertificatePolicies => "Limit.CertificatePolicies",
     PolicyMappings => "Limit.PolicyMappings",

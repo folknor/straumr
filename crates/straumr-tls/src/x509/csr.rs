@@ -324,12 +324,22 @@ impl CertificationRequest {
     /// [`verify_self_signed`](Self::verify_self_signed) nobody
     /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
+        Self::from_der_with_budget(der, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_der_with_budget(
+        der: Vec<u8>,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, Error> {
+        budget.admit(der.len(), 0)?;
         let Frame {
             signed,
             subject,
             spki,
             extensions,
         } = Frame::read(&der)?;
+        budget.admit(0, extensions.iter().count())?;
         Ok(Self {
             signed: KeptSignature::of(&der, signed),
             subject,
@@ -342,7 +352,16 @@ impl CertificationRequest {
     /// Parses a PEM `CERTIFICATE REQUEST` document. The decoded body goes
     /// through exactly the checks of [`from_der`](Self::from_der).
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
-        Self::from_der(pem_decode(pem, PEM_LABEL)?)
+        Self::from_pem_with_budget(pem, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_pem_with_budget(
+        pem: &str,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, Error> {
+        budget.pem(pem)?;
+        Self::from_der_with_budget(pem_decode(pem, PEM_LABEL)?, budget)
     }
 
     /// The DER encoding.

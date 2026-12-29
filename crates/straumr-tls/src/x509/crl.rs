@@ -327,7 +327,7 @@ struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    fn read(der: &'a [u8]) -> Result<Self, CrlError> {
+    fn read(der: &'a [u8], budget: super::ParseBudget) -> Result<Self, CrlError> {
         let signed = Envelope::from_der(der)?.signed()?;
         let mut seq = Reader::only_sequence(signed.tbs())?;
         // RFC 5280 §5.1.2.1: absent, or v2 (1). There is no encoding of v1.
@@ -367,6 +367,7 @@ impl<'a> Frame<'a> {
         let mut rest = Reader::new(entries);
         while !rest.is_empty() {
             let index = serials.len();
+            budget.admit(0, index + 1)?;
             let entry = Entry::read(&mut rest, index).map_err(|e| match e {
                 CrlError::Invalid(cause) => CrlError::Entry(index, cause),
                 other => other,
@@ -557,6 +558,15 @@ impl CertificateRevocationList {
     /// The list number and signature parameters may still fail
     /// [Self::check_admission].
     pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
+        Self::from_der_with_budget(der, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_der_with_budget(
+        der: Vec<u8>,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, CrlError> {
+        budget.admit(der.len(), 0)?;
         let Frame {
             signed,
             issuer,
@@ -565,7 +575,7 @@ impl CertificateRevocationList {
             entries,
             serials,
             number,
-        } = Frame::read(&der)?;
+        } = Frame::read(&der, budget)?;
         let serials = SerialIndex::new(&der, serials)?;
         let listed = Listed {
             issuer,
@@ -583,7 +593,16 @@ impl CertificateRevocationList {
     /// Parses a PEM `X509 CRL` document (RFC 7468 label). The decoded body
     /// goes through exactly the checks of [`from_der`](Self::from_der).
     pub fn from_pem(pem: &str) -> Result<Self, CrlError> {
-        Self::from_der(pem_decode(pem, PEM_LABEL)?)
+        Self::from_pem_with_budget(pem, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_pem_with_budget(
+        pem: &str,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, CrlError> {
+        budget.pem(pem)?;
+        Self::from_der_with_budget(pem_decode(pem, PEM_LABEL)?, budget)
     }
 
     /// The DER encoding.

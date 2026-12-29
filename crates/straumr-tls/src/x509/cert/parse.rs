@@ -184,6 +184,15 @@ impl Certificate {
     /// the rest whatever algorithms it uses, and [`parse_der`](Self::parse_der) looks closer
     /// still.
     pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
+        Self::from_der_with_budget(der, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_der_with_budget(
+        der: Vec<u8>,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, Error> {
+        budget.admit(der.len(), 0)?;
         Reader::only_sequence(&der)?;
         Ok(Certificate::owned(der))
     }
@@ -200,6 +209,7 @@ impl Certificate {
     /// qualifier or an `otherName`. Path validation refuses both.
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
+        crate::x509::ParseBudget::STANDARD.admit(der.len(), 0)?;
         Self::decode_checked(der)?;
         let cert = Self::owned(der.to_vec());
         // The strict frame and SAN checks include every structural check.
@@ -224,7 +234,16 @@ impl Certificate {
     /// same structural check as [`Certificate::from_der`]: a single SEQUENCE
     /// with no trailing bytes.
     pub fn from_pem(pem: &str) -> Result<Certificate, Error> {
-        Certificate::from_der(pem_decode(pem, PEM_LABEL)?)
+        Self::from_pem_with_budget(pem, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_pem_with_budget(
+        pem: &str,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, Error> {
+        budget.pem(pem)?;
+        Self::from_der_with_budget(pem_decode(pem, PEM_LABEL)?, budget)
     }
 
     /// The DER encoding.

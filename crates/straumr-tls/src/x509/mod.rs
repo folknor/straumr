@@ -38,6 +38,7 @@ mod csr;
 pub mod extension;
 pub mod fault;
 pub(crate) mod limits;
+pub use limits::ParseBudget;
 mod name;
 mod name_constraints;
 pub mod ocsp;
@@ -118,6 +119,8 @@ pub enum Error {
     /// It has more entries of a kind than this crate reads, which says nothing
     /// about whether it is sound.
     LimitExceeded(ParseLimit),
+    /// The document exceeds the selected byte or record allowance.
+    DocumentLimit { bytes: usize, records: usize },
     /// The first excess extension, by enclosing field and zero-based index.
     ExtensionLimit(fault::ExtensionsField, usize),
     /// There is a name that this crate does not read: one with an attribute whose
@@ -231,6 +234,10 @@ impl core::fmt::Display for Error {
             }
             Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
             Error::Malformed(fault) => core::fmt::Display::fmt(fault, f),
+            Error::DocumentLimit { bytes, records } => write!(
+                f,
+                "document exceeds budget of {bytes} DER bytes or {records} records"
+            ),
             Error::ExtensionLimit(field, index) => write!(
                 f,
                 "extension {index} in {field:?} exceeds the limit of {}",

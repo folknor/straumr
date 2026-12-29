@@ -29,6 +29,7 @@ pub(super) fn named(error: Option<&Error>) -> C {
         Error::Rsa(error) => of_rsa(error),
         Error::Ec(error) => of_ec(error),
         Error::MlDsa(error) => of_mldsa(error),
+        Error::DocumentLimit { .. } => C::Limit(model::ParseLimit::Document),
         Error::ExtensionLimit(..) => C::Limit(model::ParseLimit::Extensions),
         Error::LimitExceeded(limit) => C::Limit(
             project!(limit, ParseLimit [Extensions CertificatePolicies PolicyMappings Hosts Scts]),

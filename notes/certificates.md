@@ -75,12 +75,6 @@ The same `PolicyLimits` means presence flags at a trust anchor and numeric skip 
 
 Certificate clones share one immutable owner including both caches. The offset producer in `x509/signed.rs` still assumes a subslice by pointer subtraction and the projection methods accept independent DER. Bind projections to their owner and derive offsets from a reader. Share the issuer, validity and subject progression across TBS, inspection and OCSP field reading while preserving partial inspection and refusal order.
 
-## CERT-019 - A certificate, a CRL or a response has no budget for its size
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Whole-object resource limits.** `crl::Frame::read` collects and sorts an index for every revoked entry. `ocsp::Basic::read` collects every embedded certificate and response row, copying issuer hashes, and `named` and `signers` construct successive candidate vectors. `CertificationRequest::from_der` retains DER and copies the requested extension values. These public readers have no independent application-level total budget. Their memory use is tied to the supplied input and DER representation. This is finite work per document, with no evidence of a growing process cache. TLS peer limits do not describe standalone file or service use. Offer a shared parsing budget for bytes and repeated records, checked before decoding PEM or allocating indexes, with explicit profiles for large local CRLs. Keep offsets into immutable bytes where possible. Enforce with boundary tests and allocation counts for the public entry points. A caller that already acquired a Vec must also bound acquisition at its own I/O boundary.
-
 ## CERT-020 - Reading and relying on a certificate share modules and limits
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

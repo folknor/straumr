@@ -355,13 +355,14 @@ struct Basic<'a> {
 }
 
 impl<'a> Basic<'a> {
-    fn read(der: &'a [u8]) -> Result<Self, OcspError> {
+    fn read(der: &'a [u8], budget: super::ParseBudget) -> Result<Self, OcspError> {
         let mut fields = Reader::only_sequence(der)?;
         let signed = Envelope::read(&mut fields)?.signed()?;
         let mut certs = Vec::new();
         if fields.peek_tag() == Some(tag::context(0)) {
             let mut list = Reader::only_sequence(fields.read_tlv(tag::context(0))?)?;
             while !list.is_empty() {
+                budget.admit(0, certs.len() + 1)?;
                 let at = |e: straumr_crypto::der::Error| OcspError::Embedded(certs.len(), e.into());
                 let cert = list.read_element().map_err(at)?;
                 Reader::only_sequence(cert).map_err(at)?;
@@ -389,6 +390,7 @@ impl<'a> Basic<'a> {
         let mut rows = Vec::new();
         while !list.is_empty() {
             let index = rows.len();
+            budget.admit(0, certs.len() + index + 1)?;
             rows.push(read_single_response(&mut list, index).map_err(|e| match e {
                 OcspError::Invalid(cause) => OcspError::Row(index, cause),
                 other => other,
@@ -797,6 +799,15 @@ impl OcspResponse {
     /// than it reads in the name of the responder. Nothing in it is authentic before it is
     /// checked, see [`check_for_cert`](Self::check_for_cert).
     pub fn from_der(der: Vec<u8>) -> Result<Self, OcspError> {
+        Self::from_der_with_budget(der, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_der_with_budget(
+        der: Vec<u8>,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, OcspError> {
+        budget.admit(der.len(), 0)?;
         let Basic {
             signed,
             certs,
@@ -804,7 +815,7 @@ impl OcspResponse {
             produced_at,
             rows,
             nonce,
-        } = Basic::read(read_answer(&der)?)?;
+        } = Basic::read(read_answer(&der)?, budget)?;
         Ok(Self {
             signed: KeptSignature::of(&der, signed),
             certs: certs.into_iter().map(|cert| place(&der, cert)).collect(),
@@ -819,7 +830,16 @@ impl OcspResponse {
     /// Parses a PEM `OCSP RESPONSE` document. The decoded body goes through
     /// exactly the checks of [`from_der`](Self::from_der).
     pub fn from_pem(pem: &str) -> Result<Self, OcspError> {
-        Self::from_der(pem_decode(pem, PEM_LABEL)?)
+        Self::from_pem_with_budget(pem, crate::x509::ParseBudget::STANDARD)
+    }
+
+    /// Read with explicit per-document limits. Bound the input at its source as well.
+    pub fn from_pem_with_budget(
+        pem: &str,
+        budget: crate::x509::ParseBudget,
+    ) -> Result<Self, OcspError> {
+        budget.pem(pem)?;
+        Self::from_der_with_budget(pem_decode(pem, PEM_LABEL)?, budget)
     }
 
     /// The DER encoding.
