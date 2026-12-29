@@ -177,9 +177,24 @@ impl Event {
                     ProxyOriginTlsFailure::Timeout => (Debug, None),
                 },
             ),
-            Self::ProxyLookupFailed {
-                cause: ProxyLookupFailure::Internal,
-            } => parts(None, (Error, None)),
+            Self::ProxyLookupFailed { connection, cause } => {
+                let about = match connection {
+                    Some(c) => Some(Client(c)),
+                    None => None,
+                };
+                let level = if matches!(cause, ProxyLookupFailure::Internal) {
+                    Error
+                } else {
+                    Debug
+                };
+                parts(about, (level, None))
+            }
+            Self::ProxyPasswordRefused { route } => {
+                parts(Some(Client(route.connection)), (Warn, None))
+            }
+            Self::ProxyLoginExhausted { route } | Self::ProxyPasswordBackoff { route, .. } => {
+                parts(Some(Client(route.connection)), (Debug, None))
+            }
             Self::ServerDrained {
                 server,
                 survivors: 1..,
@@ -329,7 +344,6 @@ impl Event {
             | Self::ProxyPacFallback
             | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined { .. }
-            | Self::ProxyPasswordRefused
             | Self::ProxySettingsReadFailed { .. }
             | Self::ServerPathLockUnavailable { .. }
             | Self::ServerSocketCleanupFailed { .. }
@@ -342,9 +356,6 @@ impl Event {
             Self::HttpInvariant { .. } | Self::RsaFault { .. } => parts(None, (Error, None)),
             Self::HttpOriginEvicted { .. }
             | Self::ProxyDiscoveryEngineMissing
-            | Self::ProxyLoginExhausted
-            | Self::ProxyLookupFailed { .. }
-            | Self::ProxyPasswordBackoff { .. }
             | Self::ProxySettingsRead { .. }
             | Self::ProxyWpadHostUnknown
             | Self::ProxyWpadCandidateFailed
@@ -395,8 +406,7 @@ mod tests {
     fn route(id: u64) -> ProxyRoute {
         ProxyRoute {
             connection: client(id),
-            index: 1,
-            count: 2,
+            position: crate::RoutePosition::new(1, 2).unwrap(),
             proxy: Some(ProxyScheme::Https),
         }
     }
@@ -464,6 +474,7 @@ mod tests {
         assert_eq!(proxy(ProxyRouteFailure::Misuse).level(), Level::Debug);
         assert_eq!(
             Event::ProxyLookupFailed {
+                connection: None,
                 cause: ProxyLookupFailure::Internal
             }
             .level(),

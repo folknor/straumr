@@ -518,7 +518,14 @@ impl ProxyConnector {
             stream_kind,
         };
         let opened = async {
-            let routes = self.find(target, &plan.end, plan.limit).await?;
+            let routes = self
+                .find(
+                    target,
+                    &plan.end,
+                    plan.limit,
+                    Some(means.context.connection()),
+                )
+                .await?;
             self.open(target, &routes, None, means, plan).await
         };
         self.report(target, opened.await.map(|(t, _)| t))
@@ -598,6 +605,7 @@ impl ProxyConnector {
         target: &Target,
         end: &Cutoff,
         limit: TimeLimit,
+        connection: Option<straumr_diagnostics::ClientConnection>,
     ) -> Connected<Vec<Route>> {
         let lookup = self.resolver.lookup_async(target);
         // A late poll of the lookup could start more work. Only Attempt::run
@@ -608,7 +616,7 @@ impl ProxyConnector {
             shared_out: false,
         };
         let routes = end.race(lookup, late).await;
-        routes.map_err(|e| selection_failure(e, None))
+        routes.map_err(|e| selection_failure(connection, e, None))
     }
     /// `routes` are those of [`Self::find`]. `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
@@ -633,7 +641,7 @@ impl ProxyConnector {
         let asked = match address {
             Some(a) => target
                 .at_address(a)
-                .map_err(|e| selection_failure(e, None))?,
+                .map_err(|e| selection_failure(Some(means.context.connection()), e, None))?,
             None => target.clone(),
         };
         let down = &self.shared.down;
@@ -673,11 +681,14 @@ impl ProxyConnector {
     /// `attempt` is what asks, if others can poll it while it has the turn.
     pub(crate) async fn admit(
         &self,
+        route: straumr_diagnostics::ProxyRoute,
         proxy: &Proxy,
         attempt: Option<Weak<dyn Helped>>,
     ) -> Result<Option<Permit>> {
         let logins = &self.shared.logins;
-        logins.admit(proxy, self.login_backoff, attempt).await
+        logins
+            .admit(route, proxy, self.login_backoff, attempt)
+            .await
     }
     /// Until a login could have its turn, which it does not take.
     pub(crate) async fn login_is_free(&self, proxy: &Proxy) -> Result<()> {
@@ -693,7 +704,7 @@ impl ProxyConnector {
     ) -> Result<Reached> {
         let attempt = Arc::clone(&seen.attempt);
         let (proxy, target) = (&seen.proxy, &seen.target);
-        let admit = || self.admit(proxy, Some(Weak::clone(&own)));
+        let admit = || self.admit(seen.place, proxy, Some(Weak::clone(&own)));
         attempt.start(ConnectStep::Login)?;
         let provider = crate::auth::provider_for(proxy, self.provider.clone());
         if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {

@@ -195,7 +195,7 @@ impl HttpConnector {
     }
     async fn find(&self, target: Target, deadline: &Cutoff) -> straumr_http::Result<Routed> {
         let (own, end, limit) = self.routes.lookup_budget(deadline);
-        let found = self.routes.find(&target, &end, limit).await;
+        let found = self.routes.find(&target, &end, limit, None).await;
         let found = self.routes.report(&target, found);
         let found = found.map_err(|e| connector_error(e, deadline.end()))?;
         let (route, routes) = self.ways.of(found);
@@ -244,7 +244,10 @@ impl HttpConnector {
         let routes = if let Some(given) = given {
             given
         } else {
-            found = self.routes.find(target, &end, limit).await?;
+            found = self
+                .routes
+                .find(target, &end, limit, Some(means.context.connection()))
+                .await?;
             &*found
         };
         let opened = self
@@ -358,7 +361,7 @@ impl ForwardProxy for Forwarding {
             Ok(target) => {
                 call.target = target;
                 let turn = self.login.clone();
-                let turn = turn.admit(call.routes.clone(), Arc::clone(&self.taken));
+                let turn = turn.admit(call.way.place, call.routes.clone(), Arc::clone(&self.taken));
                 let (end, limit) = call.routes.within(deadline);
                 Turn::Waits(Box::pin(in_turn(turn, end, limit)))
             }
@@ -447,8 +450,7 @@ impl ForwardExchange for Prepared {
         if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
             report!(Event::ProxyForward407 {
                 route: call.way.place,
-                complete: assessment.complete,
-                rejected: assessment.rejected,
+                dispatch: assessment.dispatch,
             });
         }
         match call.report(assessment.result) {

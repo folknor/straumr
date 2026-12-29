@@ -151,6 +151,7 @@ fn failures_before_and_after_route_attempts() {
         .build();
     assert!(ProxyConnector::new(r).connect_blocking(&target).is_err());
     one(Event::ProxyLookupFailed {
+        connection: Some(connection()),
         cause: Cause::InvalidEnvironment,
     });
     assert!(
@@ -160,6 +161,7 @@ fn failures_before_and_after_route_attempts() {
             .is_err()
     );
     one(Event::ProxyLookupFailed {
+        connection: Some(connection()),
         cause: Cause::Timeout {
             caller: false,
             shared_out: false,
@@ -191,6 +193,7 @@ fn failures_before_and_after_route_attempts() {
             assert_eq!(told, failed);
         }
         one(Event::ProxyLookupFailed {
+            connection: Some(connection()),
             cause: Cause::SettingsRead,
         });
     }
@@ -207,6 +210,7 @@ fn failures_before_and_after_route_attempts() {
                 .is_err()
         );
         one(Event::ProxyLookupFailed {
+            connection: Some(connection()),
             cause: Cause::PacEvaluation,
         });
     }
@@ -240,8 +244,7 @@ fn failures_before_and_after_route_attempts() {
         Event::ProxyOriginTlsFailed {
             route: ProxyRoute {
                 connection: connection_number,
-                index: 0,
-                count: 1,
+                position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
                 proxy: None,
             },
             cause: ProxyOriginTlsFailure::Failed(cause),
@@ -295,12 +298,14 @@ fn failures_before_and_after_route_attempts() {
         one(Event::ProxyForward407 {
             route: ProxyRoute {
                 connection: connection(),
-                index: 0,
-                count: 1,
+                position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
                 proxy: Some(ProxyScheme::Http),
             },
-            complete: true,
-            rejected,
+            dispatch: straumr_diagnostics::ForwardDispatch::Sent(if rejected {
+                straumr_diagnostics::ForwardLogin::Refused
+            } else {
+                straumr_diagnostics::ForwardLogin::Anonymous
+            }),
         });
         assert_eq!(routes.refusal_count(), usize::from(rejected));
         assert_eq!(routes.clone().clear_refusal(&p), rejected);
@@ -572,8 +577,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     };
     let route = |index| ProxyRoute {
         connection: ONE,
-        index,
-        count: 2,
+        position: straumr_diagnostics::RoutePosition::new(index, 2).unwrap(),
         proxy: Some(ProxyScheme::Http),
     };
     let (first, second) = (route(0), route(1));

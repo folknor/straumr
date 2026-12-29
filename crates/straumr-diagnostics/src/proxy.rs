@@ -1,5 +1,54 @@
 use crate::TlsCause;
 
+/// Zero-based position in resolver order, including direct routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePosition {
+    index: usize,
+    count: std::num::NonZeroUsize,
+}
+
+impl RoutePosition {
+    pub fn new(index: usize, count: usize) -> Option<Self> {
+        if index >= count {
+            return None;
+        }
+        Some(Self {
+            index,
+            count: std::num::NonZeroUsize::new(count)?,
+        })
+    }
+    pub fn index(self) -> usize {
+        self.index
+    }
+    pub fn count(self) -> usize {
+        self.count.get()
+    }
+}
+
+#[test]
+fn a_route_must_belong_to_its_list() {
+    assert!(RoutePosition::new(0, 0).is_none());
+    assert!(RoutePosition::new(2, 2).is_none());
+    assert_eq!(RoutePosition::new(1, 2).unwrap().index(), 1);
+}
+
+/// What the transport had accepted when the proxy replied with 407.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardDispatch {
+    NotSent,
+    MaybeSent,
+    Sent(ForwardLogin),
+}
+
+/// Evidence about credentials on a fully dispatched forwarded request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardLogin {
+    Anonymous,
+    Inconclusive,
+    Refused,
+    Exhausted,
+}
+
 /// A route by its place in the list that this connection got, which is the resolver's
 /// order and not the one in which routes are tried. Another target can have another list, so
 /// this does not say which proxy it is beyond that.
@@ -8,10 +57,7 @@ pub struct ProxyRoute {
     /// The connection that is opened, whichever route it takes in the end. An HTTP client and the
     /// diagnostics of whatever goes over it use the same number.
     pub connection: crate::ClientConnection,
-    /// From 0.
-    pub index: usize,
-    /// The length of the list, direct routes included.
-    pub count: usize,
+    pub position: RoutePosition,
     /// `None` for a direct route.
     pub proxy: Option<ProxyScheme>,
 }

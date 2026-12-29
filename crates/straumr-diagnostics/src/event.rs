@@ -231,10 +231,12 @@ events! {
         failed: usize,
     },
     /// A login can make no further answer for its proxy, which has refused nothing.
-    ProxyLoginExhausted,
+    ProxyLoginExhausted { route: ProxyRoute, },
     /// An open failed before it could attempt a route, possibly after
     /// earlier routes failed. Standalone settings and lookup calls are separate.
     ProxyLookupFailed {
+        /// Absent for a route lookup before pool admission.
+        connection: Option<ClientConnection>,
         cause: ProxyLookupFailure,
     },
     /// TLS with the origin failed over a route that was open. A policy that gives no session has
@@ -247,8 +249,7 @@ events! {
     /// A completed request need not have carried a login.
     ProxyForward407 {
         route: ProxyRoute,
-        complete: bool,
-        rejected: bool,
+        dispatch: ForwardDispatch,
     },
     /// The proxy could not be reached or did not answer. That is remembered for some minutes
     /// or until it answers, and proxies of the same list that are not down are preferred to it,
@@ -279,9 +280,10 @@ events! {
     },
     /// A password got no verdict, and is not sent again for this long.
     ProxyPasswordBackoff {
+        route: ProxyRoute,
         wait: std::time::Duration,
     },
-    ProxyPasswordRefused,
+    ProxyPasswordRefused { route: ProxyRoute, },
     ProxyRouteFailed {
         route: ProxyRoute,
         cause: ProxyRouteFailure,

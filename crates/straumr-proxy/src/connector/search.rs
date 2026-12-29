@@ -198,7 +198,11 @@ impl<'a> Search<'a> {
                 }
                 // Without time a route is not tried, so it has not failed either.
                 let error = self.plan.timeout(ConnectStep::Routes);
-                return Err(selection_failure(error, Some(self.failures())));
+                return Err(selection_failure(
+                    Some(self.means.context.connection()),
+                    error,
+                    Some(self.failures()),
+                ));
             }
             if self.running.is_empty() {
                 break;
@@ -222,7 +226,11 @@ impl<'a> Search<'a> {
         }
         if self.tried.is_empty() {
             let error = Error::Internal(crate::Invariant::EmptyPlan);
-            return Err(selection_failure(error, None));
+            return Err(selection_failure(
+                Some(self.means.context.connection()),
+                error,
+                None,
+            ));
         }
         self.tried.sort_by_key(|(order, _)| *order);
         let decided = self.decided;

@@ -57,9 +57,9 @@ pub use http::{
     HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement,
 };
 pub use proxy::{
-    ProxyBypassList, ProxyHelperExit, ProxyHelperQuery, ProxyLookupFailure, ProxyOriginTlsFailure,
-    ProxyPacShortage, ProxyRoute, ProxyRouteFailure, ProxyScheme, ProxySettingsFailure,
-    ProxySettingsNews, ProxySettingsOrigin,
+    ForwardDispatch, ForwardLogin, ProxyBypassList, ProxyHelperExit, ProxyHelperQuery,
+    ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRoute, ProxyRouteFailure,
+    ProxyScheme, ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, RoutePosition,
 };
 pub use server::{
     HandlerWaitFailure, ServerCause, ServerConnection, ServerIdentityStage, ServerPhase,

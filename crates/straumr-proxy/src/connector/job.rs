@@ -305,7 +305,9 @@ mod tests {
             let logins = Arc::clone(&self.0);
             Box::pin(async move {
                 let proxy = Proxy::parse("http://u:p@p").unwrap();
-                logins.admit(&proxy, LOGIN_BACKOFF, own).await
+                logins
+                    .admit(crate::logins::test_route(), &proxy, LOGIN_BACKOFF, own)
+                    .await
             })
         }
     }

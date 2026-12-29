@@ -45,16 +45,6 @@ test that rechecks can emit details but only the outer handshake concludes the j
 Process-wide uniqueness and observer installation assume one linked instance of diagnostics.
 The reaper's name is repeated in diagnostics/src/process.rs and sftp/src/process.rs.
 
-## DIAG-009 - Events of logins and failed lookups do not name the connection
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**A failed proxy lookup loses the dial.** D/lib.rs `ProxyLookupFailed` has only a cause and D/subject.rs returns no subject. This includes the timeout after earlier attempts in proxy connector/search.rs `run`, where `place` already has `self.means.context.connection()`. Concurrent failures cannot be joined to the earlier routes, contrary to the broad lookup promise in the guide. Pass the connection into `selection_failure` and through `find` for a dial. Reserve an explicit absent case for genuinely independent work. Test two concurrent dials of different purposes with the same failure.
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Login events lack the subject already used for route failures.** `Permit::record`, `refused` and Drop emit `ProxyLoginExhausted`, `ProxyPasswordRefused` and `ProxyPasswordBackoff` without a route or connection. `connector/report.rs::selection_failure` likewise emits only a cause, even for a search that already has a dial context. Concurrent connections cannot reliably be matched by event order, especially when a waiter polls another attempt in `connector/job.rs`. Carry the originating `ProxyRoute` on the permit, and a connection where available for lookup failures. Pre-pool lookups may have no connection yet. Make that absence explicit. Extend diagnostics subject matching and `tests/purpose.rs` with interleaved connections. Keep names and credentials out of events.
-
 ## DIAG-010 - Warnings on certificates, socket paths and key logs do not say of which one
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
@@ -136,12 +126,6 @@ diagnostics/src/tls.rs CertificateFault is an optional static string and another
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
 
 tls/src/tls/connection/mod.rs diagnostic takes a typed version, suite and group and places three u16s side by side in TlsHandshake. Use distinct wire code types with explicit numeric access, also for the u8 alert used in TlsFailure and TlsPeerRefused. Leave support and negotiation in TLS. Similarly split ProxyRouteFailure::SocksRefusal by protocol version and use an HTTP status type for HttpRefusal. Numeric unknown codes must survive.
-
-## DIAG-023 - The position on a route can be impossible, and a 407 says little of the exchange
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-In diagnostics/src/proxy.rs ProxyRoute permits count zero and index >= count. Construct a RoutePosition from the indexed list, with private index and nonzero length. Keep the position in resolver order even after failover. ProxyForward407 in lib.rs deserves a typed account of dispatch and login outcome. Today incomplete and uncertain dispatch collapse together and a completed request without credentials looks like any other completed request without a rejection. The forwarding code knows more at the point of judgement.
 
 ## DIAG-025 - Two pairs of enums name the same limits
 

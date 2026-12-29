@@ -81,7 +81,7 @@ fn each_version_is_told_and_nothing_of_a_proxy_without_tls() {
             panic!("{told:?}")
         };
         assert_eq!(handshake.version, number);
-        assert_eq!((route.index, route.count), (0, 1));
+        assert_eq!((route.position.index(), route.position.count()), (0, 1));
         assert_eq!(route.proxy, Some(ProxyScheme::Https));
     }
     let connector = through(&format!("http://{plain}"), &trust);

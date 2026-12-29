@@ -3,10 +3,15 @@ use crate::{ConnectError, DialTarget, Error, FailedRoute, Route, TimeLimit, sock
 use std::{io, sync::Arc};
 use straumr_diagnostics::{ClientConnection, Event, ProxyRoute, report};
 
-pub(super) fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>) -> ConnectError {
+pub(super) fn selection_failure(
+    connection: Option<ClientConnection>,
+    error: Error,
+    earlier: Option<Vec<FailedRoute>>,
+) -> ConnectError {
     use crate::PacFailureCause as Pac;
     use straumr_diagnostics::ProxyLookupFailure as Cause;
     report!(Event::ProxyLookupFailed {
+        connection,
         cause: match &error {
             Error::Timeout {
                 limit, shared_out, ..
@@ -66,8 +71,7 @@ pub(super) fn selection_failure(error: Error, earlier: Option<Vec<FailedRoute>>)
 pub(super) fn place(connection: ClientConnection, routes: &[Route], index: usize) -> ProxyRoute {
     ProxyRoute {
         connection,
-        index,
-        count: routes.len(),
+        position: straumr_diagnostics::RoutePosition::new(index, routes.len()).unwrap(),
         proxy: match &routes[index] {
             Route::Direct => None,
             Route::Proxy(proxy) => Some(proxy.scheme().into()),

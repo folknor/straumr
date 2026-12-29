@@ -251,6 +251,7 @@ impl Logins {
     /// has none that need one. `attempt` is what others can poll while it has the turn.
     pub async fn admit(
         &self,
+        route: straumr_diagnostics::ProxyRoute,
         proxy: &Proxy,
         max_backoff: Duration,
         attempt: Option<Weak<dyn Helped>>,
@@ -278,6 +279,7 @@ impl Logins {
                     }
                 };
                 Permit {
+                    route,
                     clock: Arc::clone(&self.clock),
                     max_backoff,
                     entry: Arc::clone(&entry),
@@ -373,6 +375,7 @@ impl Logins {
 /// Held for one route attempt. Dropping it while the proxy owes an answer to
 /// a password that never worked makes the next attempt wait longer.
 pub(crate) struct Permit {
+    route: straumr_diagnostics::ProxyRoute,
     /// That of the list. The permit of a forwarded request ends in the task
     /// of its connection.
     clock: Arc<dyn Clock>,
@@ -444,7 +447,9 @@ impl Permit {
             LoginVerdict::Refused => self.refused(),
             // The nonces know it already.
             LoginVerdict::Exhausted => {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyLoginExhausted);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyLoginExhausted {
+                    route: self.route
+                });
             }
             LoginVerdict::Unknown => {}
         }
@@ -465,7 +470,9 @@ impl Permit {
         self.entry
             .login
             .change(|login| login.state = State::Refused);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused {
+            route: self.route
+        });
     }
     pub fn nonces(&self) -> Arc<Nonces> {
         Arc::clone(&self.entry.nonces)
@@ -506,8 +513,21 @@ impl Drop for Permit {
             paused
         });
         if let Some(wait) = paused.filter(|wait| !wait.is_zero()) {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff { wait });
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff {
+                route: self.route,
+                wait
+            });
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_route() -> straumr_diagnostics::ProxyRoute {
+    use straumr_diagnostics::{ClientConnection, ClientPurpose, ProxyRoute, ProxyScheme};
+    ProxyRoute {
+        connection: ClientConnection::next(ClientPurpose::Application),
+        position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
+        proxy: Some(ProxyScheme::Http),
     }
 }
 
@@ -522,7 +542,7 @@ mod tests {
     }
     impl Logins {
         async fn ask(&self, proxy: &Proxy) -> Result<Option<Permit>> {
-            self.admit(proxy, LOGIN_BACKOFF, None).await
+            self.admit(test_route(), proxy, LOGIN_BACKOFF, None).await
         }
     }
 
@@ -779,7 +799,7 @@ mod tests {
             for doubts in [0, 200] {
                 logins.clear();
                 let mut permit = logins
-                    .admit(&proxy, Duration::MAX, None)
+                    .admit(test_route(), &proxy, Duration::MAX, None)
                     .await
                     .unwrap()
                     .unwrap();

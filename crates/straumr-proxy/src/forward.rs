@@ -170,8 +170,13 @@ impl<T> Watched<T> {
 #[cfg(feature = "http-connector")]
 impl Forward {
     /// Waits for the turn. The task of the connection polls this, so nobody else has to.
-    pub async fn admit(self, routes: ProxyConnector, taken: Arc<AtomicBool>) -> Result<Admitted> {
-        let permit = routes.admit(&self.proxy, None).await?;
+    pub async fn admit(
+        self,
+        route: straumr_diagnostics::ProxyRoute,
+        routes: ProxyConnector,
+        taken: Arc<AtomicBool>,
+    ) -> Result<Admitted> {
+        let permit = routes.admit(route, &self.proxy, None).await?;
         let nonces = permit.as_ref().map(Permit::nonces).unwrap_or_default();
         Ok(Admitted {
             proxy: self.proxy,
@@ -219,8 +224,7 @@ impl Admitted {
 
 #[cfg(feature = "http-connector")]
 pub(crate) struct Assessment {
-    pub complete: bool,
-    pub rejected: bool,
+    pub dispatch: straumr_diagnostics::ForwardDispatch,
     pub result: Result<()>,
 }
 
@@ -249,9 +253,13 @@ impl Forwarded {
         // A proxy that did not wait for the whole request says nothing about the
         // login in it.
         let whole = asked == Dispatch::Sent;
-        let assessed = |rejected, result| Assessment {
-            complete: whole,
-            rejected,
+        use straumr_diagnostics::{ForwardDispatch as Progress, ForwardLogin as Login};
+        let assessed = |login, result| Assessment {
+            dispatch: match asked {
+                Dispatch::NotSent => Progress::NotSent,
+                Dispatch::MaybeSent => Progress::MaybeSent,
+                Dispatch::Sent => Progress::Sent(login),
+            },
             result,
         };
         use crate::auth::{Challenges, LoginVerdict, Sent};
@@ -266,9 +274,9 @@ impl Forwarded {
             let sent = whole && !matches!(used, Used::Nothing(_));
             // Application-supplied authorization has no cached login.
             return match (status, sent) {
-                (REQUIRED, true) => assessed(true, Err(Error::REFUSED)),
-                (REQUIRED, false) => assessed(false, Err(Error::AuthenticationRequired)),
-                _ => assessed(false, Ok(())),
+                (REQUIRED, true) => assessed(Login::Refused, Err(Error::REFUSED)),
+                (REQUIRED, false) => assessed(Login::Anonymous, Err(Error::AuthenticationRequired)),
+                _ => assessed(Login::Anonymous, Ok(())),
             };
         };
         // With only a part of the request out, whether it had the password is not
@@ -293,20 +301,32 @@ impl Forwarded {
         let (verdict, next) = LoginVerdict::judge(status, sent, &offers, &nonces, &seen);
         permit.record(verdict);
         match (status, verdict) {
-            (REQUIRED, LoginVerdict::Refused | LoginVerdict::Exhausted) => {
-                assessed(true, Err(Error::REFUSED))
-            }
+            (REQUIRED, LoginVerdict::Refused | LoginVerdict::Exhausted) => assessed(
+                if matches!(verdict, LoginVerdict::Exhausted) {
+                    Login::Exhausted
+                } else {
+                    Login::Refused
+                },
+                Err(Error::REFUSED),
+            ),
             (REQUIRED, _)
                 if next.is_none() && offers.basic() && matches!(used, Used::Nothing(_)) =>
             {
                 let unusable = proxy.basic_authorization().err();
                 assessed(
-                    false,
+                    Login::Anonymous,
                     Err(unusable.unwrap_or(Error::AuthenticationRequired)),
                 )
             }
-            (REQUIRED, _) => assessed(false, Err(Error::AuthenticationRequired)),
-            _ => assessed(false, Ok(())),
+            (REQUIRED, _) => assessed(
+                if matches!(used, Used::Nothing(_)) {
+                    Login::Anonymous
+                } else {
+                    Login::Inconclusive
+                },
+                Err(Error::AuthenticationRequired),
+            ),
+            _ => assessed(Login::Anonymous, Ok(())),
         }
     }
 }
@@ -319,7 +339,10 @@ mod tests {
     async fn admitted(routes: &ProxyConnector, proxy: &Proxy) -> Admitted {
         let forward = Mode::Forward.prepare(routes, proxy, None).await;
         let forward = forward.unwrap().unwrap();
-        forward.admit(routes.clone(), Arc::default()).await.unwrap()
+        forward
+            .admit(crate::logins::test_route(), routes.clone(), Arc::default())
+            .await
+            .unwrap()
     }
 
     #[test]
