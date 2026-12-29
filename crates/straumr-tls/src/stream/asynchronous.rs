@@ -494,8 +494,10 @@ impl<S> TlsStream<S> {
             match next.await {
                 Ok(Next::Done) => return Ok(stream),
                 Ok(Next::Again) => {}
-                Ok(Next::Input) => {
-                    stream = stream.take_in_async::<W>(&mut shaking.storage).await?;
+                Ok(Next::Input(input)) => {
+                    stream = stream
+                        .take_in_async::<W>(input, &mut shaking.storage)
+                        .await?;
                 }
                 Ok(Next::Signer(readiness)) => {
                     let wait = wait_for_signer(
@@ -508,7 +510,10 @@ impl<S> TlsStream<S> {
                         .await?;
                     if let Err(error) = signed {
                         let error = stream.signer_lost(error);
-                        return Err(at_once::<W, _>(|port| stream.unsigned(port, error)).await);
+                        return Err(at_once::<W, _>(|port| {
+                            stream.unsigned(port, StreamStop::send(error))
+                        })
+                        .await);
                     }
                 }
                 Err(error) => return Err(stream.never_opened(error)),
@@ -566,7 +571,9 @@ impl<S> TlsStream<S> {
                         return Err(self.never_opened(error));
                     }
                 }
-                self = self.take_in_async::<W>(storage).await?;
+                self = self
+                    .take_in_async::<W>(Accepted::new(core::mem::take(storage)), storage)
+                    .await?;
             }
             if let Some(signed) = signed.take() {
                 return Ok((self, signed));
@@ -579,35 +586,48 @@ impl<S> TlsStream<S> {
     ///
     /// Without a thread, or a place among the checks, the peer cannot be verified, whoever
     /// it is. The session is still here then, and tells it so.
-    async fn take_in_async<W: Wire<S>>(mut self, storage: &mut Vec<u8>) -> io::Result<Self> {
-        let may_block = self.conn.verifier_blocks() && !self.conn.is_handshake_complete();
-        let checked = if storage.is_empty() || !may_block {
-            None
-        } else {
-            Some(match Reserved::for_a_check() {
+    async fn take_in_async<W: Wire<S>>(
+        mut self,
+        input: Accepted<Vec<u8>>,
+        storage: &mut Vec<u8>,
+    ) -> io::Result<Self> {
+        struct Completed {
+            conn: Connection,
+            storage: Vec<u8>,
+            result: FeedResult,
+        }
+        let result;
+        if matches!(input, Accepted::Data(_))
+            && self.conn.verifier_blocks()
+            && !self.conn.is_handshake_complete()
+        {
+            match Reserved::for_a_check() {
                 Ok(thread) => {
-                    let (mut conn, input) = (self.conn, core::mem::take(storage));
-                    let result;
-                    (self.conn, *storage, result) = thread
+                    let mut conn = self.conn;
+                    let done = thread
                         .run(move || {
-                            let result = conn.feed(&input);
-                            (conn, input, result)
+                            let (storage, result) = input.complete(&mut conn);
+                            Completed {
+                                conn,
+                                storage,
+                                result,
+                            }
                         })
                         .await?;
-                    Ok(result)
+                    self.conn = done.conn;
+                    *storage = done.storage;
+                    result = done.result;
                 }
-                Err(unavailable) => Err(unavailable),
-            })
-        };
-        let feed = |stream: &mut Self| match checked {
-            None => stream.take_in(storage),
-            Some(Ok(result)) => stream.fed(|_| result),
-            Some(Err(unavailable)) => stream.fed(|conn| {
-                conn.abort_with_alert(crate::tls::AlertDescription::InternalError);
-                Err::<(), _>(Error::VerifierUnavailable(unavailable))
-            }),
-        };
-        at_once::<W, _>(|port| self.told(port, feed)).await?;
+                Err(unavailable) => {
+                    self.conn
+                        .abort_with_alert(crate::tls::AlertDescription::InternalError);
+                    result = Err(StreamStop::send(Error::VerifierUnavailable(unavailable)));
+                }
+            }
+        } else {
+            (*storage, result) = input.complete(&mut self.conn);
+        }
+        at_once::<W, _>(|port| self.told(port, result)).await?;
         Ok(self)
     }
 

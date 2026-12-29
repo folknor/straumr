@@ -1,5 +1,7 @@
+#[cfg(test)]
+use crate::tls::TlsLimit;
 use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
-use crate::tls::{Connection, Error, Readiness, Step, TlsLimit};
+use crate::tls::{Connection, Error, Readiness, Step, StreamStop};
 use alloc::vec::Vec;
 use core::fmt;
 use std::io::{self, ErrorKind};
@@ -136,7 +138,7 @@ pub struct TlsStream<S> {
     /// Why nothing more can be sent. A failure of TLS sets both.
     output: Latch,
     /// Bytes taken in since the last application data came out.
-    quiet: usize,
+    quiet: QuietBudget,
     /// Ciphertext on its way to the transport.
     wire: WireQueue,
     /// The transport took ciphertext and has not flushed it.
@@ -233,7 +235,7 @@ impl<S> TlsStream<S> {
             read_phase: ReadPhase::Delivering,
             input: Latch::default(),
             output: Latch::default(),
-            quiet: 0,
+            quiet: QuietBudget::default(),
             wire: WireQueue::default(),
             flush_owed: false,
             search: drive::Search::default(),
@@ -283,7 +285,7 @@ impl<S> TlsStream<S> {
                 self.plain = Vec::new();
                 self.input.check()?;
             } else {
-                self.quiet = 0;
+                self.quiet.reset();
             }
         }
         Ok(!self.plain.is_empty())
@@ -299,45 +301,22 @@ impl<S> TlsStream<S> {
         }
         n
     }
-    /// Give the engine a chance to return data at the limit before charging
-    /// it for a later record in the same read. At the limit, one more byte
-    /// distinguishes excess traffic from EOF or a transport error.
-    fn read_size(&self) -> usize {
-        MAX_QUIET
-            .max()
-            .saturating_sub(self.quiet)
-            .clamp(1, DRIVER_READ_CHUNK)
-    }
-    /// Count received bytes against the quiet limit.
-    fn hear(&mut self, n: usize) -> io::Result<()> {
-        self.quiet += n;
-        MAX_QUIET
-            .check(self.quiet)
-            .map_err(|error| self.fail(error))
-    }
+    #[cfg(test)]
     fn feed(&mut self, input: &[u8]) -> io::Result<()> {
-        if input.is_empty() {
-            return Err(self.fail(Error::Truncated));
-        }
-        self.hear(input.len())?;
-        self.fed(|conn| conn.feed(input))
+        let result = self
+            .quiet
+            .accept(input)
+            .and_then(|input| input.feed(&mut self.conn));
+        self.fed(result)
     }
-    fn fed<T>(&mut self, feed: impl FnOnce(&mut Connection) -> Result<T, Error>) -> io::Result<()> {
-        match feed(&mut self.conn) {
+    fn fed(&mut self, result: FeedResult) -> io::Result<()> {
+        match result {
             Ok(_) => {
-                // The peer's goodbye may have come after the output was lost.
                 self.forget_if_over();
                 Ok(())
             }
-            Err(error) => Err(self.fail(error)),
+            Err(failure) => Err(self.fail(failure.error)),
         }
-    }
-    /// Input that is not charged to the quiet limit.
-    fn take_in(&mut self, input: &[u8]) -> io::Result<()> {
-        if input.is_empty() {
-            return self.feed(input);
-        }
-        self.fed(|conn| conn.feed(input))
     }
     /// Count all previous wire input, including any supplied before the driver started.
     fn signer_room(&self) -> usize {
@@ -345,27 +324,12 @@ impl<S> TlsStream<S> {
             .saturating_sub(self.conn.wire_received())
             .min(DRIVER_READ_CHUNK)
     }
-    /// Whether the peer is told of `error`, which came of its input. If it was told
-    /// of already or is no doing of TLS's, what is queued is only what was
-    /// to go on, such as a flight that waits for its signature.
-    fn tells_peer(error: &io::Error) -> bool {
-        Error::of(error).is_some_and(|error| {
-            error.peer_alert().is_none()
-                && !matches!(error, Error::Truncated | Error::Limit(TlsLimit::QuietBytes))
-        })
-    }
     /// Nobody can wait for the signer, so there will be no signature. That is not
     /// the transport's doing, whose errors a caller may take for a timeout.
     fn signer_lost(&mut self, error: io::Error) -> Error {
         self.conn
             .abort_with_alert(crate::tls::AlertDescription::InternalError);
         crate::tls::SignerFailure::new(error).into()
-    }
-    /// Whether what the engine has queued goes to the peer as the handshake ends
-    /// with `error` for want of a signature of ours. Not without a failure: the
-    /// caller has not signed, and may not mean to.
-    fn tells_unsigned(error: &Error) -> bool {
-        *error != Error::ManualSignatureRequired
     }
     /// The TLS session, for what was negotiated and what became of it.
     ///
@@ -509,3 +473,56 @@ pub use crew::{VerifierLimit, VerifierStats};
 mod reactorless;
 #[cfg(test)]
 mod tests;
+
+type FeedResult = Result<usize, StreamStop>;
+
+#[derive(Default)]
+struct QuietBudget(usize);
+impl QuietBudget {
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+    // At the limit one byte distinguishes excess traffic from EOF.
+    fn room(&self) -> usize {
+        MAX_QUIET
+            .max()
+            .saturating_sub(self.0)
+            .clamp(1, DRIVER_READ_CHUNK)
+    }
+    fn charge(&mut self, n: usize) -> Result<(), StreamStop> {
+        self.0 = self.0.saturating_add(n);
+        MAX_QUIET.check(self.0).map_err(StreamStop::abandon)
+    }
+    fn accept<B: AsRef<[u8]>>(&mut self, bytes: B) -> Result<Accepted<B>, StreamStop> {
+        self.charge(bytes.as_ref().len())?;
+        Ok(Accepted::new(bytes))
+    }
+}
+
+/// Only a charged read or a checked signer slot can enter the engine.
+/// The zero-length transport read never becomes an empty engine feed.
+enum Accepted<B> {
+    Eof(B),
+    Data(B),
+}
+impl<B: AsRef<[u8]>> Accepted<B> {
+    fn new(bytes: B) -> Self {
+        if bytes.as_ref().is_empty() {
+            Self::Eof(bytes)
+        } else {
+            Self::Data(bytes)
+        }
+    }
+    fn complete(self, conn: &mut Connection) -> (B, FeedResult) {
+        match self {
+            Self::Eof(storage) => (storage, Err(StreamStop::abandon(Error::Truncated))),
+            Self::Data(storage) => {
+                let result = conn.feed_stream(storage.as_ref());
+                (storage, result)
+            }
+        }
+    }
+    fn feed(self, conn: &mut Connection) -> FeedResult {
+        self.complete(conn).1
+    }
+}

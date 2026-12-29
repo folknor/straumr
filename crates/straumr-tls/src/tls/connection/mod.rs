@@ -351,12 +351,16 @@ impl Connection {
     /// # assert_eq!(client.pending_output(), 0);
     /// ```
     pub fn drive(&mut self) -> Result<Step, Error> {
+        self.drive_stream().map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn drive_stream(&mut self) -> Result<Step, StreamStop> {
         // A failed or aborted connection only flushes what it queued.
         if !self.session.is_live() {
             return if self.session.seen().wants_write() {
                 Ok(Step::WantWrite)
             } else {
-                Err(Error::InappropriateState)
+                Err(StreamStop::abandon(Error::InappropriateState))
             };
         }
         if let Some(step) = self.drive_signer()? {
@@ -364,14 +368,14 @@ impl Connection {
         }
         // The engine marks the handshake complete when it builds its final
         // flight. Give the caller a chance to send that flight first.
-        let engine = self.session.live()?;
+        let engine = self.session.live().map_err(StreamStop::abandon)?;
         if engine.wants_write() {
             Ok(Step::WantWrite)
         } else if engine.is_handshake_complete() {
             Ok(Step::Complete)
         } else if !engine.is_handshaking() {
             // Closed without ever completing: the handshake failed.
-            Err(Error::InappropriateState)
+            Err(StreamStop::abandon(Error::InappropriateState))
         } else {
             Ok(Step::WantRead)
         }
@@ -387,40 +391,51 @@ impl Connection {
         self.session.abort(description);
     }
 
-    fn drive_signer(&mut self) -> Result<Option<Step>, Error> {
+    fn drive_signer(&mut self) -> Result<Option<Step>, StreamStop> {
         let start = if !self.session.signing_active() {
-            if self.session.live()?.pending_signature().is_none() {
+            if self
+                .session
+                .live()
+                .map_err(StreamStop::abandon)?
+                .pending_signature()
+                .is_none()
+            {
                 return Ok(None);
             };
             // Only the absence of a signer means manual signing. A device
             // returning this same error has failed.
-            let signer = self.signer.as_ref().ok_or(Error::ManualSignatureRequired)?;
+            let signer = self
+                .signer
+                .as_ref()
+                .ok_or_else(|| StreamStop::abandon(Error::ManualSignatureRequired))?;
             Some(signer)
         } else {
             None
         };
-        self.session.signing(|engine, op| {
-            if let Some(signer) = start {
-                let (scheme, message) = engine
-                    .pending_signature()
-                    .ok_or(Error::InappropriateState)?;
-                *op = Some(
-                    signer
-                        .start_sign(scheme, message, &self.signer_entropy)
-                        .map_err(super::SignerFailure::of)?,
-                );
-            }
-            let device = op.as_mut().ok_or(Error::InappropriateState)?;
-            match device.resume().map_err(super::SignerFailure::of)? {
-                super::signer::SignProgress::Pending => {
-                    Ok(Some(Step::WantSigner(device.readiness())))
+        self.session
+            .signing(|engine, op| {
+                if let Some(signer) = start {
+                    let (scheme, message) = engine
+                        .pending_signature()
+                        .ok_or(Error::InappropriateState)?;
+                    *op = Some(
+                        signer
+                            .start_sign(scheme, message, &self.signer_entropy)
+                            .map_err(super::SignerFailure::of)?,
+                    );
                 }
-                super::signer::SignProgress::Done(sig) => {
-                    engine.provide_signature(&sig)?;
-                    Ok(None)
+                let device = op.as_mut().ok_or(Error::InappropriateState)?;
+                match device.resume().map_err(super::SignerFailure::of)? {
+                    super::signer::SignProgress::Pending => {
+                        Ok(Some(Step::WantSigner(device.readiness())))
+                    }
+                    super::signer::SignProgress::Done(sig) => {
+                        engine.provide_signature(&sig)?;
+                        Ok(None)
+                    }
                 }
-            }
-        })
+            })
+            .map_err(StreamStop::send)
     }
 
     /// Returns the [`SignatureRequest`] while the handshake is suspended for
@@ -477,6 +492,14 @@ impl Connection {
     /// Do not retry the slice. Drain any pending alert with `pop`. If it was the peer that
     /// ended the connection with an alert, nothing is pending any more, and what was is lost.
     pub fn feed(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
+        self.feed_stream(wire_in).map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn feed_stream(&mut self, wire_in: &[u8]) -> Result<usize, StreamStop> {
+        self.accept_wire(wire_in).map_err(StreamStop::from_peer)
+    }
+
+    fn accept_wire(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
         if !self.session.is_live() {
             return Err(Error::InappropriateState);
         }
@@ -896,7 +919,7 @@ fn feed_engine(
             // followed by what was meant for a peer that goes on, such as
             // the flight for a hello in the same chunk. That leaves a gap
             // in the records, behind which nothing is sent any more.
-            if e.peer_alert().is_some() {
+            if !StreamStop::answers(&e) {
                 engine.write_into(&mut Vec::new());
             }
             return (engine, Err(e));
@@ -916,4 +939,28 @@ fn debug_omits_payloads() {
     };
     let text = alloc::format!("{request:?} {request:#?}");
     assert!(text.len() < 512 && !text.contains("219"));
+}
+
+/// A failure and the disposition of all pending ciphertext, including
+/// any suffix the transport has already taken from the engine.
+pub(crate) struct StreamStop {
+    pub(crate) error: Error,
+    pub(crate) send: bool,
+}
+impl StreamStop {
+    pub(crate) fn send(error: Error) -> Self {
+        Self { error, send: true }
+    }
+    pub(crate) fn abandon(error: Error) -> Self {
+        Self { error, send: false }
+    }
+    fn answers(error: &Error) -> bool {
+        error.peer_alert().is_none()
+    }
+    fn from_peer(error: Error) -> Self {
+        Self {
+            send: Self::answers(&error),
+            error,
+        }
+    }
 }

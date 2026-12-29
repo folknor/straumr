@@ -893,7 +893,10 @@ fn parked<S: Read + Write>(pipe: S, conn: Connection) -> TlsStream<S> {
     loop {
         match stream.shake(&mut port, &mut shaking) {
             Ok(Next::Again) => {}
-            Ok(Next::Input) => stream.take_in(&shaking.storage).unwrap(),
+            Ok(Next::Input(input)) => {
+                let result = input.feed(&mut stream.conn);
+                stream.fed(result).unwrap()
+            }
             Ok(Next::Signer(_)) => return stream,
             Ok(Next::Done) | Err(_) => panic!("nobody has signed"),
         }
@@ -974,7 +977,7 @@ fn a_signer_that_nobody_can_wait_for_has_failed() {
         let mut port = Blocking::default();
         let sent = stream.get_ref().room;
         let error = stream.signer_lost(ErrorKind::WouldBlock.into());
-        let error = stream.unsigned(&mut port, error);
+        let error = stream.unsigned(&mut port, StreamStop::send(error));
         assert_eq!(error.kind(), ErrorKind::Other);
         let error = Error::of(&error).unwrap();
         assert!(matches!(error, Error::SignerFailed(_)));
@@ -1004,8 +1007,11 @@ fn a_tls_failure_is_repeated_with_its_cause() {
         let mut stream = open(TLS13);
         let first = match cause {
             Error::Truncated => stream.feed(&[]),
-            Error::Limit(TlsLimit::QuietBytes) => stream.hear(MAX_QUIET.max() + 1),
-            _ => stream.fed(|_| Err::<(), _>(cause.clone())),
+            Error::Limit(TlsLimit::QuietBytes) => {
+                let result = stream.quiet.charge(MAX_QUIET.max() + 1).map(|_| 0);
+                stream.fed(result)
+            }
+            _ => stream.fed(Err(StreamStop::send(cause.clone()))),
         };
         for e in [
             first.unwrap_err(),
@@ -1244,7 +1250,7 @@ fn an_undelivered_goodbye_does_not_explain_an_end_of_the_peer() {
 fn at_quiet_limit(short_by: usize) -> TlsStream<Pipe> {
     let mut s = open(TLS13);
     s.get_mut().say(b"a");
-    s.quiet = MAX_QUIET.max() - s.get_ref().inbox.len() + short_by;
+    s.quiet.0 = MAX_QUIET.max() - s.get_ref().inbox.len() + short_by;
     s.get_mut().say(b"b");
     s
 }
@@ -1276,7 +1282,7 @@ fn a_quiet_peer_is_not_told() {
             pipe.inbox.extend_from_slice(&[23, 3, 3, 0xff, 0xff]);
             assert_eq!(s.write(b"x").unwrap(), 1);
             if quiet {
-                s.quiet = MAX_QUIET.max();
+                s.quiet.0 = MAX_QUIET.max();
             }
             let error = s.read(&mut [0]).unwrap_err();
             let pipe = s.get_mut();
@@ -1558,7 +1564,7 @@ fn a_stream_that_failed_and_is_over_has_no_secrets_left() {
         assert_eq!(s.connection().pending_output(), 0, "nobody is told");
 
         let mut s = open(version);
-        s.quiet = MAX_QUIET.max();
+        s.quiet.0 = MAX_QUIET.max();
         s.get_mut().say(b"a");
         let error = s.read(&mut out).unwrap_err();
         assert_eq!(Error::of(&error), Some(&Error::Limit(TlsLimit::QuietBytes)));

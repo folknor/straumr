@@ -232,16 +232,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 # Streams
 
-## HND-069 - What a read brought in, and who has counted it, is not in a type
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`stream.rs` has three paths called `feed`, `fed` and `take_in`. An ordinary read goes through `drive::receive` and `feed`, which handles EOF and charges the quiet counter. In a handshake `exchange` charges first, returns the unit variant `Next::Input` and leaves the bytes in `Shaking.storage`. The next call takes them through `take_in`, or straight to `Connection::feed` in the async verifier job. Input beside a signer goes through the same latter paths **without** a prior charge, deliberately. The bound there is on wire bytes since the connection started. The assertion in `tls/limits.rs` explicitly allows a final chunk beyond the listening threshold.
-
-There is no type difference between already charged, exempt, and unaccounted input. The storage is independently mutable, empty also means EOF, and `fed<T>` even accepts a closure that ignores the connection and substitutes a result from elsewhere. The maintenance risk is moving a feed between threads or phases and silently changing what counts.
-
-Give the read planner a private `QuietBudget` with methods for room, acceptance and reset on obtaining plaintext. Have it issue a normal read or a signer read with bounded storage. Completing that read produces EOF or a nonempty accepted input, consuming the right to charge it. A signer read can only be made through the listening check. Move the accepted buffer into the verifier job and return a named completion containing connection, reusable storage and result. Use the same completion handler inline. This also removes the obligation to remember that an empty slice passed to the stream means truncation while an empty engine feed is a different operation.
-
 ## HND-074 - The two drivers each order the news of the signer and of the peer
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
@@ -251,14 +241,6 @@ Give the read planner a private `QuietBudget` with methods for room, acceptance 
 Put the ordering in `Shaking`. A completed wait supplies both events. Pending input processing owns the saved signer result until the input succeeds or ends the handshake. Only then may it resume or fail the signer. Keep the difference in scheduling. The default blocking constructor waits solely for the signer, the server callback can also hear the socket, and the async adapter polls both. The async single attempt on Interrupted beside a ready signer has its own test and should survive.
 
 Also narrow the saved `Shaking.step`. `shake` extracts WantSigner early, but `exchange` still accepts any `Step` and classifies everything except Complete and WantRead as Again after a successful send. A new step would silently join that group. Exhaustively translate Step into signer wait or a pending exchange with an explicit continuation after drain. Preserve the saved exchange across a stopped write, as exercised by `a_handshake_finishes_what_the_transport_has_stopped`.
-
-## HND-078 - Whether queued bytes may still go out after a failure is decided in several places
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/connection/mod.rs::feed_engine` discards engine output on a peer alert. `stream.rs::tells_peer` recognizes peer alerts again, also excluding truncation and quiet overflow. `drive::told` checks whether output was usable before the feed. `tells_unsigned` and `drive::unsigned` separately exempt ManualSignatureRequired for drive failures. `Connection::drive_signer` knows when this is manual signing and when a device actually failed. The decisions agree in the ordinary paths. The second peer-alert check has a real job because previously popped ciphertext and a pending flush are invisible to the engine. Simply deleting that check would change behavior.
-
-Have the connection return a failure disposition alongside the typed error on internal feed and drive paths. Distinguish abandoning queued traffic from permitting a final ordered send. Stream-generated failures such as truncation can explicitly choose no send. Consume the disposition for both queues, retaining the independent transport usability check. Today `told` converts to I/O and downcasts to recover policy, and `unsigned` assumes every future drive error except one wants a send. Neither the presence of queued bytes nor the text of a failure establishes that permission.
 
 ## HND-080 - The state of a stream is changed far from where it lives
 

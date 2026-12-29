@@ -181,7 +181,11 @@ impl<S: Read + Write> TlsStream<S> {
             match settle(self.shake(&mut port, &mut shaking))? {
                 Next::Done => return Ok(()),
                 Next::Again => {}
-                Next::Input => self.told(&mut port, |s| s.take_in(&shaking.storage))?,
+                Next::Input(input) => {
+                    let result;
+                    (shaking.storage, result) = input.complete(&mut self.conn);
+                    self.told(&mut port, result)?;
+                }
                 Next::Signer(readiness) => {
                     let storage = &mut shaking.storage;
                     if let Err(error) = self.await_signer(
@@ -192,7 +196,7 @@ impl<S: Read + Write> TlsStream<S> {
                         storage,
                     )? {
                         let error = self.signer_lost(error);
-                        return Err(self.unsigned(&mut port, error));
+                        return Err(self.unsigned(&mut port, StreamStop::send(error)));
                     }
                 }
             }
@@ -227,12 +231,14 @@ impl<S: Read + Write> TlsStream<S> {
                 Err(error) => return Err(self.not_heard(error)),
             };
             if let Some(n) = filled {
-                self.told(port, |s| s.take_in(&storage[..n]))?;
+                let result = Accepted::new(&storage[..n]).feed(&mut self.conn);
+                self.told(port, result)?;
             }
             match awaited {
                 Awaited::Failed(error) => return Ok(Err(error)),
                 Awaited::Ready => return Ok(Ok(())),
-                Awaited::Waiting if matches!(schedule.remaining(clock), SignerWait::Pause(d) if d.is_zero()) => {
+                Awaited::Waiting if matches!(schedule.remaining(clock), SignerWait::Pause(d) if d.is_zero()) =>
+                {
                     return Ok(Ok(()));
                 }
                 Awaited::Waiting => {}

@@ -40,6 +40,7 @@ pub use config::{
     ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PlatformConflict,
     RecordSizeLimit, ServerConfig, ServerConfigBuilder,
 };
+pub(crate) use connection::StreamStop;
 pub use connection::{AlertOutcome, Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;
 pub(crate) use error::{Alert, AlertLevel};

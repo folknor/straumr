@@ -130,7 +130,7 @@ pub(super) enum Next {
     Again,
     /// Something was read, or the peer's end. It is for the engine, by way of
     /// [`TlsStream::told`].
-    Input,
+    Input(Accepted<Vec<u8>>),
     /// The signer works. Until it can go on there is only input to take in. Our output is left
     /// alone meanwhile: a server's flight would otherwise go out in two parts, and Nagle's
     /// algorithm could hold back the second for the first one's delayed ACK.
@@ -193,25 +193,22 @@ impl<S> TlsStream<S> {
 
     /// Has `feed` give input to the engine, and tells the peer if there is something wrong
     /// with it.
-    pub(super) fn told<P: Port<S>>(
-        &mut self,
-        port: &mut P,
-        feed: impl FnOnce(&mut Self) -> io::Result<()>,
-    ) -> io::Result<()> {
+    pub(super) fn told<P: Port<S>>(&mut self, port: &mut P, result: FeedResult) -> io::Result<()> {
         let usable = !self.output.is_set();
-        let fed = feed(self);
-        if usable && matches!(&fed, Err(error) if Self::tells_peer(error)) {
+        let send = result.as_ref().is_err_and(|failure| failure.send);
+        let fed = self.fed(result);
+        if usable && send {
             self.tell_peer(port);
         }
         fed
     }
 
     /// The handshake ends with `error` instead of a signature of ours.
-    pub(super) fn unsigned<P: Port<S>>(&mut self, port: &mut P, error: Error) -> io::Error {
-        if Self::tells_unsigned(&error) {
+    pub(super) fn unsigned<P: Port<S>>(&mut self, port: &mut P, failure: StreamStop) -> io::Error {
+        if failure.send && !self.output.is_set() {
             self.tell_peer(port);
         }
-        error.into_io()
+        failure.error.into_io()
     }
 
     /// Reads once. If the output was lost, that is the failure as soon as the peer has nothing
@@ -257,9 +254,13 @@ impl<S> TlsStream<S> {
 
     pub(super) fn receive<P: Port<S>>(&mut self, port: &mut P) -> Result<(), Stop<P::Halt>> {
         let mut buf = [0; DRIVER_READ_CHUNK];
-        let size = self.read_size();
+        let size = self.quiet.room();
         let n = self.look(port, &mut buf[..size])?;
-        self.told(port, |stream| stream.feed(&buf[..n]))?;
+        let result = self
+            .quiet
+            .accept(&buf[..n])
+            .and_then(|input| input.feed(&mut self.conn));
+        self.told(port, result)?;
         Ok(())
     }
 
@@ -400,7 +401,7 @@ impl<S> TlsStream<S> {
     ) -> Result<Next, Stop<P::Halt>> {
         let step = match shaking.step.take() {
             Some(step) => step,
-            None => match self.conn.drive() {
+            None => match self.conn.drive_stream() {
                 Ok(Step::WantSigner(readiness)) => return Ok(Next::Signer(readiness)),
                 Ok(Step::Complete) => AfterSend::Done,
                 Ok(Step::WantRead) => AfterSend::Read,
@@ -437,10 +438,13 @@ impl<S> TlsStream<S> {
             Err(Stop::Failed(error)) => return Err(unmistaken(error).into()),
             Err(stop) => return Err(stop),
         }
-        storage.resize(self.read_size(), 0);
+        storage.resize(self.quiet.room(), 0);
         let n = self.look(port, storage)?;
         storage.truncate(n);
-        self.hear(n)?;
-        Ok(Next::Input)
+        let accepted = self
+            .quiet
+            .accept(core::mem::take(storage))
+            .map_err(|failure| self.fail(failure.error))?;
+        Ok(Next::Input(accepted))
     }
 }
