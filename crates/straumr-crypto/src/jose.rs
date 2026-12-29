@@ -92,7 +92,8 @@ impl Ps256Verifier {
     /// this use, is not looked at.
     ///
     /// # Errors
-    /// * [`PublicKeyError::UnsupportedAlgorithm`] if it is no RSA key, or an
+    /// * [`PublicKeyError::RsaRequired`] for other families.
+    /// * [`PublicKeyError::PssRestriction`] for an
     ///   `id-RSASSA-PSS` key that is restricted to something other than PS256.
     /// * [`PublicKeyError::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
     ///   exponent that is no good.
@@ -100,10 +101,10 @@ impl Ps256Verifier {
         let key = match key {
             AnyPublicKey::Rsa(key) => key,
             AnyPublicKey::RsaPss(key, restriction) if restriction.permits(HashId::Sha256) => key,
-            AnyPublicKey::RsaPss(..)
-            | AnyPublicKey::Ecdsa(_)
-            | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => return Err(PublicKeyError::UnsupportedAlgorithm),
+            AnyPublicKey::RsaPss(..) => return Err(PublicKeyError::PssRestriction),
+            AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => {
+                return Err(PublicKeyError::RsaRequired);
+            }
         };
         key.check_policy(&POLICY)?;
         Ok(Self(key))
@@ -219,9 +220,10 @@ mod tests {
             Some(PublicKeyError::Rsa(size))
         );
         let ec = p384_key(b"ps256").public_key();
-        let unsupported = Some(PublicKeyError::UnsupportedAlgorithm);
+        let unsupported = Some(PublicKeyError::RsaRequired);
         assert_eq!(refused(AnyPublicKey::Ecdsa(ec)), unsupported);
 
+        let unsupported = Some(PublicKeyError::PssRestriction);
         let restricted = |salt_len, hash, mgf1_hash| {
             let mut params = PssParams::for_hash(hash);
             params.salt_len = salt_len;

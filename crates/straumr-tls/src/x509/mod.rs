@@ -197,7 +197,10 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
             PublicKeyError::Rsa(cause) => Error::Rsa(cause),
             PublicKeyError::Ec(cause) => Error::Ec(cause),
             PublicKeyError::MlDsa(cause) => Error::MlDsa(cause),
-            PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
+            PublicKeyError::RsaRequired
+            | PublicKeyError::PssRestriction
+            | PublicKeyError::PssAlgorithm
+            | PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
             PublicKeyError::PssParameters(rule) => fault::PssField::PublicKey.breaks(rule),
             PublicKeyError::X25519Length => Error::Malformed(Fault::X25519KeyLength),
         }

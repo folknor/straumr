@@ -250,21 +250,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # Private keys and their envelopes
 
-## ALG-064 - Refusals of the parameters of an envelope lose what was refused
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-In `pbes2::parse_kdf`, `parse_cipher` and `decrypt_with_limits`, unsupported scheme, KDF, PRF, declared key size, cipher, tag size and disabled CBC can all become `UnsupportedAlgorithm`. In particular, a cipher known to the library and disabled by the caller gets the same remedy in the message as an unknown algorithm. `WeakKdfParameters` means short salt, while `ExcessiveKdfParameters` covers both long salt and an iteration integer wider than 32 bits. Neither carries the bound. Compare `IterationsOutOfRange`, which carries both bounds and the count.
-
-`keys/private.rs::decrypt_pkcs8` then replaces even the envelope origin of `UnsupportedAlgorithm` with the same unit variant used for an unsupported inner key or curve. The concrete readers retain the PBES2 cause. `keys/public.rs` similarly collapses `PssParamsError::UnsupportedAlgorithm`, and `jose.rs::Ps256Verifier::new` gives one answer for a key of the wrong kind and an RSA-PSS restriction incompatible with PS256.
-
-Use closed reasons for the public parameter or policy involved, retain these causes in key errors and print only known field names and safe numeric bounds. Preserve the deliberate common decryption error for password, damaged ciphertext, padding and invalid decrypted envelope. Test the error chain at each entry point including that equivalence. Extend `known.rs` and the family formatting tests for any new error types. No need for a logger in the decoder.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-* `keys/private.rs::decrypt_pkcs8` flattens unsupported protection into the same `UnsupportedAlgorithm` as an unknown plaintext key or unsupported curve. `parse_cipher`, `parse_kdf`, the outer scheme check and the CBC policy gate also conflate unsupported scheme, PRF, key length, tag profile and local policy. Preserve a typed outer reason, including a distinct policy refusal. Keep the single decryption failure for wrong passwords, damaged ciphertext and unreadable inner framing. `keys/envelope_tests.rs::encryption_hides_only_a_broken_envelope` captures the boundary.
-* `Ps256Verifier::new` maps both a non-RSA key and an incompatible PSS restriction to `PublicKeyError::UnsupportedAlgorithm`. A JOSE suitability error can distinguish family, restriction and RSA policy without pretending a key failed parsing. Preserve the tested precedence of restriction over size.
-
 ## ALG-066 - Which algorithms and sizes PBES2 has is written in both directions, and again when a key is derived
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*

@@ -49,13 +49,20 @@ fn encrypt_reports_partial_entropy_failure() {
 }
 
 /// The writer profile refuses a short salt and a zero iteration count as
-/// `WeakKdfParameters` or `IterationsOutOfRange` and leaves the RNG untouched.
+/// `SaltLength` or `IterationsOutOfRange` and leaves the RNG untouched.
 #[test]
 fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
     let inner = synthetic_pkcs8();
     let short_salt = Pbes2Params::new(Prf::Sha256, 600_000, CipherChoice::Aes256Gcm, 7);
     let mut rng = test_rng(b"seed");
-    assert_eq!(short_salt, Err(Error::WeakKdfParameters));
+    assert_eq!(
+        short_salt,
+        Err(Error::SaltLength {
+            actual: 7,
+            min: 8,
+            max: 1024
+        })
+    );
     let min = Pbes2Params::MIN_ITERATIONS;
     let max = Pbes2Limits::DEFAULT.max_iterations;
     // Also what may be read, and what OpenSSL would write.
@@ -171,7 +178,11 @@ fn encrypt_rejects_oversized_salt() {
             CipherChoice::Aes256Gcm,
             Pbes2Params::MAX_SALT_LEN + 1
         ),
-        Err(Error::ExcessiveKdfParameters)
+        Err(Error::SaltLength {
+            actual: 1025,
+            min: 8,
+            max: 1024
+        })
     );
 }
 
@@ -375,7 +386,7 @@ fn the_iteration_floor_of_reading_is_exact() {
     };
     assert_eq!(
         decrypt_with_limits(&blob, Password(b"x"), &gcm_only).map(|_| ()),
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::CbcDisabled)
     );
 }
 
@@ -400,15 +411,27 @@ fn enforce_pbkdf2_salt_limits() {
     };
     assert_eq!(
         decrypt(&build(&[]), Password(b"x")).map(|_| ()),
-        Err(Error::WeakKdfParameters)
+        Err(Error::SaltLength {
+            actual: 0,
+            min: 8,
+            max: 1024
+        })
     );
     assert_eq!(
         decrypt(&build(&[0; 7]), Password(b"x")).map(|_| ()),
-        Err(Error::WeakKdfParameters)
+        Err(Error::SaltLength {
+            actual: 7,
+            min: 8,
+            max: 1024
+        })
     );
     assert_eq!(
         decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), Password(b"x")).map(|_| ()),
-        Err(Error::ExcessiveKdfParameters)
+        Err(Error::SaltLength {
+            actual: 1025,
+            min: 8,
+            max: 1024
+        })
     );
     let legacy = Pbes2Limits {
         min_salt_len: 7,
@@ -445,7 +468,7 @@ fn reject_pbkdf2_iterations_above_ceiling() {
 
 /// RFC 5084 §3.2: `GCMParameters.aes-ICVlen` has DEFAULT 12, so an
 /// envelope that omits it (or says 12 explicitly) carries a 12-byte
-/// tag we do not support. It must be refused as `UnsupportedAlgorithm`
+/// tag we do not support. It must be refused as `TagLength`
 /// up front, not split at a 16-byte tag boundary and then misreported
 /// as a wrong-password `Decryption` failure. An explicit 16 is the
 /// supported form and gets past the parameter checks.
@@ -473,12 +496,12 @@ fn gcm_icvlen_default_is_12_and_unsupported() {
     };
     assert_eq!(
         decrypt(&build(None), Password(b"x")).map(|_| ()),
-        Err(Error::UnsupportedAlgorithm),
+        Err(Error::TagLength),
         "absent aes-ICVlen is DEFAULT 12"
     );
     assert_eq!(
         decrypt(&build(Some(12)), Password(b"x")).map(|_| ()),
-        Err(Error::UnsupportedAlgorithm),
+        Err(Error::TagLength),
         "explicit 12-byte ICV"
     );
     // Explicit 16 passes the parameter checks; the garbage ciphertext
@@ -505,11 +528,8 @@ fn reject_unsupported_prf() {
         found: crate::der::tag::INTEGER,
     };
     for (prf, refused) in [
-        (
-            algorithm_identifier(hmac_sha1, true),
-            Error::UnsupportedAlgorithm,
-        ),
-        (foreign, Error::UnsupportedAlgorithm),
+        (algorithm_identifier(hmac_sha1, true), Error::UnsupportedPrf),
+        (foreign, Error::UnsupportedPrf),
         (odd, Error::Der(wrong_tag)),
     ] {
         let kdf_params = encode_sequence(
@@ -526,7 +546,7 @@ fn reject_unsupported_prf() {
     }
 }
 
-/// Outer algorithm OID != PBES2 -> UnsupportedAlgorithm.
+/// Outer algorithm OID != PBES2 -> UnsupportedScheme.
 #[test]
 fn reject_pbes1_outer_oid() {
     // pbeWithMD5AndDES-CBC -> 1.2.840.113549.1.5.3 (PBES1)
@@ -536,11 +556,11 @@ fn reject_pbes1_outer_oid() {
     let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
     assert_eq!(
         decrypt(&blob, Password(b"x")).map(|_| ()),
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::UnsupportedScheme)
     );
 }
 
-/// Inner cipher AES-128-CBC -> UnsupportedAlgorithm.
+/// Inner cipher AES-128-CBC -> UnsupportedCipher.
 #[test]
 fn reject_unsupported_cipher() {
     let aes128_cbc = crate::oid!(2, 16, 840, 1, 101, 3, 4, 1, 2);
@@ -559,7 +579,7 @@ fn reject_unsupported_cipher() {
     let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
     assert_eq!(
         decrypt(&blob, Password(b"x")).map(|_| ()),
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::UnsupportedCipher)
     );
 }
 
@@ -683,7 +703,7 @@ fn integer_to_u32_band_boundaries() {
     );
     assert_eq!(
         iteration_count_to_u32(&[0x01, 0x00, 0x00, 0x00, 0x00]),
-        Err(Error::ExcessiveKdfParameters)
+        Err(Error::IterationOverflow)
     );
     assert_eq!(iteration_count_to_u32(&[0x00, 0x9C, 0x40]), Ok(40_000));
     assert_eq!(
@@ -693,7 +713,7 @@ fn integer_to_u32_band_boundaries() {
 }
 
 /// An over-wide keyLength INTEGER is a malformed envelope, not a weak
-/// KDF parameter: the error used to be `WeakKdfParameters` for every
+/// KDF parameter: the error used to be `SaltLength` for every
 /// over-long INTEGER regardless of which field carried it.
 #[test]
 fn overlong_key_length_is_bad_encoding() {

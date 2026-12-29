@@ -29,7 +29,7 @@
 //! only envelopes you ever open are ones you produced, is unaffected. A
 //! service that must open envelopes it did not produce should accept only
 //! GCM: [`Pbes2Limits::gcm_only`] refuses CBC envelopes as
-//! [`Error::UnsupportedAlgorithm`] before any key is derived.
+//! [`Error::CbcDisabled`] before any key is derived.
 //!
 //! For the same reason an `Ok` from a CBC envelope proves nothing: see
 //! [`CipherChoice::Aes256Cbc`].
@@ -60,7 +60,7 @@ macro_rules! prfs {
                 match self { $(Self::$hash => algorithm_oid::$oid,)+ }
             }
             fn parse(oid: crate::der::Oid<'_>) -> Result<Self,Error> {
-                match oid { $(algorithm_oid::$oid => Ok(Self::$hash),)+ _ => Err(Error::UnsupportedAlgorithm) }
+                match oid { $(algorithm_oid::$oid => Ok(Self::$hash),)+ _ => Err(Error::UnsupportedPrf) }
             }
             fn derive(self, password: &[u8], salt: &[u8], count: NonZeroU32, out: &mut [u8; KEY_LEN]) -> Result<(), Error> {
                 match self { $(Self::$hash => pbkdf2::<$hash>(password, Salt(salt), count.get(), out),)+ }.map_err(Error::Kdf)
@@ -251,11 +251,12 @@ impl Pbes2Limits {
     }
 
     fn validate_salt_len(&self, salt_len: usize) -> Result<(), Error> {
-        if salt_len < self.min_salt_len {
-            return Err(Error::WeakKdfParameters);
-        }
-        if salt_len > Pbes2Params::MAX_SALT_LEN {
-            return Err(Error::ExcessiveKdfParameters);
+        if !(self.min_salt_len..=Pbes2Params::MAX_SALT_LEN).contains(&salt_len) {
+            return Err(Error::SaltLength {
+                actual: salt_len,
+                min: self.min_salt_len,
+                max: Pbes2Params::MAX_SALT_LEN,
+            });
         }
         Ok(())
     }
@@ -280,9 +281,7 @@ impl Default for Pbes2Limits {
 }
 
 /// Errors returned by [`encrypt`] and [`decrypt`] and their variants. A reader
-/// of private keys passes them on as its cause. One exception:
-/// [`AnyPrivateKey`](crate::keys::AnyPrivateKey) has an `UnsupportedAlgorithm` of its own,
-/// for the envelope as for the key in it.
+/// of private keys preserves the envelope cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -300,21 +299,37 @@ pub enum Error {
     Kdf(crate::kdf::Pbkdf2Error),
     /// A field has the wrong size or a value outside its supported range.
     BadEncoding,
-    /// An algorithm that is not supported (e.g. PBES1, scrypt, AES-128-CBC,
-    /// HMAC-SHA-1), one with a key or tag length that is not, or CBC where
-    /// [`Pbes2Limits::allow_cbc`] excludes it.
-    UnsupportedAlgorithm,
+    /// Unsupported encryption scheme.
+    UnsupportedScheme,
+    /// Unsupported pbes2 key derivation algorithm.
+    UnsupportedKdf,
+    /// Unsupported pbkdf2 pseudorandom function.
+    UnsupportedPrf,
+    /// Incompatible pbkdf2 key length.
+    KeyLength,
+    /// Unsupported pbes2 cipher.
+    UnsupportedCipher,
+    /// Unsupported gcm authentication tag length.
+    TagLength,
+    /// Cbc is disabled by the reader policy.
+    CbcDisabled,
+    /// Pbkdf2 iteration count exceeds 4294967295.
+    IterationOverflow,
     /// The ciphertext has a length that it cannot have, its authentication
     /// failed, or its CBC padding is invalid. A reader of private keys also
     /// returns it if what came out is no `PrivateKeyInfo`. None of these is told
     /// from another, on purpose: see the module docs on padding oracles. Check
     /// the password, and the file for damage.
     Decryption,
-    /// The PBKDF2 salt is shorter than the minimum accepted.
-    WeakKdfParameters,
-    /// The PBKDF2 salt exceeds [`Pbes2Params::MAX_SALT_LEN`], or the
-    /// iteration count does not even fit into 32 bits.
-    ExcessiveKdfParameters,
+    /// The PBKDF2 salt is outside the accepted range.
+    SaltLength {
+        /// Observed salt length.
+        actual: usize,
+        /// Minimum allowed length.
+        min: usize,
+        /// Maximum allowed length.
+        max: usize,
+    },
     /// The PBKDF2 iteration count lies outside the accepted range.
     IterationsOutOfRange {
         /// The count the envelope carries.
@@ -342,12 +357,19 @@ impl core::fmt::Display for Error {
             Error::Capacity => f.write_str("cannot reserve PBES2 payload storage"),
             Error::InvalidLimits => f.write_str("invalid PBES2 reader limits"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
-            Error::UnsupportedAlgorithm => f.write_str("unsupported PBES2 algorithm"),
+            Error::UnsupportedScheme => f.write_str("unsupported encryption scheme"),
+            Error::UnsupportedKdf => f.write_str("unsupported PBES2 key derivation algorithm"),
+            Error::UnsupportedPrf => f.write_str("unsupported PBKDF2 pseudorandom function"),
+            Error::KeyLength => f.write_str("incompatible PBKDF2 key length"),
+            Error::UnsupportedCipher => f.write_str("unsupported PBES2 cipher"),
+            Error::TagLength => f.write_str("unsupported GCM authentication tag length"),
+            Error::CbcDisabled => f.write_str("CBC is disabled by the reader policy"),
+            Error::IterationOverflow => f.write_str("PBKDF2 iteration count exceeds 4294967295"),
             Error::Decryption => f.write_str("PBES2 decryption failed"),
-            Error::WeakKdfParameters => f.write_str("PBES2 KDF parameters below safety floor"),
-            Error::ExcessiveKdfParameters => {
-                f.write_str("PBES2 KDF parameters above acceptance ceiling")
-            }
+            Error::SaltLength { actual, min, max } => write!(
+                f,
+                "PBKDF2 salt length {actual} outside the accepted {min}..={max}"
+            ),
             Error::IterationsOutOfRange {
                 iterations,
                 min,
@@ -505,7 +527,7 @@ fn open_envelope(
     let ciphertext = outer.read_octet_string()?;
     outer.finish()?;
     if scheme.oid() != algorithm_oid::PBES2 {
-        return Err(Error::UnsupportedAlgorithm);
+        return Err(Error::UnsupportedScheme);
     }
 
     // ---- PBES2-params: SEQUENCE { kdf, cipher } ----
@@ -517,7 +539,7 @@ fn open_envelope(
     let (kdf, salt) = parse_kdf(&kdf, limits)?;
     let cipher = parse_cipher(&cipher)?;
     if matches!(cipher, CipherParams::Aes256Cbc { .. }) && !limits.allow_cbc {
-        return Err(Error::UnsupportedAlgorithm);
+        return Err(Error::CbcDisabled);
     }
 
     // ---- Cipher: decrypt ----
@@ -628,7 +650,7 @@ fn parse_kdf<'a>(
     limits: &Pbes2Limits,
 ) -> Result<(ValidatedKdf, &'a [u8]), Error> {
     if algorithm.oid() != algorithm_oid::PBKDF2 {
-        return Err(Error::UnsupportedAlgorithm);
+        return Err(Error::UnsupportedKdf);
     }
 
     // PBKDF2-params SEQUENCE { salt OCTET STRING, iterationCount INTEGER,
@@ -649,13 +671,13 @@ fn parse_kdf<'a>(
         let kl_bytes = p.read_integer_bytes()?;
         let kl = integer_to_u32(kl_bytes)?;
         if kl as usize != KEY_LEN {
-            return Err(Error::UnsupportedAlgorithm);
+            return Err(Error::KeyLength);
         }
     }
 
     if p.is_empty() {
         // DEFAULT hmacWithSHA1 - too weak for us.
-        return Err(Error::UnsupportedAlgorithm);
+        return Err(Error::UnsupportedPrf);
     }
     let prf = AlgorithmIdentifier::read(&mut p)?;
     p.finish()?;
@@ -702,7 +724,7 @@ fn parse_cipher(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Err
         // We only support a 16-byte tag (RFC 5084 strongly recommends 16;
         // anything else opens us to truncation attacks).
         if icv as usize != AeadTag::LEN {
-            return Err(Error::UnsupportedAlgorithm);
+            return Err(Error::TagLength);
         }
         gcm.finish()?;
         let Ok(nonce) = nonce.try_into() else {
@@ -711,7 +733,7 @@ fn parse_cipher(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Err
         let nonce = Nonce96(nonce);
         Ok(CipherParams::Aes256Gcm { nonce })
     } else {
-        Err(Error::UnsupportedAlgorithm)
+        Err(Error::UnsupportedCipher)
     }
 }
 
@@ -728,9 +750,9 @@ fn integer_to_u32(bytes: &[u8]) -> Result<u32, Error> {
 
 /// [`integer_to_u32`] for the PBKDF2 iteration count: a value wider than 32
 /// bits is above any sane ceiling, so it is classified as
-/// [`Error::ExcessiveKdfParameters`] rather than a bare encoding error.
+/// [`Error::IterationOverflow`] rather than a bare encoding error.
 fn iteration_count_to_u32(bytes: &[u8]) -> Result<u32, Error> {
-    integer_to_u32_or(bytes, Error::ExcessiveKdfParameters)
+    integer_to_u32_or(bytes, Error::IterationOverflow)
 }
 
 fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {

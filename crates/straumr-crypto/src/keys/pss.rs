@@ -394,7 +394,7 @@ mod tests {
             (PssParamsError::Der(cause), PublicKeyError::Der(cause)),
             (
                 PssParamsError::UnsupportedAlgorithm,
-                PublicKeyError::UnsupportedAlgorithm,
+                PublicKeyError::PssAlgorithm,
             ),
             (
                 PssParamsError::Rule(PssRule::TrailerField),

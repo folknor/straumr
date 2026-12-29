@@ -367,7 +367,7 @@ mod tests {
         let empty = encode_sequence(&[]);
         assert_eq!(
             AnyPublicKey::from_spki_der(&pss_spki_der(Some(empty))).err(),
-            Some(straumr_crypto::keys::PublicKeyError::UnsupportedAlgorithm)
+            Some(straumr_crypto::keys::PublicKeyError::PssAlgorithm)
         );
         // Mismatched hash or MGF1 hash must each reject.
         let bad_hash = pss_params(algorithm_oid::ID_SHA384, algorithm_oid::ID_SHA256, 32);

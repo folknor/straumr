@@ -50,8 +50,7 @@ pub enum PrivateKeyError {
     X25519(crate::ec::X25519Error),
     /// The ML-DSA key is not well formed.
     MlDsa(crate::mldsa::Error),
-    /// A key of a kind or on a curve, or an envelope with an algorithm, that is not
-    /// supported or that the limits exclude.
+    /// Unsupported key family or curve.
     UnsupportedAlgorithm,
     /// The PEM label and the first tag disagree on whether the PKCS#8 key is encrypted.
     PemLabelMismatch,
@@ -102,7 +101,7 @@ impl core::fmt::Display for PrivateKeyError {
             Self::Ec(_) => "the elliptic curve private key cannot be used",
             Self::X25519(_) => "the X25519 private key cannot be used",
             Self::MlDsa(_) => "the ML-DSA private key cannot be used",
-            Self::UnsupportedAlgorithm => "private key or encryption algorithm not supported",
+            Self::UnsupportedAlgorithm => "private key algorithm not supported",
             Self::PemLabelMismatch => {
                 "the PEM label does not match the encryption indicated by the PKCS#8 body"
             }
@@ -329,9 +328,8 @@ impl AnyPrivateKey {
     /// Anything else in its place is [`PrivateKeyError::Decryption`] with the cause: a
     /// wrong password, which cannot be told from a damaged file, or an iteration
     /// count outside the limits. In CBC mode a changed file can also be read as another
-    /// key, since nothing authenticates it (see [`pbes2`]). An algorithm this crate does not support, or
-    /// that the limits exclude, yields
-    /// [`PrivateKeyError::UnsupportedAlgorithm`], in the envelope as in the key.
+    /// key, since nothing authenticates it (see [`pbes2`]). Envelope refusals
+    /// preserve the reason under [`PrivateKeyError::Decryption`].
     #[expect(
         clippy::needless_pass_by_value,
         reason = "The public parser takes its options by value like the PEM entry point"
@@ -444,10 +442,7 @@ impl PrivateKeyReadOptions<'_> {
                         KeyOrigin::Encrypted(cipher),
                     )
                 })
-                .map_err(|error| match error {
-                    pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
-                    cause => PrivateKeyError::Decryption(cause),
-                })?
+                .map_err(PrivateKeyError::Decryption)?
             }
         }
     }
@@ -691,7 +686,7 @@ mod tests {
         let envelope = encode_sequence(&[alg, encode_octet_string(&[0; 16])].concat());
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&envelope, PrivateKeyReadOptions::new().password(b"pw")),
-            Err(PrivateKeyError::UnsupportedAlgorithm)
+            Err(PrivateKeyError::Decryption(pbes2::Error::UnsupportedScheme))
         ));
     }
 

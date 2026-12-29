@@ -32,6 +32,12 @@ pub enum PublicKeyError {
     /// A key of a kind, on a curve or with PSS parameters that are not supported, or one
     /// that cannot be used for what was asked.
     UnsupportedAlgorithm,
+    /// Unsupported hash or mask algorithm in PSS parameters.
+    PssAlgorithm,
+    /// An operation requires an RSA key.
+    RsaRequired,
+    /// An RSA-PSS restriction rules out the requested operation.
+    PssRestriction,
     /// The parameters that an RSASSA-PSS key is restricted to break this rule.
     PssParameters(PssRule),
     /// The X25519 key does not have 32 octets.
@@ -54,7 +60,7 @@ impl From<PssParamsError> for PublicKeyError {
     fn from(error: PssParamsError) -> Self {
         match error {
             PssParamsError::Der(cause) => Self::Der(cause),
-            PssParamsError::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            PssParamsError::UnsupportedAlgorithm => Self::PssAlgorithm,
             PssParamsError::Rule(rule) => Self::PssParameters(rule),
         }
     }
@@ -67,6 +73,9 @@ impl core::fmt::Display for PublicKeyError {
             Self::Rsa(_) => "the RSA public key cannot be used",
             Self::Ec(_) => "the elliptic curve public key cannot be used",
             Self::MlDsa(_) => "the ML-DSA public key cannot be used",
+            Self::PssAlgorithm => "unsupported RSA-PSS hash or mask algorithm",
+            Self::RsaRequired => "an RSA key is required",
+            Self::PssRestriction => "RSA-PSS key restrictions exclude this operation",
             Self::UnsupportedAlgorithm => "public key algorithm or parameters not supported",
             Self::PssParameters(rule) => {
                 return write!(f, "the RSASSA-PSS parameters of the public key {rule}");
@@ -86,7 +95,12 @@ where
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
-            Self::UnsupportedAlgorithm | Self::PssParameters(_) | Self::X25519Length => None,
+            Self::RsaRequired
+            | Self::PssRestriction
+            | Self::PssAlgorithm
+            | Self::UnsupportedAlgorithm
+            | Self::PssParameters(_)
+            | Self::X25519Length => None,
         }
     }
 }
@@ -156,7 +170,7 @@ impl AnyPublicKey {
     /// * `id-RSASSA-PSS` - parameters absent (an unrestricted PSS key) or
     ///   one strict `RSASSA-PSS-params` SEQUENCE naming a SHA-256/384/512
     ///   digest for both the hash and MGF1 (any other digest, including the
-    ///   SHA-1 DER default, is [`PublicKeyError::UnsupportedAlgorithm`]); yields
+    ///   SHA-1 DER default, is [`PublicKeyError::PssAlgorithm`]); yields
     ///   [`AnyPublicKey::RsaPss`] with the [`PssRestriction`] preserved.
     /// * `id-ecPublicKey` - the OID of a named curve. A curve that this crate does not know is
     ///   [`PublicKeyError::UnsupportedAlgorithm`], and so is any that is spelled out.
@@ -519,7 +533,7 @@ mod tests {
         // Empty params = every DEFAULT = SHA-1: unsupported.
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(encode_sequence(&[]))).err(),
-            Some(PublicKeyError::UnsupportedAlgorithm)
+            Some(PublicKeyError::PssAlgorithm)
         );
         // SHA-1 named explicitly, or a non-SHA-2 digest: unsupported.
         let sha1 = encode_sequence(
@@ -531,13 +545,13 @@ mod tests {
         );
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(sha1)).err(),
-            Some(PublicKeyError::UnsupportedAlgorithm)
+            Some(PublicKeyError::PssAlgorithm)
         );
         // Hash present but MGF absent (= MGF1-SHA-1 default): unsupported.
         let no_mgf = encode_sequence(&encode_context(0, &hash_algid(algorithm_oid::ID_SHA256)));
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(no_mgf)).err(),
-            Some(PublicKeyError::UnsupportedAlgorithm)
+            Some(PublicKeyError::PssAlgorithm)
         );
         // trailerField 2 is not a value RFC 4055 allows.
         let bad_trailer = encode_sequence(
