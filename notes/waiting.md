@@ -181,18 +181,6 @@ blocking::take_in filters a simultaneous loss when ReadFeedback is Failed other 
 
 For a *previously known* loss, opening::drive_client plus refusal and Driver::{hold,give_up} independently prefer a peer explanation to the failed write. They share said_by_peer's immediate-payload test. A refusal explains an opening failure, a valid Close remains deliverable on an open connection, and ordinary malformed input does not replace the write error. Keep those protocol outcomes separate. Give the common choice between a previous write failure and a later I/O explanation one owner in the WS driver. Preserve tests/failed_writes.rs, tests/last_answers.rs and ending/tests::an_alert_explains_a_failed_write.
 
-## WAIT-019 - That a timeout becomes final is decided twice
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`src/stream/failure.rs::Failure::output` and `straumr-time/src/over.rs::over` both translate `TimedOut` and `WouldBlock` into `ConnectionAborted`. They agree. The payloads have to differ under `reference/error-model.md`. TLS retains a repeatable cause and distinguishes an error of a lower TLS layer, while time owns `ended_by`. `TransportError::fmt` repeats the pair for wording. `drive::not_heard` calls a method named for output because it needs the same terminal rule.
-
-Put the classification in time as a pure function used by both wrappers and by the wording decision. Name the TLS constructor for terminal transport failure. Test a table including OS errors, custom errors, nested TLS and both retryable blocking reads. Check the direct payload and source as well as the kind.
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`stream/failure.rs::Failure::output` and `straumr-time/src/over.rs::over` independently turn TimedOut and WouldBlock into ConnectionAborted. They agree. `TransportError::fmt` separately recognizes the same pair for timeout wording. Keep the shared decision in straumr-time as a classification with a reported kind. TLS needs its own repeatable Arc-backed payload and constructor recovery, so blindly wrapping in `over` would change the source chain. `lasting` has different semantics. Preserve the earlier driver decision about resumability in `Blocking::read`, `Blocking::output` and `Polled`. In particular a blocking read timeout is resumable. Rename the permanent-failure constructor to describe that property, since `drive::not_heard` also uses `Failure::output` on input.
-
 ## WAIT-020 - Without its thread-local state a call loses its limits
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*

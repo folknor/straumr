@@ -230,7 +230,7 @@ impl<S> TlsStream<S> {
     /// failure and does not get here. To an asynchronous one `Pending` is how it says that, so
     /// its timeout is the end of the connection, and is kept like that of a write.
     pub(super) fn not_heard(&mut self, error: io::Error) -> io::Error {
-        self.end_input(Failure::output(error))
+        self.end_input(Failure::terminal(error))
     }
 
     pub(super) fn receive<P: Port<S>>(&mut self, port: &mut P) -> Result<(), Stop<P::Halt>> {

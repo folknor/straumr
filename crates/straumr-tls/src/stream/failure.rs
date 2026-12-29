@@ -18,9 +18,9 @@ struct TransportError(Arc<io::Error>);
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.0.kind() {
-            ErrorKind::TimedOut | ErrorKind::WouldBlock => "the connection under TLS timed out",
-            _ => "the connection under TLS failed",
+        f.write_str(match straumr_time::terminal_timeout(self.0.kind()) {
+            Some(_) => "the connection under TLS timed out",
+            None => "the connection under TLS failed",
         })
     }
 }
@@ -106,12 +106,10 @@ impl Failure {
     /// The transport takes nothing more, or an asynchronous one gives nothing
     /// more. For whoever writes or reads a timeout is a call to go on, which this
     /// is not.
-    pub(super) fn output(error: io::Error) -> Self {
-        match error.kind() {
-            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-                Self::Below(ErrorKind::ConnectionAborted, Arc::new(error))
-            }
-            _ => Self::input(error),
+    pub(super) fn terminal(error: io::Error) -> Self {
+        match straumr_time::terminal_timeout(error.kind()) {
+            Some(kind) => Self::Below(kind, Arc::new(error)),
+            None => Self::input(error),
         }
     }
 
@@ -272,9 +270,22 @@ mod tests {
     use core::error::Error as _;
 
     #[test]
+    fn terminal_timeouts_keep_the_transport_cause() {
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let failed = Failure::terminal(io::Error::new(kind, "cause")).error();
+            assert_eq!(failed.kind(), ErrorKind::ConnectionAborted);
+            assert_eq!(transport_error(&failed).unwrap().kind(), kind);
+            assert_eq!(Failure::input(kind.into()).error().kind(), kind);
+            let over = straumr_time::over(kind.into());
+            assert_eq!(over.kind(), failed.kind());
+            assert_eq!(straumr_time::ended_by(&over).unwrap().kind(), kind);
+        }
+    }
+
+    #[test]
     fn a_failure_is_the_same_every_time_and_keeps_its_cause() {
         let mut latch = Latch::default();
-        latch.set(Failure::output(io::Error::new(
+        latch.set(Failure::terminal(io::Error::new(
             ErrorKind::TimedOut,
             "secret",
         )));
@@ -323,13 +334,13 @@ mod tests {
     fn a_code_is_repeated_and_survives_a_conversion() {
         let reset = io::Error::from_raw_os_error(104);
         let kind = reset.kind();
-        let error = Failure::output(reset).error();
+        let error = Failure::terminal(reset).error();
         assert_eq!((error.kind(), error.raw_os_error()), (kind, Some(104)));
         #[cfg(unix)]
         {
             // ETIMEDOUT.
             let code = if cfg!(target_os = "linux") { 110 } else { 60 };
-            let error = Failure::output(io::Error::from_raw_os_error(code)).error();
+            let error = Failure::terminal(io::Error::from_raw_os_error(code)).error();
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
             let said = transport_error(&error).unwrap();
             assert_eq!(said.raw_os_error(), Some(code));
@@ -343,7 +354,7 @@ mod tests {
         assert_eq!(Error::of(&below()), Some(&Error::BadRecordMac));
         for error in [
             Failure::input(below()).error(),
-            Failure::output(below()).error(),
+            Failure::terminal(below()).error(),
             Failure::input(below()).into_original(),
         ] {
             assert_eq!(error.kind(), ErrorKind::InvalidData);

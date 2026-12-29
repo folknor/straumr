@@ -38,7 +38,7 @@ pub use loss::{
 };
 #[doc(hidden)]
 pub use over::known;
-pub use over::{ended_by, lasting, over, poll_again, poll_stream};
+pub use over::{ended_by, lasting, over, poll_again, poll_stream, terminal_timeout};
 pub use sleeper::{Alone, Sleeper, Watched};
 #[cfg(feature = "socket")]
 pub use socket::{Socket, TimedSocket};

@@ -51,6 +51,16 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     straumr_base::plain!(error; News, NoRoom, Nothing, Recalled)
 }
 
+/// Replacement kind when a timeout ends a stream for good. The wrapper
+/// retains the cause, which may have its own transport-specific payload.
+#[must_use]
+pub fn terminal_timeout(kind: ErrorKind) -> Option<ErrorKind> {
+    match kind {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => Some(ErrorKind::ConnectionAborted),
+        _ => None,
+    }
+}
+
 /// The error of a stream that is over. To whoever reads or writes, `TimedOut`
 /// and `WouldBlock` say that the same call can be made again. Here it cannot,
 /// so either becomes [`ConnectionAborted`](ErrorKind::ConnectionAborted), with
@@ -69,11 +79,9 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
 /// ```
 #[must_use]
 pub fn over(error: io::Error) -> io::Error {
-    match error.kind() {
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-            io::Error::new(ErrorKind::ConnectionAborted, Over(error))
-        }
-        _ => error,
+    match terminal_timeout(error.kind()) {
+        Some(kind) => io::Error::new(kind, Over(error)),
+        None => error,
     }
 }
 

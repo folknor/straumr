@@ -246,7 +246,7 @@ impl<S> TlsStream<S> {
 
     /// Part of a record may be gone, so no other can follow.
     fn fail_output(&mut self, error: io::Error) -> io::Error {
-        let error = self.end_output(Failure::output(error));
+        let error = self.end_output(Failure::terminal(error));
         self.say_loss();
         error
     }
