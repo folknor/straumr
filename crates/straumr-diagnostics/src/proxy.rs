@@ -273,6 +273,7 @@ pub enum ProxyRouteFailure {
     NoRoute(std::io::ErrorKind),
     /// This side could not make, set up or look up for a socket.
     LocalSocket(std::io::ErrorKind),
+    Socket(crate::SocketFailure),
     Io(std::io::ErrorKind),
     Timeout,
     ProxyTls(TlsCause),

@@ -38,12 +38,6 @@ place is said in the hygiene accounts.
 * Give diagnostics opaque ConnectionId, ServerId, SessionId, JudgementId and SearchId over NonZeroU64, with allocation and read-only access to the number. Keep one connection namespace across clients, servers, proxy routes and WebSocket upgrades. Keep purpose on the client context. Use Option at the boundaries where identity really can be absent. For instance server/src/web/runtime.rs request_timeout can know the connection and listener without having a server. Give it a smaller connection reference. ws/src/conn.rs numbered can take an optional inherited ID. A transferred ID and a request for a fresh one should be distinguishable.
 * Give Trail a SearchContext containing the two IDs. Have tell take a SearchDetail enum without either number and attach its own context. Keep deduplication and the omission limit there. Give chain position, OCSP entry and configured CRL index separate types. In particular TlsPeerRefused currently accepts two Option<usize> from different collections. Keep both when both are known.
 
-## DIAG-015 - Multiple address races on one connection
-
-The address event now gives position, family and trigger within one race. Distinct
-route legs on the same connection still lack a race identifier. Local port retries
-and rejected self-connections inside one address attempt are not counted.
-
 ## DIAG-017 - Fallbacks of the proxy search are told without where and why
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
@@ -59,11 +53,5 @@ and rejected self-connections inside one address attempt are not counted.
 **Make the event model a dependency leaf.** diagnostics/src/lib.rs mixes the family vocabulary, severity, global installation, feature selection and log adapter. Component files define payload fragments while subject.rs must know most of the event shapes again. Move events and their classification into component modules under a small model crate with no observer, logging, threads or child processes. Use a closed internal declaration per component and an open public boundary. Keep one outer Event for transport. Group TLS failure and judgement projections together. This also gives shared protocol values a home independent of the direction of logging dependencies. Today TLS derives an I/O error kind from a diagnostics type, and server reuses diagnostics types for its own listener API. Preserve those single decisions while removing the dependency on delivery machinery for pure classification.
 
 # What an error keeps
-
-## DIAG-045 - A failed dial does not say at which step
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`DialError::Local` can mean socket creation, nonblocking setup, NODELAY, keepalive, registration, local address inspection or worker startup. The same OS error at different steps has the same display and diagnostic kind. `prepare` and the reactor macros know the operation. Preserve it as an enum alongside the original I/O cause. `check` deliberately discards the result of abortive linger on a self-connection. Keep the original port failure primary but retain a failed cleanup in the same summary. Inject the same error at two steps and a failed cleanup and assert distinct operations with unchanged classification. Keep connection identifiers at the event layer.
 
 # What Debug shows

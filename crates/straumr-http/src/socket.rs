@@ -123,7 +123,9 @@ impl DnsPool {
                 });
             })
             .await
-            .map_err(DialError::Local)?;
+            .map_err(connect::local(
+                straumr_diagnostics::SocketOperation::LookupAdmission,
+            ))?;
         let host = host.to_owned();
         Self::ask(place, observer.clone(), move || ask_system(&host, port)).await
     }
@@ -148,7 +150,11 @@ impl DnsPool {
         };
         let result = crate::offload::run(place, ask, |_| ()).await;
         drop(waiting);
-        result.map_err(DialError::Local)?.map_err(DialError::lookup)
+        result
+            .map_err(connect::local(
+                straumr_diagnostics::SocketOperation::LookupWorker,
+            ))?
+            .map_err(DialError::lookup)
     }
 }
 /// What the system says of a name, or what it was short of.
@@ -293,14 +299,23 @@ impl Failures {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AddressAttempt {
+    connection: ClientConnection,
+    race: std::num::NonZeroU64,
+    attempt: usize,
+}
+
 async fn race<T>(
     connection: ClientConnection,
     list: Addresses,
     delay: Duration,
     window: Window<'_>,
     observer: &DialWaitObserver,
-    connect: impl Fn(SocketAddr) -> Attempt<T>,
+    connect: impl Fn(SocketAddr, AddressAttempt) -> Attempt<T>,
 ) -> Result<T, DialError> {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let race = straumr_diagnostics::allocate(&LAST);
     let mut waiting = interleave(list.into_vec()).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
@@ -354,7 +369,14 @@ async fn race<T>(
                 }
                 // The first poll is what dials, so nothing comes in between,
                 // the caller's own code least of all.
-                let mut attempt = connect(addr);
+                let mut attempt = connect(
+                    addr,
+                    AddressAttempt {
+                        connection,
+                        race,
+                        attempt: started + 1,
+                    },
+                );
                 let dialled = attempt.poll(cx);
                 started += 1;
                 let first = started == 1;
@@ -362,6 +384,7 @@ async fn race<T>(
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::HttpAlternateAddress {
                             connection,
+                            race,
                             attempt: started,
                             ipv6: addr.is_ipv6(),
                             staggered
@@ -489,7 +512,7 @@ mod tests {
             let list = (0..steps.len())
                 .map(|i| SocketAddr::from(([127, 0, 0, 1], u16::try_from(i).unwrap())))
                 .collect::<Vec<_>>();
-            let connect = |addr: SocketAddr| -> Attempt<()> {
+            let connect = |addr: SocketAddr, _| -> Attempt<()> {
                 let e = || io::Error::other(addr.to_string());
                 match steps[usize::from(addr.port())] {
                     Local => Box::pin(ready(Err(DialError::Local(e())))),
@@ -598,7 +621,7 @@ mod tests {
             let list: Vec<SocketAddr> =
                 vec![([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into()];
             // Nothing is tried until it is polled.
-            let connect = |_| -> Attempt<()> {
+            let connect = |_, _| -> Attempt<()> {
                 let (started, clock) = (Arc::clone(&started), Arc::clone(&clock));
                 Box::pin(async move {
                     *started.lock().unwrap() += 1;
@@ -652,7 +675,7 @@ mod tests {
             let list = (0..addresses)
                 .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
                 .collect::<Vec<_>>();
-            let connect = |_| -> Attempt<()> {
+            let connect = |_, _| -> Attempt<()> {
                 *started.lock().unwrap() += 1;
                 Box::pin(pending())
             };
@@ -702,7 +725,7 @@ mod tests {
                     .map(|&port| SocketAddr::from(([127, 0, 0, 1], port)))
                     .collect::<Vec<_>>();
                 let observer = DialWaitObserver::default();
-                let connect = |addr: SocketAddr| -> Attempt<()> {
+                let connect = |addr: SocketAddr, _| -> Attempt<()> {
                     if addr.port() == 0 {
                         Box::pin(ready(Err(DialError::Local(
                             io::ErrorKind::PermissionDenied.into(),
@@ -753,7 +776,7 @@ mod tests {
                 }
             }
             let count = std::cell::Cell::new(0);
-            let start = |at: SocketAddr| -> Attempt<()> {
+            let start = |at: SocketAddr, _| -> Attempt<()> {
                 count.set(count.get() + 1);
                 if at.port() == 40 {
                     return Box::pin(ready(Ok(())));
@@ -795,7 +818,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let failed = Arc::new(AtomicBool::new(false));
         let started = std::cell::Cell::new(0);
-        let connect = |addr: SocketAddr| -> Attempt<()> {
+        let connect = |addr: SocketAddr, _| -> Attempt<()> {
             started.set(started.get() + 1);
             assert_eq!(addr.port(), started.get());
             let failed = Arc::clone(&failed);

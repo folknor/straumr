@@ -7,6 +7,66 @@ use straumr_time::tcp::{Keepalive, exhausted, no_family};
 #[cfg(feature = "tokio")]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
+use straumr_diagnostics::{SocketFailure, SocketOperation as Op};
+
+struct Step {
+    operation: Op,
+    cause: io::Error,
+    cleanup: Option<io::Error>,
+}
+impl Step {
+    fn summary(&self) -> SocketFailure {
+        SocketFailure {
+            operation: self.operation,
+            kind: self.cause.kind(),
+            cleanup: self.cleanup.as_ref().map(io::Error::kind),
+        }
+    }
+    fn wrap(self) -> io::Error {
+        io::Error::new(self.cause.kind(), self)
+    }
+}
+impl fmt::Debug for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.summary().fmt(f)
+    }
+}
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "socket operation {:?} failed", self.operation)?;
+        if let Some(error) = &self.cleanup {
+            write!(f, ", abortive close also failed ({:?})", error.kind())?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Step {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+fn step(error: &io::Error) -> Option<&Step> {
+    error.get_ref()?.downcast_ref()
+}
+pub(super) fn local(operation: Op) -> impl FnOnce(io::Error) -> DialError {
+    move |cause| {
+        DialError::Local(
+            Step {
+                operation,
+                cause,
+                cleanup: None,
+            }
+            .wrap(),
+        )
+    }
+}
+fn system(operation: Op, e: io::Error) -> DialError {
+    match DialError::of_system(e) {
+        DialError::Local(e) => local(operation)(e),
+        other => other,
+    }
+}
+
 /// Why a lookup or a dial gave no connection, by whose failure it was. A
 /// caller that chooses between routes needs the difference: only a peer or a
 /// path that cannot be reached is a reason to try another one.
@@ -45,7 +105,9 @@ impl DialError {
     pub fn diagnostic(&self) -> straumr_diagnostics::HttpFailure {
         use straumr_diagnostics::HttpFailure as Failure;
         match self {
-            Self::Local(error) => Failure::Local(Some(error.kind())),
+            Self::Local(error) => self
+                .socket_failure()
+                .map_or(Failure::Local(Some(error.kind())), Failure::Socket),
             Self::NoRoute(error) => Failure::NoRoute(error.kind()),
             Self::Unreachable(error) => Failure::Unreachable(error.kind()),
             Self::Silent(error) => Failure::Silent(error.kind()),
@@ -100,9 +162,21 @@ impl DialError {
         }
     }
 
+    /// The operation and both failure kinds, without addresses.
+    pub fn socket_failure(&self) -> Option<SocketFailure> {
+        step(self.io()?).map(Step::summary)
+    }
+    /// The failed abortive linger setting, if any.
+    pub fn cleanup_error(&self) -> Option<&io::Error> {
+        step(self.io()?)?.cleanup.as_ref()
+    }
+
     /// The OS code, including a shortage observed alongside a failed lookup.
     pub fn raw_os_error(&self) -> Option<i32> {
         let error = self.io()?;
+        if let Some(step) = step(error) {
+            return step.cause.raw_os_error();
+        }
         #[cfg(unix)]
         if let Some(pair) = error
             .get_ref()
@@ -132,11 +206,17 @@ impl fmt::Debug for DialError {
             Self::Silent(e) => ("Silent", e),
             Self::Expired => return f.write_str("Expired"),
         };
+        if let Some(info) = step(error) {
+            return f.debug_tuple(name).field(info).finish();
+        }
         f.debug_tuple(name).field(&crate::SafeDebug(error)).finish()
     }
 }
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(info) = self.io().and_then(step) {
+            return fmt::Display::fmt(info, f);
+        }
         f.write_str(match self {
             Self::Local(_) => "a socket or a name lookup of this host failed",
             Self::NoRoute(_) => "no address can be used from this host",
@@ -233,8 +313,8 @@ fn pending(e: &io::Error) -> bool {
 /// else is an outer error. The address is that of the peer.
 fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<socket2::SockAddr, DialError>> {
     match socket.take_error() {
-        Err(e) => return Ok(Err(DialError::Local(e))),
-        Ok(Some(e)) => return Ok(Err(DialError::of_system(e))),
+        Err(e) => return Ok(Err(local(Op::TakeError)(e))),
+        Ok(Some(e)) => return Ok(Err(system(Op::Connect, e))),
         Ok(None) => {}
     }
     match socket.peer_addr() {
@@ -242,7 +322,7 @@ fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<socket2::SockAddr
         Err(e) if e.kind() == io::ErrorKind::NotConnected || pending(&e) => {
             Err(io::ErrorKind::WouldBlock.into())
         }
-        Err(e) => Ok(Err(DialError::of_system(e))),
+        Err(e) => Ok(Err(system(Op::PeerAddress, e))),
     }
 }
 
@@ -258,17 +338,15 @@ fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, Di
         if no_family(&e) {
             DialError::NoRoute(e)
         } else {
-            DialError::Local(e)
+            local(Op::Create)(e)
         }
     })?;
-    let tune = || {
-        socket.set_nonblocking(true)?;
-        #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
-        socket.set_tcp_nodelay(true)?;
-        keepalive.apply(&socket)?;
-        Ok(())
-    };
-    tune().map_err(DialError::Local)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(local(Op::Nonblocking))?;
+    #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
+    socket.set_tcp_nodelay(true).map_err(local(Op::NoDelay))?;
+    keepalive.apply(&socket).map_err(local(Op::Keepalive))?;
     Ok(socket)
 }
 
@@ -296,6 +374,7 @@ impl From<DialError> for Fault {
 /// can be the very one that is dialled on this host: see [`to_itself`].
 async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
     cutoff: &Cutoff,
+    context: Option<super::AddressAttempt>,
     mut connect: impl FnMut() -> F,
 ) -> Result<S, DialError> {
     let mut left = super::tuning::PORT_TRIES.get();
@@ -303,8 +382,27 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
         left -= 1;
         match connect().await {
             Ok(socket) => return Ok(socket),
-            Err(Fault::Port(_)) if left > 0 && !cutoff.expired() => {}
-            Err(Fault::Port(e)) => return Err(DialError::Local(e)),
+            Err(Fault::Port(e)) => {
+                let retry = left > 0 && !cutoff.expired();
+                if let Some(at) = context {
+                    let failure = step(&e).map(Step::summary).unwrap_or(SocketFailure {
+                        operation: Op::Connect,
+                        kind: e.kind(),
+                        cleanup: None,
+                    });
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPortRejected {
+                        connection: at.connection,
+                        race: at.race,
+                        attempt: at.attempt,
+                        port_attempt: super::tuning::PORT_TRIES.get() - left,
+                        failure,
+                        retry
+                    });
+                }
+                if !retry {
+                    return Err(DialError::Local(e));
+                }
+            }
             Err(Fault::Final(e)) => return Err(e),
         }
     }
@@ -315,7 +413,7 @@ fn begin(result: io::Result<()>) -> Result<(), Fault> {
     match result {
         Ok(()) => Ok(()),
         Err(e) if pending(&e) => Ok(()),
-        Err(e) => Err(DialError::of_system(e).into()),
+        Err(e) => Err(system(Op::Connect, e).into()),
     }
 }
 
@@ -334,7 +432,7 @@ fn to_itself(local: &socket2::SockAddr, peer: &socket2::SockAddr) -> bool {
 /// `peer` is the address that the connection was found to have. Asked again, a
 /// socket whose peer has gone since could say that it has none.
 fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), Fault> {
-    let local = socket.local_addr().map_err(DialError::Local)?;
+    let local = socket.local_addr().map_err(local(Op::LocalAddress))?;
     if !to_itself(&local, peer) {
         return Ok(());
     }
@@ -342,8 +440,17 @@ fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), 
         clippy::disallowed_methods,
         reason = "it is its own peer, and is given up either way"
     )]
-    drop(socket.set_linger(Some(Duration::ZERO)));
-    Err(Fault::Port(io::ErrorKind::AddrInUse.into()))
+    let cleanup = socket.set_linger(Some(Duration::ZERO)).err();
+    Err(Fault::Port(self_connection(cleanup)))
+}
+
+fn self_connection(cleanup: Option<io::Error>) -> io::Error {
+    Step {
+        operation: Op::SelfConnection,
+        cause: io::ErrorKind::AddrInUse.into(),
+        cleanup,
+    }
+    .wrap()
 }
 
 /// Wait for a connect in progress. The reactor's own failures (registering,
@@ -351,36 +458,37 @@ fn check(socket: &socket2::SockRef<'_>, peer: &socket2::SockAddr) -> Result<(), 
 #[cfg(feature = "blocking")]
 macro_rules! on_async_io {
     ($stream:expr) => {{
-        let s = async_io::Async::new_nonblocking($stream).map_err(DialError::Local)?;
+        let s = async_io::Async::new_nonblocking($stream).map_err(local(Op::Register))?;
         // `write_with` asks first and waits after. Tokio's `async_io` waits
         // first by itself.
         super::reactor::rearmed(s.writable())
             .await
-            .map_err(DialError::Local)?;
+            .map_err(local(Op::Wait))?;
         let peer = super::reactor::rearmed(s.write_with(|s| settled(&s.into())))
             .await
-            .map_err(DialError::Local)??;
+            .map_err(local(Op::Wait))??;
         (s, peer)
     }};
 }
 #[cfg(feature = "tokio")]
 macro_rules! on_tokio {
     ($stream:expr, $type:ty) => {{
-        let s = <$type>::from_std($stream).map_err(DialError::Local)?;
+        let s = <$type>::from_std($stream).map_err(local(Op::Register))?;
         let peer = s
             .async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
             .await
-            .map_err(DialError::Local)??;
+            .map_err(local(Op::Wait))??;
         (s, peer)
     }};
 }
 pub(super) async fn connect(
     addr: SocketAddr,
+    attempt: super::AddressAttempt,
     reactor: Driver,
     keepalive: Duration,
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
-    with_a_port(&cutoff, || async move {
+    with_a_port(&cutoff, Some(attempt), || async move {
         let socket = prepare(addr, Keepalive::new(keepalive))?;
         begin(socket.connect(&addr.into()))?;
         let stream = std::net::TcpStream::from(socket);
@@ -436,14 +544,13 @@ pub(crate) async fn connect_unix(
     to: &socket2::SockAddr,
     reactor: Driver,
 ) -> Result<Box<dyn crate::Duplex>, DialError> {
-    let prepare = || {
-        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        Ok(socket)
-    };
-    let socket = prepare().map_err(DialError::Local)?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+        .map_err(local(Op::Create))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(local(Op::Nonblocking))?;
     match socket.connect(to) {
-        Err(e) if !pending(&e) => return Err(DialError::of_system(e)),
+        Err(e) if !pending(&e) => return Err(system(Op::Connect, e)),
         _ => {}
     }
     // The direct conversion needs a feature of socket2 that this crate leaves off.
@@ -475,6 +582,24 @@ mod tests {
             let socket = prepare(addr, Keepalive::new(keepalive)).unwrap();
             assert_eq!(socket.keepalive().unwrap(), on, "{keepalive:?}");
         }
+    }
+
+    #[test]
+    fn local_steps_and_failed_cleanup_keep_their_causes() {
+        let make = |op| local(op)(io::Error::from_raw_os_error(13));
+        let a = make(Op::NoDelay);
+        let b = make(Op::Keepalive);
+        assert_ne!(a.diagnostic(), b.diagnostic());
+        assert_ne!(a.to_string(), b.to_string());
+        assert_eq!(a.raw_os_error(), Some(13));
+        let rejected = DialError::Local(self_connection(Some(
+            io::ErrorKind::PermissionDenied.into(),
+        )));
+        assert_eq!(rejected.io().unwrap().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            rejected.cleanup_error().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
@@ -577,7 +702,7 @@ mod tests {
             (&over, &[taken, None], 1, "local"),
         ] {
             let mut made = 0;
-            let result = futures_lite::future::block_on(with_a_port(cutoff, || {
+            let result = futures_lite::future::block_on(with_a_port(cutoff, None, || {
                 made += 1;
                 let step = steps[made - 1];
                 async move { begin(step.map_or(Ok(()), |kind| Err(kind.into()))) }

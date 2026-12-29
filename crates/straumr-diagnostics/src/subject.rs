@@ -239,7 +239,8 @@ impl Event {
                 let level = if op.is_transport() { Debug } else { Warn };
                 parts(Some(Other(SftpSession(session))), (level, None))
             }
-            Self::HttpAlternateAddress { connection, .. }
+            Self::HttpPortRejected { connection, .. }
+            | Self::HttpAlternateAddress { connection, .. }
             | Self::HttpConnectionOpened { connection, .. }
             | Self::HttpConnectionRetired {
                 connection,
@@ -394,7 +395,9 @@ impl ProxyRouteFailure {
         match self {
             Self::ProxyTls(cause) => cause.diagnostic(),
             Self::Internal => (Level::Error, None),
-            Self::LocalSocket(_) | Self::LoginCapacity | Self::Entropy => (Level::Warn, None),
+            Self::LocalSocket(_) | Self::Socket(_) | Self::LoginCapacity | Self::Entropy => {
+                (Level::Warn, None)
+            }
             Self::OriginUnreachable(_)
             | Self::ProxyUnreachable(_)
             | Self::NoRoute(_)
@@ -648,6 +651,7 @@ mod tests {
         for event in [
             Event::HttpAlternateAddress {
                 connection,
+                race: std::num::NonZeroU64::MIN,
                 attempt: 2,
                 ipv6: false,
                 staggered: false,

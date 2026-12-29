@@ -54,9 +54,19 @@ events! {
     /// A request for random bytes failed. The caller may recover or return an
     /// error.
     EntropyUnavailable,
+    /// One rejected port, including the last if this address was given up.
+    HttpPortRejected {
+        connection: ClientConnection,
+        race: std::num::NonZeroU64,
+        attempt: usize,
+        port_attempt: usize,
+        failure: SocketFailure,
+        retry: bool,
+    },
     /// A dial has begun to try another address of its host, beside the first or after it.
     HttpAlternateAddress {
         connection: ClientConnection,
+        race: std::num::NonZeroU64,
         /// One-based position within this address race.
         attempt: usize,
         ipv6: bool,

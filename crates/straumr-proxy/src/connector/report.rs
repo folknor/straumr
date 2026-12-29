@@ -84,7 +84,9 @@ pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyR
     Some(match error {
         Error::Dial { target, source, .. } => match (source, target) {
             (DialError::Expired, _) => Cause::Timeout,
-            (DialError::Local(e), _) => Cause::LocalSocket(e.kind()),
+            (DialError::Local(e), _) => source
+                .socket_failure()
+                .map_or_else(|| Cause::LocalSocket(e.kind()), Cause::Socket),
             (DialError::NoRoute(e), _) => Cause::NoRoute(e.kind()),
             (DialError::Unreachable(e) | DialError::Silent(e), DialTarget::Origin) => {
                 Cause::OriginUnreachable(e.kind())

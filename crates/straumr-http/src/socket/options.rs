@@ -225,9 +225,10 @@ impl DialContext {
             attempt_delay: delay,
             ..
         } = self.options;
-        let connect = |addr| -> super::Attempt<Socket> {
+        let connect = |addr, attempt| -> super::Attempt<Socket> {
             Box::pin(super::connect::connect(
                 addr,
+                attempt,
                 reactor,
                 keepalive,
                 cutoff.clone(),

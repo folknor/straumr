@@ -123,6 +123,33 @@ pub enum HttpLimit {
     BufferedBody,
 }
 
+/// Which operation on this host failed while dialing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SocketOperation {
+    LookupAdmission,
+    LookupWorker,
+    Create,
+    Nonblocking,
+    NoDelay,
+    Keepalive,
+    Register,
+    Wait,
+    TakeError,
+    Connect,
+    PeerAddress,
+    LocalAddress,
+    SelfConnection,
+}
+
+/// An abortive close can fail independently of the original port choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketFailure {
+    pub operation: SocketOperation,
+    pub kind: std::io::ErrorKind,
+    pub cleanup: Option<std::io::ErrorKind>,
+}
+
 /// What ended a client connection that failed, or a request on one. A limit, a truncated message
 /// and the total timeout are said to be that whatever else was found with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +159,7 @@ pub enum HttpFailure {
     Limit(HttpLimit),
     /// This host failed, and what the system said, if it was that.
     Local(Option<std::io::ErrorKind>),
+    Socket(SocketFailure),
     /// The OS refused to start the blocking connection worker.
     WorkerRefused(Option<std::io::ErrorKind>),
     /// The runtime dropped a connection task without completing it.
@@ -189,7 +217,9 @@ impl HttpFailure {
             }
             Self::TaskPanicked => (Level::Error, None),
             Self::TaskCancelled => (Level::Debug, None),
-            Self::Local(_) | Self::WorkerRefused(_) | Self::TlsSetup => (Level::Warn, None),
+            Self::Local(_) | Self::Socket(_) | Self::WorkerRefused(_) | Self::TlsSetup => {
+                (Level::Warn, None)
+            }
             Self::Limit(_)
             | Self::Proxy
             | Self::Unreachable(_)
