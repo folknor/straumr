@@ -266,7 +266,7 @@ impl<T: Transport> Client<T> {
         commit: Prepared<'_>,
     ) -> Res<u64> {
         self.accepted(id).await?;
-        let handle = self.transient.last().cloned().ok_or(NO_HANDLE)?;
+        let handle = self.transient.last().ok_or(NO_HANDLE)?.handle.clone();
 
         let mut sent = 0;
         self.send_file(temporary, &handle, source, options, &mut sent)

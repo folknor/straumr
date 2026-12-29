@@ -28,8 +28,8 @@ use straumr_diagnostics::{Event, SftpEnd, report};
 use straumr_time::Deadline;
 
 use crate::change::{
-    Changes, CreationCell, DroppedChanges, DroppedFiles, Fate, Mutation, Purpose, State,
-    Step as AtomicStep,
+    Changes, CreationCell, DroppedChanges, DroppedFile, DroppedFiles, Fate, Mutation, Purpose,
+    State, Step as AtomicStep,
 };
 use crate::error::{
     Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result, Violation,
@@ -147,7 +147,7 @@ pub(crate) struct Client<T: Transport> {
     dropped_files: Arc<DroppedFiles>,
     issued: usize,
     /// Handles opened by an operation for its own use.
-    transient: Vec<Handle>,
+    transient: Vec<DroppedFile>,
     /// The changes asked for, those of dropped calls and files included.
     changes: Changes,
     atomic: Option<Atomic>,
@@ -629,7 +629,15 @@ impl<T: Transport> Client<T> {
                     if let Answer::Handle(handle) = answer {
                         // Whoever wants it takes it from there. Without anybody it
                         // is closed.
-                        self.transient.push(handle);
+                        let entry = self.changes.get(id).expect("the waiting open");
+                        let Mutation::Open { path, options, .. } = &entry.change else {
+                            unreachable!("only opens return handles")
+                        };
+                        self.transient.push(DroppedFile {
+                            path: path.clone(),
+                            writes: options.writes(),
+                            handle,
+                        });
                     }
                     Fate::Done
                 }
@@ -924,6 +932,7 @@ impl<T: Transport> Client<T> {
             return Err(self.fail(Reason::Local(error)).await);
         }
         self.remove_temporary().await?;
+        self.settle_changes().await?;
         while self.session.outstanding() > 0 {
             self.step().await?;
         }
@@ -966,8 +975,18 @@ impl<T: Transport> Client<T> {
     /// keep the handle until the connection ends; nothing more can be done.
     fn release(&mut self) -> Result<()> {
         self.session.abandon_all()?;
-        while let Some(handle) = self.transient.pop() {
-            self.session.close_abandoned(&handle)?;
+        while let Some(file) = self.transient.pop() {
+            if file.writes {
+                let prepared = Prepared::close(&file.path, &file.handle);
+                let ticket = self.session.request(prepared.call())?;
+                self.changes.push(
+                    prepared.receipt(),
+                    Purpose::DroppedFile { writes: true },
+                    State::Waiting(ticket),
+                );
+            } else {
+                self.session.close_abandoned(&file.handle)?;
+            }
         }
         Ok(())
     }
@@ -983,6 +1002,24 @@ impl<T: Transport> Client<T> {
             drop(self.ended().await);
         }
         result
+    }
+
+    // Even an OPEN without CREATE or TRUNCATE can return a writable
+    // handle after its caller is gone. Its CLOSE still needs a receipt.
+    async fn open_existing(
+        &mut self,
+        path: &RemotePath,
+        options: OpenOptions,
+        attrs: &AttrPatch,
+    ) -> Res<()> {
+        let prepared = Prepared::open(path, options, attrs);
+        let ticket = self.admit(prepared.call()).await?;
+        let id = self.changes.push(
+            prepared.receipt(),
+            Purpose::Internal,
+            State::Waiting(ticket),
+        );
+        self.accepted(id).await
     }
 
     // Open files.
@@ -1002,7 +1039,10 @@ impl<T: Transport> Client<T> {
         let handle = if options.changes() {
             self.open_changing(path, options, attrs, None).await?;
             // From here on it is the caller's, in the poll that returns it.
-            self.transient.pop().ok_or(NO_HANDLE)?
+            self.transient.pop().ok_or(NO_HANDLE)?.handle
+        } else if options.writes() {
+            self.open_existing(path, options, attrs).await?;
+            self.transient.pop().ok_or(NO_HANDLE)?.handle
         } else {
             match self.call(calls::open(path, options, attrs)).await? {
                 (_, Ok(handle)) => handle,

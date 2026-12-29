@@ -82,7 +82,11 @@ impl<T: Transport> Client<T> {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, status, path)),
         };
-        self.transient.push(handle.clone());
+        self.transient.push(DroppedFile {
+            handle: handle.clone(),
+            path: path.clone(),
+            writes: false,
+        });
 
         let resumed = checkpoint.offset > 0 && options.changes == crate::ChangePolicy::Verify;
         let known = checkpoint.snapshot;

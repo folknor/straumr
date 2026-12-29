@@ -123,10 +123,7 @@ impl<T: Transport> Client<T> {
         if resumed {
             // It creates nothing that attributes could be for.
             let none = AttrPatch::default();
-            match self.call(calls::open(path, access, &none)).await? {
-                (_, Ok(handle)) => self.transient.push(handle),
-                (op, Err(status)) => return Err(refused(op, status, path)),
-            }
+            self.open_existing(path, access, &none).await?;
         } else if start == StartUpload::Exclusive {
             self.open_changing(path, access.create_new(), &attrs, Some(checkpoint))
                 .await?;
@@ -134,7 +131,7 @@ impl<T: Transport> Client<T> {
             self.open_changing(path, access.truncate(), &attrs, None)
                 .await?;
         }
-        let handle = self.transient.last().cloned().ok_or(NO_HANDLE)?;
+        let handle = self.transient.last().ok_or(NO_HANDLE)?.handle.clone();
         if resumed {
             self.cut_back(path, &handle, checkpoint.offset()).await?;
         }
@@ -215,7 +212,7 @@ impl<T: Transport> Client<T> {
         }
         // Some servers report a full disk or quota only here.
         let id = self.ask(Prepared::close(path, handle), None).await?;
-        self.transient.retain(|other| other != handle);
+        self.transient.retain(|other| &other.handle != handle);
         self.accepted(id).await
     }
 

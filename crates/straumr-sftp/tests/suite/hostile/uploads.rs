@@ -328,3 +328,40 @@ fn missing_file_evidence_survives_optional_checks() {
         }
     }
 }
+
+#[test]
+fn source_failure_does_not_hide_a_refused_cleanup_close() {
+    struct Failed;
+    impl std::io::Read for Failed {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("source"))
+        }
+    }
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            CLOSE => status(r.id, StatusCode::PermissionDenied.as_raw()),
+            kind => panic!("request {kind}"),
+        })
+    });
+    let error = sftp
+        .upload_with(
+            common::remote("/target"),
+            Failed,
+            &UploadOptions::default(),
+            &mut UploadCheckpoint::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::Local { .. }));
+    let report = sftp.take_dropped_changes();
+    assert_eq!(report.changes.len(), 1);
+    let close = &report.changes[0];
+    assert_eq!(close.change.path().as_bytes(), b"/target");
+    assert!(matches!(
+        close.outcome,
+        straumr_sftp::Outcome::Refused {
+            code: StatusCode::PermissionDenied,
+            ..
+        }
+    ));
+}

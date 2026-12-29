@@ -35,12 +35,6 @@ place is said in the hygiene accounts.
 
 Refusals now preserve operands and partial reads include the delivered count. Changed, SizeMismatch, listing budget and unsafe-name errors still omit the remote subject.
 
-## SFT-018 - Failures of cleanup lose their details
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Cleanup deliberately defers some failures but drops the details of others.** `Client::finish` discards settlement results to preserve the primary result. A session-ending fault is kept for the next call. `release` and `Session::discard` also dispose of CLOSE status for transient handles. That includes a direct upload interrupted before `send_file` submits its tracked CLOSE. A refusal then has only a session-level warning, even for a writable file. A dropped writable RemoteFile has a much richer account. Keep primary-result precedence, but carry handle purpose and path through transient cleanup and retain consequential secondary failures with the checkpoint or cleanup account. Test a failed source followed by a refused CLOSE, a cancelled upload before CLOSE, and a failed cleanup CLOSE. Ensure ordinary read-only closes still do not crowd out changes.
-
 ## SFT-029 - The driver of a connection and the operations on it are one module
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
