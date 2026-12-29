@@ -8,14 +8,26 @@ use straumr_time::{Cutoff, Way, over};
 /// The same probe follows the stream after the HTTP switch.
 enum Mode<S> {
     BestEffort,
+    #[cfg(test)]
+    Scripted(Arc<dyn Clock>, bool),
     Punctual(fn(&S) -> bool),
     Override(fn(&S) -> bool),
 }
 
 impl<S> Mode<S> {
+    fn clock(&self) -> &Arc<dyn Clock> {
+        #[cfg(test)]
+        if let Self::Scripted(clock, _) = self {
+            return clock;
+        }
+        SystemClock::shared()
+    }
+
     fn probe(&self) -> Option<fn(&S) -> bool> {
         match self {
             Self::BestEffort => None,
+            #[cfg(test)]
+            Self::Scripted(_, bounded) => bounded.then_some(|_| true),
             Self::Punctual(probe) | Self::Override(probe) => Some(*probe),
         }
     }
@@ -65,12 +77,9 @@ impl<'a, S> By<'a, S> {
         mut call: impl FnMut(&mut S) -> io::Result<T>,
     ) -> Poll<io::Result<T>> {
         loop {
-            before(self.end)?;
+            before(self.end, self.mode.clock().as_ref())?;
             let bound = Bound {
-                cutoff: straumr_time::Cutoff::from_engine(
-                    Arc::clone(SystemClock::shared()),
-                    self.end,
-                ),
+                cutoff: straumr_time::Cutoff::from_engine(Arc::clone(self.mode.clock()), self.end),
                 write: straumr_time::WritePolicy::HardStop,
                 transport: if matches!(self.mode, Mode::Override(_)) {
                     straumr_time::TransportTimeout::Ignore
@@ -111,13 +120,15 @@ impl<S: Read + Write> OpeningIo for By<'_, S> {
     }
 
     fn cap(&mut self, time: Duration) -> Option<Cutoff> {
-        // real-time: see the type.
-        self.end = self.whole.min(Deadline::after(Instant::now(), time));
+        self.end = self.whole.min(Deadline::after(
+            straumr_time::now(self.mode.clock().as_ref()),
+            time,
+        ));
         None
     }
 
     fn expired(&self) -> bool {
-        before(self.end).is_err()
+        before(self.end, self.mode.clock().as_ref()).is_err()
     }
 
     fn bounded(&self) -> bool {
@@ -125,13 +136,12 @@ impl<S: Read + Write> OpeningIo for By<'_, S> {
     }
 
     fn in_time(&self) -> io::Result<()> {
-        before(self.whole)
+        before(self.whole, self.mode.clock().as_ref())
     }
 }
 
-fn before(end: Deadline) -> io::Result<()> {
-    // real-time: see `By`.
-    if end.passed(Instant::now()) {
+fn before(end: Deadline, clock: &dyn Clock) -> io::Result<()> {
+    if end.passed(straumr_time::now(clock)) {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
@@ -230,7 +240,10 @@ pub fn accept_with<S: Punctual>(
 
 fn by_default() -> Deadline {
     // real-time: see `By`.
-    Deadline::after(Instant::now(), crate::OPENING_TIMEOUT)
+    Deadline::after(
+        straumr_time::now(SystemClock::shared().as_ref()),
+        crate::OPENING_TIMEOUT,
+    )
 }
 
 /// As [`accept_with`], with one absolute deadline for all of it, on the clock of
@@ -489,6 +502,7 @@ fn connect_by<S: Read + Write>(
 mod tests {
     use super::*;
     use crate::error::is_timeout;
+    use std::time::Instant;
 
     /// Fails to write, or to flush what it took, and then reads this.
     struct Broken<'a> {
@@ -497,14 +511,14 @@ mod tests {
         reply: &'a [u8],
         /// How long the first read takes, whatever time it was given.
         slow: Duration,
+        clock: Arc<straumr_test_support::HandClock>,
     }
     impl Read for Broken<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let slow = std::mem::take(&mut self.slow);
             if !slow.is_zero() {
                 // All of it comes in one read, or the next would see the end of the time.
-                // real-time: as that of `By`.
-                std::thread::sleep(slow);
+                self.clock.advance(slow);
                 return self.reply.read(buf);
             }
             self.reply.read(&mut buf[..7])
@@ -532,7 +546,9 @@ mod tests {
         for kind in [BrokenPipe, ConnectionReset, Other, TimedOut, WouldBlock] {
             for (flush, bounded) in [(false, true), (true, true), (false, false)] {
                 for reply in [REFUSAL, SWITCH, &REFUSAL[..40], b""] {
+                    let clock = straumr_test_support::HandClock::new();
                     let stream = Broken {
+                        clock: clock.clone(),
                         kind,
                         flush,
                         reply,
@@ -544,11 +560,7 @@ mod tests {
                         crate::Destination::new("a", "/").unwrap(),
                         &handshake,
                         end,
-                        if bounded {
-                            Mode::Punctual(|_| true)
-                        } else {
-                            Mode::BestEffort
-                        },
+                        Mode::Scripted(clock.handle(), bounded),
                     );
                     let error = opened.map(drop).unwrap_err();
                     // This one says that the time is over, and not that anything was lost.
@@ -581,19 +593,21 @@ mod tests {
             (SHORT, SHORT * 2),
             (Duration::MAX, straumr_time::LAST_ANSWER_TIME + SHORT),
         ] {
+            let clock = straumr_test_support::HandClock::new();
             let stream = Broken {
+                clock: clock.clone(),
                 kind: io::ErrorKind::BrokenPipe,
                 flush: false,
                 reply: REFUSAL,
                 slow,
             };
-            let end = Deadline::after(Instant::now(), whole);
+            let end = Deadline::after(clock.time(), whole);
             let opened = connect_by(
                 stream,
                 crate::Destination::new("a", "/").unwrap(),
                 &handshake,
                 end,
-                Mode::Override(|_| true),
+                Mode::Scripted(clock.handle(), true),
             );
             let error = opened.map(drop).unwrap_err();
             if whole == SHORT {
@@ -610,14 +624,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut socket = TimedSocket::new(stream).unwrap();
-        let deadline = Deadline::after(Instant::now(), Duration::from_millis(5));
+        let clock = straumr_test_support::HandClock::new();
+        let step = Duration::from_millis(5);
+        let deadline = Deadline::after(clock.time(), step);
         let late = |opening: &mut By<'_, TimedSocket>| {
-            straumr_test_support::eventually("the end of the time", || opening.in_time().is_err());
+            clock.advance(step);
+            assert!(opening.in_time().is_err());
         };
         let error = by(
             &mut socket,
             deadline,
-            &Mode::Override(|_| true),
+            &Mode::Scripted(clock.handle(), true),
             |opening| {
                 late(opening);
                 // Whatever room there is, the peer hears nothing of it any more.
@@ -631,19 +648,26 @@ mod tests {
         let error = by::<_, ()>(
             &mut socket,
             deadline,
-            &Mode::Override(|_| true),
+            &Mode::Scripted(clock.handle(), true),
             |opening| {
                 late(opening);
                 Err(Error::Closed)
             },
         );
         assert!(matches!(error, Err(Error::Closed)));
-        let hour = Deadline::after(Instant::now(), Duration::from_secs(3600));
+        let hour = Deadline::after(clock.time(), Duration::from_secs(3600));
         assert_eq!(
-            by(&mut socket, hour, &Mode::Override(|_| true), |_| Ok(1)).unwrap(),
+            by(
+                &mut socket,
+                hour,
+                &Mode::Scripted(clock.handle(), true),
+                |_| Ok(1)
+            )
+            .unwrap(),
             1
         );
         // Nothing comes, and the socket itself would wait for ever.
+        // real-time: the real socket waits in the operating system.
         let soon = Instant::now() + Duration::from_millis(20);
         let error = accept_by(
             socket,
@@ -652,6 +676,7 @@ mod tests {
             Mode::Punctual(BoundedIo::bounded),
         );
         assert!(error.unwrap_err().is_timeout());
+        // real-time: the system clock also bounds this accept.
         assert!(Instant::now() >= soon);
     }
     fn sample_options() -> crate::ClientOptions {

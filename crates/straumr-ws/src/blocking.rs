@@ -147,7 +147,7 @@ use std::{
     io::{Read, Write},
     sync::Arc,
     task::Poll,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use straumr_time::sockets::PACE;
@@ -234,6 +234,40 @@ mod sealed {
     }
 }
 impl<S: Socket> Punctual for TimedSocket<S> {}
+
+fn paced(
+    at: Duration,
+    now: Duration,
+    policy: straumr_time::WritePolicy,
+    early: bool,
+    pause: impl FnOnce(Duration),
+) -> Duration {
+    if !early {
+        return at;
+    }
+    if policy == straumr_time::WritePolicy::HardStop {
+        pause(PACE);
+        at
+    } else {
+        at.max(now.saturating_add(PACE))
+    }
+}
+
+#[test]
+fn early_close_wakes_pay_one_pause_without_extending_the_deadline() {
+    use straumr_time::WritePolicy::{FinalAttempt, HardStop};
+    let now = Duration::from_secs(2);
+    let end = now + PACE / 2;
+    let mut delays = Vec::new();
+    for early in [false, true, true] {
+        assert_eq!(paced(end, now, HardStop, early, |d| delays.push(d)), end);
+    }
+    assert_eq!(delays, [PACE, PACE]);
+    assert_eq!(
+        paced(end, now, FinalAttempt, true, |_| panic!()),
+        now + PACE
+    );
+}
 #[cfg(feature = "tls")]
 impl<S: Punctual> Punctual for straumr_tls::TlsStream<S> {}
 
@@ -452,14 +486,14 @@ impl<S: Read + Write> WebSocket<S> {
         let limit = self.driver.limit(now, turn, way)?;
         let timer = limit.at;
         calls.timer = Some(timer);
-        let mut at = Duration::from_millis(timer.as_u64());
-        if early && limit.write == straumr_time::WritePolicy::HardStop {
-            // Nothing is written past this one, so it is not put off.
-            // real-time: the stream has a faster clock, and this one may stand still.
-            std::thread::sleep(PACE);
-        } else if early {
-            at = at.max(now.saturating_add(PACE));
-        }
+        // real-time: the stream may wake while the connection clock stands still.
+        let at = paced(
+            Duration::from_millis(timer.as_u64()),
+            now,
+            limit.write,
+            early,
+            std::thread::sleep,
+        );
         Some(Bound {
             cutoff: straumr_time::Cutoff::from_engine(
                 Arc::clone(&self.clock),

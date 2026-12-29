@@ -188,12 +188,6 @@ The server HTTP/1 conformance matrix already compares dispatch, refusal, phase a
 
 # WebSocket
 
-## TST-111 - Blocking openings of WebSocket can only be tested in real time
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Blocking opening tests must wait for the system.** `blocking/handshake.rs` uses Instant directly in the default, cap and expiry paths, and always puts SystemClock into Bound. This is justified for an OS socket. It also applies to the scripted Broken stream. The late-answer test sleeps past LAST_ANSWER_TIME and another spins through the test helper until expiry. Split deadline arithmetic from actual socket waiting and give the scripted adapter a HandClock, keeping real socket coverage. In `blocking.rs::bound` a close that wakes early sleeps on the thread for PACE even with a supplied clock. The comment explains the need for an independent progressing clock. Give that pacing operation a test seam and check that an early wake neither spins nor extends the close deadline. Guard direct sleeps and clock reads with the existing real-time lint.
-
 ## TST-115 - Evidence to keep in the protocol tests
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
