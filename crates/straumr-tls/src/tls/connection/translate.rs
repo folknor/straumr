@@ -107,6 +107,7 @@ impl ClientEngines {
     ) -> Self {
         let Resolved {
             plan,
+            signing,
             signatures,
             issuers,
         } = resolved;
@@ -131,7 +132,7 @@ impl ClientEngines {
             _ => common.certificate_verifier.clone(),
         };
         let identity = identity.as_ref();
-        let own = identity.map(|id| Arc::new(EngineIdentity::new(id, &signatures)));
+        let own = identity.map(|id| Arc::new(EngineIdentity::new(id, signing)));
         Self {
             common: Arc::new(ClientCommon {
                 core: EngineCommon::new(common, verifier, signatures, issuers),
@@ -229,6 +230,7 @@ impl ServerEngines {
     pub(crate) fn new(settings: &ServerSettings, resolved: Resolved<ServerPlan>) -> Self {
         let Resolved {
             plan,
+            signing,
             signatures,
             issuers,
         } = resolved;
@@ -243,7 +245,7 @@ impl ServerEngines {
             #[cfg(test)]
                 unchecked_staples: _,
         } = settings;
-        let own = Arc::new(EngineIdentity::new(identity.identity(), &signatures));
+        let own = Arc::new(EngineIdentity::new(identity.identity(), signing));
         let verifier = common.certificate_verifier.clone();
         let shared = Arc::new(ServerCommon {
             core: EngineCommon::new(common, verifier, signatures, issuers),

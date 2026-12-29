@@ -225,7 +225,7 @@ impl Requested {
         if only.iter().any(|&suite| !self.profile.has_suite(suite)) {
             self.beyond(PolicySetting::CipherSuites);
         }
-        let mut left = Vec::with_capacity(only.len());
+        let mut left = Vec::with_capacity(only.len().min(SupportedCipherSuite::ALL.len()));
         for suite in only {
             let permitted = self.suites.as_ref().is_none_or(|all| all.contains(suite));
             if permitted && !left.contains(suite) {
@@ -240,7 +240,7 @@ impl Requested {
 
     fn min_rsa_bits(&mut self, bits: u32) {
         // Without RSA there is nothing to take away.
-        if self.profile.signatures().has_rsa() {
+        if self.signatures.has_rsa() {
             let floor = &mut self.signatures.min_rsa_bits;
             *floor = bits.max(*floor);
         }
@@ -287,19 +287,6 @@ impl Requested {
         }
     }
 
-    /// The versions in which `identity` can sign with something that is permitted. Asked of
-    /// all that are requested, whatever their suites and groups come to: only then is it the
-    /// identity that is not permitted.
-    fn versions_for(&self, identity: Option<&Identity>) -> Result<Versions, ConfigError> {
-        let Some(identity) = identity else {
-            return Ok(self.versions);
-        };
-        let signs = |version| !identity.schemes(version, &self.signatures).is_empty();
-        self.versions
-            .filter(signs)
-            .ok_or(ConfigError::IdentityNotPermitted)
-    }
-
     /// Works out what this comes to with `identity`. `plan` is the role's part.
     fn resolve<P>(
         &self,
@@ -310,7 +297,13 @@ impl Requested {
             return Err(fault.clone());
         }
         let issuers = self.resolved_issuers()?;
-        let versions = self.versions_for(identity)?;
+        let signing = SigningSchemes::new(identity, self.versions, &self.signatures);
+        let versions = if identity.is_some() {
+            Versions::from_flags(!signing.tls12.is_empty(), !signing.tls13.is_empty())
+                .ok_or(ConfigError::IdentityNotPermitted)?
+        } else {
+            self.versions
+        };
         // Not by the rule for issuers. That is about the anchors of whoever checks, and
         // nobody here knows those of the peer.
         if let Some(index) = identity.and_then(|id| id.forbidden_issuer(&self.signatures)) {
@@ -325,9 +318,35 @@ impl Requested {
         })?;
         Ok(Resolved {
             plan,
+            signing,
             signatures: self.signatures.clone(),
             issuers,
         })
+    }
+}
+
+/// Local preferences computed once for each requested version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SigningSchemes {
+    pub tls12: Vec<SignatureScheme>,
+    pub tls13: Vec<SignatureScheme>,
+}
+
+impl SigningSchemes {
+    pub(crate) fn new(
+        identity: Option<&Identity>,
+        versions: Versions,
+        policy: &SignaturePolicy,
+    ) -> Self {
+        let list = |v| {
+            identity
+                .filter(|_| versions.each().contains(&v))
+                .map_or_else(Vec::new, |id| id.schemes(v, policy))
+        };
+        Self {
+            tls12: list(ProtocolVersion::TLSv1_2),
+            tls13: list(ProtocolVersion::TLSv1_3),
+        }
     }
 }
 
@@ -335,6 +354,7 @@ impl Requested {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolved<P> {
     pub plan: P,
+    pub signing: SigningSchemes,
     pub signatures: SignaturePolicy,
     pub issuers: IssuerPolicy,
 }

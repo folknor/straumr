@@ -15,7 +15,9 @@ use crate::tls::codec::SignatureScheme;
 use crate::tls::{
     Error, HandshakeMessage, InternalFault, ProtocolFault, ProtocolVersion, SigningKey,
 };
-use crate::x509::{Certificate, Error as X509Error};
+#[cfg(test)]
+use crate::x509::Certificate;
+use crate::x509::Error as X509Error;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
@@ -105,7 +107,8 @@ impl SigningSeed {
         cert: Option<&crate::tls::opts::EngineIdentity>,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Option<Self>, Error> {
-        if !cert.is_some_and(|cert| matches!(cert.key, SigningKey::Rsa(_) | SigningKey::MlDsa(_))) {
+        if !cert.is_some_and(|cert| matches!(cert.key(), SigningKey::Rsa(_) | SigningKey::MlDsa(_)))
+        {
             return Ok(None);
         }
         let mut seed = Box::new(Zeroizing::new([0; 32]));
@@ -131,6 +134,7 @@ pub(crate) enum LeafRsaForm {
 }
 
 /// The [`LeafRsaForm`] of `chain[0]`.
+#[cfg(test)]
 fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     let Some(leaf) = chain.first() else {
         return LeafRsaForm::Other;
@@ -175,6 +179,7 @@ fn leaf_permits(form: LeafRsaForm, operation: Operation) -> bool {
 }
 
 impl SigningKey {
+    #[cfg(test)]
     pub(crate) fn leaf_form(&self, chain: &[Vec<u8>]) -> LeafRsaForm {
         match self {
             Self::Rsa(_) | Self::External { .. } => leaf_rsa_form(chain),

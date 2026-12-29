@@ -130,7 +130,7 @@ impl ServerConfig12 {
     /// suite negotiation: an RSA key can only sign RSA suites, an ECDSA key
     /// only ECDSA suites.
     fn sig_kind(&self) -> Option<SigKind> {
-        match &self.identity.key {
+        match self.identity.key() {
             SigningKey::Rsa(_) => Some(SigKind::Rsa),
             SigningKey::Ecdsa(_) => Some(SigKind::Ecdsa),
             SigningKey::MlDsa(_) | SigningKey::External { .. } => None,
@@ -401,7 +401,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
 
     // First, or a client that has no curve for our certificate and so offers no scheme
     // for it either would be told of the schemes.
-    if let (Some(gs), SigningKey::Ecdsa(key)) = (&groups, &config.identity.key)
+    if let (Some(gs), SigningKey::Ecdsa(key)) = (&groups, config.identity.key())
         && !super::peer::admits_signing_curve(gs, key.curve())
     {
         return Err(Error::NothingInCommon(Negotiated::Group));

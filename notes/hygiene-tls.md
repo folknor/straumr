@@ -43,28 +43,9 @@ Bench: N/A
 
 `macos_decide::status_codes_match_security_headers` checks eight copied values with xcrun and SecBase.h. It omits the operational table and the numeric settings domains. It assumes a particular SDK header path, decimal spelling and assignment on one line. Header reformatting alone can fail it. Use a symbol/value table covering the operational entries and named domains, check the relevant declarations on macOS and require the test in `scripts/ci_required_tests.py`. Pin native behavior for the private plist keys separately. A header check cannot validate private layout.
 
-## TLS-133 - A configuration has its private key twice, and a server's connections keep a key that was replaced
+## TLS-133 - Established connections retain the server configuration
 
-*Paths relative to `crates/straumr-tls/src/tls/`. From reading, not measured. A cost and no fault.*
-
-`EngineIdentity::new` in `opts.rs` clones the `SigningKey` of the `Identity`, so each built configuration, of a client or
-a server, holds an RSA or ECDSA key twice for as long as it lives. ML-DSA keys are shared. `ServerEngines::new` in
-`connection/translate.rs` copies the OCSP response and the CRL that the `ServerIdentity` has already.
-
-`Server13` and `Server12` (`conn/server.rs`, `conn/server12.rs`) hold an `Arc` of the engine's configuration, and the
-`Engine` keeps them after the handshake, when no signature is made any more. So after `Acceptor::set_identity` of
-straumr-server the old key stays in memory until the last connection from before has ended. That happens at every
-renewal with a new key, and can be days with WebSockets. It is one key for all these connections, not one for each.
-
-Move: decide on both together, since they are about how long a key lives and how often it is there.
-
-- An `Arc<SigningKey>` in both places leaves one key. All clones of an `Identity` then share one RSA blinding cache, also
-  a client and a server, or two acceptors. One that is busy costs a fresh blinder and the event `RsaBlindingCacheBusy`.
-- To let go of the identity when the handshake is complete, the connection must not drop the caller's signer or verifier
-  inside the step that completes it. That is why the configuration is kept whole today.
-
-Bench: PARTLY - `brokkr bench --rounds 3 --versus threads signature --key rsa2048 --threads 1,2,4,8`, kv.busy_per_op, for what sharing a cache costs. How long a key stays in memory is in no bench.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Keep one shared owner for immutable identity data. Today `EngineIdentity::new` clones the signing key while settings retain the identity, despite the comment about one key per identity. Cloning the key value does not by itself establish a deep copy of every underlying key.
+Identity and engine now share their signing key, including the RSA blinding cache.
+The server engine still copies staple bytes. Established connections retain the old
+configuration after a reload. Decide whether to release it sooner, and where to run
+the last drop of a caller's signer or verifier outside the handshake step.

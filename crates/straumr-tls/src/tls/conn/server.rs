@@ -622,7 +622,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
         cx.side.signed_under = Some(scheme);
     }
     // The caller signs the input. The rest of the flight goes out then.
-    if matches!(config.identity.key, SigningKey::External { .. }) {
+    if matches!(config.identity.key(), SigningKey::External { .. }) {
         let unsigned = Unsigned { scheme, content };
         let flight = Box::new(UnsignedFlight { unsigned, signing });
         return Ok(Progress::Continue(ServerState::Signature(flight)));

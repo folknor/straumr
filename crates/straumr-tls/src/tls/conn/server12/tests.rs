@@ -167,9 +167,9 @@ fn rsa_hello(extra: Option<crate::tls::codec::RawExtension>) -> Vec<u8> {
 fn hello_without_a_local_signing_kind() {
     let mut config = test_rsa_server_config();
     let identity = Arc::make_mut(&mut config.identity);
-    identity.key = SigningKey::External {
+    identity.key = Arc::new(SigningKey::External {
         schemes: identity.schemes12.clone(),
-    };
+    });
     let rng = crate::test_util::drbg(b"no-signing-kind", b"nonce");
     let mut server = ServerConnection12::new(config, rng);
     let mut record = Vec::new();

@@ -51,6 +51,17 @@ fn external() -> Identity {
     ])
 }
 
+#[test]
+fn only_usable_external_schemes_are_retained() {
+    let good = SignatureScheme::ECDSA_SECP384R1_SHA384;
+    let identity = listing(&[good, SignatureScheme::ED25519, good].repeat(1024));
+    let SigningKey::External { schemes } = identity.key().as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(schemes, &[good]);
+    assert!(schemes.capacity() <= crate::signature_registry::SCHEMES.len());
+}
+
 /// An external key that has nothing for TLS 1.3 to use is refused in either role.
 #[test]
 fn an_external_key_needs_a_scheme_of_tls13() {

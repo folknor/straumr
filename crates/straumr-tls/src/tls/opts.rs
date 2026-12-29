@@ -175,7 +175,7 @@ pub(crate) struct EngineIdentity {
     /// Certificate chain (leaf first), DER-encoded.
     chain: crate::tls::CertChain,
     /// Signing key paired with the leaf certificate.
-    pub(crate) key: SigningKey,
+    pub(crate) key: Arc<SigningKey>,
     /// What it signs with and the policy permits, by version. Its own order counts.
     pub(crate) schemes12: Vec<SignatureScheme>,
     pub(crate) schemes13: Vec<SignatureScheme>,
@@ -190,12 +190,12 @@ pub(crate) struct EngineIdentity {
 }
 
 impl EngineIdentity {
-    pub(crate) fn new(identity: &Identity, policy: &SignaturePolicy) -> Self {
+    pub(crate) fn new(identity: &Identity, signing: super::policy::SigningSchemes) -> Self {
         Self {
-            schemes12: identity.schemes(ProtocolVersion::TLSv1_2, policy),
-            schemes13: identity.schemes(ProtocolVersion::TLSv1_3, policy),
+            schemes12: signing.tls12,
+            schemes13: signing.tls13,
             chain: identity.chain().clone(),
-            key: identity.key().clone(),
+            key: Arc::clone(identity.key()),
             needed: identity.shown().schemes(),
             leaf: identity.leaf_key().cloned(),
             #[cfg(test)]
@@ -214,7 +214,7 @@ impl EngineIdentity {
                 .schemes(),
             leaf: None,
             chain,
-            key,
+            key: Arc::new(key),
             insists: false,
         }
     }

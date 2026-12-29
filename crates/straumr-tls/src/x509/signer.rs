@@ -189,6 +189,7 @@ impl CertSigner<'_> {
     }
 
     /// The DER AlgorithmIdentifier for the signature.
+    #[cfg(test)]
     pub(crate) fn algorithm_identifier(&self) -> Vec<u8> {
         self.algorithm().algorithm_identifier()
     }

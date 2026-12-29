@@ -264,8 +264,14 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
             let mut common = (*engines.common).clone();
             common.signature_policy = policy.clone();
             let common = Arc::new(common);
-            let identity =
-                crate::tls::opts::EngineIdentity::new(judge.identity().identity(), &modern);
+            let identity = crate::tls::opts::EngineIdentity::new(
+                judge.identity().identity(),
+                crate::tls::policy::SigningSchemes::new(
+                    Some(judge.identity().identity()),
+                    crate::tls::Versions::Both,
+                    &modern,
+                ),
+            );
             let identity = Arc::new(identity);
             let request =
                 CertificateRequestPlan::new(version, &modern, &IssuerPolicy::accept_p256());

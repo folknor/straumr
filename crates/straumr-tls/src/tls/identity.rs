@@ -83,7 +83,7 @@ impl SigningKey {
 #[derive(Clone)]
 pub struct Identity {
     chain: CertChain,
-    key: SigningKey,
+    key: Arc<SigningKey>,
     signer: Option<Arc<dyn HandshakeSigner>>,
     /// The key of the leaf, with the restrictions that it has there.
     leaf: AnyPublicKey,
@@ -240,9 +240,29 @@ impl Identity {
         if public.is_some_and(|public| !certifies(&leaf, public)) {
             return Err(ConfigError::IdentityKeyMismatch);
         }
+        // Retain only usable codes, once each, in the device's preference order.
+        // Rebuild the vector so a long caller list does not set its capacity.
+        let key = match key {
+            SigningKey::External { schemes } => {
+                let mut usable = Vec::new();
+                for scheme in schemes {
+                    if !usable.contains(&scheme)
+                        && find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
+                            .and_then(|id| {
+                                crate::signature_registry::operation(Use::Handshake, id, &leaf)
+                            })
+                            .is_some()
+                    {
+                        usable.push(scheme);
+                    }
+                }
+                SigningKey::External { schemes: usable }
+            }
+            local => local,
+        };
         Ok(Self {
             chain,
-            key,
+            key: Arc::new(key),
             signer,
             leaf,
             shown: Arc::new(shown),
@@ -266,7 +286,7 @@ impl Identity {
     pub fn is_external(&self) -> bool {
         match &self.signer {
             Some(signer) => !signer.is_local(),
-            None => matches!(self.key, SigningKey::External { .. }),
+            None => matches!(self.key.as_ref(), SigningKey::External { .. }),
         }
     }
 
@@ -278,7 +298,7 @@ impl Identity {
         Ok(())
     }
 
-    pub(crate) fn key(&self) -> &SigningKey {
+    pub(crate) fn key(&self) -> &Arc<SigningKey> {
         &self.key
     }
 
@@ -338,8 +358,9 @@ impl Identity {
         if version == ProtocolVersion::TLSv1_2 && !self.chain_in_tls12 {
             return Vec::new();
         }
-        let form = self.key.leaf_form(self.chain.as_slice());
-        let mut schemes = self.key.schemes(version, Some(form));
+        // Intrinsic preferences first. The registry binds each operation to the
+        // checked leaf, including its RSA family and PSS restrictions.
+        let mut schemes = self.key.schemes(version, None);
         schemes.retain(|&scheme| {
             find_by_tls_scheme(version, Use::Handshake, scheme)
                 .is_some_and(|algo| policy.permits(Use::Handshake, algo, &self.leaf))
@@ -356,7 +377,7 @@ impl Identity {
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
-            key,
+            key: Arc::new(key),
             signer: None,
             insists: None,
         }
@@ -375,9 +396,9 @@ impl Identity {
             shown: Arc::new(ShownChain::of(&read_chain(&chain))),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
-            key: SigningKey::External {
+            key: Arc::new(SigningKey::External {
                 schemes: alloc::vec![scheme],
-            },
+            }),
             signer: Some(signer),
             leaf: AnyPublicKey::Ecdsa(leaf),
             insists: Some(scheme),
@@ -640,7 +661,12 @@ mod tests {
             Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap();
             assert_eq!(STRICT_READS.get() - before, chain.len());
             let before = STRICT_READS.get();
-            Identity::with_signer(chain.clone(), Arc::clone(&device)).unwrap();
+            let identity = Identity::with_signer(chain.clone(), Arc::clone(&device)).unwrap();
+            let server =
+                crate::tls::ServerConfig::builder(crate::tls::ServerPolicy::public(), identity)
+                    .build()
+                    .unwrap();
+            let _connection = crate::tls::Connection::server(&server);
             assert_eq!(STRICT_READS.get() - before, chain.len());
         }
     }
@@ -803,7 +829,10 @@ mod tests {
             (manual, true),
         ] {
             let identity = signer.unwrap();
-            assert!(matches!(identity.key(), SigningKey::External { .. }));
+            assert!(matches!(
+                identity.key().as_ref(),
+                SigningKey::External { .. }
+            ));
             assert_eq!(identity.is_external(), external);
             let policy = SignaturePolicy::modern();
             assert_eq!(identity.schemes(TLSv1_2, &policy), []);

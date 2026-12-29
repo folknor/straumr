@@ -101,24 +101,6 @@ Leave engine construction, RNG adaptation and downgrade adoption in connection c
 
 # Identities and signing
 
-## HND-017 - An identity is resolved again and again after it was checked
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Identity::checked` stores the parsed leaf key. Yet `Identity::schemes` asks `SigningKey::leaf_form` for the chain again. For RSA and external keys, `crypto/sign.rs::leaf_rsa_form` clones the DER, opens the certificate and reads the key again, falling back to `Other` on errors. `Requested::versions_for` computes scheme vectors to ask whether they are empty. `EngineIdentity::new` computes both vectors again, even for disabled versions. `identity.rs::each_certificate_of_an_identity_is_read_strictly_once` measures the strict reader during construction. It does not cover this later, different reader.
-
-Derive the form from the checked key and compile each enabled signing list once into the resolution result. Let version filtering and engines consume that result. Keep synthetic key-only fixtures separate. A signature requiring the parsed leaf instead of DER enforces the boundary. Count reads across check, build and engine creation and retain the restricted-key and external-signer tests.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`crypto/sign.rs::leaf_rsa_form` reparses the leaf, then `leaf_permits` chooses the RSA family and checks PSS restrictions. `Identity::schemes` filters the result through `SignaturePolicy::permits`, whose `operation` uses `signature_registry/algorithm.rs::Operation::fits` with the parsed leaf. Both implement the family and restriction rule for handshake PSS. They agree for the registered TLS operations on checked leaves. `LeafRsaForm::Other` covers unrelated cases including no parseable certificate, and standalone signing deliberately allows either form.
-
-Make the registry own certified operation compatibility. A signing source supplies preferences and intrinsic capability, then the registry binds those to the parsed leaf under the policy. Keep the standalone key case explicit. `Requested::versions_for` and `EngineIdentity::new` also both run `Identity::schemes` for the same configuration. That is repeated computation of one answer. Retain the first result instead. Do not merge chain PSS parameter resolution, handshake PSS restrictions and final verification of returned signature bytes. They answer different questions.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`crypto/sign.rs::leaf_rsa_form` reparses DER with a legacy size policy inside `Identity::schemes`, which already has the parsed leaf. `leaf_permits` repeats the RSA form and restriction rules in `../signature_registry/algorithm.rs::Operation::fits` for handshake schemes. They agree on the active RSA handshake forms. The generic matches differ for SHAKE PSS on an unrestricted PSS key, a case outside the handshake scheme set. `LeafRsaForm::Other` conflates a non-RSA key, no leaf and parse failure, and has different meanings in standalone and installed signing. Use the registry's handshake operation on the installed leaf, then intersect with local signing capability. Keep the actual signing and verification checks. Invalid synthetic identities belong in test fixtures.
-
 ## HND-018 - What an identity can do in each version is not a value
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
@@ -156,14 +138,6 @@ That all-pairs work occurs during local identity construction, before the loop i
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
 
 `ShownChain::of` tests every ordered certificate pair for name equality and verifies matching pairs, recording every successful signer. `forbidden_by` searches alternatives among authorities, while `schemes` takes the first matching signer without that filter. For PSS, two matching issuer certificates carrying the same RSA public numbers under different SPKI forms can imply different TLS 1.2 scheme names. Reordering such entries can change the list required by `client12::answer_to`. This is a source-level order dependency, untested here. Specify how ambiguous issuers affect disclosure of a client identity and test both permutations, an absent issuer and a non-authority namesake. Keep the separate questions of local chain policy and what the server requested.
-
-## HND-022 - Lists of schemes and suites from the application are kept at their full size
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Identity::with_signer` stores the entire vector returned by `schemes()`, as does the manual external variant. `crypto/sign.rs::SigningKey::schemes` filters without deduplicating. `EngineIdentity` clones the key and keeps filtered vectors. Separately, `Requested::suites` deduplicates but reserves `only.len()` even though the set of suite IDs is small. These are application inputs. There is no accumulating peer cache here.
-
-Normalize external schemes once in preference order against the registry, retaining one of each usable code. Reserve by the supported inventory for suites. Test repeated and unsupported entries, stable first preference, and bounded resulting lengths and capacities. A private validated list type can enforce this for both ways of installing a signer.
 
 ## HND-026 - A device that signs reports any TLS error
 

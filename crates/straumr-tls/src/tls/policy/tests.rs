@@ -706,6 +706,10 @@ fn the_highest_floor_for_rsa_counts() {
 
 #[test]
 fn the_last_call_orders_the_suites() {
+    let repeated = ClientPolicy::public().cipher_suites(&[Suite::Aes128GcmSha256; 4096]);
+    let kept = repeated.0.suites.unwrap();
+    assert_eq!(kept, [Suite::Aes128GcmSha256]);
+    assert!(kept.capacity() <= Suite::ALL.len());
     let (small, large) = (Suite::Aes128GcmSha256, Suite::Aes256GcmSha384);
     let suites = |policy: ClientPolicy| policy.offer().unwrap().cipher_suites;
     let old = Suite::EcdheRsaAes128GcmSha256;

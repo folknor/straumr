@@ -908,7 +908,7 @@ fn on_finished(
         identity,
         tail,
     });
-    if matches!(flight.identity.key, SigningKey::External { .. }) {
+    if matches!(flight.identity.key(), SigningKey::External { .. }) {
         return Ok(Progress::Continue(ClientState::Signature(flight)));
     }
     // What randomness this takes was reserved with the first hello.
