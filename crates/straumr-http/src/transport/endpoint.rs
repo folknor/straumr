@@ -6,7 +6,7 @@ use super::*;
 #[derive(Clone)]
 pub struct OriginHost(Arc<Endpoint>);
 
-use straumr_http_core::h2::conn::Scheme;
+use straumr_http_core::Scheme;
 
 pub(crate) fn http_scheme(url: &Url) -> Option<Scheme> {
     Scheme::parse(url.scheme())

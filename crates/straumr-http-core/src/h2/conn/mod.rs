@@ -143,7 +143,8 @@ pub use error::{
 };
 pub use event::{Event, ResetCause};
 use fields::ResponseFraming;
-pub use fields::{Scheme, StatusField};
+use crate::Scheme;
+pub use fields::StatusField;
 use ordered::Ordered;
 use outgoing::Section;
 pub use priority::{PriorityParams, Urgency};

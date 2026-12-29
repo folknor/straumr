@@ -1,7 +1,7 @@
 //! Socket-free decisions for one request and the redirect chain it belongs to.
 use super::*;
 use crate::transport::http_scheme;
-use straumr_http_core::{Status, h2::conn::Scheme};
+use straumr_http_core::{Scheme, Status};
 
 fn can_forward_cross_origin(name: &HeaderName, value: &HeaderValue) -> bool {
     [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT].contains(name) && !value.is_sensitive()

@@ -8,10 +8,11 @@ use crate::clock::{hand, system};
 use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web::body::Feed};
 use futures_lite::future::block_on;
 use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Duration};
+use straumr_http_core::Scheme;
 use straumr_http_core::{
     Authority, OriginForm,
     h2::{
-        conn::{RequestMarks, RequestParts, Scheme},
+        conn::{RequestMarks, RequestParts},
         frame::{self, Frame, SettingId},
     },
 };

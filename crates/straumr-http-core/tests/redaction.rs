@@ -10,8 +10,9 @@
 //! The tests format the same thing twice, with two markers of one length in
 //! the same place. Whatever form a leak takes, the two outputs differ.
 
+use straumr_http_core::Scheme;
 use straumr_http_core::h2::{
-    conn::{self, Event, RequestMarks, RequestParts, Scheme},
+    conn::{self, Event, RequestMarks, RequestParts},
     frame::{self, Frame, FrameType, StreamId},
     hpack::{Decoder, Encoder, HeaderList},
 };

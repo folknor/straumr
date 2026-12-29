@@ -309,7 +309,7 @@ impl Engine for H1Engine {
     fn begin_prepared(&mut self, job: JobId, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
         let host = &r.host;
         let forward = !matches!(self.forward, Forward::Direct);
-        if forward && host.scheme() != straumr_http_core::h2::conn::Scheme::Http {
+        if forward && host.scheme() != straumr_http_core::Scheme::Http {
             return Err(Error::invalid(InvalidRequest::Route));
         }
         let target = if forward {

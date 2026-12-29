@@ -101,9 +101,9 @@ pub enum ProtocolPolicy {
 
 impl ProtocolPolicy {
     /// For [`Target::preferred_protocol`](crate::Target::preferred_protocol).
-    pub(super) fn preferred(self, scheme: h2::conn::Scheme) -> Protocol {
+    pub(super) fn preferred(self, scheme: straumr_http_core::Scheme) -> Protocol {
         match (self, scheme) {
-            (Self::Http1, _) | (Self::NegotiateHttp2OverTls, h2::conn::Scheme::Http) => {
+            (Self::Http1, _) | (Self::NegotiateHttp2OverTls, straumr_http_core::Scheme::Http) => {
                 Protocol::Http1
             }
             (Self::NegotiateHttp2OverTls | Self::Http2PriorKnowledgeOnHttp, _) => Protocol::Http2,

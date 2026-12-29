@@ -42,3 +42,52 @@ impl WebScheme {
         }
     }
 }
+
+/// An HTTP request scheme, excluding WebSocket URLs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    /// `http`.
+    Http,
+    /// `https`.
+    Https,
+}
+
+impl From<Transport> for Scheme {
+    fn from(transport: Transport) -> Self {
+        match transport {
+            Transport::Plain => Self::Http,
+            Transport::Tls => Self::Https,
+        }
+    }
+}
+
+impl Scheme {
+    /// Parse an HTTP scheme, excluding WebSocket URL schemes.
+    pub fn parse(name: &str) -> Option<Self> {
+        match WebScheme::parse(name)? {
+            scheme @ (WebScheme::Http | WebScheme::Https) => {
+                Some(scheme.transport().into())
+            }
+            WebScheme::Ws | WebScheme::Wss => None,
+        }
+    }
+
+    const fn web_scheme(self) -> WebScheme {
+        match self {
+            Self::Http => WebScheme::Http,
+            Self::Https => WebScheme::Https,
+        }
+    }
+
+    /// The transport used by this scheme.
+    pub const fn transport(self) -> Transport {
+        self.web_scheme().transport()
+    }
+
+    /// The scheme's name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.web_scheme().as_str()
+    }
+}

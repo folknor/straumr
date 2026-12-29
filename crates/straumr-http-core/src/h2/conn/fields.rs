@@ -14,7 +14,7 @@
 //! decoded section with it.
 
 use crate::{
-    HeaderField, Limits, OverLimit, OwnedRequestHead, PeerError,
+    HeaderField, Limits, OverLimit, OwnedRequestHead, PeerError, Scheme,
     method::Kind,
     status::{ResponseKind, response_kind},
 };
@@ -27,55 +27,6 @@ use crate::h2::{
 
 pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specific;
 use crate::fields::is_trailer_forbidden;
-
-/// The request's scheme.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scheme {
-    /// `http` (cleartext HTTP/2, which needs prior knowledge).
-    Http,
-    /// `https`.
-    Https,
-}
-
-impl From<crate::Transport> for Scheme {
-    fn from(transport: crate::Transport) -> Self {
-        match transport {
-            crate::Transport::Plain => Self::Http,
-            crate::Transport::Tls => Self::Https,
-        }
-    }
-}
-
-impl Scheme {
-    /// Parse an HTTP scheme, excluding WebSocket URL schemes.
-    pub fn parse(name: &str) -> Option<Self> {
-        match crate::WebScheme::parse(name)? {
-            scheme @ (crate::WebScheme::Http | crate::WebScheme::Https) => {
-                Some(scheme.transport().into())
-            }
-            crate::WebScheme::Ws | crate::WebScheme::Wss => None,
-        }
-    }
-
-    const fn web_scheme(self) -> crate::WebScheme {
-        match self {
-            Self::Http => crate::WebScheme::Http,
-            Self::Https => crate::WebScheme::Https,
-        }
-    }
-
-    /// The transport used by this scheme.
-    pub const fn transport(self) -> crate::Transport {
-        self.web_scheme().transport()
-    }
-
-    /// The scheme's name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        self.web_scheme().as_str()
-    }
-}
 
 /// A request head, checked and mapped.
 pub(crate) struct Mapped {

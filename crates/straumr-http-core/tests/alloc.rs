@@ -535,9 +535,9 @@ fn test_an_http_2_head_has_two_blocks() {
 #[test]
 fn test_sending_an_http_2_head_allocates_nothing() {
     use straumr_http_core::h2::conn::{
-        ClientConn, Config, RequestMarks, RequestParts, ResponseHead, Scheme, ServerConn,
+        ClientConn, Config, RequestMarks, RequestParts, ResponseHead, ServerConn,
     };
-    use straumr_http_core::{Authority, FinalStatus, OriginForm};
+    use straumr_http_core::{Authority, FinalStatus, OriginForm, Scheme};
     let mut client = ClientConn::new(Config::default());
     let request = RequestParts {
         method: Method::GET,

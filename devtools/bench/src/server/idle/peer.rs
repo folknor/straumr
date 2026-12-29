@@ -7,10 +7,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream};
 use straumr_http_core::h2::conn::{
-    ClientConn, Config as H2Config, Event as H2Event, RequestMarks, RequestParts, Scheme,
+    ClientConn, Config as H2Config, Event as H2Event, RequestMarks, RequestParts,
 };
 use straumr_http_core::h2::frame::StreamId;
-use straumr_http_core::{Authority, OriginForm};
+use straumr_http_core::{Authority, OriginForm, Scheme};
 use straumr_server::Method;
 
 trait Io: Read + Write {}

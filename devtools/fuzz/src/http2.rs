@@ -3,9 +3,10 @@
 use std::time::{Duration, Instant};
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
+use straumr_http_core::Scheme;
 use straumr_http_core::h2::{
     ErrorCode,
-    conn::{self, ClientConn, Event, RequestMarks, RequestParts, Scheme, ServerConn},
+    conn::{self, ClientConn, Event, RequestMarks, RequestParts, ServerConn},
     frame::{self, StreamId},
     hpack::{Decoder, HeaderList},
 };

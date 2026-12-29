@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn origin_parts_keep_the_authority_separate_from_the_target() {
-        use straumr_http_core::h2::conn::Scheme;
+        use straumr_http_core::Scheme;
         for (authority, target) in [
             ("user@host", "/"),
             ("host:", "/"),
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn origin_ports_agree_across_url_and_authority_parsing() {
-        use straumr_http_core::h2::conn::Scheme;
+        use straumr_http_core::Scheme;
         for (scheme, default) in [(Scheme::Http, 80), (Scheme::Https, 443)] {
             for host in ["example.test", "[::1]"] {
                 for port in [None, Some(default), Some(4444)] {

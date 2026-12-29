@@ -150,7 +150,7 @@ impl Scene {
         Box::pin(async move {
             let home = Home::current(Driver::Tokio).unwrap();
             let total = Cutoff::after(home.clock().unwrap(), total);
-            let host = OriginHost::from_parts(h2::conn::Scheme::Http, host, "/").unwrap();
+            let host = OriginHost::from_parts(straumr_http_core::Scheme::Http, host, "/").unwrap();
             let mut call = Connecting {
                 hop: History {
                     origin: Arc::new(host.url().origin()),

@@ -14,11 +14,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_http_core::Scheme;
 use straumr_http_core::{
     Authority, HeaderField, OriginForm,
     h2::{
         ErrorCode,
-        conn::{self, ClientConn, Event, RequestMarks, RequestParts, ResetCause, Scheme},
+        conn::{self, ClientConn, Event, RequestMarks, RequestParts, ResetCause},
         frame::StreamId,
         hpack::HeaderList,
     },
@@ -141,7 +142,7 @@ fn start_with((kind, tls): At, app: App, set: impl Fn(&mut Setup)) -> Served {
             let first = Arc::clone(&stopped);
             let serve = move || {
                 let timeout = server.admission.drain_timeout;
-                let left = server.serve().unwrap();
+                let left = server.serve().unwrap().survivors;
                 if expect_expiry {
                     // A worker can discover expiry and unregister before the
                     // listener counts. In either order it owes the full wait.
