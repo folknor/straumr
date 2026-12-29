@@ -1248,3 +1248,24 @@ fn a_due_timer_goes_on_reading() {
         Ok(Err(Error::Protocol(WsError::CloseTimeout)))
     ));
 }
+
+#[test]
+fn test_driver_adopts_time_and_requires_flush_evidence() {
+    let mut conn = Connection::server()
+        .with_keepalive(crate::Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    conn.on_time(Millis(60_000)).unwrap();
+    conn.send_text("x").unwrap();
+    conn.advance_output(conn.output().len());
+    let start = std::time::Instant::now();
+    let epoch = Epoch::new(&conn, start);
+    let driver = Driver::new(conn, &[]);
+    assert!(driver.dirty);
+    let due = driver.conn.next_deadline().unwrap();
+    assert_eq!(
+        epoch
+            .deadline(Duration::from_millis(due.as_u64()))
+            .instant(),
+        Some(start + Duration::from_secs(5))
+    );
+    assert_eq!(epoch.elapsed(start), Duration::from_secs(60));
+}

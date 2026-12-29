@@ -339,3 +339,12 @@ fn test_write_timeout_needs_a_failed_attempt() {
     conn.output_blocked(Millis(u64::MAX)).unwrap();
     assert_eq!(conn.next_deadline(), None);
 }
+
+#[test]
+fn test_live_keepalive_builder_restarts_at_the_last_sample() {
+    let mut conn = Connection::server();
+    conn.on_time(Millis(100)).unwrap();
+    conn.on_time(Millis(900)).unwrap();
+    let conn = conn.with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+    assert_eq!(conn.next_deadline(), Some(Millis(1900)));
+}

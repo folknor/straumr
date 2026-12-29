@@ -245,7 +245,7 @@ impl<S: Punctual> Punctual for straumr_tls::TlsStream<S> {}
 pub struct WebSocket<S> {
     stream: S,
     driver: Driver,
-    start: Instant,
+    start: crate::ending::Epoch,
     clock: Arc<dyn Clock>,
     /// Asks the stream whether a read of it ends in time. Without this it is taken to wait for
     /// ever.
@@ -307,8 +307,9 @@ impl<S: Read + Write> WebSocket<S> {
     ) -> Self {
         Self {
             stream,
+            start: crate::ending::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
             driver: Driver::new(connection, leftover),
-            start: straumr_time::now(clock.as_ref()),
+
             clock,
             bounded: None,
         }
@@ -347,7 +348,7 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     fn elapsed(&self) -> Duration {
-        crate::ending::elapsed(self.start, straumr_time::now(self.clock.as_ref()))
+        self.start.elapsed(straumr_time::now(self.clock.as_ref()))
     }
 
     fn pump<T>(
@@ -459,7 +460,7 @@ impl<S: Read + Write> WebSocket<S> {
             at = at.max(now.saturating_add(PACE));
         }
         Some(Bound {
-            end: Deadline::after(self.start, at),
+            end: self.start.deadline(at),
             clock: Arc::clone(&self.clock),
             last_look: !close,
             alone: false,

@@ -62,6 +62,7 @@ pub(super) struct Clock {
     stuck: Option<Point>,
     /// That was seen with nothing queued: it is a flush that waits.
     flush_waits: bool,
+    pub(super) advanced: bool,
     /// When new input bytes were last noticed: by a driver as it reads them,
     /// otherwise by the tick after them. The start, before there were any.
     last_rx: Option<Point>,
@@ -88,6 +89,7 @@ impl Default for Clock {
             write: Timeout::Off,
             stuck: None,
             flush_waits: false,
+            advanced: false,
             last_rx: None,
             ping_attempted: false,
             message_timer: ProgressTimer::default(),
@@ -212,15 +214,19 @@ fn due(at: Option<Point>, timeout: Timeout) -> Option<Millis> {
 
 impl Connection {
     /// Sets the keepalive and timeout rules (see [`Keepalive`]) of a connection
-    /// that has not begun yet. For a later change there is
-    /// [`set_keepalive`](Self::set_keepalive).
+    /// before use. On an active connection this restarts the rules at the
+    /// latest sample. Use [`set_keepalive`](Self::set_keepalive) to supply a new sample.
     ///
     /// # Examples
     ///
     /// See [`on_time`](Self::on_time).
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
-        self.clock.set(keepalive);
+        if self.clock.last_rx.is_some() {
+            self.set_keepalive(keepalive, self.clock.now);
+        } else {
+            self.clock.set(keepalive);
+        }
         self
     }
 
@@ -435,13 +441,19 @@ impl Connection {
         self.tick(Duration::from_millis(now.0))
     }
 
+    pub(crate) fn last_sample(&self) -> Duration {
+        Duration::from_millis(self.clock.now.as_u64())
+    }
+
     /// Establish the idle baseline without judging the peer. Even a zero
     /// timeout has to let the driver poll buffered input before it ticks.
-    pub(crate) fn start_driver(&mut self) {
-        self.record_input(Duration::ZERO);
+    pub(crate) fn start_driver(&mut self) -> bool {
+        self.record_input(self.last_sample());
         if !self.is_open() {
-            self.start_ending(Duration::ZERO);
+            self.start_ending(self.last_sample());
         }
+        // A previous writer cannot furnish evidence of a transport flush.
+        self.clock.advanced
     }
 
     /// A driver knows when the bytes arrived, even when it returns an

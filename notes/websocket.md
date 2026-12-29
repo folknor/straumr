@@ -161,20 +161,6 @@ Live entropy failures now have a connection ID. The drivers still discard Tick::
 
 Have the reader publish one progress snapshot with separate message and frame generations and a buffered, waiting or idle state. Today two interchangeable saturating statistics counters double as generations. Cache lookahead by input revision and cursor, so repeated deadline queries do not rescan unchanged bytes. Have a timer plan yield deadlines and the action due at each. Preserve the first-observation rule, close before idle before message before Ping, and the driver's opportunity to parse buffered data. Keep write retry an explicit action. `write_deadline` checks flush wait or outstanding bytes, `write_overdue` checks just the stored date, and `output_stalled` ends a wait on a failed retry. A write wake and a timeout verdict are deliberately different. A projected close before the first tick also differs deliberately from an armed date. Preserve `CloseTimer::Running` across setting changes.
 
-## WSK-034 - Milliseconds are rounded in several ways
-
-The last-instant probe in ending::elapsed still assumes a microsecond advances the platform clock. Share the saturation decision with straumr_time::Deadline and retain the last-instant test in tests/async_driver/timers.rs.
-
-## WSK-036 - Points, intervals and deadlines have one type
-
-The drivers still store their own clock and origin. Share the translation of elapsed samples to Deadline, keeping Duration::MAX as off at configuration boundaries and as an overdue sample in ending::elapsed.
-
-## WSK-038 - A running timer can be set in two ways
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Two ways to reconfigure an active timer.** `Connection::with_keepalive` is documented for before use but remains callable on a live value. It changes the delays while retaining silence, progress and Ping history. `set_keepalive` takes a time and restarts those histories. Both preserve a running close deadline. Put initial settings on a builder and leave the timed operation on the live engine. A type boundary can enforce this. Retain the reset and fixed-close tests in `tests/keepalive.rs`.
-
 ## WSK-040 - Tokio has a second copy of the logic of an alarm
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
@@ -182,12 +168,6 @@ The drivers still store their own clock and origin. Share the translation of ela
 blocking::bound and Core::poll_sleep both convert from the driver origin to Deadline. Tokio additionally implements arming, early wake, lagging sleep and rearming alongside straumr_time::Alarm::poll. Both use Deadline::wake. Alarm accepts a ready final sleep directly, whereas Core checks now and can spend more turn budget if a sleep reports early. Core also keeps an earlier timer for two changing interests. Share the one-sleep observation primitive in straumr-time, leaving the two interests, interrupt checks, budget and wake selection in Tokio. Replacing the loop with a single opaque wait would lose those properties.
 
 # Drivers
-
-## WSK-042 - A connection with a history can be given to a driver with a new clock
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Both from_upgraded_with_clock constructors take any Connection, a slice and a clock. Driver::new feeds the slice, calls Connection::start_driver and initializes fresh delivery, search and output state. The drivers establish a new origin. start_driver records zero but preserves prior timer history. Clock::now is monotone through max, and a running close deadline stays fixed. For instance a connection previously ticked at Millis(60000) with last input at that time and a five second idle rule can go into a driver starting at zero. Its idle deadline can be 65000 on the new scale. The constructors carry no proof that these times have the same origin. A previously advanced output queue also says nothing about an outstanding transport flush.
 
 ## WSK-043 - What is requested from the transport and what came of it are loose values
 

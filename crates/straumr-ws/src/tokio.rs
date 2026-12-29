@@ -146,7 +146,7 @@ use crate::{
     AcceptPolicy, ClientHandshake, Limits, Role, State, Stats,
     close::CloseCode,
     conn::{Connection, Polled},
-    ending::{Attempts, Driver, ReadFeedback, Request, Step, elapsed},
+    ending::{Attempts, Driver, ReadFeedback, Request, Step},
     error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
@@ -280,7 +280,7 @@ struct Core<S> {
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: Option<crate::DriverAborted>,
     clock: Arc<dyn Clock>,
-    start: Instant,
+    start: crate::ending::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
     wanted: [Option<Instant>; 2],
@@ -326,7 +326,7 @@ impl<S> Core<S> {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
-        elapsed(self.start, straumr_time::now(self.clock.as_ref()))
+        self.start.elapsed(straumr_time::now(self.clock.as_ref()))
     }
 
     // A single Cutoff::wait would hide intermediate wakes. At each step
@@ -336,7 +336,9 @@ impl<S> Core<S> {
         nothing_locked();
         let (own, other) = (turn.side.index(), turn.side.other().index());
         self.wanted[own] = at.and_then(|ms| {
-            Deadline::after(self.start, Duration::from_millis(ms.as_u64())).instant()
+            self.start
+                .deadline(Duration::from_millis(ms.as_u64()))
+                .instant()
         });
         while let Some(first) = self.wanted.into_iter().flatten().min() {
             // Keep an earlier timer through a burst of traffic. Its one
@@ -776,11 +778,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             // budget: fixed: the connection, inline in its box
             core: Box::new(Core {
                 stream,
+                start: crate::ending::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
                 driver: Driver::new(connection, leftover),
                 admission: split::Admission::Vacant,
                 shut_already: false,
                 panicked: None,
-                start: straumr_time::now(clock.as_ref()),
+
                 clock,
                 timer: None,
                 wanted: [None; 2],

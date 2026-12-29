@@ -8,7 +8,7 @@ pub(super) struct Shared<S> {
     parked: ParkedLock<Parked<S>>,
     pub(super) wakers: Arc<Wakers>,
     clock: Arc<dyn Clock>,
-    start: Instant,
+    start: crate::ending::Epoch,
     role: Role,
     limits: Limits,
 }
@@ -119,7 +119,7 @@ impl<S> Shared<S> {
         }
         // panic: publish the failure before the setter unwinds.
         let now = match catch_unwind(AssertUnwindSafe(|| straumr_time::now(self.clock.as_ref()))) {
-            Ok(now) => Millis::from_duration(elapsed(self.start, now)),
+            Ok(now) => Millis::from_duration(self.start.elapsed(now)),
             Err(panic) => {
                 self.clock_failed();
                 // panic: goes on in the caller, whose clock it came from.

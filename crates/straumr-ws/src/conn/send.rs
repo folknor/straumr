@@ -738,6 +738,7 @@ impl Connection {
     /// ```
     pub fn advance_output(&mut self, n: usize) {
         if n > 0 {
+            self.clock.advanced = true;
             self.output_moved();
         }
         if let Err(error) = self.writer.queue.advance(n) {

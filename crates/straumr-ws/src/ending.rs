@@ -16,17 +16,34 @@ use crate::{
     tuning::{SEARCH_READ, SEARCH_RETRIES},
 };
 
-/// At the last representable instant all finite timers are due, even
-/// those whose requested delay still lies beyond the clock's range.
-pub(crate) fn elapsed(start: std::time::Instant, now: std::time::Instant) -> Duration {
-    // A platform can round a nanosecond down to zero.
-    let step = Duration::from_micros(1);
-    if now.checked_add(step).is_none()
-        && straumr_time::Deadline::after(now, step).instant() == Some(now)
-    {
-        Duration::MAX
-    } else {
-        now.saturating_duration_since(start)
+/// Map an adopted engine's last sample onto the driver's monotonic clock.
+/// Keeping an offset also works when the host clock cannot represent a
+/// synthetic start far enough in the past.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Epoch {
+    start: std::time::Instant,
+    offset: Duration,
+}
+
+impl Epoch {
+    pub(crate) fn new(conn: &Connection, start: std::time::Instant) -> Self {
+        Self {
+            start,
+            offset: conn.last_sample(),
+        }
+    }
+    pub(crate) fn elapsed(self, now: std::time::Instant) -> Duration {
+        // Use Deadline's own saturation search, with a whole clock second
+        // so sub-tick rounding cannot be confused with the end of time.
+        if straumr_time::Deadline::after(now, Duration::from_secs(1)).instant() == Some(now) {
+            Duration::MAX
+        } else {
+            self.offset
+                .saturating_add(now.saturating_duration_since(self.start))
+        }
+    }
+    pub(crate) fn deadline(self, at: Duration) -> straumr_time::Deadline {
+        straumr_time::Deadline::after(self.start, at.saturating_sub(self.offset))
     }
 }
 
@@ -254,7 +271,7 @@ pub(crate) struct Driver {
 impl Driver {
     pub(crate) fn new(mut conn: Connection, leftover: &[u8]) -> Self {
         conn.feed_all(leftover);
-        conn.start_driver();
+        let dirty = conn.start_driver();
         Self {
             search: Ending::new(conn.limits().close_search()),
             conn,
@@ -262,7 +279,7 @@ impl Driver {
             abandoned: None,
             answer_end: None,
             unheard: 0,
-            dirty: false,
+            dirty,
             close_out: false,
             read_done: false,
             gone: false,
