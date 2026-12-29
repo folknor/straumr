@@ -214,7 +214,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     /// `dk_PKE` to `dk`; sizes must be `POLYBYTES·K + 32` and `POLYBYTES·K`.
     pub(super) fn pke_keygen(d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
         assert_eq!(ek.len(), Self::ENCAPS_KEY_BYTES);
-        assert_eq!(dk.len(), Self::PKE_SECRET_BYTES);
+        assert_eq!(dk.len(), Self::VECTOR_BYTES);
 
         // (ρ, σ) ← G(d ‖ k). The input is a copy of the seed `d`, which alone
         // gives the whole key.
@@ -246,8 +246,8 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         }
 
         // Serialize straight into the expanded key, including the secret ŝ.
-        let (public, seed) = ek.split_at_mut(Self::PKE_SECRET_BYTES);
-        seed.copy_from_slice(&rho);
+        ek[Self::RHO].copy_from_slice(&rho);
+        let public = &mut ek[Self::PUBLIC_VECTOR];
         for (p, dst) in t.iter().zip(public.as_chunks_mut::<POLYBYTES>().0) {
             poly::encode(p, dst);
         }
@@ -263,11 +263,14 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         assert_eq!(ct.len(), Self::CIPHERTEXT_BYTES);
 
         let mut t = [Poly::zero(); K];
-        for (p, bytes) in t.iter_mut().zip(ek.as_chunks::<POLYBYTES>().0) {
+        for (p, bytes) in t
+            .iter_mut()
+            .zip(ek[Self::PUBLIC_VECTOR].as_chunks::<POLYBYTES>().0)
+        {
             *p = poly::from_bytes(bytes);
         }
         let mut rho = [0u8; 32];
-        rho.copy_from_slice(&ek[Self::PKE_SECRET_BYTES..]);
+        rho.copy_from_slice(&ek[Self::RHO]);
 
         let mu = Zeroizing::new(poly::from_msg(m));
         let at = gen_matrix::<K>(&rho, true);
@@ -296,26 +299,29 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         v.add(&mu);
         v.reduce();
 
-        let du_b = Self::U_POLY_BYTES;
-        for i in 0..K {
-            poly::compress::<DU>(&u[i], &mut ct[i * du_b..(i + 1) * du_b]);
+        for (p, dst) in u
+            .iter()
+            .zip(ct[Self::U].chunks_exact_mut(Self::U_POLY_BYTES))
+        {
+            poly::compress::<DU>(p, dst);
         }
-        poly::compress::<DV>(&v, &mut ct[du_b * K..]);
+        poly::compress::<DV>(&v, &mut ct[Self::V]);
     }
 
     /// K-PKE.Decrypt (FIPS 203 Algorithm 15). Returns the recovered message.
     pub(super) fn decrypt(dk: &[u8], ct: &[u8]) -> [u8; 32] {
-        assert_eq!(dk.len(), Self::PKE_SECRET_BYTES);
+        assert_eq!(dk.len(), Self::VECTOR_BYTES);
         assert_eq!(ct.len(), Self::CIPHERTEXT_BYTES);
 
-        let du_b = Self::U_POLY_BYTES;
-
         let mut u = Zeroizing::new([Poly::zero(); K]);
-        for i in 0..K {
-            poly::decompress::<DU>(&ct[i * du_b..(i + 1) * du_b], &mut u[i]);
+        for (p, bytes) in u
+            .iter_mut()
+            .zip(ct[Self::U].chunks_exact(Self::U_POLY_BYTES))
+        {
+            poly::decompress::<DU>(bytes, p);
         }
         let mut v = Poly::zero();
-        poly::decompress::<DV>(&ct[du_b * K..], &mut v);
+        poly::decompress::<DV>(&ct[Self::V], &mut v);
 
         let mut s = Zeroizing::new([Poly::zero(); K]);
         for (p, bytes) in s.iter_mut().zip(dk.as_chunks::<POLYBYTES>().0) {
@@ -498,7 +504,7 @@ mod tests {
                 let d = [7; 32];
                 let m = [0x42; 32];
                 let mut ek = [0; $set::ENCAPS_KEY_BYTES];
-                let mut dk = [0; $set::PKE_SECRET_BYTES];
+                let mut dk = [0; $set::VECTOR_BYTES];
                 $set::pke_keygen(&d, &mut ek, &mut dk);
                 let mut ct = [0; $set::CIPHERTEXT_BYTES];
                 $set::encrypt(&ek, &m, &[0x11; 32], &mut ct);

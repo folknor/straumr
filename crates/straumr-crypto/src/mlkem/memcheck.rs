@@ -16,8 +16,8 @@ macro_rules! round_trip {
         assert_eq!(hidden(&ek.to_bytes()), 0);
         let mut encoded = *dk.as_bytes();
         // ŝ and z. What is between them is the encapsulation key and its hash.
-        assert!(all_hidden(&encoded[..$set::PKE_SECRET_BYTES]));
-        assert_eq!(hidden(&encoded), $set::PKE_SECRET_BYTES + 32);
+        assert!(all_hidden(&encoded[..$set::VECTOR_BYTES]));
+        assert_eq!(hidden(&encoded), $set::VECTOR_BYTES + 32);
         // Reading such a key again gives nothing away either.
         let read = $dk::from_bytes_validated(&encoded).unwrap();
         reveal(&mut encoded);
@@ -44,7 +44,7 @@ macro_rules! round_trip {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn key_encapsulation() {
-    check(|| {
+    check("mlkem::memcheck::key_encapsulation", || {
         at_every_level("ML-KEM", || {
             round_trip!(MlKem768, MlKem768DecapsKey, MlKem768Ciphertext);
             round_trip!(MlKem1024, MlKem1024DecapsKey, MlKem1024Ciphertext);
@@ -58,7 +58,7 @@ fn key_encapsulation() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn each_seed_of_a_key() {
-    check(|| {
+    check("mlkem::memcheck::each_seed_of_a_key", || {
         let mut refused = [7; MlKem768Ciphertext::BYTES];
         refused[0] = 0;
         let refused = MlKem768Ciphertext::from_bytes(refused);

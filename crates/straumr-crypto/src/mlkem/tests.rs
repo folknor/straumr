@@ -191,6 +191,14 @@ fn implicit_rejection_matches_openssl_768() {
 
 #[test]
 fn fips203_sizes() {
+    assert_eq!(MlKem768::EK, 1152..2336);
+    assert_eq!(MlKem768::HASH, 2336..2368);
+    assert_eq!(MlKem768::REJECTION, 2368..2400);
+    assert_eq!(MlKem768::V, 960..1088);
+    assert_eq!(MlKem1024::EK, 1536..3104);
+    assert_eq!(MlKem1024::HASH, 3104..3136);
+    assert_eq!(MlKem1024::REJECTION, 3136..3168);
+    assert_eq!(MlKem1024::V, 1408..1568);
     // FIPS 203 §8.
     assert_eq!(
         (
@@ -260,7 +268,7 @@ fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
 
     let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
     let mut bad = *dk.as_bytes();
-    let pke_dk = MlKem768::PKE_SECRET_BYTES;
+    let pke_dk = MlKem768::VECTOR_BYTES;
     // Force the first 12-bit coefficient of the embedded ek to
     // 0xFFF = 4095 ≥ q = 3329, then fix up the stored H(ek) so
     // the §7.3 hash check alone would pass.

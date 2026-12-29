@@ -324,18 +324,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # ML-KEM and ML-DSA
 
-## ALG-053 - The layout of an ML-KEM key is split by hand in several places
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**ML-KEM layout.** `mlkem/mod.rs` derives lengths, including a literal 64-byte tail. In `mlkem/kem.rs`, `parts` and `keygen` split the same fields separately, one inferring a chunk length and one explicitly splitting at 32. Internal returns say `SharedSecret<32>` where the public API uses `SHARED_SECRET_BYTES`. Use one set of field ranges for both views and one result type. Array sizes already force agreement at the result boundary. Test the ranges against independent fixture sizes. Preserve the separate types for the equally sized 1024 encapsulation key and ciphertext. The allowed parameter triples repeated in the const assertion are a deliberate independent check on the type aliases.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Agree today.** `mlkem/mod.rs::Params` computes totals. `kem.rs::parts` and `keygen` independently split the expanded private key for reading and writing. `check_ek`, `indcpa.rs::pke_keygen` and `encrypt` decide where the polynomial vector ends and rho starts. The prefix is named after the PKE secret because the widths coincide. `encrypt` and `decrypt` independently use indexed ranges for the U polynomials and the V tail.
-
-Give each encoding a layout derived from the parameter row. Use those ranges for immutable and mutable views, including an exact polynomial prefix for canonicality checks. Name the shared vector width after the vector. Preserve the raw-coefficient check before decoding. `poly.rs::byte_decode_12_reduces_both_fields_but_validation_checks_raw_values` explains why ordinary decoding cannot stand in for that check. Re-encryption already calls the same encapsulation operation, so it is not a second implementation of the encapsulation decision.
-
 ## ALG-054 - The seeds of ML-KEM can be swapped, and TLS restates how they are kept
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

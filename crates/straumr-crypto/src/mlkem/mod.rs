@@ -21,18 +21,29 @@ mod poly;
 
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::{SharedSecret, Zeroizing};
+use core::ops::Range;
 
 struct Params<const K: usize, const DU: usize, const DV: usize>;
 
 impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
-    const PKE_SECRET_BYTES: usize = {
+    const VECTOR_BYTES: usize = {
         assert!(supported(K, DU, DV));
         poly::POLYBYTES * K
     };
-    const ENCAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + 32;
-    const DECAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + Self::ENCAPS_KEY_BYTES + 64;
+    // Encapsulation key and expanded decapsulation key (FIPS 203, Algorithm 16).
+    const PUBLIC_VECTOR: Range<usize> = 0..Self::VECTOR_BYTES;
+    const RHO: Range<usize> = Self::PUBLIC_VECTOR.end..Self::PUBLIC_VECTOR.end + 32;
+    const ENCAPS_KEY_BYTES: usize = Self::RHO.end;
+    const PKE: Range<usize> = 0..Self::VECTOR_BYTES;
+    const EK: Range<usize> = Self::PKE.end..Self::PKE.end + Self::ENCAPS_KEY_BYTES;
+    const HASH: Range<usize> = Self::EK.end..Self::EK.end + 32;
+    const REJECTION: Range<usize> = Self::HASH.end..Self::HASH.end + 32;
+    const DECAPS_KEY_BYTES: usize = Self::REJECTION.end;
+
     const U_POLY_BYTES: usize = 32 * DU;
-    const CIPHERTEXT_BYTES: usize = Self::U_POLY_BYTES * K + 32 * DV;
+    const U: Range<usize> = 0..Self::U_POLY_BYTES * K;
+    const V: Range<usize> = Self::U.end..Self::U.end + 32 * DV;
+    const CIPHERTEXT_BYTES: usize = Self::V.end;
 }
 
 /// An encoded key failed validation: a coefficient of the encapsulation key is
