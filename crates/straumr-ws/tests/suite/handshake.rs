@@ -1233,3 +1233,21 @@ fn test_configuration_entries_are_indexed_and_redacted() {
         assert!(!text.contains("private"));
     }
 }
+
+#[test]
+fn test_server_opening_borrows_large_suffix_only_from_final_chunk() {
+    let mut opening = straumr_ws::ServerOpening::new(AcceptPolicy::new());
+    let (last, head) = RFC_REQUEST.split_last().unwrap();
+    for byte in head {
+        assert!(opening.feed(std::slice::from_ref(byte)).unwrap().is_none());
+    }
+    let mut chunk = vec![0; AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD * 2];
+    chunk[0] = *last;
+    let accepted = opening.feed(&chunk).unwrap().unwrap();
+    assert_eq!(accepted.leftover.as_ptr(), chunk[1..].as_ptr());
+    assert_eq!(accepted.leftover.len(), chunk.len() - 1);
+    assert!(matches!(
+        opening.feed(&[]),
+        Err(straumr_ws::HeadReadError::Accepted)
+    ));
+}

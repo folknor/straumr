@@ -215,8 +215,8 @@ pub(crate) async fn accept(
     policy: &AcceptPolicy,
     connection: crate::conn::Id,
 ) -> Result<Accepted<'static>, Unopened> {
-    let mut opening = crate::server::ServerOpening::new(policy, connection);
-    let answer = receive(io, Listen::No, |chunk| opening.feed(chunk));
+    let mut opening = crate::server::ServerOpening::numbered(policy.clone(), connection);
+    let answer = receive(io, Listen::No, |chunk| opening.reply(chunk));
     let answer = match answer.await {
         Ok((answer, _)) => answer,
         Err(Cut::Failed(error) | Cut::Lost(error)) => return Err(error.into()),

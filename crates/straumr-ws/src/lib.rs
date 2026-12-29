@@ -167,11 +167,11 @@ pub use straumr_crypto;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{Clock, Cutoff, Deadline, Sleep};
 
-pub use server::ServerHandshake;
 pub use server::{
     AcceptPolicy, Accepted, Acceptor, Decision, Negotiated, OriginPolicy, ResponseFields, accept,
     write_refusal,
 };
+pub use server::{ServerHandshake, ServerOpening};
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};
 pub use upgrade::{Upgrade, WrongUpgradeState};
@@ -193,6 +193,7 @@ mod tests {
         assert::<crate::AcceptPolicy>();
         assert::<crate::OriginPolicy>();
         assert::<crate::Acceptor>();
+        assert::<crate::ServerOpening>();
         assert::<crate::Accepted>();
         assert::<crate::PreparedMessage>();
         assert::<crate::Message>();

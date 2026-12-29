@@ -226,21 +226,6 @@ impl Acceptor {
         }
     }
 
-    fn reply(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Option<Accepted<'static>>, (RequestRefusal, Vec<u8>)> {
-        self.read_growing(bytes)
-            .map(|a| a.map(Accepted::buffered))
-            .map_err(|error| {
-                let mut response = Vec::new();
-                if error != RequestRefusal::AllocationFailed {
-                    error.write_response(&mut response);
-                }
-                (error, response)
-            })
-    }
-
     /// As [`accept`], over the buffer seen so far.
     ///
     /// # Errors
@@ -302,28 +287,100 @@ impl Acceptor {
     }
 }
 
-/// The transport supplies bounded chunks. Only this owner grows the opening
-/// buffer and transfers the suffix into the accepted connection.
-pub(crate) struct ServerOpening {
+/// A server opening fed only the new bytes on each call. Storage is
+/// bounded by the request budget. The final chunk owns any trailing
+/// WebSocket bytes, even if that chunk is much larger than the budget.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{AcceptPolicy,ServerOpening};
+/// let mut opening=ServerOpening::new(AcceptPolicy::new());
+/// assert!(opening.feed(b"GET / HTTP/1.1\r\n")?.is_none());
+/// # Ok::<(),Box<dyn std::error::Error>>(())
+/// ```
+pub struct ServerOpening {
     acceptor: Acceptor,
     bytes: crate::memory::WipedVec,
 }
 impl ServerOpening {
-    pub(crate) fn new(policy: &AcceptPolicy, connection: crate::conn::Id) -> Self {
+    /// Start a new opening with its own connection number.
+    ///
+    /// # Examples
+    ///
+    /// See [`ServerOpening`].
+    #[must_use]
+    pub fn new(policy: AcceptPolicy) -> Self {
+        Self::numbered(policy, crate::conn::fresh_id())
+    }
+    pub(crate) fn numbered(policy: AcceptPolicy, connection: crate::conn::Id) -> Self {
         Self {
-            acceptor: Acceptor::numbered(policy.clone(), connection),
+            acceptor: Acceptor::numbered(policy, connection),
             bytes: Default::default(),
         }
     }
-    pub(crate) fn feed(
+
+    /// Supply the next chunk. Returns `None` while more input is needed.
+    ///
+    /// # Errors
+    ///
+    /// Rejections persist. Calls after success return [`HeadReadError::Accepted`].
+    ///
+    /// # Examples
+    ///
+    /// See [`ServerOpening`].
+    pub fn feed<'a>(
+        &mut self,
+        chunk: &'a [u8],
+    ) -> Result<Option<Accepted<'a>>, HeadReadError<RequestRefusal>> {
+        if let Some(error) = self.acceptor.terminal {
+            return Err(error);
+        }
+        let limit = self.acceptor.policy.max_request_head();
+        let take = chunk.len().min(limit.saturating_sub(self.bytes.len()));
+        if self.bytes.append_head(&chunk[..take], limit).is_err() {
+            let error = HeadReadError::Rejected(RequestRefusal::AllocationFailed);
+            self.acceptor.terminal = Some(error);
+            return Err(error);
+        }
+        let accepted = self.acceptor.accept(&self.bytes)?;
+        let Some(Accepted {
+            leftover,
+            response,
+            connection,
+            handshake,
+        }) = accepted
+        else {
+            return Ok(None);
+        };
+        // Earlier chunks were scanned to exhaustion. Only this one can
+        // contain bytes following the blank line.
+        let used = take - leftover.len();
+        self.bytes = Default::default();
+        Ok(Some(Accepted {
+            leftover: &chunk[used..],
+            response,
+            connection,
+            handshake,
+        }))
+    }
+
+    pub(crate) fn reply(
         &mut self,
         chunk: &[u8],
     ) -> Option<Result<Accepted<'static>, (RequestRefusal, Vec<u8>)>> {
-        // budget: max_head: one final transport chunk can contain frames
-        let max = self.acceptor.policy.max_request_head() + crate::tuning::STACK_READ;
-        if self.bytes.append_head(chunk, max).is_err() {
-            return Some(Err((RequestRefusal::AllocationFailed, Vec::new())));
-        }
-        self.acceptor.reply(&self.bytes).transpose()
+        self.feed(chunk)
+            .map(|a| a.map(Accepted::buffered))
+            .map_err(|error| {
+                let HeadReadError::Rejected(error) = error else {
+                    unreachable!("one growing opening, stopped at first outcome")
+                };
+                let mut response = Vec::new();
+                if error != RequestRefusal::AllocationFailed {
+                    error.write_response(&mut response);
+                }
+                (error, response)
+            })
+            .transpose()
     }
 }

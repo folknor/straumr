@@ -1,5 +1,5 @@
 mod acceptor;
-pub(crate) use acceptor::ServerOpening;
+pub use acceptor::ServerOpening;
 mod policy;
 mod request;
 
