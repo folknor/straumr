@@ -329,6 +329,7 @@ impl ProcessFailure {
             capture,
             clipped: tail.clipped,
             message: tail.text(),
+            login_evidence: self.login.as_ref().map(Login::evidence),
             login_marks: self.login.as_ref().map(|login| login.marks),
             rejected_option: self.login.as_ref().and_then(|login| login.hint),
             io: PipeFailure::first(read, wait),

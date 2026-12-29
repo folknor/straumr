@@ -98,11 +98,26 @@ pub enum LoginMarks {
     Seen,
 }
 
+/// Reasons why diagnostic text was not evidence about SSH authentication.
+/// These facts can include lines from other processes sharing stderr.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoginEvidence {
+    /// A line exceeded the parser's length bound.
+    pub overlong: bool,
+    /// A complete line within the bound was not UTF-8.
+    pub invalid_text: bool,
+    /// At least one complete line lacked a recognized source and process mark.
+    pub unrecognized: bool,
+    /// Collection stopped in the middle of a line.
+    pub unfinished: bool,
+}
+
 /// Reads standard error of `ssh` as it comes, a line at a time, whatever part of it
 /// is kept for the caller.
 pub(crate) struct Login {
     /// Without it nothing is evidence.
     pid: Option<u32>,
+    evidence: LoginEvidence,
     pub(crate) marks: LoginMarks,
     pub(crate) hint: Option<RejectedOption>,
     reads_config: bool,
@@ -159,6 +174,7 @@ impl Login {
     /// `new_keys` as for [`log_verbose`].
     pub(crate) fn new(new_keys: bool, marking: bool, reads_config: bool, pid: u32) -> Self {
         Self {
+            evidence: LoginEvidence::default(),
             pid: marking.then_some(pid),
             marks: if marking {
                 LoginMarks::Unseen
@@ -177,6 +193,13 @@ impl Login {
                 Notice::Unasked
             },
             weak_key_exchange: Notice::Awaited,
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> LoginEvidence {
+        LoginEvidence {
+            unfinished: self.overlong || !self.pending.is_empty(),
+            ..self.evidence
         }
     }
 
@@ -211,6 +234,7 @@ impl Login {
             if part.ends_with(b"\n") {
                 let mut line = std::mem::take(&mut self.pending);
                 if std::mem::take(&mut self.overlong) || line.len() > LINE_MAX {
+                    self.evidence.overlong = true;
                     self.refused_by = None;
                     shown.extend_from_slice(&line);
                 } else {
@@ -219,6 +243,7 @@ impl Login {
                 line.clear();
                 self.pending = line;
             } else if self.pending.len() > LINE_MAX {
+                self.evidence.overlong = true;
                 self.overlong = true;
                 shown.append(&mut self.pending);
             }
@@ -228,12 +253,16 @@ impl Login {
 
     fn read_line(&mut self, line: &[u8], shown: &mut Vec<u8>) {
         let refused_by = self.refused_by.take();
-        let text = std::str::from_utf8(line).unwrap_or_default();
+        let text = std::str::from_utf8(line).unwrap_or_else(|_| {
+            self.evidence.invalid_text = true;
+            ""
+        });
         let content = text.trim_end_matches(['\r', '\n']);
         let Some(said) = self
             .pid
             .and_then(|pid| Said::parse(content, pid, self.new_host_key != Notice::Unasked))
         else {
+            self.evidence.unrecognized = true;
             // Option parsing precedes login and has no PID mark. Never use
             // this text for a verdict or to infer the installed version.
             if self.phase == Phase::LoggingIn && self.hint.is_none() {
@@ -409,6 +438,34 @@ mod tests {
         reader.read(b"Bad configuration option: permitremoteopen\n");
         assert_eq!(reader.marks, LoginMarks::Seen);
         assert_eq!(reader.hint, None);
+    }
+
+    #[test]
+    fn skipped_lines_and_pending_marks_are_evidence_only() {
+        for chunk in [1, 3, 127, LINE_MAX] {
+            let mut parser = login();
+            let mut text = vec![b'x'; LINE_MAX + 1];
+            text.extend_from_slice(b"\n\xff\nunknown\n");
+            text.extend_from_slice(
+                format!("{}Host key verification failed.", marks(KEY, PID)[0]).as_bytes(),
+            );
+            for part in text.chunks(chunk) {
+                parser.read(part);
+            }
+            assert_eq!(
+                parser.evidence(),
+                LoginEvidence {
+                    overlong: true,
+                    invalid_text: true,
+                    unrecognized: true,
+                    unfinished: true
+                }
+            );
+            assert_eq!(parser.verdict(), None);
+            parser.read(b"\n");
+            assert!(!parser.evidence().unfinished);
+            assert_eq!(parser.verdict(), Some(Verdict::HostKey));
+        }
     }
 
     fn login() -> Login {

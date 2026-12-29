@@ -36,7 +36,7 @@ pub use error::{
     SettingFault, StopFailure, StopOp, Timeout, Violation,
 };
 pub use local::LocalPath;
-pub use login::LoginMarks;
+pub use login::{LoginEvidence, LoginMarks};
 pub use model::{
     AttrPatch, Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times,
 };

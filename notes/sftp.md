@@ -37,12 +37,6 @@ place is said in the hygiene accounts.
 
 # Logins and the process
 
-## SFT-063 - Reading a login depends on the English of ssh
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The session diagnostics depend on English source marks.** PLACES is already shared by emission and parsing. The parser still depends on literal sentences, punctuation, source filenames, PID and truncation. Unix requires the exact filename, Windows accepts any nonempty whitespace-free file token. A percent in the executable disables marks, a long prefix can lose the PID, and a line without newline is shown but never judged. `LoginMarks::Unseen` merges many of these outcomes. Keep generic Connect for uncertain evidence. Record non-sensitive reasons where known, test captured cross-platform lines with arbitrary chunking, and distinguish live peer tests from fixtures. No static check can guarantee upstream wording or attribute every shared-stderr line.
-
 ## SFT-064 - The end of the process and the end of its messages are different things
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

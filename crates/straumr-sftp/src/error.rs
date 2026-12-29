@@ -531,6 +531,8 @@ pub struct Failure {
     pub(crate) session: u64,
     /// Evidence for recognizing SSH login messages. Absent for custom transports.
     pub login_marks: Option<crate::LoginMarks>,
+    /// Lines that could not establish a verdict. Absent without SSH parsing.
+    pub login_evidence: Option<crate::LoginEvidence>,
     /// An option refusal seen before any observed login success. Shared stderr
     /// can contain remote text. This hint never determines the error category.
     pub rejected_option: Option<crate::RejectedOption>,
