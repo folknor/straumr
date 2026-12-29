@@ -20,40 +20,101 @@ async fn test_async_cancelled_send_is_sent_once() {
 
 #[tokio::test]
 async fn test_async_cancelled_feed_queues_nothing() {
-    let (stream, mut peer) = duplex(16);
-    let mut ws = server(stream);
-    ws.feed(vec![1u8; 70_000]).await.unwrap();
-    assert_eq!(ws.connection().buffered_output(), 70_010);
+    let stream = Eager::default();
+    stream.set(|s| {
+        s.write_at_most = 16;
+        s.writes_left = Some(1);
+    });
+    let payload = vec![1; 70_000];
+    let frame = server_frame(0x2, true, &payload);
+    // One message is queued however large it is. Nothing fits behind it.
+    let limits = Limits::new().with_send_ahead(0);
+    let conn = Connection::server().with_limits(limits);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+    ws.feed(payload).await.unwrap();
+    assert_eq!(ws.connection().buffered_output(), frame.len());
     for never in ["this", "nor this"] {
         assert!(once(pin!(ws.feed(never))).await.is_pending());
+        // Part of the frame is out.
+        assert_eq!(stream.output(), frame[..16]);
+        assert_eq!(ws.connection().buffered_output(), frame.len() - 16);
     }
-    let mut all = vec![0; 70_010];
-    let (flushed, _) = join_woken!(ws.flush(), peer.read_exact(&mut all));
-    flushed.unwrap();
+    stream.set(|s| {
+        s.write_at_most = usize::MAX;
+        s.writes_left = None;
+    });
+    ws.flush().await.unwrap();
+    assert_eq!(stream.output(), frame);
     assert_eq!(ws.connection().buffered_output(), 0);
     assert_eq!(ws.connection().stats().messages_out, 1);
 }
 
+/// The allowance is for whole frames and holds to the byte, far below `max_output`.
 #[tokio::test]
-async fn test_async_queue_is_bounded_and_oversized_refused() {
-    let (stream, _peer) = duplex(1);
-    let conn = Connection::server().with_limits(Limits::new().with_max_output(200_000));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
-    let mut fed = 0;
-    while once(pin!(ws.feed(vec![0u8; 1000]))).await.is_ready() {
-        fed += 1;
+async fn test_async_queue_is_bounded() {
+    let payload = |i| vec![u8::try_from(i).unwrap(); 1000];
+    let frame = |i| server_frame(0x2, true, &payload(i));
+    let len = frame(0).len();
+    for (allowance, room) in [(4 * len - 1, 3), (4 * len, 4), (4 * len + 1, 4)] {
+        let stream = Eager::default();
+        stream.set(|s| s.stuck_write = true);
+        let limits = Limits::new()
+            .with_max_output(200_000)
+            .with_send_ahead(allowance);
+        let conn = Connection::server().with_limits(limits);
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+        for i in 0..room {
+            let fed = once(pin!(ws.feed(payload(i)))).await;
+            assert!(matches!(fed, Poll::Ready(Ok(()))), "{allowance} {i}");
+            assert_eq!(ws.connection().buffered_output(), (i + 1) * len);
+        }
+        assert!(once(pin!(ws.feed(payload(room)))).await.is_pending());
+        assert_eq!(ws.connection().buffered_output(), room * len);
+        assert_eq!(ws.connection().stats().messages_out, room as u64);
+        assert!(stream.output().is_empty());
+
+        let mut fed = room;
+        if room == 3 {
+            // One byte is missing, and one goes out.
+            {
+                let mut waiting = pin!(ws.feed(payload(3)));
+                assert!(once(waiting.as_mut()).await.is_pending());
+                stream.set(|s| {
+                    s.stuck_write = false;
+                    s.writes_left = Some(1);
+                });
+                assert!(matches!(once(waiting).await, Poll::Ready(Ok(()))));
+            }
+            fed = 4;
+            assert_eq!(stream.output().len(), 1);
+            assert_eq!(ws.connection().buffered_output(), 4 * len - 1);
+        }
+        stream.set(|s| {
+            s.stuck_write = false;
+            s.writes_left = None;
+            s.write_at_most = usize::MAX;
+        });
+        ws.flush().await.unwrap();
+        let all: Vec<u8> = (0..fed).flat_map(frame).collect();
+        assert_eq!(stream.output(), all, "{allowance}");
+        assert_eq!(ws.connection().stats().messages_out, fed as u64);
     }
-    assert!((60..=66).contains(&fed), "{fed}");
-    assert!(ws.connection().buffered_output() <= 64 * 1024);
-    let (stream, _peer) = duplex(1);
-    let conn = Connection::server().with_limits(Limits::new().with_max_output(200_000));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+}
+
+#[tokio::test]
+async fn test_async_oversized_is_refused_not_failed() {
+    let stream = Eager::default();
+    let conn = Connection::server().with_limits(Limits::new().with_max_output(1000));
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
     assert!(matches!(
-        ws.feed(vec![0u8; 200_000]).await,
+        ws.feed(vec![0; 1000]).await,
         Err(Error::Protocol(WsError::OutputFull))
     ));
-    // Refused, not failed.
+    assert_eq!(ws.connection().buffered_output(), 0);
+    assert_eq!(ws.connection().stats().messages_out, 0);
     ws.feed("small").await.unwrap();
+    ws.flush().await.unwrap();
+    assert_eq!(stream.output(), server_frame(0x1, true, b"small"));
 }
 
 /// A Pong queued between the sink's two steps does not take its room.

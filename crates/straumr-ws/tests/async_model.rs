@@ -15,7 +15,7 @@ use std::{
     io,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
@@ -282,49 +282,73 @@ fn run(seed: u64) {
     }
 }
 
-/// Keep each case short while covering every seed exactly once, including
-/// when STRAUMR_WS_MODEL_SEEDS overrides the default.
-fn run_batch(first: u64) {
-    let seeds = test_env::model_seeds();
+/// One test for each batch of seeds, so that each stays short. What a batch
+/// runs follows from this list alone.
+macro_rules! batches {
+    ($($name:ident)*) => {
+        #[allow(non_camel_case_types)] // Each is named after its test.
+        #[derive(Clone, Copy)]
+        enum Batch {
+            $($name),*
+        }
+
+        const BATCHES: &[Batch] = &[$(Batch::$name),*];
+
+        $(
+            #[test]
+            fn $name() {
+                run_batch(Batch::$name);
+            }
+        )*
+    };
+}
+
+batches! {
+    test_async_model_every_wake_arrives_0
+    test_async_model_every_wake_arrives_1
+    test_async_model_every_wake_arrives_2
+    test_async_model_every_wake_arrives_3
+    test_async_model_every_wake_arrives_4
+    test_async_model_every_wake_arrives_5
+}
+
+// With fewer seeds a batch would pass without a case.
+const _: () = assert!(test_env::MODEL_SEEDS.least == BATCHES.len() as u64);
+
+impl Batch {
+    /// Its share of the seeds below `seeds`.
+    fn share(self, seeds: u64) -> impl Iterator<Item = u64> {
+        (self as u64..seeds).step_by(BATCHES.len())
+    }
+}
+
+#[test]
+fn test_async_model_batches_share_every_seed() {
+    let least = test_env::MODEL_SEEDS.least;
+    for seeds in least..=3 * least {
+        let mut runs = vec![0; usize::try_from(seeds).unwrap()];
+        for batch in BATCHES {
+            assert!(batch.share(seeds).next().is_some(), "{seeds}");
+            for seed in batch.share(seeds) {
+                runs[usize::try_from(seed).unwrap()] += 1;
+            }
+        }
+        assert!(runs.iter().all(|times| *times == 1), "{seeds}: {runs:?}");
+    }
+}
+
+fn run_batch(batch: Batch) {
+    static SEEDS: OnceLock<u64> = OnceLock::new();
+    let seeds = *SEEDS.get_or_init(|| test_env::MODEL_SEEDS.read());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
         .build()
         .unwrap();
     let _guard = runtime.enter();
-    for seed in (first..seeds).step_by(6) {
+    for seed in batch.share(seeds) {
         run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66);
     }
-}
-
-#[test]
-fn test_async_model_every_wake_arrives_0() {
-    run_batch(0);
-}
-
-#[test]
-fn test_async_model_every_wake_arrives_1() {
-    run_batch(1);
-}
-
-#[test]
-fn test_async_model_every_wake_arrives_2() {
-    run_batch(2);
-}
-
-#[test]
-fn test_async_model_every_wake_arrives_3() {
-    run_batch(3);
-}
-
-#[test]
-fn test_async_model_every_wake_arrives_4() {
-    run_batch(4);
-}
-
-#[test]
-fn test_async_model_every_wake_arrives_5() {
-    run_batch(5);
 }
 
 #[path = "support/test_env.rs"]
