@@ -725,7 +725,10 @@ fn the_password_is_given_for_the_question_ssh_asks() {
         address.clone(),
         address.port(2222),
     ] {
-        let error = connect(&config.clone().askpass(&recorder)).unwrap_err();
+        let error = connect(&config.clone().auth(Auth::Password(
+            straumr_sftp::AnswerSource::Helper(recorder.clone()),
+        )))
+        .unwrap_err();
         assert!(matches!(error, Error::Authentication(_)), "{error}");
         let question = fs::read_to_string(&asked).unwrap();
         fs::remove_file(&asked).unwrap();

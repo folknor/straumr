@@ -482,7 +482,7 @@ These stay as they are:
   root can read that environment for as long as the `ssh` process lives. The
   built-in askpass is refused on Windows, when an `SshConfigFile` is used, or
   when `SendEnv` or `Include` options are set. Supply your own
-  `SshConfig::askpass` program (or use key/agent authentication) if exposing
+  `AnswerSource::Helper` program (or use key/agent authentication) if exposing
   the secret in `ssh`'s environment is unacceptable. Also treat `Error::HostKey`
   and `Error::Authentication` (classified from `ssh` stderr) as diagnostic
   labels, not security decisions. A rejected option on shared stderr can

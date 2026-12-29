@@ -95,7 +95,10 @@ event proves nothing. To insist on such a key exchange, name the algorithms with
 **Credential handling:** the built-in askpass passes a password or passphrase
 through `ssh`'s environment, where the same user and root can read it while the
 connection lasts. It is not available on Windows or together with an SSH
-configuration file; supply your own program with `SshConfig::askpass` there.
+configuration file. Use `AnswerSource::Helper(path)` there. The built-in
+helper runs `printenv`, which looks up any variable named by a prompt.
+Only expected prompts receive the configured secret, but other inherited
+values can be returned too.
 
 ## Remote files and transfers
 
@@ -156,8 +159,10 @@ ID. When `Failure::rejected_option` is present, `required_version()` gives the
 OpenSSH requirement for that option. Anyone sharing stderr can supply that
 message, so it cannot establish the installed version. The session
 clock reports `Error::TimedOut`. Use these
-categories for messages, not for security decisions. Invalid settings fail before spawning with `Error::InvalidConfig` without echoing
-setting values. The first session-ending error is returned once; subsequent
+categories for messages only. Validation checks the crate's syntax and path
+requirements and reports `Error::InvalidConfig` without echoing setting values.
+The installed SSH program interprets raw options, configuration files and
+version-dependent user names at launch. It can reject a validated command. The first session-ending error is returned once; subsequent
 calls return `Error::Disconnected`.
 
 Each error's `Display` describes its own layer; `WithCauses` prints it with every

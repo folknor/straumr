@@ -123,8 +123,10 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
             .program(&own)
             .user("u")
             .option(name, value);
-        let password = config.clone().auth(Auth::Password("x".into()));
-        password.askpass(&own).validate().unwrap();
+        let password = config
+            .clone()
+            .auth(Auth::Password(AnswerSource::Helper(own.clone())));
+        password.validate().unwrap();
         let key = Auth::Key {
             path: own,
             passphrase: cfg!(unix).then(|| "x".into()),
@@ -185,9 +187,9 @@ fn preparation_uses_only_the_supplied_environment() {
             },
             false,
         ),
-        (Auth::Password("private".into()), false),
+        (Auth::Password(AnswerSource::Helper(exe.clone())), false),
     ] {
-        let config = config.clone().user("alice").auth(auth).askpass(&exe);
+        let config = config.clone().user("alice").auth(auth);
         for prepared in [
             config.command(timeout).unwrap(),
             config.validate().unwrap().command(timeout),
@@ -378,7 +380,11 @@ fn refused_settings_are_named_and_never_quoted() {
             (Setting::ConfigFile, Fault::Unreadable),
         ),
         (
-            refused(secret("pa55word").askpass("")),
+            refused(
+                config()
+                    .user("u")
+                    .auth(Auth::Password(AnswerSource::Helper("".into()))),
+            ),
             (Setting::Askpass, Fault::Unresolved),
         ),
         (
@@ -623,21 +629,22 @@ fn custom_askpass_checks_the_helper_without_predicting_the_prompt() {
     let key = dir.join(format!("{padding}é"));
     std::fs::write(&key, b"fixture").unwrap();
     let own = std::env::current_exe().unwrap();
-    let config = SshConfig::new("h")
-        .program(&own)
-        .base_directory(dir)
-        .auth(Auth::Key {
-            path: key,
-            passphrase: Some("unused".into()),
-        });
-    let validated = config.clone().askpass(&own).validate().unwrap();
-    assert_eq!(validated.0.askpass, own);
-    assert!(validated.0.answers.is_none());
+    let config = |program: PathBuf| {
+        SshConfig::new("h")
+            .program(&own)
+            .base_directory(dir)
+            .auth(Auth::Key {
+                path: key.clone(),
+                passphrase: Some(AnswerSource::Helper(program)),
+            })
+    };
+    let validated = config(own.clone()).validate().unwrap();
+    assert!(matches!(validated.0.askpass, PromptPlan::External(path) if path == own));
     for (path, fault) in [
         ("missing", SettingFault::Unreadable),
         (".", SettingFault::NotAFile),
     ] {
-        let error = config.clone().askpass(path).validate().unwrap_err();
+        let error = config(path.into()).validate().unwrap_err();
         assert!(matches!(error, Error::InvalidConfig(e)
             if e.setting() == Setting::Askpass && e.fault() == fault));
     }

@@ -203,12 +203,6 @@ The Tokio connection path does synchronous path metadata, file opening, environm
 
 **Known-hosts preparation changes with the recording policy.** Strict opens and checks an explicit file. AcceptNew only resolves and quotes it, even for an existing directory or a missing parent. Such a setting can pass validation without a usable recording destination. With no explicit file the caller delegates writes to SSH's user configuration, normally the account's ~/.ssh/known_hosts. `UpdateHostKeys=no` does not remove the first-use recording requested by AcceptNew. Have a separate recording destination type with an explicit choice of caller-owned path or SSH-managed store, check existing files and parent type at preparation, and distinguish observed recording from permission to record. Test directories, absent files and failed persistence using scratch-owned paths. No precheck guarantees a later write. I found no production scratch writes into the checkout, build output or caches.
 
-## SFT-051 - The README promises more of validation than it can do
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Validation has an unavoidable external boundary and an avoidable documentation conflict.** The README says invalid settings fail before spawn. `SshConfig::option` admits unknown names and arbitrary single-line values, `user` documents an installed-version-dependent backslash refusal, and custom askpass skips `Secret::checked` because that secret is unused. The validator explains why it cannot innocently run ssh -G on arbitrary configuration. Separate typed supported options from explicit unchecked OpenSSH arguments, represent helper authentication without requiring a placeholder secret, and describe exactly what validation guarantees. Test a mistyped raw option and both authentication sources. Only an explicit opt-in check against the selected peer can establish that peer's parser behavior.
-
 ## SFT-052 - Names of ssh's options are spelled in several places
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -244,14 +238,6 @@ Give the known options one typed identity with spelling, multiplicity, and optio
 `SshLaunch` always carries Some login when produced. Both drivers dismantle it, then pass a command, optional file, optional login and default-program bool to `from_process`. Custom commands manufacture None and false. Use `Launch::Ssh { program_origin, command, marking_plan }` and `Launch::Custom { command, stderr }`, with capture or redirect explicit. Bind the plan to the child's actual ID at spawn. Both production drivers have a PID and call `started(Some(...))`. A public NoPid state currently doubles as the internal interval before startup. Separate the unbound plan from a running reader. If a backend can genuinely lack a PID, model that at binding.
 
 Keep startup's time origin and launch selection together in a common connection plan. Both `begin` functions choose an override or backend default and compute the connect deadline. Both sets of public constructors choose validation, managed login, raw capture or redirection and pass the options separately. Let the backend supply its default clock and registration strategy. Preserve the synchronous admission of `close_file` before its Tokio future is polled. A macro that makes every method uniformly async would change cancellation behavior.
-
-## SFT-058 - Authentication needs a dummy secret, and is worked out several times
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`Auth::Password(Secret)` requires a separate user, even when an external helper supplies the answer. `Auth::Key` with an external helper needs a present passphrase to switch prompting on. The helper ignores the secret. The test `custom_askpass_checks_the_helper_without_predicting_the_prompt` literally supplies an unused value. An external helper alone with no secret selects the null device and BatchMode. Model password with its user and an answer source, and key with an optional answer source. Give the source built-in and external executable cases. External should require no dummy credential. Derive BatchMode, helper path, and any environment entries from this choice.
-
-Replace `askpass_program`'s parallel secret, asker, mutable prompts and isolation arguments with a checked authentication plan. Today `template` selects a method, `askpass_program` matches Auth again to recover the secret setting and prompt origin, and `template` checks the helper option again to decide whether to store answers. A built-in answer should carry a checked one-line secret and one password prompt or the key prompt forms. The current `Option<(Vec<String>, Secret)>` permits an empty prompt set. Put the byte limit and UTF-8 boundary check for the shortened key prompt in one constructor. For short paths the two current prompts are identical and set the same variable twice.
 
 ## SFT-059 - Checked and unchecked settings have the same types
 

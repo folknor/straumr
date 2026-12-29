@@ -64,6 +64,31 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// How to answer a password or key passphrase prompt.
+#[derive(Clone)]
+pub enum AnswerSource {
+    /// The built-in helper reads a prompt-named variable from the child
+    /// environment. Other variable names are also visible to printenv.
+    /// Requires isolated configuration on Unix. Copies in the child environment
+    /// can be read by the same user and root while the connection lasts.
+    BuiltIn(Secret),
+    /// Run this executable with the prompt as its argument. SSH reads one line
+    /// from its output. The helper is responsible for obtaining the secret.
+    Helper(PathBuf),
+}
+
+impl From<&str> for AnswerSource {
+    fn from(value: &str) -> Self {
+        Self::BuiltIn(value.into())
+    }
+}
+
+impl From<String> for AnswerSource {
+    fn from(value: String) -> Self {
+        Self::BuiltIn(value.into())
+    }
+}
+
 /// How to log in.
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -73,13 +98,13 @@ pub enum Auth {
     #[default]
     Default,
     /// The `password` method, and only that. Needs a user name.
-    Password(Secret),
+    Password(AnswerSource),
     /// One private key file, and only that. The agent is not asked.
     Key {
         /// The private key file.
         path: PathBuf,
         /// The passphrase, if the key is encrypted.
-        passphrase: Option<Secret>,
+        passphrase: Option<AnswerSource>,
     },
 }
 
@@ -209,7 +234,6 @@ pub struct SshConfig {
     environment: Option<Variables>,
     base: Option<PathBuf>,
     program: Option<PathBuf>,
-    askpass: Option<PathBuf>,
     options: Vec<(String, String)>,
 }
 
@@ -261,8 +285,7 @@ struct CommandTemplate {
     default_program: bool,
     args: Vec<OsString>,
     environment: Variables,
-    askpass: PathBuf,
-    answers: Option<(Vec<String>, Secret)>,
+    askpass: PromptPlan,
     reads_config: bool,
     host_key_policy: HostKeyPolicy,
 }
@@ -307,13 +330,8 @@ impl SshCommand {
         command
             .env_clear()
             .envs(self.template.environment)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env("SSH_ASKPASS", self.template.askpass);
-        if let Some((prompts, secret)) = self.template.answers {
-            for prompt in prompts {
-                command.env(prompt, secret.0.as_str());
-            }
-        }
+            .env("SSH_ASKPASS_REQUIRE", "force");
+        self.template.askpass.render(&mut command);
         crate::process::pipe_stdio(&mut command);
         command
     }
@@ -367,7 +385,6 @@ impl SshConfig {
             environment: None,
             base: None,
             program: None,
-            askpass: None,
             options: Vec::new(),
         }
     }
@@ -438,7 +455,7 @@ impl SshConfig {
     /// resolved executable can still fail with [`Error::Spawn`].
     ///
     /// With a shell script here, a password or passphrase needs
-    /// [`SshConfig::askpass`]: shells do not pass on the variable that carries
+    /// [`AnswerSource::Helper`]: shells do not pass on the variable that carries
     /// it. Let it end in `exec ssh "$@"`: an `ssh` that is a child of the script is not
     /// recognised by what it says, and then a login that fails is
     /// [`Error::Connect`]. So it is if the path has a `%`, or is so long that `ssh` cuts
@@ -446,29 +463,6 @@ impl SshConfig {
     /// mark, which has 127 bytes in all.
     pub fn program(mut self, path: impl Into<PathBuf>) -> Self {
         self.program = Some(path.into());
-        self
-    }
-
-    /// A program that answers the password or passphrase prompt, instead of
-    /// the built-in way.
-    ///
-    /// `ssh` runs it with the prompt as its only argument and reads one line
-    /// from its standard output. How it gets the secret is up to the caller:
-    /// with this set, the secret in [`Auth`] is not passed on. When a secret
-    /// is configured, preparation checks that the helper is a regular file
-    /// and, on Unix, checks execute permission.
-    ///
-    /// The built-in way is `printenv`: `ssh` gets the secret in an environment
-    /// variable named exactly like the expected prompt, so no other question
-    /// is answered. The prompt for a password names the host as `ssh` sees it. Where
-    /// options such as `CanonicalizeHostname`, or an address in an unusual notation,
-    /// leave that open, validation asks for a program here
-    /// ([`RequiredBy::UnforeseenPrompt`]). It writes nothing to disk, but the secret stays in the
-    /// environment of `ssh` while the connection lasts, where the same user
-    /// and root can read it. It is not available on Windows or together with a
-    /// configuration file.
-    pub fn askpass(mut self, path: impl Into<PathBuf>) -> Self {
-        self.askpass = Some(path.into());
         self
     }
 
@@ -625,33 +619,15 @@ impl SshConfig {
             set("KnownHostsCommand", "none");
         }
 
-        let mut prompts = Vec::new();
-        let mut asker = None;
-        let secret = match &self.auth {
-            Auth::Default => None,
-            Auth::Password(secret) => {
-                set("PreferredAuthentications", "password");
-                set("NumberOfPasswordPrompts", "1");
-                let Some(user) = &self.user else {
-                    return Err(required(Setting::User, RequiredBy::Password));
-                };
-                asker = Some(user);
-                Some(secret)
-            }
-            Auth::Key { path, passphrase } => {
-                let path = paths.readable(path, Setting::PrivateKey)?;
-                set("PreferredAuthentications", "publickey");
-                set("IdentitiesOnly", "yes");
-                set("IdentityAgent", "none");
-                set("NumberOfPasswordPrompts", "1");
-                set("IdentityFile", &quote(&path, Setting::PrivateKey)?);
-                if passphrase.is_some() && self.askpass.is_none() {
-                    prompts = passphrase_prompts(&path)?;
-                }
-                passphrase.as_ref()
-            }
-        };
-        set("BatchMode", if secret.is_some() { "no" } else { "yes" });
+        let askpass = self.authentication(&mut paths, isolated, &mut set)?;
+        set(
+            "BatchMode",
+            if matches!(askpass, PromptPlan::Off) {
+                "yes"
+            } else {
+                "no"
+            },
+        );
         for (index, (name, value)) in self.options.iter().enumerate() {
             if name.is_empty() {
                 return Err(Error::config(
@@ -684,10 +660,6 @@ impl SshConfig {
         }
 
         args.extend(["-s", "--", &self.host, "sftp"].map(OsString::from));
-        let askpass = self.askpass_program(&mut paths, secret, asker, &mut prompts, isolated)?;
-        let answers = secret
-            .filter(|_| self.askpass.is_none())
-            .map(|s| (prompts, s.clone()));
         let parent = self.variables()?;
         let program = paths.resolve_program(self.program.as_deref(), variable(&parent, "PATH"))?;
         let environment = if isolated {
@@ -701,7 +673,6 @@ impl SshConfig {
             args,
             environment,
             askpass,
-            answers,
             reads_config: !isolated,
             host_key_policy: self.host_key_policy,
         })
@@ -748,152 +719,11 @@ impl SshConfig {
             .filter_map(|name| variable(vars, name).map(|value| (name.into(), value.to_owned())))
             .collect()
     }
-
-    /// With `force`, `ssh` takes every answer from the askpass program and
-    /// never opens the terminal. Other `ssh` processes it starts, such as for
-    /// a jump host, inherit that.
-    ///
-    /// The question for the password of `asker` is added to `prompts` only if the built-in
-    /// askpass has to know it.
-    fn askpass_program(
-        &self,
-        paths: &mut Paths<'_>,
-        secret: Option<&Secret>,
-        asker: Option<&String>,
-        prompts: &mut Vec<String>,
-        isolated: bool,
-    ) -> Result<PathBuf> {
-        let Some(secret) = secret else {
-            return Ok(null_device().into());
-        };
-        if let Some(program) = &self.askpass {
-            let path = paths.absolute(program, Setting::Askpass)?;
-            executable(&path, Setting::Askpass)?;
-            return Ok(path);
-        }
-        // The secret, and what its prompt is made of besides the checked host.
-        let (kind, asked) = match self.auth {
-            Auth::Key { .. } => (Setting::Passphrase, Setting::PrivateKey),
-            Auth::Default | Auth::Password(_) => (Setting::Password, Setting::User),
-        };
-        secret.checked(kind)?;
-        let needed = |by| required(Setting::Askpass, by);
-        if !isolated {
-            return Err(needed(RequiredBy::ConfigFile));
-        }
-        let printenv = printenv_program().ok_or_else(|| needed(RequiredBy::NoBuiltInAskpass))?;
-        if let Some(user) = asker {
-            let host = asked_host(&self.host, &self.options).map_err(needed)?;
-            prompts.push(format!("{user}@{host}'s password: "));
-        }
-        if prompts.iter().any(|prompt| prompt.contains('=')) {
-            return Err(needed(RequiredBy::EqualsSign(asked)));
-        }
-        let leaks = |(name, _): &(String, String)| {
-            ["SendEnv", "Include"]
-                .iter()
-                .any(|bad| name.eq_ignore_ascii_case(bad))
-        };
-        if let Some(index) = self.options.iter().position(leaks) {
-            return Err(needed(RequiredBy::LeakingOption(index)));
-        }
-        Ok(printenv.into())
-    }
 }
-
-/// The host in the question for a password: OpenSSH sshconnect2.c userauth_passwd has the
-/// alias or else the host, which main in ssh.c has replaced, lowercased and made canonical.
-///
-/// This covers what is ordinary. What is known to depend on more, such as expansion, is
-/// refused, since the login could fail with a password that is right. It does not foresee an IPv6
-/// address that `ssh` leaves as it was written, since `AddressFamily` excludes it.
-fn asked_host(host: &str, options: &[(String, String)]) -> std::result::Result<String, RequiredBy> {
-    // `ssh` keeps the first of several.
-    let option = |wanted: &str| {
-        options
-            .iter()
-            .enumerate()
-            .find(|(_, (name, _))| name.eq_ignore_ascii_case(wanted))
-            .map(|(index, (_, value))| (Setting::OptionValue(index), value.as_str()))
-    };
-    // The option parser takes such a value as it stands.
-    let literal = |value: &str, others: &[u8]| {
-        !value.is_empty()
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || others.contains(&b))
-    };
-    let unforeseen = |setting| Err(RequiredBy::UnforeseenPrompt(setting));
-    if let Some((setting, alias)) = option("HostKeyAlias") {
-        if !literal(alias, b"._-[]:%") {
-            return unforeseen(setting);
-        }
-        return Ok(alias.to_ascii_lowercase());
-    }
-    if let Some((setting, value)) = option("CanonicalizeHostname")
-        && !["no", "false"]
-            .iter()
-            .any(|no| value.eq_ignore_ascii_case(no))
-    {
-        return unforeseen(setting);
-    }
-    let (setting, host) = match option("HostName") {
-        // A `%` is expanded there.
-        Some((setting, value)) if !literal(value, b"._-:") => return unforeseen(setting),
-        Some(replaced) => replaced,
-        None => (Setting::Host, host),
-    };
-    if !host.contains(':') {
-        // `ssh` also takes the short, octal and hexadecimal forms for addresses.
-        let number = |part: &str| {
-            let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
-            match hex {
-                Some(digits) => !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()),
-                None => !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
-            }
-        };
-        if host.parse::<Ipv4Addr>().is_err()
-            && host.split('.').count() <= 4
-            && host.split('.').all(number)
-        {
-            return unforeseen(setting);
-        }
-        return Ok(host.to_ascii_lowercase());
-    }
-    let (address, scope) = match host.split_once('%') {
-        Some((address, scope)) => (address, Some(scope)),
-        None => (host, None),
-    };
-    let Ok(address) = address.parse::<Ipv6Addr>() else {
-        return unforeseen(setting);
-    };
-    // Systems print an address with an IPv4 one at its end differently, and give the name
-    // of an interface for its number.
-    let segments = address.segments();
-    let compatible = segments[..6] == [0; 6] && segments[6] != 0;
-    let numbered = scope.is_some_and(|scope| scope.bytes().all(|b| b.is_ascii_digit()));
-    if compatible || numbered {
-        return unforeseen(setting);
-    }
-    Ok(match scope {
-        Some(scope) => format!("{address}%{}", scope.to_ascii_lowercase()),
-        None => address.to_string(),
-    })
-}
-
-/// Mirrors OpenSSH sshconnect2.c load_identity_file, including the older byte cut.
-fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
-    let path = text(path, Setting::PrivateKey)?;
-    let legacy = path
-        .get(..path.len().min(crate::limits::PROMPT_BYTES))
-        .ok_or_else(|| Error::config(Setting::PrivateKey, SettingFault::CutByPrompt))?;
-    let prompt = |name: &str| format!("Enter passphrase for key '{name}': ");
-    let mut prompts = vec![prompt(legacy)];
-    if legacy != path {
-        prompts.push(prompt(path));
-    }
-    Ok(prompts)
-}
+mod authentication;
+use authentication::PromptPlan;
+#[cfg(test)]
+use authentication::{asked_host, passphrase_prompts};
 
 fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
     // Windows skips empty PATH entries. Unix searches the current directory.

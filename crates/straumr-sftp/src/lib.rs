@@ -38,8 +38,8 @@ pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatV
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
-    Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, RejectedOption, Secret, SshCommand, SshConfig,
-    SshConfigFile, ValidatedSshConfig,
+    AnswerSource, Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, RejectedOption, Secret, SshCommand,
+    SshConfig, SshConfigFile, ValidatedSshConfig,
 };
 pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which [`SessionOptions::entropy`] takes.
