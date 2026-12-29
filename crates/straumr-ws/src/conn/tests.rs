@@ -857,3 +857,20 @@ fn receive_owned_text_across_move_threshold() {
         }
     }
 }
+
+#[test]
+fn test_repeated_bulk_append_grows_geometrically() {
+    let mut conn = Connection::server();
+    let read = vec![0; conn.limits().input_buffer() + 1];
+    conn.feed_all(&read);
+    let mut last = conn.memory_in_use();
+    let mut changes = 0;
+    for _ in 0..1024 {
+        conn.feed_all(&[0]);
+        let now = conn.memory_in_use();
+        changes += usize::from(now != last);
+        last = now;
+    }
+    assert!(changes <= 1, "{changes} capacity changes");
+    assert_eq!(conn.reader.buffered(), read.len() + 1024);
+}
