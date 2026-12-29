@@ -26,10 +26,10 @@ impl RsaPublicKey {
     ) -> Result<Self, super::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
-        let n = seq.read_unsigned_integer()?.body();
+        let n = seq.read_unsigned_integer()?;
         let bits = n.bit_len();
         let n = n.body();
-        let e = seq.read_unsigned_integer()?.body();
+        let e = seq.read_unsigned_integer()?;
         let exponent_bits = e.bit_len();
         let e = e.body();
         seq.finish()?;
@@ -113,10 +113,10 @@ impl RsaPrivateKey {
             [1] => true,
             _ => return Err(crate::der::Error::Malformed.into()),
         };
-        let n_der = seq.read_unsigned_integer()?.body();
+        let n_der = seq.read_unsigned_integer()?;
         let modulus_bits = n_der.bit_len();
         let n_der = n_der.body();
-        let e_der = seq.read_unsigned_integer()?.body();
+        let e_der = seq.read_unsigned_integer()?;
         let exponent_bits = e_der.bit_len();
         let e_der = e_der.body();
         super::key::check_public_sizes(modulus_bits, exponent_bits, policy)?;
