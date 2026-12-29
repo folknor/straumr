@@ -357,7 +357,7 @@ pub(super) type Found = Result<Candidate, WpadFailure>;
 pub(super) fn discover(
     end: &straumr_time::Cutoff,
     helpers: &HelperEnvironment,
-    host: Option<&(dyn Fn(&straumr_time::Cutoff) -> io::Result<Option<String>> + Send + Sync)>,
+    host: Option<&super::script::HostName>,
 ) -> impl Iterator<Item = Found> {
     let domain = move || {
         match host {

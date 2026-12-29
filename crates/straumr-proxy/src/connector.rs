@@ -203,7 +203,7 @@ impl<T> FirstTrust<T> {
                 let (made, told) = straumr_diagnostics::gather(&load);
                 events = told;
                 result = made.map(|value| {
-                    let _ = self.value.set(value);
+                    drop(self.value.set(value));
                 });
             });
             // A logger may need this connector itself.

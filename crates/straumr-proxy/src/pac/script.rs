@@ -103,7 +103,7 @@ impl Default for Runtime {
 pub use names::system::Unresolved as PacNameFailure;
 
 type Probe = dyn Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync;
-type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync;
+pub(super) type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync;
 
 /// External inputs of portable scripts. Defaults consult the host. Fetch
 /// lookups are separate from the DNS answers visible to JavaScript.

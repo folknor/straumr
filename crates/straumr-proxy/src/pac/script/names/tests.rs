@@ -231,7 +231,7 @@ fn a_reply_that_is_too_late_is_drained() {
             &to,
             Ok(()),
             gather(|| straumr_diagnostics::report!(event)).1,
-        )
+        );
     });
     assert_eq!(events, [event]);
 }

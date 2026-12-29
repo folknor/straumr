@@ -763,7 +763,7 @@ impl Inner {
                 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
                 Ok(Pac::Absent(load)) => match load.missed {
                     Some((stage, index)) => {
-                        load.tell(origin, stage, Some(index), Why::Unreachable, action)
+                        load.tell(origin, stage, Some(index), Why::Unreachable, action);
                     }
                     None => load.tell(origin, Stage::Automatic, None, Why::Empty, action),
                 },

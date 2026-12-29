@@ -305,8 +305,8 @@ fn settings_discovery_budgets() {
         format!("Each DNS input is limited to {} bytes", pac::DNS_NAME_BYTES),
         format!("to {} addresses.", pac::DNS_ADDRESSES),
         format!("expand to {} MiB", pac::DECODED_SCRIPT_BYTES >> 20),
-        format!("At most {} routes", PAC_ROUTES),
-        format!("up to {} bytes. Helper", PAC_PLACE_BYTES),
+        format!("At most {PAC_ROUTES} routes"),
+        format!("up to {PAC_PLACE_BYTES} bytes. Helper"),
         format!("own {} MiB limit", helper::OUTPUT >> 20),
         format!("up to {} redirects", pac::fetch::REDIRECTS),
     ] {
