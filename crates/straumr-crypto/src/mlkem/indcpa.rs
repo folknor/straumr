@@ -18,24 +18,19 @@
 use super::Params;
 #[cfg(test)]
 use super::poly::N;
-use super::poly::{self, POLYBYTES, Poly};
+use super::poly::{self, Ntt, POLYBYTES, Poly, Product};
 #[cfg(test)]
 use super::sampling::gen_matrix_entry;
 use super::sampling::{Orientation, fill_noise, gen_matrix, getnoise};
 use crate::Zeroizing;
 
 /// Forward NTT on every component of a module vector.
-fn vec_ntt<const K: usize>(v: &mut [Poly; K]) {
-    for p in v.iter_mut() {
-        p.ntt();
+fn vec_ntt<const K: usize>(input: &[Poly; K]) -> Zeroizing<[Ntt; K]> {
+    let mut transformed = Zeroizing::new([Ntt::zero(); K]);
+    for (dst, p) in transformed.iter_mut().zip(input) {
+        *dst = p.ntt()
     }
-}
-
-/// Inverse NTT on every component of a module vector.
-fn vec_inv_ntt<const K: usize>(v: &mut [Poly; K]) {
-    for p in v.iter_mut() {
-        p.inv_ntt();
-    }
+    transformed
 }
 
 /// Accumulated pointwise product `Σ a[i] ∘ b[i]`, Barrett-reduced.
@@ -44,7 +39,7 @@ fn vec_inv_ntt<const K: usize>(v: &mut [Poly; K]) {
 /// bounds each product by 1665 + 3328·1664/65536 < 1750, including
 /// the second multiplication by a centered twiddle. At most eight
 /// such terms per coefficient (two per component) fit in an i16.
-fn basemul_acc<const K: usize>(a: &[Poly; K], b: &[Poly; K]) -> Poly {
+fn basemul_acc<const K: usize>(a: &[Ntt; K], b: &[Ntt; K]) -> Product {
     let mut r = poly::poly_basemul(&a[0], &b[0]);
     for i in 1..K {
         let t = poly::poly_basemul(&a[i], &b[i]);
@@ -78,14 +73,13 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         crate::ct::declassify_mut(&mut rho);
         let a = gen_matrix::<K>(&rho, Orientation::Normal);
         let [s, e] = &mut *se;
-        vec_ntt(s);
-        vec_ntt(e);
+        let s = vec_ntt(s);
+        let e = vec_ntt(e);
 
         // t̂ = Â ∘ ŝ + ê.
-        let mut t = [Poly::zero(); K];
+        let mut t = [Ntt::zero(); K];
         for i in 0..K {
-            t[i] = basemul_acc(&a[i], s);
-            t[i].to_mont();
+            t[i] = basemul_acc(&a[i], &s).into_ntt();
             t[i].add(&e[i]);
             t[i].reduce();
         }
@@ -107,7 +101,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         assert_eq!(ek.len(), Self::ENCAPS_KEY_BYTES);
         assert_eq!(ct.len(), Self::CIPHERTEXT_BYTES);
 
-        let mut t = [Poly::zero(); K];
+        let mut t = [Ntt::zero(); K];
         for (p, bytes) in t
             .iter_mut()
             .zip(ek[Self::PUBLIC_VECTOR].as_chunks::<POLYBYTES>().0)
@@ -124,22 +118,20 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         fill_noise(coins, noise.as_flattened_mut());
         let [sp, ep] = &mut *noise;
         let epp = Zeroizing::new(getnoise(coins, (2 * K) as u8));
-        vec_ntt(sp);
+        let sp = vec_ntt(sp);
 
         // u = NTT⁻¹(Âᵀ ∘ r̂) + e₁.
         let mut u = Zeroizing::new([Poly::zero(); K]);
         for i in 0..K {
-            u[i] = basemul_acc(&at[i], sp);
+            u[i] = basemul_acc(&at[i], &sp).inv_ntt();
         }
-        vec_inv_ntt(&mut u);
         for i in 0..K {
             u[i].add(&ep[i]);
             u[i].reduce();
         }
 
         // v = NTT⁻¹(t̂ᵀ ∘ r̂) + e₂ + μ.
-        let mut v = Zeroizing::new(basemul_acc(&t, sp));
-        v.inv_ntt();
+        let mut v = Zeroizing::new(basemul_acc(&t, &sp).inv_ntt());
         v.add(&epp);
         v.add(&mu);
         v.reduce();
@@ -168,14 +160,13 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         let mut v = Poly::zero();
         poly::decompress::<DV>(&ct[Self::V], &mut v);
 
-        let mut s = Zeroizing::new([Poly::zero(); K]);
+        let mut s = Zeroizing::new([Ntt::zero(); K]);
         for (p, bytes) in s.iter_mut().zip(dk.as_chunks::<POLYBYTES>().0) {
             *p = poly::from_bytes(bytes);
         }
 
-        vec_ntt(&mut u);
-        let mut w = Zeroizing::new(basemul_acc(&s, &u));
-        w.inv_ntt();
+        let u = vec_ntt(&u);
+        let w = Zeroizing::new(basemul_acc(&s, &u).inv_ntt());
 
         let mut m_poly = Zeroizing::new(Poly::zero());
         m_poly.sub(&v, &w);
@@ -223,23 +214,14 @@ mod tests {
             s.c[k] = ((k % 5) as i16) - 2;
             sp.c[k] = (((k + 2) % 5) as i16) - 2;
         }
-        let (mut na, mut ns, mut nsp) = (a, s, sp);
-        na.ntt();
-        ns.ntt();
-        nsp.ntt();
-
+        let (na, ns, nsp) = (a.ntt(), s.ntt(), sp.ntt());
         let mut t = poly::poly_basemul(&na, &ns);
         t.reduce();
-        t.to_mont();
-        let mut b = poly::poly_basemul(&na, &nsp);
-        b.inv_ntt();
+        let t = t.into_ntt();
+        let mut b = poly::poly_basemul(&na, &nsp).inv_ntt();
         b.reduce();
-        b.ntt();
-
-        let mut v = poly::poly_basemul(&t, &nsp);
-        v.inv_ntt();
-        let mut w = poly::poly_basemul(&ns, &b);
-        w.inv_ntt();
+        let v = poly::poly_basemul(&t, &nsp).inv_ntt();
+        let w = poly::poly_basemul(&ns, &b.ntt()).inv_ntt();
         assert!(cancels(&v, &w), "1x1 cancellation failed");
     }
 
@@ -263,28 +245,17 @@ mod tests {
                 s[i].c[k] = (((i + k) % 5) as i16) - 2;
                 sp[i].c[k] = (((i + k + 2) % 5) as i16) - 2;
             }
-            s[i].ntt();
-            sp[i].ntt();
         }
-
-        let mut t = [Poly::zero(); K];
-        for i in 0..K {
-            t[i] = basemul_acc::<K>(&a[i], &s);
-            t[i].to_mont();
-        }
-        let mut v = basemul_acc::<K>(&t, &sp);
-        v.inv_ntt();
-
-        let mut b = [Poly::zero(); K];
-        for i in 0..K {
-            b[i] = basemul_acc::<K>(&at[i], &sp);
-            b[i].inv_ntt();
-            b[i].reduce();
-            b[i].ntt();
-        }
-        let mut w = basemul_acc::<K>(&s, &b);
-        w.inv_ntt();
-
+        let s = vec_ntt(&s);
+        let sp = vec_ntt(&sp);
+        let t = core::array::from_fn(|i| basemul_acc::<K>(&a[i], &s).into_ntt());
+        let v = basemul_acc::<K>(&t, &sp).inv_ntt();
+        let b = core::array::from_fn(|i| {
+            let mut b = basemul_acc::<K>(&at[i], &sp).inv_ntt();
+            b.reduce();
+            b.ntt()
+        });
+        let w = basemul_acc::<K>(&s, &b).inv_ntt();
         assert!(cancels(&v, &w), "rank {K} cancellation failed");
     }
 
@@ -322,7 +293,7 @@ mod tests {
                     } else {
                         (j as u8, i as u8)
                     };
-                    let mut expect = Poly::zero();
+                    let mut expect = Ntt::zero();
                     gen_matrix_entry(&seed, x, y, &mut expect);
                     assert_eq!(entry.c, expect.c, "entry ({i},{j}) t={transposed}");
                 }

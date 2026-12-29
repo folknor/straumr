@@ -3,7 +3,7 @@
     clippy::cast_possible_truncation,
     reason = "at most 16 matrix entries and nine noise streams"
 )]
-use super::poly::{self, N, Poly};
+use super::poly::{self, N, Ntt, Poly};
 use crate::Zeroizing;
 use crate::hash::batches::{Batch, plan};
 #[cfg(target_arch = "x86_64")]
@@ -37,7 +37,7 @@ fn matrix_input(seed: &[u8; 32], x: u8, y: u8) -> [u8; 34] {
 }
 
 /// Rejection-samples one matrix entry from `SHAKE128(seed ‖ x ‖ y)`.
-pub(super) fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Poly) {
+pub(super) fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Ntt) {
     let mut xof = Shake128::new();
     xof.update(&matrix_input(seed, x, y));
     let mut reader = xof.finalize_xof();
@@ -54,7 +54,7 @@ fn gen_matrix_batched<P: Permute<L>, const K: usize, const L: usize>(
     kernel: P,
     seed: &[u8; 32],
     orientation: Orientation,
-    a: &mut [[Poly; K]; K],
+    a: &mut [[Ntt; K]; K],
     done: usize,
 ) {
     let msgs: [[u8; 34]; L] = core::array::from_fn(|l| {
@@ -87,8 +87,8 @@ fn gen_matrix_batched<P: Permute<L>, const K: usize, const L: usize>(
 pub(super) fn gen_matrix<const K: usize>(
     seed: &[u8; 32],
     orientation: Orientation,
-) -> [[Poly; K]; K] {
-    let mut a = [[Poly::zero(); K]; K];
+) -> [[Ntt; K]; K] {
+    let mut a = [[Ntt::zero(); K]; K];
     for (at, batch) in plan(K * K) {
         match batch {
             #[cfg(target_arch = "x86_64")]

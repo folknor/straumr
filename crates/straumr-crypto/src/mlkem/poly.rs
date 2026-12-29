@@ -70,25 +70,40 @@ fn fqmul(a: i16, b: i16) -> i16 {
 
 /// A polynomial: 256 coefficients in Z_q.
 #[derive(Clone, Copy)]
-pub(super) struct Poly {
+pub(super) struct Polynomial<Form> {
+    form: core::marker::PhantomData<Form>,
     pub(super) c: [i16; N],
 }
 
-impl Poly {
+#[derive(Clone, Copy)]
+pub(super) enum Coefficients {}
+#[derive(Clone, Copy)]
+pub(super) enum Transform {}
+#[derive(Clone, Copy)]
+pub(super) enum ScaledProduct {}
+pub(super) type Poly = Polynomial<Coefficients>;
+pub(super) type Ntt = Polynomial<Transform>;
+/// Pointwise multiplication introduces one factor of R⁻¹.
+pub(super) type Product = Polynomial<ScaledProduct>;
+
+impl<Form> Polynomial<Form> {
     /// The zero polynomial.
     pub(super) fn zero() -> Self {
-        Poly { c: [0; N] }
+        Self {
+            c: [0; N],
+            form: core::marker::PhantomData,
+        }
     }
 
     /// `self += other`.
-    pub(super) fn add(&mut self, other: &Poly) {
+    pub(super) fn add(&mut self, other: &Self) {
         for i in 0..N {
             self.c[i] += other.c[i];
         }
     }
 
     /// `self = a - b`.
-    pub(super) fn sub(&mut self, a: &Poly, b: &Poly) {
+    pub(super) fn sub(&mut self, a: &Self, b: &Self) {
         for i in 0..N {
             self.c[i] = a.c[i] - b.c[i];
         }
@@ -100,20 +115,27 @@ impl Poly {
             *c = barrett_reduce(*c);
         }
     }
+}
 
+impl Product {
     /// Converts each coefficient into the Montgomery domain (`·2¹⁶ mod q`),
     /// in place (mirrors pq-crystals' `poly_tomont`).
-    #[allow(clippy::wrong_self_convention)]
-    pub(super) fn to_mont(&mut self) {
+    pub(super) fn into_ntt(mut self) -> Ntt {
         const F: i16 = 1353; // 2³² mod q
         for c in &mut self.c {
             *c = montgomery_reduce(*c as i32 * F as i32);
         }
+        Ntt {
+            c: self.c,
+            form: core::marker::PhantomData,
+        }
     }
+}
 
+impl Poly {
     /// In-place forward NTT, leaving coefficients Barrett-reduced (matching
     /// pq-crystals' `poly_ntt`, so the result is safe to serialize).
-    pub(super) fn ntt(&mut self) {
+    pub(super) fn ntt(mut self) -> Ntt {
         let r = &mut self.c;
         let mut k = 1;
         let mut len = 128;
@@ -134,10 +156,16 @@ impl Poly {
             len >>= 1;
         }
         self.reduce();
+        Ntt {
+            c: self.c,
+            form: core::marker::PhantomData,
+        }
     }
+}
 
-    /// In-place inverse NTT (output left in the Montgomery domain).
-    pub(super) fn inv_ntt(&mut self) {
+impl Product {
+    /// The inverse transform cancels the pointwise product's R⁻¹.
+    pub(super) fn inv_ntt(mut self) -> Poly {
         // Fixed distances let the compiler vectorize each stage. There is
         // one twiddle per group, in reverse order from ZETAS[127] to [1].
         fn stage<const HALF: usize>(r: &mut [i16; N]) {
@@ -164,6 +192,10 @@ impl Poly {
         for x in r {
             *x = fqmul(*x, F);
         }
+        Poly {
+            c: self.c,
+            form: core::marker::PhantomData,
+        }
     }
 }
 
@@ -175,8 +207,8 @@ fn basemul(r: &mut [i16], a: &[i16], b: &[i16], zeta: i16) {
 }
 
 /// Pointwise product in the NTT domain: `r = a ∘ b`.
-pub(super) fn poly_basemul(a: &Poly, b: &Poly) -> Poly {
-    let mut r = Poly::zero();
+pub(super) fn poly_basemul(a: &Ntt, b: &Ntt) -> Product {
+    let mut r = Product::zero();
     for i in 0..N / 4 {
         let z = ZETAS[64 + i];
         basemul(&mut r.c[4 * i..], &a.c[4 * i..], &b.c[4 * i..], z);
@@ -190,7 +222,7 @@ pub(super) fn poly_basemul(a: &Poly, b: &Poly) -> Poly {
     r
 }
 
-impl crate::Zeroize for Poly {
+impl<Form> crate::Zeroize for Polynomial<Form> {
     fn zeroize(&mut self) {
         self.c.zeroize();
     }
@@ -227,7 +259,7 @@ fn freeze(x: i16) -> i16 {
 }
 
 /// `ByteEncode₁₂`: serializes a polynomial to 384 bytes (12 bits/coefficient).
-pub(super) fn encode(p: &Poly, r: &mut [u8; POLYBYTES]) {
+pub(super) fn encode(p: &Ntt, r: &mut [u8; POLYBYTES]) {
     for i in 0..N / 2 {
         let t0 = freeze(p.c[2 * i]) as u16;
         let t1 = freeze(p.c[2 * i + 1]) as u16;
@@ -257,8 +289,8 @@ pub(super) fn is_canonical(a: &[u8; POLYBYTES]) -> bool {
 
 /// FIPS 203 Algorithm 6, `ByteDecode₁₂`. A 12-bit field is below 2q,
 /// so one subtraction and a masked add-back suffice even for imported keys.
-pub(super) fn from_bytes(a: &[u8; POLYBYTES]) -> Poly {
-    let mut p = Poly::zero();
+pub(super) fn from_bytes(a: &[u8; POLYBYTES]) -> Ntt {
+    let mut p = Ntt::zero();
     for (bytes, out) in a.as_chunks::<3>().0.iter().zip(p.c.as_chunks_mut::<2>().0) {
         *out = unpack_pair(bytes).map(|x| freeze(x - Q));
     }
@@ -434,7 +466,7 @@ mod tests {
 
     #[test]
     fn bytes_roundtrip() {
-        let mut p = Poly::zero();
+        let mut p = Ntt::zero();
         for (i, c) in p.c.iter_mut().enumerate() {
             *c = (i % Q as usize) as i16;
         }
@@ -546,13 +578,7 @@ mod tests {
         }
         let expected = schoolbook(&a, &b);
 
-        let mut na = a;
-        let mut nb = b;
-        na.ntt();
-        nb.ntt();
-        let mut prod = poly_basemul(&na, &nb);
-        prod.inv_ntt();
-
+        let prod = poly_basemul(&a.ntt(), &b.ntt()).inv_ntt();
         for (k, &e) in expected.iter().enumerate() {
             assert_eq!(freeze(prod.c[k]), e, "coeff {k}");
         }
@@ -560,7 +586,7 @@ mod tests {
 
     #[test]
     fn inverse_matches_sequential_twiddles() {
-        fn reference(poly: &mut Poly) {
+        fn reference(poly: &mut Product) {
             const F: i16 = 1441; // mont² / 128
             let r = &mut poly.c;
             let mut k = 127;
@@ -588,14 +614,14 @@ mod tests {
         }
         let mut state = 0x486ea123u32;
         for _ in 0..64 {
-            let mut p = Poly::zero();
+            let mut p = Product::zero();
             for c in &mut p.c {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
                 *c = barrett_reduce((state >> 16) as i16);
             }
             let mut expected = p;
             reference(&mut expected);
-            p.inv_ntt();
+            let p = p.inv_ntt();
             assert_eq!(p.c, expected.c);
         }
     }

@@ -75,12 +75,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 # ML-KEM and ML-DSA
 
-## ALG-055 - An ML-KEM polynomial does not say which representation it is in
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mlkem/poly.rs::Poly` can be transformed, multiplied, encoded and compressed in place across several representations. `indcpa::{vec_ntt,vec_inv_ntt,basemul_acc}` cannot express which representation they accept. Follow the local precedent of `mldsa/poly.rs::{Poly,Ntt,Acc}` with explicit transformations and a distinct product scale where required. Preserve zeroization across transitions. Share the design, keep the two schemes' arithmetic separate.
-
 ## ALG-056 - Unrelated values of ML-DSA are slices of the same type
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
