@@ -91,7 +91,7 @@ mod scheme;
 pub use forward::HopByHop;
 pub use headers::{HeaderValues, Headers, ListElements};
 pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits, OverLimit, Setting};
-pub use method::{Method, MethodSet};
+pub use method::{Method, MethodSet, announce_empty, fallback_method};
 #[cfg(feature = "client")]
 pub use out::request::Request;
 pub use out::response::Response;

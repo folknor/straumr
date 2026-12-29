@@ -504,7 +504,7 @@ fn write_request(
         ));
     }
     let method = Kind::from(request.method());
-    let expects_body = matches!(method, Kind::Post | Kind::Put | Kind::Patch);
+    let expects_body = method.announce_empty();
     let mut encoder = match request.body.outgoing() {
         OutgoingBody::Empty | OutgoingBody::Full(0) if !expects_body => Encoder::Discard,
         OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),

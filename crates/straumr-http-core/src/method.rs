@@ -2,41 +2,66 @@
 //! classification alongside the span, so parsing never allocates a token.
 pub use http::Method;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Get,
-    Head,
-    Post,
-    Put,
-    Delete,
-    Connect,
-    Options,
-    Trace,
-    Patch,
-    Other,
-}
-impl Kind {
-    pub(crate) fn from_bytes(token: &[u8]) -> Self {
-        match token {
-            b"GET" => Self::Get,
-            b"HEAD" => Self::Head,
-            b"POST" => Self::Post,
-            b"PUT" => Self::Put,
-            b"DELETE" => Self::Delete,
-            b"CONNECT" => Self::Connect,
-            b"OPTIONS" => Self::Options,
-            b"TRACE" => Self::Trace,
-            b"PATCH" => Self::Patch,
-            _ => Self::Other,
+// Review this fast path when updating http. Order also determines Allow.
+macro_rules! methods {
+    ($($kind:ident $name:ident $length:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Kind { $($kind,)+ Other }
+        const REGISTERED: [Method; Kind::Other as usize] = [$(Method::$name,)+];
+        const _: () = assert!(REGISTERED.len() <= u16::BITS as usize);
+
+        impl Kind {
+            pub(crate) fn from_bytes(token: &[u8]) -> Self {
+                $(const $name: &[u8] = stringify!($name).as_bytes();)+
+                match token {
+                    $($name => Self::$kind,)+
+                    _ => Self::Other,
+                }
+            }
+            pub(crate) fn announce_empty(self) -> bool {
+                match self {
+                    $(Self::$kind => $length,)+
+                    Self::Other => false,
+                }
+            }
+            #[cfg(feature = "client")]
+            pub(crate) fn is_idempotent(self) -> bool {
+                match self {
+                    $(Self::$kind => Method::$name.is_idempotent(),)+
+                    Self::Other => false,
+                }
+            }
         }
     }
+}
+methods! {
+    Get GET false,
+    Head HEAD false,
+    Post POST true,
+    Put PUT true,
+    Delete DELETE false,
+    Connect CONNECT false,
+    Options OPTIONS false,
+    Trace TRACE false,
+    Patch PATCH true,
+    Query QUERY false,
+}
 
-    #[cfg(feature = "client")]
-    pub(crate) fn is_idempotent(self) -> bool {
-        matches!(
-            self,
-            Self::Get | Self::Head | Self::Options | Self::Trace | Self::Put | Self::Delete
-        )
+/// Whether an empty request without explicit framing gets Content-Length: 0.
+#[must_use]
+pub fn announce_empty(method: &Method) -> bool {
+    Kind::from(method).announce_empty()
+}
+
+/// Handler to try after an exact method match fails on the same path.
+#[must_use]
+pub fn fallback_method(method: &Method) -> Option<Method> {
+    (*method == Method::HEAD).then_some(Method::GET)
+}
+
+impl Kind {
+    fn bit(self) -> Option<usize> {
+        (self != Self::Other).then_some(self as usize)
     }
 }
 
@@ -50,18 +75,6 @@ impl From<&Method> for Kind {
         Self::from_bytes(method.as_str().as_bytes())
     }
 }
-
-const REGISTERED: [Method; 9] = [
-    Method::GET,
-    Method::HEAD,
-    Method::POST,
-    Method::PUT,
-    Method::DELETE,
-    Method::CONNECT,
-    Method::OPTIONS,
-    Method::TRACE,
-    Method::PATCH,
-];
 
 /// Exact, case-sensitive membership, including extension methods.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,7 +91,7 @@ impl MethodSet {
         set
     }
     pub fn insert(&mut self, method: &Method) {
-        if let Some(i) = REGISTERED.iter().position(|m| m == method) {
+        if let Some(i) = Kind::from(method).bit() {
             self.bits |= 1 << i;
         } else if let Err(i) = self
             .extensions
@@ -88,7 +101,7 @@ impl MethodSet {
         }
     }
     pub fn contains(&self, method: &Method) -> bool {
-        if let Some(i) = REGISTERED.iter().position(|m| m == method) {
+        if let Some(i) = Kind::from(method).bit() {
             self.bits & (1 << i) != 0
         } else {
             self.extensions
@@ -97,7 +110,7 @@ impl MethodSet {
         }
     }
     pub fn allows(&self, method: &Method) -> bool {
-        self.contains(method) || (*method == Method::HEAD && self.contains(&Method::GET))
+        self.contains(method) || fallback_method(method).is_some_and(|m| self.contains(&m))
     }
     pub fn is_empty(&self) -> bool {
         self.bits == 0 && self.extensions.is_empty()
@@ -126,9 +139,13 @@ mod tests {
     #[test]
     fn precise_membership_and_allow() {
         let mut set = MethodSet::of(&REGISTERED);
-        let extension = Method::from_bytes(b"PROPFIND").unwrap();
+        let extension = Method::from_bytes(b"COPY").unwrap();
         for m in &REGISTERED {
             assert!(set.contains(m));
+            assert_eq!(
+                announce_empty(m),
+                matches!(m.as_str(), "POST" | "PUT" | "PATCH")
+            );
             assert!(!MethodSet::default().contains(m));
             assert_eq!(
                 Kind::from(m) as usize,
@@ -138,12 +155,12 @@ mod tests {
         set.insert(&extension);
         set.insert(&extension);
         assert!(set.contains(&extension));
-        assert!(!set.contains(&Method::from_bytes(b"propfind").unwrap()));
+        assert!(!set.contains(&Method::from_bytes(b"copy").unwrap()));
         let mut out = Vec::new();
         set.write_allow(&mut out);
         assert_eq!(
             out,
-            b"GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH, PROPFIND"
+            b"GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH, QUERY, COPY"
         );
         assert!(MethodSet::of(&[Method::GET]).allows(&Method::HEAD));
         assert!(!MethodSet::of(&[Method::HEAD]).allows(&Method::GET));

@@ -115,7 +115,7 @@ impl Engine for H2Engine {
         let length = r
             .body
             .length
-            .filter(|_| !empty || matches!(r.method, Method::POST | Method::PUT | Method::PATCH));
+            .filter(|_| !empty || straumr_http_core::announce_empty(&r.method));
 
         // The core reads the fields twice, to check them all before the HPACK
         // table changes and then to encode them, so it takes a slice. The Vec

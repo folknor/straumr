@@ -103,7 +103,7 @@ impl RequestBuilder {
             return Err(UsageError::ReservedHeader);
         }
         let body = body.into();
-        if !body.is_empty() || [Method::POST, Method::PUT, Method::PATCH].contains(&self.method) {
+        if !body.is_empty() || straumr_http_core::announce_empty(&self.method) {
             self = self.header("content-length", body.len().to_string());
         }
         let fields = self.fields.iter().map(|(name, value)| (&**name, &**value));

@@ -351,8 +351,8 @@ impl<T> Router<T> {
                     allowed.insert(method);
                     if *method == requested {
                         selected = Some((true, value));
-                    } else if requested == Method::HEAD
-                        && *method == Method::GET
+                    } else if straumr_http_core::fallback_method(&requested).as_ref()
+                        == Some(method)
                         && selected.is_none()
                     {
                         selected = Some((false, value));

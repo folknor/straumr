@@ -27,44 +27,6 @@ place is said in the hygiene accounts.
 
 # Rules with several owners
 
-## MSG-001 - Which empty requests get a length of zero is written three times
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`client.rs::write_request`, `straumr-http/src/session/http2.rs` and `straumr-server/src/web/build.rs` each pick POST, PUT and PATCH for an explicit length on an otherwise empty request. They agree today. This is distinct from whether a method admits a body, and from explicitly requesting a streamed length of zero. Give the core a predicate on `&Method` for this one default. Exercise empty requests through all three builders in a family test and lint the repeated three-method match outside the owner.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-**In agreement today.** `client.rs::write_request`, `straumr-http/src/session/http2.rs::begin` and `straumr-server/src/web/build.rs::RequestBuilder::body` each pick POST, PUT and PATCH to announce zero for an otherwise empty request. Explicit framing remains a separate input. `write_request` and `h2/conn/outgoing.rs::Section::request` also independently identify TRACE and CONNECT as bodyless sends. HTTP/1's CONNECT writer rejects even an explicit Length(0), while incoming `interpret_request` and HTTP/2 allow a zero length. Preserve direction and protocol as named policy differences.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-A second method table answers whether empty content warrants explicit length. Core `client.rs::write_request` chooses a zero-length encoder for POST, PUT and PATCH on an empty body. `session/http2.rs::begin` independently retains zero Content-Length for those three. They agree. `session/http1.rs::begin` delegates empty framing to the core, so its omission of a header there is no third answer.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-Three answers agree on POST, PUT and PATCH. HTTP/1 goes through `straumr-http-core/src/client.rs::write_request` and its private method kind. `session/http2.rs::H2Engine::begin` matches HTTP methods directly. `straumr-server/src/web/build.rs::RequestBuilder::body` has its own array to simulate the client. Put the implicit empty-length policy on the core method classification and expose a query taking a method. Keep explicit H1 length and chunking choices distinct. A method addition should require deciding this alongside its other method properties.
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Protocol-specific empty bodies.** HTTP/2 explicitly generates length zero for empty POST, PUT and PATCH. HTTP/1 leaves framing unspecified for every empty body. This is an actual difference in adapter input. Put the method choice and expectation eligibility in one request framing plan with explicit protocol exceptions, and test emitted heads for both protocols, including a zero-length reader after preflight.
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Empty request framing has three owners.** `build.rs::RequestBuilder::body`, `straumr-http-core/src/client.rs` and `straumr-http/src/session/http2.rs` all single out POST, PUT and PATCH for a zero length on an empty ordinary request. They agree today. Put the method predicate in HTTP core and compare the three paths over the built-in methods and an extension method. Keep the explicit streaming length distinction in the HTTP/1 encoder.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`build::RequestBuilder::body`, `straumr-http-core/src/client.rs::write_request` and `straumr-http/src/session/http2.rs::begin` each spell POST, PUT, PATCH. They agree for ordinary empty buffered requests. Core HTTP/1 separately handles an explicitly length-declared stream. Put the default for an empty buffered request in core method semantics and use it from all three. Keep protocol restrictions and explicit stream promises at the respective writers.
-
-## MSG-002 - The list of known methods is written three times, and QUERY is in none
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Kind` declaration order, `from_bytes` and `REGISTERED` repeat the same nine methods. `precise_membership_and_allow` checks positions for entries in the array. It cannot catch a method absent from all three. QUERY still works in `MethodSet`, but takes extension storage and sorts with extensions in `write_allow`. The storage and order distinction matters to callers reading "registered methods in registry order."
-
-Generate the classifier, built-in list and bit positions from one declaration. Assert the bit count fits and test Allow ordering with QUERY and a lexically earlier extension. A local test cannot discover every new upstream associated constant. Keep an explicit list of which methods deserve a fast path and review it on dependency updates.
-
 ## MSG-003 - Which redirect a status is gets decided in the core and again in the client
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -122,12 +84,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
 `Reply::filter_body` excludes 204, 205 and 304 by number and upgrades by body variant. `Reply::from(Response)` and `Reply::body` each special-case 101. `Reply::handoff` spells 101 or 2xx. Core `status::response_kind` and `must_be_empty` already encode those distinctions with the method. The results agree for valid ordinary replies. Expose a method-independent content capability and a handoff candidate classification derived from core semantics. `Status::has_complete_representation` alone would also exclude 206, which the generic filter currently leaves to its caller. Keep `drive::answer` and `h2/job.rs::answer` checking the actual exchange. Driver support is a separate question.
-
-## MSG-007 - That GET serves HEAD is decided twice
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`router.rs::Router::resolve` implements the fallback when choosing a handler. `straumr-http-core/src/method.rs::MethodSet::allows` does it for membership and hence `write_allow`. `web/files.rs` uses the set. These agree today. `../tests/router.rs::get_only_route_allows_and_advertises_head` checks both surfaces. Put the ordered eligible methods on Method in HTTP core, or provide a method match returning Exact, Fallback or None there. Derive both membership and handler choice from it. Preserve the router's path precedence before method exactness. A literal GET currently beats a parameter HEAD for the literal path.
 
 ## MSG-009 - What makes a valid target is spelled in several places
 
