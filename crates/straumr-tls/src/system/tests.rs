@@ -463,13 +463,11 @@ fn platform(
     let machine = Machine::new(super::windows::Verifier, extras);
     #[cfg(target_os = "macos")]
     let machine = Machine::new(super::macos::Verifier, extras);
-    let server = Server::of(peer)?;
-    let path = machine.accepted_path(&server)?;
-    super::judge(
-        &server,
-        &path,
+    machine.verify(
+        peer,
         issuers,
         &crate::signature_registry::SignaturePolicy::modern(),
+        core::convert::identity,
     )
 }
 

@@ -50,7 +50,7 @@ impl CertificateVerifier for Platform {
         match &self.verifier {
             PlatformVerifier::Opaque(verifier) => verifier.blocks(),
             #[cfg(feature = "system-trust")]
-            PlatformVerifier::System(_) => true,
+            PlatformVerifier::System(machine) => machine.blocks(),
         }
     }
     fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
@@ -74,12 +74,7 @@ impl CertificateVerifier for Platform {
             }
             #[cfg(feature = "system-trust")]
             PlatformVerifier::System(machine) => {
-                let server = crate::system::Server::of(peer)?;
-                let (check, supplied) = (check(server.name_exempt()), machine.supplied(leaf));
-                super::super::pki::platform_leaf(leaf, server.name(), check, supplied)?;
-                let path = machine.accepted_path(&server).map_err(explained)?;
-                // This says itself what is wrong.
-                crate::system::judge(&server, &path, &self.issuers, &self.policy)
+                machine.verify(peer, &self.issuers, &self.policy, explained)
             }
         }
     }

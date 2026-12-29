@@ -222,8 +222,10 @@ fn system_codes_names_and_sizes() {
         assert_eq!(Answer::new(1, chain, element).place, place);
     }
     assert!(decide::malformed(0x8009_310B) && decide::malformed(0x8009_3202));
-    // Out of memory, twice, and access denied.
-    for code in [0x8009_3106, 14, 5] {
+    for code in [0x8009_3100, 0x8009_3102, 0x8009_33fe, 0x8009_33ff] {
+        assert!(decide::malformed(code));
+    }
+    for code in [0x8009_30ff, 0x8009_3400, 0x8009_3101, 0x8009_3106, 14, 5] {
         assert!(!decide::malformed(code));
     }
     assert_eq!(decide::wide("a.b").unwrap(), [97, 46, 98, 0]);

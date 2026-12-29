@@ -24,6 +24,7 @@ pub(super) mod code {
     pub const BASIC_CONSTRAINTS: u32 = 0x8009_6019;
     /// The ASN.1 decoder has the codes from here to 0x800933FF.
     pub const ASN1: u32 = 0x8009_3100;
+    pub const ASN1_LAST: u32 = 0x8009_33FF;
     pub const ASN1_INTERNAL: u32 = 0x8009_3101;
     pub const ASN1_MEMORY: u32 = 0x8009_3106;
 }
@@ -135,29 +136,32 @@ pub(super) fn refusal(code: u32) -> CertificateError {
     let other = Reason::Verifier {
         code: Some(code.into()),
     };
-    let (reason, alert) = match code {
-        code::EXPIRED => (Reason::Expired, Alert::CertificateExpired),
-        // The periods of the path do not nest, which can be with all of them
-        // current.
-        code::VALIDITY_NESTING => (other, Alert::CertificateExpired),
-        code::REVOKED | code::REVOKED_BY_ISSUER => (Reason::Revoked, Alert::CertificateRevoked),
-        code::UNTRUSTED_ROOT | code::UNTRUSTED_TEST_ROOT | code::UNTRUSTED_CA | code::CHAINING => {
-            (Reason::UnknownIssuer, Alert::UnknownCa)
+    let reason = match code {
+        code::EXPIRED => Reason::Expired,
+        // Valid periods need not nest even if all certificates are current.
+        code::VALIDITY_NESTING => {
+            return CertificateError::new(other).with_alert(Alert::CertificateExpired);
         }
-        code::WRONG_USAGE | code::WRONG_PURPOSE => (Reason::Purpose, Alert::UnsupportedCertificate),
-        code::NAME_MISMATCH => (Reason::NameMismatch, Alert::BadCertificate),
-        code::EXPLICIT_DISTRUST => (Reason::Distrusted, Alert::BadCertificate),
-        code::BAD_SIGNATURE => (Reason::InvalidSignature(None), Alert::BadCertificate),
-        code::INVALID_NAME | code::BASIC_CONSTRAINTS => (other, Alert::BadCertificate),
-        _ => (other, Alert::CertificateUnknown),
+        code::REVOKED | code::REVOKED_BY_ISSUER => Reason::Revoked,
+        code::UNTRUSTED_ROOT | code::UNTRUSTED_TEST_ROOT | code::UNTRUSTED_CA | code::CHAINING => {
+            Reason::UnknownIssuer
+        }
+        code::WRONG_USAGE | code::WRONG_PURPOSE => {
+            return CertificateError::new(Reason::Purpose).with_alert(Alert::UnsupportedCertificate);
+        }
+        code::NAME_MISMATCH => Reason::NameMismatch,
+        code::EXPLICIT_DISTRUST => Reason::Distrusted,
+        code::BAD_SIGNATURE => Reason::InvalidSignature(None),
+        code::INVALID_NAME | code::BASIC_CONSTRAINTS => other,
+        _ => return CertificateError::new(other).with_alert(Alert::CertificateUnknown),
     };
-    CertificateError::new(reason).with_alert(alert)
+    CertificateError::new(reason)
 }
 
 /// Whether a certificate was turned down for its encoding, as opposed to the
 /// call having failed.
 pub(super) fn malformed(code: u32) -> bool {
-    (code::ASN1..=0x8009_33FF).contains(&code)
+    (code::ASN1..=code::ASN1_LAST).contains(&code)
         && code != code::ASN1_INTERNAL
         && code != code::ASN1_MEMORY
 }

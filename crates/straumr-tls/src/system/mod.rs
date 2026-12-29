@@ -19,7 +19,7 @@ mod staples;
 mod windows;
 
 pub(crate) use machine::{Machine, Server};
-pub(crate) use path::judge;
+use path::judge;
 
 /// Server trust as this machine is set up, for one line on every platform:
 ///
@@ -162,7 +162,11 @@ impl SystemTrust {
     /// Whether feeding a connection during its handshake can block on disk or
     /// network. An async driver then has to do that on another thread.
     pub fn blocks(&self) -> bool {
-        matches!(&self.0, Backend::Platform(_))
+        match &self.0 {
+            Backend::Platform(machine) => machine.blocks(),
+            #[cfg(not(any(windows, target_os = "macos")))]
+            Backend::BuiltIn { .. } => false,
+        }
     }
 
     /// Installed root files and certificates that were left out because

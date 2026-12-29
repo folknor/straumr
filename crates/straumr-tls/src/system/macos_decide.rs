@@ -227,18 +227,17 @@ fn refusal(code: Option<isize>) -> CertificateError {
     let raw = Reason::Verifier {
         code: code.and_then(|code| i64::try_from(code).ok()),
     };
-    let (reason, alert) = match code {
-        Some(CERTIFICATE_EXPIRED | CERTIFICATE_NOT_VALID_YET) => {
-            (Reason::Expired, AlertDescription::CertificateExpired)
+    let reason = match code {
+        Some(CERTIFICATE_EXPIRED | CERTIFICATE_NOT_VALID_YET) => Reason::Expired,
+        Some(CERTIFICATE_REVOKED) => Reason::Revoked,
+        Some(NOT_TRUSTED) => {
+            return CertificateError::new(raw).with_alert(AlertDescription::UnknownCa);
         }
-        Some(CERTIFICATE_REVOKED) => (Reason::Revoked, AlertDescription::CertificateRevoked),
-        Some(NOT_TRUSTED) => (raw, AlertDescription::UnknownCa),
-        Some(CREATE_CHAIN_FAILED) => (Reason::UnknownIssuer, AlertDescription::UnknownCa),
-        // The name is compared with the leaf.
+        Some(CREATE_CHAIN_FAILED) => Reason::UnknownIssuer,
         Some(HOST_NAME_MISMATCH) => return CertificateError::new(Reason::NameMismatch).at(0),
-        _ => (raw, AlertDescription::BadCertificate),
+        _ => raw,
     };
-    CertificateError::new(reason).with_alert(alert)
+    CertificateError::new(reason)
 }
 
 #[cfg(test)]

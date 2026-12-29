@@ -166,16 +166,37 @@ impl Machine {
         }
     }
 
-    pub(crate) fn accepted_path(
+    pub(crate) fn blocks(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn verify(
         &self,
-        server: &Server<'_>,
-    ) -> Result<AcceptedPath<'_>, VerifierError> {
-        self.verifier.accepted_path(server, &self.extras)
+        peer: &PeerCertificates<'_>,
+        issuers: &crate::tls::IssuerPolicy,
+        policy: &crate::signature_registry::SignaturePolicy,
+        explain: impl FnOnce(VerifierError) -> VerifierError,
+    ) -> Result<(), VerifierError> {
+        use crate::tls::trust::NameCheck;
+        let server = Server::of(peer)?;
+        let check = if server.name_exempt() {
+            NameCheck::Exempt
+        } else {
+            NameCheck::Required
+        };
+        let leaf = server.chain().leaf();
+        crate::tls::pki::platform_leaf(leaf, server.name(), check, self.supplied(leaf))?;
+        // Only the native refusal may need a self-signed explanation.
+        let path = self
+            .verifier
+            .accepted_path(&server, &self.extras)
+            .map_err(explain)?;
+        super::judge(&server, &path, issuers, policy)
     }
 
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.
-    pub(crate) fn supplied(&self, cert: &[u8]) -> bool {
+    fn supplied(&self, cert: &[u8]) -> bool {
         self.extras.iter().any(|extra| extra.der == cert)
     }
 

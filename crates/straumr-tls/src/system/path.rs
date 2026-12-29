@@ -29,7 +29,7 @@ use straumr_diagnostics::TlsSystemVerdict;
 ///
 /// With a refusal goes word that the platform had accepted, and for whose trust. Whoever looks
 /// into it would search the machine's settings otherwise.
-pub(crate) fn judge(
+pub(super) fn judge(
     server: &Server<'_>,
     accepted: &AcceptedPath<'_>,
     issuers: &IssuerPolicy,

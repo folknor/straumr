@@ -687,22 +687,6 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 
 `windows::check` silently skips a malformed non-leaf and consequently never attaches its response. macOS skips an unreadable intermediate but passes responses for all sent positions. The statement in `docs/tls-trust.md` that both receive all responses is too broad for Windows. A null macOS certificate also carries no independent cause. Give the shared judgement a bounded detail for omitted positions and whether a response was handed over. Test the adapter decisions with a fake importer and update the guide. Keep the ability to use another issuer. Built-in searches already have `TlsCertificateRejected` with a search number, which these imports lack.
 
-## CERT-085 - Every backend spells out the alerts again
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/decide.rs::refusal` and `macos_decide.rs::refusal` restate many default reason-to-alert choices from `tls/refusal.rs`. Windows wrong purpose deliberately uses UnsupportedCertificate where the built-in default is BadCertificate. Other exceptions include Windows validity nesting and macOS generic not-trusted. Use the common default for ordinary mappings and require a named override for exceptions. Retain independent wire-number assertions in `system/tests/verdicts.rs` and a table for each override.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`src/tls/refusal.rs::From<Fault>`, `system/decide.rs::refusal` and `system/macos_decide.rs::refusal` all spell out the usual expired, revoked and unknown-issuer alerts. They agree on those. There are intentional exceptions. Windows wrong purpose gives `UnsupportedCertificate` where the built-in default is `BadCertificate`. Windows validity nesting, unknown Windows codes and macOS generic not-trusted need alerts that say more than the coarse reason alone. Let the platform code translate a native status into a reason plus only an exceptional alert override. Use `CertificateError::new` for the rest. Keep the native code for retry eligibility and diagnostics. Two reasons mapping to the same alert do not authorize the same retry.
-
-## CERT-086 - Codes of Windows are copied for tests, and one is written inline
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-Windows status codes, flags and trust bits in `system/decide.rs` are copied so decisions can run on every test host. `windows.rs` compares them at compile time to windows-sys. The upper ASN.1 range endpoint is still inline in `malformed`. Name it and test both sides of both endpoints and the two operational exclusions. Keep Windows CI for the binding comparisons.
-
 ## CERT-087 - Two crates declare the same parts of Core Foundation
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -724,12 +708,6 @@ Windows status codes, flags and trust bits in `system/decide.rs` are copied so d
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
 
 On a non-Windows, non-macOS production build `SystemTrust::with_extra_roots` can construct only `BuiltIn`. The private `Backend::Platform`, `Machine::new`, native conversions and path machinery still participate in type checking through unreachable variants. The targeted `expect(dead_code)` annotations in `system/mod.rs` and `machine.rs` explain why. Keep the portable decision tests and both native implementations. Gate the entire native backend, including its trust and translation arms, on native targets or tests if the aim is to remove the unreachable production branch. Enforce with the platform feature matrix and deny unexpected dead code. I found no evidence for deleting a verifier globally.
-
-## CERT-090 - Whether a system's verifier can block is answered twice
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`SystemTrust::blocks` in `system/mod.rs` equates the platform backend with blocking. `Platform::blocks` in `tls/connection/translate.rs` separately answers true for every system machine. The answers agree. `Connection` snapshots the latter for its driver. Put this capability on `Machine` and forward both queries to it. The installed-store backend does its file work during construction. A caller-supplied verifier still answers for itself.
 
 ## CERT-091 - An answer of the system, a usable path and a verdict are close to one type
 
@@ -756,12 +734,6 @@ Windows `Answer` has an untyped policy code and optional pair of equally typed i
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
 
 `PlatformError` preserves an operation but flattens Windows last errors, macOS statuses and evaluation codes into `Option<i64>`. Distinguish their origins at capture. Likewise, the wide name and Windows keylog path are both plain UTF-16 vectors passed to APIs expecting termination. Use separate private checked types at the respective boundaries.
-
-## CERT-095 - The caller has to finish the judgement of the system's verifier
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-Move the entire system branch of `tls/connection/translate.rs::Platform::verify` behind `Machine::verify`. Keep the order of request preparation, leaf policy, OS evaluation and path judgement. Preserve the narrow scope of self-signed explanation around OS refusal alone. The caller currently has access to both the intermediate acceptance and the separate function needed to finish it. Make it impossible for a caller to mistake the former for success. Keep the opaque verifier route separate.
 
 ## CERT-096 - The system's verifier and the path validation depend on each other
 
