@@ -8,7 +8,7 @@ struct Moved {
     runtime: tokio::runtime::Handle,
     peer: Client,
     stop: straumr_server::blocking::ShutdownHandle,
-    serving: std::thread::JoinHandle<io::Result<usize>>,
+    serving: std::thread::JoinHandle<io::Result<straumr_server::DrainReport>>,
     /// Keeps the runtime going.
     driven: oneshot::Sender<()>,
     driver: std::thread::JoinHandle<()>,
@@ -64,7 +64,7 @@ impl Moved {
     }
     fn finish(self) {
         self.stop.shutdown();
-        assert_eq!(self.serving.join().unwrap().unwrap(), 0);
+        assert_eq!(self.serving.join().unwrap().unwrap().survivors, 0);
         drop(self.driven);
         self.driver.join().unwrap();
     }
@@ -540,7 +540,7 @@ fn a_connection_does_not_outlive_a_panic_in_a_read() {
     );
     assert!(!ARMED.load(Ordering::SeqCst));
     stop.shutdown();
-    assert_eq!(serving.join().unwrap().unwrap(), 0);
+    assert_eq!(serving.join().unwrap().unwrap().survivors, 0);
 }
 
 /// A synchronous layer runs on a worker, which may block. An asynchronous one
@@ -591,5 +591,5 @@ async fn a_request_that_leaves_its_worker_takes_no_leave_to_block_along() {
     assert_eq!(&status, b"HTTP/1.1 204");
     assert_ne!(ran_on.try_recv().unwrap(), executor);
     stop.shutdown();
-    assert_eq!(task.join().unwrap().unwrap(), 0);
+    assert_eq!(task.join().unwrap().unwrap().survivors, 0);
 }

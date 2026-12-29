@@ -1133,7 +1133,7 @@ impl Server {
         self,
         listeners: impl IntoIterator<Item = Listener>,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::DrainReport> {
         self.run(
             Listeners(listeners.into_iter().collect()),
             Security::Plain,
@@ -1148,7 +1148,7 @@ impl Server {
         self,
         listeners: impl Into<Listeners<TcpListener>>,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::DrainReport> {
         self.run(
             listeners.into(),
             Security::Plain,
@@ -1171,7 +1171,7 @@ impl Server {
         listeners: impl Into<Listeners<TcpListener>>,
         shutdown: impl Future<Output = ()>,
         accept: H,
-    ) -> io::Result<()>
+    ) -> io::Result<crate::DrainReport>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: Fn(TcpStream) -> F + Send + Sync + 'static,
@@ -1202,7 +1202,7 @@ impl Server {
         listeners: impl Into<Listeners<TcpListener>>,
         acceptor: crate::tls::Acceptor,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::DrainReport> {
         self.run(
             listeners.into(),
             Security::Tls,
@@ -1216,7 +1216,7 @@ impl Server {
         self,
         listeners: impl Into<Listeners<tokio::net::UnixListener>>,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::DrainReport> {
         self.run(
             listeners.into(),
             Security::Plain,
@@ -1232,7 +1232,7 @@ impl Server {
         security: Security,
         shutdown: impl Future<Output = ()>,
         accept: H,
-    ) -> io::Result<()>
+    ) -> io::Result<crate::DrainReport>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         H: Fn(L::Stream, Handshake) -> F + Send + Sync + 'static,
@@ -1451,7 +1451,7 @@ impl Server {
             }
         };
         drop(alarm);
-        if over.survivors() > 0 {
+        if over.survivors > 0 {
             tasks.running.abort_all();
         }
         while tasks.join_next().await {}
@@ -1462,8 +1462,8 @@ impl Server {
         // The application's, whose drop may panic. A server that has drained says so last, and
         // nothing can drop it from here on.
         drop((accept, threads, config, self, clock, hall));
-        term.finish(over);
-        result
+        let report=term.finish(over);
+        result.map(|()|report)
     }
 }
 /// Attribution stays with the future even if cancelled before its first poll.
@@ -1598,7 +1598,7 @@ impl Local {
             _file: file,
         })
     }
-    pub async fn serve(self, server: Server, stop: impl Future<Output = ()>) -> io::Result<()> {
+    pub async fn serve(self, server: Server, stop: impl Future<Output = ()>) -> io::Result<crate::DrainReport> {
         // Retire the path with the listener, before draining active requests.
         server.serve([Listener::Local(self)], stop).await
     }

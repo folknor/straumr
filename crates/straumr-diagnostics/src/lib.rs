@@ -79,7 +79,7 @@ pub use proxy::{
     ProxySettingsNews, ProxySettingsOrigin, RoutePosition, SspiCleanup,
 };
 pub use server::{
-    AdmissionRejection, HandlerWaitFailure, PathOperation, ServerCause, ServerConnection,
+    AdmissionRejection, DrainReason, HandlerWaitFailure, PathOperation, ServerCause, ServerConnection,
     ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity, ServerStreak, ServerTransport,
     ServerWaitsFor, StubPhase,
 };

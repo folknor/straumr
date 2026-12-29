@@ -66,7 +66,15 @@ fn each_event_level_can_enable_diagnostics() {
         phase: ServerPhase::Handshake,
         kind: std::io::ErrorKind::InvalidData,
     };
-    let drained = |survivors| Event::ServerDrained { server, survivors };
+    let drained = |survivors| Event::ServerDrained {
+        server,
+        survivors,
+        reason: if survivors == 0 {
+            straumr_diagnostics::DrainReason::Clean
+        } else {
+            straumr_diagnostics::DrainReason::Expired
+        },
+    };
     let accepting = |fails| {
         let listener = 0;
         if fails {

@@ -121,7 +121,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
                 let left = server.serve(|_| -> Answer {
                     Decision::Respond(Response::new(FinalStatus::NO_CONTENT))
                 });
-                left.unwrap()
+                left.unwrap().survivors
             };
             let running = Running::on_thread(on_secure, stop, serve);
             served(number, None, running.any())

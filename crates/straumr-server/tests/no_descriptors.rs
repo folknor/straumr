@@ -196,5 +196,5 @@ fn a_handler_finds_that_its_client_has_left() {
         until_open(&stop.stats(), 0, 0);
     }
     stop.shutdown();
-    assert_eq!(serving.join().unwrap().unwrap(), 0);
+    assert_eq!(serving.join().unwrap().unwrap().survivors, 0);
 }

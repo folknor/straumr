@@ -425,15 +425,30 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
         let Drain::Over(over) = term.drain(clock.time()) else {
             panic!("it is over")
         };
-        assert_eq!(over.survivors(), usize::from(late));
+        assert_eq!(over.survivors, usize::from(late));
+        assert_eq!(
+            over.reason,
+            if late {
+                crate::DrainReason::Expired
+            } else {
+                crate::DrainReason::Clean
+            }
+        );
         // Nobody changes that any more.
         server.hall.abort();
-        assert_eq!(server.hall.lock().deadline(), Err(Cancelled::DrainExpired));
-        assert_eq!(term.finish(over), usize::from(late));
+        assert_eq!(
+            server.hall.lock().deadline(),
+            if late {
+                Err(Cancelled::DrainExpired)
+            } else {
+                Ok(Deadline::NEVER)
+            }
+        );
+        assert_eq!(term.finish(over).survivors, usize::from(late));
         drop(first);
         let told = server.events.try_iter().map(|event| match event {
             ListenerEvent::Stopping { forced } => usize::from(forced),
-            ListenerEvent::Drained { survivors } => 10 + survivors,
+            ListenerEvent::Drained { survivors, .. } => 10 + survivors,
             other => panic!("{other:?}"),
         });
         let woken = WOKEN.take();

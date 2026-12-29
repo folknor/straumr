@@ -89,7 +89,7 @@ fn stop_before_the_final_clock_accepts_nobody() {
     server.config.transport.clocks.monotonic =
         Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
     server.admission.drain_timeout = Duration::ZERO;
-    assert_eq!(server.serve().unwrap(), 0);
+    assert_eq!(server.serve().unwrap().survivors, 0);
     assert_eq!(stop.stats().connections().open, 0);
     assert_eq!(stop.stats().rejected(), 0);
 }

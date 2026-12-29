@@ -119,7 +119,7 @@ fn a_parked_session_over_tls_leaves_its_output_to_the_server() {
         assert!(peer.connection().received_close_notify());
     }
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap(), 0);
+    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
 }
 
 /// TLS has taken the plaintext by then, so the write itself succeeds. Nobody
@@ -177,7 +177,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     }
     drop(stream);
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap(), 0);
+    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
 }
 
 /// The failure of the output comes back to the session through TLS, and is known
@@ -228,7 +228,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
         other => panic!("{other:?}"),
     }
     stop.shutdown();
-    assert_eq!(join.join().unwrap().unwrap(), 0);
+    assert_eq!(join.join().unwrap().unwrap().survivors, 0);
     assert!(support::without_the_end(events).is_empty());
 }
 

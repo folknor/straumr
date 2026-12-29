@@ -1413,7 +1413,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let task = thread::spawn(move || server.serve(handler));
             let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
-            assert_eq!(task.join().unwrap().unwrap(), 0);
+            assert_eq!(task.join().unwrap().unwrap().survivors, 0);
             Outcome::new(out, Some(events))
         }
         WebServer => {
@@ -1432,7 +1432,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let task = thread::spawn(move || server.serve());
             let out = talk(addr, &segments, row.end, row.queued);
             stop.shutdown();
-            assert_eq!(task.join().unwrap().unwrap(), 0);
+            assert_eq!(task.join().unwrap().unwrap().survivors, 0);
             Outcome::new(out, Some(events))
         }
         Stub => {

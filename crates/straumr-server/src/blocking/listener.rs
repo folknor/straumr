@@ -11,8 +11,8 @@ use crate::locks::{OnEvictLock, OnStopLock};
 use crate::{
     ListenerError, ListenerEvent, ServerStats, Streak, WaitsFor,
     admission::{
-        Admitted, Arrival, Change, Completion, Door, Drain, Driver as Reaches, Hall, Registry,
-        Seat, Step, Term, Why,
+        Admitted, Arrival, Change, Door, Drain, Driver as Reaches, Hall, Registry, Seat, Step,
+        Term, Why,
     },
     events::{Counts, Failing},
     threads::Threads,
@@ -329,7 +329,7 @@ impl ShutdownHandle {
     }
 
     /// Wait for the connections after a stop, until they have ended or are cut off.
-    fn drained(&self, term: &Term<Blocking>) -> Completion {
+    fn drained(&self, term: &Term<Blocking>) -> crate::DrainReport {
         let mut sleeper = self.sleeper(self.0.clock());
         loop {
             sleeper.begin();
@@ -700,7 +700,7 @@ impl Server {
     /// unregister before the listener counts. Blocking application code cannot
     /// be preempted.
     /// Use the shutdown handle to wait even after a fatal listener error.
-    pub fn serve<H, F>(self, handler: H) -> io::Result<usize>
+    pub fn serve<H, F>(self, handler: H) -> io::Result<crate::DrainReport>
     where
         H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
@@ -711,7 +711,7 @@ impl Server {
 
     /// Like [serve](Self::serve), with cancellation and connection identity.
     /// Call [Context::check] during work and [Context::wait] for queued work.
-    pub fn serve_with_context<H, F>(self, handler: H) -> io::Result<usize>
+    pub fn serve_with_context<H, F>(self, handler: H) -> io::Result<crate::DrainReport>
     where
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
@@ -813,7 +813,7 @@ impl Ready {
     pub fn serve<N: FnOnce()>(
         self,
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
-    ) -> io::Result<usize> {
+    ) -> io::Result<crate::DrainReport> {
         let Self {
             listen,
             wake,
@@ -993,7 +993,7 @@ where
     ) {
         let Events { stop, sink } = &self.events;
         let whose = arrival.whose(sink);
-        let Arrival { id, socket, origin } = arrival;
+        let Arrival { socket, origin, .. } = arrival;
         let slot = Slot {
             whose,
             panicked: AtomicBool::new(false),

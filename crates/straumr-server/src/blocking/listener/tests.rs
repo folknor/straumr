@@ -93,6 +93,10 @@ fn everybody_hears_the_first_reason() {
         late
     };
     assert_eq!(stop.check(aborted), Err(Cancelled::Forced));
+    assert_eq!(
+        stop.drained(&term(&stop)).reason,
+        crate::DrainReason::Forced
+    );
 
     // A connection finds the end of the drain time before the listener does,
     // and an abort has the sockets still to shut.
@@ -128,7 +132,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
             false
         });
         let over = listener.drained(&term(&listener));
-        tx.send(Some(over.survivors())).unwrap();
+        tx.send(Some(over.survivors)).unwrap();
     });
     assert_eq!(told.recv_timeout(patience()), Ok(None));
     let late = Instant::now() + Duration::from_secs(3600);
@@ -146,7 +150,7 @@ fn a_worker_that_left_after_expiry_is_not_counted() {
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
     assert_eq!(stats.connections().open, 1);
     drop(seat);
-    assert_eq!(stop.drained(&term(&stop)).survivors(), 0);
+    assert_eq!(stop.drained(&term(&stop)).survivors, 0);
 }
 
 #[cfg(all(test, feature = "web"))]
@@ -162,7 +166,13 @@ fn nobody_is_cut_off_after_a_clean_drain() {
     drop(seat);
     let term = term(&stop);
     let over = stop.drained(&term);
-    assert_eq!(term.finish(over), 0);
+    assert_eq!(
+        term.finish(over),
+        crate::DrainReport {
+            reason: crate::DrainReason::Clean,
+            survivors: 0
+        }
+    );
     stop.abort();
     assert_eq!(told.load(Ordering::Relaxed), 0);
 }

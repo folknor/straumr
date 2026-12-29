@@ -83,14 +83,11 @@ pub(crate) enum Stop {
     BeforeStart,
     /// Since then.
     Draining(Instant),
-    /// Whatever is left is cut off, for the `reason` that came first: nobody
-    /// is told of another one. Whoever finds that the drain time has ended
-    /// says so here. The connections are cut in a step of their own, `cut`, for
-    /// it may be found under other locks.
-    Over {
-        reason: Reason,
-        cut: bool,
-    },
+    /// A worker noticed the deadline under another lock. The listener
+    /// still owes everyone the interruption.
+    ExpiryPending,
+    Cut(Reason),
+    Clean,
 }
 
 #[derive(Clone, Copy)]
@@ -135,9 +132,10 @@ impl<W> Registry<W> {
     /// Never while there is no stop. This looks at no clock.
     pub fn deadline(&self) -> Result<Deadline, Cancelled> {
         match self.stop {
-            Stop::No | Stop::BeforeStart => Ok(Deadline::NEVER),
+            Stop::No | Stop::BeforeStart | Stop::Clean => Ok(Deadline::NEVER),
             Stop::Draining(start) => Ok(Deadline::after(start, self.drain)),
-            Stop::Over { reason, .. } => Err(reason.into()),
+            Stop::ExpiryPending => Err(Cancelled::DrainExpired),
+            Stop::Cut(reason) => Err(reason.into()),
         }
     }
 
@@ -147,7 +145,7 @@ impl<W> Registry<W> {
         let end = self.deadline()?;
         if end.passed(now) {
             let reason = Reason::Expired;
-            self.stop = Stop::Over { reason, cut: false };
+            self.stop = Stop::ExpiryPending;
             return Err(reason.into());
         }
         Ok(end)
@@ -250,11 +248,11 @@ impl<D: Driver> Hall<D> {
     fn cut(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, reason: Reason) {
         let late = state.stopped();
         let reason = match state.stop {
-            Stop::Over { cut: true, .. } => return,
-            Stop::Over { reason, .. } => reason,
+            Stop::Clean | Stop::Cut(_) => return,
+            Stop::ExpiryPending => Reason::Expired,
             Stop::No | Stop::BeforeStart | Stop::Draining(_) => reason,
         };
-        state.stop = Stop::Over { reason, cut: true };
+        state.stop = Stop::Cut(reason);
         // Nobody is left to cut off, and nobody comes after a stop.
         if late && state.places.len() == 0 {
             return;
@@ -398,8 +396,22 @@ impl<D: Driver> Hall<D> {
         {
             return Drain::Wait { until, count };
         }
-        self.cut(state, Reason::Expired);
-        Drain::Over(Completion { survivors: count })
+        use crate::DrainReason;
+        let reason = match state.stop {
+            Stop::ExpiryPending | Stop::Cut(Reason::Expired) => DrainReason::Expired,
+            Stop::Cut(Reason::Forced) => DrainReason::Forced,
+            Stop::Draining(_) | Stop::BeforeStart | Stop::Clean | Stop::No => {
+                state.stop = Stop::Clean;
+                DrainReason::Clean
+            }
+        };
+        if matches!(state.stop, Stop::ExpiryPending) {
+            self.cut(state, Reason::Expired);
+        }
+        Drain::Over(crate::DrainReport {
+            survivors: count,
+            reason,
+        })
     }
 }
 
@@ -501,20 +513,8 @@ pub(crate) enum Drain {
         until: Deadline,
         count: usize,
     },
-    Over(Completion),
+    Over(crate::DrainReport),
 }
-/// That the drain is over, and for how many connections it came too early. Only [`Term::drain`]
-/// makes one.
-pub(crate) struct Completion {
-    survivors: usize,
-}
-impl Completion {
-    #[cfg(any(test, all(feature = "web", feature = "tokio")))]
-    pub fn survivors(&self) -> usize {
-        self.survivors
-    }
-}
-
 /// A server from the time it listens until it has ended, which this tells of. The channel is
 /// open for as long as this is there. If it is dropped before the end, then whoever ran the
 /// server was dropped or has panicked: that cuts off everybody, and there is no
@@ -542,12 +542,15 @@ impl<D: Driver> Term<D> {
     }
     /// The driver waits for nothing any more, and has let go of what is the application's. How
     /// many connections were left at the end of the drain.
-    pub fn finish(self, Completion { survivors }: Completion) -> usize {
+    pub fn finish(self, report: crate::DrainReport) -> crate::DrainReport {
         let sink = self.sink.clone();
         // With the clock, whose drop may panic as well. There is no news any more.
         drop(self);
-        sink.emit(ListenerEvent::Drained { survivors });
-        survivors
+        sink.emit(ListenerEvent::Drained {
+            survivors: report.survivors,
+            reason: report.reason,
+        });
+        report
     }
     /// One at a time: if telling the first panics, the other is still there for the drop.
     fn tell(&self) {

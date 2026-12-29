@@ -166,3 +166,11 @@ pub enum PathOperation {
     Bind,
     Cleanup,
 }
+
+/// How admission ended for a server that finished draining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainReason {
+    Clean,
+    Expired,
+    Forced,
+}

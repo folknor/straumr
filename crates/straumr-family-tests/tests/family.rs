@@ -581,7 +581,7 @@ fn family_http2_without_a_runtime() {
         // A client that nobody polls would keep the server until its `write_timeout`.
         stop.shutdown();
         let left = tokio::task::spawn_blocking(move || task.join().unwrap());
-        assert_eq!(left.await.unwrap(), 0);
+        assert_eq!(left.await.unwrap().survivors, 0);
         drop(client);
     });
 }

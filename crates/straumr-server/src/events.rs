@@ -174,7 +174,10 @@ pub enum ListenerEvent {
     /// is how it was at that moment: some may have been about to end. The tasks of a Tokio
     /// server are over by the time this is told, while the threads of a blocking one can still run
     /// and have more to report. There is none from a server whose run was dropped or has panicked.
-    Drained { survivors: usize },
+    Drained {
+        survivors: usize,
+        reason: crate::DrainReason,
+    },
     /// The task of a connection has panicked outside of anything that is told as
     /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
     #[cfg(feature = "tokio")]
@@ -364,8 +367,9 @@ impl fmt::Debug for ListenerEvent {
             Self::Stopping { forced } => {
                 f.debug_struct("Stopping").field("forced", forced).finish()
             }
-            Self::Drained { survivors } => f
+            Self::Drained { survivors, reason } => f
                 .debug_struct("Drained")
+                .field("reason", reason)
                 .field("survivors", survivors)
                 .finish(),
             #[cfg(feature = "tokio")]
@@ -519,9 +523,10 @@ impl ListenerEvent {
                 server,
                 forced: *forced,
             },
-            Self::Drained { survivors } => Event::ServerDrained {
+            Self::Drained { survivors, reason } => Event::ServerDrained {
                 server,
                 survivors: *survivors,
+                reason: *reason,
             },
             #[cfg(feature = "tokio")]
             Self::TaskPanicked { id, listener, .. } => Event::ServerTaskPanicked {

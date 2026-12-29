@@ -120,7 +120,7 @@ impl Running {
     /// It has all its listeners. The clients here use the one at `addr`.
     pub fn serving(addr: SocketAddr, server: straumr_server::web::blocking::Server) -> Self {
         let stop = server.shutdown_handle();
-        Self::on_thread(addr, stop, move || server.serve().unwrap())
+        Self::on_thread(addr, stop, move || server.serve().unwrap().survivors)
     }
 }
 
@@ -132,7 +132,7 @@ pub type Stopped = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 impl Running<tokio::sync::watch::Sender<bool>> {
     /// On a runtime of its own, with one thread. The listeners are made in there, by
     /// [`on_tokio`].
-    pub fn on_runtime<F: Future<Output = std::io::Result<()>>>(
+    pub fn on_runtime<T, F: Future<Output = std::io::Result<T>>>(
         addr: SocketAddr,
         serve: impl FnOnce(Stopped) -> F + Send + 'static,
     ) -> Self {

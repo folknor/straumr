@@ -401,6 +401,7 @@ events! {
         connection: ServerConnection,
     },
     ServerDrained {
+        reason: crate::DrainReason,
         server: Option<ServerId>,
         survivors: usize,
     },

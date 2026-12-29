@@ -49,7 +49,9 @@ impl Serving {
                     None => server.tcp(listener),
                 };
                 let handle = server.shutdown_handle();
-                let thread = name.spawn(move || server.serve()).map_err(failed)?;
+                let thread = name
+                    .spawn(move || server.serve().map(|report| report.survivors))
+                    .map_err(failed)?;
                 (Box::new(move || handle.shutdown()), None, thread)
             } else {
                 listener.set_nonblocking(true).map_err(failed)?;
@@ -69,7 +71,7 @@ impl Serving {
                     match acceptor {
                         Some(acceptor) => server.tls(listener, acceptor, stopped).await?,
                         None => server.tcp(listener, stopped).await?,
-                    }
+                    };
                     Ok(0)
                 };
                 // The accept loop is on this thread, as that of a `tokio::main` is.
@@ -109,7 +111,7 @@ impl Serving {
                     event,
                     ListenerEvent::Listening { .. }
                         | ListenerEvent::Stopping { forced: false }
-                        | ListenerEvent::Drained { survivors: 0 }
+                        | ListenerEvent::Drained { survivors: 0, .. }
                 )
             })
             .collect();

@@ -215,6 +215,7 @@ impl Event {
             Self::ServerDrained {
                 server,
                 survivors: 1..,
+                ..
             }
             | Self::ServerStopping {
                 server,

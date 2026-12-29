@@ -982,7 +982,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
                     cause: crate::FailureCause::Cancelled(Cancelled::DrainExpired),
                     ..
                 } => "failure",
-                ListenerEvent::Drained { survivors: 1 } => "drained",
+                ListenerEvent::Drained { survivors: 1,.. } => "drained",
                 other => panic!("{other:?}"),
             })
             .collect();

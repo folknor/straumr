@@ -567,7 +567,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
                 ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
             ));
             stop.shutdown();
-            assert_eq!(serving.join().unwrap(), 0);
+            assert_eq!(serving.join().unwrap().survivors, 0);
             assert!(without_the_end(events).is_empty());
         }
     }
@@ -748,7 +748,7 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         ));
         drop(stream);
         stop.shutdown();
-        assert_eq!(serving.join().unwrap(), 0);
+        assert_eq!(serving.join().unwrap().survivors, 0);
         assert!(without_the_end(events).is_empty(), "reported twice");
     }
 }

@@ -517,7 +517,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             }
         }
         match serving.join() {
-            Ok(left) => assert!(left == 1 && cut != Cut::Unwound, "{at}: {left}"),
+            Ok(left) => assert!(left.survivors == 1 && cut != Cut::Unwound, "{at}: {left:?}"),
             Err(panic) => {
                 let said = panic.downcast_ref::<&str>();
                 assert_eq!(said, Some(&"test clock panic"), "{at}");

@@ -230,7 +230,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
     c.read_to_end(&mut out).unwrap();
     assert!(out.starts_with(b"HTTP/1.1 400 "));
     stop.shutdown();
-    assert_eq!(join.join().unwrap(), 0);
+    assert_eq!(join.join().unwrap().survivors, 0);
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn swallowed_cancellation_cannot_send_a_response() {
     c.read_to_end(&mut out).unwrap();
     assert!(out.is_empty());
     stop.shutdown();
-    assert_eq!(join.join().unwrap(), 0);
+    assert_eq!(join.join().unwrap().survivors, 0);
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
     c.read_to_end(&mut out).unwrap();
     assert!(out.starts_with(b"HTTP/1.1 204 "));
     stop.shutdown();
-    assert_eq!(join.join().unwrap(), 0);
+    assert_eq!(join.join().unwrap().survivors, 0);
 }
 
 /// A server whose handlers wait for an answer that `replies` has the other end of, until
@@ -316,7 +316,7 @@ impl Waits {
                     answer.map(|()| Response::new(straumr_server::FinalStatus::OK))
                 })
             });
-            served.unwrap()
+            served.unwrap().survivors
         };
         Self {
             server: support::Running::on_thread(addr, stop, serve),
@@ -506,7 +506,7 @@ fn an_answer_that_comes_after_an_abort_is_too_late() {
                 waited.map(|_| Response::new(straumr_server::FinalStatus::OK))
             })
         });
-        served.unwrap()
+        served.unwrap().survivors
     };
     let server = support::Running::on_thread(addr, stop, serve);
     let _peer = server.send(POST);

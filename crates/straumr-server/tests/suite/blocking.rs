@@ -38,7 +38,7 @@ fn a_stop_from_before_the_channel_is_told_in_order() {
             }
         }
         let (tx, events) = mpsc::sync_channel(8);
-        assert_eq!(server.with_events(tx).serve(echo).unwrap(), 0);
+        assert_eq!(server.with_events(tx).serve(echo).unwrap().survivors, 0);
         // The handle is still there, and holds nothing open.
         let (rest, end) = support::split(events);
         assert!(rest.is_empty(), "{rest:?}");
@@ -636,7 +636,7 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
         c.read_to_end(&mut tail).unwrap();
         assert!(tail.is_empty());
         drop(c);
-        assert_eq!(join.join().unwrap(), 0);
+        assert_eq!(join.join().unwrap().survivors, 0);
         assert_eq!(rx.iter().count(), 1);
         assert_eq!(stop.stats().connections().open, 0);
     }
@@ -698,7 +698,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         }
         assert_eq!(stop.wait(patience()), 0);
         let left = join.join().unwrap();
-        assert!(left == 0 || abort || drain.is_zero());
+        assert!(left.survivors == 0 || abort || drain.is_zero());
         assert_eq!(rx.iter().count(), 1);
         // The server closed them itself, which is no failure of theirs.
         let failures = support::without_the_end(failures);
@@ -738,7 +738,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
         stop.abort();
         let survivors = join.join().unwrap();
         if stuck {
-            assert_eq!(survivors, 1);
+            assert_eq!(survivors.survivors, 1);
             assert_eq!(stop.wait(Duration::ZERO), 1);
             release.send(()).unwrap();
         }

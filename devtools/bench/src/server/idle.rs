@@ -513,7 +513,7 @@ impl Running {
                 }
             }
         };
-        let thread = thread().spawn(move || runtime.block_on(serve))?;
+        let thread = thread().spawn(move || runtime.block_on(serve).map(drop))?;
         Ok((Box::new(|| drop(tx)), thread))
     }
 

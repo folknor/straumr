@@ -881,7 +881,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
     let serving = std::thread::spawn(move || server.serve());
     talk(addr, &stop.stats(), &clock);
     stop.shutdown();
-    assert_eq!(serving.join().unwrap().unwrap(), 0);
+    assert_eq!(serving.join().unwrap().unwrap().survivors, 0);
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

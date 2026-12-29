@@ -65,6 +65,14 @@ mod failure;
 mod goodbye;
 mod locks;
 mod pace;
+pub use straumr_diagnostics::DrainReason;
+/// How a server finished. The count is taken when the drain ends, before
+/// lingering work can leave or be cancelled by the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainReport {
+    pub reason: DrainReason,
+    pub survivors: usize,
+}
 pub use events::{
     Connections, EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, ServerStats,
     Streak, WaitsFor, next_connection_id,

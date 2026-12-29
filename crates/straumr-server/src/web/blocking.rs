@@ -250,7 +250,7 @@ impl Server {
     /// are left, the drain time has ended, or it was aborted. One counts from
     /// its handshake on until it is closed, with a request in progress or as
     /// an upgraded session.
-    pub fn serve(self) -> io::Result<usize> {
+    pub fn serve(self) -> io::Result<crate::DrainReport> {
         self.validate()?;
         self.events.stop.configure(
             Arc::clone(self.config.transport.clocks.clock()),

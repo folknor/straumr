@@ -107,7 +107,7 @@ fn on_threads(
     assert_eq!(told, expected);
     let answers = vec![ask(addrs[0]), ask(addrs[0])];
     stop.shutdown();
-    assert_eq!(serving.join().unwrap(), 0);
+    assert_eq!(serving.join().unwrap().survivors, 0);
     (stop.stats().server(), answers, addrs)
 }
 
