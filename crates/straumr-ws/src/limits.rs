@@ -127,6 +127,20 @@ impl Default for Limits {
     }
 }
 
+const _: () = assert!(Limits::DEFAULT_MAX_FRAME == Limits::new().max_frame());
+
+const fn frame_budget(budget: Budget, bytes: u64) -> Result<(), InvalidLimit> {
+    if bytes < MAX_CONTROL_PAYLOAD as u64 {
+        return Err(InvalidLimit {
+            budget,
+            value: bytes,
+            min: MAX_CONTROL_PAYLOAD as u64,
+            max: u64::MAX,
+        });
+    }
+    Ok(())
+}
+
 impl Limits {
     /// Extra output bytes reserved for automatic frames and the Close.
     ///
@@ -139,26 +153,26 @@ impl Limits {
     pub const AUTOMATIC_HEADROOM: u64 = crate::conn::AUTOMATIC as u64;
 
     /// The default incoming frame budget: 16 MiB, a full default message.
-    pub const DEFAULT_MAX_FRAME: u64 = Self::DEFAULT_MAX_MESSAGE;
+    pub const DEFAULT_MAX_FRAME: u64 = Self::new().max_frame();
     /// The default outgoing frame payload: 1 MiB.
-    pub const DEFAULT_SEND_FRAME: u64 = 1024 * 1024;
+    pub const DEFAULT_SEND_FRAME: u64 = crate::tuning::DEFAULT_SEND_FRAME;
     /// The default incoming message budget: 16 MiB.
-    pub const DEFAULT_MAX_MESSAGE: u64 = 16 * 1024 * 1024;
+    pub const DEFAULT_MAX_MESSAGE: u64 = crate::tuning::DEFAULT_MAX_MESSAGE;
     /// The default pending-output budget: 32 MiB, a full default message
     /// plus framing with room to spare.
-    pub const DEFAULT_MAX_OUTPUT: u64 = 32 * 1024 * 1024;
+    pub const DEFAULT_MAX_OUTPUT: u64 = crate::tuning::DEFAULT_MAX_OUTPUT;
     /// The default input buffer: 64 KiB.
-    pub const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
+    pub const DEFAULT_INPUT_BUFFER: usize = crate::tuning::DEFAULT_INPUT_BUFFER;
     /// The default capacity kept in each buffer after use: 64 KiB.
-    pub const DEFAULT_RETAIN: usize = 64 * 1024;
+    pub const DEFAULT_RETAIN: usize = crate::tuning::DEFAULT_RETAIN;
     /// Default queued message allowance in the Tokio driver.
-    pub const DEFAULT_SEND_AHEAD: usize = 64 * 1024;
+    pub const DEFAULT_SEND_AHEAD: usize = crate::tuning::DEFAULT_SEND_AHEAD;
     /// Default byte budget for finding Close after the deadline.
-    pub const DEFAULT_CLOSE_SEARCH: usize = 1024 * 1024;
+    pub const DEFAULT_CLOSE_SEARCH: usize = crate::tuning::DEFAULT_CLOSE_SEARCH;
     /// The smallest input buffer: room for a whole masked control frame and a whole header (14 bytes) with space to spare.
-    pub const MIN_INPUT_BUFFER: usize = 256;
+    pub const MIN_INPUT_BUFFER: usize = crate::tuning::MIN_INPUT_BUFFER;
     /// The largest input buffer: 1 MiB.
-    pub const MAX_INPUT_BUFFER: usize = 1024 * 1024;
+    pub const MAX_INPUT_BUFFER: usize = crate::tuning::MAX_INPUT_BUFFER;
 
     /// The defaults (see the table on [`Limits`]).
     ///
@@ -197,13 +211,8 @@ impl Limits {
     /// assert_eq!(limits.max_frame(), 4096);
     /// ```
     pub const fn try_with_max_frame(mut self, bytes: u64) -> Result<Self, InvalidLimit> {
-        if bytes < MAX_CONTROL_PAYLOAD as u64 {
-            return Err(InvalidLimit {
-                budget: Budget::MaxFrame,
-                value: bytes,
-                min: MAX_CONTROL_PAYLOAD as u64,
-                max: u64::MAX,
-            });
+        if let Err(e) = frame_budget(Budget::MaxFrame, bytes) {
+            return Err(e);
         }
         self.frame = core::num::NonZeroU64::new(bytes);
         Ok(self)
@@ -270,13 +279,8 @@ impl Limits {
     /// assert_eq!(limits.send_frame(), 4096);
     /// ```
     pub const fn try_with_send_frame(mut self, bytes: u64) -> Result<Self, InvalidLimit> {
-        if bytes < MAX_CONTROL_PAYLOAD as u64 {
-            return Err(InvalidLimit {
-                budget: Budget::SendFrame,
-                value: bytes,
-                min: MAX_CONTROL_PAYLOAD as u64,
-                max: u64::MAX,
-            });
+        if let Err(e) = frame_budget(Budget::SendFrame, bytes) {
+            return Err(e);
         }
         self.send_frame = bytes;
         Ok(self)

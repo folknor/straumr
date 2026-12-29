@@ -158,7 +158,13 @@ where
         Err(Unopened::Failed(error)) => return Err(error.into()),
         Err(Unopened::Refused(refused, response)) => {
             let mut io = TokioIo(&mut stream, deadline.clone());
-            opening::refuse(&mut io, &response, connection).await;
+            opening::refuse(
+                &mut io,
+                &response,
+                connection,
+                straumr_http_core::RefusalDrain::DEFAULT,
+            )
+            .await;
             return Err(Error::Request(refused));
         }
     };

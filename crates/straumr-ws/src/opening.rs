@@ -21,7 +21,7 @@ use crate::{
 
 /// The time that `accept`, `accept_with`, `connect` and `connect_with` have for the whole
 /// opening handshake, in both drivers. Their `_until` forms take any other.
-pub const OPENING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const OPENING_TIMEOUT: std::time::Duration = crate::tuning::OPENING_TIMEOUT;
 
 pub(crate) trait OpeningIo {
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>>;
@@ -231,15 +231,20 @@ fn told(sent: &io::Result<()>, connection: u64) -> bool {
 }
 
 /// Sends a refusal, and [ends](goodbye) the connection behind it if it went out.
-pub(crate) async fn refuse(io: &mut impl RefusingIo, response: &[u8], connection: u64) {
+pub(crate) async fn refuse(
+    io: &mut impl RefusingIo,
+    response: &[u8],
+    connection: u64,
+    drain: straumr_http_core::RefusalDrain,
+) {
     let end = io.cap(Duration::MAX);
     let sent = within(end, send(io, response)).await;
     let sent = sent.filter(|_| !io.expired());
     let sent = sent.unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()));
     if told(&sent, connection) {
-        let end = io.cap(crate::tuning::GOODBYE_TIME);
+        let end = io.cap(drain.timeout);
         // It has done what it could, in time or not.
-        let _late = within(end, goodbye(io)).await;
+        let _late = within(end, goodbye(io, drain.bytes)).await;
     }
 }
 
@@ -251,7 +256,7 @@ pub(crate) async fn refuse(io: &mut impl RefusingIo, response: &[u8], connection
 /// It follows every refusal: that nothing was left by the last read says nothing about what is
 /// on its way. After a failed write it must not run, since the end of the output can
 /// send what a stream still holds.
-async fn goodbye(io: &mut impl RefusingIo) {
+async fn goodbye(io: &mut impl RefusingIo, mut left: usize) {
     // Whether or not the client hears of the end, it can have the refusal.
     let _ended = poll_fn(|cx| {
         let mut calls = 0;
@@ -264,7 +269,6 @@ async fn goodbye(io: &mut impl RefusingIo) {
         }
     })
     .await;
-    let mut left = crate::tuning::GOODBYE_BYTES;
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
         let mut calls = 0;

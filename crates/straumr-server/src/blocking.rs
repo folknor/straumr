@@ -92,7 +92,7 @@ use crate::{
     Phase, RequestHead, Response, ServerConn, UploadLimit,
     events::Whose,
     exchange::{
-        BLOCK, BodyBudget, Exchange, Head, HeadFailure, UploadNeed, UploadPump, UploadStep,
+        BodyBudget, Exchange, Head, HeadFailure, UploadNeed, UploadPump, UploadStep,
         declared_length, expectation_refusal, head_out,
     },
     failure::Failed,
@@ -449,7 +449,7 @@ impl Driver {
         };
         // A small one goes out in the same write. More of a large one would
         // save none: the stream is offered all of that at once.
-        if out.len() + body.len() <= BLOCK {
+        if out.len() + body.len() <= crate::tuning::COPY_REPLY {
             out.extend_from_slice(std::mem::take(&mut body));
         }
         let sent = self.io.output(stream, deadline, &[&out, body]);

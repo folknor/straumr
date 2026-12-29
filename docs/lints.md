@@ -202,7 +202,10 @@ that is off is fine there. The rule does not see an alias or a method of a trait
 
 A limit, a default or an interval has one home in each of these crates, with the reason for it beside
 it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
-for the engines and `src/x509/limits.rs` for trust. `http-core-tuning-owner`, `server-tuning-owner`,
+for the engines and `src/x509/limits.rs` for trust. WebSocket keeps its public and private choices in
+`src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
+and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
+`src/socket/tuning.rs` under `http-client-tuning-owner`. `http-core-tuning-owner`, `server-tuning-owner`,
 `tls-limits-owner` and `tls-trust-limits-owner` find a constant of a number or a time anywhere else in
 them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one without a name in the
 first two. What a format or a system gives stays where it is used, and is an exception in the rule.

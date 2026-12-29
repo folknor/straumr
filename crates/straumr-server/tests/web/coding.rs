@@ -386,19 +386,20 @@ fn noise(len: usize) -> Vec<u8> {
 #[cfg(feature = "compression")]
 #[test]
 fn a_small_body_is_compressed_ahead_of_its_head() {
-    use straumr_server::{BLOCK, FinalStatus, Method, web::Compression};
+    const EAGER: usize = 16 * 1024;
+    use straumr_server::{FinalStatus, Method, web::Compression};
     let ok = || Response::new(FinalStatus::OK);
     let text = |n: usize| b"{\"lat\":55.12,\"lon\":12.76},".repeat(n)[..n].to_vec();
     for coding in ["gzip", "zstd"] {
         for (body, accepts, coded, whole) in [
             (text(256), "", true, true),
-            (text(BLOCK), "", true, true),
-            (text(BLOCK + 1), "", true, false),
+            (text(EAGER), "", true, true),
+            (text(EAGER + 1), "", true, false),
             (noise(256), "", false, true),
-            (noise(BLOCK), "", false, true),
-            (noise(BLOCK), ", identity;q=0", true, true),
+            (noise(EAGER), "", false, true),
+            (noise(EAGER), ", identity;q=0", true, true),
             // It is not looked at ahead of its turn.
-            (noise(BLOCK + 1), "", true, false),
+            (noise(EAGER + 1), "", true, false),
         ] {
             let mut app = App::default();
             app.compress(Compression::default());

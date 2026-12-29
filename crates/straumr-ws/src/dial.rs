@@ -87,7 +87,7 @@ impl Default for Dialer {
 
 impl Dialer {
     /// Default budget for the full WebSocket opening handshake.
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+    pub const DEFAULT_TIMEOUT: Duration = crate::tuning::DIAL_TIMEOUT;
 
     /// A direct route, 30 seconds to be ready, TCP keepalive after 60.
     ///
@@ -832,4 +832,13 @@ fn connector_origin(url: &WsUrl) -> Result<straumr_http::OriginHost, crate::UrlE
         url.target(),
     )
     .ok_or(crate::UrlError::Connector)
+}
+
+#[test]
+fn settings_dialer() {
+    let d = Dialer::new();
+    let defaults = DialOptions::default();
+    assert_eq!(d.timeout, Dialer::DEFAULT_TIMEOUT);
+    assert_eq!(d.options.keepalive, defaults.keepalive);
+    assert_eq!(d.options.attempt_delay, defaults.attempt_delay);
 }

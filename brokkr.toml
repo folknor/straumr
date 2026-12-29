@@ -1561,7 +1561,7 @@ pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|us
 except = ['\bconst (?:LIVE|STOPPED|ABANDONED): u8 =', '\bconst (?:RUNG|BELL): (?:u64|usize) =', '\bconst DAY: u64 =', '\bconst LONGEST: Duration = Duration::from_millis\(i32::MAX as u64\)', '\bconst MOST: usize = BLOCK\b', '\bconst (?:FILE_\w+|SHARE_ALL|OBJ_CASE_INSENSITIVE): u32 =']
 require_live_paths = true
 paths = ["crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-server/src/tuning.rs", "crates/straumr-server/src/web/compress/**/*.rs"]
+exclude = ["crates/straumr-server/src/tuning.rs", "crates/straumr-server/src/web/compress/deflate/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "declare it in crates/straumr-server/src/tuning.rs, or except it here if a format or a system gives it"
@@ -1589,7 +1589,7 @@ pattern = '\b(?:max|min|new|at_least|BodyLimit|with_capacity|saturating_mul)\((?
 except = ['\[u8; (?:24|29)\]', '\blet mut digits = \[0u8; (?:16|20)\]', '\bline\.len\(\)\.min\(13\)', '\bend: end\.min\(12\)', '\bconst PSEUDO: usize = 198 \+ 5 \+ 4 \+ 28 \+ PROTOCOL_ROOM;', '\bsaturating_mul\(10\)', '^\s*\(1 << 4\) \| \(1 << 6\)']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs", "crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs", "crates/straumr-http-core/src/h2/hpack/huffman.rs", "crates/straumr-http-core/src/h2/hpack/tables.rs", "crates/straumr-http-core/src/grammar/class.rs", "crates/straumr-server/src/web/compress/**/*.rs"]
+exclude = ["crates/straumr-http-core/src/tuning.rs", "crates/straumr-server/src/tuning.rs", "crates/straumr-http-core/src/h2/hpack/huffman.rs", "crates/straumr-http-core/src/h2/hpack/tables.rs", "crates/straumr-http-core/src/grammar/class.rs", "crates/straumr-server/src/web/compress/deflate/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "give the size a name in the tuning.rs of the crate, or except it here if a format gives it"
@@ -1768,11 +1768,11 @@ test_code = "skip"
 except = ['\bconst (?:UNICODE|REQUEST_TARGET|NTLM|ALWAYS_SIGN|EXTENDED_SESSION_SECURITY|TARGET_INFO|VERSION|KEY_128|KEY_56|FLAGS|ERROR_FILE_NOT_FOUND|ERROR_IO_PENDING|UTF8): u32\b']
 message = "declare proxy bounds and defaults in crates/straumr-proxy/src/tuning.rs"
 
-# This goes by the form: a constant that is not public and is a bare number or time was
-# chosen by us. What the protocol fixes is public or derived, and so are the defaults.
+# Wire widths from RFC 6455 stay with the frame codec.
 [[textlint]]
 name = "ws-tuning-owner"
-pattern = '^\s*(?:pub\([a-z]+\) )?const \w+: (?:u8|u16|u32|u64|usize|Duration) = (?:[0-9]|Duration::from_)'
+pattern = '^\s*(?:pub(?:\([^)]*\))? )?const \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) = (?:[0-9]|(?:\w+::)*Duration::from_)|\bwith_capacity\(\d|\bDuration::from_(?:secs|millis|micros)\(\d'
+except = ['pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
 require_live_paths = true
 paths = ["crates/straumr-ws/src/**/*.rs"]
 exclude = ["crates/straumr-ws/src/tuning.rs"]

@@ -15,11 +15,16 @@ use std::time::Duration;
 #[cfg(any(feature = "web", feature = "tls"))]
 use straumr_time::MAX_WAIT;
 
+/// Total budget for connecting and accepting a Windows wake socket.
+#[cfg(any(windows, test))]
+pub(crate) const WAKE_SETUP: Duration = Duration::from_secs(1);
+
 // The defaults of `TransportConfig`. Its `read_slice` is `SAMPLE`.
 
 pub(crate) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
-pub(crate) const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
+pub(crate) const DEFAULT_LINGER_TIMEOUT: Duration =
+    straumr_http_core::RefusalDrain::DEFAULT.timeout;
+pub(crate) const DEFAULT_LINGER_BYTES: usize = straumr_http_core::RefusalDrain::DEFAULT.bytes;
 
 // Those of `HeadTimeouts`, and in `ExchangeConfig::streaming`.
 
@@ -202,4 +207,34 @@ pub(crate) mod web {
     /// Bytes of an upload that the driver gathers for a handler on another thread, if they are
     /// there, before it hands them over. Each time costs the two threads a wake each.
     pub(crate) const HANDED_OVER: usize = 64 * 1024;
+}
+
+/// Copy a small reply into the head in one operation, independently of Pace.
+pub(crate) const COPY_REPLY: usize = 16 * 1024;
+/// Bound eager work even for HEAD. Larger bodies stream without a size comparison.
+#[cfg(feature = "compression")]
+pub(crate) const EAGER_COMPRESSION: usize = 16 * 1024;
+
+#[cfg(feature = "tls")]
+pub(crate) mod certificate {
+    const DAY: u64 = 86400;
+    /// Allow skew in the verifier's wall clock.
+    pub(crate) const BACKDATE: u64 = DAY;
+    pub(crate) const LIFETIME: u64 = 365 * DAY;
+    /// Warn strictly below this fraction of the original validity.
+    pub(crate) const WARNING_DIVISOR: u128 = 10;
+}
+
+#[test]
+fn settings_callback_docs() {
+    let listener = include_str!("blocking/listener.rs");
+    assert!(listener.contains(&format!("up to {SPARE_BELLS} handlers")));
+    assert_eq!(DEFAULT_WORKER_IDLE_TIMEOUT, Duration::from_secs(10));
+    assert!(listener.contains("ten idle seconds"));
+    let cfg = crate::blocking::Config::default();
+    let n = cfg.admission.max_connections;
+    let mb = cfg.collection_limit.0 >> 20;
+    let docs = include_str!("blocking.rs");
+    assert!(docs.contains(&format!("{n} connections can each collect {mb} MiB")));
+    assert!(docs.contains(&format!("for {} MiB of body data", n as u64 * mb)));
 }

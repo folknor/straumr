@@ -60,7 +60,7 @@ pub use stream::Stream;
 #[cfg(feature = "tokio")]
 pub type AsyncStream = straumr_tls::TlsStream<tokio::net::TcpStream>;
 
-const DAY: u64 = 86400;
+use crate::tuning::certificate::{BACKDATE, LIFETIME};
 
 fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
@@ -245,10 +245,10 @@ impl Identity {
             .ok_or_else(|| io::Error::other("certificate clock unavailable"))?
             .as_secs();
         let expires = now
-            .checked_add(365 * DAY)
+            .checked_add(LIFETIME)
             .ok_or_else(|| io::Error::other("certificate expiry is out of range"))?;
         let validity = Validity::new(
-            Time::from_unix(now.saturating_sub(DAY)),
+            Time::from_unix(now.saturating_sub(BACKDATE)),
             Time::from_unix(expires),
         );
         let (cert, key) = Certificate::loopback_server_with_rng(&validity, names, rng)

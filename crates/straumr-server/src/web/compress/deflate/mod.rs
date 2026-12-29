@@ -34,7 +34,14 @@ const HASH_BITS: u32 = 13;
 /// beside the seven bits that a flush may leave.
 const LIT_LIMIT: u32 = 14;
 /// Literals are copied and coded in groups, which may reach past the last one.
-const SLACK: usize = 16;
+const COPY_WIDTH: usize = 16;
+const SLACK: usize = COPY_WIDTH;
+const MATCH_SHIFT: usize = (size_of::<u64>() - MIN_MATCH) * 8;
+const _: () = assert!(MIN_MATCH >= 3 && MIN_MATCH <= 8 && COPY_WIDTH == 2 * size_of::<u64>());
+const STEP_SHIFT: usize = 5;
+const STEP_START: usize = 1 << STEP_SHIFT;
+const STEP_CYCLE: usize = 256;
+const STEP_INCREMENT: usize = 35;
 
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -193,7 +200,7 @@ fn load64(buf: &[u8], at: usize) -> u64 {
 /// Of the low five bytes.
 #[inline(always)]
 fn hash(v: u64) -> usize {
-    ((v << 24).wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - HASH_BITS)) as usize
+    ((v << MATCH_SHIFT).wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - HASH_BITS)) as usize
 }
 /// How far two places agree, up to `max`. They do for the first sixteen bytes.
 fn common(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
@@ -337,11 +344,11 @@ impl Deflater {
         let mut from = s;
         let lits = &mut self.lits[..];
         let mut nlits = 0;
-        'block: while s + 16 < end {
+        'block: while s + COPY_WIDTH < end {
             // The longer nothing is found, the fewer places are tried, down to
             // one in eight to fifteen. That is another one each time, or repetition
             // at some distances would be passed by for good.
-            let mut step = 32;
+            let mut step = STEP_START;
             let (dist, x) = loop {
                 let v = load64(buf, s);
                 let slot = &mut head[hash(v)];
@@ -351,16 +358,16 @@ impl Deflater {
                 let x = v ^ load64(buf, s - dist.min(HISTORY));
                 let farthest = (s - valid).min(HISTORY);
                 // One branch for both, as either alone is hard to predict.
-                if (x << 24 == 0) & (dist.wrapping_sub(1) < farthest) {
+                if (x << MATCH_SHIFT == 0) & (dist.wrapping_sub(1) < farthest) {
                     break (dist, x);
                 }
-                s += step >> 5;
-                step = if step < 256 {
+                s += step >> STEP_SHIFT;
+                step = if step < STEP_CYCLE {
                     step + 1
                 } else {
-                    256 + (step + 35) % 256
+                    STEP_CYCLE + (step + STEP_INCREMENT) % STEP_CYCLE
                 };
-                if s + 16 >= end {
+                if s + COPY_WIDTH >= end {
                     break 'block;
                 }
             };
@@ -376,9 +383,9 @@ impl Deflater {
             freq.len[usize::from(LENGTH_CODE[usize::from(seq.len)]) & 31] += 1;
             freq.dist[usize::from(seq.dist_code) & 31] += 1;
             // Sixteen at once, as few runs are longer.
-            lits[nlits..nlits + 16].copy_from_slice(&buf[from..from + 16]);
-            if run > 16 {
-                lits[nlits + 16..nlits + run].copy_from_slice(&buf[from + 16..s]);
+            lits[nlits..nlits + COPY_WIDTH].copy_from_slice(&buf[from..from + COPY_WIDTH]);
+            if run > COPY_WIDTH {
+                lits[nlits + COPY_WIDTH..nlits + run].copy_from_slice(&buf[from + COPY_WIDTH..s]);
             }
             nlits += run;
             self.seqs.push(seq);

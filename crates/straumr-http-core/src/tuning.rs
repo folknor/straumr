@@ -124,3 +124,17 @@ const _: () = assert!(INPUT_FRAMES >= 1);
 pub(crate) const fn input_capacity(payload: u32) -> usize {
     INPUT_FRAMES * (crate::h2::frame::HEADER_LEN + payload as usize)
 }
+
+/// Work after writing a refusal, giving the peer time to read it before a reset.
+#[derive(Debug, Clone, Copy)]
+pub struct RefusalDrain {
+    pub timeout: std::time::Duration,
+    pub bytes: usize,
+}
+impl RefusalDrain {
+    /// Shared by HTTP and WebSocket servers.
+    pub const DEFAULT: Self = Self {
+        timeout: std::time::Duration::from_secs(1),
+        bytes: 1024 * 1024,
+    };
+}

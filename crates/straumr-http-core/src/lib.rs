@@ -73,6 +73,7 @@ pub use redact::Hidden;
 mod server;
 pub mod status;
 mod tuning;
+pub use tuning::RefusalDrain;
 pub mod wire;
 mod write;
 

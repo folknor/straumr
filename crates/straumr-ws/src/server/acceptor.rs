@@ -238,7 +238,7 @@ impl Acceptor {
             return Ok(None);
         };
         // budget: max_head: the 101 response (`write_response`)
-        let mut response = Vec::with_capacity(160);
+        let mut response = Vec::with_capacity(crate::tuning::RESPONSE_RESERVE);
         let mut connection = handshake.accept(&self.policy, &mut response)?;
         let rest = bytes.get(head_len..).unwrap_or(&[]);
         connection.feed_all(rest);

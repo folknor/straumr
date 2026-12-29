@@ -384,7 +384,7 @@ impl Reply {
     /// [worth it](Compression::worth_compressing) is sent as it is, but not to a
     /// client that refuses that.
     ///
-    /// A buffered body of up to [`BLOCK`](crate::BLOCK) bytes is compressed right here, also in
+    /// A buffered body of up to 16 KiB is compressed right here, also in
     /// answer to HEAD. It stays a buffered one with a length, and is left as it is if it does
     /// not get shorter and the client accepts identity. Any other is compressed
     /// as it is sent, and its length is not known before. The encoder gives
@@ -450,7 +450,11 @@ impl Reply {
         // An explicit empty body has a known encoded length too. A bare
         // Response::new must still tell HEAD nothing about the length of GET.
         let small = match (self.response.outgoing_body(), self.response.body_bytes()) {
-            (crate::OutgoingBody::Full(_), Some(body)) if body.len() <= BLOCK => body,
+            (crate::OutgoingBody::Full(_), Some(body))
+                if body.len() <= crate::tuning::EAGER_COMPRESSION =>
+            {
+                body
+            }
             _ => {
                 return self
                     .header("content-encoding", coding)

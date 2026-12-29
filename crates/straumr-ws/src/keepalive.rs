@@ -112,9 +112,9 @@ impl Default for Keepalive {
 
 impl Keepalive {
     /// Default time to wait for the peer's Close.
-    pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+    pub const DEFAULT_CLOSE_TIMEOUT: Duration = crate::tuning::DEFAULT_CLOSE_TIMEOUT;
     /// Default time to complete an incoming message.
-    pub const DEFAULT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(60);
+    pub const DEFAULT_MESSAGE_TIMEOUT: Duration = crate::tuning::DEFAULT_MESSAGE_TIMEOUT;
 
     /// Pings and the idle timeout off. The default close and message
     /// deadlines ensure that a peer that starts a message and stops sending does not

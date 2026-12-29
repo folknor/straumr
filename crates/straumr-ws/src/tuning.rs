@@ -8,10 +8,6 @@ pub(crate) const TURN: usize = 64;
 pub(crate) const REPORTS_KEPT: usize = 8;
 /// Stack buffer for opening and idle reads.
 pub(crate) const STACK_READ: usize = 4096;
-/// How long to wait for a refused client to close, and how much to throw away of what
-/// it still sends. As much as straumr-server does by default.
-pub(crate) const GOODBYE_TIME: core::time::Duration = core::time::Duration::from_secs(1);
-pub(crate) const GOODBYE_BYTES: usize = 1024 * 1024;
 /// Offered names across all subprotocol fields.
 pub(crate) const MAX_PROTOCOLS: usize = 64;
 /// The largest opening request, request line and fields together, that a server reads and
@@ -42,3 +38,33 @@ pub(crate) const OUT_COMPACT: usize = 64 * 1024;
 /// times them (or the input buffer, when more). A 1 MiB frame then regrows
 /// once, from 64 KiB, instead of doubling up from the first read.
 pub(crate) const AHEAD_FACTOR: usize = 8;
+
+// Independent buffer budgets even where the initial sizes agree.
+pub(crate) const DEFAULT_SEND_FRAME: u64 = 1024 * 1024;
+pub(crate) const DEFAULT_MAX_MESSAGE: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT: u64 = 32 * 1024 * 1024;
+pub(crate) const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
+pub(crate) const DEFAULT_RETAIN: usize = 64 * 1024;
+pub(crate) const DEFAULT_SEND_AHEAD: usize = 64 * 1024;
+pub(crate) const DEFAULT_CLOSE_SEARCH: usize = 1024 * 1024;
+pub(crate) const MIN_INPUT_BUFFER: usize = 256;
+pub(crate) const MAX_INPUT_BUFFER: usize = 1024 * 1024;
+#[cfg(feature = "dial")]
+pub(crate) const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const DEFAULT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const DEFAULT_MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const OPENING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reservation for a typical switching-protocols answer. Longer answers grow.
+pub(crate) const RESPONSE_RESERVE: usize = 160;
+
+#[test]
+fn settings_guide() {
+    let guide = include_str!("../../../docs/timeouts-and-errors.md");
+    assert!(guide.contains(&format!("from {HEAD_MIN} B to {} MiB", HEAD_MOST >> 20)));
+    assert!(guide.contains(&format!(
+        "Input buffer ({MIN_INPUT_BUFFER} B to {} MiB)",
+        MAX_INPUT_BUFFER >> 20
+    )));
+    assert!(guide.contains(&format!("at least {} KiB per read", SEARCH_READ >> 10)));
+}

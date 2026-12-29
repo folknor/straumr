@@ -97,22 +97,6 @@ Use a time tuning module with named choices, separate OS constraints and derived
 
 **Buffer labels describe thresholds, not total retained bytes.** Blocking `read_loop` reads a whole IO_BUFFER before waiting, checks the previous length against RECEIVE_BUFFER and then appends the whole result. At one byte below the threshold the shared queue can reach RECEIVE_BUFFER + IO_BUFFER - 1, plus another read in the worker. The outgoing vector can refill up to SEND_BUFFER while the writer owns another swapped batch of that size. The session queue is additional. These are finite. Document the aggregate allocation model or enforce byte credits across worker and queue. Test near-full short reads and a held writer. Preserve `a_full_receive_buffer_does_not_delay_the_end_of_input` when changing read-ahead.
 
-## SET-011 - The rule for WebSocket's numbers misses the public ones
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**The tuning rule misses several kinds of chosen number.** In `brokkr.toml`, `ws-tuning-owner` matches private or restricted-visibility numeric constants and the short spelling of Duration. The public defaults and input bounds in `src/limits.rs`, the public `OPENING_TIMEOUT` in `src/opening.rs` and an inline initial response capacity of 160 in `Acceptor::finish` are outside it. Even the qualified type and initializer used for `GOODBYE_TIME` would escape it if moved. The 160 is a reservation hint, not a bound on the response. `src/tuning.rs` has the internal thresholds and opening budgets, while `Keepalive` in the adjacent driver scope has two more public defaults. Adopt the inventory pattern in commit 75be4664's server tuning module. Put choices there and derive public constants from them, or explicitly index the public owners there. Extend the rule to public and qualified declarations with exceptions for wire constants, and require a named capacity or computed size at allocation sites. A lint can check the spellings. Review must still decide whether two equal numbers mean the same thing. The three 64 KiB defaults for input, retention and send-ahead are independent.
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The tuning rule misses public defaults.** `src/tuning.rs` holds private budgets. `Dialer::DEFAULT_TIMEOUT` in `src/dial.rs` owns 30 seconds, `Keepalive` in `src/keepalive.rs` owns 5 and 60 seconds, and `src/opening.rs` owns the 10 second `OPENING_TIMEOUT`. These are distinct policies. The `ws-tuning-owner` pattern in `brokkr.toml` misses plain `pub const`, qualified duration names and inline constructor expressions. The numbers section of `docs/lints.md` omits this rule. Put the values and rationale in tuning, derive the public constants therefrom, cover both visibility forms and qualified paths, and add lint fixtures. Keep the API table checks in `straumr-family-tests/tests/settings.rs::guide_websocket`. They already compare most public values correctly. The dial default check, however, depends on two initializer fields being adjacent in the source. A crate-local assertion on the constructed dialer or an inspectable settings value would test what actually takes effect.
-
-## SET-012 - Two choices of the server's certificates are not in its list
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Two TLS lifetime choices bypass the tuning inventory.** `tls.rs::Identity::self_signed_with_sources` uses one day of backdating and `365 * DAY` after issuance. `tls/aging.rs::stage` encodes the warning fraction as multiplication by 10. A day is a unit explicitly excepted in `brokkr.toml`. The number of days and fraction are policy. Neither the named-duration nor the named-size pattern catches these expressions. Name them in `tuning.rs`, distinguish backdating from forward lifetime and keep the strict inequality. Extend the aging boundary tests with a generated certificate checked against the supplied wall clock. Check the fraction in the diagnostics rustdoc and guide against the named policy, or generate their wording. The existing time and entropy injection points are useful.
-
 ## SET-014 - The rules on TLS limits miss the connector, tables and platform codes
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -129,32 +113,6 @@ The existing limits lints cover declared numeric constants in selected modules. 
 
 Put chosen verification limits in the trust inventory, keep the public associated constant as its projection, and extend `tls-trust-limits-owner` and the guide checks to the registry. Preserve the generation assertion and size boundary tests. Check the 2048 claims in `policy.rs`, `docs/security.md` and `docs/tls-trust.md` against the public policy. Avoid coupling the log policy to profile tuning.
 
-## SET-016 - The time to drain after a refusal is written by the server and by WebSocket
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Two owners for the end of a refusal.** `GOODBYE_TIME/BYTES` explicitly follow `straumr-server/src/tuning.rs::DEFAULT_LINGER_TIMEOUT/BYTES`. Both are 1 s and 1 MiB. The family test pins WebSocket source text to literals, with no equality check against the server. The protocol crate has no server dependency. Keep that boundary and put a shared refusal-drain default in a common HTTP layer, or have a family test compare both effective defaults. The private WebSocket pair cannot be varied per test or application. Give the shared drain operation a budget parameter so tests can exercise exhaustion with a small allowance and an injected deadline. The outer opening deadline already caps it.
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Two copies of the refusal drain policy agree today.** `GOODBYE_TIME/BYTES` explicitly promise the server defaults. `straumr-server/src/tuning.rs` spells them again as `DEFAULT_LINGER_TIMEOUT/BYTES` (one second and one MiB). Neither driver should have to depend on the server for these. Put the pair in the shared HTTP layer or compare both against each other in a family test. The present family test pins the WS declarations, both cap expressions and prose by source strings. `tests/refusals.rs` exercises the behavior. Pass a drain policy into the shared opening routine so tests can vary either dimension independently. Keep the whole opening as the outer bound. The equal-sized late Close search and the one-second wait for a final answer have different jobs.
-
-## SET-017 - Parked sessions and WebSocket have the same limit on output by hand
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Shared numeric defaults and derived limits.** The 32 MiB parked-session default in server tuning explicitly tracks `straumr-ws/src/limits.rs::DEFAULT_MAX_OUTPUT`. They agree today. Separate crate ownership avoids coupling the server to WebSockets. Add a direct cross-crate equality assertion to the family settings test alongside the existing guide checks, or remove the equality promise if these are independent budgets. The same test already compares worker idle defaults across drivers. `Ahead::MOST = BLOCK` is a deliberate name for a derived size, explicitly allowed by server-tuning-owner and tested using MOST. No second literal is needed. `quiet::Patience::of` centralizes the half-silence rule and its one-nanosecond zero interval is explicitly tested. Preserve those derivations.
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Some copies are justified and have different levels of protection.** `straumr-family-tests/tests/settings.rs` checks the guide tables against live settings and the admission summary in `docs/security.md`. Independent expected values in `lib.rs::server_timeouts_and_retries` also pin a subset. Keep these external contracts. The callback server rustdoc separately spells ten idle seconds and 32 spare bells, and `blocking::Config` spells 256 connections, 1 MiB each and their product. Link to the checked inventory or add documentation assertions for these prose copies. `tuning::web::DEFAULT_SESSION_OUTPUT` says it follows the WebSocket default and spells 32 MiB independently of `straumr_ws::Limits::DEFAULT_MAX_OUTPUT`. They agree. The server only needs WebSocket as a dev dependency here. Use that dependency for a direct equality test instead of checking another literal in `web/blocking/tests.rs` if parity is intended. Equal unrelated durations in tuning do not need coupling.
-
-## SET-018 - The default frame of WebSocket is a constant that changes nothing
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**The public default frame constant is descriptive.** `Limits::DEFAULT_MAX_FRAME` aliases DEFAULT_MAX_MESSAGE. `new` stores None and `max_frame` uses the current message limit with a control-payload floor. Changing the advertised constant alone changes no behavior. Derive it from the effective default getter and assert equality at compile time. The frame and send-frame setters also duplicate the same lower-bound check and InvalidLimit construction. Use a validated payload-budget type or a shared const constructor keyed by Budget, and table-test both setters and the dependent default.
-
 ## SET-019 - Sizes of SFTP that depend on each other are checked unevenly
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
@@ -164,22 +122,6 @@ Put chosen verification limits in the trust inventory, keep the public associate
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
 
 `types.rs` hardcodes ChunkSize::MAX and asserts equality with MAX_PACKET minus OVERHEAD. `Client::read_chunk/write_chunk` recompute that room, with different peer constraints. `limits.rs` already owns the constants. Derive the maximum there. `api.rs::transfer_limits` correctly delegates to the same calculations as the transfers.
-
-## SET-026 - The block of the server is also a rule for compression, for time and for copies
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**A timing and allocation constant doubles as compression policy.** The eager compression cutoff in `compress_for` is the driver's `BLOCK`, ultimately the server's 16 KiB transfer size. Changing transfer size changes which bodies get a known length, a size comparison and eager work for HEAD. Give this decision a named tuning value even if derived from BLOCK, document the coupling and test both sides independently of the read chunk size. `tests/web/coding.rs::a_small_body_is_compressed_ahead_of_its_head` is the natural boundary test.
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`tuning::BLOCK` is the public unit of progress in Pace, a buffering unit for web producers, a compression cutoff and the callback threshold for copying a body into the head buffer. Changing a copy threshold should not silently change time allowed per byte. Give independently tunable thresholds their own names even if their defaults are derived from BLOCK.
-
-## SET-028 - The encoder's exception covers more than its algorithm
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**The encoder exception covers more than the algorithm.** After 75be4664, `server-tuning-owner` and `http-named-sizes` exempt every `web/compress/*.rs`, including cache policy in `spares.rs`. The cache constants currently are in tuning. Narrow the exception to the codec files. In `compress/deflate.rs`, changing MIN_MATCH changes sequence capacity and retained charge, while the five-byte hash and comparison separately encode it as a shift of 24. SLACK and the literal copy width also spell sixteen independently. Derive the shifts and copy width or assert the relationships at compile time. Give the search step policy (32, shift 5, threshold and modulus 256, increment 35) one named definition beside the encoder. Keep format tables local and use the existing differential and cut tests for changes.
 
 ## SET-029 - The five seconds for revocation lose fractions, and bound less than they seem to
 
@@ -228,10 +170,4 @@ The 64 and 1,024 copies in rustdoc, the handbook and the guides already have cov
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
 
 **Copies beyond the owner lint.** Commit 75be4664 removed literal caps from ParseLimit variant docs and added a checked example. The literal "64 extensions" remains in `cert/build.rs`, both CSR creation and reading docs, and the CRL and OCSP readers. `structure_tests.rs`, `cert/build/tests.rs` and `csr.rs` build fixtures with 64 and 65, and the policy test above repeats 256 and 257 in counts and slices. A changed cap requires editing each of these. Link prose to the relevant variant and size boundary fixtures from its max, as `sct/tests.rs` does with MAX_SCTS. Keep a single independent contract assertion per published number. The guide needs readable numbers outside Rust. Keep the settings and tls-evidence checks described by `docs/lints.md` and add a text check for stray numeric cap prose. The existing `tls-trust-limits-owner` checks declarations, skips tests and cannot catch these copies.
-
-## SET-039 - The guide on WebSocket is checked in part
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**The guide is partly checked already.** `straumr-family-tests/tests/settings.rs::guide_websocket` checks live default getters, opening head defaults and security text, and even inspects the source for the refusal limits. It does not derive the prose ranges for opening heads, the input buffer range or the minimum charge per close-search read from those definitions. The request budget test in `tests/handshake.rs` pins 256 and 16 MiB, and `tests/opening_responses.rs` repeats 64 KiB for the default. These agree today. Check ranges and charges in the guide from the same definitions, using crate-local tests for private constants. Keep independent assertions only where the test deliberately freezes a published contract.
 

@@ -251,7 +251,12 @@ fn accept_by<S: Punctual>(
         }
         Err(Unopened::Failed(error)) => return Err(error.into()),
         Err(Unopened::Refused(refused, response)) => {
-            complete(opening::refuse(&mut opening, &response, connection));
+            complete(opening::refuse(
+                &mut opening,
+                &response,
+                connection,
+                straumr_http_core::RefusalDrain::DEFAULT,
+            ));
             return Err(Error::Request(refused));
         }
     };

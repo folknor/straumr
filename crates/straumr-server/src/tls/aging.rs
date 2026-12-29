@@ -67,7 +67,9 @@ fn stage(validity: &Validity, now: u64) -> Option<(Stage, u64, u64)> {
         Stage::Expired
     } else if now < not_before {
         Stage::NotYetValid
-    } else if u128::from(left) * 10 < u128::from(not_after - not_before) {
+    } else if u128::from(left) * crate::tuning::certificate::WARNING_DIVISOR
+        < u128::from(not_after - not_before)
+    {
         Stage::Ending
     } else {
         return None;
@@ -79,6 +81,36 @@ fn stage(validity: &Validity, now: u64) -> Option<(Stage, u64, u64)> {
 mod tests {
     use super::*;
     use straumr_tls::x509::Time;
+
+    #[test]
+    fn settings_certificate_dates() {
+        use crate::tuning::certificate::{BACKDATE, LIFETIME, WARNING_DIVISOR};
+        struct Clock;
+        let now = 1_800_000_000;
+        impl WallClock for Clock {
+            fn unix(&self) -> Option<std::time::Duration> {
+                Some(std::time::Duration::from_secs(1_800_000_000))
+            }
+        }
+        let id = super::super::Identity::self_signed_with_sources(
+            &["localhost"],
+            &Clock,
+            &mut super::super::OsRng,
+        )
+        .unwrap();
+        let v = Aging::of(id.0.chain().leaf().to_vec()).validity.unwrap();
+        assert_eq!(v.not_before.to_unix_checked().unwrap(), now - BACKDATE);
+        assert_eq!(v.not_after.to_unix_checked().unwrap(), now + LIFETIME);
+        assert_eq!(WARNING_DIVISOR, 10);
+        assert!(
+            include_str!("../../../../docs/timeouts-and-errors.md")
+                .contains("less than a tenth of its time left")
+        );
+        assert!(
+            include_str!("../../../straumr-diagnostics/src/server.rs")
+                .contains("Less than a tenth of it is left")
+        );
+    }
 
     fn aging(from: u64, to: u64) -> Aging {
         Aging {

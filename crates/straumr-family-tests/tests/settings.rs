@@ -497,6 +497,10 @@ fn guide_server() {
     } = web::Compression::default();
     let (worker_idle_timeout, poll_retry) = (sync.worker_idle_timeout, sync.poll_retry);
     let session_output = sync.session_output;
+    assert_eq!(
+        session_output as u64,
+        straumr_ws::Limits::DEFAULT_MAX_OUTPUT
+    );
     assert_eq!(runtime.worker_idle_timeout, worker_idle_timeout);
 
     macro_rules! name {
@@ -731,11 +735,6 @@ fn guide_websocket() {
         blocking, tokio,
     };
     let dial = straumr_http::socket::DialOptions::default();
-    let source = include_str!("../../straumr-ws/src/dial.rs");
-    contains_once(
-        source,
-        "timeout: Self::DEFAULT_TIMEOUT, options: DialOptions::default(),",
-    );
     let keep = Keepalive::default();
     assert_eq!(keep.ping_interval(), None);
     assert_eq!(keep.idle_timeout(), None);
@@ -770,12 +769,10 @@ fn guide_websocket() {
         accept_until,
         connect_until
     );
-    let tuning = include_str!("../../straumr-ws/src/tuning.rs");
-    contains_once(
-        tuning,
-        "const GOODBYE_TIME: core::time::Duration = core::time::Duration::from_secs(1);",
-    );
-    contains_once(tuning, "const GOODBYE_BYTES: usize = 1024 * 1024;");
+    let drain = straumr_http_core::RefusalDrain::DEFAULT;
+    let transport = straumr_server::TransportConfig::default();
+    assert_eq!(drain.timeout, transport.linger_timeout);
+    assert_eq!(drain.bytes, transport.linger_bytes);
     contains_once(
         include_str!("../../straumr-ws/src/blocking/handshake.rs"),
         "self.end = self.whole.min(Deadline::after(Instant::now(), time));",
@@ -784,14 +781,11 @@ fn guide_websocket() {
         include_str!("../../straumr-ws/src/tokio/handshake.rs"),
         "self.1 = self.1.within(time);",
     );
-    let opening = include_str!("../../straumr-ws/src/opening.rs");
-    contains_once(opening, "io.cap(crate::tuning::GOODBYE_TIME)");
-    contains_once(opening, "let mut left = crate::tuning::GOODBYE_BYTES;");
     let refusal = GUIDE
         .lines()
         .find(|line| line.starts_with("| The end of a refused opening,"))
         .unwrap();
-    contains_once(refusal, "1 MiB at most");
+    contains_once(refusal, &format!("{} at most", bytes(drain.bytes)));
     let _ = (
         AcceptPolicy::with_write_timeout,
         ClientHandshake::with_write_timeout,
@@ -847,7 +841,7 @@ fn guide_websocket() {
                     ),
                     (
                         "The end of a refused opening, after any `accept`",
-                        "1 s, not adjustable".into(),
+                        format!("{}, not adjustable", time(drain.timeout)),
                     ),
                     (dialer!(with_tcp_keepalive), time(dial.keepalive)),
                     (dialer!(with_attempt_delay), time(dial.attempt_delay)),
