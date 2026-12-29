@@ -5,6 +5,11 @@ use crate::{
     grammar::{Protocol, check_field_value, is_token, list_members, trim_ows},
 };
 
+pub const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
+pub const PROXY_AUTHORIZATION: &str = "proxy-authorization";
+/// Conventional HTTP/1 spelling when writing CONNECT by hand.
+pub const CONNECT_AUTHORIZATION: &str = "Proxy-Authorization";
+
 /// The HTTP expectation for an interim response before sending the body.
 pub const CONTINUE_EXPECTATION: &[u8] = b"100-continue";
 
@@ -77,7 +82,7 @@ impl ReservedHeader {
         match Role::of(name.as_bytes()) {
             Role::Host => Some(Self::Routing),
             Role::Expect => Some(Self::Expectation),
-            _ if name.eq_ignore_ascii_case("proxy-authorization") => Some(Self::ProxyCredential),
+            _ if name.eq_ignore_ascii_case(PROXY_AUTHORIZATION) => Some(Self::ProxyCredential),
             Role::Length | Role::Transfer => Some(Self::Framing),
             _ if is_standard_hop_by_hop(name.as_bytes()) => Some(Self::HopByHop),
             _ => None,
@@ -214,9 +219,9 @@ const TRAILER_FORBIDDEN: &[&str] = &[
     "if-unmodified-since",
     "if-range",
     "authorization",
-    "proxy-authorization",
+    PROXY_AUTHORIZATION,
     "www-authenticate",
-    "proxy-authenticate",
+    PROXY_AUTHENTICATE,
     "cookie",
     "set-cookie",
     "content-type",

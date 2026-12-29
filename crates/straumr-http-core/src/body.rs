@@ -154,6 +154,15 @@ impl Decoder {
         self.state == State::Done
     }
 
+    pub(crate) fn read_bound(&self) -> usize {
+        match self.state {
+            State::Length { remaining } | State::ChunkData { remaining } => {
+                usize::try_from(remaining).unwrap_or(usize::MAX)
+            }
+            _ => 1,
+        }
+    }
+
     pub(crate) const fn remaining_chunk_data(&self) -> u64 {
         match self.state {
             State::ChunkData { remaining } => remaining,

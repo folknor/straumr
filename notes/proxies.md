@@ -106,12 +106,6 @@ The reply decision is also split. `Attempt::judge` handles custom and provider r
 
 Have `auth` produce a prepared authorization with its provenance, header and nonce observation together. Give it a single reply operation returning a typed finding about the login and a possible continuation. Let CONNECT consume continuations within its request budget and let forwarding report the result without replay. Keep the final check for a concurrent Digest offer. `Connect::before_write` can rebuild an untouched head, and `Forwarded::before_write` cannot replace one already owned by HTTP. That difference is justified and is exercised by `a_concurrent_digest_challenge_stops_prepared_basic_heads`.
 
-## PXY-039 - The names of the authentication fields have several owners
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Wire names have multiple owners.** `handshake/connect.rs` defines the two proxy authentication fields, `straumr-http/src/session/http1.rs` spells them directly for forwarding and `straumr-http-core/src/fields.rs` classifies literal names. CONNECT emits title case and forwarding supplies lower case, equivalent here. Keep case-insensitive comparison and any deliberate output casing in the core. Both upper crates can depend on it without a cycle. Extend the pattern of `proxy-login-status-name` to these field names. Keep independent wire fixtures and the HPACK static table as protocol evidence, with a test comparing the named fields to their table entries.
-
 ## PXY-044 - What a login may use is a set of flags
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
@@ -127,14 +121,6 @@ Give `Auth` transitions ownership of the state they consume. `Plan::Start` requi
 **SSPI cleanup status disappears.** `auth/sspi.rs` ignores the returns of `FreeContextBuffer`, `DeleteSecurityContext` and `FreeCredentialsHandle`, unlike the typed operation/status for acquire and step. A platform cleanup failure has no observable indication. Centralize resource release in owners and report operation and numeric status through diagnostics without replacing the primary result. Check simulated cleanup failures and single release with a Windows call adapter. The best-effort final write in `unclaimed.rs` has a different contract. It runs on abandonment with no further poll and deliberately preserves the original failure. Keep that distinction.
 
 # Connecting through a proxy
-
-## PXY-050 - Whether a second CONNECT fits on the connection is tracked twice
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`straumr-http-core/src/client.rs::ClientConn::poll_head` accumulates persistence across all heads, even skipped informational ones. `handshake/connect.rs` enables informational events, resets `interim_close` per request, accumulates it in `advance`, then combines it with final head persistence on 407. The close rules agree for CONNECT today. The later `is_reusable()` at ResponseEnd is a necessary final admission check. It cannot answer the earlier question while a body remains.
-
-Expose the core's accumulated disposition at the final head, distinguishing a connection that must close from one that could be reused after draining. This lets CONNECT reject a connection-bound retry or reconnect immediately without tracking the interim sequence. Keep the end check and the tests for interim close, malformed challenge bodies and bytes belonging to the tunnel. In the same area, `Connect::needed` knows the head terminator suffix and keeps a second content-length countdown in `Retry` beside the core decoder. Give the core a conservative read bound for handoff-sensitive users. It can retain the current tiny reads for unknown framing until it can prove a larger safe bound.
 
 ## PXY-056 - Three outcomes of reaching a proxy are pairs and flags
 

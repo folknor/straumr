@@ -1467,6 +1467,30 @@ impl ClientConn {
         self.buf.unread()
     }
 
+    /// After a final response head, whether draining its body could
+    /// permit another request. Check `is_reusable` again after ResponseEnd.
+    pub fn reusable_after_drain(&self) -> bool {
+        matches!(&self.state,State::Active(plan,ResponsePhase::Body(..)) if plan.permits_next_response())
+    }
+
+    /// After NeedInput, a conservative upper bound on a single read
+    /// that must stop before a handoff or another response. In a head,
+    /// read at most the missing bytes of the terminating CRLF pair.
+    pub fn handoff_read_bound(&self) -> usize {
+        match &self.state {
+            State::Active(_, ResponsePhase::Head(_)) if !self.leniency.obs_fold_in_responses => {
+                let head = self.remaining_input();
+                let suffix = [&b"\r\n\r"[..], b"\r\n", b"\r"]
+                    .iter()
+                    .find(|s| head.ends_with(s))
+                    .map_or(0, |s| s.len());
+                (4 - suffix).min(self.limits.max_head_bytes().saturating_sub(head.len()))
+            }
+            State::Active(_, ResponsePhase::Body(_, decoder)) => decoder.read_bound(),
+            _ => 1,
+        }
+    }
+
     /// When `true`, each interim response other than `101` (for example
     /// `103 Early Hints`) is reported as [`ClientEvent::Informational`]
     /// before the final response; when `false` (the default) they are

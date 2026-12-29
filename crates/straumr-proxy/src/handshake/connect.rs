@@ -15,8 +15,6 @@ pub(super) struct Connect {
     proxy: Proxy,
     authority: straumr_http_core::grammar::OwnedAuthority,
     conn: ClientConn,
-    /// A close on any interim head also rules out reuse after a 407.
-    interim_close: bool,
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
     pub login: Attempt,
@@ -27,17 +25,13 @@ pub(super) struct Connect {
     /// The same as it was when the last request was made.
     seen: Seen,
     due: Option<Due>,
-    retry: Option<Retry>,
+    retry: Option<http::HeaderValue>,
 }
 
 /// What `log_in` has to do.
 enum Due {
     /// Answer the 407 whose head has come.
-    Answer {
-        plan: Plan,
-        reusable: bool,
-        remaining: Option<u64>,
-    },
+    Answer { plan: Plan, reusable: bool },
     /// Give the provider the token that came with a success, which counts once it
     /// is content.
     Finish {
@@ -46,16 +40,7 @@ enum Due {
     },
 }
 
-/// The answer waits for ResponseEnd. The length is only a read-size hint:
-/// ClientConn alone decides whether the reply is complete and reusable.
-struct Retry {
-    answer: http::HeaderValue,
-    remaining: Option<u64>,
-}
-
-// The names of the login fields of a proxy (RFC 9110 section 11.7).
-const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
-const PROXY_AUTHORIZATION: &str = "Proxy-Authorization";
+use straumr_http_core::fields::{CONNECT_AUTHORIZATION, PROXY_AUTHENTICATE};
 
 fn response_error(error: PeerError) -> Error {
     Error::Protocol(ProxyViolation::HttpResponse(error))
@@ -84,13 +69,11 @@ impl Connect {
             authority.view().as_str(),
             entropy.as_ref(),
         )?;
-        let mut conn = ClientConn::with_limits(limits.response);
-        conn.set_report_informational(true);
+        let conn = ClientConn::with_limits(limits.response);
         let mut this = Self {
             proxy: proxy.clone(),
             authority,
             conn,
-            interim_close: false,
             requests_left: limits.login_requests() - 1,
             entropy,
             login,
@@ -110,10 +93,9 @@ impl Connect {
     }
 
     fn request(&mut self, authorization: Option<&http::HeaderValue>) -> Result<SecretBuf> {
-        self.interim_close = false;
         let own = self.proxy.connect_headers.iter();
         let fields: Vec<_> = authorization
-            .map(|value| (PROXY_AUTHORIZATION, value.as_bytes()))
+            .map(|value| (CONNECT_AUTHORIZATION, value.as_bytes()))
             .into_iter()
             .chain(own.map(|(name, value)| (name.as_str(), value.as_bytes())))
             .collect();
@@ -135,21 +117,7 @@ impl Connect {
     }
 
     pub fn needed(&self) -> usize {
-        if let Some(retry) = &self.retry {
-            // No read-ahead into a future response. The client exposes no
-            // payload span for a chunk until after it has been fed.
-            return retry.remaining.map_or(1, |n| {
-                usize::try_from(n)
-                    .unwrap_or(usize::MAX)
-                    .min(HANDSHAKE_READ_SIZE)
-            });
-        }
-        let head = self.conn.remaining_input();
-        let suffix = [&b"\r\n\r"[..], b"\r\n", b"\r"]
-            .iter()
-            .find(|s| head.ends_with(s))
-            .map_or(0, |s| s.len());
-        (4 - suffix).min(self.conn.limits().max_head_bytes() - head.len())
+        self.conn.handoff_read_bound().min(HANDSHAKE_READ_SIZE)
     }
 
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
@@ -164,15 +132,11 @@ impl Connect {
             let event = self.conn.poll().map_err(response_error)?;
             match event {
                 ClientEvent::NeedInput => return Ok(Phase::Read),
-                ClientEvent::Informational(head) => {
-                    self.interim_close |= !head.persistence().is_keep_alive();
-                }
                 ClientEvent::Response(head) => match head.status() {
                     status if status.class() == straumr_http_core::StatusClass::Success => continue, // wait for Upgraded
                     straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
                         let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
-                        let reusable = !self.interim_close && head.persistence().is_keep_alive();
-                        let remaining = head.content_length();
+                        let reusable = self.conn.reusable_after_drain();
                         // First, so that no limit of ours hides a refusal.
                         let (verdict, plan) =
                             self.login
@@ -187,11 +151,7 @@ impl Connect {
                         if !reusable && self.login.connection_bound() {
                             return Err(http(HttpViolation::ClosedDuringLogin));
                         }
-                        self.due = Some(Due::Answer {
-                            plan,
-                            reusable,
-                            remaining,
-                        });
+                        self.due = Some(Due::Answer { plan, reusable });
                         return Ok(Phase::Login { last: false });
                     }
                     _ => {
@@ -200,14 +160,7 @@ impl Connect {
                         });
                     }
                 },
-                ClientEvent::Body(data) => {
-                    if let Some(Retry {
-                        remaining: Some(n), ..
-                    }) = &mut self.retry
-                    {
-                        *n -= data.len() as u64;
-                    }
-                }
+                ClientEvent::Body(_) => {}
                 ClientEvent::ResponseEnd => {
                     if !self.conn.is_reusable() {
                         return Err(Error::Internal(Invariant::HttpEvent));
@@ -216,7 +169,7 @@ impl Connect {
                         .retry
                         .take()
                         .ok_or(Error::Internal(Invariant::HttpEvent))?;
-                    return self.request(Some(&retry.answer)).map(Phase::send);
+                    return self.request(Some(&retry)).map(Phase::send);
                 }
                 ClientEvent::Upgraded => {
                     let head = self
@@ -273,11 +226,7 @@ impl Connect {
 
     pub fn log_in(&mut self) -> Result<Phase> {
         match self.due.take() {
-            Some(Due::Answer {
-                plan,
-                reusable,
-                remaining,
-            }) => {
+            Some(Due::Answer { plan, reusable }) => {
                 let sent = self.login.sends_credentials();
                 self.seen = self.nonces.look();
                 let answer = self.login.carry_out(
@@ -291,7 +240,6 @@ impl Connect {
                     self.due = Some(Due::Answer {
                         plan: Plan::Step(None),
                         reusable,
-                        remaining,
                     });
                     return Ok(Phase::Login { last: false });
                 };
@@ -299,7 +247,7 @@ impl Connect {
                     self.conn.reset();
                     return self.request(Some(&answer)).map(Phase::Reconnect);
                 }
-                self.retry = Some(Retry { answer, remaining });
+                self.retry = Some(answer);
                 self.advance()
             }
             Some(Due::Finish { token, verdict }) => {

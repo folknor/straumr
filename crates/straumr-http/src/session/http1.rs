@@ -330,7 +330,10 @@ impl Engine for H1Engine {
         let mut head =
             h1::Request::new(r.method.clone(), target).header("host", host.authority().as_str());
         if let Some(value) = prepared.as_ref().and_then(|p| p.header.as_ref()) {
-            head = head.header("proxy-authorization", value.as_bytes());
+            head = head.header(
+                straumr_http_core::fields::PROXY_AUTHORIZATION,
+                value.as_bytes(),
+            );
         }
         for (k, v) in &r.headers {
             head = head.header(k.as_str(), v.as_bytes());
@@ -418,7 +421,9 @@ impl Engine for H1Engine {
                 {
                     let challenges: Vec<&[u8]> = r
                         .headers()
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
+                        .filter(|(k, _)| {
+                            k.eq_ignore_ascii_case(straumr_http_core::fields::PROXY_AUTHENTICATE)
+                        })
                         .map(|(_, v)| v)
                         .collect();
                     let asked = match (self.began_at, self.head) {

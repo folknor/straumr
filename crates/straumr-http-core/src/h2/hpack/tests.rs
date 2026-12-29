@@ -420,6 +420,9 @@ fn test_static_credential_names_are_never_indexed() {
         b"www-authenticate",
     ];
     assert_eq!(names, want);
+    assert_eq!(want[2], crate::fields::PROXY_AUTHENTICATE.as_bytes());
+    assert_eq!(want[3], crate::fields::PROXY_AUTHORIZATION.as_bytes());
+    assert!(want[3].eq_ignore_ascii_case(crate::fields::CONNECT_AUTHORIZATION.as_bytes()));
     let (mut enc, mut dec) = (
         Encoder::new(crate::h2::hpack::TableSize::INITIAL),
         Decoder::new(TableSize::INITIAL),
