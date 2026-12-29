@@ -754,7 +754,7 @@ impl fmt::Debug for Error {
         }
         #[cfg(feature = "high-level-client")]
         if let Some(lost) = self.call.as_ref().and_then(|call| call.lost.as_ref()) {
-            let attempts = lost.iter().take(4).map(|error| error.kind());
+            let attempts = lost.iter().take(4).map(Error::kind);
             out.field(
                 "lost_attempts",
                 &std::fmt::from_fn(|f| f.debug_list().entries(attempts.clone()).finish()),

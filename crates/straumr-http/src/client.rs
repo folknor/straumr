@@ -20,7 +20,6 @@ use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::{AdmissionFailure, ReservedHeader};
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route, repeats};
-use pool::OFFER_TIME;
 use pool::{Checkout, Pool, Recalled, RoutePartition, Way};
 use std::{
     collections::HashMap,

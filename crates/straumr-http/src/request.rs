@@ -280,6 +280,7 @@ impl Request {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Insertion {
     Replace,
     Append,

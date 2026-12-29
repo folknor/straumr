@@ -318,10 +318,13 @@ impl std::fmt::Display for ReadFailed {
 #[cfg(feature = "blocking")]
 impl std::error::Error for ReadFailed where Self: Send + Sync + 'static {}
 
+#[cfg(feature = "blocking")]
+type StartReader<R> = Pin<Box<dyn Future<Output = io::Result<blocking::Unblock<Apart<R>>>> + Send>>;
+
 /// The other end of an [`Apart`].
 #[cfg(feature = "blocking")]
 enum Pipe<R> {
-    Waiting(Pin<Box<dyn Future<Output = io::Result<blocking::Unblock<Apart<R>>>> + Send>>),
+    Waiting(StartReader<R>),
     Running(blocking::Unblock<Apart<R>>),
     Refused,
 }

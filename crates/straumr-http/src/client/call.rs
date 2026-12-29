@@ -95,7 +95,7 @@ impl Client {
                 Recalled::Reused(place) => {
                     call.stage = None;
                     return Ok(Acquisition {
-                        place: place,
+                        place,
                         source: ReservationSource::Inventory,
                         connect_end: end,
                     });
