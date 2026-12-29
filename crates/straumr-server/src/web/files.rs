@@ -19,13 +19,7 @@ fn method_refusal(h: &RequestHead<'_>) -> Option<Reply> {
     if methods.allows(&h.method()) {
         return None;
     }
-    let mut allow = Vec::new();
-    methods.write_allow(&mut allow);
-    Some(
-        Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED)
-            .header("allow", allow)
-            .into(),
-    )
+    Some(crate::router::method_not_allowed(&methods).into())
 }
 
 struct Meta<'a> {

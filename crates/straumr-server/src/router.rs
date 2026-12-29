@@ -436,10 +436,14 @@ impl<T> Router<T> {
         if allowed.is_empty() {
             return Err(Response::new(crate::FinalStatus::NOT_FOUND));
         }
-        let mut value = Vec::new();
-        allowed.write_allow(&mut value);
-        Err(Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", value))
+        Err(method_not_allowed(&allowed))
     }
+}
+
+pub(crate) fn method_not_allowed(allowed: &MethodSet) -> Response {
+    let mut value = Vec::new();
+    allowed.write_allow(&mut value);
+    Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", value)
 }
 
 #[cfg(test)]

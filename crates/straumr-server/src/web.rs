@@ -187,11 +187,15 @@ fn query<T: serde::de::DeserializeOwned>(
     serde_urlencoded::from_str(head.view().query().unwrap_or(""))
         .map_err(|_| crate::ContentError::other(crate::Format::Query))
 }
+fn uncoded_token() -> &'static str {
+    straumr_http_core::ContentCoding::Identity.token()
+}
+
 /// Whether the content that this head describes is in a coding, known here or not. `identity`
 /// is none, and neither is an empty field.
 fn is_coded(head: &crate::RequestHead<'_>) -> bool {
     head.header_list("content-encoding")
-        .any(|coding| !coding.eq_ignore_ascii_case(b"identity"))
+        .any(|coding| !coding.eq_ignore_ascii_case(uncoded_token().as_bytes()))
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

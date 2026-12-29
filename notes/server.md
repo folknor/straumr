@@ -410,14 +410,6 @@ Give the reader one timed poll operation with explicit outcomes for data, own er
 
 **A streaming limit also authorizes buffering.** `extract.rs` passes NO_CAP to typed Json and Form. `body.rs::receive` spells the same maximum again for collected routes. `BodyBudget` still enforces all route limits and addressability. With a very large or unlimited route, however, there is no practical independent memory ceiling. The callback server's collection limit does not apply here. Conversely the typed multipart extractor chooses `Limits::default()` unconditionally, even if the route permits a different form size. Make collection policy explicit on the app or route, including typed multipart limits, and take the tighter remaining allowance. Use a distinct type for streaming versus collection and test typed async, blocking, collected and nested routes under different caps. Manual readers already accept a cap.
 
-## SRV-058 - Which answer goes with a refusal is chosen in several places
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-* `Reply::too_large` hardcodes 413. `failure::BodyError::status` maps TooLarge to 413 and `http-core::limits::OverLimit` maps the body limit to the same status. They agree. At minimum have the early web substitute derive its response from the same BodyError answer as a read failure, retaining its distinct origin. `reply::unreadable` adds Accept-Encoding for UnsupportedCoding while `answer_upload` builds from status alone. Current upload failures and decoder rejections have different paths. Avoid a second, less expressive renderer if those paths expand.
-* `files::method_refusal` and `src/router.rs::Router::resolve` build the same 405 plus Allow response from a MethodSet. They agree. Put the response constructor beside server routing, retaining the router's separate 404 decision and the file provider's method-before-negotiation ordering. GET implying HEAD already belongs to MethodSet.
-* `web.rs::is_coded` and `reply::unreadable` separately know the only accepted uncoded token. Core `ContentCoding::Identity.token()` already owns the spelling. Tie the diagnostic offer to the same identity-only policy. Keep `Endpoint::call`'s initially empty exemption separate from `media::uncoded`'s unconditional check. `tests/content_coding.rs` deliberately exercises both.
-
 ## SRV-059 - Reply, filters and driver parts import each other
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

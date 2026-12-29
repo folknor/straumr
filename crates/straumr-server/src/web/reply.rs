@@ -418,7 +418,7 @@ impl From<io::Error> for Reply {
 fn unreadable(error: &BodyError) -> Response {
     let response = Response::new(error.status());
     if matches!(error, BodyError::UnsupportedCoding) {
-        return response.header("accept-encoding", "identity");
+        return response.header("accept-encoding", super::uncoded_token());
     }
     response
 }
@@ -545,7 +545,7 @@ impl Reply {
     /// The answer to an `upload` that is over the limit of its route. That is no
     /// failure of the upload, but this does not answer for another one either.
     pub(super) fn too_large(upload: Weak<UploadState>) -> Self {
-        let mut reply = Self::from(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE));
+        let mut reply = Self::from(unreadable(&BodyError::TooLarge));
         reply.trouble().replaced = Some(upload);
         reply
     }
@@ -723,11 +723,9 @@ impl Reply {
             }
             return Ok(self);
         };
-        let status = failure.status();
-        self.trouble().upload = Some(failure);
-        Err(Box::pin(self.answer_upload(upload, status)))
+        Err(Box::pin(self.answer_upload(upload, failure)))
     }
-    async fn answer_upload(mut self, upload: Arc<UploadState>, status: crate::FinalStatus) -> Self {
+    async fn answer_upload(mut self, upload: Arc<UploadState>, failure: BodyError) -> Self {
         let trouble = self.trouble();
         let deliberate = match &trouble.replaced {
             // By an inner layer. Those since may have added to it.
@@ -745,10 +743,11 @@ impl Reply {
             kept = false;
         }
         if !kept {
-            self.replace(Response::new(status));
+            self.replace(unreadable(&failure));
             self.trouble().replaced = Some(Arc::downgrade(&upload));
         }
         self.beside().trailers = None;
+        self.trouble().upload = Some(failure);
         // It rules out reuse, streaming and handoff.
         let response = std::mem::replace(&mut self.response, crate::invalid_response());
         self.response = response.close();
