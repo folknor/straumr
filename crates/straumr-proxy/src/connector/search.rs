@@ -18,8 +18,10 @@ use super::{
     verdict::{Evidence, Phase, Reach, Standing, told},
 };
 use crate::{
-    ConnectError, ConnectStep, Error, FailedRoute, Proxy, Route, Target, down::Reader,
-    network::Means, route::Way, tuning::FAIR_WAIT,
+    ConnectError, ConnectStep, Error, FailedRoute, Proxy, Route, Target,
+    down::{Mark, Reader},
+    network::Means,
+    route::Way,
 };
 use std::{
     future::poll_fn,
@@ -115,19 +117,24 @@ impl Running {
     /// [`Evidence::Unanswered`].
     fn hold_against(&self, evidence: Evidence, error: &Error) -> Option<Duration> {
         let seen = self.proxy.as_ref()?;
-        let is_down = match evidence {
-            Evidence::Failed => seen.down.failed(&seen.proxy, seen.reader),
+        let mark = match evidence {
+            Evidence::Failed => seen
+                .down
+                .failed(&seen.proxy, seen.reader)
+                .then_some(Mark::Single),
             Evidence::Silent(waited) => {
                 let wait = seen.wait.lock().take();
-                wait.is_some_and(|wait| wait.silent(seen.reader, waited))
+                wait.and_then(|wait| wait.silent(seen.reader, waited))
             }
-            Evidence::Nothing | Evidence::Unanswered(_) => false,
+            Evidence::Nothing | Evidence::Unanswered(_) => None,
         };
-        if is_down && let Some(cause) = route_failure(error) {
+        if let Some(mark) = mark
+            && let Some(cause) = route_failure(error)
+        {
             report!(Event::ProxyMarkedDown {
                 route: seen.place,
                 cause,
-                added_up: matches!(evidence, Evidence::Silent(waited) if waited < FAIR_WAIT),
+                added_up: mark == Mark::Accumulated,
             });
         }
         match evidence {

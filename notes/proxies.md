@@ -402,12 +402,6 @@ Expose the core's accumulated disposition at the final head, distinguishing a co
 
 `Search::begin` uses `Deadline::share` for the ordinary turn and `Plan::share` for a new attempt after a decisive failure. `Search::end_early` recomputes that latter division for existing attempts with `now + left / count` and a special case for NEVER. The latter two agree on the divisor and unlimited case, with different sampling times. Use one share calculation yielding the deadline and remainder at an explicit instant. Keep the ordinary turn's waiting count and `ProxyConnector::reader`'s initial health comparison share distinct.
 
-## PXY-052 - Whether short waits have added up is decided twice
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`down::Wait::silent` decides whether a wait alone suffices or a chain is needed using FAIR_WAIT. `Running::hold_against` repeats the threshold to set the diagnostic `added_up`. They agree. Return a typed change from the down list carrying the reason for a new mark. Let the reporter translate that result directly. The separate questions in `Standing::leaves_next` and `Standing::evidence` should stay separate. The verdict tests show why a partial dial, no route, or a TLS byte can have different consequences for failover and health.
-
 ## PXY-055 - Positions, starts and choices of routes are plain numbers
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

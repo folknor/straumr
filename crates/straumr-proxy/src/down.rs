@@ -406,23 +406,31 @@ impl DownList {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    Single,
+    Accumulated,
+}
+
 impl Wait {
     /// The proxy did not answer while it was waited for. The result is that of
     /// [`DownList::failed`].
-    pub fn silent(self, reader: Reader, waited: Duration) -> bool {
+    pub fn silent(self, reader: Reader, waited: Duration) -> Option<Mark> {
         let now = straumr_time::now(self.list.clock.as_ref());
         let class = self.class;
         let mut known = self.list.known.lock();
         // Somebody was answered in the meantime.
         let asked = known.asked.get(&self.proxy);
         if asked.is_none_or(|asked| asked.answers != self.answers) {
-            return false;
+            return None;
         }
         let key = self.proxy.clone();
         if waited >= FAIR_WAIT {
-            return known.change(key, reader, now, |record| {
-                record.down = record.down.max(Some(now));
-            });
+            return known
+                .change(key, reader, now, |record| {
+                    record.down = record.down.max(Some(now));
+                })
+                .then_some(Mark::Single);
         }
         let there = known
             .proxies
@@ -431,7 +439,7 @@ impl Wait {
         let earlier = self.chain;
         // It has got too old meanwhile, and others have begun anew.
         if earlier.is_some_and(|(id, _)| there.is_none_or(|chain| chain.id != id)) {
-            return false;
+            return None;
         }
         let there = there.filter(|chain| !chain.is_over(now));
         // The longest row of waits that are known not to overlap: each was over and told
@@ -455,9 +463,11 @@ impl Wait {
                 last: now,
             }
         };
-        known.change(key, reader, now, |record| {
-            record.short[class] = Some(chain);
-        })
+        known
+            .change(key, reader, now, |record| {
+                record.short[class] = Some(chain);
+            })
+            .then_some(Mark::Accumulated)
     }
 }
 

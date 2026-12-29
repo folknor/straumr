@@ -53,7 +53,7 @@ impl Fixture {
     }
     /// All of the share, after whatever was before.
     fn waits(&self, share: Duration) -> bool {
-        self.before(share).silent(with(share), share)
+        self.before(share).silent(with(share), share).is_some()
     }
     fn opens(&self, to: &str, winner: &str, beaten: &str) -> String {
         self.opens_for(with(SECOND), to, winner, beaten)
@@ -181,7 +181,7 @@ fn short_waits_count_for_requests_with_as_little_time() {
     let (much, rest) = (with(SECOND * 9), SECOND / 10);
     for n in 1..=15 {
         let behind = f.before(much.share).silent(much, rest);
-        assert_eq!(behind, n == 15);
+        assert_eq!(behind, (n == 15).then_some(Mark::Accumulated));
     }
 }
 
@@ -192,7 +192,7 @@ fn waits_side_by_side_are_not_added() {
     let reader = with(SECOND);
     let wave = || {
         let begun = [(); 20].map(|()| f.before(SECOND));
-        let ended = begun.map(|wait| wait.silent(reader, SECOND));
+        let ended = begun.map(|wait| wait.silent(reader, SECOND).is_some());
         ended.iter().filter(|behind| **behind).count()
     };
     assert_eq!(wave(), 0);
@@ -205,16 +205,16 @@ fn waits_side_by_side_are_not_added() {
     f.waits(SECOND);
     let long = f.before(SECOND);
     for _ in 0..4 {
-        f.before(SECOND).silent(reader, MOMENT);
+        let _ = f.before(SECOND).silent(reader, MOMENT);
     }
-    assert!(long.silent(reader, SECOND / 2));
+    assert!(long.silent(reader, SECOND / 2).is_some());
 
     // One that ends later and adds up to less leaves the longer row as it is.
     let f = fixture();
     let late = f.before(SECOND);
     f.waits(SECOND);
-    late.silent(reader, MOMENT);
-    assert!(f.before(SECOND).silent(reader, SECOND / 2));
+    let _ = late.silent(reader, MOMENT);
+    assert!(f.before(SECOND).silent(reader, SECOND / 2).is_some());
 }
 
 /// A wait that went on from a silence which somebody's answer has ended adds nothing, and
@@ -227,10 +227,10 @@ fn an_answer_ends_the_silence_for_those_who_still_wait() {
     let waiting = [(); 2].map(|()| f.before(SECOND));
     f.list.answered(&proxy("p"));
     let [first, second] = waiting;
-    assert!(!first.silent(reader, SECOND));
+    assert!(first.silent(reader, SECOND).is_none());
     assert!(!f.list.holds(&proxy("p")));
     f.waits(SECOND);
-    assert!(!second.silent(reader, SECOND));
+    assert!(second.silent(reader, SECOND).is_none());
     assert!(f.waits(SECOND));
 
     // However long the wait, and whatever it was that ended with the answer. Most often
@@ -245,7 +245,10 @@ fn an_answer_ends_the_silence_for_those_who_still_wait() {
             }
             let waiting = f.before(SECOND);
             f.list.answered(&proxy("p"));
-            assert!(!waiting.silent(reader, waited), "{held} {waited:?}");
+            assert!(
+                waiting.silent(reader, waited).is_none(),
+                "{held} {waited:?}"
+            );
             // One that begins after the answer counts.
             assert!(!f.is_behind(reader) && !f.waits(SECOND));
             assert!(f.waits(SECOND));
@@ -264,7 +267,7 @@ fn nothing_is_left_of_a_wait() {
     assert_eq!(asked(), 1);
     drop(given_up);
     assert_eq!(asked(), 1);
-    assert!(waiting.silent(with(SECOND / 2), FAIR_WAIT));
+    assert!(waiting.silent(with(SECOND / 2), FAIR_WAIT).is_some());
     assert_eq!(asked(), 0);
 }
 
@@ -279,7 +282,7 @@ fn a_record_that_made_room_ends_no_wait() {
         f.list.failed(&proxy(&format!("p{n}")), with(SECOND));
     }
     assert!(!f.list.holds(&proxy("p")));
-    assert!(waiting.silent(with(SECOND), FAIR_WAIT));
+    assert_eq!(waiting.silent(with(SECOND), FAIR_WAIT), Some(Mark::Single));
 }
 
 /// Silence that nobody has asked about for long does not go on. One that was long enough
@@ -295,12 +298,12 @@ fn silence_gets_old() {
         f.clock.advance(SHORT_GAP);
         assert!(f.before(SECOND).chain.is_none());
         if anew {
-            assert!(!f.before(SECOND).silent(with(SECOND), SECOND / 2));
-            assert!(!waiting.silent(with(SECOND), SECOND));
+            assert!(f.before(SECOND).silent(with(SECOND), SECOND / 2).is_none());
+            assert!(waiting.silent(with(SECOND), SECOND).is_none());
             f.list.answered(&proxy("p"));
             f.waits(SECOND);
         } else {
-            assert!(!waiting.silent(with(SECOND), SECOND));
+            assert!(waiting.silent(with(SECOND), SECOND).is_none());
         }
     }
     assert!(f.waits(SECOND));
@@ -466,9 +469,9 @@ fn settings_short_history() {
             ttl: SHORT_GAP * 2,
             share: SECOND,
         };
-        assert!(!f.before(SECOND).silent(a, SECOND));
+        assert!(f.before(SECOND).silent(a, SECOND).is_none());
         f.clock.advance(gap);
-        assert_eq!(f.before(SECOND).silent(b, SECOND), marked);
+        assert_eq!(f.before(SECOND).silent(b, SECOND).is_some(), marked);
         assert_eq!(f.is_behind(a), marked);
         assert_eq!(f.is_behind(b), marked);
     }
