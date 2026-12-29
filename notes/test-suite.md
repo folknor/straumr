@@ -35,12 +35,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-018 - Reports of coverage call a kernel run that could have run
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Coverage messages describe eligibility as execution.** `cpu/levels.rs::Coverage::expect` calls `report_kernel` with `can_run` before it even computes `reached`. A missing required kernel prints RUNNING then fails. A host with the SHA token but lacking other Alder Lake features can enter SHA under the intersected mask and still print SKIPPED. The assertion requires the entire named level, a different question from whether the kernel ran. Keep the requirement, report both facts and include the effective features when they differ. Test the four eligibility/entry combinations with synthetic traces. Route the two walkers' repeated level messages through one test reporter too. These are harness messages, with no reason to introduce application logging into crypto.
-
 ## TST-019 - Levels and kernels are named by text
 
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

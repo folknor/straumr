@@ -205,6 +205,11 @@ pub use probe::at_level;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub(crate) use probe::probe_every_level;
 
+#[cfg(any(test, all(straumr_probe, target_arch = "x86_64")))]
+fn report_level(what: &str, level: Level, effective: Features) {
+    std::eprintln!("{what}: level {} with {effective:?}", level.name);
+}
+
 /// Levels for tests that link the crate as any program does. They cannot see
 /// which kernel ran, so nothing here rests on what a suite asked: each level
 /// is checked against the CPU as it is entered, and has to be asked about.
@@ -287,7 +292,7 @@ mod probe {
         for level in super::LEVELS {
             let left = left(*level);
             if !seen.contains(&left) {
-                std::eprintln!("{what}: level {}", level.name);
+                super::report_level(what, *level, left);
                 seen.push(left);
                 enter(what, *level, &suite);
             }
@@ -300,7 +305,7 @@ pub(crate) use harness::*;
 
 #[cfg(test)]
 mod harness {
-    use super::super::{Features, host, report_kernel};
+    use super::super::{Features, host};
     use super::{LEVELS, Level, cap, with_only};
     use core::cell::RefCell;
     use std::collections::BTreeSet;
@@ -348,6 +353,23 @@ mod harness {
         runs: Vec<Trace>,
     }
 
+    fn evidence(required: bool, reached: bool) -> &'static str {
+        match (required, reached) {
+            (true, true) => "entered (required)",
+            (true, false) => "missing (required)",
+            (false, true) => "entered (partial level)",
+            (false, false) => "not entered (partial level)",
+        }
+    }
+
+    #[test]
+    fn kernel_evidence_distinguishes_eligibility_from_entry() {
+        assert_eq!(evidence(true, true), "entered (required)");
+        assert_eq!(evidence(true, false), "missing (required)");
+        assert_eq!(evidence(false, true), "entered (partial level)");
+        assert_eq!(evidence(false, false), "not entered (partial level)");
+    }
+
     impl Coverage {
         /// Fails unless the suite entered `kernel` (the end of its path, such
         /// as `xmm::apply_avx`) at the level called `level`, if the host has
@@ -364,7 +386,6 @@ mod harness {
             // HOST is an unrestricted mask, including bits with no feature
             // assigned. It always stands for this process's actual CPU.
             let can_run = level == super::HOST.name || host().contains(*features);
-            report_kernel(self.what, &format_args!("{kernel} at {level}"), can_run);
             let entered = &self.runs[*run].entered;
             // Match whole path components. Some callers include the leading
             // separator when naming just the function.
@@ -373,6 +394,12 @@ mod harness {
                 path.strip_suffix(suffix)
                     .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("::"))
             });
+            std::eprintln!(
+                "{}: {kernel} at {level} with {:?}: {}",
+                self.what,
+                host().intersection(*features),
+                evidence(can_run, reached),
+            );
             assert!(
                 !can_run || reached,
                 "{}: {level} did not reach {kernel}, only {entered:?}",
@@ -422,7 +449,7 @@ mod harness {
                 levels.push((*level, run));
                 continue;
             }
-            std::eprintln!("{what}: level {}", level.name);
+            super::report_level(what, *level, has);
             TRACE.set(Some(Trace::default()));
             let stop = StopTracing;
             with_only(level.features, &suite);
