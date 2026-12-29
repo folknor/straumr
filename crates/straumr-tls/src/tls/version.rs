@@ -167,3 +167,39 @@ fn wire_decoding_is_canonical() {
     assert_eq!(ProtocolVersion::from_u16(0x0304), ProtocolVersion::TLSv1_3);
     assert_eq!(AlertDescription::from_u8(48), AlertDescription::UnknownCa);
 }
+
+/// The versions an endpoint speaks. Never none.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Versions {
+    Tls12,
+    Tls13,
+    Both,
+}
+
+impl Versions {
+    /// Those that `keep` says to keep.
+    pub(crate) fn filter(self, keep: impl Fn(ProtocolVersion) -> bool) -> Option<Self> {
+        let left = |v| self.each().contains(&v) && keep(v);
+        Self::from_flags(
+            left(ProtocolVersion::TLSv1_2),
+            left(ProtocolVersion::TLSv1_3),
+        )
+    }
+
+    pub(crate) fn each(self) -> &'static [ProtocolVersion] {
+        match self {
+            Self::Tls12 => &[ProtocolVersion::TLSv1_2],
+            Self::Tls13 => &[ProtocolVersion::TLSv1_3],
+            Self::Both => &[ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2],
+        }
+    }
+
+    pub(crate) fn from_flags(tls12: bool, tls13: bool) -> Option<Self> {
+        match (tls12, tls13) {
+            (true, true) => Some(Versions::Both),
+            (true, false) => Some(Versions::Tls12),
+            (false, true) => Some(Versions::Tls13),
+            (false, false) => None,
+        }
+    }
+}

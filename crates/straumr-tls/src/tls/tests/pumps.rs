@@ -1,7 +1,8 @@
 //! What `pair` says of ends that do not behave.
 use super::*;
+use crate::tls::config::compile::ServerEngine;
 use crate::tls::conn::ServerConnection;
-use crate::tls::connection::{ConfigRng, translate::ServerEngine};
+use crate::tls::connection::ConfigRng;
 use crate::tls::pair::{Outcome, Stall, attempt};
 use alloc::collections::VecDeque;
 

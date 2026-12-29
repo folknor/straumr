@@ -6,7 +6,7 @@
 //! [`recv`](Connection::recv). The facade drives them through one
 //! interface (`engine`); a version-spanning connection starts on a version
 //! selector (`select`) that hands over the engine the peer's hello decides
-//! on. A connection that fails gives its engine up (`session`). `translate` has what the connections of one configuration share.
+//! on. A connection that fails gives its engine up (`session`). `translate` starts engines and handles downgrade adoption.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -234,7 +234,7 @@ impl Connection {
     /// A server that waits for a client. Everything it could fail for was found when the
     /// configuration was built.
     pub fn server(config: &ServerConfig) -> Self {
-        use translate::ServerEngine;
+        use crate::tls::config::compile::ServerEngine;
         let engines = &config.engines;
         let alpn = config.alpn.clone();
         let rng = ConfigRng::new(&engines.rng);

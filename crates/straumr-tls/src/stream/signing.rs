@@ -1,6 +1,6 @@
 //! What a handshake on a thread waits for while a signer works.
 use crate::tls::Readiness;
-use crate::tls::limits::{SIGNER_FIRST_PAUSE, SIGNER_LONGEST_PAUSE, SIGNER_PAUSE_PART};
+use crate::tls::limits::scheduling::{SIGNER_FIRST_PAUSE, SIGNER_LONGEST_PAUSE, SIGNER_PAUSE_PART};
 use core::time::Duration;
 use std::io;
 

@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::tls::TlsLimit;
-use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
+use crate::tls::limits::scheduling::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK, SIGNER_LISTEN_BYTES};
 use crate::tls::{Connection, Error, Readiness, Step, StreamStop};
 use alloc::vec::Vec;
 use core::fmt;

@@ -91,7 +91,7 @@ fn an_external_key_needs_a_scheme_of_tls13() {
 /// What a server signs with is among what it asks of clients, in each version that it
 /// serves. That is why the planner need not know whether it asks.
 fn asks_for_what_it_has(server: &ServerConfig) {
-    use super::super::translate::ServerEngine;
+    use crate::tls::config::compile::ServerEngine;
     let (new, old) = match &server.engines.engine {
         ServerEngine::Tls12(old) => (None, Some(old)),
         ServerEngine::Tls13(new) => (Some(new), None),
@@ -118,7 +118,7 @@ fn asks_for_what_it_has(server: &ServerConfig) {
 }
 
 fn serves(server: &ServerConfig) -> Vec<ProtocolVersion> {
-    use super::super::translate::ServerEngine;
+    use crate::tls::config::compile::ServerEngine;
     match server.engines.engine {
         ServerEngine::Tls12(_) => vec![TLSv1_2],
         ServerEngine::Tls13(_) => vec![TLSv1_3],

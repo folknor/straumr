@@ -572,8 +572,8 @@ fn negotiated_cipher_suite_is_none_before_handshake() {
 /// Everything is worked out when the configuration is built, and once.
 #[test]
 fn connections_share_what_their_configuration_worked_out() {
+    use crate::tls::config::compile::ServerEngine;
     use alloc::sync::Arc;
-    use translate::ServerEngine;
 
     let client = auto_client_cfg();
     let named = client.with_server_name(crate::tls::ReferenceName::parse("b.example").unwrap());

@@ -25,14 +25,6 @@ place is said in the hygiene accounts.
 
 ---
 
-# Configuration and policy
-
-## HND-016 - Modules of the configuration do several jobs
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Leave engine construction, RNG adaptation and downgrade adoption in connection code. Move `translate::Platform`, `issuer_unknown` and the self-signed explanation beside trust delegation. Move `PeerCertificates` and its verification entry points beside peer evidence. Move size types next to their bounds. Split the stream scheduling constants in `limits.rs` from protocol and buffering bounds, retaining the cross-bound compile-time assertions. `config.rs` should describe requests, validated configurations and builders. It currently also implements peer verification, version sets, size arithmetic and most configuration error rendering.
-
 # What reaches a verifier
 
 ## HND-029 - Positions, entries and judgements are plain integers of one type

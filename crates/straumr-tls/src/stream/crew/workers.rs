@@ -1,6 +1,6 @@
 //! Bounded thread reservations shared by signer waits and verifier jobs.
 use crate::locks::CrewLock;
-use crate::tls::limits::{CREW_IDLE, CREW_THREADS, IDLE_THREAD};
+use crate::tls::limits::scheduling::{CREW_IDLE, CREW_THREADS, IDLE_THREAD};
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     sync::atomic::{AtomicUsize, Ordering},

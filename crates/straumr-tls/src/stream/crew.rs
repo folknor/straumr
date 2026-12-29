@@ -11,7 +11,9 @@
 //! the checks, and refuses one more before it could be the next to hang.
 use super::reactorless::promise;
 use crate::locks::ChecksLock;
-use crate::tls::limits::{ABANDONED_VERIFIER_THREADS, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS};
+use crate::tls::limits::scheduling::{
+    ABANDONED_VERIFIER_THREADS, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS,
+};
 use crate::tls::{Readiness, VerifierUnavailable};
 use alloc::boxed::Box;
 use alloc::sync::Arc;

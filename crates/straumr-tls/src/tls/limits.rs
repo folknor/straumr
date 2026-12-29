@@ -49,9 +49,12 @@
 
 use super::{Error, TlsLimit};
 use crate::x509::limits::VERIFY_LIMITS;
-use core::num::NonZeroU32;
+mod sizes;
+pub use sizes::{CertificateMessageLimit, RecordSizeLimit};
+pub(crate) mod scheduling;
 use core::ops::Sub;
-use core::time::Duration;
+use scheduling::*;
+
 use straumr_crypto::cipher::AeadAlgorithm;
 
 /// The most of something, and the name that a refusal over it has. The two are joined here
@@ -296,87 +299,10 @@ pub(crate) const MAX_OWN_CHAIN: usize = (1 << 24) - (1 << 17);
 /// smallest records `record_size_limit` allows, 63 bytes with 22 around them.
 pub(crate) const REJECTED_EARLY_DATA_BUDGET: usize = 32 * 1024;
 
-/// Limits on one poll. The search after output loss counts consecutive polls instead.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) mod scheduling {
-    /// Reads on an open connection.
-    pub(crate) const READS: usize = 32;
-    /// Handshake transitions, including waits for a signer.
-    pub(crate) const STEPS: usize = 32;
-    /// Successful writes, even when each takes only a single byte.
-    pub(crate) const WRITES: usize = 32;
-    /// Immediate retries per direction in an open poll or handshake step.
-    pub(crate) const RETRIES: usize = 32;
-    /// Consecutive deferred polls while searching for the peer's last input.
-    pub(crate) const LOSS_POLLS: usize = 32;
-}
-
 /// Largest slice of caller input `Connection::feed` hands the engine at
 /// once, so a large caller buffer never lands whole in the record and
 /// version-selection buffers.
 pub(crate) const FEED_CHUNK: usize = 32 * 1024;
-
-/// Bytes a driver asks the transport for per read. There is room for the longest record, so that
-/// one which is there as a whole can come in one read and need no longer buffer than itself.
-pub(crate) const DRIVER_READ_CHUNK: usize = RECORD_HEADER_LEN + MAX_FRAGMENT;
-
-/// Plaintext a driver accepts per write call: one record, so a slow peer
-/// holds the writer back after at most one record of new output.
-pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
-
-/// Wire bytes a session may have been fed before a driver that waits for a
-/// signer stops listening to the peer meanwhile. A TLS 1.3 server may send
-/// application data by then, which nobody can take yet. The transport holds
-/// back the rest, and so an end of the peer behind it is not heard. The total of the
-/// session counts, so it holds for one that was fed before a driver had it. What
-/// is read during the wait is not charged to [`MAX_QUIET_BYTES`]: how much the
-/// rest of the handshake may take must not depend on how long the signer took. A client whose
-/// server has shown a chain near [`MAX_CERTIFICATE_MESSAGE`] does not listen at all.
-pub(crate) const SIGNER_LISTEN_BYTES: usize = 512 * 1024;
-
-/// How long a driver first waits before it asks again a signer that has no readiness to wait
-/// for. The waits grow by [`SIGNER_PAUSE_PART`].
-pub(crate) const SIGNER_FIRST_PAUSE: Duration = Duration::from_micros(50);
-
-/// The longest of these waits.
-pub(crate) const SIGNER_LONGEST_PAUSE: Duration = Duration::from_millis(10);
-
-/// Each of these waits is longer than the one before by an eighth. Every handshake pays for how
-/// late a signature is found, which this keeps to an eighth of the time that the signer took,
-/// and 50 microseconds. Where they double it is up to the whole of that time. The price is
-/// more questions: about nine and not six while a signer works for a millisecond.
-pub(crate) const SIGNER_PAUSE_PART: NonZeroU32 = NonZeroU32::new(8).unwrap();
-
-/// The threads of the process that may be at work for verifiers that block, waited for or
-/// not. It bounds the damage if every check hangs at the same moment and all the
-/// handshakes are given up together. It is not to be met in good times, since whoever comes
-/// next is refused and does not queue: a verifier that makes a handshake of its own would
-/// wait for a place that only it can free.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const VERIFIER_THREADS: usize = 1024;
-
-/// With this many of them at work for handshakes that were given up, no other begins, which
-/// ends a row of attempts much sooner. More can come of those that have begun, up to
-/// [`VERIFIER_THREADS`].
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const ABANDONED_VERIFIER_THREADS: usize = 64;
-
-/// After a refusal for one of these two limits that was told, how long the next ones are
-/// only counted.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const VERIFIER_REFUSALS_QUIET: Duration = Duration::from_secs(60);
-
-/// Includes signer waits, callbacks and idle threads as well as verifiers.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const CREW_THREADS: usize = 1024;
-/// Keep only a small reserve after a burst of handshakes.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const CREW_IDLE: usize = 32;
-
-/// How long a thread that has verified a peer or waited for a signer stays for more work
-/// before it ends.
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const IDLE_THREAD: Duration = Duration::from_secs(5);
 
 /// The write budget shared by TLS 1.2 and 1.3 for one traffic key.
 pub(crate) const fn write_records_per_key(algorithm: AeadAlgorithm) -> Bound<u64> {

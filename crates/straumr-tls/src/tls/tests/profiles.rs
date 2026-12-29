@@ -6,13 +6,13 @@
 //! TLS 1.3 it is one of ours with an [`Identity::hostile`]. TLS 1.2 has its handshake in the
 //! clear, so there an honest one is rewritten on the way, see [`Lie`].
 
-use super::super::translate::{ClientEngines, ServerEngine, ServerEngines};
 use super::options::{HOST, now, roots_of, validity};
 use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use crate::tls::SupportedCipherSuite as Suite;
 use crate::tls::codec::{self, NamedGroup as Wire, hs_type};
+use crate::tls::config::compile::{ClientEngines, ServerEngine, ServerEngines};
 use crate::tls::pair::run;
 use crate::tls::plan::{Request12, Request13};
 use crate::tls::refusal::expect::*;

@@ -83,8 +83,9 @@ fn sealed_output_counts_every_fragment_and_empty_record() {
 
 #[test]
 fn sealed_output_reports_a_close_that_could_not_be_queued() {
+    use crate::tls::config::compile::ServerEngine;
     use crate::tls::conn::ServerConnection;
-    use crate::tls::connection::{ConfigRng, SessionEngine, translate::ServerEngine};
+    use crate::tls::connection::{ConfigRng, SessionEngine};
 
     let config = tls13_server_cfg();
     let ServerEngine::Tls13(engine) = &config.engines.engine else {

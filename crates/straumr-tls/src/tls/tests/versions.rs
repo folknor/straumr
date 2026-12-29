@@ -33,7 +33,7 @@ fn hybrid_only_groups_exclude_tls12_before_building_engines() {
     assert!(server_cfg.cipher_suites().all(|s| s.version() == TLSv1_3));
     assert!(matches!(
         server_cfg.engines.engine,
-        translate::ServerEngine::Tls13(_)
+        crate::tls::config::compile::ServerEngine::Tls13(_)
     ));
     let mut client = Connection::client(&client_cfg).unwrap();
     let mut server = Connection::server(&server_cfg);
