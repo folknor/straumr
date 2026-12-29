@@ -213,24 +213,6 @@ Keep the opened/retired pairing, distinguish startup refusal, cancellation and c
 
 Keep the rate limit. Expose cumulative counters and current occupancy, or publish a coalesced summary on a timer with the threshold and load snapshot. Capture the snapshot under the existing lock and report afterwards. Test a burst followed by silence and another after the window. Check both categories and the warning level. Thread creation failures already go through `NamedThread` and need no duplicate log.
 
-## DIAG-033 - Reports put off by WebSocket lose the connection
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Deferred reporting trades attribution for fixed space.** `reports.rs::Pending` keeps eight distinct (connection, report) pairs, then counts by report alone and replays with ID zero. Even a further event about a known connection can lose its ID if its kind is new. The guide documents zero and the unit test checks overflow. EntropyUnavailable always has no subject, including refills after opening. `opening::told` sends WsRefusalWriteFailed through the diagnostics facade directly, outside this deferral. A nested accept can therefore notify during an outer checkout while its policy event is deferred. The observer test in tokio.rs checks unlocked access but cannot establish that the core is back from the default stats it sees. Use one bounded deferred event mechanism with explicit overflow totals and a distinction between an unknown subject and a lost ID. Test nested ordering relative to publication by observing a changed state. Shared diagnostics gather uses a Vec, so replacing the fixed store with it unchanged would lose the bound.
-
-## DIAG-034 - Reports put off by WebSocket are repeated one by one
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Deferred work can outgrow its storage cost.** `Pending::deliver` and `Counts::deliver` synchronously loop once per accumulated occurrence. A transport that drives many other connections in one outer poll can create arbitrarily much callback work even though memory stays fixed. A counted overflow event or a bounded drain with continuation can enforce a work limit. Test callback counts separately from total occurrences. Normal delivery should keep exact per-event semantics where promised.
-
-## DIAG-035 - The guard for reports can be moved to another thread
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The report guard is thread-local by convention.** `Reports` contains only a bool, so its type permits moving it to another thread where finish or Drop would take that thread's PENDING. Current use stays inside a synchronous poll. Make the guard thread-bound or expose a scoped closure that owns it. A compile-fail check can enforce this. The existing unwind test should remain.
-
 # What an error keeps
 
 ## DIAG-037 - Errors are shown by lists in several crates that overlap

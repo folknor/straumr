@@ -1218,6 +1218,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
                     pin!(accept(stream)).poll(cx),
                     Poll::Ready(Err(Error::Request(_)))
                 ));
+                SEEN.with_borrow(|seen| assert!(seen.is_empty()));
             }
             Poll::Pending
         }

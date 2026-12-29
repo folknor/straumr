@@ -222,10 +222,7 @@ pub(crate) async fn accept(
 /// it is only reported.
 fn told(sent: &io::Result<()>, connection: u64) -> bool {
     if let Err(error) = sent {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::WsRefusalWriteFailed {
-            connection,
-            kind: error.kind()
-        });
+        crate::reports::Report::RefusalWriteFailed(error.kind()).send(connection);
     }
     sent.is_ok()
 }

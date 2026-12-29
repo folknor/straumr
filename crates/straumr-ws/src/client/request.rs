@@ -475,6 +475,20 @@ impl fmt::Debug for ClientHandshake {
             .field("protocols", &self.protocols.len())
             .field("origin_bytes", &self.origin.as_ref().map(|o| o.0.len()))
             .field("headers", &self.headers.len())
+            .field(
+                "names",
+                &fmt::from_fn(|f| {
+                    f.debug_list()
+                        .entries(self.headers.iter().take(8).map(|h| {
+                            if h.name.len() <= 64 {
+                                h.name.as_str()
+                            } else {
+                                ".."
+                            }
+                        }))
+                        .finish()
+                }),
+            )
             .finish_non_exhaustive()
     }
 }

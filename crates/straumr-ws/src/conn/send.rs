@@ -173,7 +173,13 @@ impl OutputQueue {
         // A client whose key source fails does not send: an unmasked client
         // frame is a protocol error, and a predictable key defeats masking.
         match &mut self.endpoint {
-            Endpoint::Client(m) => m.next_key().map(Some).map_err(WsError::RandomUnavailable),
+            Endpoint::Client(m) => m
+                .next_key()
+                .inspect_err(|_| {
+                    crate::reports::Report::EntropyUnavailable.send(self.connection);
+                })
+                .map(Some)
+                .map_err(WsError::RandomUnavailable),
             Endpoint::Server => Ok(None),
         }
     }

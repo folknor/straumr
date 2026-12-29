@@ -189,7 +189,11 @@ impl Event {
                 forced: true,
                 ..
             } => parts(Some(Other(Server(server))), (Warn, None)),
-            Self::WsFailed {
+            Self::WsReportsOmitted { warnings, .. } => {
+                parts(None, (if warnings == 0 { Debug } else { Warn }, None))
+            }
+            Self::WsEntropyUnavailable { connection }
+            | Self::WsFailed {
                 connection,
                 cause: WsFailure::AllocationFailed,
                 ..

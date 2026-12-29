@@ -8,6 +8,7 @@ use straumr_diagnostics::{Event, WsFailure};
 pub(crate) enum Report {
     Failed(Role, WsFailure),
     Refused(PolicyRefusal),
+    RefusalWriteFailed(std::io::ErrorKind),
     CloseTimeout,
     WriteTimeout,
     PongSuppressed,
@@ -71,7 +72,9 @@ impl Report {
             Self::CloseTimeout => Event::WsCloseTimeout { connection },
             Self::WriteTimeout => Event::WsWriteTimeout { connection },
             Self::PongSuppressed => Event::WsPongSuppressed { connection },
-            Self::EntropyUnavailable => Event::EntropyUnavailable,
+            Self::RefusalWriteFailed(kind) => Event::WsRefusalWriteFailed { connection, kind },
+            Self::EntropyUnavailable if connection == 0 => Event::EntropyUnavailable,
+            Self::EntropyUnavailable => Event::WsEntropyUnavailable { connection },
         }
     }
 }
@@ -83,106 +86,84 @@ pub(crate) use deferred::Reports;
 mod deferred {
     use super::*;
     use crate::tuning::REPORTS_KEPT as KEPT;
-    use Role::{Client, Server};
     use std::cell::RefCell;
 
-    // The same exhaustive inventory selects a counter and drains it.
-    // No allocation on failure, and no fallback to user code during the turn.
-    macro_rules! counters {
-        ($($field:ident: $kind:ident $(($($arg:path),+))?),+ $(,)?) => {
-            #[derive(Default, Debug, PartialEq, Eq)]
-            struct Counts { $($field: usize),+ }
+    #[cfg(test)]
+    impl Reports {
+        pub(crate) const ALL: &[Report] = &[
+            Report::PongSuppressed,
+            Report::CloseTimeout,
+            Report::EntropyUnavailable,
+            Report::WriteTimeout,
+            Report::Refused(PolicyRefusal::Host),
+            Report::Refused(PolicyRefusal::Origin),
+            Report::Refused(PolicyRefusal::ProtocolRequired),
+            Report::Failed(Role::Client, WsFailure::Protocol),
+            Report::Failed(Role::Client, WsFailure::InvalidUtf8),
+            Report::Failed(Role::Client, WsFailure::FrameTooLarge),
+            Report::Failed(Role::Client, WsFailure::MessageTooLarge),
+            Report::Failed(Role::Client, WsFailure::UnexpectedEof),
+            Report::Failed(Role::Client, WsFailure::ReplyMaskUnavailable),
+            Report::Failed(Role::Client, WsFailure::AllocationFailed),
+            Report::Failed(Role::Client, WsFailure::MessageTimeout),
+            Report::Failed(Role::Client, WsFailure::IdleTimeout),
+            Report::Failed(Role::Server, WsFailure::Protocol),
+            Report::Failed(Role::Server, WsFailure::InvalidUtf8),
+            Report::Failed(Role::Server, WsFailure::FrameTooLarge),
+            Report::Failed(Role::Server, WsFailure::MessageTooLarge),
+            Report::Failed(Role::Server, WsFailure::UnexpectedEof),
+            Report::Failed(Role::Server, WsFailure::ReplyMaskUnavailable),
+            Report::Failed(Role::Server, WsFailure::AllocationFailed),
+            Report::Failed(Role::Server, WsFailure::MessageTimeout),
+            Report::Failed(Role::Server, WsFailure::IdleTimeout),
+            Report::RefusalWriteFailed(std::io::ErrorKind::BrokenPipe),
+        ];
+    }
 
-            impl Counts {
-                #[deny(unreachable_patterns)]
-                fn add(&mut self, report: Report, times: usize) {
-                    let value = match report {
-                        $(Report::$kind $(($($arg),+))? => &mut self.$field),+
-                    };
-                    *value = value.saturating_add(times);
-                }
+    struct Pending {
+        kept: [Option<(u64, Report)>; KEPT],
+        len: usize,
+        debug: usize,
+        warnings: usize,
+    }
 
-                fn deliver(self) {
-                    $(for _ in 0..self.$field {
-                        Report::$kind $(($($arg),+))?.deliver(0);
-                    })+
-                }
-            }
-
-            #[cfg(test)]
-            impl Reports {
-                pub(crate) const ALL: &[Report] = &[$(Report::$kind $(($($arg),+))?),+];
+    impl Default for Pending {
+        fn default() -> Self {
+            Self {
+                kept: [None; KEPT],
+                len: 0,
+                debug: 0,
+                warnings: 0,
             }
         }
-    }
-
-    counters! {
-        pong: PongSuppressed,
-        close: CloseTimeout,
-        entropy: EntropyUnavailable,
-        write: WriteTimeout,
-        host: Refused(PolicyRefusal::Host),
-        origin: Refused(PolicyRefusal::Origin),
-        protocol_required: Refused(PolicyRefusal::ProtocolRequired),
-        client_protocol: Failed(Client, WsFailure::Protocol),
-        client_utf8: Failed(Client, WsFailure::InvalidUtf8),
-        client_frame: Failed(Client, WsFailure::FrameTooLarge),
-        client_message: Failed(Client, WsFailure::MessageTooLarge),
-        client_eof: Failed(Client, WsFailure::UnexpectedEof),
-        client_mask: Failed(Client, WsFailure::ReplyMaskUnavailable),
-        client_allocation: Failed(Client, WsFailure::AllocationFailed),
-        client_timeout: Failed(Client, WsFailure::MessageTimeout),
-        client_idle: Failed(Client, WsFailure::IdleTimeout),
-        server_protocol: Failed(Server, WsFailure::Protocol),
-        server_utf8: Failed(Server, WsFailure::InvalidUtf8),
-        server_frame: Failed(Server, WsFailure::FrameTooLarge),
-        server_message: Failed(Server, WsFailure::MessageTooLarge),
-        server_eof: Failed(Server, WsFailure::UnexpectedEof),
-        server_mask: Failed(Server, WsFailure::ReplyMaskUnavailable),
-        server_allocation: Failed(Server, WsFailure::AllocationFailed),
-        server_timeout: Failed(Server, WsFailure::MessageTimeout),
-        server_idle: Failed(Server, WsFailure::IdleTimeout),
-    }
-
-    /// What happened, how often, and to which connection.
-    #[derive(Clone, Copy)]
-    struct Seen {
-        connection: u64,
-        report: Report,
-        times: usize,
-    }
-
-    #[derive(Default)]
-    struct Pending {
-        /// In the order in which they first came, without a gap.
-        kept: [Option<Seen>; KEPT],
-        /// All others, of which nobody will know whose they were.
-        rest: Counts,
     }
 
     impl Pending {
         fn add(&mut self, connection: u64, report: Report) {
-            for slot in &mut self.kept {
-                let seen = slot.get_or_insert(Seen {
-                    connection,
-                    report,
-                    times: 0,
-                });
-                if (seen.connection, seen.report) == (connection, report) {
-                    seen.times = seen.times.saturating_add(1);
-                    return;
-                }
+            if let Some(slot) = self.kept.get_mut(self.len) {
+                *slot = Some((connection, report));
+                self.len += 1;
+                return;
             }
-            self.rest.add(report, 1);
+            let count = match report.event(connection).level() {
+                straumr_diagnostics::Level::Debug => &mut self.debug,
+                straumr_diagnostics::Level::Warn | straumr_diagnostics::Level::Error => {
+                    &mut self.warnings
+                }
+            };
+            *count = count.saturating_add(1);
         }
 
         fn deliver(self) {
-            for seen in self.kept.into_iter().flatten() {
-                for _ in 0..seen.times {
-                    seen.report.deliver(seen.connection);
-                }
+            for (connection, report) in self.kept.into_iter().flatten() {
+                report.deliver(connection);
             }
-            self.rest.deliver();
+            if self.debug != 0 || self.warnings != 0 {
+                straumr_diagnostics::report!(Event::WsReportsOmitted {
+                    debug: self.debug,
+                    warnings: self.warnings
+                });
+            }
         }
     }
 
@@ -202,6 +183,7 @@ mod deferred {
     // inner turn unwinds, its observations belong to the outermost turn.
     pub(crate) struct Reports {
         owner: bool,
+        thread: std::marker::PhantomData<std::rc::Rc<()>>,
     }
 
     impl Reports {
@@ -214,7 +196,10 @@ mod deferred {
                     *pending = Some(Pending::default());
                     true
                 });
-            Self { owner }
+            Self {
+                owner,
+                thread: std::marker::PhantomData,
+            }
         }
 
         pub(crate) fn finish(mut self) {
@@ -229,19 +214,11 @@ mod deferred {
         /// Of whatever connection.
         #[cfg(test)]
         pub(crate) fn expect(&self, reports: &[Report]) {
-            let mut expected = Counts::default();
-            for &report in reports {
-                expected.add(report, 1);
-            }
-            let seen = PENDING.with_borrow(|pending| {
+            PENDING.with_borrow(|pending| {
                 let pending = pending.as_ref().unwrap();
-                let mut all = Counts { ..pending.rest };
-                for seen in pending.kept.iter().flatten() {
-                    all.add(seen.report, seen.times);
-                }
-                all
+                assert!(pending.kept.iter().flatten().map(|(_, r)| r).eq(reports));
+                assert_eq!((pending.debug, pending.warnings), (0, 0));
             });
-            assert_eq!(seen, expected);
         }
     }
 
@@ -269,22 +246,27 @@ mod deferred {
         assert!(!count(1, Report::PongSuppressed));
     }
 
-    /// The same of the same connection takes one place, and what finds none is told all the same.
     #[cfg(test)]
     #[test]
-    fn a_turn_keeps_connections_apart_as_far_as_it_has_places() {
-        let mut pending = Pending::default();
-        let kept = KEPT as u64;
-        for connection in 1..=kept + 2 {
-            for _ in 0..2 {
-                pending.add(connection, Report::PongSuppressed);
+    fn a_turn_bounds_callbacks_and_counts_excess_reports() {
+        let (_, events) = straumr_diagnostics::gather(|| {
+            let outer = Reports::begin();
+            for n in 1..=KEPT + 1000 {
+                Report::PongSuppressed.send(n as u64);
             }
+            Report::EntropyUnavailable.send(45);
+            outer.finish();
+        });
+        assert_eq!(events.len(), KEPT + 1);
+        for (index, event) in events[..KEPT].iter().enumerate() {
+            assert_eq!(*event, Report::PongSuppressed.event(index as u64 + 1));
         }
-        let seen = || pending.kept.iter().flatten();
-        assert!(seen().all(|seen| seen.times == 2));
-        assert!(seen().map(|seen| seen.connection).eq(1..=kept));
-        let mut rest = Counts::default();
-        rest.add(Report::PongSuppressed, 4);
-        assert_eq!(pending.rest, rest);
+        assert_eq!(
+            events[KEPT],
+            Event::WsReportsOmitted {
+                debug: 1000,
+                warnings: 1
+            }
+        );
     }
 }

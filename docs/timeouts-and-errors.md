@@ -1057,8 +1057,9 @@ Every event of a WebSocket has the number of its connection, which `straumr_ws::
 as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id` of the HTTP server's
 connection (`req.info.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
 WebSocket go on under the number that the server's have. Zero there, and every opening on a stream of your own,
-gives a new number. An event itself has zero only if one poll had more different things to tell than the Tokio
-driver keeps apart, which takes a stream that drives other connections.
+gives a new number. The Tokio driver keeps the first 64 reports in a turn in order, including those of nested
+connections, and sends one `WsReportsOmitted` with debug and warning counts for the rest.
+`WsEntropyUnavailable` identifies a failed mask refill on a live connection.
 
 Some events say what no error does:
 

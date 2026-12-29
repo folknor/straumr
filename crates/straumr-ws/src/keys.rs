@@ -161,7 +161,7 @@ impl MaskGen {
                 pool.resize(OS_BATCH, 0);
             }
             *used = 0;
-            if let Err(error) = fill_entropy(&**source, pool) {
+            if let Err(error) = source.try_fill(pool) {
                 // An empty batch, so that the next draw fills it again.
                 pool.zeroize();
                 return Err(error);

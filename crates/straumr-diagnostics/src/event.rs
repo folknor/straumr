@@ -647,11 +647,15 @@ events! {
         /// The time since that event, if there was one.
         since: Option<std::time::Duration>,
     },
+    /// A mask refill failed on a live connection.
+    WsEntropyUnavailable { connection: u64, },
+    /// Reports beyond the fixed per-turn storage of the Tokio driver.
+    WsReportsOmitted { debug: usize, warnings: usize, },
     /// The closing handshake, or the output behind it, took longer than it may.
     ///
     /// Events of a WebSocket have the number of its connection: the one that the client dialled
     /// or the HTTP server accepted, or a new one if nobody gave it one. The connection says it
-    /// too. It is zero if one call of the tokio driver had more to tell than it keeps apart.
+    /// too. Overflow is counted separately in WsReportsOmitted.
     WsCloseTimeout {
         connection: u64,
     },
