@@ -174,7 +174,9 @@ impl Object {
             Kind::Response => OcspResponse::from_der(der)
                 .map(drop)
                 .map_err(|error| match error {
-                    OcspError::Row(0, error) | OcspError::Invalid(error) => error,
+                    OcspError::Embedded(0, error)
+                    | OcspError::Row(0, error)
+                    | OcspError::Invalid(error) => error,
                     error => panic!("{error:?}"),
                 }),
         }

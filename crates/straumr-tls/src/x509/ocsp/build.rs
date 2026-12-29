@@ -336,7 +336,9 @@ impl PreparedOcsp {
     /// Reads back the structure without checking embedded certificates or verifying the signature.
     pub fn finish(self, signature: &[u8]) -> Result<OcspResponse, Error> {
         OcspResponse::from_der(self.assemble(signature)).map_err(|error| match error {
-            OcspError::Invalid(error) => error,
+            OcspError::Invalid(error)
+            | OcspError::Row(_, error)
+            | OcspError::Embedded(_, error) => error,
             // `assemble` writes the status of success and the basic type, and the builder no
             // extension but a nonce, which is not critical.
             error => unreachable!("not written here: {error:?}"),

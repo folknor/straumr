@@ -368,7 +368,7 @@ fn responses_for_serial_magnitude() {
     let malformed = Error::Der(straumr_crypto::der::Error::Malformed);
     for body in [&[][..], &[0x80], &[0xff, 0x7f], &[0, 0x7f], &[0, 0]] {
         let refused = respond(&[row(body, &good)]).err();
-        assert_eq!(refused, Some(OcspError::Invalid(malformed)), "{body:02x?}");
+        assert_eq!(refused, Some(OcspError::Row(0, malformed)), "{body:02x?}");
     }
     // Zero, a sign pad that is needed, and one octet more than a certificate can have.
     for body in [&[0][..], &[0, 0x80], &[0x7f; 21]] {

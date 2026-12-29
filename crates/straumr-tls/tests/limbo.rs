@@ -807,6 +807,20 @@ fn a_verifier_that_gives_up_needs_a_row() {
     for (reason, gave_up) in [
         (parse.clone(), true),
         (nested(parse), true),
+        (
+            CertificateReason::Malformed(Some(Error::ExtensionLimit(
+                straumr_tls::x509::fault::ExtensionsField::Certificate,
+                64,
+            ))),
+            true,
+        ),
+        (
+            CertificateReason::Malformed(Some(Error::DocumentLimit {
+                bytes: 1,
+                records: 1,
+            })),
+            true,
+        ),
         (CertificateReason::PathDepth, true),
         (CertificateReason::Malformed(None), true),
         (nested(CertificateReason::NotCa), false),

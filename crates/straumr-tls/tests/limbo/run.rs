@@ -179,11 +179,14 @@ fn certified(leaf: &[u8], mails: &[String]) -> Result<(), String> {
 /// A refusal that says that the verifier gave up, or that is about something no case has: it
 /// is no answer to the question of the case.
 pub fn is_no_answer(reason: &CertificateReason) -> bool {
-    use straumr_tls::x509::Error::{LimitExceeded, UnsupportedName};
+    use straumr_tls::x509::Error::{DocumentLimit, ExtensionLimit, LimitExceeded, UnsupportedName};
     match reason {
         CertificateReason::Limit(_)
         | CertificateReason::PathDepth
-        | CertificateReason::Malformed(None | Some(LimitExceeded(_) | UnsupportedName))
+        | CertificateReason::Malformed(
+            None
+            | Some(LimitExceeded(_) | ExtensionLimit(..) | DocumentLimit { .. } | UnsupportedName),
+        )
         | CertificateReason::OcspResponse(_)
         | CertificateReason::StapledCrl(_)
         | CertificateReason::Missing

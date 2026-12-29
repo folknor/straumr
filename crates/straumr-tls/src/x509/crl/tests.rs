@@ -632,8 +632,8 @@ fn serials_alike_in_their_first_octets_are_told_apart() {
 }
 
 /// In a list that is read, an extension that is not supported is refused before a number
-/// that is there twice. In one that is made, that number is refused before a `cRLNumber`
-/// that is too wide.
+/// that is there twice. The builder refuses an over-wide number before
+/// taking any entries, then rejects duplicate serials during preparation.
 #[test]
 fn what_is_refused_before_a_serial_listed_twice() {
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
@@ -649,8 +649,11 @@ fn what_is_refused_before_a_serial_listed_twice() {
     assert_eq!(read(false), Err(CrlError::Invalid(twice)));
     assert_eq!(read(true), Err(CrlError::UnsupportedExtension(id.into())));
 
-    let mut list =
-        CrlBuilder::new(&issuer_dn(), CrlNumber::from_magnitude(&[0x80; 20]), at, at).unwrap();
+    assert!(matches!(
+        CrlBuilder::new(&issuer_dn(), CrlNumber::from_magnitude(&[0x80; 20]), at, at),
+        Err(Error::Malformed(Fault::CrlNumberTooWide))
+    ));
+    let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), at, at).unwrap();
     list.revoke(SerialNumber::from_magnitude(&[5]), at, None)
         .revoke(SerialNumber::from_magnitude(&[5]), at, None);
     let algorithm = SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
@@ -1072,7 +1075,10 @@ fn unsupported_entry_extensions_say_where_and_which() {
             panic!("{error:?}");
         };
         assert_eq!(extension.oid(), id);
-        assert_eq!(alloc::format!("{error}"), "unsupported CRL entry extension");
+        assert_eq!(
+            alloc::format!("{error}"),
+            "unsupported extension in CRL entry 0"
+        );
     }
     for ignored in [straumr_crypto::oid!(2, 5, 29, 99), oid::INVALIDITY_DATE] {
         with_entry_extension(&ext(ignored, false, &[0x05, 0x00])).unwrap();

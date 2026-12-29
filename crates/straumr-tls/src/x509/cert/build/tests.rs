@@ -657,14 +657,14 @@ fn an_unreadable_extension_hides_nothing() {
                     extensions: too_many,
                     ..sound.clone()
                 },
-                Error::LimitExceeded(ParseLimit::Extensions),
+                Error::ExtensionLimit(ExtensionsField::Certificate, ParseLimit::Extensions.max()),
             ),
             (
                 Order {
                     extensions: both,
                     ..sound.clone()
                 },
-                Error::LimitExceeded(ParseLimit::Extensions),
+                Error::ExtensionLimit(ExtensionsField::Certificate, ParseLimit::Extensions.max()),
             ),
             (
                 Order {

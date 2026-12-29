@@ -868,12 +868,7 @@ impl<'a> Extensions<'a> {
         while !rest.is_empty() {
             let next = ExtensionRef::read(field, &mut rest)?;
             let seen = core::iter::once(first).chain(others.iter().map(|other| other.id));
-            admit_extension(field, seen, next.id).map_err(|error| match error {
-                Error::LimitExceeded(ParseLimit::Extensions) => {
-                    Error::ExtensionLimit(field, 1 + others.len())
-                }
-                other => other,
-            })?;
+            admit_extension(field, seen, next.id)?;
             others.push(next);
         }
         Ok(others)
@@ -932,7 +927,9 @@ pub(super) fn admit_extension<'a>(
         }
         count += 1;
     }
-    ParseLimit::Extensions.check(count)
+    ParseLimit::Extensions
+        .check(count)
+        .map_err(|_| Error::ExtensionLimit(field, count - 1))
 }
 
 /// Whether two identifiers are equal. Most in a list are of one length and differ in the last
