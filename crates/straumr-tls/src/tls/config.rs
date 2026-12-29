@@ -738,7 +738,8 @@ impl<T> ClientConfigBuilder<T> {
         self.server_name = Some(name);
         self
     }
-    /// The ALPN protocols to offer, best first. With `h2` see
+    /// The ALPN protocols to offer, best first. Each name takes 1 to 255 bytes.
+    /// The offer can take 49151 bytes including a length byte per name. With `h2` see
     /// [`ConfigError::Http2Baseline`].
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
         self.settings.alpn_protocols = protocols.into();

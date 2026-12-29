@@ -488,10 +488,14 @@ fn published_limits_match_the_engines() {
         MIN_CERTIFICATE_MESSAGE / 1024,
         MAX_CERTIFICATE_MESSAGE / 1024,
     );
-    assert!(config.contains(&format!("from {least} KiB to {most} KiB")));
+    assert!(include_str!("limits/sizes.rs").contains(&format!("from {least} KiB to {most} KiB")));
     let default = DEFAULT_CERTIFICATE_MESSAGE / 1024;
     assert!(config.contains(&format!("{default} KiB unless")));
-    for source in [config, include_str!("codec/extension.rs")] {
+    for source in [
+        config,
+        include_str!("config/error.rs"),
+        include_str!("codec/extension.rs"),
+    ] {
         assert!(source.contains(&format!("{MAX_ALPN_BYTES} bytes")));
     }
 }

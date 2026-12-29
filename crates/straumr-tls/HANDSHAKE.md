@@ -387,8 +387,8 @@ or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protoc
 * Servers and the public peeker allow a 64 KiB ClientHello including its
   handshake header. Record headers and later messages do not count. While a
   hello is incomplete a server keeps the message and a bounded input buffer,
-  whichever versions it speaks, and no history of the records. One-shot inspection can need nearly
-  407 KiB of caller input. Incremental inspection accepts fresh chunks and
+  whichever versions it speaks, and no history of the records. The input needed for one-shot inspection
+  can approach 407 KiB. Incremental inspection accepts fresh chunks and
   reports the consumed prefix through the record completing the hello.
 * The other handshake messages have a limit by the length that their header gives, so one that is too
   long is refused before it is kept: 128 KiB for any other message, and 128 KiB for the Certificate
