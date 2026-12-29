@@ -142,7 +142,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
             } else if path.extension().is_some_and(|x| x == "rs")
                 && path != src.join("conn/tests.rs")
                 && path != src.join("dial/tests.rs")
-                && path != src.join("ending/tests.rs")
+                && path != src.join("driver/tests.rs")
             {
                 files.push(path);
             }

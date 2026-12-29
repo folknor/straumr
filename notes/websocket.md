@@ -47,20 +47,6 @@ place is said in the hygiene accounts.
 
 # Frames and messages
 
-## WSK-018 - Raw headers and checked ones are one type
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-Keep a raw header inspection API. Give the engine a checked header with a data start, continuation or final control, a canonical length form, and role-checked masking. Today `FrameHeader` has independently mutable fin, RSV, opcode, mask and length. The internal encoder skips the public validation. `Fragments::new` takes every opcode, `raw_control` takes every opcode and any slice, and `append_frame` takes the header and body independently. Derive length from the body on send. Restrict fragmentation to data and let the endpoint supply masks. A three-bit RSV value and the connection's requirement of zero are distinct checks.
-
-## WSK-019 - Control messages can hold data
-
-Received and terminal delivery now distinguish every control from data. Borrowed Ping and Pong still use arbitrary slices. Local sends still pair a data kind with unrelated bytes.
-
-## WSK-022 - What an opcode, a length and a mask mean is written several times
-
-Outgoing frame sizes and receive mask checks still project direction separately from the endpoint. Fragment sizing and splitting use the same maximum but compute the piece count and boundaries separately.
-
 ## WSK-030 - Receiving has several responsibilities in one place
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
