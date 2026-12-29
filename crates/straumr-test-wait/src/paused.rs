@@ -8,7 +8,7 @@
 
 use crate::{WhenWoken, patience, watched, woken_within};
 use std::time::Duration;
-use tokio::time::{Instant, Sleep, Timeout};
+use tokio::time::{Sleep, Timeout};
 
 /// Runs this on a runtime of its own whose time stands still. The guard against a hang is in real
 /// time, outside of it.
@@ -52,18 +52,14 @@ pub fn within<F: Future>(limit: Duration, work: F) -> Timeout<WhenWoken<F>> {
     woken_within(limit, work)
 }
 
-/// Tokio has no question for this. `advance` would answer it, and give the other tasks a turn.
-/// But a clock that runs goes by the system's, whatever it was set ahead: it has moved once that
-/// has. One that stands is moved by its own thread alone, as nobody here has a second one do it.
+/// Tokio checks the clock before the first yield of advance. Poll once with a
+/// detached waker so the check neither advances time nor gives other work a
+/// turn. The tests below cover both requirements, including after resume.
 #[track_caller]
 fn stands_still() {
-    // Far more than the coarsest clock needs to go on.
-    const READINGS: usize = 50_000_000;
-    let before = Instant::now();
-    let start = std::time::Instant::now();
-    let moves = (0..READINGS).any(|_| std::time::Instant::now() > start);
-    assert!(moves, "the clock of the system does not move");
-    assert_eq!(Instant::now(), before, "the time of this runtime is real");
+    let mut probe = std::pin::pin!(tokio::time::advance(Duration::ZERO));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let _poll = probe.as_mut().poll(&mut context);
 }
 
 #[cfg(test)]
@@ -186,7 +182,7 @@ mod tests {
     #[test]
     fn an_hour_passes_at_once() {
         let took = run(|| async {
-            let start = Instant::now();
+            let start = tokio::time::Instant::now();
             assert!(within(HOUR, std::future::pending::<()>()).await.is_err());
             settle().await;
             start.elapsed()

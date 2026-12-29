@@ -12,7 +12,7 @@ use std::{
     },
     task::{Context, Poll, Waker},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use straumr_test_wait::{PAUSE, until};
 use straumr_time::{Clock, Sleep, SystemClock, WallClock};
@@ -65,11 +65,12 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
     fn now(&self) -> Instant {
-        Instant::now() + (self.0)()
+        Instant::now()
+            .checked_add((self.0)())
+            .expect("skew exceeds Instant range")
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
-        const LOOK: Duration = Duration::from_millis(5);
         let clock = Self(Arc::clone(&self.0));
         Box::pin(async move {
             loop {
@@ -79,7 +80,11 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
                 }
                 // real-time: the pause between two looks at the skew.
                 SystemClock
-                    .sleep_until(Instant::now() + left.min(LOOK))
+                    .sleep_until(
+                        Instant::now()
+                            .checked_add(left.min(PAUSE))
+                            .expect("recheck exceeds Instant range"),
+                    )
                     .await;
             }
         })
@@ -112,13 +117,16 @@ struct Hand {
 }
 
 impl HandClock {
-    fn made_of(now: Instant, asked: Option<Asked>) -> Self {
+    // Default to the middle of the test certificate validity period.
+    const DATE: Option<Duration> = Some(Duration::from_secs(
+        (crate::VALID_FROM + crate::VALID_UNTIL) / 2,
+    ));
+
+    fn made_of(now: Instant, unix: Option<Duration>, asked: Option<Asked>) -> Self {
         Self {
             hand: Arc::new(Mutex::new(Hand {
                 now,
-                unix: SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .ok(),
+                unix,
                 sleeps: HashMap::new(),
                 readings: 0,
                 step: Duration::ZERO,
@@ -132,7 +140,7 @@ impl HandClock {
     }
 
     pub fn at(now: Instant) -> Arc<Self> {
-        Arc::new(Self::made_of(now, None))
+        Arc::new(Self::made_of(now, Self::DATE, None))
     }
 
     pub fn new() -> Arc<Self> {
@@ -141,16 +149,12 @@ impl HandClock {
 
     /// Its calendar begins at this time since 1970.
     pub fn dated(unix: Duration) -> Arc<Self> {
-        let clock = Self::new();
-        clock.date(Some(unix));
-        clock
+        Arc::new(Self::made_of(Instant::now(), Some(unix), None))
     }
 
     /// Its calendar does not know the time.
     pub fn undated() -> Arc<Self> {
-        let clock = Self::new();
-        clock.date(None);
-        clock
+        Arc::new(Self::made_of(Instant::now(), None, None))
     }
 
     /// Each reading is a step later than the one before it, whoever makes them.
@@ -171,7 +175,11 @@ impl HandClock {
     /// hold up whoever asks. Another thread can read the time meanwhile. [`time`](Self::time)
     /// does not count as asking.
     pub fn asked(asked: impl Fn(&Self) + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self::made_of(Instant::now(), Some(Box::new(asked))))
+        Arc::new(Self::made_of(
+            Instant::now(),
+            Self::DATE,
+            Some(Box::new(asked)),
+        ))
     }
 
     /// For whoever takes a clock.
@@ -394,7 +402,10 @@ impl Hand {
     }
 
     fn pass(&mut self, by: Duration) {
-        self.now += by;
+        self.now = self
+            .now
+            .checked_add(by)
+            .expect("hand exceeds Instant range");
         self.unix = self.unix.and_then(|unix| unix.checked_add(by));
     }
 
@@ -589,6 +600,16 @@ mod tests {
         assert_eq!(clock.sleeps(), 2);
         drop(sleeps);
         assert_eq!(clock.sleeps(), 0);
+    }
+
+    #[test]
+    fn explicit_calendar_and_skew_bounds() {
+        assert_eq!(HandClock::at(Instant::now()).unix(), HandClock::DATE);
+        assert_eq!(HandClock::undated().unix(), None);
+        let clock = HandClock::dated(Duration::MAX);
+        clock.advance(SECOND);
+        assert_eq!(clock.unix(), None);
+        assert!(catch_unwind(|| SkewedClock::new(|| Duration::MAX).now()).is_err());
     }
 
     #[test]

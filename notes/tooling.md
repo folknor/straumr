@@ -247,12 +247,6 @@ Test Server::concurrent starts one scoped thread per connection. Stop is effecti
 
 `tests/common/mod.rs::serve` returns an address and a detachable join handle with an I/O result. `straumr-test-support::Server` instead drains pending connections on drop and propagates panics. These are different completion contracts. Add an exact-count server handle with an explicit finish that joins and propagates errors, and bounded cleanup on abandonment. Keep exact-count and drain-until-empty policies distinct. The existing test for serving everyone queued belongs to the latter. A socket operation timeout alone does not bound an entire handler or a join.
 
-## KIT-049 - The hand clock still reads the wall clock
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-HandClock::at still samples wall time, even for dated and undated construction that overwrites it. SkewedClock uses unchecked addition and a private 5 ms recheck. Paused time detection, in `straumr-test-wait`, spins up to 50 million system reads and assumes the host clock advances. Supply both initial times explicitly, check arithmetic and move runtime construction and paused-time proof into one owner. Test overflow, unavailable wall time and a stationary source. Real system measurements still need real clocks.
-
 ## KIT-054 - Private defaults are checked by searching the source
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
