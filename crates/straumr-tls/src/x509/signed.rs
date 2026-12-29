@@ -4,6 +4,7 @@
 
 use super::{Error, Fault, KeptAlgorithm, SignatureAlgorithmIdentifier};
 use crate::signature_registry::{self, SignaturePolicy, SignatureRefusal};
+use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
 use straumr_crypto::keys::AnyPublicKey;
@@ -100,7 +101,7 @@ impl<'a> Signed<'a> {
 pub(crate) struct KeptSignature(KeptEnvelope);
 
 impl KeptSignature {
-    pub(crate) fn of(whole: &[u8], signed: Signed<'_>) -> Self {
+    pub(crate) fn of(whole: &Arc<Vec<u8>>, signed: Signed<'_>) -> Self {
         Self(KeptEnvelope::of(whole, signed.0))
     }
 
@@ -112,8 +113,14 @@ impl KeptSignature {
         self.0.algorithm()
     }
 
-    pub(crate) fn within<'a>(&'a self, whole: &'a [u8]) -> Evidence<'a> {
-        self.0.evidence(whole)
+    pub(crate) fn evidence(&self) -> Evidence<'_> {
+        self.0.evidence()
+    }
+    pub(crate) fn der(&self) -> &[u8] {
+        &self.0.der
+    }
+    pub(crate) fn into_der(self) -> Vec<u8> {
+        Arc::unwrap_or_clone(self.0.der)
     }
 }
 
@@ -121,14 +128,16 @@ impl KeptSignature {
 /// can yield evidence for verification.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct KeptEnvelope {
+    der: Arc<Vec<u8>>,
     tbs: Range<usize>,
     signature: Range<usize>,
     algorithm: Result<KeptAlgorithm, (OidBuf, Error)>,
 }
 
 impl KeptEnvelope {
-    pub(super) fn of(whole: &[u8], envelope: Envelope<'_>) -> Self {
+    pub(super) fn of(whole: &Arc<Vec<u8>>, envelope: Envelope<'_>) -> Self {
         Self {
+            der: Arc::clone(whole),
             tbs: place(whole, envelope.tbs),
             signature: place(whole, envelope.signature),
             algorithm: SignatureAlgorithmIdentifier::read(&envelope.algorithm)
@@ -138,8 +147,8 @@ impl KeptEnvelope {
     }
 
     #[cfg(test)]
-    pub(super) fn tbs<'a>(&self, whole: &'a [u8]) -> &'a [u8] {
-        &whole[self.tbs.clone()]
+    pub(super) fn tbs(&self) -> &[u8] {
+        &self.der[self.tbs.clone()]
     }
 
     pub(crate) fn algorithm_oid(&self) -> Oid<'_> {
@@ -156,14 +165,15 @@ impl KeptEnvelope {
             .map_err(|(_, error)| *error)
     }
 
-    pub(super) fn signed_within<'a>(&'a self, whole: &'a [u8]) -> Result<Evidence<'a>, Error> {
+    pub(super) fn signed(&self) -> Result<Evidence<'_>, Error> {
         if self.signature.is_empty() {
             return Err(Error::Malformed(Fault::EmptySignature));
         }
-        Ok(self.evidence(whole))
+        Ok(self.evidence())
     }
 
-    fn evidence<'a>(&'a self, whole: &'a [u8]) -> Evidence<'a> {
+    fn evidence(&self) -> Evidence<'_> {
+        let whole = &self.der;
         Evidence {
             algorithm: self.algorithm(),
             tbs: &whole[self.tbs.clone()],
@@ -174,12 +184,25 @@ impl KeptEnvelope {
 
 /// Where `part` lies in `whole`, which it was read out of.
 pub(crate) fn place(whole: &[u8], part: &[u8]) -> Range<usize> {
-    // One that is empty can come from elsewhere.
+    checked_range(Reader::new(whole), part).expect("located field in this document")
+}
+
+fn checked_range(reader: Reader<'_>, part: &[u8]) -> Option<Range<usize>> {
     if part.is_empty() {
-        return 0..0;
+        return Some(0..0);
     }
-    let start = part.as_ptr() as usize - whole.as_ptr() as usize;
-    start..start + part.len()
+    let whole = reader.remaining();
+    let start = part.as_ptr().addr().checked_sub(whole.as_ptr().addr())?;
+    let range = start..start.checked_add(part.len())?;
+    core::ptr::eq(whole.get(range.clone())?, part).then_some(range)
+}
+
+#[test]
+fn equal_bytes_in_another_document_are_not_a_location() {
+    let data = alloc::vec![1, 2, 1, 2];
+    let other = data.clone();
+    assert_eq!(checked_range(Reader::new(&data), &data[2..]), Some(2..4));
+    assert_eq!(checked_range(Reader::new(&data), &other[2..]), None);
 }
 
 /// A signature with what it is over. Certificates, requests, CRLs and OCSP responses are all

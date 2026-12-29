@@ -30,7 +30,6 @@ const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
 /// it, when the value is made: one with a fault in that never exists.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CertificationRequest {
-    der: Vec<u8>,
     signed: KeptSignature,
     subject: Name,
     /// Where in `der` the `SubjectPublicKeyInfo` element lies.
@@ -42,7 +41,7 @@ pub struct CertificationRequest {
 impl core::fmt::Debug for CertificationRequest {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CertificationRequest")
-            .field("der_len", &self.der.len())
+            .field("der_len", &self.signed.der().len())
             .finish()
     }
 }
@@ -379,6 +378,7 @@ impl CertificationRequest {
         budget: crate::x509::ParseBudget,
     ) -> Result<Self, Error> {
         budget.admit(der.len(), 0)?;
+        let der = alloc::sync::Arc::new(der);
         let Frame {
             signed,
             subject,
@@ -391,7 +391,6 @@ impl CertificationRequest {
             subject,
             spki: place(&der, spki),
             extensions: extensions.iter().map(Extension::from).collect(),
-            der,
         })
     }
 
@@ -412,12 +411,12 @@ impl CertificationRequest {
 
     /// The DER encoding.
     pub fn to_der(&self) -> &[u8] {
-        &self.der
+        self.signed.der()
     }
 
     /// The PEM encoding.
     pub fn to_pem(&self) -> String {
-        pem_encode(PEM_LABEL, &self.der)
+        pem_encode(PEM_LABEL, self.signed.der())
     }
 
     /// The subject is a claim even when the key or signature algorithm is unknown.
@@ -430,7 +429,9 @@ impl CertificationRequest {
     /// The requested public key. It fails for one of a kind or a size that this crate does
     /// not read.
     pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
-        Ok(AnyPublicKey::from_spki_der(&self.der[self.spki.clone()])?)
+        Ok(AnyPublicKey::from_spki_der(
+            &self.signed.der()[self.spki.clone()],
+        )?)
     }
 
     /// Every name requested as a `subjectAltName`, of whatever form and in order,
@@ -478,7 +479,7 @@ impl CertificationRequest {
     /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<VerifiedRequest<'_>, Error> {
         let key = self.public_key()?;
-        self.signed.within(&self.der).verify(&key)?;
+        self.signed.evidence().verify(&key)?;
         Ok(VerifiedRequest { request: self, key })
     }
 }

@@ -446,8 +446,8 @@ impl OcspResponse {
     /// Whether the response names whoever has this name and key as its signer.
     fn names(&self, subject: &[u8], key_bits: &[u8]) -> bool {
         match &self.responder {
-            ResponderId::Name(name) => self.der[name.clone()] == *subject,
-            ResponderId::Key(hash) => self.der[hash.clone()] == sha1(key_bits),
+            ResponderId::Name(name) => self.signed.der()[name.clone()] == *subject,
+            ResponderId::Key(hash) => self.signed.der()[hash.clone()] == sha1(key_bits),
         }
     }
 
@@ -459,7 +459,7 @@ impl OcspResponse {
         let mut found = Vec::new();
         let mut first_error = None;
         for (index, cert) in self.certs.iter().enumerate() {
-            let der = &self.der[cert.clone()];
+            let der = &self.signed.der()[cert.clone()];
             let matches = Certificate::subject_and_key_bits(der)
                 .map(|(subject, bits)| self.names(subject, bits));
             match matches {

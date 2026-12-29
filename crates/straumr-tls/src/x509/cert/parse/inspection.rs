@@ -39,13 +39,14 @@ impl Certificate {
 }
 
 pub(super) struct Fields {
+    der: alloc::sync::Arc<Vec<u8>>,
     pub(super) version: Version,
     pub(super) serial: Result<SerialNumber, Error>,
     pub(super) consistent: bool,
-    pub(super) issuer: Range<usize>,
+    issuer: Range<usize>,
     validity: Range<usize>,
-    pub(super) subject: Range<usize>,
-    pub(super) spki: Range<usize>,
+    subject: Range<usize>,
+    spki: Range<usize>,
     fields: Range<usize>,
     issuer_check: OnceLock<Result<(), Error>>,
     dates: OnceLock<Result<Validity, Error>>,
@@ -54,8 +55,24 @@ pub(super) struct Fields {
 }
 
 impl Fields {
-    fn keep(der: &[u8], tbs: &Tbs<'_>, outer: AlgorithmIdentifier<'_>) -> Self {
+    pub(super) fn issuer_der(&self) -> &[u8] {
+        &self.der[self.issuer.clone()]
+    }
+    pub(super) fn subject_der(&self) -> &[u8] {
+        &self.der[self.subject.clone()]
+    }
+    pub(super) fn spki_der(&self) -> Result<&[u8], Error> {
+        self.check_names_and_validity()?;
+        Ok(&self.der[self.spki.clone()])
+    }
+
+    fn keep(
+        der: &alloc::sync::Arc<Vec<u8>>,
+        tbs: &Tbs<'_>,
+        outer: AlgorithmIdentifier<'_>,
+    ) -> Self {
         Self {
+            der: der.clone(),
             version: tbs.version,
             serial: tbs.serial(),
             consistent: tbs.algorithm == outer,
@@ -71,52 +88,43 @@ impl Fields {
         }
     }
 
-    fn check_issuer(&self, der: &[u8]) -> Result<(), Error> {
-        *self.issuer_check.get_or_init(|| {
-            Name::skip(
-                NameField::Issuer,
-                &mut Reader::new(&der[self.issuer.clone()]),
-            )
-        })
+    fn check_issuer(&self) -> Result<(), Error> {
+        *self
+            .issuer_check
+            .get_or_init(|| check_issuer(self.issuer_der()))
     }
 
-    pub(super) fn issuer_name(&self, der: &[u8]) -> Result<Name, Error> {
-        self.check_issuer(der)?;
+    pub(super) fn issuer_name(&self) -> Result<Name, Error> {
+        let der = &self.der;
+        self.check_issuer()?;
         Ok(Name::from_checked_der(&der[self.issuer.clone()]))
     }
 
-    pub(super) fn validity(&self, der: &[u8]) -> Result<Validity, Error> {
+    pub(super) fn validity(&self) -> Result<Validity, Error> {
+        let der = &self.der;
         self.dates
-            .get_or_init(|| {
-                self.check_issuer(der)?;
-                Validity::decode(&mut Reader::new(&der[self.validity.clone()]))
-            })
+            .get_or_init(|| read_dates(self.check_issuer(), &der[self.validity.clone()]))
             .clone()
     }
 
-    pub(super) fn check_names_and_validity(&self, der: &[u8]) -> Result<(), Error> {
-        *self.subject_check.get_or_init(|| {
-            self.validity(der)?;
-            Name::skip(
-                NameField::Subject,
-                &mut Reader::new(&der[self.subject.clone()]),
-            )
-        })
+    pub(super) fn check_names_and_validity(&self) -> Result<(), Error> {
+        *self
+            .subject_check
+            .get_or_init(|| check_subject(self.validity(), self.subject_der()))
     }
 
-    pub(super) fn subject_name(&self, der: &[u8]) -> Result<Name, Error> {
-        self.check_names_and_validity(der)?;
+    pub(super) fn subject_name(&self) -> Result<Name, Error> {
+        let der = &self.der;
+        self.check_names_and_validity()?;
         Ok(Name::from_checked_der(&der[self.subject.clone()]))
     }
 
-    pub(super) fn extensions<'a>(
-        &'a self,
-        der: &'a [u8],
-    ) -> Result<(&'a [u8], IndexedExtensions<'a>), Error> {
+    pub(super) fn extensions<'a>(&'a self) -> Result<(&'a [u8], IndexedExtensions<'a>), Error> {
+        let der = &self.der;
         let list = self
             .extensions
             .get_or_init(|| {
-                self.check_names_and_validity(der)?;
+                self.check_names_and_validity()?;
                 let rest = Reader::new(&der[self.spki.end..self.fields.end]);
                 let (prefix, extensions) =
                     Tbs::split_at_extensions(self.version, &der[self.fields.clone()], rest)?;

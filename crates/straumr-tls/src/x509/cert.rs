@@ -32,7 +32,7 @@ pub struct Certificate {
 // Offsets and the immutable allocation they address share one lifetime,
 // even when the first inspection takes place after a clone.
 struct Document {
-    der: Vec<u8>,
+    der: alloc::sync::Arc<Vec<u8>>,
     inspection: std::sync::OnceLock<Result<alloc::boxed::Box<parse::Inspection>, super::Error>>,
     well_formed: std::sync::OnceLock<Result<(), super::Error>>,
 }
@@ -41,7 +41,7 @@ impl Certificate {
     fn owned(der: Vec<u8>) -> Self {
         Self {
             document: alloc::sync::Arc::new(Document {
-                der,
+                der: alloc::sync::Arc::new(der),
                 inspection: Default::default(),
                 well_formed: Default::default(),
             }),

@@ -59,10 +59,6 @@ Proposed contract: `PolicyMapping { issuer, subject }` with checked construction
 
 The same `PolicyLimits` means presence flags at a trust anchor and numeric skip counts in a certificate. Convert to `AnchorPolicyFlags` at admission. In `PolicyState` use an unbounded or finite counter with operations for advancing and tightening, with distinct fields for explicit policy, mapping and anyPolicy. The final explicit-policy step, the self-issued intermediate exception and an intermediate's own limits should remain visible. Keep path length separate since exhausting it rejects a descent, while a policy counter reaching zero changes a rule. The current `u32::MAX` sentinels work with the depth bound. The design issue is that all these values can be interchanged.
 
-## CERT-015 - Ranges into a document are not tied to the document
-
-Certificate clones share one immutable owner including both caches. The offset producer in `x509/signed.rs` still assumes a subslice by pointer subtraction and the projection methods accept independent DER. Bind projections to their owner and derive offsets from a reader. Share the issuer, validity and subject progression across TBS, inspection and OCSP field reading while preserving partial inspection and refusal order.
-
 ## CERT-021 - The two directions of an extension live apart
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

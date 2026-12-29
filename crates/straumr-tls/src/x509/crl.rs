@@ -212,7 +212,7 @@ pub struct CertificateRevocationList(Arc<Listed>);
 impl core::fmt::Debug for CertificateRevocationList {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CertificateRevocationList")
-            .field("der_len", &self.0.der.len())
+            .field("der_len", &self.0.signed.der().len())
             .field("entries", &self.0.serials.len())
             .finish()
     }
@@ -225,7 +225,6 @@ struct Listed {
     next_update: Option<Time>,
     signed: KeptSignature,
     number: Result<Option<CrlNumber>, Error>,
-    der: Vec<u8>,
     /// Where in `der` the contents of `revokedCertificates` lie.
     entries: Range<usize>,
     /// Where each listed serial's magnitude lies in `der`, sorted by the
@@ -568,6 +567,7 @@ impl CertificateRevocationList {
         budget: crate::x509::ParseBudget,
     ) -> Result<Self, CrlError> {
         budget.admit(der.len(), 0)?;
+        let der = alloc::sync::Arc::new(der);
         let Frame {
             signed,
             issuer,
@@ -586,7 +586,6 @@ impl CertificateRevocationList {
             number,
             entries: place(&der, entries),
             serials,
-            der,
         };
         Ok(CertificateRevocationList(Arc::new(listed)))
     }
@@ -608,12 +607,12 @@ impl CertificateRevocationList {
 
     /// The DER encoding.
     pub fn to_der(&self) -> &[u8] {
-        &self.0.der
+        self.0.signed.der()
     }
 
     /// The PEM encoding.
     pub fn to_pem(&self) -> String {
-        pem_encode(PEM_LABEL, &self.0.der)
+        pem_encode(PEM_LABEL, self.0.signed.der())
     }
 
     /// The CRL issuer, which is not empty.
@@ -655,7 +654,7 @@ impl CertificateRevocationList {
     /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// or apply your own algorithm and key-size rules.
     pub fn verify_signature_with(&self, issuer_key: &AnyPublicKey) -> Result<(), Error> {
-        self.0.signed.within(&self.0.der).verify(issuer_key)
+        self.0.signed.evidence().verify(issuer_key)
     }
 
     pub(crate) fn admit_signature<'a>(
@@ -663,7 +662,7 @@ impl CertificateRevocationList {
         key: &'a AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<super::Admitted<'a>, super::AdmissionFailure> {
-        self.0.signed.within(&self.0.der).admit(key, policy)
+        self.0.signed.evidence().admit(key, policy)
     }
 
     /// [`verify_signature_with`](Self::verify_signature_with) for what `policy` permits. A
@@ -707,7 +706,7 @@ impl CertificateRevocationList {
     /// [`contains_serial`](Self::contains_serial) does without.
     pub fn entries(&self) -> Vec<RevokedCertificate> {
         let mut out = Vec::with_capacity(self.0.serials.len());
-        let mut rest = Reader::new(&self.0.der[self.0.entries.clone()]);
+        let mut rest = Reader::new(&self.0.signed.der()[self.0.entries.clone()]);
         while !rest.is_empty() {
             let entry = Entry::read_again(&mut rest);
             out.push(RevokedCertificate {
@@ -721,8 +720,7 @@ impl CertificateRevocationList {
 
     /// Whether the CRL lists this magnitude: a binary search of the index.
     fn lists(&self, magnitude: &[u8]) -> bool {
-        let Listed { der, serials, .. } = &*self.0;
-        serials.contains(der, magnitude)
+        self.0.serials.contains(self.0.signed.der(), magnitude)
     }
 
     /// Checks whether the CRL lists this serial number.

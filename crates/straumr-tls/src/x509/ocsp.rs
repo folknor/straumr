@@ -196,7 +196,6 @@ impl core::fmt::Debug for OcspSingleResponse {
 /// gets a status out of a response that another reader refuses.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OcspResponse {
-    der: Vec<u8>,
     signed: KeptSignature,
     /// Where in `der` each of the certificates lies that came with it.
     certs: Vec<Range<usize>>,
@@ -211,7 +210,7 @@ pub struct OcspResponse {
 impl core::fmt::Debug for OcspResponse {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OcspResponse")
-            .field("der_len", &self.der.len())
+            .field("der_len", &self.signed.der().len())
             .finish()
     }
 }
@@ -811,6 +810,7 @@ impl OcspResponse {
         budget: crate::x509::ParseBudget,
     ) -> Result<Self, OcspError> {
         budget.admit(der.len(), 0)?;
+        let der = alloc::sync::Arc::new(der);
         let Basic {
             signed,
             certs,
@@ -826,7 +826,6 @@ impl OcspResponse {
             produced_at,
             rows,
             nonce: nonce.map(|nonce| nonce.map(|nonce| place(&der, nonce))),
-            der,
         })
     }
 
@@ -847,17 +846,17 @@ impl OcspResponse {
 
     /// The DER encoding.
     pub fn to_der(&self) -> &[u8] {
-        &self.der
+        self.signed.der()
     }
 
     /// Recover the original bytes after checking the response for stapling.
     pub(crate) fn into_der(self) -> Vec<u8> {
-        self.der
+        self.signed.into_der()
     }
 
     /// The PEM encoding.
     pub fn to_pem(&self) -> String {
-        pem_encode(PEM_LABEL, &self.der)
+        pem_encode(PEM_LABEL, self.signed.der())
     }
 
     /// The OID of the inner BasicOCSPResponse `signatureAlgorithm`,
@@ -885,7 +884,7 @@ impl OcspResponse {
     /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// or apply your own algorithm and key-size rules.
     pub fn verify_signature_with(&self, key: &AnyPublicKey) -> Result<(), Error> {
-        self.signed.within(&self.der).verify(key)
+        self.signed.evidence().verify(key)
     }
 
     /// Verify the response signature under the given key and signature policy.
@@ -895,7 +894,7 @@ impl OcspResponse {
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<(), OcspCheckError> {
-        let signature = self.signed.within(&self.der);
+        let signature = self.signed.evidence();
         Ok(signature.verify_with_policy(key, policy)?)
     }
 
@@ -936,7 +935,9 @@ impl OcspResponse {
     /// not of 1 to 128 octets, is [`Error::Malformed`] or an error of the DER.
     pub fn nonce(&self) -> Result<Option<&[u8]>, Error> {
         let nonce = self.nonce.as_ref().map_err(|error| *error)?;
-        Ok(nonce.as_ref().map(|nonce| &self.der[nonce.clone()]))
+        Ok(nonce
+            .as_ref()
+            .map(|nonce| &self.signed.der()[nonce.clone()]))
     }
 
     /// Iterates over all matching rows in wire order for inspection.

@@ -105,6 +105,18 @@ impl Version {
     }
 }
 
+fn check_issuer(der: &[u8]) -> Result<(), Error> {
+    Name::skip(NameField::Issuer, &mut Reader::new(der))
+}
+fn read_dates(issuer: Result<(), Error>, der: &[u8]) -> Result<Validity, Error> {
+    issuer?;
+    Validity::decode(&mut Reader::new(der))
+}
+fn check_subject(dates: Result<Validity, Error>, der: &[u8]) -> Result<(), Error> {
+    dates?;
+    Name::skip(NameField::Subject, &mut Reader::new(der))
+}
+
 impl<'a> Tbs<'a> {
     fn read(der: &'a [u8]) -> Result<Self, Error> {
         Self::locate(
@@ -126,8 +138,7 @@ impl<'a> Tbs<'a> {
     }
 
     fn validity(&self) -> Result<Validity, Error> {
-        Name::skip(NameField::Issuer, &mut Reader::new(self.issuer))?;
-        Validity::decode(&mut Reader::new(self.validity))
+        read_dates(check_issuer(self.issuer), self.validity)
     }
 
     /// The bytes before the extensions, and the extensions.
@@ -283,7 +294,7 @@ impl Certificate {
 
     /// The certificate issuer.
     pub fn issuer(&self) -> Result<Name, Error> {
-        self.tbs()?.issuer_name(&self.document.der)
+        self.tbs()?.issuer_name()
     }
 
     /// The raw DER bytes of the certificate's `issuer` field - the full
@@ -291,7 +302,7 @@ impl Certificate {
     /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
     // Consumed by the path validator (`tls::pki`).
     pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
-        Ok(&self.document.der[self.tbs()?.issuer.clone()])
+        Ok(self.tbs()?.issuer_der())
     }
 
     /// Uses the same exact Name comparison as chain building. A rollover
@@ -303,13 +314,13 @@ impl Certificate {
 
     /// The certificate subject.
     pub fn subject(&self) -> Result<Name, Error> {
-        self.tbs()?.subject_name(&self.document.der)
+        self.tbs()?.subject_name()
     }
 
     /// The raw DER bytes of the certificate's `subject` field - the full
     /// `Name` TLV. Used for byte-exact chain-building matches.
     pub(crate) fn subject_der(&self) -> Result<&[u8], Error> {
-        Ok(&self.document.der[self.tbs()?.subject.clone()])
+        Ok(self.tbs()?.subject_der())
     }
 
     /// The subject's public key as an algorithm-agnostic [`AnyPublicKey`]
@@ -391,9 +402,7 @@ impl Certificate {
     /// directly for public-key pinning (e.g. curl/OpenSSL
     /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
     pub fn spki_der(&self) -> Result<&[u8], Error> {
-        let tbs = self.tbs()?;
-        tbs.check_names_and_validity(&self.document.der)?;
-        Ok(&self.document.der[tbs.spki.clone()])
+        self.tbs()?.spki_der()
     }
 
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
@@ -413,8 +422,7 @@ impl Certificate {
     /// even be no signature.
     pub(crate) fn subject_and_key_bits(der: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         let tbs = Tbs::read(Envelope::from_der(der)?.tbs)?;
-        tbs.validity()?;
-        Name::skip(NameField::Subject, &mut Reader::new(tbs.subject))?;
+        check_subject(tbs.validity(), tbs.subject)?;
         Ok((tbs.subject, SubjectPublicKeyInfo::from_der(tbs.spki)?.key()))
     }
 
@@ -448,10 +456,7 @@ impl Certificate {
         &self,
         issuer: &straumr_crypto::keys::AnyPublicKey,
     ) -> Result<(), Error> {
-        self.consistent()?
-            .envelope
-            .signed_within(&self.document.der)?
-            .verify(issuer)
+        self.consistent()?.envelope.signed()?.verify(issuer)
     }
 
     /// [`verify_signature_with`](Self::verify_signature_with) behind a
@@ -479,7 +484,7 @@ impl Certificate {
             .consistent()
             .map_err(crate::x509::Unverified::Unchecked)?
             .envelope
-            .signed_within(&self.document.der)
+            .signed()
             .map_err(crate::x509::Unverified::Unchecked)?;
         signature.verify_with_policy(issuer, policy)
     }
@@ -504,7 +509,7 @@ impl Certificate {
 
     /// The certificate's validity period (`notBefore` / `notAfter`).
     pub fn validity(&self) -> Result<Validity, Error> {
-        self.tbs()?.validity(&self.document.der)
+        self.tbs()?.validity()
     }
 
     /// The dNSName entries of the `subjectAltName` extension, or an empty list
@@ -693,7 +698,7 @@ impl Certificate {
     /// bytes the certificate signature commits to.
     #[cfg(test)]
     pub(crate) fn tbs_der(&self) -> Result<&[u8], Error> {
-        Ok(self.inspection()?.envelope.tbs(&self.document.der))
+        Ok(self.inspection()?.envelope.tbs())
     }
 
     /// The number that people use: 1, 2 or 3.
@@ -705,7 +710,7 @@ impl Certificate {
     /// The parts of the `TBSCertificate` that a precertificate has in common with it: the
     /// contents before the extensions, and the extensions. For [`crate::x509::sct`].
     pub(crate) fn split_at_extensions(&self) -> Result<(&[u8], IndexedExtensions<'_>), Error> {
-        self.tbs()?.extensions(&self.document.der)
+        self.tbs()?.extensions()
     }
 
     /// Returns the certificate's declared key usages, if the extension is present.
