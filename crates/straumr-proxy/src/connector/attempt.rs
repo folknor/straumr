@@ -33,11 +33,11 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// The first of so many equal parts.
-    pub fn share(&self, remaining: usize) -> Self {
-        let count = u32::try_from(remaining).unwrap_or(u32::MAX);
+    pub fn share(&self, remaining: std::num::NonZeroUsize) -> Self {
+        let count = std::num::NonZeroU32::try_from(remaining).unwrap_or(std::num::NonZeroU32::MAX);
         Self {
             end: self.end.share(count),
-            shared_out: self.shared_out || remaining > 1,
+            shared_out: self.shared_out || remaining.get() > 1,
             ..*self
         }
     }

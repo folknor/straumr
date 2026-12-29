@@ -233,10 +233,11 @@ impl Deadline {
     /// The first of `count` equal parts of the time left. Every part of never
     /// is never.
     #[must_use]
-    pub fn share(self, now: Instant, count: u32) -> Self {
+    pub fn share(self, now: Instant, count: NonZeroU32) -> Self {
         match self.instant() {
             None => self,
-            Some(end) => Self::at(now + end.saturating_duration_since(now) / count.max(1)),
+            Some(end) if end <= now => self,
+            Some(end) => Self::at(now + end.duration_since(now) / count.get()),
         }
     }
 
@@ -355,7 +356,7 @@ mod tests {
         let never = Deadline::NEVER;
         assert!(!never.passed(now));
         assert_eq!(never.left(now), Duration::MAX);
-        assert_eq!(never.share(now, 3), never);
+        assert_eq!(never.share(now, NonZeroU32::new(3).unwrap()), never);
         assert_eq!(never.step(now), None);
         assert_eq!(never.wake(now), None);
         // What is left makes the same deadline again.
@@ -371,7 +372,7 @@ mod tests {
         if let Some(first) = end.checked_sub(Duration::MAX) {
             assert_eq!(last.left(first), Duration::MAX - TICK);
             assert_ne!(Deadline::after(first, last.left(first)), Deadline::NEVER);
-            assert_eq!(last.share(first, 1), last);
+            assert_eq!(last.share(first, NonZeroU32::new(1).unwrap()), last);
         }
     }
 
@@ -380,16 +381,17 @@ mod tests {
         let now = Instant::now();
         let end = Deadline::after(now, Duration::from_secs(6));
         assert_eq!(
-            end.share(now, 3),
+            end.share(now, NonZeroU32::new(3).unwrap()),
             Deadline::after(now, Duration::from_secs(2))
         );
-        assert_eq!(end.share(now, 0), end);
+        assert_eq!(end.share(now, NonZeroU32::new(1).unwrap()), end);
         let late = now + Duration::from_secs(6);
         assert!(!end.passed(late - Duration::from_micros(1)));
         assert!(end.passed(late));
         assert_eq!(end.left(late + MAX_WAIT), Duration::ZERO);
-        assert_eq!(end.share(late + MAX_WAIT, 2), Deadline::at(late + MAX_WAIT));
-        let half = Deadline::after(now, Duration::MAX - TICK).share(now, 2);
+        assert_eq!(end.share(late + MAX_WAIT, NonZeroU32::new(2).unwrap()), end);
+        let half =
+            Deadline::after(now, Duration::MAX - TICK).share(now, NonZeroU32::new(2).unwrap());
         assert!(half < Deadline::NEVER && half > end);
     }
 

@@ -65,12 +65,6 @@ The README says only `Duration::MAX` turns a timeout off. `docs/lints.md` descri
 
 Use duration-only setters and one representation internally. Convert the standard library's optional values at socket takeover. If the stream exception is retained, normalize both inputs at entry, explicitly document the exception in all three places and test getters and clock reads. Tighten `one-way-off` so an exception comment cannot silently authorize a second off spelling.
 
-## WAIT-006 - A deadline divided by zero gives all of it
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Deadline::share` substitutes one for zero. `Cutoff::share` inherits it. The test explicitly expects the full live budget for zero, but neither public description explains it. An empty candidate count can thus grant the entire remainder. An expired end also moves forward to the supplied now while staying expired. Use `NonZeroU32` as `Backoff` does, handle empty candidate sets at the caller and keep tests for expired, unlimited and full-range deadlines. If zero is intentional, specify its meaning in both APIs.
-
 ## WAIT-007 - Sleeps are checked when they are made, not when they are used, and three loops judge a ready one
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*

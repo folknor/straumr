@@ -123,7 +123,7 @@ pub trait WallClock: Send + Sync {
 /// let all = Cutoff::after(clock, Duration::from_secs(4));
 /// assert_eq!(all.within(Duration::MAX).left(), Duration::from_secs(4));
 /// assert_eq!(all.within(Duration::from_secs(1)).left(), Duration::from_secs(1));
-/// assert_eq!(all.share(2).left(), Duration::from_secs(2));
+/// assert_eq!(all.share(std::num::NonZeroU32::new(2).unwrap()).left(), Duration::from_secs(2));
 /// assert!(all.within(Duration::ZERO).expired());
 /// ```
 #[derive(Clone)]
@@ -217,7 +217,7 @@ impl Cutoff {
 
     /// The first of `count` equal parts of the time left.
     #[must_use]
-    pub fn share(&self, count: u32) -> Self {
+    pub fn share(&self, count: std::num::NonZeroU32) -> Self {
         if self.end == Deadline::NEVER {
             return self.clone();
         }
@@ -565,7 +565,10 @@ mod tests {
         let off = Cutoff::after(Arc::new(Silent), Duration::MAX);
         assert!(!off.expired());
         assert_eq!(off.left(), Duration::MAX);
-        assert_eq!(off.share(2).end(), Deadline::NEVER);
+        assert_eq!(
+            off.share(std::num::NonZeroU32::new(2).unwrap()).end(),
+            Deadline::NEVER
+        );
         assert_eq!(block_on(off.race(ready(Ok::<_, ()>(1)), ())), Ok(1));
         assert!(block_on(poll_once(off.wait())).is_none());
         assert_eq!(off.cap(Duration::MAX).1, CutoffSource::Added);

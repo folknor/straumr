@@ -243,10 +243,13 @@ impl<'a> Search<'a> {
 
     /// The next route, unless it is too late for it. Those that run end by themselves then.
     fn begin(&mut self) -> bool {
+        let Some(routes) = std::num::NonZeroUsize::new(self.routes.len()) else {
+            return false;
+        };
         // After a verdict no more than a part of the time, so that there is some left
         // to return it in.
         let plan = match self.decided {
-            Some(_) => self.plan.share(self.routes.len()),
+            Some(_) => self.plan.share(routes),
             None => self.plan.whole(),
         };
         let begun = self.now();
@@ -256,7 +259,7 @@ impl<'a> Search<'a> {
         }
         let count = u32::try_from(self.waiting.len()).unwrap_or(u32::MAX);
         let turn = if count > 1 && self.decided.is_none() {
-            let turn = end.share(begun, count);
+            let turn = end.share(begun, std::num::NonZeroU32::new(count).unwrap());
             let mut alarm = plan.end.alarm();
             alarm.set(turn);
             Turn::Within {
