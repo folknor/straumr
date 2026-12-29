@@ -149,8 +149,10 @@ Drive `Connection` directly with `drive`, `feed`, `pop`/`pop_into`, `send`, and
 engine uses the room of the caller's for the next records, which spares allocations.
 A `TlsStream` instead frees each buffer with its last byte, so while no data is under
 way it holds none. For virtual hosting,
-`tls::ClientHelloPeeker` extracts SNI and ALPN without consuming the initial
-bytes.
+`tls::peek_client_hello` reads SNI and ALPN from a buffered flight. For
+incremental routing, pass each new chunk once to `tls::ClientHelloPeeker::feed`.
+Keep the bytes for replay into the selected server connection, including any
+bytes after the reported end of the hello.
 
 With `tokio` or `futures-io`, `TlsStream::new_async` and
 `TlsStream::new_futures` run blocking verifiers off the executor. A handshake that is

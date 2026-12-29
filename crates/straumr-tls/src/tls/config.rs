@@ -118,25 +118,22 @@ impl AlpnList {
 #[derive(Clone, Default)]
 pub(crate) struct AlpnOffer {
     names: Arc<[Vec<u8>]>,
-    encoded: Option<super::codec::RawExtension>,
+    encoded: Option<Arc<super::codec::RawExtension>>,
 }
 impl AlpnOffer {
-    fn new(names: &[Vec<u8>]) -> Result<Self, ConfigError> {
-        let encoded = super::codec::extension::alpn_offer(names)?;
-        Ok(Self {
-            names: names.into(),
-            encoded,
-        })
+    fn new(names: Arc<[Vec<u8>]>) -> Result<Self, ConfigError> {
+        let encoded = super::codec::extension::alpn_offer(&names)?.map(Arc::new);
+        Ok(Self { names, encoded })
     }
     pub(crate) fn names(&self) -> &[Vec<u8>] {
         &self.names
     }
     pub(crate) fn extension(&self) -> Option<super::codec::RawExtension> {
-        self.encoded.clone()
+        self.encoded.as_deref().cloned()
     }
     #[cfg(test)]
     pub(crate) fn of(names: &[&[u8]]) -> Self {
-        Self::new(&names.iter().map(|n| n.to_vec()).collect::<Vec<_>>()).unwrap()
+        Self::new(names.iter().map(|n| n.to_vec()).collect()).unwrap()
     }
 }
 
@@ -145,7 +142,7 @@ impl AlpnOffer {
 pub(crate) struct ClientSettings {
     pub(crate) policy: ClientPolicy,
     pub(crate) common: Common,
-    pub(crate) alpn_protocols: Vec<Vec<u8>>,
+    pub(crate) alpn_protocols: Arc<[Vec<u8>]>,
     pub(crate) identity: Option<Identity>,
     pub(crate) request_stapled_crl: bool,
     pub(crate) certificate_message: CertificateMessageLimit,
@@ -159,7 +156,7 @@ impl ClientSettings {
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
         // A server names one of its list, a client all of them.
-        let alpn = AlpnOffer::new(&self.alpn_protocols)?;
+        let alpn = AlpnOffer::new(self.alpn_protocols.clone())?;
         if let Some(trust) = trust {
             self.check_trust(trust.auth(), private, &resolved)?;
         }
@@ -411,7 +408,7 @@ impl ClientConfig {
             settings: ClientSettings {
                 policy,
                 common: Common::default(),
-                alpn_protocols: Vec::new(),
+                alpn_protocols: Arc::default(),
                 identity: None,
                 request_stapled_crl: false,
                 certificate_message: CertificateMessageLimit::DEFAULT,
@@ -744,7 +741,7 @@ impl<T> ClientConfigBuilder<T> {
     /// The ALPN protocols to offer, best first. With `h2` see
     /// [`ConfigError::Http2Baseline`].
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
-        self.settings.alpn_protocols = protocols;
+        self.settings.alpn_protocols = protocols.into();
         self
     }
     /// Authenticate as `identity` if a server asks for a certificate, in place of an
