@@ -57,8 +57,8 @@ impl ClientConnection {
         let keyed = Keyed {
             transcript: transcript.with_alg(suite.hash),
             prepared_signer: offered.prepared_signer,
-            random: offered.random,
-            extensions: offered.extensions,
+            random: offered.offer.random(),
+            extensions: offered.offer.extensions(),
             server: Box::new(ServerKeys {
                 schedule: KeySchedule::handshake(suite.id, &[0; 32], &Secret::from([0; 32])).0,
                 secret: TrafficSecret::aes128([0x55; 32]),
@@ -127,43 +127,38 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     assert!(client.take_handoff().is_none());
     assert_eq!(hello.transcript.buffered_bytes().as_ptr(), original);
     assert_eq!(hello.transcript.buffered_bytes(), wire);
-    assert_eq!(hello.random, ch.random);
-    assert_eq!(hello.suites, ch.cipher_suites);
+    assert_eq!(hello.offer.random(), ch.random);
+    assert_eq!(hello.offer.suites(), ch.cipher_suites);
     let find = |ty| ext::find(&ch.extensions, ty).unwrap();
     assert_eq!(
-        hello.groups,
+        hello.offer.groups,
         ext::parse_supported_groups(find(ExtensionType::SUPPORTED_GROUPS), Message::ClientHello)
             .unwrap()
     );
     let schemes = ExtensionType::SIGNATURE_ALGORITHMS;
     assert_eq!(
-        hello.schemes,
+        hello.offer.schemes,
         ext::parse_signature_algorithms(find(schemes), Message::ClientHello.extension(schemes))
             .unwrap()
     );
     assert!(
         hello
-            .extensions
+            .offer
+            .extensions()
             .iter()
             .copied()
             .eq(ch.extensions.iter().map(|(ty, _)| *ty))
     );
 
     use crate::tls::conn::{ClientConfig12, ClientConnection12};
-    let mut hello = hello;
-    hello
-        .extensions
-        .retain(|ty| *ty != ExtensionType::EXTENDED_MASTER_SECRET);
+    assert!(hello.offer.offered(ExtensionType::EXTENDED_MASTER_SECRET));
     let result = ClientConnection12::adopt_sent_client_hello(
         ClientConfig12::trusting(RootCertStore::new()),
         host("example.com"),
         hello,
         &mut rng,
     );
-    assert_eq!(
-        result.err(),
-        Some(Error::Internal(crate::tls::InternalFault::MissingEmsOffer))
-    );
+    result.unwrap();
 }
 
 #[test]
@@ -176,7 +171,7 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
         let config = ClientConfig::trusting(RootCertStore::new()).spanning();
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let cipher_suite = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
-        assert!(client.offered().suites.contains(&cipher_suite));
+        assert!(client.offered().offer.suites().contains(&cipher_suite));
         let raw = ServerHello {
             random,
             session_id: Default::default(),

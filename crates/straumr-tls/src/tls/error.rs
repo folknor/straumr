@@ -176,8 +176,6 @@ pub enum InternalFault {
     ServerNameLength,
     /// The engine selected a key exchange group it cannot use.
     UnsupportedGroup,
-    /// Our ClientHello lacked extended_master_secret at TLS 1.2 handoff.
-    MissingEmsOffer,
     /// The engine has no traffic secrets for KeyUpdate.
     MissingTrafficSecrets,
     /// The engine has no application read key for KeyUpdate.
@@ -421,9 +419,6 @@ impl core::fmt::Display for InternalFault {
             Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
             Self::UnsupportedGroup => "the engine selected a key exchange group it cannot use",
-            Self::MissingEmsOffer => {
-                "our ClientHello lacked extended_master_secret at TLS 1.2 handoff"
-            }
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
             Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
@@ -834,7 +829,6 @@ impl Error {
                 | InternalFault::ServerNameLength
                 | InternalFault::UnsupportedGroup => A::HandshakeFailure,
                 InternalFault::MissingTrafficSecrets
-                | InternalFault::MissingEmsOffer
                 | InternalFault::KeyExchangeCurve
                 | InternalFault::SchemeWithoutVerifier
                 | InternalFault::UnreadExtension => A::IllegalParameter,

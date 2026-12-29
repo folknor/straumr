@@ -23,6 +23,7 @@
 use super::completion::{Established, PeerFinished};
 use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, RecordLayer, Side, Step, send};
+use super::hello::{Advertisement, Mode, Proposal};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record12::Records12;
@@ -30,8 +31,8 @@ use crate::tls::Offer;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::handshake12::{CertificateRequest12, ClientKeyExchange, ServerHelloDone};
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, ExtensionType,
-    NamedGroup, Random, ServerHello, SignatureScheme, hs_type,
+    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ExtensionType, NamedGroup,
+    Random, ServerHello, SignatureScheme, hs_type,
 };
 use crate::tls::crypto::Sender;
 #[cfg(test)]
@@ -42,7 +43,7 @@ use crate::tls::crypto::{Transcript, lookup_tls12};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::{
     Due, Error, ExtensionRule, HandshakeField as Field, HandshakeMessage as Message,
-    ProtocolFault as Fault, ProtocolVersion, ReferenceName, SupportedCipherSuite, VersionFault,
+    ProtocolFault as Fault, ProtocolVersion, ReferenceName, VersionFault,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, Versions};
@@ -129,20 +130,9 @@ pub(crate) enum ClientState12 {
     Finished(Box<Flown12>),
 }
 
-/// What our hello offered, however it was sent.
-struct Offer12 {
-    /// In preference order.
-    suites: Vec<SupportedCipherSuite>,
-    groups: Vec<NamedGroup>,
-    /// The `signature_algorithms`, which can be those of TLS 1.3 too.
-    schemes: Vec<SignatureScheme>,
-    /// Whether it asked for an OCSP response.
-    ocsp: bool,
-}
-
 /// Our hello is out.
 pub(crate) struct Offered12 {
-    offer: Offer12,
+    offer: Advertisement,
     random: Random,
     transcript: Transcript<()>,
     ephemerals: Ephemerals,
@@ -152,7 +142,7 @@ pub(crate) struct Offered12 {
 /// Both hellos are known.
 pub(crate) struct Running12 {
     hello: Hello12,
-    offer: Offer12,
+    offer: Advertisement,
     transcript: Transcript,
     ephemerals: Ephemerals,
     prepared_signer: Option<PreparedSigner>,
@@ -265,18 +255,24 @@ impl ClientConnection12 {
         let ephemerals = Ephemerals::try_generate(rng, groups)?;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
-        let offer = Offer12 {
-            suites: suites_for_tls12(suites.iter().copied()),
+        let (hello, offer) = Proposal {
+            suites: suites_for_tls12(suites.iter().copied())
+                .iter()
+                .map(|id| id.params().suite)
+                .collect(),
             groups: groups.to_vec(),
             schemes: config.tls12_signature_schemes(),
-            ocsp: config.common.requests_ocsp(),
-        };
+            advice: &config.plan.advice,
+            common: &config.common,
+            name: server_name.as_ref(),
+            mode: Mode::Pinned12,
+        }
+        .encode(random)?;
         let prepared_signer = PreparedSigner::reserve(config.common.identity.as_ref(), rng)?;
         let side = Client12 {
             config,
             server_name,
         };
-        let hello = side.hello(random, &offer)?;
         let mut transcript = Transcript::new();
         transcript.update(&hello);
         let mut records = Records12::of_client();
@@ -303,29 +299,13 @@ impl ClientConnection12 {
     ) -> Result<Self, Error> {
         let super::SentHello {
             transcript,
-            random,
-            suites,
-            mut groups,
-            schemes,
-            extensions,
+            offer,
             prepared_signer,
         } = hello;
-        if !extensions.contains(&ExtensionType::EXTENDED_MASTER_SECRET) {
-            return Err(Error::Internal(crate::tls::InternalFault::MissingEmsOffer));
-        }
-        // Validate the server's choices against the TLS 1.2 subset of the
-        // actual advertisement, which can differ from a pinned 1.2 offer.
-        groups.retain(|&g| {
-            crate::tls::NamedGroup::from_wire(g).is_some_and(crate::tls::NamedGroup::in_tls12)
-        });
-        let ephemerals = Ephemerals::try_generate(rng, &groups)?;
+        let random = offer.random();
+        let ephemerals = Ephemerals::try_generate(rng, &offer.groups)?;
         let offered = Offered12 {
-            offer: Offer12 {
-                suites: suites_for_tls12(suites),
-                groups,
-                schemes,
-                ocsp: extensions.contains(&ExtensionType::STATUS_REQUEST),
-            },
+            offer,
             random,
             transcript,
             ephemerals,
@@ -338,52 +318,6 @@ impl ClientConnection12 {
         // Nothing queued: the 1.3 engine already sent the ClientHello.
         let state = ClientState12::ServerHello(Box::new(offered));
         Ok(Engine::at(side, Records12::of_client(), state))
-    }
-}
-
-impl Client12 {
-    /// The ClientHello with all the TLS-1.2-required extensions. Fallible rather than panicking:
-    /// the hello carries caller-configured lists, and one that would overflow a
-    /// wire length prefix is refused with `Error::Internal`.
-    fn hello(&self, random: Random, offer: &Offer12) -> Result<Vec<u8>, Error> {
-        let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
-        extensions.push(ext::supported_groups_list(&offer.groups));
-        extensions.push(ext::signature_algorithms_list(&offer.schemes));
-        extensions.extend(ext::certificate_schemes(&self.config.plan.advice));
-        extensions.push(ext::ec_point_formats());
-        extensions.push(ext::renegotiation_info_empty());
-        // RFC 7627 §5.1: offer `extended_master_secret` - on every version,
-        // the extension is defined for TLS 1.0 through 1.2.
-        extensions.push(ext::extended_master_secret_empty());
-        // RFC 6066 §3: SNI carries a host name only. Omit it when there is no
-        // server name or the name is an IP literal (still verified against
-        // the certificate's iPAddress SAN entries).
-        if let Some(host) = super::common::sni_host_name(self.server_name.as_ref()) {
-            extensions.insert(0, ext::try_server_name(host)?);
-        }
-        extensions.extend(self.config.common.alpn_protocols.extension());
-        if let Some(limit) = self.config.common.record_size_limit {
-            extensions.push(ext::record_size_limit(
-                limit,
-                crate::tls::version::Version::Tls12,
-            ));
-        }
-        // RFC 6066 §8: advertise OCSP stapling. The server echoes an empty
-        // `status_request` in ServerHello and then sends a
-        // `CertificateStatus` handshake message right after `Certificate`.
-        if offer.ocsp {
-            extensions.push(ext::status_request_ocsp());
-        }
-
-        ClientHello {
-            legacy_version: ProtocolVersion::TLSv1_2.as_u16(),
-            random,
-            // Empty: this client resumes nothing.
-            session_id: Default::default(),
-            cipher_suites: offer.suites.iter().map(|id| id.params().suite).collect(),
-            extensions,
-        }
-        .try_encode()
     }
 }
 
@@ -511,13 +445,15 @@ fn on_server_hello(
                 ext::check_ec_point_formats(data, THIS)?;
             }
             ExtensionType::SERVER_NAME => {
-                if super::common::sni_host_name(cx.side.server_name.as_ref()).is_none() {
+                if !offer.offered(ExtensionType::SERVER_NAME) {
                     return unasked(*ty);
                 }
                 ext::check_empty(data, THIS, *ty)?;
             }
-            ExtensionType::STATUS_REQUEST if !offer.ocsp => return unasked(*ty),
-            ExtensionType::ALPN if common.alpn_protocols.names().is_empty() => {
+            ExtensionType::STATUS_REQUEST if !offer.offered(ExtensionType::STATUS_REQUEST) => {
+                return unasked(*ty);
+            }
+            ExtensionType::ALPN if offer.alpn.names().is_empty() => {
                 return unasked(*ty);
             }
             ExtensionType::ALPN
@@ -532,13 +468,9 @@ fn on_server_hello(
     // Selected suite must be one we offered AND one we recognise. (The
     // SCSV pseudo-suite 0x5600 is never among those, so a server
     // echoing it as the selected suite gets rejected here.)
-    let suite = offer
-        .suites
-        .iter()
-        .find(|id| id.params().suite == sh.cipher_suite)
-        .ok_or(Fault::UnofferedSuite12)?
-        .params();
-
+    let suite = lookup_tls12(sh.cipher_suite)
+        .filter(|_| offer.suites().contains(&sh.cipher_suite))
+        .ok_or(Fault::UnofferedSuite12)?;
     // RFC 5746 §3.4: if the client included `renegotiation_info` (which
     // we always do), the server MUST echo it with an empty body in SH.
     let reneg = ext::find(&sh.extensions, ExtensionType::RENEGOTIATION_INFO)
@@ -546,7 +478,7 @@ fn on_server_hello(
     ext::check_renegotiation_info(reneg, THIS)?;
 
     let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
-        .map(|body| super::common::check_alpn(body, common.alpn_protocols.names(), THIS))
+        .map(|body| super::common::check_alpn(body, offer.alpn.names(), THIS))
         .transpose()?;
     // Optional record_size_limit echo (RFC 8449): the server's value
     // bounds what we send; the value we offered now binds what the server
@@ -554,7 +486,7 @@ fn on_server_hello(
     // solicited is an unsupported extension (RFC 5246 §7.4.1.4).
     let limits = if let Some(rsl) = ext::find(&sh.extensions, ExtensionType::RECORD_SIZE_LIMIT) {
         let limit = ext::parse_record_size_limit(rsl, THIS)?;
-        let Some(ours) = common.record_size_limit else {
+        let Some(ours) = offer.limit else {
             return unasked(ExtensionType::RECORD_SIZE_LIMIT);
         };
         Some((limit, ours))

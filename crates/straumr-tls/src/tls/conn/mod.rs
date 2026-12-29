@@ -5,6 +5,7 @@ mod client12;
 mod common;
 mod completion;
 mod engine;
+mod hello;
 mod keys12;
 mod opening;
 pub(crate) mod peer;

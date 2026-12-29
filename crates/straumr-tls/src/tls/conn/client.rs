@@ -12,14 +12,15 @@ use super::engine::Input;
 use super::engine::{
     Cx, Engine, Progress, Received, RecordLayer, Retry, Side, Step, Unsigned, send,
 };
+use super::hello::{Advertisement, Mode, Proposal};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record13::ConnectionCore;
 use crate::tls::Offer;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello,
-    EncryptedExtensions, ExtensionType, NamedGroup, Random, RawExtension, ServerHello,
-    SignatureScheme, hs_type, validate_new_session_ticket,
+    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, EncryptedExtensions,
+    ExtensionType, NamedGroup, Random, RawExtension, ServerHello, SignatureScheme, hs_type,
+    validate_new_session_ticket,
 };
 use crate::tls::crypto::kex::tls13::ClientExchange;
 use crate::tls::crypto::sign::PreparedSigner;
@@ -108,11 +109,7 @@ pub(crate) struct Client13 {
 /// ClientHello is in the transcript, with no hash selected yet.
 pub(crate) struct SentHello {
     pub(super) transcript: Transcript<()>,
-    pub(super) random: Random,
-    pub(super) suites: Vec<CipherSuite>,
-    pub(super) groups: Vec<NamedGroup>,
-    pub(super) schemes: Vec<SignatureScheme>,
-    pub(super) extensions: Vec<ExtensionType>,
+    pub(super) offer: Advertisement,
     pub(super) prepared_signer: Option<PreparedSigner>,
 }
 
@@ -156,14 +153,7 @@ pub(crate) struct Offered {
     /// Every ephemeral key there is, including unused reservations for a retry.
     exchange: ClientExchange,
     prepared_signer: Option<PreparedSigner>,
-    /// Those of the first hello, which the second has as well (RFC 8446 §4.1.2). Only
-    /// its key shares are narrowed to the group that the retry selected.
-    random: Random,
-    pub(super) suites: Vec<CipherSuite>,
-    groups: Vec<NamedGroup>,
-    /// The extensions of the last ClientHello sent, which are the ones the
-    /// server may answer (RFC 8446 §4.2).
-    extensions: Vec<ExtensionType>,
+    offer: Advertisement,
     pub(super) round: Round,
 }
 
@@ -293,107 +283,32 @@ impl ClientConnection {
             #[cfg(test)]
             certificate_request: Vec::new(),
         };
-        let (suites, groups) = (suites.to_vec(), groups.to_vec());
-        let (hello, extensions) = side.hello(random, &suites, &groups, &exchange, None)?;
+        let (hello, offer) = Proposal {
+            suites: suites.to_vec(),
+            groups: groups.to_vec(),
+            schemes: side.config.plan.signature_schemes.clone(),
+            advice: &side.config.plan.advice,
+            common: &side.config.common,
+            name: side.server_name.as_ref(),
+            mode: Mode::Modern {
+                spanning: side.config.offers_tls12(),
+                shares: exchange.extension(),
+                #[cfg(test)]
+                limit: side.config.test_wire_record_limit,
+            },
+        }
+        .encode(random)?;
         let mut transcript = Transcript::new();
         transcript.update(&hello);
         records.emit_handshake(&hello)?;
         let offered = Offered {
             exchange,
             prepared_signer,
-            random,
-            suites,
-            groups,
-            extensions,
+            offer,
             round: Round::First(transcript),
         };
         let state = ClientState::ServerHello(Box::new(offered));
         Ok(Engine::at(side, records, state))
-    }
-}
-
-impl Client13 {
-    /// The ClientHello, and which extensions it has. The one after a retry is the same offer
-    /// with the current shares and its `cookie`, if it brought one.
-    fn hello(
-        &self,
-        random: Random,
-        suites: &[CipherSuite],
-        groups: &[NamedGroup],
-        exchange: &ClientExchange,
-        cookie: Option<RawExtension>,
-    ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
-        let offers_tls12 = self.config.offers_tls12();
-        let mut extensions = alloc::vec![
-            ext::supported_groups_list(groups),
-            ext::signature_algorithms_list(&self.config.plan.signature_schemes),
-            if offers_tls12 {
-                // Offer both 1.3 and 1.2 so a 1.2-only server can negotiate.
-                ext::client_supported_versions_with_tls12()
-            } else {
-                ext::client_supported_versions()
-            },
-            exchange.extension(),
-        ];
-        let chain = ext::certificate_schemes(&self.config.plan.advice);
-        extensions.extend(chain);
-        // TLS 1.2 ECDHE peers expect `ec_point_formats` (uncompressed),
-        // negotiate Extended Master Secret (RFC 7627), and require secure
-        // renegotiation signalling (RFC 5746 - a 1.2 server echoes
-        // `renegotiation_info` only if we offered it, and our 1.2 engine
-        // rejects a ServerHello missing the echo). The pure-1.3 CH omits all
-        // three; a 1.3 server ignores them.
-        if offers_tls12 {
-            extensions.push(ext::ec_point_formats());
-            extensions.push(ext::extended_master_secret_empty());
-            extensions.push(ext::renegotiation_info_empty());
-        }
-        // RFC 6066 §3: SNI carries a host name only. Omit it when there is no
-        // server name or the name is an IP literal (still verified against
-        // the certificate's iPAddress SAN entries).
-        if let Some(host) = super::common::sni_host_name(self.server_name.as_ref()) {
-            extensions.insert(0, ext::try_server_name(host)?);
-        }
-        extensions.extend(self.config.common.alpn_protocols.extension());
-        if let Some(limit) = self.config.common.record_size_limit {
-            let extension = ext::record_size_limit(limit, crate::tls::version::Version::Tls13);
-            #[cfg(test)]
-            let extension = self
-                .config
-                .test_wire_record_limit
-                .map_or(extension, ext::test_record_limit);
-            extensions.push(extension);
-        }
-        // RFC 6066 §8: opt into OCSP stapling. The server staples only if it has a
-        // response provisioned, and on
-        // TLS 1.3 the staple rides in the leaf `CertificateEntry`'s per-cert
-        // `status_request` extension (RFC 8446 §4.4.2.1).
-        if self.config.common.requests_ocsp() {
-            extensions.push(ext::status_request_ocsp());
-        }
-        // Not a registered extension, so only sent when asked for.
-        if self.config.common.request_stapled_crl {
-            extensions.push(ext::stapled_crl_request());
-        }
-        extensions.extend(cookie);
-        let offered = extensions.iter().map(|(ty, _)| *ty).collect();
-        // `try_encode` rather than `encode`: the extension list can carry the
-        // `cookie` of a HelloRetryRequest, echoed verbatim, so an overlong
-        // hello must surface as an error instead of tripping the encoder's
-        // length assertion.
-        let bytes = ClientHello {
-            // RFC 8446 §4.1.2: TLS 1.3 keeps `legacy_version = 0x0303` and
-            // signals the real version via `supported_versions`.
-            legacy_version: ProtocolVersion::TLSv1_2.as_u16(),
-            random,
-            // Empty: nothing resumes, and the rest of the middlebox
-            // compatibility mode (RFC 8446 §D.4) is not offered.
-            session_id: Default::default(),
-            cipher_suites: suites.to_vec(),
-            extensions,
-        }
-        .try_encode()?;
-        Ok((bytes, offered))
     }
 }
 
@@ -541,14 +456,12 @@ fn on_server_hello(
             // 1.3, so a TLS 1.2 ServerHello after it is a downgrade, not a
             // legitimate 1.2 selection.
             Round::Retried(..) => Err(Fault::VersionAfterRetry.into()),
-            Round::First(transcript) if cx.side.config.offers_tls12() => {
+            Round::First(transcript)
+                if offered.offer.offered(ExtensionType::EXTENDED_MASTER_SECRET) =>
+            {
                 Ok(Progress::HandOff(SentHello {
                     transcript,
-                    random: offered.random,
-                    suites: offered.suites,
-                    groups: offered.groups,
-                    schemes: cx.side.config.plan.signature_schemes.clone(),
-                    extensions: offered.extensions,
+                    offer: offered.offer,
                     prepared_signer: offered.prepared_signer,
                 }))
             }
@@ -556,7 +469,11 @@ fn on_server_hello(
         };
     }
 
-    check_responses(&offered.extensions, &sh.extensions, Message::ServerHello)?;
+    check_responses(
+        &offered.offer.extensions(),
+        &sh.extensions,
+        Message::ServerHello,
+    )?;
 
     // RFC 8446 §4.1.3: the ServerHello MUST echo `legacy_session_id` from
     // the ClientHello verbatim. This client offers an empty one; any other
@@ -569,7 +486,7 @@ fn on_server_hello(
     // RFC 8446 §4.1.3: the server MUST select a cipher_suite the client
     // offered in this ClientHello. Reject any other suite with
     // illegal_parameter (mirrors the HRR path's offered-suite check).
-    if !offered.suites.contains(&sh.cipher_suite) {
+    if !offered.offer.suites().contains(&sh.cipher_suite) {
         return Err(Fault::UnofferedSuite(Message::ServerHello).into());
     }
     // RFC 8446 §4.1.4: a ServerHello following a HelloRetryRequest MUST
@@ -605,7 +522,7 @@ fn on_server_hello(
     let th = transcript.current_hash();
     let (schedule, secrets) = KeySchedule::handshake(suite.id, &shared, &th);
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
-        log.log_handshake_secrets(&offered.random, &secrets);
+        log.log_handshake_secrets(&offered.offer.random(), &secrets);
     }
     let client = Box::new(secrets.client);
     let server = Box::new(ServerKeys {
@@ -621,8 +538,8 @@ fn on_server_hello(
     let keyed = Keyed {
         transcript,
         prepared_signer: offered.prepared_signer,
-        random: offered.random,
-        extensions: offered.extensions,
+        random: offered.offer.random(),
+        extensions: offered.offer.extensions(),
         server,
         client,
     };
@@ -647,7 +564,7 @@ fn on_hello_retry_request(
         return Err(Fault::Repeated(THIS).into());
     };
 
-    check_responses(&offered.extensions, &hrr.extensions, THIS)?;
+    check_responses(&offered.offer.extensions(), &hrr.extensions, THIS)?;
 
     // RFC 8446 §4.1.4: like the real ServerHello, the HRR MUST echo
     // `legacy_session_id` from the ClientHello verbatim; anything else
@@ -659,7 +576,7 @@ fn on_hello_retry_request(
     }
 
     // The HRR's cipher_suite must be one we offered.
-    if !offered.suites.contains(&hrr.cipher_suite) {
+    if !offered.offer.suites().contains(&hrr.cipher_suite) {
         return Err(Fault::UnofferedSuite(THIS).into());
     }
     let suite = lookup_suite(hrr.cipher_suite).ok_or(Fault::SuiteOfTls12(THIS))?;
@@ -696,24 +613,14 @@ fn on_hello_retry_request(
     transcript.replace_with_message_hash();
     transcript.update(message.raw());
 
-    let Offered {
-        random,
-        suites,
-        groups,
-        prepared_signer,
-        ..
-    } = *offered;
-    let (hello, extensions) = cx.side.hello(random, &suites, &groups, &exchange, cookie)?;
+    let (hello, offer) = offered.offer.retry(exchange.extension(), cookie)?;
     send(cx.records, &mut transcript, &hello)?;
     cx.records.settle_version();
     cx.observed.retry = Some(Retry::Received(request));
     let offered = Offered {
         exchange,
-        prepared_signer,
-        random,
-        suites,
-        groups,
-        extensions,
+        prepared_signer: offered.prepared_signer,
+        offer,
         round: Round::Retried(transcript, suite),
     };
     Ok(Progress::Continue(ClientState::ServerHello(Box::new(

@@ -35,21 +35,6 @@ In `refusal.rs`, certificate position, OCSP entry and judgement are interchangea
 
 # Hello and choice of version
 
-## HND-032 - The offer is built twice and described again to judge the answer
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Two recipes for the common ClientHello.** `conn/client.rs` and `conn/client12.rs` each build the groups, handshake and certificate scheme lists, prepend SNI, convert the ALPN list to a temporary vector of slices, add the record limit and decide where to add the OCSP request. Both also specify the legacy version and empty session ID. The TLS 1.2 compatibility trio already has two orders. The mixed offer puts extended master secret before renegotiation info and the pinned offer reverses them. I found no dependency on that order. The pinned offer takes OCSP from `Offer12`, the mixed one from the common settings. Build an ordered offer from the resolved plan with explicit slots for version, shares, private CRL request and retry cookie. Have it return both bytes and advertised capabilities, including the facts needed by `SentHello`. Keep the existing version-specific ordering if intentional. Restrict the common constructors to this builder and compare decoded common fields for pinned, spanning and retry offers. Keep an independent byte fixture where order matters.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-* In `conn/client.rs`, `Offered` holds suites, groups, extension identifiers, exchange, random, signing reservation and round. `SentHello` is a second description for handoff, with schemes copied from the plan at handoff. `conn/client12.rs` projects that again into `Offer12`, dropping most extension identifiers. A fresh TLS 1.2 client makes its own version of the same evidence. A list of extension numbers cannot say which ALPN names, limit, session ID or signing choices were sent.
-* Have the encoder return the encoded message and a private, immutable offer together. Store values used for checking responses, including an optional TLS 1.2 offer, alongside the transcript initialized from those bytes. Share immutable config lists when they are exactly the wire lists. The retry operation consumes the first offer and replaces only the allowed fields. Keep the wire ordering. A TLS 1.2 adoption consumes the old-version part and the uncommitted transcript. This removes the need for `MissingEmsOffer` as a production handoff check. Retain the actual peer echo check.
-
-`Client13::hello` in spanning mode and `Client12::hello` independently choose point formats, EMS and renegotiation signaling, and conditionally include SNI, ALPN, a limit and OCSP. The SNI and OCSP predicates have single owners already. The extension sets agree for shared features. The EMS and renegotiation ordering differs, and the spanning limit may be 16,385 while the pinned TLS 1.2 limit is clamped. Those are distinct wire offers. `ClientConnection12::adopt_sent_client_hello` checks EMS and remembers OCSP from the sent list. `client12::on_server_hello` reconstructs SNI, ALPN and limit availability from configuration and assumes point formats and renegotiation. TLS 1.3 uses the sent identifiers with `check_responses`. Put eligibility in the sent offer, and keep body validation and version-specific echo requirements in the response reader.
-
-Within TLS 1.3, `on_server_hello` and `on_hello_retry_request` each decide that the session ID must be empty, test suite membership and resolve a first selection as TLS 1.3. They agree. Move those decisions to the offer's server-selection operation. Keep the different error ordering for version selection, repeated retry, record boundary and a changed pinned suite. The existing `selects_tls13` is already one answer.
-
 ## HND-041 - Which extensions are known, where they may be and who reads them is answered apart
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

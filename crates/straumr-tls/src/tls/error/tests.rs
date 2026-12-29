@@ -92,7 +92,7 @@ fn the_diagnostics_tell_whose_failure_it_was() {
         (Error::NoVerificationTime, F::NoTime, Level::Warn),
         (Error::OwnSignatureInvalid, F::OwnSignature, Level::Error),
         (
-            Error::Internal(InternalFault::MissingEmsOffer),
+            Error::Internal(InternalFault::UnsupportedGroup),
             F::Internal,
             Level::Error,
         ),
@@ -163,7 +163,6 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::ExtensionsLength), 40),
         (Error::Internal(I::ServerNameLength), 40),
         (Error::Internal(I::UnsupportedGroup), 40),
-        (Error::Internal(I::MissingEmsOffer), 47),
         (Error::Internal(I::MissingTrafficSecrets), 47),
         (Error::Internal(I::MissingApplicationEpoch), 10),
         (Error::Internal(I::KeyExchangeCurve), 47),
