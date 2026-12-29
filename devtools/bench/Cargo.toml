@@ -26,6 +26,8 @@ pac = ["straumr-proxy/pac"]
 observer = ["straumr-diagnostics/observer"]
 
 [dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true, features = ["webpki-roots", "native-roots", "tokio", "futures-io"] }
 straumr-http = { workspace = true, features = ["blocking", "high-level-client", "tokio"] }

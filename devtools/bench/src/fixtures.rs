@@ -57,6 +57,7 @@
 //! what the instruments parse.
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
+use crate::manifest::{Expect, Issuers, Manifest};
 use std::fmt::Debug;
 use std::path::Path;
 use straumr_crypto::SecretBytes;
@@ -404,17 +405,6 @@ fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<u64, Failure> {
     Ok(1)
 }
 
-/// A flat JSON object of string values, one per line, in the given order.
-fn manifest(fields: &[(&str, String)]) -> String {
-    let mut text = String::from("{\n");
-    for (i, (key, value)) in fields.iter().enumerate() {
-        let comma = if i + 1 < fields.len() { "," } else { "" };
-        text.push_str(&format!("  \"{key}\": \"{value}\"{comma}\n"));
-    }
-    text.push_str("}\n");
-    text
-}
-
 /// Concatenates whole DER objects.
 fn concat<'a>(objects: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     objects.into_iter().flatten().copied().collect()
@@ -436,11 +426,14 @@ fn crl_fixture(dir: &Path, size: &str, entries: u64) -> Result<u64, Failure> {
     n += write(dir, "leaf.der", good.to_der())?;
     n += write(dir, "leaf-revoked.der", revoked.to_der())?;
     n += write(dir, "crl.der", &list)?;
-    let text = manifest(&[
-        ("verification_time", VERIFY_AT.to_owned()),
-        ("hostname", HOST.to_owned()),
-        ("crl_entries", entries.to_string()),
-    ]);
+    let text = Manifest::Crl {
+        verification_time: VERIFY_AT.into(),
+        hostname: HOST.into(),
+        crl_entries: entries.try_into().map_err(failed("CRL entries"))?,
+        entries_with_reason: 0,
+        p256_issuers: Issuers::Accepted,
+    }
+    .encode()?;
     n += write(dir, "manifest.json", text.as_bytes())?;
     Ok(n)
 }
@@ -451,7 +444,8 @@ fn chain_files(
     roots: &[&Certificate],
     chain: &[&Certificate],
     crls: &[Vec<u8>],
-    fields: &[(&str, String)],
+    fixture: String,
+    counts: [u32; 3],
 ) -> Result<u64, Failure> {
     let mut n = 0;
     n += write(
@@ -465,15 +459,25 @@ fn chain_files(
         &concat(chain.iter().copied().map(Certificate::to_der)),
     )?;
     n += write(dir, "crls.der", &concat(crls.iter().map(Vec::as_slice)))?;
-    let mut all = vec![
-        ("verification_time", VERIFY_AT.to_owned()),
-        ("hostname", HOST.to_owned()),
-        ("roots", roots.len().to_string()),
-        ("chain_certs", chain.len().to_string()),
-        ("crls", crls.len().to_string()),
-    ];
-    all.extend(fields.iter().cloned());
-    n += write(dir, "manifest.json", manifest(&all).as_bytes())?;
+    let [
+        cert_signatures_per_verify,
+        crl_signatures_per_verify,
+        memo_hits_per_verify,
+    ] = counts;
+    let text = Manifest::Chain {
+        verification_time: VERIFY_AT.into(),
+        hostname: HOST.into(),
+        roots: roots.len(),
+        chain_certs: chain.len(),
+        crls: crls.len(),
+        fixture,
+        expect: Expect::Verified,
+        cert_signatures_per_verify,
+        crl_signatures_per_verify,
+        memo_hits_per_verify,
+    }
+    .encode()?;
+    n += write(dir, "manifest.json", text.as_bytes())?;
     Ok(n)
 }
 
@@ -504,13 +508,8 @@ fn linear_fixture(dir: &Path, depth: u32, kind: Kind) -> Result<u64, Failure> {
         &[&root_cert],
         &chain,
         &[],
-        &[
-            ("fixture", format!("chain-{name}")),
-            ("expect", "verified".to_owned()),
-            ("cert_signatures_per_verify", (depth + 1).to_string()),
-            ("crl_signatures_per_verify", "0".to_owned()),
-            ("memo_hits_per_verify", "0".to_owned()),
-        ],
+        format!("chain-{name}"),
+        [depth + 1, 0, 0],
     )
 }
 
@@ -546,13 +545,8 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
         &[&root_a_cert, &root_b_cert],
         &[&leaf_cert, &int_a_cert, &int_b_cert],
         &[],
-        &[
-            ("fixture", "chain-alternate".to_owned()),
-            ("expect", "verified".to_owned()),
-            ("cert_signatures_per_verify", "3".to_owned()),
-            ("crl_signatures_per_verify", "0".to_owned()),
-            ("memo_hits_per_verify", "1".to_owned()),
-        ],
+        "chain-alternate".to_owned(),
+        [3, 0, 1],
     )
 }
 
@@ -583,13 +577,8 @@ fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
         &[&root_cert],
         &[&leaf_cert, &int2_cert, &int1_cert],
         &crls,
-        &[
-            ("fixture", "chain-crl-covered".to_owned()),
-            ("expect", "verified".to_owned()),
-            ("cert_signatures_per_verify", "3".to_owned()),
-            ("crl_signatures_per_verify", "3".to_owned()),
-            ("memo_hits_per_verify", "0".to_owned()),
-        ],
+        "chain-crl-covered".to_owned(),
+        [3, 3, 0],
     )
 }
 

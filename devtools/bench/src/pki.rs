@@ -33,7 +33,7 @@
 //! fixture has such issuers, `refuse_p256` where it has none.
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
-use std::collections::BTreeMap;
+use crate::manifest::{Issuers, Manifest, instant, reference};
 use std::hint::black_box;
 use std::path::Path;
 use straumr_crypto::ec::CurveId;
@@ -164,7 +164,16 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let leaf = read_fixture(&leaf_path)?;
     let crl_path = args.path("crl")?;
     let crl = read_fixture(&crl_path)?;
-    let manifest = Manifest::read(&args.path("manifest")?)?;
+    let Manifest::Crl {
+        verification_time,
+        hostname,
+        crl_entries: manifest_entries,
+        p256_issuers,
+        ..
+    } = Manifest::read(&args.path("manifest")?)?
+    else {
+        return Err("expected crl-v1".into());
+    };
     let case = match args.choice("case", &["absent", "revoked"])?.as_str() {
         "absent" => Case::Absent,
         _ => Case::Revoked,
@@ -188,8 +197,7 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
             case.name()
         ));
     }
-    let manifest_entries = manifest.get("crl_entries")?;
-    if manifest_entries.parse::<usize>().ok() != Some(entries) {
+    if manifest_entries != entries {
         return Err(format!(
             "the CRL has {entries} entries, its manifest says {manifest_entries}"
         ));
@@ -201,14 +209,12 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     crls.add_der(crl.clone())
         .map_err(|e| format!("crl: {e:?}"))?;
     let policy = CertificatePolicy::new(roots).with_crls(crls);
-    // The manifests of the first fixtures, which have P-256 issuers, say nothing.
-    let policy = match manifest.fields.get("p256_issuers").map(String::as_str) {
-        None => accept_p256(policy),
-        Some("refused") => refuse_p256(policy),
-        Some(other) => return Err(format!("the manifest has p256_issuers {other:?}")),
+    let policy = match p256_issuers {
+        Issuers::Accepted => accept_p256(policy),
+        Issuers::Refused => refuse_p256(policy),
     };
-    let time = manifest.time()?;
-    let name = manifest.hostname()?;
+    let time = instant(&verification_time)?;
+    let name = reference(&hostname)?;
     let chain = vec![leaf, intermediate];
     check_once(
         &policy,
@@ -243,7 +249,7 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     report.put("crl_entries", entries);
     report.put("crl_bytes", crl.len());
     report.put("leaf_listed", listed);
-    report.put("verification_time", manifest.get("verification_time")?);
+    report.put("verification_time", verification_time);
     Ok(())
 }
 
@@ -252,22 +258,29 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     let roots_der = split_der(&read_fixture(&args.path("roots")?)?, "roots")?;
     let chain = split_der(&read_fixture(&args.path("chain")?)?, "chain")?;
     let crls_der = split_der(&read_fixture(&args.path("crls")?)?, "crls")?;
-    let manifest = Manifest::read(&args.path("manifest")?)?;
+    let Manifest::Chain {
+        verification_time,
+        hostname,
+        roots: declared_roots,
+        chain_certs,
+        crls: declared_crls,
+        fixture,
+        cert_signatures_per_verify,
+        crl_signatures_per_verify,
+        memo_hits_per_verify,
+        ..
+    } = Manifest::read(&args.path("manifest")?)?
+    else {
+        return Err("expected chain-v1".into());
+    };
     let count = args.u64("count")?;
 
-    let expect = manifest.get("expect")?;
-    if expect != "verified" {
-        return Err(format!(
-            "the manifest expects {expect:?}; this instrument checks verified"
-        ));
-    }
-    for (key, found) in [
-        ("roots", roots_der.len()),
-        ("chain_certs", chain.len()),
-        ("crls", crls_der.len()),
+    for (key, found, declared) in [
+        ("roots", roots_der.len(), declared_roots),
+        ("chain_certs", chain.len(), chain_certs),
+        ("crls", crls_der.len(), declared_crls),
     ] {
-        let declared = manifest.get(key)?;
-        if declared.parse::<usize>().ok() != Some(found) {
+        if declared != found {
             return Err(format!(
                 "{found} {key} in the files, {declared} in the manifest"
             ));
@@ -285,8 +298,8 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
             .map_err(|e| format!("crl: {e:?}"))?;
     }
     let policy = accept_p256(CertificatePolicy::new(roots).with_crls(crls));
-    let time = manifest.time()?;
-    let name = manifest.hostname()?;
+    let time = instant(&verification_time)?;
+    let name = reference(&hostname)?;
     check_once(&policy, &chain, &name, &time, Result::is_ok, "verified")?;
 
     phases.open_window();
@@ -299,18 +312,20 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     phases.close_window();
     phases.finish(report);
     report.put("count", count);
-    report.put("fixture", manifest.get("fixture")?);
+    report.put("fixture", fixture);
     report.put("outcome", "verified");
     report.put("roots", roots_der.len());
     report.put("chain_certs", chain.len());
     report.put("crls", crls_der.len());
-    for key in [
-        "cert_signatures_per_verify",
-        "crl_signatures_per_verify",
-        "memo_hits_per_verify",
-    ] {
-        report.put(&format!("expected_{key}"), manifest.get(key)?);
-    }
+    report.put(
+        "expected_cert_signatures_per_verify",
+        cert_signatures_per_verify,
+    );
+    report.put(
+        "expected_crl_signatures_per_verify",
+        crl_signatures_per_verify,
+    );
+    report.put("expected_memo_hits_per_verify", memo_hits_per_verify);
     Ok(())
 }
 
@@ -395,86 +410,5 @@ fn split_der(mut rest: &[u8], what: &str) -> Result<Vec<Vec<u8>>, Failure> {
         Ok(out)
     } else {
         Err(malformed())
-    }
-}
-
-/// A fixture manifest: the flat JSON object of string values, one per
-/// line, that `straumr-bench fixtures` writes. Anything else is refused.
-struct Manifest {
-    path: String,
-    fields: BTreeMap<String, String>,
-}
-
-impl Manifest {
-    fn read(path: &Path) -> Result<Self, Failure> {
-        let shown = path.display().to_string();
-        let text = String::from_utf8(read_fixture(path)?).map_err(|e| format!("{shown}: {e}"))?;
-        let mut fields = BTreeMap::new();
-        for line in text.lines().map(str::trim) {
-            if line.is_empty() || line == "{" || line == "}" {
-                continue;
-            }
-            let line = line.strip_suffix(',').unwrap_or(line);
-            let parsed = line.split_once(": ").and_then(|(key, value)| {
-                let key = key.strip_prefix('"')?.strip_suffix('"')?;
-                let value = value.strip_prefix('"')?.strip_suffix('"')?;
-                Some((key.to_owned(), value.to_owned()))
-            });
-            let Some((key, value)) = parsed else {
-                return Err(format!("{shown}: unexpected line {line:?}"));
-            };
-            if fields.insert(key.clone(), value).is_some() {
-                return Err(format!("{shown}: {key} given twice"));
-            }
-        }
-        Ok(Self {
-            path: shown,
-            fields,
-        })
-    }
-
-    fn get(&self, key: &str) -> Result<&str, Failure> {
-        self.fields
-            .get(key)
-            .map(String::as_str)
-            .ok_or_else(|| format!("{}: no {key}", self.path))
-    }
-
-    /// The pinned verification instant, `YYYY-MM-DDTHH:MM:SSZ`.
-    fn time(&self) -> Result<Time, Failure> {
-        let text = self.get("verification_time")?;
-        let bad = || format!("{}: verification_time {text:?}", self.path);
-        let bytes = text.as_bytes();
-        let shape = bytes.len() == 20
-            && bytes.get(4) == Some(&b'-')
-            && bytes.get(7) == Some(&b'-')
-            && bytes.get(10) == Some(&b'T')
-            && bytes.get(13) == Some(&b':')
-            && bytes.get(16) == Some(&b':')
-            && bytes.get(19) == Some(&b'Z');
-        if !shape {
-            return Err(bad());
-        }
-        let field = |range: std::ops::Range<usize>| -> Result<u8, Failure> {
-            text.get(range).and_then(|s| s.parse().ok()).ok_or_else(bad)
-        };
-        let year: u64 = text
-            .get(0..4)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(bad)?;
-        Time::utc_checked(
-            year,
-            field(5..7)?,
-            field(8..10)?,
-            field(11..13)?,
-            field(14..16)?,
-            field(17..19)?,
-        )
-        .map_err(|_| bad())
-    }
-
-    fn hostname(&self) -> Result<ReferenceName, Failure> {
-        let host = self.get("hostname")?;
-        ReferenceName::parse(host).ok_or_else(|| format!("{}: hostname {host:?}", self.path))
     }
 }

@@ -1,4 +1,5 @@
 {
-  "roots": "112",
+  "format": "bundled-v1",
+  "roots": 112,
   "sha256": "79e4959e288c25c02e9c854ba7243feaf7e9ac40f9f164e123bb57559513f520"
 }

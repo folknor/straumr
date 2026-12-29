@@ -1,5 +1,8 @@
 {
+  "format": "crl-v1",
   "verification_time": "2026-06-01T00:00:00Z",
   "hostname": "localhost",
-  "crl_entries": "100000"
+  "crl_entries": 100000,
+  "entries_with_reason": 0,
+  "p256_issuers": "accepted"
 }

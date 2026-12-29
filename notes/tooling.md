@@ -97,16 +97,6 @@ WS idle assumes 10,000 available ephemeral ports per source address and up to 25
 
 Own the domain in one workload declaration. Generate choice parsers and renderers together, avoiding wildcard fallbacks such as any remaining string meaning echo. Represent ping separately from data, receive-only without send options and fragmentation as whole or a validated payload. Generate front-end validation and TOML projections from that declaration. Keep cost estimation in Lua and keep the independent peer's framing and observed count assertions. Both processes parsing the same plan is a deliberate check.
 
-## KIT-022 - Manifests of fixtures are read and written by two loose formats
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`pki.rs::Manifest::read` and `fixtures.rs::manifest` implement parts of JSON independently. The reader ignores missing or repeated braces and optional commas, and the writer interpolates unescaped strings. Duplicate rejection is useful. Define one strict flat format, retain duplicate rejection and test malformed delimiters, escaping and all committed manifests. Cap fixture reads by kind before `common::read_fixture` loads a whole file. The current fixtures are committed test data.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-**PKI inputs.** `fixtures.rs::manifest` writes pairs of strings. `pki.rs::Manifest` reads a map and the CRL, chain, `pki/load.rs` and `pki/web.rs` consumers each recover the applicable fields. The claimed flat JSON grammar is looser in practice. Braces can be absent or repeated, commas are optional and quoted interiors are stripped without JSON decoding. The CRL policy even assigns meaning to an absent `p256_issuers`. Define separate typed manifests for each fixture kind, with checked time, reference name, counts and expected outcome, an explicit format version and a single reader/writer. Require an explicit issuer choice when regenerating the fixtures. Preserve independent counts from the actual DER and bundle digest checks. They establish that the files match the declarations.
-
 ## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*

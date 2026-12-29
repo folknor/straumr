@@ -26,7 +26,15 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
     let intermediate = read_fixture(&args.path("intermediate")?)?;
     let leaf = read_fixture(&args.path("leaf")?)?;
     let key = load_key(&args.path("key")?)?;
-    let manifest = Manifest::read(&args.path("manifest")?)?;
+    let Manifest::Web {
+        verification_time,
+        hostname,
+        names_few,
+        names_many,
+    } = Manifest::read(&args.path("manifest")?)?
+    else {
+        return Err("expected web-v1".into());
+    };
     let staple_name = args.choice("staple", &["none", "issuer", "delegated"])?;
     let staple = match staple_name.as_str() {
         "none" => None,
@@ -43,6 +51,9 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
         .and_then(|leaf| leaf.subject_alt_names())
         .map_err(|e| format!("leaf: {e:?}"))?
         .len();
+    if names != names_few && names != names_many {
+        return Err(format!("unexpected name count {names}"));
+    }
     let staple_bytes = staple.as_ref().map_or(0, Vec::len);
     let chain_bytes = leaf.len() + intermediate.len();
 
@@ -59,8 +70,8 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
         identity: Identity::new(vec![leaf, intermediate], key)
             .map_err(|e| format!("identity: {e:?}"))?,
         roots,
-        hostname: manifest.get("hostname")?.to_owned(),
-        time: manifest.time()?,
+        hostname,
+        time: crate::manifest::instant(&verification_time)?,
     };
 
     // The other verdict first: a staple is judged, and says what it should.

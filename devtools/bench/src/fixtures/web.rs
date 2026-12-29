@@ -27,8 +27,8 @@
 //! The SCTs in the leaves have the right structure and signatures of nobody.
 
 use super::{
-    Key, LEAF_SERIAL, REVOKED_SERIAL, VERIFY_AT, ca_key_usage, drbg, failed, magnitude, manifest,
-    time, write,
+    Issuers, Key, LEAF_SERIAL, Manifest, REVOKED_SERIAL, VERIFY_AT, ca_key_usage, drbg, failed,
+    magnitude, time, write,
 };
 use crate::common::{Failure, read_fixture};
 use std::collections::BTreeSet;
@@ -383,12 +383,13 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
             n += write(dir, &format!("ocsp-{names}-{what}.der"), signed.to_der())?;
         }
     }
-    let text = manifest(&[
-        ("verification_time", VERIFY_AT.to_owned()),
-        ("hostname", WEB_HOST.to_owned()),
-        ("names_few", "3".to_owned()),
-        ("names_many", "100".to_owned()),
-    ]);
+    let text = Manifest::Web {
+        verification_time: VERIFY_AT.into(),
+        hostname: WEB_HOST.into(),
+        names_few: 3,
+        names_many: 100,
+    }
+    .encode()?;
     n += write(dir, "manifest.json", text.as_bytes())?;
     Ok(n)
 }
@@ -450,16 +451,14 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
     n += write(dir, "leaf.der", good.to_der())?;
     n += write(dir, "leaf-revoked.der", revoked.to_der())?;
     n += write(dir, "crl.der", list.to_der())?;
-    let text = manifest(&[
-        ("verification_time", VERIFY_AT.to_owned()),
-        ("hostname", WEB_HOST.to_owned()),
-        ("crl_entries", CRL_ENTRIES.to_string()),
-        (
-            "entries_with_reason",
-            if reasons { CRL_ENTRIES } else { 0 }.to_string(),
-        ),
-        ("p256_issuers", "refused".to_owned()),
-    ]);
+    let text = Manifest::Crl {
+        verification_time: VERIFY_AT.into(),
+        hostname: WEB_HOST.into(),
+        crl_entries: CRL_ENTRIES,
+        entries_with_reason: if reasons { CRL_ENTRIES } else { 0 },
+        p256_issuers: Issuers::Refused,
+    }
+    .encode()?;
     n += write(dir, "manifest.json", text.as_bytes())?;
     Ok(n)
 }
@@ -504,13 +503,17 @@ fn roots_fixture(dir: &Path) -> Result<u64, Failure> {
         let root = Authority::root(&common, key, serial + 0x0100_0000, &validity)?;
         text.push_str(&root.cert.to_pem());
     }
-    let count = manifest(&[("roots", ROOTS.to_string())]);
+    let count = Manifest::Roots { roots: ROOTS }.encode()?;
     Ok(write(dir, "bundle.pem", text.as_bytes())? + write(dir, "manifest.json", count.as_bytes())?)
 }
 
 fn bundled_fixture(dir: &Path) -> Result<u64, Failure> {
     let (count, digest) = bundled_roots();
-    let text = manifest(&[("roots", count.to_string()), ("sha256", digest)]);
+    let text = Manifest::Bundled {
+        roots: count,
+        sha256: digest,
+    }
+    .encode()?;
     write(dir, "manifest.json", text.as_bytes())
 }
 

@@ -21,6 +21,7 @@ mod crypto;
 mod fixtures;
 mod http;
 mod http_client;
+mod manifest;
 mod network;
 mod pki;
 mod process;

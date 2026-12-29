@@ -370,7 +370,21 @@ fn count_threads(matches: impl Fn(&str) -> bool) -> Result<u64, Failure> {
 
 /// Reads a fixture file the bench bound as an input.
 pub fn read_fixture(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    use std::io::Read as _;
+    let limit = match path.file_name().and_then(|name| name.to_str()) {
+        Some("manifest.json") => 16 * 1024,
+        Some("crl.der" | "crls.der") => 4 * 1024 * 1024,
+        Some("roads.json") => 2 * 1024 * 1024,
+        _ => 1024 * 1024,
+    };
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{} exceeds {limit} bytes", path.display()));
+    }
+    Ok(bytes)
 }
 
 /// Resident memory of this process in KiB.

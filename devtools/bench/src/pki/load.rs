@@ -63,16 +63,17 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let name = args.choice("source", &["bundled", "pem", "directory", "again"])?;
     let manifest = Manifest::read(&args.path("manifest")?)?;
     let count = args.u64("count")?;
-    let declared = manifest.get("roots")?;
-    let expected: usize = declared
-        .parse()
-        .map_err(|e| format!("roots {declared:?}: {e}"))?;
+    let (expected, digest) = match (name.as_str(), manifest) {
+        ("bundled", Manifest::Bundled { roots, sha256 }) => (roots, Some(sha256)),
+        ("pem" | "directory" | "again", Manifest::Roots { roots }) => (roots, None),
+        _ => return Err("wrong roots manifest for source".into()),
+    };
     let source = match name.as_str() {
         "bundled" => {
-            let (found, digest) = bundled_roots();
-            if found != expected || digest != manifest.get("sha256")? {
+            let (found, actual) = bundled_roots();
+            if found != expected || digest.as_ref() != Some(&actual) {
                 return Err(format!(
-                    "this build has another bundle of {found} roots, {digest}: its runs do not \
+                    "this build has another bundle of {found} roots, {actual}: its runs do not \
                      compare with those of the bundle in the manifest"
                 ));
             }
