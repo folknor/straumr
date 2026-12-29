@@ -5,7 +5,7 @@ use super::super::{
 use super::*;
 use crate::h2::frame::{self, Decoded, Frame, SettingId};
 use crate::h2::hpack::{Decoder, HeaderList};
-use crate::h2::tests::{initial_decoder, initial_encoder, sid};
+use crate::h2::tests::{initial_decoder, sid};
 use crate::status;
 
 fn plain(name: &'static [u8], value: &'static [u8]) -> HeaderField<'static> {
@@ -59,21 +59,17 @@ fn server() -> ServerConn {
     let mut conn = Connection::<Server>::new(Config::new());
     let mut wire = crate::H2_PREFACE.to_vec();
     frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
-    let mut encoder = initial_encoder();
+    // Independent HPACK input. Static GET, https and / followed by a
+    // literal :authority without indexing so all four blocks stand alone.
+    let block = b"\x82\x87\x84\x01\x09a.example";
     for stream in [1, 3, 5, 7] {
-        let mut block = vec![];
-        let request = get(&[]);
-        Section::request(&request, true)
-            .unwrap()
-            .0
-            .encode(&mut encoder, &mut block);
         frame::encode(
             &Frame::Headers {
                 stream: sid(stream),
                 end_stream: true,
                 end_headers: true,
                 priority: None,
-                fragment: &block,
+                fragment: block,
                 padding: None,
             },
             frame::DEFAULT_MAX_FRAME_SIZE,

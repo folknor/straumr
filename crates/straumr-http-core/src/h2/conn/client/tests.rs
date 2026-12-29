@@ -760,8 +760,24 @@ fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
         let mut c = client_with_stream("GET");
         if let Some(status) = head {
             let fields = [(&b":status"[..], status)];
-            headers(&mut c, &mut initial_encoder(), 1, &fields, false);
+            let expected = match status {
+                b"103" => C::Informational {
+                    stream: 1,
+                    status: 103,
+                },
+                b"200" => C::Response {
+                    stream: 1,
+                    status: 200,
+                    end: false,
+                },
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                headers(&mut c, &mut initial_encoder(), 1, &fields, false),
+                [expected]
+            );
         }
+        assert_eq!(c.open_streams(), 1);
         let mut wire = vec![];
         let stream = sid(1);
         frame::encode(
@@ -777,6 +793,8 @@ fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
             unprocessed,
         };
         assert_eq!(drain_client(&mut c), [reset], "{head:?} {code}");
+        assert_eq!(c.open_streams(), 0);
+        assert!(c.can_open());
     }
 }
 
