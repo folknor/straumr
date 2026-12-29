@@ -117,6 +117,61 @@ fn ends(over: &Receiver<()>, limit: Duration) -> bool {
     over.recv_timeout(limit) != Err(RecvTimeoutError::Timeout)
 }
 
+/// An independent watchdog for an isolated test whose reactor must have
+/// no timer. Each report starts a fresh interval on the watchdog thread.
+#[must_use]
+pub struct Progress {
+    report: Option<Sender<(usize, &'static str)>>,
+    watch: Option<JoinHandle<()>>,
+}
+
+impl Progress {
+    pub fn start(phase: &'static str) -> Self {
+        Self::with_limit(phase, patience())
+    }
+
+    fn with_limit(phase: &'static str, limit: Duration) -> Self {
+        let (report, updates) = mpsc::channel();
+        let watch = thread::spawn(move || {
+            let mut last = (0, phase);
+            loop {
+                match updates.recv_timeout(limit) {
+                    Ok(next) => last = next,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        abort(format!("round {} stalled in {}", last.0, last.1));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            report: Some(report),
+            watch: Some(watch),
+        }
+    }
+
+    pub fn at(&self, round: usize, phase: &'static str) {
+        self.report.as_ref().unwrap().send((round, phase)).unwrap();
+    }
+
+    pub fn disarm(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        drop(self.report.take());
+        if let Some(task) = self.watch.take()
+            && let Err(panic) = task.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
 fn abort(why: String) {
     // Whoever is stuck can hold the lock of stderr.
     let says = thread::Builder::new().spawn(move || {
@@ -183,6 +238,31 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const SHORT: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn progress_stalls_only_while_armed() {
+        use crate::child;
+        const NAME: &str = "guard::tests::progress_stalls_only_while_armed";
+        if child::enter(NAME, "stall") {
+            let guard = Progress::with_limit("start", SHORT);
+            guard.at(7, "read");
+            loop {
+                thread::park();
+            }
+        }
+        let guard = Progress::start("start");
+        guard.at(1, "write");
+        guard.disarm();
+        let result = child::observe(
+            &mut child::command(NAME, "stall"),
+            NAME,
+            "stall",
+            patience(),
+            false,
+        );
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("round 7 stalled in read"));
+    }
 
     /// Cut off at once, and then with all the time that a busy machine can take.
     fn cut() -> Times {

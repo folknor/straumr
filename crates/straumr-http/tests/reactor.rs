@@ -11,11 +11,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
-        mpsc,
-    },
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -45,24 +41,7 @@ async fn waited<T>(operation: impl Future<Output = T>, go: &mpsc::Sender<()>) ->
 
 #[test]
 fn no_wait_for_a_socket_is_missed() {
-    // Fails with the round that stalled. It says nothing of how long one may take.
-    let round = Arc::new(AtomicUsize::new(0));
-    let watched = Arc::clone(&round);
-    thread::spawn(move || {
-        let mut last = usize::MAX;
-        loop {
-            let now = watched.load(SeqCst);
-            if now == last {
-                eprintln!("round {} of {ROUNDS} has stalled", now / 3);
-                eprintln!("in {}", ["the dial", "the read", "the write"][now % 3]);
-                std::process::exit(1);
-            }
-            last = now;
-            // real-time: the watchdog must run even if the reactor stalls.
-            thread::sleep(Duration::from_secs(60));
-        }
-    });
-
+    let progress = straumr_test_support::Progress::start("listen");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     // Said once the client waits for it.
@@ -75,26 +54,34 @@ fn no_wait_for_a_socket_is_missed() {
             waited_for.recv().unwrap();
             // Until the client has hung up.
             let mut buf = vec![0; 1 << 16];
-            while !matches!(socket.read(&mut buf), Ok(0) | Err(_)) {}
+            loop {
+                match socket.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(e) => panic!("draining peer: {e}"),
+                }
+            }
         }
     });
     let never = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
     let chunk = vec![0; 1 << 16];
     for i in 0..ROUNDS {
         block_on(async {
-            round.store(3 * i, SeqCst);
+            progress.at(i, "dial");
             let list = vec![address];
             let mut socket = DialContext::new(DialOptions::default())
                 .dial(list, Driver::Blocking, &never, &DialWaitObserver::default())
                 .await
                 .unwrap();
 
-            round.store(3 * i + 1, SeqCst);
+            progress.at(i, "read");
             let mut byte = [0];
             let (read, late) = waited(socket.read(&mut byte), &go).await;
             assert!(read.unwrap() == 1 && late);
 
-            round.store(3 * i + 2, SeqCst);
+            progress.at(i, "write");
             // Until there is no more room. Few rounds, for each fills the buffers.
             if i % 20 == 0 {
                 loop {
@@ -109,5 +96,7 @@ fn no_wait_for_a_socket_is_missed() {
             }
         });
     }
+    progress.at(ROUNDS, "peer drain");
     peer.join().unwrap();
+    progress.disarm();
 }

@@ -339,12 +339,6 @@ Keep the reentrant wake and long handoff tests in `offload.rs`. Add producer dis
 
 **Test domain transitions independently of file layout.** The 1,596-line pool test module covers path learning, scheduling, eviction, runtime isolation and hostile wake/drop behavior. Split by those contracts. The dial Scene manually constructs Connecting and Hop just to drive acquisition. Give it an acquisition harness independent of request history. Move the probed-reader replay case from body_tests alongside replay and pair it with a preserved-method redirect. Retain the end-to-end peers in `tests/replay.rs` and `tests/driver`, especially the tests of evidence after redirects and shared failures. `client/defaults.rs` exhaustively destructures fields, which is valuable, but parses source layout and manually renders the defaults. Keep the consumer-facing consistency check separate from a typed setting inventory. A field added to the inventory should require a unit, validation choice and public name.
 
-## TST-087 - The guard of the reactor test cannot be disarmed
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`tests/reactor.rs` deliberately isolates an unbounded reactor wait. Its separate watchdog sleeps 60 seconds repeatedly, prints two lines, exits the process with 1 and never disarms. Preserve the independent thread and lack of reactor timers. Add a progress-aware test-support guard with shared patience, one diagnostic including phase and round, and explicit disarm and join. Test it with a process-isolated stalled case and a successful short case. Production diagnostics cannot be a dependency for reporting a stalled reactor. The peer drain loop treats every read error as EOF. Accept expected disconnects explicitly and surface others via the joined peer.
-
 ## TST-089 - Transport tests are gated by drivers that they do not use
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
