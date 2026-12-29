@@ -7,7 +7,9 @@ use std::{
 
 mod door;
 mod hall;
-pub(crate) use door::{Admitted, Arrival, Door, Origin, Step};
+#[cfg(all(feature = "tokio", feature = "web"))]
+pub(crate) use door::Position;
+pub(crate) use door::{Admitted, Arrival, Door, ListenerNumbers, Origin, Step};
 #[cfg(test)]
 pub(crate) use hall::Stop;
 pub(crate) use hall::{Change, Completion, Drain, Driver, Hall, Registry, Seat, Term, Why};
@@ -30,10 +32,7 @@ impl Admission {
         first: usize,
         count: usize,
     ) -> Result<(), InvalidSetting> {
-        let last = count.checked_sub(1).ok_or(InvalidSetting::NoListener)?;
-        if first.checked_add(last).is_none() {
-            return Err(InvalidSetting::ListenerNumbers);
-        }
+        ListenerNumbers::check(first, count)?;
         self.validate()
     }
 }
@@ -143,8 +142,8 @@ impl<T> AdmissionQueue<T> {
     /// They leave in the order they came, so their numbers have no gaps.
     pub(crate) fn demand(&self) -> Option<Demand> {
         (!self.waiting.is_empty()).then(|| Demand {
-            first: self.joined - self.waiting.len() as u64,
-            last: self.joined - 1,
+            first: QueueTicket(self.joined - self.waiting.len() as u64),
+            last: QueueTicket(self.joined - 1),
         })
     }
 }
@@ -152,8 +151,14 @@ impl<T> AdmissionQueue<T> {
 /// Whoever waits for a place, by the numbers they got in the queue.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Demand {
-    first: u64,
-    last: u64,
+    first: QueueTicket,
+    last: QueueTicket,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct QueueTicket(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Eviction {
+    through: QueueTicket,
 }
 
 /// What a connection does, as far as giving up its place is concerned.
@@ -182,7 +187,7 @@ struct Place<W> {
     stage: Stage,
     /// It has to go, for good. That made room for everybody in the queue up to
     /// this number, and for nobody who came later: it may take its time.
-    evicted: Option<u64>,
+    evicted: Option<Eviction>,
     holder: W,
 }
 impl<W> Place<W> {
@@ -326,7 +331,12 @@ impl<W> Places<W> {
     /// Have it make room, whatever it does. Whether it is there.
     #[cfg(all(test, feature = "tls"))]
     pub fn evict_now(&mut self, id: u64) -> bool {
-        self.change(id, |place| place.evicted = Some(0)).is_some()
+        self.change(id, |place| {
+            place.evicted = Some(Eviction {
+                through: QueueTicket(0),
+            })
+        })
+        .is_some()
     }
 
     /// Choose who makes room for those that wait: whoever is between two
@@ -359,14 +369,14 @@ impl<W> Places<W> {
         // peer, and only one that was there when it was made.
         let mut leaving: Vec<_> = self.held.values().filter_map(|p| p.evicted).collect();
         leaving.sort_unstable();
-        let mut uncovered = demand.first + self.free(limit) as u64;
+        let mut uncovered = demand.first.0.saturating_add(self.free(limit) as u64);
         for last in leaving {
-            if last >= uncovered {
+            if last.through.0 >= uncovered {
                 uncovered += 1;
             }
         }
         let wanted =
-            usize::try_from((demand.last + 1).saturating_sub(uncovered)).unwrap_or(usize::MAX);
+            usize::try_from((demand.last.0 + 1).saturating_sub(uncovered)).unwrap_or(usize::MAX);
         if wanted == 0 {
             return (Vec::new(), Deadline::NEVER);
         }
@@ -389,7 +399,9 @@ impl<W> Places<W> {
         let mut victims = Vec::with_capacity(ready.len());
         for (_, id) in ready {
             let listener = self.change(id, |place| {
-                place.evicted = Some(demand.last);
+                place.evicted = Some(Eviction {
+                    through: demand.last,
+                });
                 place.listener
             });
             let listener = listener.expect("chosen from these");
@@ -546,7 +558,10 @@ mod tests {
         (victims.into_iter().map(|victim| victim.id).collect(), next)
     }
     fn waiting(first: u64, last: u64) -> Option<Demand> {
-        Some(Demand { first, last })
+        Some(Demand {
+            first: QueueTicket(first),
+            last: QueueTicket(last),
+        })
     }
 
     #[test]
@@ -788,6 +803,9 @@ mod tests {
         }
         assert_eq!(admit(&mut queue, || now, |_| panic!()), Some(0));
         let demand = queue.demand().unwrap();
-        assert_eq!((demand.first, demand.last), (1, 2));
+        assert_eq!(
+            (demand.first, demand.last),
+            (QueueTicket(1), QueueTicket(2))
+        );
     }
 }

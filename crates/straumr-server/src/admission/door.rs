@@ -85,13 +85,33 @@ struct Fresh<S> {
     peer: Peer,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Position(usize);
+pub(crate) struct ListenerNumbers(Box<[usize]>);
+impl ListenerNumbers {
+    pub(super) fn check(first: usize, count: usize) -> Result<(), crate::InvalidSetting> {
+        let last = count
+            .checked_sub(1)
+            .ok_or(crate::InvalidSetting::NoListener)?;
+        first
+            .checked_add(last)
+            .ok_or(crate::InvalidSetting::ListenerNumbers)?;
+        Ok(())
+    }
+    pub fn new(first: usize, count: usize) -> Result<Self, crate::InvalidSetting> {
+        Self::check(first, count)?;
+        Ok(Self((0..count).map(|i| first + i).collect()))
+    }
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().copied()
+    }
+}
 pub(crate) struct Door<L, S, D: Driver> {
     hall: Arc<Hall<D>>,
     sink: EventSink,
     limit: usize,
     accept_retry: crate::NonZeroDuration,
-    /// The number of the first listener.
-    first: usize,
+    numbers: ListenerNumbers,
     /// None for one that failed for good. It keeps its index.
     listeners: Vec<Option<Listener<L>>>,
     /// Whose turn it is.
@@ -111,7 +131,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         (hall, sink): (Arc<Hall<D>>, EventSink),
         admission: Admission,
         connection_timeout: Duration,
-        (first, listeners): (usize, Vec<L>),
+        (numbers, listeners): (ListenerNumbers, Vec<L>),
         holder: fn(&S, crate::events::Whose) -> D::Holder,
     ) -> Self {
         let listeners = listeners.into_iter().map(|socket| {
@@ -130,7 +150,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
                 reason = "the listener validates admission before opening the door"
             )]
             accept_retry: admission.accept_pause().expect("validated admission"),
-            first,
+            numbers,
             listeners: listeners.collect(),
             cursor: 0,
             queue: AdmissionQueue::new(admission, connection_timeout),
@@ -142,7 +162,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
 
     /// The listeners to try, in turn behind the last one that gave something, and by what index to name them in
     /// [`accepted`](Self::accepted). `now` is that of the [`Wait`].
-    pub fn open(&self, now: Instant) -> impl Iterator<Item = (usize, &L)> {
+    pub fn open(&self, now: Instant) -> impl Iterator<Item = (Position, &L)> {
         let (before, from) = self.listeners.split_at(self.cursor);
         let from = from.iter().enumerate();
         let from = from.map(|(index, listener)| (self.cursor + index, listener));
@@ -150,7 +170,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         in_turn.filter_map(move |(index, listener)| {
             let listener = listener.as_ref()?;
             let tries = listener.retry.until(now).is_none();
-            tries.then_some((index, &listener.socket))
+            tries.then_some((Position(index), &listener.socket))
         })
     }
 
@@ -163,12 +183,12 @@ impl<L, S, D: Driver> Door<L, S, D> {
     /// one who has waited. Whoever has come is settled by then.
     pub fn accepted(
         &mut self,
-        index: usize,
+        Position(index): Position,
         result: io::Result<(S, Peer)>,
     ) -> Option<Admitted<S, D>> {
         // One peer from each in turn, so none starves another.
         self.cursor = (index + 1) % self.listeners.len();
-        let number = self.first + index;
+        let number = self.numbers.0[index];
         let Some(listener) = &mut self.listeners[index] else {
             debug_assert!(false, "it was just tried");
             return None;
@@ -211,7 +231,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
 
     /// One broken socket does not take down the others. The event says that it is gone.
     fn retire(&mut self, index: usize, error: io::Error) {
-        let listener = self.first + index;
+        let listener = self.numbers.0[index];
         let error = Arc::new(error);
         // Closed before the report. A test on Linux forces EINVAL by shutting down a clone, which
         // itself stops connects even if the server keeps its descriptor, so a refused connect

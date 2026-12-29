@@ -31,19 +31,13 @@ place is said in the hygiene accounts.
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
 
-`Arrival.id`, `Seat.id`, `Whose.id`, server numbers, worker numbers, stop waiter numbers and queue ordinals are all u64. `Place.evicted: Option<u64>` is particularly opaque. The payload is the last queue ticket this eviction can cover, **not** a connection identifier. Give Demand a range of QueueTicket and the mark a named covered-through ticket. Give the shared diagnostic identity ConnectionId, ServerId and ListenerNumber, with a separate caller-supplied or unassigned origin for standalone connections. `events.rs` already constructs `straumr_diagnostics::ServerConnection`. Reuse a single identity from acceptance through reporting instead of rebuilding triples. Keep Peer out of the process-wide projection.
+`Arrival.id`, `Seat.id`, `Whose.id`, server numbers, worker numbers, stop waiter numbers and queue ordinals are all u64. `Place.evicted: Option<u64>` is particularly opaque. The payload is the last queue ticket this eviction can cover, **not** a connection identifier. Give the shared diagnostic identity ConnectionId, ServerId and ListenerNumber, with a separate caller-supplied or unassigned origin for standalone connections. `events.rs` already constructs `straumr_diagnostics::ServerConnection`. Reuse a single identity from acceptance through reporting instead of rebuilding triples. Keep Peer out of the process-wide projection.
 
 ## SRV-010 - Forced, expired and clean ends of a server look alike
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
 
 `Stop::Over { reason, cut }` can express Forced without a cut. Expiry can be noticed by a worker before the listener performs a cut. Name that intermediate state explicitly. `Hall::drain` calls cut with Expired even on a clean empty drain, and `Completion` retains only survivors. `ListenerEvent::Stopping { forced: true }` covers both explicit abort and the expiry cut with survivors. A consumer cannot distinguish those from the bit, and a clean drain should not need a fictional expiry. Return a completion with reason and count, project it to Drained and the serve result, and keep first-reason semantics. Keep pending graceful and forced notifications in order. `blocking/listener/tests.rs` covers first reason, clean drain, sampling races and late departures.
-
-## SRV-012 - The number of a listener is computed in several places
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`admission.rs::validate_listeners` proves that a nonempty range fits, then discards the proof. `admission/door.rs::accepted` and `retire`, `blocking/listener.rs::Listen::ready` and `Ready::serve`, and `web/runtime.rs` when building the listening events all add a base to an array index. They agree. Door correctly retains the holes of retired listeners. Number the sources once in a checked listener set. Use that number for setup errors, startup events, acceptance, retirement and connection identity. Only a private position returned by `Door::open` should be passed to `accepted`.
 
 ## SRV-014 - Worker lifetime and recovery read the time themselves
 

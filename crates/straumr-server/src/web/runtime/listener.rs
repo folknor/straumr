@@ -154,7 +154,7 @@ impl Accepted {
 pub(super) async fn next_accept<L: Listen>(
     door: &Door<L, L::Stream, Tokio>,
     now: Instant,
-) -> (usize, io::Result<(L::Stream, Peer)>) {
+) -> (crate::admission::Position, io::Result<(L::Stream, Peer)>) {
     std::future::poll_fn(|cx| {
         for (index, listener) in door.open(now) {
             if let Poll::Ready(result) = listener.poll(cx) {

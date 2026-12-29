@@ -771,6 +771,7 @@ pub(crate) struct Listen {
 /// serves: a stop from before that has left word in the registry.
 pub(crate) struct Ready {
     listen: Listen,
+    numbers: crate::admission::ListenerNumbers,
     wake: Arc<Bell>,
 }
 
@@ -782,19 +783,17 @@ impl Listen {
     }
     pub(crate) fn ready_with(self, open: impl FnOnce() -> io::Result<Bell>) -> io::Result<Ready> {
         let prepared = || {
-            for (source, bound) in self.sources.iter().enumerate() {
+            let numbers = crate::admission::ListenerNumbers::new(self.first, self.sources.len())?;
+            for (number, bound) in numbers.iter().zip(&self.sources) {
                 bound.prepare().map_err(|e| {
-                    ListenerError::wrap(
-                        self.first + source,
-                        crate::ListenerOperation::Prepare,
-                        e.into(),
-                    )
+                    ListenerError::wrap(number, crate::ListenerOperation::Prepare, e.into())
                 })?;
             }
-            open()
+            open().map(|bell| (numbers, bell))
         };
         match prepared() {
-            Ok(wake) => Ok(Ready {
+            Ok((numbers, wake)) => Ok(Ready {
+                numbers,
                 listen: self,
                 wake: Arc::new(wake),
             }),
@@ -815,13 +814,17 @@ impl Ready {
         self,
         run: impl Fn(&Arc<Slot>, Origin) -> N + Send + Sync + 'static,
     ) -> io::Result<usize> {
-        let Self { listen, wake } = self;
+        let Self {
+            listen,
+            wake,
+            numbers,
+        } = self;
         // A path is removed only if nobody listens there. So whatever unwinds, `behind` is dropped
         // after the sources, which the door has later: what is bound first goes last.
         let Listen {
             behind,
             sources,
-            first,
+            first: _,
             events,
             transport,
             admission,
@@ -838,8 +841,8 @@ impl Ready {
             worker_retry: admission.worker_retry,
         };
         let Events { stop, sink } = &events;
-        let on = sources.iter().enumerate();
-        let on = on.map(|(source, bound)| bound.listens_on(first + source));
+        let on = numbers.iter().zip(&sources);
+        let on = on.map(|(source, bound)| bound.listens_on(source));
         let term = Term::begin(Arc::clone(&stop.0), sink.clone(), on.collect());
         *stop.0.driver.accept_wake.lock() = Some(Arc::clone(&wake));
         let bells = Bells::open(&stop.0.driver);
@@ -847,7 +850,7 @@ impl Ready {
             (Arc::clone(&stop.0), sink.clone()),
             admission,
             starter.transport.connection_timeout,
-            (first, sources),
+            (numbers, sources),
             Entry::new,
         );
         let waited = starter.accept(&mut door, &wake);

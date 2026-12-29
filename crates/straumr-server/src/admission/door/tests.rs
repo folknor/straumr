@@ -83,7 +83,10 @@ fn server(
         (Arc::clone(&hall), sink.clone()),
         admission,
         Duration::MAX,
-        (7, sockets.collect()),
+        (
+            ListenerNumbers::new(7, sockets.len()).unwrap(),
+            sockets.collect(),
+        ),
         |_, _| (),
     );
     let server = Server {
@@ -130,7 +133,7 @@ fn admit(door: &mut Doors) -> Admitted<&'static str, Nobody> {
     }
 }
 fn open(door: &Doors, wait: &Wait) -> Vec<usize> {
-    door.open(wait.now).map(|(index, _)| index).collect()
+    door.open(wait.now).map(|(index, _)| index.0).collect()
 }
 fn refused() -> io::Error {
     io::ErrorKind::ConnectionAborted.into()
@@ -146,18 +149,18 @@ fn broken() -> io::Error {
 fn who_comes_is_let_in_waits_or_is_turned_away() {
     let clock = HandClock::new();
     let (server, mut door) = server(clock.handle(), 1, (1, 1));
-    let first = door.accepted(0, Ok(("first", PEER))).unwrap();
+    let first = door.accepted(Position(0), Ok(("first", PEER))).unwrap();
     assert_eq!(first.arrival.origin.listener, 7);
-    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
     assert_eq!(server.rejected(), 0);
-    assert!(door.accepted(0, Ok(("third", PEER))).is_none());
+    assert!(door.accepted(Position(0), Ok(("third", PEER))).is_none());
     assert_eq!(server.rejected(), 1);
     // The grace of the first ends before the wait of the second.
     assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP));
 
     // Its place comes free as somebody new connects. Whoever has waited gets it.
     drop(first);
-    let second = door.accepted(0, Ok(("fourth", PEER)));
+    let second = door.accepted(Position(0), Ok(("fourth", PEER)));
     assert_eq!(who(second.as_ref()), Some("second"));
     assert_eq!(server.rejected(), 0);
     drop(second);
@@ -171,7 +174,7 @@ fn nobody_gets_a_place_whose_time_is_up() {
     for fresh in [false, true] {
         let clock = HandClock::new();
         let (server, mut door) = server(clock.handle(), 1, (1, 1));
-        let first = door.accepted(0, Ok(("first", PEER))).unwrap();
+        let first = door.accepted(Position(0), Ok(("first", PEER))).unwrap();
         assert!(
             first
                 .seat
@@ -181,12 +184,12 @@ fn nobody_gets_a_place_whose_time_is_up() {
                 .enter(first.arrival.id, Stage::Busy)
                 .kept()
         );
-        assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+        assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
         assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP * 2));
         clock.advance(STEP * 2);
         drop(first);
         if fresh {
-            let third = door.accepted(0, Ok(("third", PEER)));
+            let third = door.accepted(Position(0), Ok(("third", PEER)));
             assert_eq!(who(third.as_ref()), Some("third"));
         } else {
             assert_eq!(wait(&mut door).until, Deadline::NEVER);
@@ -201,15 +204,15 @@ fn a_place_that_comes_free_while_the_clock_is_asked_is_not_overlooked() {
     for queue in [0, 1] {
         let clock = AskedClock::new(|| drop(LEAVES.take()));
         let (server, mut door) = server(clock.handle(), 1, (1, queue));
-        let first = door.accepted(0, Ok(("first", PEER)));
+        let first = door.accepted(Position(0), Ok(("first", PEER)));
         if queue > 0 {
-            assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+            assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
         }
         LEAVES.set(first);
         let next = door.next();
         let next = match next {
             Step::Admit(admitted) => Some(admitted),
-            _ => door.accepted(0, Ok(("third", PEER))),
+            _ => door.accepted(Position(0), Ok(("third", PEER))),
         };
         let expected = if queue > 0 { "second" } else { "third" };
         assert_eq!(who(next.as_ref()), Some(expected));
@@ -224,10 +227,10 @@ fn a_place_that_comes_free_while_the_clock_is_asked_is_not_overlooked() {
         }
     });
     let (server, mut door) = server(clock.handle(), 1, (1, 0));
-    LEAVES.set(door.accepted(0, Ok(("first", PEER))));
+    LEAVES.set(door.accepted(Position(0), Ok(("first", PEER))));
     // Once for the start of the peer, and then for the queue.
     asked.store(0, std::sync::atomic::Ordering::Relaxed);
-    let third = door.accepted(0, Ok(("third", PEER)));
+    let third = door.accepted(Position(0), Ok(("third", PEER)));
     assert_eq!(who(third.as_ref()), Some("third"));
     assert_eq!(server.rejected(), 0);
 }
@@ -237,8 +240,8 @@ fn a_place_that_comes_free_while_the_clock_is_asked_is_not_overlooked() {
 fn whoever_was_told_of_too_late_does_not_wait() {
     let clock = HandClock::ticking(STEP * 2);
     let (server, mut door) = server(clock.handle(), 1, (1, 1));
-    let _first = door.accepted(0, Ok(("first", PEER))).unwrap();
-    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    let _first = door.accepted(Position(0), Ok(("first", PEER))).unwrap();
+    assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
     assert_eq!(server.rejected(), 1);
     assert_eq!(door.next_deadline(), Deadline::NEVER);
 }
@@ -248,12 +251,12 @@ fn whoever_was_told_of_too_late_does_not_wait() {
 fn a_limit_of_zero_refuses_what_it_limits() {
     let clock = HandClock::new();
     let (server, mut door) = server(clock.handle(), 1, (1, 0));
-    let first = door.accepted(0, Ok(("first", PEER)));
+    let first = door.accepted(Position(0), Ok(("first", PEER)));
     assert_eq!(who(first.as_ref()), Some("first"));
-    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
     assert_eq!(server.rejected(), 1);
     let (server, mut door) = self::server(clock.handle(), 1, (0, 9));
-    assert!(door.accepted(0, Ok(("first", PEER))).is_none());
+    assert!(door.accepted(Position(0), Ok(("first", PEER))).is_none());
     assert_eq!(server.rejected(), 1);
 }
 
@@ -264,14 +267,14 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     let mut seats = Vec::new();
     let now = wait(&mut door);
     assert_eq!(open(&door, &now), [0, 1, 2]);
-    seats.push(door.accepted(1, Ok(("a", PEER))));
+    seats.push(door.accepted(Position(1), Ok(("a", PEER))));
     let now = wait(&mut door);
     assert!(now.retry.is_none());
     assert_eq!(open(&door, &now), [2, 0, 1]);
 
     // This one pauses, and is told of once.
     for _ in 0..2 {
-        assert!(door.accepted(2, Err(refused())).is_none());
+        assert!(door.accepted(Position(2), Err(refused())).is_none());
     }
     let told: Vec<_> = server.events.try_iter().collect();
     assert!(matches!(
@@ -281,13 +284,13 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     let now = wait(&mut door);
     assert!(now.retry.is_some_and(|at| at > now.now));
     assert_eq!(open(&door, &now), [0, 1]);
-    seats.push(door.accepted(2, Ok(("b", PEER))));
+    seats.push(door.accepted(Position(2), Ok(("b", PEER))));
     let told: Vec<_> = server.events.try_iter().collect();
     let from = Streak::Accept { listener: 9 };
     assert!(matches!(told[..], [ListenerEvent::Recovered { from: f, .. }] if f == from));
 
     // This one is gone, and the others keep their numbers.
-    assert!(door.accepted(0, Err(broken())).is_none());
+    assert!(door.accepted(Position(0), Err(broken())).is_none());
     assert_eq!(server.closed.get(), 1);
     let told: Vec<_> = server.events.try_iter().collect();
     assert!(matches!(
@@ -305,9 +308,9 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
 fn the_error_of_the_last_listener_is_that_of_the_server() {
     for stop in [false, true] {
         let (server, mut door) = server(HandClock::new().handle(), 1, (1, 1));
-        let _first = door.accepted(0, Ok(("first", PEER)));
-        assert!(door.accepted(0, Ok(("second", PEER))).is_none());
-        assert!(door.accepted(0, Err(broken())).is_none());
+        let _first = door.accepted(Position(0), Ok(("first", PEER)));
+        assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
+        assert!(door.accepted(Position(0), Err(broken())).is_none());
         if stop {
             server.hall.shutdown();
         } else {
@@ -330,7 +333,7 @@ fn the_error_of_the_last_listener_is_that_of_the_server() {
 fn the_clock_can_start_or_end_the_drain_during_a_budget_check() {
     let clock = HandClock::new();
     let (server, mut door) = server(clock.handle(), 1, (1, 0));
-    let _first = door.accepted(0, Ok(("first", PEER))).unwrap();
+    let _first = door.accepted(Position(0), Ok(("first", PEER))).unwrap();
     let hall = &server.hall;
     let now = clock.time();
     let draining = hall.check(|| {
@@ -353,7 +356,7 @@ fn the_clock_can_start_or_end_the_drain_during_a_budget_check() {
 fn nobody_gets_a_place_after_a_stop() {
     let (server, mut door) = server(HandClock::new().handle(), 1, (1, 1));
     server.hall.shutdown();
-    assert!(door.accepted(0, Ok(("first", PEER))).is_none());
+    assert!(door.accepted(Position(0), Ok(("first", PEER))).is_none());
     assert!(matches!(door.next(), Step::Close));
     assert!(door.close().is_ok());
     assert_eq!(server.rejected(), 1);
@@ -368,13 +371,13 @@ fn whoever_has_come_is_counted_however_the_server_ends() {
     let clock = AskedClock::new(|| assert!(!BROKEN.get(), "test clock panic"));
     let (server, mut door) = server(clock.handle(), 1, (1, 1));
     let term = server.begin();
-    let _first = door.accepted(0, Ok(("first", PEER)));
-    assert!(door.accepted(0, Ok(("second", PEER))).is_none());
+    let _first = door.accepted(Position(0), Ok(("first", PEER)));
+    assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
     BROKEN.set(true);
     let run = AssertUnwindSafe(|| {
         let _term = term;
         let mut door = door;
-        drop(door.accepted(0, Ok(("third", PEER))));
+        drop(door.accepted(Position(0), Ok(("third", PEER))));
     });
     assert!(catch_unwind(run).is_err());
     assert_eq!(server.closed.get(), 1);
@@ -404,7 +407,7 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
         let clock = HandClock::new();
         let (server, mut door) = server(clock.handle(), 1, (1, 0));
         let term = server.begin();
-        let first = door.accepted(0, Ok(("first", PEER)));
+        let first = door.accepted(Position(0), Ok(("first", PEER)));
         assert!(door.close().is_ok());
         term.stop();
         let end = Deadline::at(clock.time() + STEP * 5);

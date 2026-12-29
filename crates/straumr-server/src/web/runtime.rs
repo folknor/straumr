@@ -1252,14 +1252,15 @@ impl Server {
         let mut tasks = Tasks::default();
         // Closed once no request has a task any more.
         let (alive, requests) = async_channel::bounded(1);
-        let on = listeners.iter().enumerate();
-        let on = on.map(|(index, l)| l.listens_on(self.listener + index, security));
+        let numbers = crate::admission::ListenerNumbers::new(self.listener, listeners.len())?;
+        let on = numbers.iter().zip(&listeners);
+        let on = on.map(|(index, l)| l.listens_on(index, security));
         let term = Term::begin(Arc::clone(&hall), self.events.clone(), on.collect());
         let mut door = Door::new(
             (Arc::clone(&hall), self.events.clone()),
             self.admission,
             self.config.transport.connection_timeout,
-            (self.listener, listeners),
+            (numbers, listeners),
             |_, _| Arc::default(),
         );
         let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
