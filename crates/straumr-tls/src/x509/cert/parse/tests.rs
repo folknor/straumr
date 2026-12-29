@@ -329,7 +329,7 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
     // Inner algid = sha256WithRSAEncryption (what we actually sign with).
-    let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null);
     let mut body = alloc::vec::Vec::new();
     body.extend_from_slice(&encode_integer(&1u64.to_be_bytes())); // serial
     body.extend_from_slice(&inner_algid);
@@ -342,7 +342,7 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
 
     // Outer algid = sha1WithRSAEncryption - a *different* OID. The
     // signature itself still validates over the TBS bytes.
-    let outer_algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+    let outer_algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, straumr_crypto::der::Parameters::Null);
     let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
     let cert = Certificate::from_der(der).unwrap();
 
@@ -431,7 +431,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     let rsa = AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone()).to_spki_der();
     let mut rsa = Reader::new(&rsa).read_sequence().unwrap();
     let known = Fields {
-        algorithm: algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true),
+        algorithm: algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null),
         spki: vec![
             rsa.read_element().unwrap().encoded().to_vec(),
             rsa.read_element().unwrap().encoded().to_vec(),
@@ -1217,7 +1217,7 @@ fn forge_cert_with_splices(
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("spliced");
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null);
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
     let mut body = alloc::vec::Vec::new();
     if version != 0 {

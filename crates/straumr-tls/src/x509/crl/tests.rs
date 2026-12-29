@@ -344,7 +344,10 @@ fn rejects_inner_outer_algid_mismatch() {
     // We can't actually *sign* with ECDSA-SHA256 using an RSA key, so we
     // sign with the matching RSA algid for the wire encoding and then
     // splice the outer to a different OID.
-    let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let inner_algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let tbs = encode_tbs_cert_list(
         &dn.to_der(),
         &Time::utc(2026, 1, 1, 0, 0, 0),
@@ -356,7 +359,10 @@ fn rejects_inner_outer_algid_mismatch() {
     .unwrap();
     let sig = signer.sign_with_rng(&tbs, &mut signing_rng()).unwrap();
     // Outer = sha1WithRSAEncryption (different OID than inner).
-    let outer_algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+    let outer_algid = algorithm_identifier(
+        algorithm_oid::SHA1_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
     assert_eq!(
         CertificateRevocationList::from_der(der),
@@ -408,7 +414,10 @@ fn builder_refuses_a_serial_listed_twice() {
 /// A CRL as a peer may send it, unsigned (nothing here verifies), with
 /// these INTEGER bodies as its serials, in this order.
 fn wire_crl(serials: &[&[u8]]) -> Vec<u8> {
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let rdate = Time::utc(2026, 1, 2, 0, 0, 0)
         .to_der_choice(TimeField::Time)
         .unwrap();
@@ -667,7 +676,10 @@ fn rejects_unknown_version() {
     let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
 
     let mut body = Vec::new();
     body.extend_from_slice(&encode_integer(&[99])); // bogus version
@@ -696,7 +708,10 @@ fn rejects_unknown_revocation_reason() {
     let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
 
     // Build a revoked-cert entry by hand.
     let serial = encode_integer(&[0x07]);
@@ -749,7 +764,10 @@ fn rejects_duplicate_crl_entry_extension() {
     let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
 
     // One entry carrying cRLReason TWICE: keyCompromise then unspecified.
     let reason_ext = |code: u8| {
@@ -817,7 +835,10 @@ fn crl_der_with_splices(before: &[u8], exts: &[u8], after: &[u8]) -> Vec<u8> {
     let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let mut tbs_body = Vec::new();
     tbs_body.extend_from_slice(&encode_integer(&[1]));
     tbs_body.extend_from_slice(&algid);
@@ -957,7 +978,10 @@ fn rejects_noncritical_issuing_distribution_point() {
 }
 
 fn with_entry_extension(ext: &[u8]) -> Result<CertificateRevocationList, CrlError> {
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let date = |month| {
         Time::utc(2026, month, 1, 0, 0, 0)
             .to_der_choice(TimeField::Time)
@@ -980,7 +1004,10 @@ fn with_entry_extension(ext: &[u8]) -> Result<CertificateRevocationList, CrlErro
 #[test]
 fn a_broken_field_of_a_crl_is_named() {
     use TimeField::{NextUpdate, RevocationDate, ThisUpdate};
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let good = Time::utc(2026, 1, 1, 0, 0, 0)
         .to_der_choice(TimeField::Time)
         .unwrap();

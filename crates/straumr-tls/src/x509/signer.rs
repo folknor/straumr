@@ -10,7 +10,7 @@ use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 
 use super::Error;
 use crate::signature_registry::{ecdsa_oid, pkcs1_oid};
-use straumr_crypto::der::{algorithm_identifier, algorithm_identifier_with};
+use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::hash::{Digest, HashId, Sha256};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
@@ -130,13 +130,20 @@ impl SignatureAlgId {
     /// is the bare OID.
     pub(crate) fn algorithm_identifier(self) -> Vec<u8> {
         match self {
-            Self::RsaPkcs1(hash) => algorithm_identifier(pkcs1_oid(hash), true),
-            Self::RsaPss(hash) => algorithm_identifier_with(
+            Self::RsaPkcs1(hash) => {
+                algorithm_identifier(pkcs1_oid(hash), straumr_crypto::der::Parameters::Null)
+            }
+            Self::RsaPss(hash) => algorithm_identifier(
                 algorithm_oid::ID_RSASSA_PSS,
-                &PssParams::for_hash(hash).encode(),
+                straumr_crypto::der::Parameters::element(&PssParams::for_hash(hash).encode())
+                    .expect("one encoded parameter"),
             ),
-            Self::Ecdsa(hash) => algorithm_identifier(ecdsa_oid(hash), false),
-            Self::MlDsa(set) => algorithm_identifier(set.oid(), false),
+            Self::Ecdsa(hash) => {
+                algorithm_identifier(ecdsa_oid(hash), straumr_crypto::der::Parameters::Absent)
+            }
+            Self::MlDsa(set) => {
+                algorithm_identifier(set.oid(), straumr_crypto::der::Parameters::Absent)
+            }
         }
     }
 }

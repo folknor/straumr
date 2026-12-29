@@ -162,16 +162,22 @@ pub(super) fn encode_pbkdf2_algid(salt: &[u8], kdf: &ValidatedKdf) -> Vec<u8> {
     let iterations = kdf.iterations.get();
     let prf_oid = kdf.prf.oid();
     // PRF: SEQUENCE { OID hmacWithSHAxxx, NULL parameters }.
-    let prf = algorithm_identifier(prf_oid, true);
+    let prf = algorithm_identifier(prf_oid, crate::der::Parameters::Null);
     let iter_be = iterations.to_be_bytes();
     let params =
         encode_sequence(&[encode_octet_string(salt), encode_integer(&iter_be), prf].concat());
-    algorithm_identifier_with(algorithm_oid::PBKDF2, &params)
+    algorithm_identifier(
+        algorithm_oid::PBKDF2,
+        crate::der::Parameters::element(&params).expect("one encoded parameter"),
+    )
 }
 
 /// Encodes the AES-256-CBC-PAD cipher AlgorithmIdentifier.
 pub(super) fn encode_aes256_cbc_algid(iv: &[u8; Cbc::BLOCK_LEN]) -> Vec<u8> {
-    algorithm_identifier_with(CipherChoice::Aes256Cbc.oid(), &encode_octet_string(iv))
+    algorithm_identifier(
+        CipherChoice::Aes256Cbc.oid(),
+        crate::der::Parameters::element(&encode_octet_string(iv)).expect("one encoded parameter"),
+    )
 }
 
 /// Encodes the AES-256-GCM cipher AlgorithmIdentifier (RFC 5084).
@@ -182,5 +188,8 @@ pub(super) fn encode_aes256_gcm_algid(nonce: &[u8; Nonce96::LEN]) -> Vec<u8> {
     let icvlen_be = AeadTag::LEN.to_be_bytes();
     let params =
         encode_sequence(&[encode_octet_string(nonce), encode_integer(&icvlen_be)].concat());
-    algorithm_identifier_with(CipherChoice::Aes256Gcm.oid(), &params)
+    algorithm_identifier(
+        CipherChoice::Aes256Gcm.oid(),
+        crate::der::Parameters::element(&params).expect("one encoded parameter"),
+    )
 }

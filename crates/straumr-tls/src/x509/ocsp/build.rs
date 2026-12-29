@@ -17,7 +17,7 @@ impl CertId {
     fn to_der(&self) -> Vec<u8> {
         let digests = self.target.digests(self.hash);
         // With NULL, the form that historical responders emit.
-        let mut body = algorithm_identifier(self.hash.oid(), true);
+        let mut body = algorithm_identifier(self.hash.oid(), straumr_crypto::der::Parameters::Null);
         body.extend_from_slice(&encode_octet_string(&digests.name));
         body.extend_from_slice(&encode_octet_string(&digests.key));
         body.extend_from_slice(&encode_integer(self.target.serial.magnitude()));

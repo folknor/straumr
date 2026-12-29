@@ -279,7 +279,7 @@ fn an_unusable_private_key_keeps_its_cause() {
     let [mldsa, x25519] = [algorithm_oid::ID_ML_DSA_44, algorithm_oid::ID_X25519].map(|oid| {
         let fields = [
             der::encode_integer(&[0]),
-            der::algorithm_identifier(oid, true),
+            der::algorithm_identifier(oid, straumr_crypto::der::Parameters::Null),
             der::encode_octet_string(&[]),
         ];
         der::pem_encode("PRIVATE KEY", &der::encode_sequence(&fields.concat()))
@@ -287,7 +287,10 @@ fn an_unusable_private_key_keeps_its_cause() {
     // And that of this one has none, where the curve has to be.
     let ec = [
         der::encode_integer(&[0]),
-        der::algorithm_identifier(algorithm_oid::EC_PUBLIC_KEY, false),
+        der::algorithm_identifier(
+            algorithm_oid::EC_PUBLIC_KEY,
+            straumr_crypto::der::Parameters::Absent,
+        ),
         der::encode_octet_string(&[]),
     ];
     let ec = der::pem_encode("PRIVATE KEY", &der::encode_sequence(&ec.concat()));

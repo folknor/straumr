@@ -1054,7 +1054,10 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
     // sha1WithRSAEncryption; the signature is computed under SHA-1
     // so it would verify under the issuer key - except `policy()`
     // refuses SHA-1, so the CRL is silently dropped.
-    let algid_sha1 = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+    let algid_sha1 = algorithm_identifier(
+        algorithm_oid::SHA1_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     // Revoked-certificates SEQUENCE: one entry { serial=99, revoked_at }.
     let serial = straumr_crypto::der::encode_integer(&[99]);
     let revoked_at = Time::utc(2026, 1, 2, 0, 0, 0)

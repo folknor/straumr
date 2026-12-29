@@ -4,8 +4,8 @@
 use super::AnyPublicKey;
 use crate::algorithm_oid;
 use crate::der::{
-    AlgorithmIdentifier, Error, Oid, Reader, algorithm_identifier, algorithm_identifier_with,
-    encode_context, encode_integer, encode_sequence, tag,
+    AlgorithmIdentifier, Error, Oid, Reader, algorithm_identifier, encode_context, encode_integer,
+    encode_sequence, tag,
 };
 use crate::hash::HashId;
 use alloc::vec::Vec;
@@ -171,10 +171,13 @@ impl PssParams {
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.
-        let hash = algorithm_identifier(self.hash.oid(), false);
+        let hash = algorithm_identifier(self.hash.oid(), crate::der::Parameters::Absent);
         body.extend_from_slice(&encode_context(0, &hash));
-        let mgf1_hash = algorithm_identifier(self.mgf1_hash.oid(), false);
-        let mgf = algorithm_identifier_with(algorithm_oid::ID_MGF1, &mgf1_hash);
+        let mgf1_hash = algorithm_identifier(self.mgf1_hash.oid(), crate::der::Parameters::Absent);
+        let mgf = algorithm_identifier(
+            algorithm_oid::ID_MGF1,
+            crate::der::Parameters::element(&mgf1_hash).expect("one encoded parameter"),
+        );
         body.extend_from_slice(&encode_context(1, &mgf));
         if self.salt_len != 20 {
             let salt = encode_integer(&self.salt_len.to_be_bytes());
@@ -305,15 +308,21 @@ mod tests {
     /// is not written.
     #[test]
     fn a_salt_length_is_read_in_its_only_encoding() {
-        let hash = algorithm_identifier(algorithm_oid::ID_SHA256, false);
-        let mgf = algorithm_identifier_with(algorithm_oid::ID_MGF1, &hash);
+        let hash = algorithm_identifier(algorithm_oid::ID_SHA256, crate::der::Parameters::Absent);
+        let mgf = algorithm_identifier(
+            algorithm_oid::ID_MGF1,
+            crate::der::Parameters::element(&hash).expect("one encoded parameter"),
+        );
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
                 encode_context(2, &encode_tlv(tag::INTEGER, body))
             });
             let params = [encode_context(0, &hash), encode_context(1, &mgf), salt].concat();
             let der = encode_sequence(&params);
-            let algorithm = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &der);
+            let algorithm = algorithm_identifier(
+                algorithm_oid::ID_RSASSA_PSS,
+                crate::der::Parameters::element(&der).expect("one encoded parameter"),
+            );
             let read = PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm)?)?;
             assert_eq!(read.encode(), der);
             Ok::<_, PssParamsError>(read.salt_len)
@@ -347,10 +356,13 @@ mod tests {
     /// Certificates are refused for the first fault, so the order is part of the behaviour.
     #[test]
     fn of_several_faults_the_first_is_told() {
-        let digest = |oid| algorithm_identifier(oid, false);
+        let digest = |oid| algorithm_identifier(oid, crate::der::Parameters::Absent);
         let read = |hash, salt: &[u8], trailer: &[u8]| {
             let mask = digest(algorithm_oid::ID_SHA256);
-            let mask = algorithm_identifier_with(algorithm_oid::ID_MGF1, &mask);
+            let mask = algorithm_identifier(
+                algorithm_oid::ID_MGF1,
+                crate::der::Parameters::element(&mask).expect("one encoded parameter"),
+            );
             let fields = [
                 encode_context(0, &digest(hash)),
                 encode_context(1, &mask),
@@ -358,7 +370,10 @@ mod tests {
                 encode_context(3, trailer),
             ];
             let params = encode_sequence(&fields.concat());
-            let algorithm = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &params);
+            let algorithm = algorithm_identifier(
+                algorithm_oid::ID_RSASSA_PSS,
+                crate::der::Parameters::element(&params).expect("one encoded parameter"),
+            );
             PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm).unwrap())
                 .map(|params| params.salt_len)
         };

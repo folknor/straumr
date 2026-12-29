@@ -830,7 +830,10 @@ mod tests {
             Identity::new(chain, SigningKey::Ecdsa(key.clone()))
         };
         let fault = |index, cause| Some(ConfigError::IdentityCertificate { index, cause });
-        let ecdsa = algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA384, false);
+        let ecdsa = algorithm_identifier(
+            algorithm_oid::ECDSA_WITH_SHA384,
+            straumr_crypto::der::Parameters::Absent,
+        );
         let nothing = |_: &[u8]| vec![1];
 
         let spki = AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
@@ -849,7 +852,8 @@ mod tests {
         // The usage of an ML-DSA key counts, whatever else is wrong, if there is such a key.
         let set = ParameterSet::MlDsa44;
         let mldsa = |length: usize, usage| {
-            let algorithm = algorithm_identifier(set.oid(), false);
+            let algorithm =
+                algorithm_identifier(set.oid(), straumr_crypto::der::Parameters::Absent);
             let spki = [algorithm, encode_bit_string(&vec![7; length])].concat();
             let extensions = [
                 extension::key_usage(usage).unwrap(),
@@ -878,7 +882,10 @@ mod tests {
         // Only one that can be read is known to have signed itself.
         let rsa = crate::test_util::rsa_test_key_a();
         let spki = AnyPublicKey::Rsa(rsa.public_key().clone()).to_spki_der();
-        let sha1 = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+        let sha1 = algorithm_identifier(
+            algorithm_oid::SHA1_WITH_RSA,
+            straumr_crypto::der::Parameters::Null,
+        );
         let weak = Some(ConfigError::IdentityWeakSignature { index: 1 });
         for (extensions, expected) in [(vec![], None), (vec![unreadable(oid::EXT_KEY_USAGE)], weak)]
         {

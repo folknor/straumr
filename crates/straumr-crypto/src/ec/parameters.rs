@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn a_curve_that_is_not_here_is_called_unsupported() {
         use crate::der::{
-            algorithm_identifier_with, encode_bit_string, encode_context, encode_integer,
+            algorithm_identifier, encode_bit_string, encode_context, encode_integer,
             encode_octet_string, encode_oid, encode_sequence,
         };
         use crate::keys::{
@@ -265,8 +265,12 @@ mod tests {
         let pkcs8 = |algorithm: Vec<u8>, key: Vec<u8>| {
             encode_sequence(&[encode_integer(&[0]), algorithm, encode_octet_string(&key)].concat())
         };
-        let ec =
-            |parameters: &[u8]| algorithm_identifier_with(algorithm_oid::EC_PUBLIC_KEY, parameters);
+        let ec = |parameters: &[u8]| {
+            algorithm_identifier(
+                algorithm_oid::EC_PUBLIC_KEY,
+                crate::der::Parameters::element(parameters).expect("one encoded parameter"),
+            )
+        };
         let public = |parameters: &[u8]| {
             let key = encode_bit_string(&[4; 65]);
             AnyPublicKey::from_spki_der(&encode_sequence(&[ec(parameters), key].concat()))

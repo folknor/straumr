@@ -92,21 +92,30 @@ impl<'a> AlgorithmIdentifier<'a> {
     }
 }
 
-/// Encodes an `AlgorithmIdentifier` with `NULL` for its parameters if `null_params` is set, as
-/// for RSA, and without any if not. For others there is [`algorithm_identifier_with`].
-pub fn algorithm_identifier(algorithm: Oid<'_>, null_params: bool) -> Vec<u8> {
-    let null = if null_params {
-        encode_null()
-    } else {
-        Vec::new()
-    };
-    algorithm_identifier_with(algorithm, &null)
+/// Permitted parameter framing. The algorithm determines which form to use.
+#[derive(Clone, Copy, Debug)]
+pub enum Parameters<'a> {
+    /// No parameter field.
+    Absent,
+    /// An explicit NULL.
+    Null,
+    /// One complete element of any tag.
+    Element(super::DerElement<'a>),
 }
-
-/// Encodes an `AlgorithmIdentifier` with `parameters`, which are an encoded element.
-pub fn algorithm_identifier_with(algorithm: Oid<'_>, parameters: &[u8]) -> Vec<u8> {
+impl<'a> Parameters<'a> {
+    /// Checks the framing of exactly one parameter element.
+    pub fn element(bytes: &'a [u8]) -> Result<Self, Error> {
+        super::DerElement::from_der(bytes).map(Self::Element)
+    }
+}
+/// Encodes an identifier with its optional parameter element.
+pub fn algorithm_identifier(algorithm: Oid<'_>, parameters: Parameters<'_>) -> Vec<u8> {
     let mut body = encode_oid(algorithm);
-    body.extend_from_slice(parameters);
+    match parameters {
+        Parameters::Absent => {}
+        Parameters::Null => body.extend(encode_null()),
+        Parameters::Element(element) => body.extend_from_slice(element.encoded()),
+    }
     encode_sequence(&body)
 }
 
@@ -128,7 +137,16 @@ mod tests {
             (&[0x9f, 0x1f, 0], false, false, false),
             (&[0xbf, 0x81, 0x00, 2, 5, 0], false, false, false),
         ] {
-            let der = algorithm_identifier_with(RSA_ENCRYPTION, parameters);
+            let der = algorithm_identifier(
+                RSA_ENCRYPTION,
+                if none {
+                    Parameters::Absent
+                } else if null {
+                    Parameters::Null
+                } else {
+                    Parameters::element(parameters).unwrap()
+                },
+            );
             let read = AlgorithmIdentifier::from_der(&der).unwrap();
             assert_eq!(read.oid(), RSA_ENCRYPTION);
             assert_eq!(read.raw_parameters().unwrap_or_default(), parameters);
@@ -143,7 +161,8 @@ mod tests {
             &[0, 0],
             &[0x9f, 0x1e, 0],
         ] {
-            let der = algorithm_identifier_with(RSA_ENCRYPTION, parameters);
+            assert!(Parameters::element(parameters).is_err());
+            let der = encode_sequence(&[encode_oid(RSA_ENCRYPTION), parameters.to_vec()].concat());
             assert!(
                 AlgorithmIdentifier::from_der(&der).is_err(),
                 "{parameters:02x?}"
@@ -163,13 +182,13 @@ mod tests {
 
     #[test]
     fn absent_and_null_parameters_are_not_the_same() {
-        let [plain, null, again] =
-            [false, true, true].map(|null| algorithm_identifier(SHA256_WITH_RSA, null));
+        let [plain, null, again] = [Parameters::Absent, Parameters::Null, Parameters::Null]
+            .map(|params| algorithm_identifier(SHA256_WITH_RSA, params));
         let read = |der| AlgorithmIdentifier::from_der(der).unwrap();
         assert_eq!(read(&plain), AlgorithmIdentifier::new(SHA256_WITH_RSA));
         assert_eq!(read(&null), read(&again));
         assert_ne!(read(&plain), read(&null));
-        let other = algorithm_identifier(RSA_ENCRYPTION, true);
+        let other = algorithm_identifier(RSA_ENCRYPTION, crate::der::Parameters::Null);
         assert_ne!(read(&null), read(&other));
     }
 }

@@ -258,7 +258,9 @@ mod tests {
         assert_eq!(judged(&certs[1], &certs[0]), unknown);
         assert_eq!(judged(&certs[1], &certs[2]), unknown);
 
-        let named = |kind: Oid<'_>| straumr_crypto::der::algorithm_identifier(kind, false);
+        let named = |kind: Oid<'_>| {
+            straumr_crypto::der::algorithm_identifier(kind, straumr_crypto::der::Parameters::Absent)
+        };
         let spki = Parts::of(&certs[0]).unwrap().spki;
         let good = named(algorithm_oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
@@ -318,8 +320,10 @@ mod tests {
         let mut fields = Reader::new(&spki).read_sequence().unwrap();
         fields.read_element().unwrap().encoded();
         let point = fields.read_element().unwrap().encoded();
-        let signature =
-            straumr_crypto::der::algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA256, false);
+        let signature = straumr_crypto::der::algorithm_identifier(
+            algorithm_oid::ECDSA_WITH_SHA256,
+            straumr_crypto::der::Parameters::Absent,
+        );
         let has_key = |algorithm: &[u8]| {
             let spki = encode_sequence(&[algorithm, point].concat());
             let cert = bare(true, &signature, &signature, &spki);

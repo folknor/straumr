@@ -7,8 +7,7 @@ use alloc::vec::Vec;
 use super::{PssParams, PssParamsError, PssRestriction, PssRule, SubjectPublicKeyInfo};
 use crate::algorithm_oid;
 use crate::der::{
-    PemLabel, algorithm_identifier, algorithm_identifier_with, encode_bit_string, encode_sequence,
-    pem_decode, pem_encode, tag,
+    PemLabel, algorithm_identifier, encode_bit_string, encode_sequence, pem_decode, pem_encode, tag,
 };
 use crate::ec::{CurveId, EcPublicKey, X25519PublicKey};
 use crate::rsa::{RsaPolicy, RsaPublicKey};
@@ -131,7 +130,10 @@ impl AnyPublicKey {
     pub fn to_spki_der(&self) -> Vec<u8> {
         match self {
             AnyPublicKey::Rsa(k) => {
-                let algid = algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, true);
+                let algid = algorithm_identifier(
+                    algorithm_oid::RSA_ENCRYPTION,
+                    crate::der::Parameters::Null,
+                );
                 encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
             }
             // RFC 4055 §1.2: `id-RSASSA-PSS` with the parameters absent
@@ -140,17 +142,25 @@ impl AnyPublicKey {
             // restriction.
             AnyPublicKey::RsaPss(k, restriction) => {
                 let params = match restriction {
-                    PssRestriction::Unrestricted => Vec::new(),
-                    PssRestriction::Restricted(params) => params.encode(),
+                    PssRestriction::Unrestricted => None,
+                    PssRestriction::Restricted(params) => Some(params.encode()),
                 };
-                let algid = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &params);
+                let algid = algorithm_identifier(
+                    algorithm_oid::ID_RSASSA_PSS,
+                    params
+                        .as_deref()
+                        .map_or(crate::der::Parameters::Absent, |p| {
+                            crate::der::Parameters::element(p).expect("encoded PSS parameters")
+                        }),
+                );
                 encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
             }
             AnyPublicKey::Ecdsa(k) => k.to_spki_der(),
             Self::MlDsa(k) => k.to_spki_der(),
             AnyPublicKey::X25519(k) => {
                 // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
-                let algid = algorithm_identifier(algorithm_oid::ID_X25519, false);
+                let algid =
+                    algorithm_identifier(algorithm_oid::ID_X25519, crate::der::Parameters::Absent);
                 encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
             }
         }
@@ -292,7 +302,7 @@ mod tests {
             |alg: Vec<u8>, bits: &[u8]| encode_sequence(&[alg, encode_bit_string(bits)].concat());
         let rsa = |key: &[u8]| {
             AnyPublicKey::from_spki_der(&spki(
-                algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, true),
+                algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, crate::der::Parameters::Null),
                 key,
             ))
             .err()
@@ -446,7 +456,8 @@ mod tests {
     fn an_x25519_key_of_another_length_is_told_by_that() {
         use alloc::string::ToString;
         let read = |length| {
-            let algorithm = algorithm_identifier(algorithm_oid::ID_X25519, false);
+            let algorithm =
+                algorithm_identifier(algorithm_oid::ID_X25519, crate::der::Parameters::Absent);
             let key = encode_bit_string(&alloc::vec![9; length]);
             AnyPublicKey::from_spki_der(&encode_sequence(&[algorithm, key].concat()))
         };

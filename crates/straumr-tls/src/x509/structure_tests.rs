@@ -111,7 +111,10 @@ impl Object {
             Kind::Response => {
                 let hash = encode_octet_string(&[3; 20]);
                 let id = [
-                    algorithm_identifier(algorithm_oid::ID_SHA1, true),
+                    algorithm_identifier(
+                        algorithm_oid::ID_SHA1,
+                        straumr_crypto::der::Parameters::Null,
+                    ),
                     hash.clone(),
                     hash.clone(),
                     encode_integer(&[7]),

@@ -112,16 +112,6 @@ The sites are `keys/public.rs::{from_spki_der_with_rsa_policy,to_spki_der}` on `
 
 The independent decision is the inventory and grammar across formats. A typed reader confirming that its input really is its own family is a useful recheck. Keep that check. Put the inventory in `keys` with rows for OID, family, parameter rule, public codec and private availability. Generate reverse lookup and exhaustive projections. Model public-only PSS explicitly. Require a format argument for EC parsing. Reject duplicate identifiers at compile time. Keep `algorithm_oid.rs` a vocabulary including unsupported names such as Ed25519. Presence in it must never imply support.
 
-## ALG-073 - The writer of an algorithm identifier takes any bytes
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-The general writer `der/algorithm.rs::algorithm_identifier_with` appends arbitrary bytes, including an empty slice for unrestricted PSS in `keys/public.rs`. Its documentation calls for one encoded element. The reader guarantees zero or one. Represent absence, NULL and a checked single element explicitly in the normal writer. Keep raw concatenation in fixture construction. Test the reader against every writer form and keep rejection of multiple elements.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`AlgorithmIdentifier::read` establishes zero or one parameter TLV. `algorithm_identifier(oid, bool)` makes callers remember the polarity of NULL, and `algorithm_identifier_with(oid, &[u8])` accepts arbitrary concatenations. Use `Absent | Null | Element(DerElement)` for writing, with a constructor checking exactly one complete TLV. Keep opaque high-tag elements supported as in `read_unknown`. The element proves framing only. `Oid` and `OidBuf` already demonstrate the value of separating a checked body from raw bytes.
-
 ## ALG-076 - Tags and enumerated values above their range panic in the writer, and one that was read need not be writable
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*

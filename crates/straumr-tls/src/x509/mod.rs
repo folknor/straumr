@@ -436,10 +436,19 @@ mod error_tests {
         use straumr_crypto::{algorithm_oid, mldsa};
         let set = mldsa::ParameterSet::MlDsa65;
         let name = DistinguishedName::common_name("short key").to_der();
-        let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+        let algorithm = algorithm_identifier(
+            algorithm_oid::SHA256_WITH_RSA,
+            straumr_crypto::der::Parameters::Null,
+        );
         let with_key_of = |length| {
             let key = encode_bit_string(&alloc::vec![7; length]);
-            let spki = encode_sequence(&[algorithm_identifier(set.oid(), false), key].concat());
+            let spki = encode_sequence(
+                &[
+                    algorithm_identifier(set.oid(), straumr_crypto::der::Parameters::Absent),
+                    key,
+                ]
+                .concat(),
+            );
             let validity = Validity::new(Time::from_unix(1), Time::from_unix(2));
             let tbs = build_tbs_raw(1, &name, &name, &validity, &spki, &algorithm, &[]).unwrap();
             let signature = encode_bit_string(&[1]);

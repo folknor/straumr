@@ -147,7 +147,10 @@ fn serial_with_21_octet_magnitude_is_rejected() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("serial-test");
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
     // 21 magnitude bytes all = 0x01: high bit clear so no sign-byte pad
@@ -180,7 +183,10 @@ fn serial_with_20_octet_magnitude_and_leading_zero_is_accepted() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("serial-test");
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
     // 20 magnitude bytes with the high bit set on the first; encode_integer
@@ -215,7 +221,10 @@ fn negative_serial_is_rejected() {
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("neg-serial");
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
     // Forge a negative INTEGER serial (high bit set, no leading 0x00).
@@ -246,7 +255,10 @@ fn negative_serial_is_rejected() {
 #[test]
 fn inspection_order_does_not_hide_readable_fields() {
     use straumr_crypto::der::{encode_bit_string, encode_sequence};
-    let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algorithm = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let der = encode_sequence(&[encode_sequence(&[]), algorithm, encode_bit_string(&[1])].concat());
     let broken = Certificate::from_der(der.clone()).unwrap();
     assert!(broken.subject().is_err());
@@ -310,7 +322,10 @@ fn inspection_does_not_change_what_is_refused_first() {
     );
     // What breaks a rule. A rule names the field that broke it, also to whoever asked for
     // another field.
-    let digest = algorithm_identifier(algorithm_oid::ID_SHA256, true);
+    let digest = algorithm_identifier(
+        algorithm_oid::ID_SHA256,
+        straumr_crypto::der::Parameters::Null,
+    );
     let mask = [encode_oid(algorithm_oid::ID_MGF1), digest.clone()].concat();
     let default_salt = [
         encode_context(0, &digest),
@@ -377,15 +392,24 @@ fn first_refusals(
             let id = encode_oid(algorithm_oid::ID_RSASSA_PSS);
             encode_sequence(&[&id[..], spoilt_parameters].concat())
         } else {
-            algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true)
+            algorithm_identifier(
+                algorithm_oid::SHA256_WITH_RSA,
+                straumr_crypto::der::Parameters::Null,
+            )
         };
         let inner = if has(MISMATCH) {
-            algorithm_identifier(algorithm_oid::SHA384_WITH_RSA, true)
+            algorithm_identifier(
+                algorithm_oid::SHA384_WITH_RSA,
+                straumr_crypto::der::Parameters::Null,
+            )
         } else {
             algorithm.clone()
         };
         let spki = if has(KEY) {
-            let id = algorithm_identifier(mldsa::ParameterSet::MlDsa44.oid(), false);
+            let id = algorithm_identifier(
+                mldsa::ParameterSet::MlDsa44.oid(),
+                straumr_crypto::der::Parameters::Absent,
+            );
             encode_sequence(&[id, encode_bit_string(&[1])].concat())
         } else {
             AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der()
@@ -493,7 +517,10 @@ fn first_refusals(
 #[test]
 fn an_empty_issuer_comes_between_the_dates_and_their_order() {
     use straumr_crypto::der::{encode_context, encode_integer, encode_string};
-    let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
+    let algorithm = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let read = |issuer: &DistinguishedName, dates: [&str; 2]| {
         let dates = dates.map(|date| encode_string(tag::UTC_TIME, date));
         let tbs = [

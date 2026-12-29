@@ -213,9 +213,15 @@ impl Party {
     fn certify(&self, subject: &Self, serial: u64, extensions: &[Extension]) -> Vec<u8> {
         let algorithm = match (self.signer(), self.kind) {
             (Some(signer), _) => signer.algorithm_identifier(),
-            (None, Ed25519) => algorithm_identifier(algorithm_oid::ID_ED25519, false),
+            (None, Ed25519) => algorithm_identifier(
+                algorithm_oid::ID_ED25519,
+                straumr_crypto::der::Parameters::Absent,
+            ),
             // It cannot sign, so it says whatever is permitted.
-            (None, _) => algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA384, false),
+            (None, _) => algorithm_identifier(
+                algorithm_oid::ECDSA_WITH_SHA384,
+                straumr_crypto::der::Parameters::Absent,
+            ),
         };
         self.certify_with(subject, serial, extensions, algorithm, |tbs| {
             self.signer()
@@ -876,7 +882,7 @@ fn a_profile_takes_more_certificates_than_it_can_name() {
         (algorithm_oid::ECDSA_WITH_SHA384, 0x0503),
         (algorithm_oid::ECDSA_WITH_SHA512, 0x0603),
     ] {
-        let algorithm = algorithm_identifier(algorithm, false);
+        let algorithm = algorithm_identifier(algorithm, straumr_crypto::der::Parameters::Absent);
         let sign = |tbs: &[u8]| signature(ca.key.as_ref(), scheme, tbs);
         let chain = vec![ca.certify_with(&leaf, 7, &extensions, algorithm, sign)];
         let shown = Shown::by(&leaf, chain);

@@ -264,7 +264,8 @@ impl RsaPrivateKey {
     ///
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
     pub fn to_pkcs8_der(&self) -> SecretBytes {
-        let algorithm = crate::der::algorithm_identifier(RSA_ENCRYPTION, true);
+        let algorithm =
+            crate::der::algorithm_identifier(RSA_ENCRYPTION, crate::der::Parameters::Null);
         crate::keys::pkcs8::encode(&algorithm, &self.to_pkcs1_der())
     }
 

@@ -67,9 +67,10 @@ fn public_key_of(secret: &SecretOn) -> EcPublicKey {
 
 /// The `AlgorithmIdentifier` of a key on `curve`, public or private.
 fn key_algorithm(curve: CurveId) -> Vec<u8> {
-    crate::der::algorithm_identifier_with(
+    crate::der::algorithm_identifier(
         algorithm_oid::EC_PUBLIC_KEY,
-        &curve.to_ec_parameters_der(),
+        crate::der::Parameters::element(&curve.to_ec_parameters_der())
+            .expect("one encoded parameter"),
     )
 }
 

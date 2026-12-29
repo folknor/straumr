@@ -397,7 +397,10 @@ fn the_iteration_floor_of_reading_is_exact() {
 #[test]
 fn enforce_pbkdf2_salt_limits() {
     let build = |salt: &[u8]| {
-        let prf = algorithm_identifier(algorithm_oid::HMAC_WITH_SHA256, true);
+        let prf = algorithm_identifier(
+            algorithm_oid::HMAC_WITH_SHA256,
+            crate::der::Parameters::Null,
+        );
         let kdf_params = encode_sequence(
             &[
                 encode_octet_string(salt),
@@ -476,7 +479,10 @@ fn reject_pbkdf2_iterations_above_ceiling() {
 fn gcm_icvlen_default_is_12_and_unsupported() {
     let build = |icvlen: Option<u32>| {
         let salt = [0u8; 16];
-        let prf = algorithm_identifier(algorithm_oid::HMAC_WITH_SHA256, true);
+        let prf = algorithm_identifier(
+            algorithm_oid::HMAC_WITH_SHA256,
+            crate::der::Parameters::Null,
+        );
         let kdf_params = encode_sequence(
             &[
                 encode_octet_string(&salt),
@@ -490,8 +496,11 @@ fn gcm_icvlen_default_is_12_and_unsupported() {
         if let Some(icv) = icvlen {
             gcm_params.extend_from_slice(&encode_integer(&icv.to_be_bytes()));
         }
-        let cipher_algid =
-            algorithm_identifier_with(algorithm_oid::AES256_GCM, &encode_sequence(&gcm_params));
+        let cipher_algid = algorithm_identifier(
+            algorithm_oid::AES256_GCM,
+            crate::der::Parameters::element(&encode_sequence(&gcm_params))
+                .expect("one encoded parameter"),
+        );
         envelope(&kdf_params, cipher_algid, &[0; 32])
     };
     assert_eq!(
@@ -521,14 +530,23 @@ fn reject_unsupported_prf() {
     // hmacWithSHA1 OID: 1.2.840.113549.2.7
     let hmac_sha1 = crate::oid!(1, 2, 840, 113549, 2, 7);
     let number = encode_integer(&[7]);
-    let foreign = algorithm_identifier_with(crate::oid!(1, 2, 3, 4), &number);
-    let odd = algorithm_identifier_with(algorithm_oid::HMAC_WITH_SHA256, &number);
+    let foreign = algorithm_identifier(
+        crate::oid!(1, 2, 3, 4),
+        crate::der::Parameters::element(&number).expect("one encoded parameter"),
+    );
+    let odd = algorithm_identifier(
+        algorithm_oid::HMAC_WITH_SHA256,
+        crate::der::Parameters::element(&number).expect("one encoded parameter"),
+    );
     let wrong_tag = crate::der::Error::UnexpectedTag {
         expected: crate::der::tag::NULL,
         found: crate::der::tag::INTEGER,
     };
     for (prf, refused) in [
-        (algorithm_identifier(hmac_sha1, true), Error::UnsupportedPrf),
+        (
+            algorithm_identifier(hmac_sha1, crate::der::Parameters::Null),
+            Error::UnsupportedPrf,
+        ),
         (foreign, Error::UnsupportedPrf),
         (odd, Error::Der(wrong_tag)),
     ] {
@@ -551,7 +569,7 @@ fn reject_unsupported_prf() {
 fn reject_pbes1_outer_oid() {
     // pbeWithMD5AndDES-CBC -> 1.2.840.113549.1.5.3 (PBES1)
     let pbes1 = crate::oid!(1, 2, 840, 113549, 1, 5, 3);
-    let outer_algid = algorithm_identifier(pbes1, true);
+    let outer_algid = algorithm_identifier(pbes1, crate::der::Parameters::Null);
     let ct = alloc::vec![0u8; 16];
     let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
     assert_eq!(
@@ -565,7 +583,10 @@ fn reject_pbes1_outer_oid() {
 fn reject_unsupported_cipher() {
     let aes128_cbc = crate::oid!(2, 16, 840, 1, 101, 3, 4, 1, 2);
     let salt = [0u8; 16];
-    let prf = algorithm_identifier(algorithm_oid::HMAC_WITH_SHA256, true);
+    let prf = algorithm_identifier(
+        algorithm_oid::HMAC_WITH_SHA256,
+        crate::der::Parameters::Null,
+    );
     let kdf_params = encode_sequence(
         &[
             encode_octet_string(&salt),
@@ -575,7 +596,10 @@ fn reject_unsupported_cipher() {
         .concat(),
     );
     let iv = [0u8; 16];
-    let cipher_algid = algorithm_identifier_with(aes128_cbc, &encode_octet_string(&iv));
+    let cipher_algid = algorithm_identifier(
+        aes128_cbc,
+        crate::der::Parameters::element(&encode_octet_string(&iv)).expect("one encoded parameter"),
+    );
     let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
     assert_eq!(
         decrypt(&blob, Password(b"x")).map(|_| ()),
@@ -718,7 +742,10 @@ fn integer_to_u32_band_boundaries() {
 #[test]
 fn overlong_key_length_is_bad_encoding() {
     let salt = [0u8; 16];
-    let prf = algorithm_identifier(algorithm_oid::HMAC_WITH_SHA256, true);
+    let prf = algorithm_identifier(
+        algorithm_oid::HMAC_WITH_SHA256,
+        crate::der::Parameters::Null,
+    );
     let kdf_params = encode_sequence(
         &[
             encode_octet_string(&salt),

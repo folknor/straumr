@@ -143,7 +143,10 @@ fn legacy_sha1_chain_only_under_opt_in() {
     )
     .unwrap();
     let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
-    let algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA1_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let exts = crate::x509::cert::legacy_extensions(true, &[]);
     let tbs = build_tbs_raw(
         1,
@@ -225,8 +228,14 @@ fn rejects_inner_outer_algid_mismatch() {
     let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
     // Inner = SHA-256, outer = SHA-1 - historically common in attempted
     // algorithm-substitution attacks.
-    let inner = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true);
-    let outer = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, true);
+    let inner = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
+    let outer = algorithm_identifier(
+        algorithm_oid::SHA1_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let exts = crate::x509::cert::legacy_extensions(true, &[]);
     let tbs = build_tbs_raw(
         1,

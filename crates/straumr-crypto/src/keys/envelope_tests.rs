@@ -5,8 +5,8 @@
 use super::*;
 use crate::algorithm_oid;
 use crate::der::{
-    Error, Oid, algorithm_identifier_with, encode_bit_string, encode_context, encode_null,
-    encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
+    Error, Oid, encode_bit_string, encode_context, encode_null, encode_octet_string, encode_oid,
+    encode_sequence, encode_tlv, tag,
 };
 use crate::ec::{self, CurveId, EcdsaPrivateKey, X25519Error, X25519PrivateKey};
 use crate::hash::Sha256;
@@ -127,7 +127,7 @@ impl Sample {
     }
 
     fn algorithm(&self) -> Vec<u8> {
-        algorithm_identifier_with(self.oid, &self.parameters)
+        raw_identifier(self.oid, &self.parameters)
     }
 
     /// This key with other things around it.
@@ -213,7 +213,7 @@ fn samples() -> [Sample; 4] {
                 assert_eq!(public(key),Some(family));
             };
             $(check(&$sample,PrivateKeyKind::$family);)+
-            let pss = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS,&[]);
+            let pss = raw_identifier(algorithm_oid::ID_RSASSA_PSS,&[]);
             let der = encode_sequence(&[pss, encode_bit_string(&rsa.public)].concat());
             let key = AnyPublicKey::from_spki_der(&der).unwrap();
             assert_eq!(key.to_spki_der(),der);
@@ -403,8 +403,8 @@ fn an_x25519_key_has_32_octets() {
 fn a_key_of_another_type_is_called_that() {
     let samples = samples();
     let everywhere = |file: &dyn Fn(&Sample, &[u8]) -> Vec<u8>, expected: &dyn Fn(Kind) -> _| {
-        let other = algorithm_identifier_with(crate::oid!(1, 2, 3), &encode_octet_string(&[1]));
-        let pss = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS, &[]);
+        let other = raw_identifier(crate::oid!(1, 2, 3), &encode_octet_string(&[1]));
+        let pss = raw_identifier(algorithm_oid::ID_RSASSA_PSS, &[]);
         for reader in samples.iter().map(|sample| sample.kind) {
             for sample in samples.iter().filter(|sample| sample.kind != reader) {
                 let read = reader.read(&file(sample, &sample.algorithm()));
@@ -441,8 +441,8 @@ fn a_key_of_another_type_is_called_that() {
 
     // Nobody but the reader for RSA knows what its parameters have to be.
     let [rsa, others @ ..] = &samples;
-    let odd = algorithm_identifier_with(rsa.oid, &[5, 1, 0]);
-    let two = algorithm_identifier_with(rsa.oid, &[5, 0, 5, 0]);
+    let odd = raw_identifier(rsa.oid, &[5, 1, 0]);
+    let two = raw_identifier(rsa.oid, &[5, 0, 5, 0]);
     for reader in others.iter().map(|sample| sample.kind) {
         let read = |algorithm| reader.read(&rsa.under(algorithm, V1, &[])).err();
         assert_eq!(read(&odd), Some(reader.unexpected()));
@@ -451,7 +451,7 @@ fn a_key_of_another_type_is_called_that() {
 
     // Whoever asks for any type hears that this one is not here, and not of a fault in it.
     for oid in [algorithm_oid::ID_RSASSA_PSS, algorithm_oid::ID_ED25519] {
-        let der = rsa.under(&algorithm_identifier_with(oid, &[]), V1, &[]);
+        let der = rsa.under(&raw_identifier(oid, &[]), V1, &[]);
         assert_eq!(read_any(&der), Err(PrivateKeyError::UnsupportedAlgorithm));
     }
 }
@@ -476,7 +476,7 @@ fn each_type_has_its_parameters() {
         (mldsa, &null, Error::TrailingData),
         (mldsa, &octets, Error::TrailingData),
     ] {
-        let algorithm = algorithm_identifier_with(sample.oid, parameters);
+        let algorithm = raw_identifier(sample.oid, parameters);
         let refused = Expected::Refused(sample.kind.encoding(cause));
         sample.check(&sample.under(&algorithm, V1, &[]), refused);
         let public = public_field(0, &sample.public);
@@ -666,4 +666,8 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
     lent!(MlKem768DecapsKey, MlKem1024DecapsKey);
     let _: fn(&[u8], pbes2::Password<'_>) -> Sealed<SecretBytes> = pbes2::decrypt;
     let _: fn(&str, pbes2::Password<'_>) -> Sealed<SecretBytes> = pbes2::decrypt_pem;
+}
+
+fn raw_identifier(oid: Oid<'_>, parameters: &[u8]) -> Vec<u8> {
+    encode_sequence(&[encode_oid(oid), parameters.to_vec()].concat())
 }

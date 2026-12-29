@@ -123,7 +123,7 @@ fn registry_checks_the_set_even_without_policy() {
             assert!(
                 SignatureAlgorithmIdentifier::from_der(&straumr_crypto::der::algorithm_identifier(
                     other.oid(),
-                    true
+                    straumr_crypto::der::Parameters::Null
                 ))
                 .is_err()
             );

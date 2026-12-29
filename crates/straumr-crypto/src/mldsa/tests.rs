@@ -199,9 +199,7 @@ fn strict_der() {
 #[test]
 fn a_public_key_says_what_is_wrong_with_it() {
     use crate::algorithm_oid::{ID_X25519, RSA_ENCRYPTION};
-    use crate::der::{
-        Error as DerError, algorithm_identifier, algorithm_identifier_with, encode_bit_string,
-    };
+    use crate::der::{Error as DerError, algorithm_identifier, encode_bit_string};
     use crate::keys::{AnyPublicKey, PublicKeyError};
     use core::error::Error as _;
     let key = PrivateKey::from_seed(SETS[0], &[42; 32]);
@@ -209,31 +207,35 @@ fn a_public_key_says_what_is_wrong_with_it() {
     let oid = SETS[0].oid();
     for (algorithm, key, expected, any) in [
         (
-            algorithm_identifier(RSA_ENCRYPTION, true),
+            algorithm_identifier(RSA_ENCRYPTION, crate::der::Parameters::Null),
             key,
             Error::UnexpectedAlgorithm,
             None,
         ),
         (
-            algorithm_identifier(ID_X25519, false),
+            algorithm_identifier(ID_X25519, crate::der::Parameters::Absent),
             key,
             Error::UnexpectedAlgorithm,
             None,
         ),
         (
-            algorithm_identifier(oid, true),
+            algorithm_identifier(oid, crate::der::Parameters::Null),
             key,
             Error::Der(DerError::TrailingData),
             Some(PublicKeyError::Der(DerError::TrailingData)),
         ),
         (
-            algorithm_identifier_with(oid, &encode_octet_string(&[])),
+            algorithm_identifier(
+                oid,
+                crate::der::Parameters::element(&encode_octet_string(&[]))
+                    .expect("one encoded parameter"),
+            ),
             key,
             Error::Der(DerError::TrailingData),
             Some(PublicKeyError::Der(DerError::TrailingData)),
         ),
         (
-            algorithm_identifier(oid, false),
+            algorithm_identifier(oid, crate::der::Parameters::Absent),
             &key[1..],
             Error::InvalidKey {
                 set: SETS[0],
@@ -247,7 +249,7 @@ fn a_public_key_says_what_is_wrong_with_it() {
             })),
         ),
         (
-            algorithm_identifier(SETS[1].oid(), false),
+            algorithm_identifier(SETS[1].oid(), crate::der::Parameters::Absent),
             key,
             Error::InvalidKey {
                 set: SETS[1],
@@ -275,8 +277,13 @@ fn a_public_key_says_what_is_wrong_with_it() {
         }
     }
 
-    let mut truncated =
-        encode_sequence(&[algorithm_identifier(oid, false), encode_bit_string(key)].concat());
+    let mut truncated = encode_sequence(
+        &[
+            algorithm_identifier(oid, crate::der::Parameters::Absent),
+            encode_bit_string(key),
+        ]
+        .concat(),
+    );
     truncated.pop();
     let error = AnyPublicKey::from_spki_der(&truncated).unwrap_err();
     assert_eq!(error, PublicKeyError::Der(DerError::Truncated));

@@ -896,7 +896,10 @@ x2dqVh/sT12MnE=\n\
         ));
         // A well-formed Ed25519 key is one of them.
         let ed25519 = crate::keys::pkcs8::encode(
-            &crate::der::algorithm_identifier(algorithm_oid::ID_ED25519, false),
+            &crate::der::algorithm_identifier(
+                algorithm_oid::ID_ED25519,
+                crate::der::Parameters::Absent,
+            ),
             &crate::der::encode_octet_string(&[7; 32]),
         );
         assert!(matches!(

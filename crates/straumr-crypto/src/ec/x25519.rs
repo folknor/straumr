@@ -331,7 +331,10 @@ impl X25519PrivateKey {
     pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
         let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar);
-        let algorithm = crate::der::algorithm_identifier(algorithm_oid::ID_X25519, false);
+        let algorithm = crate::der::algorithm_identifier(
+            algorithm_oid::ID_X25519,
+            crate::der::Parameters::Absent,
+        );
         crate::keys::pkcs8::encode(&algorithm, &key)
     }
 

@@ -339,7 +339,10 @@ fn responses_for_serial_magnitude() {
     // A row with this INTEGER body for the serial.
     let row = |body: &[u8], status: &OcspCertStatus| {
         let id = [
-            algorithm_identifier(algorithm_oid::ID_SHA1, true),
+            algorithm_identifier(
+                algorithm_oid::ID_SHA1,
+                straumr_crypto::der::Parameters::Null,
+            ),
             encode_octet_string(&sha1(issuer_name)),
             encode_octet_string(&sha1(bits)),
             encode_tlv(tag::INTEGER, body),
@@ -536,7 +539,8 @@ fn every_matching_row_counts() {
         data.read_sequence()
             .unwrap()
             .read_element()
-            .unwrap().encoded()
+            .unwrap()
+            .encoded()
             .to_vec()
     };
     let respond = |rows: &[Vec<u8>]| {
@@ -730,7 +734,7 @@ fn handmade_der(hash: Oid<'_>, single_exts: &[Extension], response_exts: &[Exten
         encode_sequence(&body)
     }
 
-    let mut cert_id_body = algorithm_identifier(hash, true);
+    let mut cert_id_body = algorithm_identifier(hash, straumr_crypto::der::Parameters::Null);
     cert_id_body.extend_from_slice(&encode_octet_string(&[0x11u8; 20]));
     cert_id_body.extend_from_slice(&encode_octet_string(&[0x22u8; 20]));
     cert_id_body.extend_from_slice(&encode_integer(&[0x2a]));
@@ -964,7 +968,10 @@ fn the_name_of_a_responder_is_a_name() {
 fn a_broken_row_says_what_is_wrong_with_it() {
     let hash = encode_octet_string(&[1; 20]);
     let id = [
-        algorithm_identifier(algorithm_oid::ID_SHA1, true),
+        algorithm_identifier(
+            algorithm_oid::ID_SHA1,
+            straumr_crypto::der::Parameters::Null,
+        ),
         hash.clone(),
         hash,
         encode_integer(&[7]),
@@ -1011,7 +1018,6 @@ fn a_broken_row_says_what_is_wrong_with_it() {
 /// parameters that has. Those of a hash that is known are none or `NULL`.
 #[test]
 fn an_unknown_hash_in_a_row_spoils_no_other() {
-    use straumr_crypto::der::algorithm_identifier_with;
     let (issuer, leaf, key) = issuer_and_leaf();
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
     let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
@@ -1034,7 +1040,13 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
         (straumr_crypto::oid!(1, 2, 3, 4), true),
         (algorithm_oid::ID_SHA256, false),
     ] {
-        let id = [&algorithm_identifier_with(hash, &number)[..], named];
+        let id = [
+            &algorithm_identifier(
+                hash,
+                straumr_crypto::der::Parameters::element(&number).unwrap(),
+            )[..],
+            named,
+        ];
         let time = at.to_generalized_time(TimeField::Time).unwrap();
         let revoked = encode_tlv(tag::context(1), &time);
         let other = [encode_sequence(&id.concat()), revoked, time];
@@ -1270,7 +1282,7 @@ fn who_cannot_check_a_signature_says_why() {
     let public = issuer.subject_public_key().unwrap();
     let unknown = OcspResponse::from_der(PreparedOcsp::encode(
         good().build_tbs_response_data().unwrap(),
-        &algorithm_identifier(OID_ARCHIVE_CUTOFF, false),
+        &algorithm_identifier(OID_ARCHIVE_CUTOFF, straumr_crypto::der::Parameters::Absent),
         Vec::new(),
         &[1],
     ))

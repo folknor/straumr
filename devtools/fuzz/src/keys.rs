@@ -7,8 +7,8 @@ use straumr_crypto::{
     algorithm_oid as id,
     cipher::{Aead, AeadKey, Nonce96},
     der::{
-        AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with, encode_integer,
-        encode_octet_string, encode_sequence, pem_encode,
+        AlgorithmIdentifier, algorithm_identifier, encode_integer, encode_octet_string,
+        encode_sequence, pem_encode,
     },
     ec::{CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature, X25519PrivateKey},
     hash::{HashId, Sha256, Sha512, sha256},
@@ -83,7 +83,10 @@ fn public_seeds() -> Vec<Seed> {
         Seed::new("signature", signature.to_der(), &["signature"]),
         Seed::new(
             "algorithm",
-            algorithm_identifier(id::ECDSA_WITH_SHA256, false),
+            algorithm_identifier(
+                id::ECDSA_WITH_SHA256,
+                straumr_crypto::der::Parameters::Absent,
+            ),
             &["algorithm"],
         ),
         Seed::new(
@@ -533,12 +536,26 @@ fn seal(plain: &[u8], iterations: u32, rng: &mut Rng) -> Vec<u8> {
     if rng.below(2) == 0 {
         kdf.extend(encode_integer(&[32]));
     }
-    kdf.extend(algorithm_identifier(hash, true));
-    let kdf = algorithm_identifier_with(id::PBKDF2, &encode_sequence(&kdf));
+    kdf.extend(algorithm_identifier(
+        hash,
+        straumr_crypto::der::Parameters::Null,
+    ));
+    let kdf = algorithm_identifier(
+        id::PBKDF2,
+        straumr_crypto::der::Parameters::element(&encode_sequence(&kdf))
+            .expect("one encoded parameter"),
+    );
     let cipher = [encode_octet_string(&nonce), encode_integer(&[16])].concat();
-    let cipher = algorithm_identifier_with(id::AES256_GCM, &encode_sequence(&cipher));
+    let cipher = algorithm_identifier(
+        id::AES256_GCM,
+        straumr_crypto::der::Parameters::element(&encode_sequence(&cipher))
+            .expect("one encoded parameter"),
+    );
     let scheme = encode_sequence(&[kdf, cipher].concat());
-    let scheme = algorithm_identifier_with(id::PBES2, &scheme);
+    let scheme = algorithm_identifier(
+        id::PBES2,
+        straumr_crypto::der::Parameters::element(&scheme).expect("one encoded parameter"),
+    );
     encode_sequence(&[scheme, encode_octet_string(&sealed)].concat())
 }
 

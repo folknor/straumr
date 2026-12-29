@@ -285,7 +285,10 @@ fn a_log_has_a_key_that_can_be_used() {
     assert_eq!(refused(&pss.to_spki_der()), CtLogError::Unfit);
 
     let weak = encode_sequence(&[encode_integer(&[0xff; 128]), encode_integer(&[3])].concat());
-    let rsa = algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, true);
+    let rsa = algorithm_identifier(
+        algorithm_oid::RSA_ENCRYPTION,
+        straumr_crypto::der::Parameters::Null,
+    );
     let weak = encode_sequence(&[rsa, encode_bit_string(&weak)].concat());
     let read = AnyPublicKey::from_spki_der_with_rsa_policy(&weak, &RsaPolicy::LEGACY);
     assert!(matches!(read, Ok(AnyPublicKey::Rsa(_))));

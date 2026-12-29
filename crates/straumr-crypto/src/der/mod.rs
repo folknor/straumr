@@ -11,7 +11,7 @@ mod writer;
 pub(crate) use writer::SecretWriter;
 pub use writer::encode_unsigned;
 
-pub use algorithm::{AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with};
+pub use algorithm::{AlgorithmIdentifier, Parameters, algorithm_identifier};
 pub use oid::{InvalidOidArcs, Oid, OidBuf};
 pub(crate) use pem::private_candidate;
 pub use pem::{

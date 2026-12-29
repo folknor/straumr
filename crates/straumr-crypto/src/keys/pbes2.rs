@@ -41,8 +41,8 @@ use alloc::vec::Vec;
 
 use crate::cipher::{Aead, AeadKey, AeadTag, Aes256, Cbc, Nonce96};
 use crate::der::{
-    AlgorithmIdentifier, PemLabel, Reader, algorithm_identifier, algorithm_identifier_with,
-    encode_integer, encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
+    AlgorithmIdentifier, PemLabel, Reader, algorithm_identifier, encode_integer,
+    encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::{Salt, pbkdf2};
@@ -292,7 +292,10 @@ pub fn encrypt(
         encode_sequence(&[encode_pbkdf2_algid(&salt, &params.kdf), cipher_algid].concat());
 
     // 5. Outer AlgorithmIdentifier.
-    let outer_algid = algorithm_identifier_with(algorithm_oid::PBES2, &pbes2_params);
+    let outer_algid = algorithm_identifier(
+        algorithm_oid::PBES2,
+        crate::der::Parameters::element(&pbes2_params).expect("one encoded parameter"),
+    );
 
     // 6. Final EncryptedPrivateKeyInfo.
     Ok(encode_sequence(
@@ -466,9 +469,15 @@ fn derive_key(
 
 #[cfg(test)]
 fn envelope(kdf_params: &[u8], cipher_algid: Vec<u8>, ciphertext: &[u8]) -> Vec<u8> {
-    let kdf = algorithm_identifier_with(algorithm_oid::PBKDF2, kdf_params);
+    let kdf = algorithm_identifier(
+        algorithm_oid::PBKDF2,
+        crate::der::Parameters::element(kdf_params).expect("one encoded parameter"),
+    );
     let params = encode_sequence(&[kdf, cipher_algid].concat());
-    let algorithm = algorithm_identifier_with(algorithm_oid::PBES2, &params);
+    let algorithm = algorithm_identifier(
+        algorithm_oid::PBES2,
+        crate::der::Parameters::element(&params).expect("one encoded parameter"),
+    );
     encode_sequence(&[algorithm, encode_octet_string(ciphertext)].concat())
 }
 
@@ -491,7 +500,10 @@ pub(crate) fn weak_iteration_envelope() -> (Vec<u8>, Error) {
 
 #[cfg(test)]
 fn iteration_envelope(iterations: u32) -> Vec<u8> {
-    let prf = algorithm_identifier(algorithm_oid::HMAC_WITH_SHA256, true);
+    let prf = algorithm_identifier(
+        algorithm_oid::HMAC_WITH_SHA256,
+        crate::der::Parameters::Null,
+    );
     let params = encode_sequence(
         &[
             encode_octet_string(&[0; 16]),
