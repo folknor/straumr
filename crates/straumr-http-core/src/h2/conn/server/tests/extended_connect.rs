@@ -70,7 +70,7 @@ fn connect_data_requires_a_successful_response() {
 fn a_tunnel_can_end_in_just_the_sending_direction() {
     let (mut conn, mut reader) = open(Config::new());
     let plain: [(&[u8], &[u8]); 2] = [(b":method", b"CONNECT"), (b":authority", b"a.example:443")];
-    let _ = run(&mut conn, &Client::bare().headers(1, &plain, false).take());
+    run_ok(&mut conn, &Client::bare().headers(1, &plain, false).take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], true),
         Ok(ResponsePlan::Ended)
@@ -103,9 +103,9 @@ fn test_extended_connect_opens_a_tunnel() {
 
     let (mut conn, mut reader) = open(config);
     let mut c = Client::bare();
-    c.headers(1, &WS, false);
+    let _ = c.headers(1, &WS, false);
     let mut evs = vec![];
-    conn.feed(&c.take());
+    feed_all(&mut conn, &c.take());
     while let Some(e) = conn.poll().unwrap() {
         if let Event::Request {
             stream,

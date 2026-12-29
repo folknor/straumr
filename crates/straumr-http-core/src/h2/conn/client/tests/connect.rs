@@ -139,12 +139,12 @@ fn tunnels_end_with_data_and_never_trailers() {
             fragment: &[],
             padding: None,
         },
-        16384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
-    s.feed(&wire);
+    feed_all(&mut c, &wire);
+    feed_all(&mut s, &wire);
     assert!(matches!(
         drain_client(&mut c).last(),
         Some(C::Reset {
@@ -171,7 +171,7 @@ fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
     pump(&mut c, &mut s);
     let events = headers(
         &mut c,
-        &mut Encoder::new(4096),
+        &mut initial_encoder(),
         id.value(),
         &[(b"x", b"1")],
         true,

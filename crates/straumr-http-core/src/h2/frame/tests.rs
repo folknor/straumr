@@ -1,8 +1,5 @@
 use super::*;
-
-fn sid(n: u32) -> StreamId {
-    StreamId::new(n).unwrap()
-}
+use crate::h2::tests::sid;
 
 /// One frame of every type and shape, encodable as is.
 fn samples() -> Vec<Frame<'static>> {

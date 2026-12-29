@@ -11,7 +11,7 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
     fields.push((b"x-big".to_vec(), big));
     let f: Vec<(&[u8], &[u8])> = fields.iter().map(|(n, v)| (&n[..], &v[..])).collect();
     let mut c = Client::bare();
-    c.headers(1, &f, true).get(3, "/next");
+    let _ = c.headers(1, &f, true).get(3, "/next");
     let evs = run(&mut conn, &c.take());
     assert_eq!(
         evs,
@@ -30,7 +30,7 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
     );
     assert!(conn.output().is_empty());
     assert_eq!(conn.open_streams(), 2);
-    refuse(&mut conn, 1, true);
+    refuse(&mut conn, 1, true, OverLimit::header_list(200).status());
     assert_eq!(conn.open_streams(), 1);
     assert_eq!(
         reader.read(&mut conn),
@@ -39,6 +39,50 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
             end: true,
             fields: vec![(":status".into(), "431".into())]
         }]
+    );
+}
+
+#[test]
+fn refusal_sends_the_status_of_the_limit_that_was_crossed() {
+    let limits = Limits::new().try_with_max_start_line(64).unwrap();
+    let config = Config::new()
+        .request_limits(limits)
+        .try_max_header_list_size(250)
+        .unwrap();
+    let (mut conn, mut reader) = open(config);
+    let mut c = Client::bare();
+    let path = format!("/{}", "p".repeat(100));
+    let wire = c.get(1, &path).post(3, &[(b"x-big", &[b'a'; 300])]).take();
+    assert_eq!(
+        run_refusing(&mut conn, &wire),
+        [
+            Ev::Oversized {
+                stream: 1,
+                reason: fields::refusal(limits.over_start_line()),
+                end: true,
+            },
+            Ev::Oversized {
+                stream: 3,
+                reason: Rejection::OverLimit(OverLimit::header_list(250)),
+                end: false,
+            },
+        ]
+    );
+    let head = |stream, status: &str| Out::Headers {
+        stream,
+        end: true,
+        fields: vec![(":status".into(), status.into())],
+    };
+    assert_eq!(
+        reader.read(&mut conn),
+        [
+            head(1, "414"),
+            head(3, "431"),
+            Out::Rst {
+                stream: 3,
+                code: ErrorCode::NO_ERROR
+            },
+        ]
     );
 }
 
@@ -51,7 +95,12 @@ fn an_answered_431_keeps_the_tables_in_step() {
         let mut c = Client::bare();
         let mut wire = vec![];
         let size = SettingId::HEADER_TABLE_SIZE;
-        frame::settings_frame(&[(size, 0), (size, 100)], 16_384, &mut wire).unwrap();
+        frame::settings_frame(
+            &[(size, 0), (size, 100)],
+            frame::DEFAULT_MAX_FRAME_SIZE,
+            &mut wire,
+        )
+        .unwrap();
         assert!(run(&mut conn, &wire).is_empty());
         let _ = reader.read(&mut conn);
         // From here the first block must begin with an update.
@@ -74,7 +123,7 @@ fn an_answered_431_keeps_the_tables_in_step() {
             let Decoded::Frame {
                 frame: Frame::Headers { fragment, .. },
                 ..
-            } = frame::decode(conn.output(), 16_384).unwrap()
+            } = frame::decode(conn.output(), frame::DEFAULT_MAX_FRAME_SIZE).unwrap()
             else {
                 panic!("no response head")
             };
@@ -95,7 +144,7 @@ fn an_answered_431_keeps_the_tables_in_step() {
             assert_eq!(conn.encoder.table_size(), 42);
         }
         assert_eq!(c.block(&[(b"x-late", b"1")]).len(), 1, "an index");
-        c.post(5, &[(b"x-late", b"1")]);
+        let _ = c.post(5, &[(b"x-late", b"1")]);
         let wire = c.take();
         assert_eq!(conn.feed(&wire), wire.len());
         let Ok(Some(Event::Request { request, .. })) = conn.poll() else {
@@ -454,10 +503,10 @@ fn an_oversized_request_holds_its_slot() {
                 reason: Rejection::TooManyStreams,
             }]
         };
-        c.headers(1, &[(b":method", b"GET"), (b"x-big", &big)], end);
+        let _ = c.headers(1, &[(b":method", b"GET"), (b"x-big", &big)], end);
         assert_eq!(run(&mut conn, &c.take()).len(), 1);
         assert_eq!(run(&mut conn, &c.get(3, "/").take()), refused(3));
-        refuse(&mut conn, 1, end);
+        refuse(&mut conn, 1, end, OverLimit::header_list(250).status());
         assert_eq!(conn.open_streams(), 0);
         assert_eq!(run(&mut conn, &c.get(5, "/").take()), refused(5));
         let _ = reader.read(&mut conn);

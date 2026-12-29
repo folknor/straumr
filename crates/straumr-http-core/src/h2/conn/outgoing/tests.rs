@@ -2,13 +2,10 @@ use super::super::{
     Client, ClientConn, Config, Connection, ResponsePlan, Role, Server, ServerConn,
 };
 use super::*;
-use crate::h2::frame::{self, Decoded, Frame, SettingId, StreamId};
+use crate::h2::frame::{self, Decoded, Frame, SettingId};
 use crate::h2::hpack::{Decoder, HeaderList};
+use crate::h2::tests::{initial_decoder, initial_encoder, sid};
 use crate::status;
-
-fn sid(n: u32) -> StreamId {
-    StreamId::new(n).unwrap()
-}
 
 fn plain(name: &'static [u8], value: &'static [u8]) -> HeaderField<'static> {
     HeaderField::new(name, value)
@@ -34,7 +31,7 @@ fn feed<R: Role>(conn: &mut Connection<R>, wire: &[u8]) {
 
 fn settings<R: Role>(conn: &mut Connection<R>, params: &[(SettingId, u32)]) {
     let mut wire = vec![];
-    frame::settings_frame(params, 16_384, &mut wire).unwrap();
+    frame::settings_frame(params, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
     feed(conn, &wire);
 }
 
@@ -58,8 +55,8 @@ fn client() -> ClientConn {
 fn server() -> ServerConn {
     let mut conn = Connection::<Server>::new(Config::new());
     let mut wire = crate::H2_PREFACE.to_vec();
-    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-    let mut encoder = Encoder::new(4096);
+    frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+    let mut encoder = initial_encoder();
     for stream in [1, 3, 5, 7] {
         let mut block = vec![];
         let request = get(&[]);
@@ -76,7 +73,7 @@ fn server() -> ServerConn {
                 fragment: &block,
                 padding: None,
             },
-            16_384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut wire,
         )
         .unwrap();
@@ -100,7 +97,7 @@ fn sent<R: Role>(conn: &mut Connection<R>) -> (Vec<u8>, bool) {
                 ..
             },
         len,
-    } = frame::decode(&out, 16_384).unwrap()
+    } = frame::decode(&out, frame::DEFAULT_MAX_FRAME_SIZE).unwrap()
     else {
         panic!("not a HEADERS frame: {out:?}")
     };
@@ -124,7 +121,7 @@ fn refusal_leaves_no_trace<R: Role>(
 ) {
     for resized in [false, true] {
         let mut conns = [open(), open()];
-        let mut peer = Decoder::new(4096);
+        let mut peer = initial_decoder();
         let mut both = |conns: &mut [Connection<R>; 2], round| {
             conns.iter_mut().for_each(|conn| valid(conn, round));
             assert_eq!(conns[0].output(), conns[1].output(), "round {round}");
@@ -368,14 +365,14 @@ fn a_sensitive_field_stays_so_in_every_section() {
     let public = b"x-public".len() + 1 + 32;
 
     let mut conn = client();
-    let mut decoder = Decoder::new(4096);
+    let mut decoder = initial_decoder();
     let _ = conn.send_request(&get(&marked), true).unwrap();
     check(&mut decoder, &sent(&mut conn).0);
     let authority = b":authority".len() + b"a.example".len() + 32;
     assert_eq!(conn.encoder.table_size(), authority + public);
 
     let mut conn = server();
-    let mut decoder = Decoder::new(4096);
+    let mut decoder = initial_decoder();
     assert_eq!(
         conn.send_headers(sid(1), status::OK, &marked, false),
         Ok(ResponsePlan::Body)
@@ -402,7 +399,7 @@ const ALL: RequestMarks = RequestMarks {
 fn a_marked_pseudo_field_ignores_the_tables() {
     for size in [0, 4096] {
         let mut conn = client();
-        let mut decoder = Decoder::new(4096);
+        let mut decoder = initial_decoder();
         settings(&mut conn, &[(SettingId::HEADER_TABLE_SIZE, size)]);
         let mut send = |marks| {
             let request = RequestParts { marks, ..get(&[]) };
@@ -424,7 +421,7 @@ fn a_marked_pseudo_field_ignores_the_tables() {
     }
 
     let mut conn = server();
-    let mut decoder = Decoder::new(4096);
+    let mut decoder = initial_decoder();
     let entry = b":status".len() + b"103".len() + 32;
     for (stream, status, sensitive, table) in [
         (1, status::OK, true, 0),

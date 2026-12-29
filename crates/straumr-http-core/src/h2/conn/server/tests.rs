@@ -1,18 +1,12 @@
-// The test client returns itself for chaining; most calls drop it.
-#![allow(unused_results)]
-
 use super::*;
 use crate::h2::frame::{Priority, Settings};
+use crate::h2::tests::{deliver, feed_all, initial_decoder, initial_encoder, sid};
 
 mod attacks;
 mod budgets;
 mod extended_connect;
 mod oversized_requests;
 mod priorities;
-
-fn sid(n: u32) -> StreamId {
-    StreamId::new(n).unwrap()
-}
 
 /// A client that writes real frames with the crate's own encoders.
 struct Client {
@@ -22,23 +16,21 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
-        let mut wire = crate::H2_PREFACE.to_vec();
-        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-        Self {
-            enc: Encoder::new(4096),
-            wire,
-        }
+        let mut client = Self::bare();
+        client.wire.extend_from_slice(crate::H2_PREFACE);
+        frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut client.wire).unwrap();
+        client
     }
 
     fn bare() -> Self {
         Self {
-            enc: Encoder::new(4096),
+            enc: initial_encoder(),
             wire: Vec::new(),
         }
     }
 
     fn frame(&mut self, f: &Frame<'_>) -> &mut Self {
-        frame::encode(f, 1 << 24, &mut self.wire).unwrap();
+        frame::encode(f, frame::MAX_FRAME_SIZE_LIMIT, &mut self.wire).unwrap();
         self
     }
 
@@ -146,44 +138,49 @@ enum Ev {
 /// Feeds `wire` (in pieces of `chunk` bytes) and collects every event.
 fn run_chunked(conn: &mut ServerConn, wire: &[u8], chunk: usize) -> Vec<Ev> {
     let mut evs = vec![];
-    let mut rest = wire;
-    loop {
-        let piece = rest.get(..chunk.min(rest.len())).unwrap();
-        let n = conn.feed(piece);
-        rest = &rest[n..];
-        loop {
-            match conn.poll() {
-                Ok(Some(e)) => evs.push(own(e)),
-                Ok(None) => break,
-                Err(e) => {
-                    evs.push(Ev::Error(*e.kind()));
-                    return evs;
-                }
-            }
+    let result = deliver(conn, wire, chunk, |conn| {
+        while let Some(event) = conn.poll()? {
+            evs.push(own(event));
         }
-        if rest.is_empty() || conn.is_done() {
-            return evs;
-        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        evs.push(Ev::Error(*error.kind()));
     }
+    evs
 }
 
 fn run(conn: &mut ServerConn, wire: &[u8]) -> Vec<Ev> {
     run_chunked(conn, wire, usize::MAX)
 }
 
+/// Setup may discard the events, but a connection error ends the test.
+fn run_ok(conn: &mut ServerConn, wire: &[u8]) {
+    if let Some(Ev::Error(error)) = run(conn, wire).last() {
+        panic!("unexpected connection error: {error:?}, {conn:?}");
+    }
+}
+
 /// Runs `wire`, and answers what is oversized with a head alone.
 fn run_refusing(conn: &mut ServerConn, wire: &[u8]) -> Vec<Ev> {
     let evs = run(conn, wire);
     for ev in &evs {
-        if let Ev::Oversized { stream, end, .. } = *ev {
-            refuse(conn, stream, end);
+        if let Ev::Oversized {
+            stream,
+            reason,
+            end,
+        } = *ev
+        {
+            let Rejection::OverLimit(over) = reason else {
+                panic!("unexpected oversized reason: {reason:?}")
+            };
+            refuse(conn, stream, end, over.status());
         }
     }
     evs
 }
 
-fn refuse(conn: &mut ServerConn, stream: u32, end: bool) {
-    let status = crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE;
+fn refuse(conn: &mut ServerConn, stream: u32, end: bool, status: crate::FinalStatus) {
     assert_eq!(
         conn.send_headers(sid(stream), status.as_status(), &[], true),
         Ok(ResponsePlan::Ended)
@@ -292,7 +289,7 @@ struct Reader {
 impl Reader {
     fn new() -> Self {
         Self {
-            dec: Decoder::new(4096),
+            dec: initial_decoder(),
         }
     }
 
@@ -305,7 +302,9 @@ impl Reader {
         let mut block = vec![];
         let mut block_info = None;
         while !rest.is_empty() {
-            let Decoded::Frame { frame, len } = frame::decode(rest, 1 << 24).unwrap() else {
+            let Decoded::Frame { frame, len } =
+                frame::decode(rest, frame::MAX_FRAME_SIZE_LIMIT).unwrap()
+            else {
                 panic!("partial output")
             };
             rest = &rest[len..];
@@ -414,7 +413,7 @@ fn rapid_reset(config: Config, streams: u32) -> Vec<Ev> {
     let mut c = Client::bare();
     for i in 0..streams {
         let id = 2 * i + 1;
-        c.get(id, "/").frame(&Frame::RstStream {
+        let _ = c.get(id, "/").frame(&Frame::RstStream {
             stream: sid(id),
             code: ErrorCode::CANCEL,
         });
@@ -452,10 +451,15 @@ fn test_server_preface_is_written_at_once() {
     );
     assert!(!conn.settings_acked());
     let mut ack = vec![];
-    frame::encode(&Frame::Settings(Settings::ack()), 16_384, &mut ack).unwrap();
+    frame::encode(
+        &Frame::Settings(Settings::ack()),
+        frame::DEFAULT_MAX_FRAME_SIZE,
+        &mut ack,
+    )
+    .unwrap();
     let mut wire = Client::new().take();
     wire.extend_from_slice(&ack);
-    let _ = run(&mut conn, &wire);
+    run_ok(&mut conn, &wire);
     assert!(conn.settings_acked());
 }
 
@@ -529,7 +533,8 @@ fn test_a_request_and_its_response() {
 #[test]
 fn test_fed_one_byte_at_a_time_gives_the_same_events() {
     let mut c = Client::new();
-    c.post(1, &[(b"content-length", b"6")])
+    let _ = c
+        .post(1, &[(b"content-length", b"6")])
         .data(1, b"abc", false)
         .data(1, b"def", true)
         .get(3, "/b");
@@ -560,7 +565,7 @@ fn test_preface_and_first_frame_rules() {
     let mut conn = ServerConn::new(Config::new());
     let mut c = Client::bare();
     c.wire.extend_from_slice(crate::H2_PREFACE);
-    c.frame(&Frame::Ping {
+    let _ = c.frame(&Frame::Ping {
         ack: false,
         payload: [0; 8],
     });
@@ -582,7 +587,7 @@ fn test_preface_and_first_frame_rules() {
 fn test_ping_is_answered() {
     let (mut conn, mut reader) = open(Config::new());
     let mut c = Client::bare();
-    c.frame(&Frame::Ping {
+    let _ = c.frame(&Frame::Ping {
         ack: false,
         payload: [9; 8],
     });
@@ -600,10 +605,10 @@ fn test_body_flow_control_and_release() {
             .unwrap(),
     );
     let mut c = Client::bare();
-    c.post(1, &[]);
+    let _ = c.post(1, &[]);
     let chunk = vec![7u8; 16_384];
     for _ in 0..3 {
-        c.data(1, &chunk, false);
+        let _ = c.data(1, &chunk, false);
     }
     let evs = run(&mut conn, &c.take());
     assert_eq!(evs.len(), 4);
@@ -626,7 +631,7 @@ fn test_body_flow_control_and_release() {
     // Past the window: a flow-control error.
     let mut c = Client::bare();
     for _ in 0..5 {
-        c.data(1, &chunk, false);
+        let _ = c.data(1, &chunk, false);
     }
     let evs = run(&mut conn, &c.take());
     assert_eq!(evs.last(), Some(&Ev::Error(ConnErrorKind::FlowControl)));
@@ -636,7 +641,8 @@ fn test_body_flow_control_and_release() {
 fn test_content_length_must_match_the_body() {
     let (mut conn, mut reader) = open(Config::new().auto_release(true));
     let mut c = Client::bare();
-    c.post(1, &[(b"content-length", b"3")])
+    let _ = c
+        .post(1, &[(b"content-length", b"3")])
         .data(1, b"abcd", true);
     let evs = run(&mut conn, &c.take());
     assert_eq!(
@@ -660,7 +666,7 @@ fn test_content_length_must_match_the_body() {
     }));
     // Short of it at the end, too.
     let mut c = Client::bare();
-    c.post(3, &[(b"content-length", b"3")]).data(3, b"ab", true);
+    let _ = c.post(3, &[(b"content-length", b"3")]).data(3, b"ab", true);
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
@@ -673,7 +679,8 @@ fn test_content_length_must_match_the_body() {
 fn test_trailers() {
     let (mut conn, _) = open(Config::new().auto_release(true));
     let mut c = Client::bare();
-    c.post(1, &[])
+    let _ = c
+        .post(1, &[])
         .data(1, b"x", false)
         .headers(1, &[(b"x-sum", b"1")], true);
     let evs = run(&mut conn, &c.take());
@@ -686,7 +693,7 @@ fn test_trailers() {
     );
     // Trailers without END_STREAM are malformed.
     let mut c = Client::bare();
-    c.post(3, &[]).headers(3, &[(b"x-sum", b"1")], false);
+    let _ = c.post(3, &[]).headers(3, &[(b"x-sum", b"1")], false);
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
@@ -714,7 +721,8 @@ fn trailers_that_may_not_be_sent_are_dropped() {
     ];
     for (stream, extra, left) in [(1, None, 0), (3, Some((&b"x-sum"[..], &b"1"[..])), 1)] {
         let fields: Vec<_> = dropped.iter().copied().chain(extra).collect();
-        c.post(stream, &[(b"content-length", b"5")])
+        let _ = c
+            .post(stream, &[(b"content-length", b"5")])
             .data(stream, b"hello", false)
             .headers(stream, &fields, true);
         let evs = run(&mut conn, &c.take());
@@ -729,7 +737,7 @@ fn trailers_that_may_not_be_sent_are_dropped() {
     }
     // The dropped fields are in the table of the decoder all the same.
     assert_eq!(c.block(&[(b"vary", b"accept")]).len(), 1, "an index");
-    c.post(5, &[(b"vary", b"accept")]);
+    let _ = c.post(5, &[(b"vary", b"accept")]);
     let wire = c.take();
     assert_eq!(conn.feed(&wire), wire.len());
     let Ok(Some(Event::Request { request, .. })) = conn.poll() else {
@@ -747,7 +755,8 @@ fn trailers_that_may_not_be_sent_are_dropped() {
     );
 
     // One byte short of what the head said.
-    c.post(7, &[(b"content-length", b"5")])
+    let _ = c
+        .post(7, &[(b"content-length", b"5")])
         .data(7, b"hell", false)
         .headers(7, dropped, true);
     let evs = run(&mut conn, &c.take());
@@ -767,7 +776,8 @@ fn trailers_that_may_not_be_sent_are_dropped() {
         (11, b"connection", b"x", Malformed::ConnectionSpecific),
         (13, b":path", b"/", Malformed::PseudoInTrailers),
     ] {
-        c.post(stream, &[])
+        let _ = c
+            .post(stream, &[])
             .headers(stream, &[(b"date", b"now"), (name, value)], true);
         let evs = run(&mut conn, &c.take());
         assert_eq!(
@@ -785,7 +795,7 @@ fn trailers_that_may_not_be_sent_are_dropped() {
 fn test_malformed_request_is_reset_without_reaching_the_application() {
     let (mut conn, mut reader) = open(Config::new());
     let mut c = Client::bare();
-    c.headers(1, &[(b":method", b"GET"), (b":path", b"/")], true);
+    let _ = c.headers(1, &[(b":method", b"GET"), (b":path", b"/")], true);
     let evs = run(&mut conn, &c.take());
     assert_eq!(
         evs,
@@ -807,10 +817,10 @@ fn test_malformed_request_is_reset_without_reaching_the_application() {
 fn test_stream_cap_refuses_and_keeps_hpack_in_step() {
     let (mut conn, mut reader) = open(Config::new().try_max_concurrent_streams(1).unwrap());
     let mut c = Client::bare();
-    c.get(1, "/a");
+    let _ = c.get(1, "/a");
     // Stream 3 is over the cap; its block adds "x-new: 1" to the table, and
     // stream 5 (after stream 1 completes) refers to that entry.
-    c.headers(
+    let _ = c.headers(
         3,
         &[
             (b":method", b"GET"),
@@ -884,24 +894,25 @@ fn test_continuation_assembly_and_interruption() {
         (b":path", b"/split"),
     ]);
     let (a, b) = block.split_at(3);
-    c.frame(&Frame::Headers {
-        stream: sid(1),
-        end_stream: true,
-        end_headers: false,
-        priority: None,
-        fragment: a,
-        padding: None,
-    })
-    .frame(&Frame::Continuation {
-        stream: sid(1),
-        end_headers: false,
-        fragment: b"",
-    })
-    .frame(&Frame::Continuation {
-        stream: sid(1),
-        end_headers: true,
-        fragment: b,
-    });
+    let _ = c
+        .frame(&Frame::Headers {
+            stream: sid(1),
+            end_stream: true,
+            end_headers: false,
+            priority: None,
+            fragment: a,
+            padding: None,
+        })
+        .frame(&Frame::Continuation {
+            stream: sid(1),
+            end_headers: false,
+            fragment: b"",
+        })
+        .frame(&Frame::Continuation {
+            stream: sid(1),
+            end_headers: true,
+            fragment: b,
+        });
     let evs = run(&mut conn, &c.take());
     assert_eq!(
         evs,
@@ -913,18 +924,19 @@ fn test_continuation_assembly_and_interruption() {
     );
     // A PING in the middle of a block.
     let mut c = Client::bare();
-    c.frame(&Frame::Headers {
-        stream: sid(3),
-        end_stream: true,
-        end_headers: false,
-        priority: None,
-        fragment: b"\x82",
-        padding: None,
-    })
-    .frame(&Frame::Ping {
-        ack: false,
-        payload: [0; 8],
-    });
+    let _ = c
+        .frame(&Frame::Headers {
+            stream: sid(3),
+            end_stream: true,
+            end_headers: false,
+            priority: None,
+            fragment: b"\x82",
+            padding: None,
+        })
+        .frame(&Frame::Ping {
+            ack: false,
+            payload: [0; 8],
+        });
     assert_eq!(
         run(&mut conn, &c.take()),
         [Ev::Error(ConnErrorKind::Protocol(
@@ -939,7 +951,7 @@ fn test_stream_identifier_rules() {
     let cases: [(Build, ConnErrorKind); 4] = [
         (
             |c| {
-                c.get(2, "/");
+                let _ = c.get(2, "/");
             },
             ConnErrorKind::Protocol(Violation::BadStreamId {
                 stream: StreamId::masked(2),
@@ -947,7 +959,7 @@ fn test_stream_identifier_rules() {
         ),
         (
             |c| {
-                c.get(5, "/").get(3, "/");
+                let _ = c.get(5, "/").get(3, "/");
             },
             ConnErrorKind::StreamClosed {
                 stream: StreamId::masked(3),
@@ -955,7 +967,7 @@ fn test_stream_identifier_rules() {
         ),
         (
             |c| {
-                c.data(1, b"x", false);
+                let _ = c.data(1, b"x", false);
             },
             ConnErrorKind::Protocol(Violation::IdleStream {
                 kind: frame::FrameType::DATA,
@@ -964,7 +976,7 @@ fn test_stream_identifier_rules() {
         ),
         (
             |c| {
-                c.frame(&Frame::RstStream {
+                let _ = c.frame(&Frame::RstStream {
                     stream: sid(9),
                     code: ErrorCode::CANCEL,
                 });
@@ -988,7 +1000,7 @@ fn test_stream_identifier_rules() {
 fn test_push_promise_from_a_client() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
-    c.get(1, "/").frame(&Frame::PushPromise {
+    let _ = c.get(1, "/").frame(&Frame::PushPromise {
         stream: sid(1),
         end_headers: true,
         promised: sid(2),
@@ -1005,7 +1017,7 @@ fn test_push_promise_from_a_client() {
 #[test]
 fn test_send_window_and_writable() {
     let (mut conn, mut reader) = open(Config::new());
-    let _ = run(&mut conn, &Client::bare().get(1, "/big").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/big").take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], false),
         Ok(ResponsePlan::Body)
@@ -1020,14 +1032,15 @@ fn test_send_window_and_writable() {
         4
     );
     let mut c = Client::bare();
-    c.frame(&Frame::WindowUpdate {
-        stream: StreamId::ZERO,
-        increment: 100_000,
-    })
-    .frame(&Frame::WindowUpdate {
-        stream: sid(1),
-        increment: 100_000,
-    });
+    let _ = c
+        .frame(&Frame::WindowUpdate {
+            stream: StreamId::ZERO,
+            increment: 100_000,
+        })
+        .frame(&Frame::WindowUpdate {
+            stream: sid(1),
+            increment: 100_000,
+        });
     let evs = run(&mut conn, &c.take());
     assert_eq!(evs, [Ev::Writable(1)]);
     assert_eq!(
@@ -1040,24 +1053,24 @@ fn test_send_window_and_writable() {
 #[test]
 fn test_peer_initial_window_change_applies_to_open_streams() {
     let (mut conn, _) = open(Config::new());
-    let _ = run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], false),
         Ok(ResponsePlan::Body)
     );
     let mut c = Client::bare();
-    c.frame(&Frame::Settings(
+    let _ = c.frame(&Frame::Settings(
         Settings::from_payload(&[0, 4, 0, 0, 0, 10]).unwrap(),
     ));
-    let _ = run(&mut conn, &c.take());
+    run_ok(&mut conn, &c.take());
     // The window shrank to 10.
     assert_eq!(conn.send_data(sid(1), &[0; 100], false), Ok(10));
     // An update that would take an open stream's window over 2^31 - 1.
     let mut c = Client::bare();
-    c.frame(&Frame::Settings(
+    let _ = c.frame(&Frame::Settings(
         Settings::from_payload(&[0, 4, 0x7f, 0xff, 0xff, 0xff]).unwrap(),
     ));
-    c.frame(&Frame::WindowUpdate {
+    let _ = c.frame(&Frame::WindowUpdate {
         stream: sid(1),
         increment: 100,
     });
@@ -1081,8 +1094,8 @@ fn test_head_and_bodiless_statuses_end_with_the_head() {
         .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
         .collect();
     let mut c = Client::bare();
-    c.headers(1, &f, true).get(3, "/");
-    let _ = run(&mut conn, &c.take());
+    let _ = c.headers(1, &f, true).get(3, "/");
+    run_ok(&mut conn, &c.take());
     assert_eq!(
         conn.send_headers(
             sid(1),
@@ -1126,7 +1139,7 @@ fn test_head_and_bodiless_statuses_end_with_the_head() {
 #[test]
 fn test_send_api_refusals() {
     let (mut conn, _) = open(Config::new());
-    let _ = run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     assert_eq!(
         conn.send_data(sid(1), b"x", false),
         Err(SendError::OutOfOrder)
@@ -1193,7 +1206,7 @@ fn test_send_api_refusals() {
 #[test]
 fn test_graceful_shutdown() {
     let (mut conn, mut reader) = open(Config::new());
-    let _ = run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     conn.shutdown();
     assert_eq!(
         reader.read(&mut conn),
@@ -1207,7 +1220,7 @@ fn test_graceful_shutdown() {
     );
     // Stream 3 arrives before the client saw the GOAWAY: still served.
     let mut c = Client::bare();
-    c.get(3, "/late").frame(&Frame::Ping {
+    let _ = c.get(3, "/late").frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
     });
@@ -1269,7 +1282,7 @@ fn test_close_with_a_code() {
 #[test]
 fn test_large_response_head_is_split_into_continuations() {
     let (mut conn, mut reader) = open(Config::new().try_encoder_table_size(0).unwrap());
-    let _ = run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     let big = vec![b'v'; 40_000];
     assert_eq!(
         conn.send_headers(
@@ -1299,7 +1312,8 @@ fn test_padded_data_and_priority_frames() {
             .unwrap(),
     );
     let mut c = Client::bare();
-    c.post(1, &[])
+    let _ = c
+        .post(1, &[])
         .frame(&Frame::Data {
             stream: sid(1),
             end_stream: false,
@@ -1337,7 +1351,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
         for i in 0..20u32 {
-            c.get(1 + 2 * i, "/");
+            let _ = c.get(1 + 2 * i, "/");
         }
         let evs = run(&mut conn, &c.take());
         assert_eq!(evs.len(), 20);
@@ -1355,7 +1369,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
         let mut c = Client::bare();
         for i in 0..updates {
             let stream = 1 + 2 * u32::try_from(i % 20).unwrap();
-            c.frame(&Frame::WindowUpdate {
+            let _ = c.frame(&Frame::WindowUpdate {
                 stream: sid(stream),
                 increment: 100,
             });
@@ -1391,7 +1405,7 @@ fn test_request_event_lends_the_received_section() {
     let mut client = Client::new();
     let mut block = vec![];
     client.enc.encode(sent, &mut block);
-    client.frame(&Frame::Headers {
+    let _ = client.frame(&Frame::Headers {
         stream: sid(1),
         end_stream: false,
         end_headers: true,
@@ -1431,7 +1445,7 @@ fn test_each_request_event_lends_its_own_section() {
         .iter()
         .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
         .collect();
-    client.headers(1, &big, true);
+    let _ = client.headers(1, &big, true);
     let post = request("POST", "/split");
     let mut split: Vec<(&[u8], &[u8])> = post
         .iter()
@@ -1440,7 +1454,7 @@ fn test_each_request_event_lends_its_own_section() {
     split.push((b"x-id", b"3"));
     let block = client.block(&split);
     let (first, rest) = block.split_at(block.len() / 2);
-    client
+    let _ = client
         .frame(&Frame::Headers {
             stream: sid(3),
             end_stream: false,
@@ -1496,13 +1510,14 @@ fn shutdown_during_partial_preface_keeps_reading_it() {
 fn drain_discards_whole_exchanges_above_the_cutoff() {
     let (mut conn, mut reader) = open(Config::new().try_connection_window(65535).unwrap());
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/").take());
+    run_ok(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
-    c.frame(&Frame::Ping {
+    let _ = c.frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
     });
-    c.post(3, &[])
+    let _ = c
+        .post(3, &[])
         .data(3, &[1; 16384], false)
         .data(3, &[2; 16384], false)
         .headers(3, &[(b"x-trailer", b"value")], true);
@@ -1521,12 +1536,12 @@ fn drain_discards_whole_exchanges_above_the_cutoff() {
 #[test]
 fn draining_output_wakes_a_partial_write() {
     let (mut conn, mut reader) = open(Config::new().try_max_output(12).unwrap());
-    run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], false),
         Ok(ResponsePlan::Body)
     );
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     assert_eq!(conn.send_data(sid(1), b"abcdef", true), Ok(3));
     assert_eq!(conn.output().len(), 12);
     conn.consume_output(9);
@@ -1545,7 +1560,7 @@ fn an_increased_header_table_limit_takes_effect_on_ack() {
         let (mut conn, _) = open(Config::new().try_header_table_size(8192).unwrap());
         let mut c = Client::bare();
         if ack {
-            c.frame(&Frame::Settings(Settings::ack()));
+            let _ = c.frame(&Frame::Settings(Settings::ack()));
         }
         c.enc = Encoder::new(8192);
         c.enc.set_peer_max_size(8192);
@@ -1571,7 +1586,7 @@ fn an_increased_header_table_limit_takes_effect_on_ack() {
 fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
     let (mut conn, mut reader) = open(Config::new().try_max_output(10).unwrap());
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/a").get(3, "/b").get(5, "/c").take());
+    run_ok(&mut conn, &c.get(1, "/a").get(3, "/b").get(5, "/c").take());
     for id in [1, 3, 5] {
         assert_eq!(
             conn.send_headers(sid(id), crate::status::OK, &[], false),
@@ -1581,7 +1596,7 @@ fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
     }
     let mut turns = vec![];
     for _ in 0..6 {
-        reader.read(&mut conn);
+        let _ = reader.read(&mut conn);
         let Some(Event::Writable { stream }) = conn.poll().unwrap() else {
             panic!("no stream can write")
         };
@@ -1687,13 +1702,13 @@ fn a_bad_priority_on_an_idle_stream_ends_the_connection() {
 fn data_on_its_way_when_its_stream_is_reset_is_no_flood() {
     let (mut conn, _) = open(Config::new().try_stream_window(65_535).unwrap());
     let mut c = Client::bare();
-    run(&mut conn, &c.post(1, &[]).take());
+    run_ok(&mut conn, &c.post(1, &[]).take());
     conn.reset(sid(1), ErrorCode::CANCEL);
     // More frames than there is credit for, and then the rest of the window.
     let wire = c.data(1, b"x", false).take().repeat(2000);
     assert!(run(&mut conn, &wire).is_empty());
     for _ in 0..3 {
-        c.data(1, &[0; 16_384], false);
+        let _ = c.data(1, &[0; 16_384], false);
     }
     let left = vec![0u8; 65_535 - 2000 - 3 * 16_384];
     assert!(run(&mut conn, &c.data(1, &left, false).take()).is_empty());
@@ -1762,10 +1777,10 @@ fn a_slot_is_free_once_the_client_can_know_it() {
     assert_eq!(run(&mut conn, &c.get(1, "/").take()), request(1));
     answer(&mut conn, 1);
     assert_eq!(run(&mut conn, &c.get(3, "/").take()), refused(3));
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     assert_eq!(run(&mut conn, &c.get(5, "/").take()), request(5));
     answer(&mut conn, 5);
-    c.frame(&Frame::RstStream {
+    let _ = c.frame(&Frame::RstStream {
         stream: sid(5),
         code: ErrorCode::CANCEL,
     });
@@ -1773,7 +1788,7 @@ fn a_slot_is_free_once_the_client_can_know_it() {
     // Also where this side gave the stream up.
     conn.reset(sid(7), ErrorCode::CANCEL);
     assert_eq!(run(&mut conn, &c.get(9, "/").take()), refused(9));
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     assert_eq!(run(&mut conn, &c.get(11, "/").take()), request(11));
 }
 
@@ -1787,11 +1802,11 @@ fn bytes_that_are_let_go_of_leave_the_window_of_their_stream_alone() {
         .unwrap();
     let (mut conn, mut reader) = open(config);
     let mut c = Client::bare();
-    c.post(1, &[]);
-    run(&mut conn, &c.take());
+    let _ = c.post(1, &[]);
+    run_ok(&mut conn, &c.take());
     let block = [0; 16_384];
     for _ in 0..2 {
-        run(&mut conn, &c.data(1, &block, false).take());
+        run_ok(&mut conn, &c.data(1, &block, false).take());
     }
     assert!(reader.read(&mut conn).is_empty());
     conn.discard(sid(1), usize::MAX);
@@ -1817,8 +1832,8 @@ fn a_parked_body_counts_against_its_own_window_alone() {
     let block = [0; 16_384];
     let (mut conn, mut reader) = open(config);
     let mut c = Client::bare();
-    run(&mut conn, &c.post(1, &[]).post(3, &[]).take());
-    run(
+    run_ok(&mut conn, &c.post(1, &[]).post(3, &[]).take());
+    run_ok(
         &mut conn,
         &c.data(1, &block, false).data(1, &block, false).take(),
     );
@@ -1827,16 +1842,16 @@ fn a_parked_body_counts_against_its_own_window_alone() {
     conn.set_parked(sid(1), true);
     assert_eq!(reader.read(&mut conn), [window(0, 32_768)]);
     conn.set_parked(sid(1), true);
-    run(
+    run_ok(
         &mut conn,
         &c.data(1, &block, false).data(1, &block[1..], false).take(),
     );
     assert_eq!(reader.read(&mut conn), [window(0, 32_767)]);
     // The other stream has the whole window, and nobody else holds any of it.
     for _ in 0..3 {
-        run(&mut conn, &c.data(3, &block, false).take());
+        run_ok(&mut conn, &c.data(3, &block, false).take());
     }
-    run(&mut conn, &c.data(3, &block[1..], false).take());
+    run_ok(&mut conn, &c.data(3, &block[1..], false).take());
     assert_eq!((conn.recv_window, conn.unreleased), (0, 0));
     conn.release(sid(3), usize::MAX);
     let _ = reader.read(&mut conn);
@@ -1845,7 +1860,7 @@ fn a_parked_body_counts_against_its_own_window_alone() {
     conn.release(sid(1), 40_000);
     assert_eq!(reader.read(&mut conn), [window(1, 40_000)]);
     // One read over what was parked and what came since.
-    run(&mut conn, &c.data(1, &block, true).take());
+    run_ok(&mut conn, &c.data(1, &block, true).take());
     let before = conn.unreleased;
     conn.release(sid(1), 25_535 + 16_384);
     assert_eq!(conn.unreleased, before + 16_384);
@@ -1857,16 +1872,16 @@ fn a_parked_body_counts_against_its_own_window_alone() {
     for reset_by_peer in [false, true] {
         let (mut conn, mut reader) = open(config);
         let mut c = Client::bare();
-        run(&mut conn, &c.post(1, &[]).data(1, &block, false).take());
+        run_ok(&mut conn, &c.post(1, &[]).data(1, &block, false).take());
         conn.set_parked(sid(1), true);
         conn.set_parked(sid(1), false);
-        run(&mut conn, &c.data(1, &[0; 100], false).take());
+        run_ok(&mut conn, &c.data(1, &[0; 100], false).take());
         assert_eq!(conn.unreleased, 16_384);
         if reset_by_peer {
-            run(&mut conn, &rst(1));
+            run_ok(&mut conn, &rst(1));
         } else {
             conn.reset(sid(1), ErrorCode::CANCEL);
-            run(&mut conn, &c.data(1, &[0; 50], true).take());
+            run_ok(&mut conn, &c.data(1, &[0; 50], true).take());
         }
         let late = if reset_by_peer { 0 } else { 50 };
         assert_eq!(conn.unreleased, 16_484 + late);
@@ -1883,17 +1898,17 @@ fn a_parked_body_counts_against_its_own_window_alone() {
 fn data_on_its_way_beyond_the_final_goaway_is_no_flood() {
     let (mut conn, _) = open(Config::new().try_connection_window(65_535).unwrap());
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/").take());
+    run_ok(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
-    c.frame(&Frame::Ping {
+    let _ = c.frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
     });
-    run(&mut conn, &c.post(3, &[]).take());
+    run_ok(&mut conn, &c.post(3, &[]).take());
     let wire = c.data(3, b"x", false).take().repeat(2000);
     assert!(run(&mut conn, &wire).is_empty());
     for _ in 0..3 {
-        c.data(3, &[0; 16_384], false);
+        let _ = c.data(3, &[0; 16_384], false);
     }
     let left = vec![0u8; 65_535 - 2000 - 3 * 16_384];
     assert!(run(&mut conn, &c.data(3, &left, false).take()).is_empty());
@@ -1914,16 +1929,16 @@ fn freed_credit_is_announced_while_other_streams_hold_the_window() {
     let mut c = Client::bare();
     let block = [0; 16_384];
     for id in [1, 3, 5] {
-        c.post(id, &[]);
+        let _ = c.post(id, &[]);
         for _ in 0..16 {
-            c.data(id, &block, false);
+            let _ = c.data(id, &block, false);
         }
     }
-    run(&mut conn, &c.take());
+    run_ok(&mut conn, &c.take());
     assert!(reader.read(&mut conn).is_empty());
-    run(&mut conn, &c.post(7, &[]).take());
+    run_ok(&mut conn, &c.post(7, &[]).take());
     for _ in 0..8 {
-        run(&mut conn, &c.data(7, &block, false).take());
+        run_ok(&mut conn, &c.data(7, &block, false).take());
         conn.release(sid(7), block.len());
     }
     assert!(reader.read(&mut conn).contains(&Out::Window {
@@ -1939,10 +1954,10 @@ fn freed_credit_is_announced_to_a_stream_that_has_none_left() {
     for early in [false, true] {
         let (mut conn, mut reader) = open(Config::new().try_stream_window(65_535).unwrap());
         let mut c = Client::bare();
-        run(&mut conn, &c.post(1, &[]).take());
+        run_ok(&mut conn, &c.post(1, &[]).take());
         for size in [16_384, 16_384, 16_384, 16_383] {
             assert!(reader.read(&mut conn).is_empty());
-            run(&mut conn, &c.data(1, &vec![0; size], false).take());
+            run_ok(&mut conn, &c.data(1, &vec![0; size], false).take());
             if early && conn.streams[&1].unreleased == 0 && size == 16_384 {
                 conn.release(sid(1), 10_000);
             }
@@ -1965,12 +1980,12 @@ fn freed_credit_is_announced_to_a_stream_that_has_none_left() {
 fn a_stream_error_on_a_closed_stream_resets_nothing() {
     let (mut conn, mut reader) = open(Config::new());
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/").take());
+    run_ok(&mut conn, &c.get(1, "/").take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true),
         Ok(ResponsePlan::Ended)
     );
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     let zero_update = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0];
     assert!(run(&mut conn, &zero_update).is_empty());
     assert!(conn.output().is_empty());
@@ -2012,7 +2027,7 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     );
     // An ordinary request leaves nothing that is worth giving back, whatever the limit is
     // for the section of a large one.
-    run(&mut conn, &c.get(5, "/c").take());
+    run_ok(&mut conn, &c.get(5, "/c").take());
     let kept = |conn: &ServerConn| (conn.list.allocations(), conn.slots.as_ptr());
     let before = kept(&conn);
     conn.shrink_idle_above(4096);
@@ -2033,7 +2048,7 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
 #[test]
 fn the_send_windows_are_told() {
     let (mut conn, _) = open(Config::new());
-    run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     let windows = |conn: &ServerConn| {
         let stream = conn.stream_send_window(sid(1));
         (stream, conn.connection_send_window())
@@ -2060,7 +2075,7 @@ fn a_field_block_that_has_begun_is_told() {
     let mut c = Client::bare();
     let wire = c.get(1, "/").take();
     for at in 0..wire.len() {
-        run(&mut conn, &wire[at..=at]);
+        run_ok(&mut conn, &wire[at..=at]);
         assert_eq!(block(&conn).is_some(), (3..wire.len() - 1).contains(&at));
     }
     c.wire = wire;
@@ -2068,9 +2083,9 @@ fn a_field_block_that_has_begun_is_told() {
     let mut open_ended = Client::bare();
     let mut wire = open_ended.get(3, "/").take();
     wire[4] &= !4;
-    run(&mut conn, &wire);
+    run_ok(&mut conn, &wire);
     assert_eq!(block(&conn), Some(1));
-    run(
+    run_ok(
         &mut conn,
         &open_ended
             .frame(&Frame::Continuation {
@@ -2086,7 +2101,7 @@ fn a_field_block_that_has_begun_is_told() {
         ack: false,
         payload: [0; 8],
     });
-    run(&mut conn, &ping.take()[..10]);
+    run_ok(&mut conn, &ping.take()[..10]);
     assert_eq!(block(&conn), None);
 }
 
@@ -2096,7 +2111,7 @@ fn a_field_block_that_has_begun_is_told() {
 fn a_field_block_without_an_event_is_told_from_the_next() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
-    run(&mut conn, &c.post(1, &[]).take());
+    run_ok(&mut conn, &c.post(1, &[]).take());
     conn.reset(sid(1), ErrorCode::CANCEL);
     let late = c.headers(1, &[(b"x-sum", b"1")], true).take();
     let next = c.get(3, "/").take();
@@ -2119,7 +2134,7 @@ fn a_server_that_is_done_can_probe() {
         conn.consume_output(sent.len());
         // A PING is the last frame.
         let payload: [u8; 8] = sent[sent.len() - 8..].try_into().unwrap();
-        run(
+        run_ok(
             conn,
             &Client::bare()
                 .frame(&Frame::Ping { ack: true, payload })
@@ -2143,7 +2158,7 @@ fn a_server_that_is_done_can_probe() {
 #[test]
 fn writable_accounts_for_other_streams_between_polls() {
     let (mut conn, mut reader) = open(Config::new().try_max_output(10).unwrap());
-    run(&mut conn, &Client::bare().get(1, "/a").get(3, "/b").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/a").get(3, "/b").take());
     for id in [1, 3] {
         assert_eq!(
             conn.send_headers(sid(id), crate::status::OK, &[], false),
@@ -2151,15 +2166,15 @@ fn writable_accounts_for_other_streams_between_polls() {
         );
         assert_eq!(conn.send_data(sid(id), b"x", true), Ok(0));
     }
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     assert_eq!(run(&mut conn, &[]), [Ev::Writable(1), Ev::Writable(3)]);
     assert_eq!(conn.send_data(sid(1), b"xy", false), Ok(1));
     assert_eq!(conn.send_data(sid(3), b"x", true), Ok(0));
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
     assert_eq!(conn.send_data(sid(1), b"y", true), Ok(1));
     assert!(conn.poll().unwrap().is_none());
-    reader.read(&mut conn);
+    let _ = reader.read(&mut conn);
     assert_eq!(run(&mut conn, &[]), [Ev::Writable(3)]);
 }
 
@@ -2168,7 +2183,7 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
     for end in [true, false] {
         let (mut conn, _) = open(Config::new().try_max_unread_answers(2).unwrap());
         let mut c = Client::bare();
-        run(&mut conn, &c.get(1, "/").take());
+        run_ok(&mut conn, &c.get(1, "/").take());
         assert_eq!(
             conn.send_headers(sid(1), crate::status::OK, &[], false),
             Ok(ResponsePlan::Body)
@@ -2183,11 +2198,11 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
             })
             .take();
         assert!(run(&mut conn, &ping).is_empty());
-        c.frame(&Frame::RstStream {
+        let _ = c.frame(&Frame::RstStream {
             stream: sid(1),
             code: ErrorCode::CANCEL,
         });
-        run(&mut conn, &c.take());
+        run_ok(&mut conn, &c.take());
         conn.consume_output(response - 1);
         assert_eq!(conn.unread_answers.len(), 2);
         conn.consume_output(1);
@@ -2199,16 +2214,16 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
 fn a_reset_counts_unread_informational_responses() {
     let (mut conn, _) = open(Config::new().try_max_unread_answers(1).unwrap());
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/").take());
+    run_ok(&mut conn, &c.get(1, "/").take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::EARLY_HINTS, &[], false),
         Ok(ResponsePlan::Interim)
     );
-    c.frame(&Frame::RstStream {
+    let _ = c.frame(&Frame::RstStream {
         stream: sid(1),
         code: ErrorCode::CANCEL,
     });
-    run(&mut conn, &c.take());
+    run_ok(&mut conn, &c.take());
     assert_eq!(conn.unread_answers.len(), 1);
 }
 
@@ -2223,7 +2238,7 @@ fn a_request_pays_for_a_control_frame() {
         })
         .take();
     assert!(run(&mut conn, &ping).is_empty());
-    run(&mut conn, &c.get(1, "/").take());
+    run_ok(&mut conn, &c.get(1, "/").take());
     assert!(run(&mut conn, &ping).is_empty());
     assert_eq!(
         run(&mut conn, &ping),
@@ -2235,14 +2250,14 @@ fn a_request_pays_for_a_control_frame() {
 fn an_early_response_closes_only_the_send_window() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
-    run(&mut conn, &c.post(1, &[]).take());
+    run_ok(&mut conn, &c.post(1, &[]).take());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true),
         Ok(ResponsePlan::Ended)
     );
     assert_eq!(conn.open_streams(), 1);
     assert_eq!(conn.stream_send_window(sid(1)), 0);
-    c.frame(&Frame::WindowUpdate {
+    let _ = c.frame(&Frame::WindowUpdate {
         stream: sid(1),
         increment: 1,
     });
@@ -2262,7 +2277,8 @@ fn an_early_response_closes_only_the_send_window() {
 fn oversized_trailers_keep_the_limit_in_the_reset() {
     let (mut conn, mut reader) = open(Config::new().try_max_header_list_size(256).unwrap());
     let mut c = Client::bare();
-    c.post(1, &[])
+    let _ = c
+        .post(1, &[])
         .headers(1, &[(b"x-big", &[b'a'; 300])], true)
         .get(3, "/next");
     let events = run(&mut conn, &c.take());

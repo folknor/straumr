@@ -247,7 +247,7 @@ mod tests {
         use crate::h2::frame::{self, Frame};
         use crate::h2::hpack::{Encoder, HeaderField};
 
-        let stream = StreamId::new(1).unwrap();
+        let stream = crate::h2::tests::sid(1);
         let mut block = Vec::new();
         Encoder::new(0).encode(
             [
@@ -260,7 +260,7 @@ mod tests {
             &mut block,
         );
         let mut wire = crate::H2_PREFACE.to_vec();
-        frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+        frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
         let request = Frame::Headers {
             stream,
             end_stream: false,
@@ -269,7 +269,7 @@ mod tests {
             fragment: &block,
             padding: None,
         };
-        frame::encode(&request, 16_384, &mut wire).unwrap();
+        frame::encode(&request, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
         let mut conn = ServerConn::new(Config::new().connect_protocol(true));
         assert_eq!(conn.feed(&wire), wire.len());
         let mut method = None;

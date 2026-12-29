@@ -3,7 +3,7 @@ use super::*;
 // ---- Priorities (RFC 9218).
 
 fn priorities(conn: &mut ServerConn, wire: &[u8]) -> Vec<(u32, PriorityParams, bool)> {
-    let _ = conn.feed(wire);
+    feed_all(conn, wire);
     let mut got = vec![];
     while let Some(e) = conn.poll().unwrap() {
         match e {
@@ -33,7 +33,7 @@ fn an_oversized_request_has_the_priority_that_is_known() {
         let (mut conn, _) = open(Config::new().try_max_header_list_size(300).unwrap());
         let mut c = Client::bare();
         if updated {
-            c.frame(&Frame::PriorityUpdate {
+            let _ = c.frame(&Frame::PriorityUpdate {
                 prioritized: sid(1),
                 field: b"u=5",
             });
@@ -57,7 +57,7 @@ fn get_with(c: &mut Client, stream: u32, extra: &[(&[u8], &[u8])]) {
         (b":path", b"/"),
     ];
     f.extend_from_slice(extra);
-    c.headers(stream, &f, true);
+    let _ = c.headers(stream, &f, true);
 }
 
 #[test]
@@ -88,18 +88,18 @@ fn test_priority_update_for_open_and_idle_streams() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
     get_with(&mut c, 1, &[(b"priority", b"u=5")]);
-    c.frame(&Frame::PriorityUpdate {
+    let _ = c.frame(&Frame::PriorityUpdate {
         prioritized: sid(1),
         field: b"u=0",
     });
     // Before stream 3 opens: it wins over the field.
-    c.frame(&Frame::PriorityUpdate {
+    let _ = c.frame(&Frame::PriorityUpdate {
         prioritized: sid(3),
         field: b"u=2, i",
     });
     get_with(&mut c, 3, &[(b"priority", b"u=7")]);
     // Not a dictionary: ignored, no event.
-    c.frame(&Frame::PriorityUpdate {
+    let _ = c.frame(&Frame::PriorityUpdate {
         prioritized: sid(1),
         field: b"u=",
     });
@@ -118,7 +118,7 @@ fn test_priority_update_for_open_and_idle_streams() {
 fn test_priority_update_for_a_push_stream_is_an_error() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
-    c.frame(&Frame::PriorityUpdate {
+    let _ = c.frame(&Frame::PriorityUpdate {
         prioritized: sid(2),
         field: b"u=1",
     });
@@ -135,12 +135,12 @@ fn test_pending_priority_updates_are_bounded() {
     let (mut conn, _) = open(Config::new().try_max_concurrent_streams(2).unwrap());
     let mut c = Client::bare();
     for id in [101u32, 103, 105] {
-        c.frame(&Frame::PriorityUpdate {
+        let _ = c.frame(&Frame::PriorityUpdate {
             prioritized: sid(id),
             field: b"u=0",
         });
     }
-    let _ = run(&mut conn, &c.take());
+    run_ok(&mut conn, &c.take());
     assert_eq!(conn.pending_priority.len(), 2);
     // Opening stream 103 drops the update for 101, which can never open.
     let mut c = Client::bare();

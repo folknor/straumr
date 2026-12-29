@@ -5,15 +5,12 @@
 #![allow(unused_results)]
 
 use super::*;
+use crate::h2::tests::{deliver, feed_all, initial_encoder, sid};
 
 mod adaptive_window;
 mod budgets;
 mod connect;
 mod forwarding;
-
-fn sid(n: u32) -> StreamId {
-    StreamId::new(n).unwrap()
-}
 
 /// What the client saw, owned.
 #[derive(Debug, PartialEq, Eq)]
@@ -145,7 +142,7 @@ fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
 
 fn drain_server(s: &mut ServerConn) -> Vec<S> {
     let mut out = vec![];
-    while let Ok(Some(e)) = s.poll() {
+    while let Some(e) = s.poll().unwrap() {
         out.push(match e {
             Event::Request {
                 stream,
@@ -184,28 +181,69 @@ fn drain_server(s: &mut ServerConn) -> Vec<S> {
 
 /// Moves bytes both ways until neither side has anything to say.
 fn pump(c: &mut ClientConn, s: &mut ServerConn) -> (Vec<C>, Vec<S>) {
+    pump_with_budget(c, s, 64)
+}
+
+fn pump_with_budget(c: &mut ClientConn, s: &mut ServerConn, passes: usize) -> (Vec<C>, Vec<S>) {
     let (mut ce, mut se) = (vec![], vec![]);
-    for _ in 0..64 {
-        let mut moved = false;
-        let out = c.output().to_vec();
-        if !out.is_empty() {
-            let n = s.feed(&out);
-            c.consume_output(n);
-            moved |= n > 0;
-        }
-        se.extend(drain_server(s));
-        let out = s.output().to_vec();
-        if !out.is_empty() {
-            let n = c.feed(&out);
-            s.consume_output(n);
-            moved |= n > 0;
-        }
-        ce.extend(drain_client(c));
-        if !moved {
-            break;
+    for _ in 0..passes {
+        let up = c.output().len();
+        deliver(s, c.output(), usize::MAX, |s| {
+            se.extend(drain_server(s));
+            Ok(())
+        })
+        .unwrap();
+        c.consume_output(up);
+        let down = s.output().len();
+        deliver(c, s.output(), usize::MAX, |c| {
+            ce.extend(drain_client(c));
+            assert!(!matches!(ce.last(), Some(C::Error(_))), "{ce:?}");
+            Ok(())
+        })
+        .unwrap();
+        s.consume_output(down);
+        // Consuming output can make a stream writable. Poll both sides
+        // once more after the last transfer before declaring them idle.
+        if up == 0 && down == 0 && c.output().is_empty() && s.output().is_empty() {
+            return (ce, se);
         }
     }
-    (ce, se)
+    panic!(
+        "pump exhausted its pass budget ({passes}), {} client bytes pending, {} server bytes pending, {c:?} {s:?}",
+        c.output().len(),
+        s.output().len()
+    )
+}
+
+#[test]
+#[should_panic(expected = "pump exhausted its pass budget (1)")]
+fn the_preface_needs_another_pass_for_the_clients_ack() {
+    let mut c = ClientConn::new(Config::new());
+    let mut s = ServerConn::new(Config::new());
+    let _ = pump_with_budget(&mut c, &mut s, 1);
+}
+
+#[test]
+fn pump_delivers_a_body_larger_than_the_input_buffer() {
+    let (mut c, mut s) = pair(Config::new());
+    let stream = c.send_request(&get("/"), true).unwrap();
+    let _ = pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(stream, crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
+    let body = vec![7; 2 * (frame::HEADER_LEN + c.config.max_frame_size as usize) + 1];
+    assert_eq!(s.send_data(stream, &body, true), Ok(body.len()));
+    let (events, _) = pump(&mut c, &mut s);
+    let mut received = Vec::new();
+    for event in events {
+        if let C::Data { data, end, .. } = event {
+            received.extend(data);
+            assert_eq!(end, received.len() == body.len());
+        }
+    }
+    assert_eq!(received, body);
+    assert!(c.output().is_empty() && s.output().is_empty());
 }
 
 fn pair(server: Config) -> (ClientConn, ServerConn) {
@@ -231,8 +269,8 @@ fn get(path: &str) -> RequestParts<'_> {
 fn client(config: Config) -> ClientConn {
     let mut c = ClientConn::new(config);
     let mut wire = vec![];
-    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-    c.feed(&wire);
+    frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+    feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
     c.consume_output(usize::MAX);
     c
@@ -246,7 +284,7 @@ fn test_client_preface_refuses_push() {
     let Decoded::Frame {
         frame: Frame::Settings(s),
         ..
-    } = frame::decode(&out[crate::H2_PREFACE.len()..], 1 << 24).unwrap()
+    } = frame::decode(&out[crate::H2_PREFACE.len()..], frame::MAX_FRAME_SIZE_LIMIT).unwrap()
     else {
         panic!()
     };
@@ -584,11 +622,11 @@ fn test_goaway_refuses_unprocessed_streams() {
             code: ErrorCode::NO_ERROR,
             debug: b"",
         },
-        16_384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     let ce = drain_client(&mut c);
     assert_eq!(
         ce,
@@ -623,7 +661,7 @@ fn goaway(last: u32, code: ErrorCode) -> Vec<u8> {
         code,
         debug: b"",
     };
-    frame::encode(&frame, 16_384, &mut wire).unwrap();
+    frame::encode(&frame, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
     wire
 }
 
@@ -635,12 +673,12 @@ fn a_later_goaway_leaves_out_more_streams_under_its_own_code() {
     for _ in 0..3 {
         c.send_request(&get("/"), true).unwrap();
     }
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     headers(&mut c, &mut enc, 3, &[(b":status", b"103")], false);
     headers(&mut c, &mut enc, 7, &[(b":status", b"200")], false);
-    c.feed(&goaway(7, ErrorCode::NO_ERROR));
+    feed_all(&mut c, &goaway(7, ErrorCode::NO_ERROR));
     assert_eq!(drain_client(&mut c), [C::GoAway(ErrorCode::NO_ERROR)]);
-    c.feed(&goaway(1, ErrorCode::ENHANCE_YOUR_CALM));
+    feed_all(&mut c, &goaway(1, ErrorCode::ENHANCE_YOUR_CALM));
     let left_out = [(3, false), (5, true), (7, false)];
     assert_eq!(
         drain_client(&mut c),
@@ -656,7 +694,7 @@ fn a_later_goaway_leaves_out_more_streams_under_its_own_code() {
     assert_eq!(c.open_streams(), 1);
 
     // What was left out may be on its way elsewhere by now.
-    c.feed(&goaway(3, ErrorCode::NO_ERROR));
+    feed_all(&mut c, &goaway(3, ErrorCode::NO_ERROR));
     let raised = ConnErrorKind::Protocol(Violation::GoAwayRaised);
     assert_eq!(drain_client(&mut c), [C::Error(raised)]);
 }
@@ -672,12 +710,17 @@ fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
         let mut c = client_with_stream("GET");
         if let Some(status) = head {
             let fields = [(&b":status"[..], status)];
-            headers(&mut c, &mut Encoder::new(4096), 1, &fields, false);
+            headers(&mut c, &mut initial_encoder(), 1, &fields, false);
         }
         let mut wire = vec![];
         let stream = sid(1);
-        frame::encode(&Frame::RstStream { stream, code }, 16_384, &mut wire).unwrap();
-        c.feed(&wire);
+        frame::encode(
+            &Frame::RstStream { stream, code },
+            frame::DEFAULT_MAX_FRAME_SIZE,
+            &mut wire,
+        )
+        .unwrap();
+        feed_all(&mut c, &wire);
         let reset = C::Reset {
             stream: 1,
             cause: ResetCause::Peer(code),
@@ -783,8 +826,8 @@ fn test_the_last_stream_identifier_is_used_and_then_no_other() {
 fn client_with_stream(method: &str) -> ClientConn {
     let mut c = ClientConn::new(Config::new());
     let mut wire = vec![];
-    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-    c.feed(&wire);
+    frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+    feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
     let mut request = get("/");
     request.method = method.parse().unwrap();
@@ -818,11 +861,11 @@ fn headers(
             fragment: &block,
             padding: None,
         },
-        1 << 24,
+        frame::MAX_FRAME_SIZE_LIMIT,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(c, &wire);
     drain_client(c)
 }
 
@@ -877,7 +920,7 @@ fn test_malformed_responses_are_reset() {
     ];
     for (fields, end, why) in cases {
         let mut c = client_with_stream("GET");
-        let got = headers(&mut c, &mut Encoder::new(4096), 1, fields, end);
+        let got = headers(&mut c, &mut initial_encoder(), 1, fields, end);
         assert_eq!(got, rejected(why), "{fields:?}");
         assert_eq!(c.open_streams(), 0);
     }
@@ -888,7 +931,7 @@ fn test_malformed_responses_are_reset() {
 #[test]
 fn response_trailers_lose_only_what_may_not_be_sent() {
     let mut c = client_with_stream("GET");
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let open = |c: &mut ClientConn, enc: &mut Encoder| {
         let got = headers(c, enc, 1, &[(b":status", b"200")], false);
         assert!(matches!(got[..], [C::Response { end: false, .. }]));
@@ -911,7 +954,7 @@ fn response_trailers_lose_only_what_may_not_be_sent() {
     assert_eq!(c.open_streams(), 0);
 
     let mut c = client_with_stream("GET");
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     open(&mut c, &mut enc);
     let sent: &[(&[u8], &[u8])] = &[(b"date", b"now"), (b"te", b"trailers")];
     let got = headers(&mut c, &mut enc, 1, sent, true);
@@ -929,11 +972,11 @@ fn test_response_body_rules() {
                 data: d,
                 padding: None,
             },
-            1 << 24,
+            frame::MAX_FRAME_SIZE_LIMIT,
             &mut wire,
         )
         .unwrap();
-        c.feed(&wire);
+        feed_all(c, &wire);
         drain_client(c)
     };
     let reset = |error: StreamError| {
@@ -954,7 +997,7 @@ fn test_response_body_rules() {
     let mut c = client_with_stream("GET");
     headers(
         &mut c,
-        &mut Encoder::new(4096),
+        &mut initial_encoder(),
         1,
         &[(b":status", b"204")],
         false,
@@ -964,7 +1007,7 @@ fn test_response_body_rules() {
         let mut c = client_with_stream(method);
         let got = headers(
             &mut c,
-            &mut Encoder::new(4096),
+            &mut initial_encoder(),
             1,
             &[(b":status", status), (b"content-length", b"1")],
             false,
@@ -976,7 +1019,7 @@ fn test_response_body_rules() {
     let mut c = client_with_stream("CONNECT");
     headers(
         &mut c,
-        &mut Encoder::new(4096),
+        &mut initial_encoder(),
         1,
         &[(b":status", b"200"), (b"content-length", b"0")],
         false,
@@ -993,7 +1036,7 @@ fn test_response_body_rules() {
     assert_eq!(
         headers(
             &mut c,
-            &mut Encoder::new(4096),
+            &mut initial_encoder(),
             1,
             &[(b":status", b"407"), (b"content-length", b"1")],
             true
@@ -1002,7 +1045,7 @@ fn test_response_body_rules() {
     );
     // More than the content-length.
     let mut c = client_with_stream("GET");
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     headers(
         &mut c,
         &mut enc,
@@ -1013,7 +1056,7 @@ fn test_response_body_rules() {
     assert_eq!(data(&mut c, b"abc", true), [reset(StreamError::BodyLength)]);
     // A HEAD response's content-length promises nothing on the wire.
     let mut c = client_with_stream("HEAD");
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let got = headers(
         &mut c,
         &mut enc,
@@ -1044,11 +1087,11 @@ fn test_server_only_frames_end_the_connection() {
             fragment: b"\x82",
             padding: None,
         },
-        1 << 24,
+        frame::MAX_FRAME_SIZE_LIMIT,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     assert_eq!(
         drain_client(&mut c),
         [C::Error(ConnErrorKind::Protocol(Violation::PushPromise))]
@@ -1061,11 +1104,11 @@ fn test_server_only_frames_end_the_connection() {
             prioritized: sid(1),
             field: b"u=1",
         },
-        1 << 24,
+        frame::MAX_FRAME_SIZE_LIMIT,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     assert_eq!(
         drain_client(&mut c),
         [C::Error(ConnErrorKind::Protocol(Violation::PriorityUpdate))]
@@ -1074,7 +1117,7 @@ fn test_server_only_frames_end_the_connection() {
     let mut c = client_with_stream("GET");
     let got = headers(
         &mut c,
-        &mut Encoder::new(4096),
+        &mut initial_encoder(),
         5,
         &[(b":status", b"200")],
         true,
@@ -1093,11 +1136,11 @@ fn test_server_only_frames_end_the_connection() {
             ack: false,
             payload: [0; 8],
         },
-        16_384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     assert_eq!(
         drain_client(&mut c),
         [C::Error(ConnErrorKind::Protocol(Violation::SettingsFirst))]
@@ -1129,7 +1172,7 @@ fn test_continuation_flood_from_a_server_is_refused() {
             fragment: b"",
             padding: None,
         },
-        1 << 24,
+        frame::MAX_FRAME_SIZE_LIMIT,
         &mut wire,
     )
     .unwrap();
@@ -1140,14 +1183,14 @@ fn test_continuation_flood_from_a_server_is_refused() {
                 end_headers: false,
                 fragment: b"",
             },
-            1 << 24,
+            frame::MAX_FRAME_SIZE_LIMIT,
             &mut wire,
         )
         .unwrap();
     }
     let mut got = vec![];
     for chunk in wire.chunks(4096) {
-        c.feed(chunk);
+        feed_all(&mut c, chunk);
         got.extend(drain_client(&mut c));
         if !got.is_empty() {
             // The error is sticky: every later call reports it again.
@@ -1164,7 +1207,7 @@ fn test_client_never_sends_the_connect_protocol_setting() {
     let Decoded::Frame {
         frame: Frame::Settings(s),
         ..
-    } = frame::decode(&out[crate::H2_PREFACE.len()..], 1 << 24).unwrap()
+    } = frame::decode(&out[crate::H2_PREFACE.len()..], frame::MAX_FRAME_SIZE_LIMIT).unwrap()
     else {
         panic!()
     };
@@ -1191,7 +1234,7 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
                 fragment: &block[..split],
                 padding: None,
             },
-            16384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut buf,
         )
         .unwrap();
@@ -1207,7 +1250,7 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
                 end_headers: true,
                 fragment: &block[split..],
             },
-            16384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut buf,
         )
         .unwrap();
@@ -1220,7 +1263,7 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
                 fragment: b"\x88\xbe",
                 padding: None,
             },
-            16384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut buf,
         )
         .unwrap();
@@ -1258,12 +1301,12 @@ fn matching_acks_are_exempt_once() {
                 payload: n.to_be_bytes(),
                 ack: true,
             },
-            16384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut ack,
         )
         .unwrap();
         c.consume_output(c.output().len());
-        c.feed(&ack);
+        feed_all(&mut c, &ack);
         assert!(c.poll().unwrap().is_none());
         assert!(!c.awaiting_ping());
     }
@@ -1273,11 +1316,11 @@ fn matching_acks_are_exempt_once() {
             payload: 1100u64.to_be_bytes(),
             ack: true,
         },
-        16384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut ack,
     )
     .unwrap();
-    c.feed(&ack.repeat(1001));
+    feed_all(&mut c, &ack.repeat(1001));
     assert!(c.poll().is_err());
     assert_eq!(c.ping(), Probe::Finished);
 }
@@ -1310,11 +1353,11 @@ fn window_credit_is_bounded_even_after_useful_work() {
                 stream,
                 increment: 1,
             },
-            16384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut wire,
         )
         .unwrap();
-        c.feed(&wire.repeat(1001));
+        feed_all(&mut c, &wire.repeat(1001));
         assert!(drain_client(&mut c).contains(&C::Error(ConnErrorKind::ControlFlood)));
     }
 }
@@ -1335,12 +1378,12 @@ fn sensitive_fields_do_not_enter_the_dynamic_table() {
 fn informational_cap_is_per_stream() {
     let mut c = ClientConn::new(Config::new().max_interim(1));
     let mut wire = vec![];
-    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
-    c.feed(&wire);
+    frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
+    feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
     let first = c.send_request(&get("/"), true).unwrap().value();
     let second = c.send_request(&get("/"), true).unwrap().value();
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     for stream in [first, second] {
         assert_eq!(
             headers(&mut c, &mut enc, stream, &[(b":status", b"103")], false),
@@ -1375,7 +1418,7 @@ fn informational_heads_share_the_size_of_one() {
     let size = u32::try_from(size).unwrap();
     for (limit, allowed) in [(2 * size, 2), (2 * size - 1, 1)] {
         let mut c = client(Config::new().try_max_header_list_size(limit).unwrap());
-        let mut enc = Encoder::new(4096);
+        let mut enc = initial_encoder();
         let stream = c.send_request(&get("/"), true).unwrap().value();
         for n in 0..=allowed {
             let events = headers(&mut c, &mut enc, stream, &early, false);
@@ -1395,7 +1438,7 @@ fn informational_heads_forbid_content_length() {
     let mut c = client_with_stream("GET");
     let events = headers(
         &mut c,
-        &mut Encoder::new(4096),
+        &mut initial_encoder(),
         1,
         &[(b":status", b"103"), (b"content-length", b"0")],
         false,
@@ -1413,11 +1456,11 @@ fn repeated_settings_preserve_intermediate_limits() {
             (SettingId::HEADER_TABLE_SIZE, 0),
             (SettingId::HEADER_TABLE_SIZE, 4096),
         ],
-        16384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
     assert_eq!(c.encoder.table_size(), 0);
     assert_eq!(c.encoder.table_max(), 4096);
@@ -1428,7 +1471,7 @@ fn repeated_settings_preserve_intermediate_limits() {
             stream: sid(1),
             increment: 1,
         },
-        16384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
@@ -1437,18 +1480,18 @@ fn repeated_settings_preserve_intermediate_limits() {
             (SettingId::INITIAL_WINDOW_SIZE, MAX_WINDOW),
             (SettingId::INITIAL_WINDOW_SIZE, 65535),
         ],
-        16384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     assert_eq!(drain_client(&mut c), [C::Error(ConnErrorKind::FlowControl)]);
 }
 #[test]
 fn stream_errors_cannot_precede_initial_settings() {
     let mut c = ClientConn::new(Config::new());
     c.send_request(&get("/"), true).unwrap();
-    c.feed(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    feed_all(&mut c, &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     assert_eq!(
         drain_client(&mut c),
         [C::Error(ConnErrorKind::Protocol(Violation::SettingsFirst))]
@@ -1619,7 +1662,7 @@ fn data(stream: u32, end_stream: bool) -> Vec<u8> {
         data: b"late",
         padding: None,
     };
-    frame::encode(&frame, 16_384, &mut wire).unwrap();
+    frame::encode(&frame, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
     wire
 }
 
@@ -1633,10 +1676,10 @@ fn late_frames_on_a_forgotten_stream_do_not_end_the_connection() {
         c.reset(stream, ErrorCode::CANCEL);
     }
     assert!(!c.recently_reset(1) && !c.recently_reset(3));
-    c.feed(&data(1, false));
+    feed_all(&mut c, &data(1, false));
     let events = drain_client(&mut c);
     assert!(events.is_empty(), "{events:?}");
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let ok = [(&b":status"[..], &b"200"[..])];
     let events = headers(&mut c, &mut enc, 3, &ok, false);
     assert!(events.is_empty(), "{events:?}");
@@ -1655,12 +1698,12 @@ fn late_frames_on_a_forgotten_stream_do_not_end_the_connection() {
 fn late_data_on_a_stream_left_out_spares_the_others() {
     let mut c = client_with_stream("GET");
     c.send_request(&get("/"), true).unwrap();
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let ok = [(&b":status"[..], &b"200"[..])];
     headers(&mut c, &mut enc, 3, &ok, false);
-    c.feed(&goaway(1, ErrorCode::NO_ERROR));
+    feed_all(&mut c, &goaway(1, ErrorCode::NO_ERROR));
     assert_eq!(drain_client(&mut c).len(), 2);
-    c.feed(&data(3, true));
+    feed_all(&mut c, &data(3, true));
     let events = drain_client(&mut c);
     assert!(events.is_empty(), "{events:?}");
     let response = C::Response {
@@ -1677,7 +1720,7 @@ fn late_data_on_a_stream_left_out_spares_the_others() {
 fn bad_responses_weigh_against_the_good_ones() {
     let bad_until_the_end = |good: u32| {
         let mut c = client_with_stream("GET");
-        let mut enc = Encoder::new(4096);
+        let mut enc = initial_encoder();
         for i in 0..1200u32 {
             let stream = c.send_request(&get("/"), true).unwrap().value();
             let status: &[u8] = if i % (good + 1) < good { b"204" } else { b"20" };
@@ -1704,11 +1747,11 @@ fn shutdown_still_requires_the_first_settings() {
             ack: false,
             payload: [0; 8],
         },
-        16384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
     )
     .unwrap();
-    c.feed(&wire);
+    feed_all(&mut c, &wire);
     assert_eq!(
         drain_client(&mut c),
         [C::Error(ConnErrorKind::Protocol(Violation::SettingsFirst))]
@@ -1724,8 +1767,13 @@ fn settings_must_be_legal_at_each_step() {
     ] {
         let mut c = client_with_stream("GET");
         let mut wire = vec![];
-        frame::settings_frame(&[(id, 1), (id, 0)], 16384, &mut wire).unwrap();
-        c.feed(&wire);
+        frame::settings_frame(
+            &[(id, 1), (id, 0)],
+            frame::DEFAULT_MAX_FRAME_SIZE,
+            &mut wire,
+        )
+        .unwrap();
+        feed_all(&mut c, &wire);
         assert_eq!(
             c.poll().unwrap_err().code(),
             ErrorCode::PROTOCOL_ERROR,
@@ -1780,12 +1828,12 @@ fn what_is_arriving_is_told_with_its_stream() {
     let mut c = ClientConn::new(Config::new());
     c.send_request(&get("/"), true).unwrap();
     c.send_request(&get("/"), true).unwrap();
-    c.feed(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    feed_all(&mut c, &[0, 0, 0, 4, 0, 0, 0, 0, 0]);
     let mut before = None;
     drain_client(&mut c);
     for (frame, [typed, known, whole]) in frames {
         for (at, byte) in frame.iter().enumerate() {
-            c.feed(&[*byte]);
+            feed_all(&mut c, &[*byte]);
             assert!(
                 !drain_client(&mut c)
                     .iter()
@@ -1807,13 +1855,13 @@ fn what_is_arriving_is_told_with_its_stream() {
     let mut c = ClientConn::new(Config::new());
     c.send_request(&get("/"), true).unwrap();
     c.send_request(&get("/"), true).unwrap();
-    c.feed(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-    c.feed(&[0, 0, 1, 1, 0, 0, 0, 0, 1, 0x88]);
-    c.feed(&[0, 0, 1, 9, 4, 0, 0, 0, 3]);
+    feed_all(&mut c, &[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    feed_all(&mut c, &[0, 0, 1, 1, 0, 0, 0, 0, 1, 0x88]);
+    feed_all(&mut c, &[0, 0, 1, 9, 4, 0, 0, 0, 3]);
     drain_client(&mut c);
     let stream = Some(one);
     assert_eq!(c.receiving(), Some(Fields { block: 0, stream }));
-    c.feed(&[0x88]);
+    feed_all(&mut c, &[0x88]);
     assert!(matches!(drain_client(&mut c)[..], [C::Error(_)]));
     assert_eq!(c.receiving(), None);
 }

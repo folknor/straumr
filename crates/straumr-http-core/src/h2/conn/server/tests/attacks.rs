@@ -20,9 +20,9 @@ fn test_browser_cancels_stay_under_the_reset_budget() {
     for i in 0..1000u32 {
         let id = 2 * i + 1;
         let mut c = Client::bare();
-        c.get(id, "/");
+        let _ = c.get(id, "/");
         if i % 5 == 0 {
-            c.frame(&Frame::RstStream {
+            let _ = c.frame(&Frame::RstStream {
                 stream: sid(id),
                 code: ErrorCode::CANCEL,
             });
@@ -52,7 +52,7 @@ fn test_attack_provoked_resets() {
         let mut c = Client::bare();
         for i in 0..1000u32 {
             let id = 2 * i + 1;
-            c.get(id, "/");
+            let _ = c.get(id, "/");
             c.wire
                 .extend_from_slice(&[0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             // The stream identifier is bytes 5 to 8 of the 13-byte frame.
@@ -72,7 +72,7 @@ fn test_attack_continuation_flood() {
     let attack = |config: Config| {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
-        c.frame(&Frame::Headers {
+        let _ = c.frame(&Frame::Headers {
             stream: sid(1),
             end_stream: true,
             end_headers: false,
@@ -81,7 +81,7 @@ fn test_attack_continuation_flood() {
             padding: None,
         });
         for _ in 0..10_000 {
-            c.frame(&Frame::Continuation {
+            let _ = c.frame(&Frame::Continuation {
                 stream: sid(1),
                 end_headers: false,
                 fragment: b"",
@@ -104,7 +104,7 @@ fn test_attack_header_block_too_large() {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
         let junk = vec![0x82u8; 16_000];
-        c.frame(&Frame::Headers {
+        let _ = c.frame(&Frame::Headers {
             stream: sid(1),
             end_stream: true,
             end_headers: false,
@@ -113,7 +113,7 @@ fn test_attack_header_block_too_large() {
             padding: None,
         });
         for _ in 0..10 {
-            c.frame(&Frame::Continuation {
+            let _ = c.frame(&Frame::Continuation {
                 stream: sid(1),
                 end_headers: false,
                 fragment: &junk,
@@ -138,7 +138,7 @@ fn test_attack_hpack_bomb_is_oversized() {
     let mut block = vec![0x40, 0x01, b'x', 0x7f, 0xf9, 0x1d];
     block.resize(block.len() + 3960, b'v');
     block.extend_from_slice(&[0xbe; 1000]);
-    c.frame(&Frame::Headers {
+    let _ = c.frame(&Frame::Headers {
         stream: sid(1),
         end_stream: true,
         end_headers: true,
@@ -165,7 +165,7 @@ fn control_flood(config: Config, frame: &Frame<'_>, count: usize) -> Vec<Ev> {
     let (mut conn, _) = open(config);
     let mut c = Client::bare();
     for _ in 0..count {
-        c.frame(frame);
+        let _ = c.frame(frame);
     }
     // The flood is fed in pieces with the output read between them, so the
     // unread-answer budget is not what stops it.
@@ -225,9 +225,9 @@ fn test_attack_empty_data_flood() {
     let attack = |config: Config| {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
-        c.post(1, &[]);
+        let _ = c.post(1, &[]);
         for _ in 0..20_000 {
-            c.data(1, b"", false);
+            let _ = c.data(1, b"", false);
         }
         let mut evs = run(&mut conn, &c.take());
         evs.retain(|e| matches!(e, Ev::Error(_)));
@@ -246,7 +246,7 @@ fn test_attack_ping_without_reading() {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
         for _ in 0..5000 {
-            c.frame(&Frame::Ping {
+            let _ = c.frame(&Frame::Ping {
                 ack: false,
                 payload: [0; 8],
             });
@@ -276,7 +276,7 @@ fn test_attack_stream_exhaustion_is_refused_not_queued() {
     let (mut conn, _) = open(Config::new());
     let mut c = Client::bare();
     for i in 0..150u32 {
-        c.get(2 * i + 1, "/");
+        let _ = c.get(2 * i + 1, "/");
     }
     let evs = run(&mut conn, &c.take());
     let requests = evs
@@ -327,7 +327,7 @@ fn test_attack_requests_without_reading() {
                 );
             }
             if give_up {
-                c.frame(&Frame::RstStream {
+                let _ = c.frame(&Frame::RstStream {
                     stream: sid(id),
                     code: ErrorCode::CANCEL,
                 });
@@ -378,7 +378,7 @@ fn test_attack_data_without_reading() {
     let upload = |reads: bool| {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
-        run(&mut conn, &c.post(1, &[]).take());
+        run_ok(&mut conn, &c.post(1, &[]).take());
         let wire = c.data(1, &[0; 16_384], false).take();
         for _ in 0..100 {
             if let Some(Ev::Error(e)) = run(&mut conn, &wire).last() {

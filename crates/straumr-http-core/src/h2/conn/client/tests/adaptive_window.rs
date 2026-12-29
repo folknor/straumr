@@ -3,21 +3,18 @@ use std::time::Duration;
 
 /// Moves the client's output into the server, and drains the server.
 fn to_server(c: &mut ClientConn, s: &mut ServerConn) {
-    let out = c.output().to_vec();
-    let n = s.feed(&out);
-    c.consume_output(n);
-    drain_server(s);
+    deliver(s, c.output(), usize::MAX, |s| {
+        let _ = drain_server(s);
+        Ok(())
+    })
+    .unwrap();
+    c.consume_output(c.output().len());
 }
+
 /// Moves all the server's output into the client; returns the body bytes.
 fn to_client(s: &mut ServerConn, c: &mut ClientConn, now: Option<Instant>) -> usize {
     let mut body = 0;
-    loop {
-        let out = s.output().to_vec();
-        if out.is_empty() {
-            return body;
-        }
-        let n = c.feed(&out);
-        s.consume_output(n);
+    deliver(c, s.output(), usize::MAX, |c| {
         for e in drain_client_at(c, now) {
             match e {
                 C::Data { data, .. } => body += data.len(),
@@ -25,7 +22,11 @@ fn to_client(s: &mut ServerConn, c: &mut ClientConn, now: Option<Instant>) -> us
                 _ => {}
             }
         }
-    }
+        Ok(())
+    })
+    .unwrap();
+    s.consume_output(s.output().len());
+    body
 }
 
 #[test]
@@ -213,12 +214,11 @@ impl Link {
         for _ in 0..milliseconds {
             self.now += Duration::from_millis(1);
             while let Some(bytes) = due(&mut self.up, self.now) {
-                let mut rest = &bytes[..];
-                while !rest.is_empty() {
-                    let n = self.server.feed(rest);
-                    rest = &rest[n..];
-                    drain_server(&mut self.server);
-                }
+                deliver(&mut self.server, &bytes, usize::MAX, |server| {
+                    let _ = drain_server(server);
+                    Ok(())
+                })
+                .unwrap();
             }
             let mut sent = true;
             while sent {
@@ -232,11 +232,8 @@ impl Link {
             self.server.consume_output(out.len());
             self.down.push_back((self.now + Self::HALF, out));
             while let Some(bytes) = due(&mut self.down, self.now) {
-                let mut rest = &bytes[..];
-                while !rest.is_empty() {
-                    let n = self.client.feed(rest);
-                    rest = &rest[n..];
-                    for event in drain_client_at(&mut self.client, Some(self.now)) {
+                deliver(&mut self.client, &bytes, usize::MAX, |client| {
+                    for event in drain_client_at(client, Some(self.now)) {
                         match event {
                             C::Data { stream, data, .. } => {
                                 *self.came.entry(stream).or_default() += data.len();
@@ -245,7 +242,9 @@ impl Link {
                             _ => {}
                         }
                     }
-                }
+                    Ok(())
+                })
+                .unwrap();
             }
             let out = self.client.output().to_vec();
             self.client.consume_output(out.len());

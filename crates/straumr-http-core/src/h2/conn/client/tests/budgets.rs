@@ -5,7 +5,7 @@ use super::*;
 
 fn encoded(f: &Frame<'_>) -> Vec<u8> {
     let mut wire = vec![];
-    frame::encode(f, 16_384, &mut wire).unwrap();
+    frame::encode(f, frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
     wire
 }
 
@@ -32,8 +32,8 @@ fn a_request_and_its_body_pay_for_control_frames() {
     let id = c.send_request(&get("/"), true).unwrap().value();
     assert_eq!(error_of(&mut c, &ping), None);
     let ok = [(&b":status"[..], &b"200"[..])];
-    headers(&mut c, &mut Encoder::new(4096), id, &ok, false);
-    c.feed(&data(id, false));
+    headers(&mut c, &mut initial_encoder(), id, &ok, false);
+    feed_all(&mut c, &data(id, false));
     assert_eq!(drain_client(&mut c).len(), 1);
     assert_eq!(error_of(&mut c, &ping), None);
     assert_eq!(error_of(&mut c, &ping), Some(ConnErrorKind::ControlFlood));
@@ -41,7 +41,7 @@ fn a_request_and_its_body_pay_for_control_frames() {
     let mut c = client(Config::new().control_budget(1, 1));
     let id = c.send_request(&get("/"), true).unwrap().value();
     assert_eq!(error_of(&mut c, &ping), None);
-    headers(&mut c, &mut Encoder::new(4096), id, &ok, false);
+    headers(&mut c, &mut initial_encoder(), id, &ok, false);
     assert_eq!(error_of(&mut c, &ping), Some(ConnErrorKind::ControlFlood));
 }
 
@@ -57,7 +57,7 @@ fn answers_to_cancelled_requests_are_no_flood() {
         c.reset(sid(id), ErrorCode::CANCEL);
     }
     c.consume_output(usize::MAX);
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     for &id in &ids {
         let fields = [(&b":status"[..], &b"200"[..])];
         assert!(headers(&mut c, &mut enc, id, &fields, false).is_empty());
@@ -82,7 +82,7 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
     for (come, due) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
         let mut c = client(Config::new().max_interim(2).control_budget(0, 0));
         let id = c.send_request(&get("/"), true).unwrap().value();
-        let mut enc = Encoder::new(4096);
+        let mut enc = initial_encoder();
         for i in 0..come {
             let status: &[u8] = if i == 2 { b"200" } else { b"103" };
             let events = headers(&mut c, &mut enc, id, &[(b":status", status)], false);
@@ -104,7 +104,7 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
 #[test]
 fn too_many_interim_heads_are_charged_as_a_reset() {
     let mut c = client(Config::new().max_interim(0).reset_budget(1, 0));
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let early = [(&b":status"[..], &b"103"[..])];
     for last in [false, true] {
         let id = c.send_request(&get("/"), true).unwrap().value();
@@ -129,7 +129,7 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
 #[test]
 fn a_client_without_reset_credit_finishes_what_it_has_begun() {
     let mut c = client(Config::new().reset_budget(0, 4));
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let ids: Vec<u32> = (0..3)
         .map(|_| c.send_request(&get("/"), true).unwrap().value())
         .collect();
@@ -173,7 +173,7 @@ fn a_client_without_reset_credit_finishes_what_it_has_begun() {
 #[test]
 fn received_responses_pay_for_resets() {
     let mut c = client(Config::new().reset_budget(3, 2));
-    let mut enc = Encoder::new(4096);
+    let mut enc = initial_encoder();
     let mut respond = |status: &[u8]| {
         let id = c.send_request(&get("/"), true).unwrap().value();
         let events = headers(&mut c, &mut enc, id, &[(b":status", status)], true);

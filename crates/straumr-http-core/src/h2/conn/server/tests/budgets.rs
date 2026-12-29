@@ -39,7 +39,7 @@ fn zero_update(stream: u8) -> Vec<u8> {
 #[test]
 fn every_control_frame_costs_the_same() {
     let mut settings = vec![];
-    frame::settings_frame(&[], 16_384, &mut settings).unwrap();
+    frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut settings).unwrap();
     let mut c = Client::bare();
     let frames = [
         ping(),
@@ -104,7 +104,7 @@ fn the_first_goaway_is_free() {
         code: ErrorCode::NO_ERROR,
         debug: b"",
     };
-    run(&mut conn, &Client::bare().get(1, "/").take());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
     let wire = Client::bare().frame(&goaway).take();
     assert_eq!(passes(&mut conn, &wire), (3, ConnErrorKind::ControlFlood));
 }
@@ -115,8 +115,8 @@ fn the_first_goaway_is_free() {
 fn acknowledgments_that_are_due_are_free() {
     let (mut conn, _) = open(Config::new().control_budget(0, 0));
     let mut c = Client::bare();
-    run(&mut conn, &c.get(1, "/").take());
-    run(
+    run_ok(&mut conn, &c.get(1, "/").take());
+    run_ok(
         &mut conn,
         &c.frame(&Frame::Settings(Settings::ack())).take(),
     );
@@ -199,14 +199,14 @@ fn a_control_frame_without_credit_has_no_effect() {
     let mut settings = vec![];
     frame::settings_frame(
         &[(SettingId::MAX_FRAME_SIZE, 20_000)],
-        16_384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut settings,
     )
     .unwrap();
     for wire in [ping(), settings] {
         let (mut conn, mut reader) = open(Config::new().control_budget(0, 0));
         let mut c = Client::bare();
-        run(&mut conn, &c.post(1, &[]).data(1, &[0; 10], false).take());
+        run_ok(&mut conn, &c.post(1, &[]).data(1, &[0; 10], false).take());
         let end = [Ev::Error(ConnErrorKind::ControlFlood)];
         assert_eq!(run(&mut conn, &wire), end);
         let code = ErrorCode::ENHANCE_YOUR_CALM;
@@ -287,8 +287,8 @@ fn without_reset_credit_the_open_requests_go_on() {
 
         // What comes for later streams is ignored, and costs what it does after any
         // shutdown: here all the credit there is, and none for a body.
-        c.get(9, "/").post(11, &[]).data(11, b"x", true);
-        c.frame(&Frame::RstStream {
+        let _ = c.get(9, "/").post(11, &[]).data(11, b"x", true);
+        let _ = c.frame(&Frame::RstStream {
             stream: sid(9),
             code: ErrorCode::CANCEL,
         });
@@ -300,7 +300,12 @@ fn without_reset_credit_the_open_requests_go_on() {
                 assert!(!conn.is_done());
                 let oversized = stream == 7;
                 if oversized {
-                    refuse(&mut conn, stream, wire[4] & flags::END_STREAM != 0);
+                    refuse(
+                        &mut conn,
+                        stream,
+                        wire[4] & flags::END_STREAM != 0,
+                        crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    );
                 } else {
                     no_content(&mut conn, stream);
                 }
@@ -385,7 +390,7 @@ fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
     let begin = || {
         let (mut conn, mut reader) = open(config);
         let mut c = Client::bare();
-        run(&mut conn, &c.get(1, "/").get(3, "/").take());
+        run_ok(&mut conn, &c.get(1, "/").get(3, "/").take());
         conn.shutdown();
         assert_eq!(reader.read(&mut conn).len(), 2);
         (conn, reader)
@@ -437,7 +442,7 @@ fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
 fn an_ack_confirms_the_output_before_its_ping() {
     for probe_first in [false, true] {
         let (mut conn, _) = open(Config::new().control_budget(0, 0));
-        run(&mut conn, &Client::bare().get(1, "/").take());
+        run_ok(&mut conn, &Client::bare().get(1, "/").take());
         assert_eq!(conn.acknowledged(), 0);
         conn.shutdown();
         let shutdown = conn.output_end();
@@ -487,17 +492,17 @@ fn an_error_of_the_connection_is_all_that_is_told() {
 /// One reset for each request, whatever becomes of it.
 #[test]
 fn an_oversized_request_costs_one_reset() {
-    let too_large = crate::Status::new(431).unwrap();
-    type Ending = fn(&mut ServerConn, u32, crate::Status) -> Vec<Ev>;
+    let too_large = crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE;
+    type Ending = fn(&mut ServerConn, u32, crate::FinalStatus) -> Vec<Ev>;
     // Each with what stands for its output while that is unread: a slot, or an
     // answer.
     let ways: [(bool, (usize, usize), Ending); 8] = [
-        (true, (1, 0), |conn, id, _| {
-            refuse(conn, id, true);
+        (true, (1, 0), |conn, id, status| {
+            refuse(conn, id, true, status);
             vec![]
         }),
-        (false, (1, 0), |conn, id, _| {
-            refuse(conn, id, false);
+        (false, (1, 0), |conn, id, status| {
+            refuse(conn, id, false, status);
             vec![]
         }),
         (true, (1, 0), |conn, id, _| {
@@ -507,12 +512,12 @@ fn an_oversized_request_costs_one_reset() {
         // The client gives it up: before the answer, in it, and behind it.
         (false, (0, 0), |conn, id, _| run(conn, &rst(id))),
         (true, (0, 1), |conn, id, status| {
-            let sent = conn.send_headers(sid(id), status, &[], false);
+            let sent = conn.send_headers(sid(id), status.as_status(), &[], false);
             assert_eq!(sent, Ok(ResponsePlan::Body));
             run(conn, &rst(id))
         }),
-        (false, (0, 1), |conn, id, _| {
-            refuse(conn, id, true);
+        (false, (0, 1), |conn, id, status| {
+            refuse(conn, id, true, status);
             run(conn, &rst(id))
         }),
         // What follows is at fault, before the answer and in it.
@@ -520,7 +525,7 @@ fn an_oversized_request_costs_one_reset() {
             run(conn, &zero_update(u8::try_from(id).unwrap()))
         }),
         (false, (0, 1), |conn, id, status| {
-            let sent = conn.send_headers(sid(id), status, &[], false);
+            let sent = conn.send_headers(sid(id), status.as_status(), &[], false);
             assert_eq!(sent, Ok(ResponsePlan::Body));
             run(conn, &Client::bare().headers(id, &[], false).take())
         }),
@@ -570,7 +575,7 @@ fn updates_for_a_body_can_all_come_after_it() {
     wire.wire.extend_from_slice(crate::H2_PREFACE);
     frame::settings_frame(
         &[(SettingId::INITIAL_WINDOW_SIZE, BODY)],
-        16_384,
+        frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire.wire,
     )
     .unwrap();
@@ -598,7 +603,7 @@ fn updates_beyond_the_body_sent_are_control_frames() {
     for stream in [0, 1, 5] {
         let (mut conn, _) = open(Config::new().control_budget(3, 0));
         let mut c = Client::bare();
-        run(&mut conn, &c.get(5, "/").take());
+        run_ok(&mut conn, &c.get(5, "/").take());
         let sent = conn.send_headers(sid(5), crate::status::OK, &[], false);
         assert_eq!(sent, Ok(ResponsePlan::Body));
         assert_eq!(conn.send_data(sid(5), &[0; 1025], true), Ok(1025));
@@ -613,7 +618,7 @@ fn updates_beyond_the_body_sent_are_control_frames() {
 fn updates_of_both_windows_share_their_credit() {
     for order in [[1, 1, 0], [0, 0, 1], [0, 1, 1]] {
         let (mut conn, _) = open(Config::new().control_budget(0, 0));
-        run(&mut conn, &Client::bare().get(1, "/").take());
+        run_ok(&mut conn, &Client::bare().get(1, "/").take());
         let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
         assert_eq!(sent, Ok(ResponsePlan::Body));
         assert_eq!(conn.send_data(sid(1), &[0; 1024], true), Ok(1024));
@@ -635,7 +640,7 @@ fn nothing_follows_refused_trailers_for_free() {
     for frame in after {
         let (mut conn, _) = open(Config::new().control_budget(0, 0));
         let mut c = Client::bare();
-        run(&mut conn, &c.post(1, &[]).take());
+        run_ok(&mut conn, &c.post(1, &[]).take());
         let evs = run(&mut conn, &bad(&mut c));
         assert!(matches!(evs.as_slice(), [Ev::Reset { .. }]), "{evs:?}");
         let end = [Ev::Error(ConnErrorKind::ControlFlood)];
@@ -660,8 +665,8 @@ fn a_refused_goaway_is_not_the_latest() {
         (7, ConnErrorKind::Protocol(Violation::GoAwayRaised)),
     ] {
         let (mut conn, _) = open(Config::new().control_budget(0, 0));
-        run(&mut conn, &goaway(5, ErrorCode::NO_ERROR));
-        run(&mut conn, &Client::bare().get(1, "/").take());
+        run_ok(&mut conn, &goaway(5, ErrorCode::NO_ERROR));
+        run_ok(&mut conn, &Client::bare().get(1, "/").take());
         let refused = goaway(last, ErrorCode::INTERNAL_ERROR);
         assert_eq!(run(&mut conn, &refused), [Ev::Error(error)]);
         let latest = conn.peer_goaway().unwrap();
@@ -730,13 +735,13 @@ fn a_reset_after_the_response_is_free_once() {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
         let request = if end { c.get(1, "/") } else { c.post(1, &[]) };
-        run(&mut conn, &request.take());
+        run_ok(&mut conn, &request.take());
         let sent = conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true);
         assert_eq!(sent, Ok(ResponsePlan::Ended));
         if !unread {
             conn.consume_output(usize::MAX);
         }
-        run(&mut conn, &rst(1));
+        run_ok(&mut conn, &rst(1));
         assert_eq!(conn.unread_answers.len(), usize::from(unread));
         let end = [Ev::Error(ConnErrorKind::ControlFlood)];
         assert_eq!(run(&mut conn, &rst(1)), end);
@@ -810,9 +815,9 @@ fn released_credit_counts_at_the_next_data() {
         .unwrap();
     let (mut conn, _) = open(config);
     let mut c = Client::bare();
-    c.post(1, &[]);
+    let _ = c.post(1, &[]);
     for _ in 0..3 {
-        c.data(1, &[0; 16_384], false);
+        let _ = c.data(1, &[0; 16_384], false);
     }
     assert_eq!(run(&mut conn, &c.take()).len(), 4);
     conn.release(sid(1), 3 * 16_384);
@@ -838,7 +843,7 @@ fn a_field_block_may_be_as_large_as_its_limits() {
     let request = |config: Config, empty: usize| {
         let (mut conn, _) = open(config);
         let mut c = Client::bare();
-        c.frame(&Frame::Headers {
+        let _ = c.frame(&Frame::Headers {
             stream: sid(1),
             end_stream: true,
             end_headers: false,
@@ -847,7 +852,7 @@ fn a_field_block_may_be_as_large_as_its_limits() {
             padding: None,
         });
         for n in 0..=empty {
-            c.frame(&Frame::Continuation {
+            let _ = c.frame(&Frame::Continuation {
                 stream: sid(1),
                 end_headers: n == empty,
                 fragment: if n == empty { &block[2..] } else { b"" },
@@ -890,22 +895,22 @@ fn a_single_released_byte_keeps_either_window_moving() {
         for early in [false, true] {
             let (mut conn, mut reader) = open(config);
             let mut c = Client::bare();
-            c.post(1, &[]);
+            let _ = c.post(1, &[]);
             for _ in 0..3 {
-                c.data(1, &[0; 16_384], false);
+                let _ = c.data(1, &[0; 16_384], false);
             }
-            run(&mut conn, &c.take());
+            run_ok(&mut conn, &c.take());
             if early {
                 conn.release(sid(1), 1);
             }
             assert!(reader.read(&mut conn).is_empty());
-            run(&mut conn, &c.data(1, &[0; 16_383], false).take());
+            run_ok(&mut conn, &c.data(1, &[0; 16_383], false).take());
             if !early {
                 conn.release(sid(1), 1);
             }
             let update = [Out::Window { stream, inc: 1 }];
             assert_eq!(reader.read(&mut conn), update);
-            run(&mut conn, &c.data(1, b"x", false).take());
+            run_ok(&mut conn, &c.data(1, b"x", false).take());
             conn.release(sid(1), 1);
             assert_eq!(reader.read(&mut conn), update);
         }
@@ -917,7 +922,7 @@ fn response_ends_retire_in_wire_order_even_when_requests_finish_in_reverse() {
     for already_sent in [false, true] {
         let (mut conn, _) = open(Config::new());
         let mut c = Client::bare();
-        run(&mut conn, &c.post(1, &[]).get(3, "/").take());
+        run_ok(&mut conn, &c.post(1, &[]).get(3, "/").take());
         let end = |conn: &mut ServerConn, id| {
             assert_eq!(
                 conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true),
@@ -928,7 +933,7 @@ fn response_ends_retire_in_wire_order_even_when_requests_finish_in_reverse() {
         let first = conn.output().len();
         end(&mut conn, 3);
         conn.consume_output(first - usize::from(!already_sent));
-        run(&mut conn, &c.data(1, b"", true).take());
+        run_ok(&mut conn, &c.data(1, b"", true).take());
         assert_eq!(conn.closing.contains(1), !already_sent);
         if !already_sent {
             conn.consume_output(1);
@@ -944,7 +949,7 @@ fn response_ends_retire_in_wire_order_even_when_requests_finish_in_reverse() {
 fn a_peer_reset_retires_both_claims_on_a_local_reset() {
     for sent in [false, true] {
         let (mut conn, _) = open(Config::new().control_budget(0, 0));
-        run(&mut conn, &Client::bare().post(1, &[]).take());
+        run_ok(&mut conn, &Client::bare().post(1, &[]).take());
         conn.reset(sid(1), ErrorCode::CANCEL);
         let boundary = conn.output().len();
         conn.consume_output(boundary - usize::from(!sent));

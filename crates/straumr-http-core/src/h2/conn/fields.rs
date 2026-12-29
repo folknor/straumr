@@ -518,7 +518,8 @@ pub(super) fn check_response(
 mod tests {
 
     use super::*;
-    use crate::h2::hpack::{Decoder, Encoder};
+    use crate::h2::hpack::Encoder;
+    use crate::h2::tests::initial_decoder;
 
     fn list(fields: &[(&[u8], &[u8])]) -> HeaderList {
         let mut block = vec![];
@@ -527,7 +528,7 @@ mod tests {
             &mut block,
         );
         let mut l = HeaderList::new(64 * 1024);
-        Decoder::new(4096).decode(&block, &mut l).unwrap();
+        initial_decoder().decode(&block, &mut l).unwrap();
         l
     }
 
@@ -997,7 +998,7 @@ mod tests {
         let mut block = vec![];
         Encoder::new(0).encode(sent, &mut block);
         let mut l = HeaderList::new(64 * 1024);
-        Decoder::new(4096).decode(&block, &mut l).unwrap();
+        initial_decoder().decode(&block, &mut l).unwrap();
         let size = l.size();
         assert_eq!(size, sent.iter().map(HeaderField::size).sum::<usize>());
         for check in [check_regular, check_response_field] {

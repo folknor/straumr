@@ -141,7 +141,7 @@ fn a_mark_on_host_goes_on_with_the_authority() {
         (Some(false), None),
     ] {
         let mut block = vec![];
-        Encoder::new(4096).encode(
+        initial_encoder().encode(
             [
                 HeaderField::new(b":method", b"GET"),
                 HeaderField::new(b":scheme", b"https"),
@@ -162,7 +162,7 @@ fn a_mark_on_host_goes_on_with_the_authority() {
                 fragment: &block,
                 padding: None,
             },
-            16384,
+            frame::DEFAULT_MAX_FRAME_SIZE,
             &mut wire,
         )
         .unwrap();
