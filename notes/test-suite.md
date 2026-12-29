@@ -196,14 +196,6 @@ Add plan-level tests independent of the implementation's availability constants.
 
 Outside the suites covered by `server-web-test-sockets`, direct TCP binds and connects remain in `crates/straumr-server/tests`, including `runtime.rs`, `stub.rs` and `web_alloc.rs`. Review those sites before widening the rule. Move ordinary loopback setup and bounded clients into the shared harness, keeping narrow exceptions where the test exercises the listener itself or needs control of the socket. Distinguish Tokio connects already bounded by a surrounding deadline.
 
-## TST-106 - Web tests are gated and grouped by accident
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-* `tests/web.rs` includes `web/coding.rs` only with compression. Inside it `no_field_and_an_empty_one_are_not_the_same` is gated for files **or** compression. A files-only build never reaches that test. Put preference tests in a module enabled whenever coding is built. Keep `coding_aliases_exclusions_and_ties_agree` as cross-provider coverage. It exercises shared ranking and independently produced response metadata.
-* Move the unrelated forwarding, session, extraction, conditional, admission and shutdown cases out of the root web test file into suites by behavior. Keep the wire helper that compares in-memory exchange with a blocking peer. Share the response cases across `tests/filter.rs`, `tests/in_process.rs`, `tests/streams.rs` and wire suites where the expected outcome really is common. Explicitly vary unspecified versus zero, length-changing filters, pending trailers, HEAD, replacement after upload failure and caught producer errors.
-* Add construction tests for invalid and duplicate asset validators, coding slots independent of preference permutation, typed registration failures across execution modes, and nested decoration. Keep `conditional`'s full-precision ranges, multipart's all-cut oracle, SSE's split BOM and heartbeat tests, and DEFLATE's independent inflate, flush and reuse checks. Those test observable behavior or independent implementations. They should survive the ownership changes.
-
 # WebSocket
 
 ## TST-108 - The audit of allocations sees less than it claims

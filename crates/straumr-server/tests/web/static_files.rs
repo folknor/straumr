@@ -422,3 +422,49 @@ fn web_contract_file_names_at_the_filesystem_limit() {
         assert_eq!(reply.response().status(), expected, "{:?}", reply.error());
     }
 }
+
+#[test]
+fn representation_selection_ignores_storage_order() {
+    use files::{Asset, Embedded};
+    use straumr_http_core::ContentCoding::*;
+    let mut assets = [
+        Asset {
+            data: b"plain",
+            encoding: Identity,
+            etag: r#""p""#,
+        },
+        Asset {
+            data: b"br",
+            encoding: Br,
+            etag: r#""b""#,
+        },
+        Asset {
+            data: b"gzip",
+            encoding: Gzip,
+            etag: r#""g""#,
+        },
+        Asset {
+            data: b"zstd",
+            encoding: Zstd,
+            etag: r#""z""#,
+        },
+    ];
+    for _ in 0..assets.len() {
+        assets.rotate_left(1);
+        let files = Embedded::new("text/plain", &assets).unwrap();
+        for (offers, bytes, tag) in [
+            ("", "plain", "p"),
+            ("*", "zstd", "z"),
+            ("gzip, br;q=0.1", "gzip", "g"),
+            ("br, gzip;q=0.1", "br", "b"),
+        ] {
+            let request = head(&format!("Accept-Encoding: {offers}\r\n"));
+            let reply = files.serve(&request.view());
+            assert_eq!(reply.response().body_bytes(), Some(bytes.as_bytes()));
+            assert_eq!(
+                reply.response().header_value("etag"),
+                Some(format!("\"{tag}\"").as_bytes())
+            );
+        }
+    }
+}
