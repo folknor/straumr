@@ -148,7 +148,7 @@ impl Gate {
     }
 
     /// What the attendant is to do next. It is called for all that comes later.
-    fn duty(&self, now: Instant, waker: &Waker) -> Duty {
+    fn duty(&self, now: Instant, waker: &Waker, turn: Duration) -> Duty {
         let mut state = self.0.lock();
         state.attendant = Some(waker.clone());
         let open = !matches!(
@@ -187,7 +187,7 @@ impl Gate {
                 hold: Hold::Open(end),
                 ..
             }) => {
-                let end = *end.get_or_insert_with(|| Deadline::after(now, OFFER_TIME));
+                let end = *end.get_or_insert_with(|| Deadline::after(now, turn));
                 if end.passed(now) {
                     return Duty::Wake(state.pass());
                 }
@@ -377,7 +377,7 @@ impl Spot {
     }
 
     /// Whoever waits calls this before its poll ends.
-    pub fn attend(&self, home: &Home, clock: &Arc<dyn Clock>) {
+    pub fn attend(&self, home: &Home, clock: &Arc<dyn Clock>, turn: Duration) {
         home.attend(|| {
             let mut state = self.gate.0.lock();
             if state.attended || state.failure.is_some() {
@@ -386,6 +386,7 @@ impl Spot {
             state.attended = true;
             drop(state);
             Some(Attendant {
+                turn,
                 gate: Arc::downgrade(&self.gate),
                 alarm: Cutoff::after(Arc::clone(clock), Duration::MAX).alarm(),
                 over: false,
@@ -459,6 +460,7 @@ enum Duty {
 /// See [`Gate`]. It is there from before it is spawned, so that a runtime that takes no more
 /// tasks is noticed too. It keeps the gate only while it is polled.
 struct Attendant {
+    turn: Duration,
     gate: Weak<Gate>,
     alarm: Alarm,
     over: bool,
@@ -474,7 +476,7 @@ impl Future for Attendant {
         };
         loop {
             let now = straumr_time::now(self.alarm.cutoff().clock().as_ref());
-            let end = match gate.duty(now, cx.waker()) {
+            let end = match gate.duty(now, cx.waker(), self.turn) {
                 Duty::Over => {
                     self.over = true;
                     return Poll::Ready(());
@@ -492,7 +494,7 @@ impl Future for Attendant {
                     let Some(dial) = dial.upgrade() else {
                         return Poll::Pending;
                     };
-                    let Some(end) = dial.help(now) else {
+                    let Some(end) = dial.help(now, self.turn) else {
                         // Others have their turn on this thread as well.
                         cx.waker().wake_by_ref();
                         return Poll::Pending;

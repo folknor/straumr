@@ -26,6 +26,7 @@ pub(super) struct Pool {
     /// runtimes need not share one.
     count: Arc<session::Sequence>,
     slots: Arc<Slots>,
+    turn: Duration,
     max_origins: usize,
     max_connections_per_host: usize,
     max_idle: usize,
@@ -184,12 +185,12 @@ impl Origin {
     }
 
     /// The connections of the route have it too.
-    fn waiting(&mut self, route: &RouteKey) -> Arc<Waiting> {
+    fn waiting(&mut self, route: &RouteKey, turn: Duration) -> Arc<Waiting> {
         if let Some(waiting) = self.waiting.get(route).and_then(Weak::upgrade) {
             return waiting;
         }
         self.waiting.retain(|_, w| w.strong_count() > 0);
-        let waiting = Arc::default();
+        let waiting = Arc::new(Waiting::new(turn));
         self.waiting.insert(route.clone(), Arc::downgrade(&waiting));
         waiting
     }
@@ -379,7 +380,7 @@ impl DialTicket {
             drop(origins);
             return Err(Error::invariant());
         };
-        let waiting = origin.waiting(&route);
+        let waiting = origin.waiting(&route, pool.turn);
         let opened = entry.join(Arc::clone(&origin.idle_room), waiting, &pool.count);
         origin.connections.push(Connection {
             route,
@@ -438,6 +439,7 @@ impl Pool {
             origins: PoolLock::default(),
             count: Arc::default(),
             slots: Slots::new(cfg.limits.connections, purpose),
+            turn: OFFER_TIME,
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
@@ -639,7 +641,7 @@ impl Pool {
             if shares && place.is_none() {
                 // Only now, or a pump would offer places to a caller that waits for nothing,
                 // and arm a timer for each.
-                let joined = waiter.insert(origin.waiting(&route.key).join(route.after));
+                let joined = waiter.insert(origin.waiting(&route.key, self.turn).join(route.after));
                 place = origin.reserve(&route, now, Claim::Waiter(joined));
             }
             if let Some(reservation) = place {
@@ -760,14 +762,14 @@ impl Pool {
                     continue;
                 }
                 if mine.is_some() {
-                    let end = || Cutoff::after(Arc::clone(clock), OFFER_TIME).alarm();
+                    let end = || Cutoff::after(Arc::clone(clock), self.turn).alarm();
                     if patience.get_or_insert_with(end).poll(cx).is_ready() {
                         over = true;
                         continue;
                     }
                     own.leave_open();
                 } else {
-                    own.attend(home, clock);
+                    own.attend(home, clock, self.turn);
                 }
                 return Poll::Pending;
             }

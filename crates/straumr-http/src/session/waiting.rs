@@ -31,8 +31,13 @@ use straumr_base::{
 /// A caller that makes its request again after a connection was lost wants none that
 /// was in the pool before that. It has its turn like the others, and is offered
 /// places on later connections only.
-#[derive(Default)]
-pub(crate) struct Waiting(WaitingLock<Table>);
+pub(crate) struct Waiting(WaitingLock<Table>, Duration);
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self::new(OFFER_TIME)
+    }
+}
 
 #[derive(Default)]
 struct Table {
@@ -151,6 +156,10 @@ impl Drop for Calls {
 }
 
 impl Waiting {
+    pub(crate) fn new(turn: Duration) -> Self {
+        Self(WaitingLock::default(), turn)
+    }
+
     fn lock(&self) -> RankedGuard<'_, Table> {
         self.0.lock()
     }
@@ -253,7 +262,7 @@ impl Waiting {
             if offer.cap.ptr_eq(cap) {
                 let end = offer
                     .end
-                    .get_or_insert_with(|| Deadline::after(now, OFFER_TIME));
+                    .get_or_insert_with(|| Deadline::after(now, self.1));
                 next = next.min(*end);
             }
         }

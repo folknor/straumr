@@ -404,7 +404,7 @@ async fn who_finds_a_place_at_once_never_waits() {
         .connected(transport, &settings(&cfg), end.clock())
         .unwrap();
     let route = RouteKey(Shared, home.id());
-    let waiting = pool.lock().get_mut(&a).unwrap().waiting(&route);
+    let waiting = pool.lock().get_mut(&a).unwrap().waiting(&route, pool.turn);
     let before = waiting.joined();
     assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
     assert_eq!(waiting.joined(), before);
@@ -812,6 +812,11 @@ async fn an_excess_connection_is_the_first_to_give_way() {
 /// its turn. That one dials then.
 #[tokio::test(start_paused = true)]
 async fn callers_that_are_parked_cost_the_last_no_more_than_their_turns() {
+    for turn in [OFFER_TIME, Duration::from_millis(43)] {
+        parked_turns(turn).await;
+    }
+}
+async fn parked_turns(turn: Duration) {
     const PARKED: u32 = 25;
     let mut cfg = Config {
         idle_pool: Some(IdlePool {
@@ -821,7 +826,8 @@ async fn callers_that_are_parked_cost_the_last_no_more_than_their_turns() {
         ..Config::default()
     };
     cfg.limits.h2_streams = 1;
-    let pool = Pool::new(&cfg, ClientPurpose::Application);
+    let mut pool = Pool::new(&cfg, ClientPurpose::Application);
+    Arc::get_mut(&mut pool).unwrap().turn = turn;
     let (a, home) = (key("a.test"), home());
     let end = Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(60));
     let [idle, way] = two_ways();
@@ -850,9 +856,9 @@ async fn callers_that_are_parked_cost_the_last_no_more_than_their_turns() {
     }
     let last = checkout(&way);
     drop(held);
-    assert!(OFFER_TIME * PARKED > EXCESS_TIME);
+    assert!(turn * PARKED > EXCESS_TIME);
     drop(_stalled);
-    let got = paused::within(OFFER_TIME * (PARKED + 5), last).await;
+    let got = paused::within(turn * (PARKED + 5), last).await;
     assert!(
         got.expect("it waits for somebody who is not polled")
             .is_ok()
@@ -1676,4 +1682,22 @@ async fn eviction_in_another_origin_can_require_a_fresh_lookup() {
     assert!(ways.known_way("/unseen").is_none());
     ways.learn(ways.ask("/unseen"), &one);
     assert!(ways.known_way("/unseen") == Some(one));
+}
+
+#[cfg(feature = "blocking")]
+#[tokio::test]
+async fn settings_path_budget_counts_both_homes() {
+    let mut ways = Ways::new(Config::default());
+    let [one, two] = two_ways();
+    ways.learn(ways.ask("/same"), &one);
+    for i in 1..KNOWN_PATHS {
+        ways.learn(ways.ask(&format!("/{i}")), &one);
+    }
+    assert!(ways.known_way("/same") == Some(one));
+    ways.home = Home::Thread;
+    ways.learn(ways.ask("/same"), &two);
+    assert!(ways.known_way("/same") == Some(two));
+    ways.home = home();
+    assert!(ways.known_way("/same").is_none());
+    assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);
 }
