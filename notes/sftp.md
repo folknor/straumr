@@ -47,12 +47,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 # Local files
 
-## SFT-041 - Being a regular file does not make the target ours
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Regular-file checks do not give ownership of the destination.** `open_regular` follows links with metadata and open, then checks the opened object. Unix requests NONBLOCK for FIFO replacement. Other platforms have no equivalent precaution here. Metadata and open are separate, so a path can change between them, and a regular target reached through a link passes both checks. `open_target` can shorten that target. Newly created files use host permissions and inherited ACLs. These choices are significant for a shared directory. Offer explicit replace versus create-new behavior and a directory-relative, link-policy-aware opener for callers needing confinement. Refuse unsupported guarantees. Test pre-existing links, replacement between checks via an injected opener, creation permissions and unsupported hosts. `RemoteName::as_local` only filters spelling. It cannot certify uniqueness, length limits, access rights or containment. I found no production writes to tool caches, build output or ignored scratch areas. Local writes belong at the caller's authorized target and remote staging in the destination directory.
-
 # Starting ssh
 
 ## SFT-059 - Checked and unchecked settings have the same types

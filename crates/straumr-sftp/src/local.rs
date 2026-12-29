@@ -137,6 +137,49 @@ impl AsRef<Path> for LocalPath {
 }
 
 impl LocalPath {
+    /// Create an exclusive destination under trusted parents. Pass the returned
+    /// file to the streaming download method. Existing names, including dangling
+    /// links, fail. Unix requests mode 0600. Other hosts inherit access controls.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "exclusive creation cannot open an existing device or pipe"
+    )]
+    pub fn create_new(&self) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.write(true).create_new(true).open(&self.0)
+    }
+
+    /// Create one new file relative to an already opened directory, without
+    /// following links or resolving any intermediate name. The file stays bound
+    /// to the opened object even if someone subsequently replaces its name.
+    /// Unix requests mode 0600. Other hosts return Unsupported.
+    pub fn create_new_in(directory: &File, name: &Path) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            if name.file_name() != Some(name.as_os_str()) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            Ok(openat(
+                directory,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?
+            .into())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (directory, name);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     /// Resolve a name relative to an absolute base without consulting the current directory.
     /// An absolute name overrides the base. Drive-relative names are refused.
     pub fn under(base: &Path, name: &Path) -> io::Result<Self> {
@@ -280,6 +323,49 @@ pub(crate) use tokio::{TokioFile, at_rest, open_upload as open_tokio_upload};
 mod open_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn exclusive_targets_never_reopen_existing_names() {
+        let dir = straumr_test_support::Scratch::new("sftp-exclusive");
+        let target = LocalPath::under(dir.path(), Path::new("target")).unwrap();
+        target.create_new().unwrap().write_all(b"old").unwrap();
+        assert_eq!(
+            target.create_new().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let directory = File::open(dir.path()).unwrap();
+            symlink("target", dir.path().join("link")).unwrap();
+            for bad in [
+                "target",
+                "link",
+                "../escape",
+                "./new",
+                "foo/bar",
+                "new/",
+                "..",
+                "",
+            ] {
+                assert!(LocalPath::create_new_in(&directory, Path::new(bad)).is_err());
+            }
+            let mut file = LocalPath::create_new_in(&directory, Path::new("new")).unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+            let new = dir.path().join("new");
+            std::fs::remove_file(&new).unwrap();
+            symlink("target", &new).unwrap();
+            file.write_all(b"another").unwrap();
+        }
+        #[cfg(not(unix))]
+        assert_eq!(
+            LocalPath::create_new_in(&File::open(target.as_ref()).unwrap(), Path::new("new"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(std::fs::read(target).unwrap(), b"old");
+    }
 
     #[test]
     fn local_names_keep_their_base_and_last_component() {
