@@ -51,7 +51,6 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 pub struct Encoder {
     table: Table,
     limit: usize,
-    peer_max: usize,
     /// Size updates to send at the start of the next block: the smallest
     /// size the table had since the last block, and the size it has now.
     pending: Option<(usize, usize)>,
@@ -67,7 +66,6 @@ impl Encoder {
         Self {
             table: Table::new(size),
             limit,
-            peer_max,
             // The peer's decoder starts at 4096; tell it about a smaller
             // table before the first field.
             pending: (size != peer_max).then_some((size, size)),
@@ -90,7 +88,6 @@ impl Encoder {
     /// Applies the peer's `SETTINGS_HEADER_TABLE_SIZE`. The change is
     /// signalled at the start of the next block.
     pub fn set_peer_max_size(&mut self, peer_max: usize) {
-        self.peer_max = peer_max;
         let size = self.limit.min(peer_max);
         if size == self.table.max() {
             return;

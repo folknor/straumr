@@ -573,12 +573,6 @@ Separate wire DATA octets (including padding), content octets and credit. `Strea
 
 Give the stream index admission and retirement. Today send_request and request_block duplicate initial window and accounting setup. close_if_done, give_up, reset, peer RST and GOAWAY removal all release held credit and decide independently whether to remember late frames, retain a closing slot, count an answer or emit an event. These outcomes legitimately differ. Make retirement consume a stream and a typed reason and return the actions together. Preserve Ordered's two indexes and wire-order retirement despite reverse request completion. Put the client allocator and server pending-priority/slot state on the corresponding roles.
 
-## MSG-072 - The budget of a field list is set again for each block
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Field list setup repeats work with no second policy.** `with_config` sets the list budget and `field_block` writes the same value before every decode. Neither clearing nor idle shrinking changes the budget. The only live config mutations in the engine are the two windows. Keep the connection's list budget fixed at construction and test it across multiple blocks and idle shrink. The standalone `HeaderList::set_budget` remains useful. Likewise `field_block` moves the entire block out and back although decode takes disjoint fields and borrows the block immutably. Direct field borrowing removes the restoration obligation. The analogous move in `step` currently serves a different purpose because the handler takes the whole connection.
-
 ## MSG-073 - The growth of the window depends on which poll is called
 
 *Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -588,16 +582,6 @@ Give the stream index admission and retirement. Today send_request and request_b
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 Resolve Config into immutable local policy and role-specific startup settings. Put changing advertised windows in flow state. grow_window currently mutates config, mixing the initial choice with the adaptive result. Give fixed and adaptive operation an explicit choice. Switching between poll_at and poll can abandon an outstanding sample. Keep the supplied clock and sans-IO contract.
-
-## MSG-074 - Cleaning up while idle rests on a guess about the standard library
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**The claim that all chosen numbers have one home has another exception.** `conn/ordered.rs::root` estimates an empty tree as eleven entries. This encodes a standard library implementation detail and omits node overhead. `Ordered::shrink_idle_above` estimates just the map when deciding about the map and its position set. The effective retention threshold shifts with layout, toolchain and target. The effect is silent retention or extra allocations. Prefer a policy about retaining empty indexes with no dependency on node size, or name the estimate in tuning and describe it as approximate. Test the decision at zero and at a generous threshold. An exact portable node size cannot be enforced through the collection API.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`ordered::root` also bakes in an estimate of the standard library's node size. Treat this as a retention heuristic and put trimming next to each store.
 
 ## MSG-075 - Heads that nobody drains grow the output without a limit
 
@@ -610,16 +594,6 @@ Resolve Config into immutable local policy and role-specific startup settings. P
 *Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 **The advertised setting range assumes wide allocations.** `Setting::HeaderBlock` and `Setting::Output` allow `u32::MAX`. A contiguous byte vector on a 32-bit target cannot represent that capacity. `append_block` and the output writers grow ordinary vectors. Even on wider targets the settings are no guarantee of available memory. Validate representability with framing overhead at configuration time, and use fallible reservations where a refusal is required. Test arithmetic with a supplied synthetic address-space ceiling and run the boundary checks on a 32-bit build if supported. A check cannot promise available physical memory. The defaults are much smaller.
-
-## MSG-077 - A failed write of a frame goes unnoticed in a release build
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Internal encode failures disappear in release builds.** `send_preface`, `grow_window` and `write_frame` retain a `Result` only for `debug_assert!`. Subsequent state updates can count an unwritten SETTINGS or answer. The values inspected are checked or constructed to fit today. This is a maintenance hazard, not evidence of a current failing frame. Separate validated internal writes from fallible public frame construction, or carry a terminal internal error to the driver before committing counters. Enforce with typed constructors and a text rule for encoder results used only by debug assertions. Check that `MAX_DEBUG` plus the GOAWAY fixed payload always fits the minimum peer maximum.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`Connection::write_frame`, send_preface and grow_window rely on debug assertions for fallible encoding. In a release build an unexpected encoding failure would let the state transition proceed without its bytes. Make internally prepared frames infallible to append or propagate the failure before committing the corresponding accounting. Keep the public raw codec fallible.
 
 ## MSG-078 - One module owns every part of a connection
 
@@ -692,16 +666,6 @@ HeaderField::size, table Entry::size, insert, insert_with_name_of and decoder's 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `hpack/int.rs::decode` bounds continuation bytes, while encode accepts arbitrary usize. Encoder::new caps table updates but string lengths have no corresponding check. At sufficiently large raw string lengths the standalone encoder can produce an integer outside its own decoder's domain. This concerns the standalone API and unusually large local fields. The normal connection list limits are much lower. Make the supported integer domain explicit at preparation time, before changing the encoder table.
-
-## MSG-085 - One field of the encoder has no reader
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**One private field has no behavioral reader.** `hpack/encoder.rs::Encoder::peer_max` is initialized and assigned in `set_peer_max_size`. Both computations read the local variable or argument. The current maximum comes from the table and pending changes come from `pending`. Only derived Clone and Debug carry the stored value along. Remove it unless its diagnostic value is intentional, in which case make that purpose explicit. The existing repeated-settings and HPACK rebound tests exercise the necessary state. A source rule can ban the field, but review is better suited to distinguishing diagnostic state from redundant storage. The public `SettingValues` snapshot, by contrast, has users outside this engine and includes advisory values by design.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Encoder.peer_max is assigned but the effective table maximum and pending pair do the operational work.
 
 ## MSG-086 - Matches in the table and truncated strings are unnamed pairs
 

@@ -1039,6 +1039,7 @@ struct Block {
 
 const SHUTDOWN_PING: [u8; 8] = *b"straum\x00\x01";
 /// The adaptive window's round-trip sample.
+const _: () = assert!(tuning::MAX_DEBUG + 8 <= frame::DEFAULT_MAX_FRAME_SIZE as usize);
 const BDP_PING: [u8; 8] = *b"straum\x00\x02";
 
 mod sealed {
@@ -1373,7 +1374,7 @@ impl<R: Role> Connection<R> {
         }
         // Every value was checked by the setters.
         let result = frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
-        debug_assert!(result.is_ok(), "{result:?}");
+        result.expect("internally constructed HTTP/2 frame must fit");
         self.settings_unacked += 1;
         if c.connection_window > frame::INITIAL_WINDOW_SIZE {
             self.write_frame(&Frame::WindowUpdate {
@@ -1402,7 +1403,7 @@ impl<R: Role> Connection<R> {
                 frame::DEFAULT_MAX_FRAME_SIZE,
                 &mut self.out,
             );
-            debug_assert!(result.is_ok(), "{result:?}");
+            result.expect("internally constructed HTTP/2 frame must fit");
             self.settings_unacked += 1;
         }
         if window > self.config.connection_window {
@@ -1523,6 +1524,7 @@ impl<R: Role> Connection<R> {
     /// streams leaves behind once it is empty. If there is nothing to let go of, this costs
     /// next to nothing, so call it whenever the connection is about to wait.
     /// The HPACK tables stay: the peer mirrors them.
+    /// Empty tree indexes release their roots only at a zero threshold.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
         self.apply_consume();
         if self.start >= self.input.len() {
@@ -1539,12 +1541,10 @@ impl<R: Role> Connection<R> {
             self.slots.shrink_to_fit();
         }
         self.list.shrink_above(retained_bytes);
-        if self.streams.is_empty()
-            && ordered::root::<(u32, Stream<R::StreamState>)>() > retained_bytes
-        {
+        if self.streams.is_empty() && ordered::release_roots(retained_bytes) {
             self.streams = BTreeMap::new();
         }
-        if self.unread_answers.is_empty() && ordered::root::<u64>() > retained_bytes {
+        if self.unread_answers.is_empty() && ordered::release_roots(retained_bytes) {
             self.unread_answers = BTreeSet::new();
         }
         self.recent_resets.shrink_idle_above(retained_bytes);
@@ -1910,7 +1910,7 @@ impl<R: Role> Connection<R> {
         // Every frame written here is well formed and under the peer's
         // maximum (16,384 at least). Dropping a frame would desynchronize state.
         let result = frame::encode(f, self.peer.max_frame_size, &mut self.out);
-        debug_assert!(result.is_ok(), "{result:?}");
+        result.expect("internally constructed HTTP/2 frame must fit");
     }
 
     /// An answer to the peer (an acknowledgment or a reset), counted
@@ -2566,12 +2566,9 @@ impl<R: Role> Connection<R> {
         self.field_blocks = self.field_blocks.wrapping_add(1);
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
-        self.list
-            .set_budget(self.config.get_max_header_list_size() as usize);
-        let block = std::mem::take(&mut self.block);
-        let decoded = self.decoder.decode(&block, &mut self.list);
-        self.block = block;
-        decoded.map_err(ConnErrorKind::Hpack)?;
+        self.decoder
+            .decode(&self.block, &mut self.list)
+            .map_err(ConnErrorKind::Hpack)?;
         if self.excluded(stream) {
             return Ok((Step::Nothing, self.ledger.control()?));
         }
