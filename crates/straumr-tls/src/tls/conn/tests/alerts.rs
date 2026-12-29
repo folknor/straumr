@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_dates::validity;
 
 /// `received_close_notify()` distinguishes a graceful TLS shutdown from an
 /// abrupt transport close. The flag turns true only after processing the
