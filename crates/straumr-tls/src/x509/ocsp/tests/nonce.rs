@@ -125,7 +125,7 @@ fn request_builder_round_trips_nonce() {
     let mut outer = r.read_sequence().unwrap();
     let mut tbs = outer.read_sequence().unwrap();
     // requestList SEQUENCE OF Request - skip it.
-    let _req_list = tbs.read_element().unwrap();
+    let _req_list = tbs.read_element().unwrap().encoded();
     // requestExtensions [2] EXPLICIT
     let exts_wrapper = tbs.read_tlv(tag::context(2)).unwrap();
     let mut exts_outer = Reader::new(exts_wrapper);

@@ -332,7 +332,7 @@ impl<'a> Frame<'a> {
         let mut seq = Reader::only_sequence(signed.tbs())?;
         // RFC 5280 §5.1.2.1: absent, or v2 (1). There is no encoding of v1.
         let has_version = seq.peek_tag() == Some(tag::INTEGER);
-        if has_version && seq.read_integer_bytes()? != [1] {
+        if has_version && seq.read_integer_body()? != [1] {
             return Err(Error::Malformed(Fault::CrlVersion).into());
         }
         // RFC 5280 §5.1.1.2: both MUST be the same, parameters included. Which of them is
@@ -407,7 +407,7 @@ impl<'a> Entry<'a> {
     fn read(list: &mut Reader<'a>, index: usize) -> Result<Self, CrlError> {
         let mut entry = list.read_sequence()?;
         // Minimal DER, so one sign pad at most, as SerialNumber::read.
-        let body = entry.read_unsigned_integer_bytes()?;
+        let body = entry.read_unsigned_integer()?.body();
         let magnitude = SerialNumber::without_sign_pad(body);
         let revocation_date = read_time(TimeField::RevocationDate, &mut entry)?;
         let mut reason = None;
@@ -532,7 +532,7 @@ fn read_crl_extensions(
 
 fn read_number(value: &[u8]) -> Result<CrlNumber, Error> {
     let mut r = Reader::new(value);
-    let n = r.read_unsigned_integer_bytes()?;
+    let n = r.read_unsigned_integer()?.body();
     r.finish()?;
     Ok(CrlNumber::from_magnitude(n))
 }

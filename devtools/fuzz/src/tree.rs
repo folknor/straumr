@@ -81,7 +81,7 @@ fn read(der: &[u8], depth: u32) -> Vec<Element> {
     let mut rest = Reader::new(der);
     while !rest.is_empty() {
         let here = rest.remaining();
-        elements.push(match rest.read_any() {
+        elements.push(match rest.read_element().map(|value| value.parts()) {
             Ok((tag, contents)) => Element::new(tag, contents, depth),
             Err(_) => {
                 rest = Reader::new(&[]);

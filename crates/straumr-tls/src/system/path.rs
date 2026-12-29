@@ -316,8 +316,8 @@ mod tests {
         let key = crate::test_util::p384_key(b"path").public_key();
         let spki = AnyPublicKey::Ecdsa(key).to_spki_der();
         let mut fields = Reader::new(&spki).read_sequence().unwrap();
-        fields.read_element().unwrap();
-        let point = fields.read_element().unwrap();
+        fields.read_element().unwrap().encoded();
+        let point = fields.read_element().unwrap().encoded();
         let signature =
             straumr_crypto::der::algorithm_identifier(algorithm_oid::ECDSA_WITH_SHA256, false);
         let has_key = |algorithm: &[u8]| {

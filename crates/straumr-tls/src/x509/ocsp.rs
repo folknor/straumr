@@ -265,10 +265,10 @@ enum ResponderId<T> {
 
 impl<'a> ResponderId<&'a [u8]> {
     fn read(data: &mut Reader<'a>) -> Result<Self, Error> {
-        let (choice, value) = data.read_any()?;
+        let (choice, value) = data.read_element()?.parts();
         let mut value = Reader::new(value);
         let id = if choice == tag::context(1) {
-            let name = value.read_element()?;
+            let name = value.read_element()?.encoded();
             // It is compared as it is encoded, so a value in it of a type that is not read
             // here is no matter. Everything else that is wrong with a name is.
             match Name::skip(NameField::Responder, &mut Reader::new(name)) {
@@ -364,7 +364,10 @@ impl<'a> Basic<'a> {
             while !list.is_empty() {
                 budget.admit(0, certs.len() + 1)?;
                 let at = |e: straumr_crypto::der::Error| OcspError::Embedded(certs.len(), e.into());
-                let cert = list.read_element().map_err(at)?;
+                let cert = list
+                    .read_element()
+                    .map(|value| value.encoded())
+                    .map_err(at)?;
                 Reader::only_sequence(cert).map_err(at)?;
                 certs.push(cert);
             }
@@ -379,7 +382,7 @@ impl<'a> Basic<'a> {
         // second meaning.
         if data.peek_tag() == Some(tag::context(0)) {
             let mut version = Reader::new(data.read_tlv(tag::context(0))?);
-            if version.read_integer_bytes()? != [0] {
+            if version.read_integer_body()? != [0] {
                 return Err(Error::Malformed(Fault::OcspVersion).into());
             }
             version.finish()?;
@@ -985,7 +988,7 @@ fn read_single_response(
 
     // CertStatus ::= CHOICE { good [0] IMPLICIT NULL, revoked [1] IMPLICIT RevokedInfo,
     //                         unknown [2] IMPLICIT NULL }
-    let (status_tag, status_body) = s.read_any()?;
+    let (status_tag, status_body) = s.read_element()?.parts();
     let status = match status_tag {
         // [0] IMPLICIT NULL - primitive, empty body.
         t if t == tag::context_primitive(0) => {

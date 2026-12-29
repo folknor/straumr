@@ -522,12 +522,12 @@ fn every_matching_row_counts() {
         let tbs = builder.build_tbs_response_data().unwrap();
         let mut data = Reader::new(&tbs);
         let mut data = data.read_sequence().unwrap();
-        data.read_any().unwrap();
-        data.read_any().unwrap();
+        data.read_element().unwrap().parts();
+        data.read_element().unwrap().parts();
         data.read_sequence()
             .unwrap()
             .read_element()
-            .unwrap()
+            .unwrap().encoded()
             .to_vec()
     };
     let respond = |rows: &[Vec<u8>]| {
@@ -889,7 +889,7 @@ fn the_name_of_a_responder_is_a_name() {
     let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
     let data = good.build_tbs_response_data().unwrap();
     let mut fields = Reader::only_sequence(&data).unwrap();
-    fields.read_element().unwrap();
+    fields.read_element().unwrap().encoded();
     let rest = fields.remaining();
     let signer = CertSigner::Rsa(&key);
     let read = |named: &[u8]| {
@@ -1009,15 +1009,15 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
     let data = good.build_tbs_response_data().unwrap();
     let mut fields = Reader::only_sequence(&data).unwrap();
     let head = [
-        fields.read_element().unwrap(),
-        fields.read_element().unwrap(),
+        fields.read_element().unwrap().encoded(),
+        fields.read_element().unwrap().encoded(),
     ]
     .concat();
     let row = fields.read_sequence().unwrap().remaining();
     // The rest of the `CertID` is that of the certificate, so the hash alone tells the
     // rows apart, and the other one says something else.
     let mut id = Reader::only_sequence(row).unwrap().read_sequence().unwrap();
-    id.read_element().unwrap();
+    id.read_element().unwrap().encoded();
     let named = id.remaining();
     let signer = CertSigner::Rsa(&key);
     let number = encode_integer(&[7]);
@@ -1204,9 +1204,9 @@ fn what_a_check_misses_is_told_as_that() {
     let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
     let data = good.build_tbs_response_data().unwrap();
     let mut fields = Reader::only_sequence(&data).unwrap();
-    let responder = fields.read_element().unwrap();
-    let produced = fields.read_element().unwrap();
-    let rows = fields.read_element().unwrap();
+    let responder = fields.read_element().unwrap().encoded();
+    let produced = fields.read_element().unwrap().encoded();
+    let rows = fields.read_element().unwrap().encoded();
     let respond = |rows: &[u8], tail: &[u8]| {
         let tbs = encode_sequence(&[responder, produced, rows, tail].concat());
         let signature = signer.sign(&tbs).unwrap();

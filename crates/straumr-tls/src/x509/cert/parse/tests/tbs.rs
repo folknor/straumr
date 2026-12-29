@@ -139,7 +139,7 @@ fn a_unique_id_is_a_bit_string_of_v2_or_later() {
 // X509-2: RFC 5280 §4.1.2.2 - serial magnitude must fit in 20 octets.
 // Build a TBSCertificate with a 21-octet INTEGER body and confirm
 // `serial_number` rejects it. Negative serials are already rejected at the
-// DER layer by `Reader::read_unsigned_integer_bytes`, but exercise that
+// DER layer by `Reader::read_unsigned_integer`, but exercise that
 // path here too so the check stays exercised.
 #[test]
 fn serial_with_21_octet_magnitude_is_rejected() {
@@ -219,7 +219,7 @@ fn negative_serial_is_rejected() {
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
     // Forge a negative INTEGER serial (high bit set, no leading 0x00).
-    // `Reader::read_unsigned_integer_bytes` (called from `serial_number`)
+    // `Reader::read_unsigned_integer` (called from `serial_number`)
     // must reject this as malformed per X.690.
     let neg = encode_tlv(tag::INTEGER, &[0xFF, 0x42]);
     let mut body = alloc::vec::Vec::new();

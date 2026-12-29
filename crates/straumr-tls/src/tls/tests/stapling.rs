@@ -584,8 +584,8 @@ fn a_signature_that_does_not_verify_says_why() {
     // The certificate with another signature on it.
     let signed_again = |cert: &Certificate, sign: Sign<'_>| {
         let mut fields = Reader::only_sequence(cert.to_der()).unwrap();
-        let tbs = fields.read_element().unwrap();
-        let algorithm = fields.read_element().unwrap();
+        let tbs = fields.read_element().unwrap().encoded();
+        let algorithm = fields.read_element().unwrap().encoded();
         let signature = encode_bit_string(&sign(tbs));
         encode_sequence(&[tbs, algorithm, &signature].concat())
     };
@@ -809,17 +809,17 @@ fn compressed(issuer: &Ca, ca: &Ca) -> Certificate {
     let mut outer = Reader::new(ca.cert.to_der());
     let mut outer = outer.read_sequence().unwrap();
     let mut fields = outer.read_sequence().unwrap();
-    let algorithm = outer.read_element().unwrap();
+    let algorithm = outer.read_element().unwrap().encoded();
     let spki = ca.cert.spki_der().unwrap();
     let mut parts = Reader::new(spki);
-    let key_type = parts.read_sequence().unwrap().read_element().unwrap();
+    let key_type = parts.read_sequence().unwrap().read_element().unwrap().encoded();
     let point = ca.key.public_key().to_sec1();
     let mut short = vec![2 | (point[64] & 1)];
     short.extend_from_slice(&point[1..33]);
     let spelled = encode_sequence(&[key_type, &encode_bit_string(&short)].concat());
     let mut tbs = Vec::new();
     while !fields.is_empty() {
-        let field = fields.read_element().unwrap();
+        let field = fields.read_element().unwrap().encoded();
         tbs.extend_from_slice(if field == spki { &spelled } else { field });
     }
     let tbs = encode_sequence(&tbs);

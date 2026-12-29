@@ -66,11 +66,11 @@ impl<'a> Frame<'a> {
         let mut info = Reader::only_sequence(signed.tbs())?;
         // RFC 2986 §4.1 defines `version INTEGER { v1(0) } (v1,...)` and no
         // later revision has added a value.
-        if info.read_integer_bytes()? != [0] {
+        if info.read_integer_body()? != [0] {
             return Err(Error::Malformed(Fault::RequestVersion));
         }
         let subject = Name::decode(NameField::Subject, &mut info)?;
-        let spki = info.read_element()?;
+        let spki = info.read_element()?.encoded();
         SubjectPublicKeyInfo::from_der(spki)?;
         // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
         // when there are no attributes. Both SET levels use DER ordering.

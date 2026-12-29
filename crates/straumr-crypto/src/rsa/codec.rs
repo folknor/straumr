@@ -26,8 +26,12 @@ impl RsaPublicKey {
     ) -> Result<Self, super::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
-        let (n, bits) = seq.read_unsigned_integer_bits()?;
-        let (e, exponent_bits) = seq.read_unsigned_integer_bits()?;
+        let n = seq.read_unsigned_integer()?.body();
+        let bits = n.bit_len();
+        let n = n.body();
+        let e = seq.read_unsigned_integer()?.body();
+        let exponent_bits = e.bit_len();
+        let e = e.body();
         seq.finish()?;
         reader.finish()?;
         super::key::check_public_sizes(bits, exponent_bits, policy)?;
@@ -104,13 +108,17 @@ impl RsaPrivateKey {
         // RFC 8017 A.1.2: `version` is 0 for the two-prime structure, 1 for
         // the multi-prime form with `otherPrimeInfos`. Anything but a
         // canonical 0 or 1 is rejected.
-        let multi = match seq.read_integer_bytes()? {
+        let multi = match seq.read_integer_body()? {
             [0] => false,
             [1] => true,
             _ => return Err(crate::der::Error::Malformed.into()),
         };
-        let (n_der, modulus_bits) = seq.read_unsigned_integer_bits()?;
-        let (e_der, exponent_bits) = seq.read_unsigned_integer_bits()?;
+        let n_der = seq.read_unsigned_integer()?.body();
+        let modulus_bits = n_der.bit_len();
+        let n_der = n_der.body();
+        let e_der = seq.read_unsigned_integer()?.body();
+        let exponent_bits = e_der.bit_len();
+        let e_der = e_der.body();
         super::key::check_public_sizes(modulus_bits, exponent_bits, policy)?;
         // Every private component is at most `n` (RFC 8017 §3.2), so its
         // minimal DER body is never longer than `n`'s. Bounding the raw
@@ -127,7 +135,7 @@ impl RsaPrivateKey {
             s: &mut crate::der::Reader<'a>,
             max_len: usize,
         ) -> Result<&'a [u8], super::Error> {
-            let v = s.read_unsigned_integer_bytes()?;
+            let v = s.read_unsigned_integer()?.body();
             if v.len() > max_len {
                 return Err(super::Error::InvalidKey);
             }

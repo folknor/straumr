@@ -57,7 +57,7 @@ const PIN: u8 = RUNGS + 1;
 fn split(der: &[u8]) -> Vec<Vec<u8>> {
     let mut rest = Reader::new(der);
     let mut found = Vec::new();
-    while let Ok(element) = rest.read_element() {
+    while let Ok(element) = rest.read_element().map(|value| value.encoded()) {
         found.push(element.to_vec());
     }
     found

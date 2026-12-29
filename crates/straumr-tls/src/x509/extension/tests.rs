@@ -152,7 +152,7 @@ fn basic_constraints_ca_with_path_len() {
     let mut seq = r.read_sequence().unwrap();
     let b = seq.read_boolean().unwrap();
     assert!(b);
-    let i = seq.read_integer_bytes().unwrap();
+    let i = seq.read_integer_body().unwrap();
     assert_eq!(i, &[2]);
 }
 
@@ -163,7 +163,7 @@ fn basic_constraints_ca_path_len_high_bit() {
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
     let _ = seq.read_boolean().unwrap();
-    let i = seq.read_unsigned_integer_bytes().unwrap();
+    let i = seq.read_unsigned_integer().unwrap().body();
     // Strict-DER unsigned-integer body keeps the leading 0x00 when the
     // top bit is set, so the canonical encoding of 255 is `00 FF`.
     assert_eq!(i, &[0x00, 0xff]);
@@ -242,16 +242,16 @@ fn subject_alt_name_round_trip() {
     // Re-parse and confirm each entry.
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
-    let (t1, v1) = seq.read_any().unwrap();
+    let (t1, v1) = seq.read_element().unwrap().parts();
     assert_eq!(t1, 0x82);
     assert_eq!(v1, b"example.com");
-    let (t2, v2) = seq.read_any().unwrap();
+    let (t2, v2) = seq.read_element().unwrap().parts();
     assert_eq!(t2, 0x87);
     assert_eq!(v2, &[10, 0, 0, 1]);
-    let (t3, v3) = seq.read_any().unwrap();
+    let (t3, v3) = seq.read_element().unwrap().parts();
     assert_eq!(t3, 0x81);
     assert_eq!(v3, b"admin@example.com");
-    let (t4, v4) = seq.read_any().unwrap();
+    let (t4, v4) = seq.read_element().unwrap().parts();
     assert_eq!(t4, 0x86);
     assert_eq!(v4, b"https://example.com/x");
 }
@@ -305,8 +305,8 @@ fn general_name_directory_name_is_explicit_context_4() {
     .unwrap();
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
-    assert_eq!(seq.read_any().unwrap().0, 0x82);
-    assert_eq!(seq.read_any().unwrap().0, 0xA4);
+    assert_eq!(seq.read_element().unwrap().parts().0, 0x82);
+    assert_eq!(seq.read_element().unwrap().parts().0, 0xA4);
     assert!(seq.is_empty());
 }
 
@@ -317,7 +317,7 @@ fn name_constraints_permitted_only() {
     assert!(ext.critical);
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
-    let (t, _) = seq.read_any().unwrap();
+    let (t, _) = seq.read_element().unwrap().parts();
     assert_eq!(t, tag::context(0)); // permittedSubtrees [0]
 }
 
@@ -327,7 +327,7 @@ fn name_constraints_excluded_only() {
     let ext = name_constraints(&[], &excluded).unwrap();
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
-    let (t, _) = seq.read_any().unwrap();
+    let (t, _) = seq.read_element().unwrap().parts();
     assert_eq!(t, tag::context(1)); // excludedSubtrees [1]
 }
 
@@ -366,7 +366,7 @@ fn crldp_single_url() {
     let mut dpn = Reader::new(dpn_explicit);
     let names = dpn.read_tlv(tag::context(0)).unwrap();
     let mut gns = Reader::new(names);
-    let (t, v) = gns.read_any().unwrap();
+    let (t, v) = gns.read_element().unwrap().parts();
     assert_eq!(t, 0x86);
     assert_eq!(v, b"http://crl.example/r.crl");
     gns.finish().unwrap();

@@ -23,12 +23,12 @@ fn der_walk(data: &[u8], marks: &mut Marks) {
             // The typed readers take the tag and length too. Compare how much
             // they consume with the generic reader, even with siblings after.
             let mut typed = r.clone();
-            let Ok((tag, body)) = r.read_any() else {
+            let Ok((tag, body)) = r.read_element().map(|value| value.parts()) else {
                 break;
             };
             match tag {
                 der::tag::INTEGER => {
-                    assert_eq!(typed.read_integer_bytes(), Ok(body));
+                    assert_eq!(typed.read_integer_body(), Ok(body));
                     assert_eq!(typed.remaining().len(), r.remaining().len());
                     marks.reached("integer");
                 }

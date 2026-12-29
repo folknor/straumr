@@ -127,7 +127,7 @@ fn elements(body: &[u8]) -> Vec<(u8, &[u8])> {
     let mut rest = Reader::new(body);
     let mut found = Vec::new();
     while !rest.is_empty() {
-        found.push(rest.read_any().expect("it was read"));
+        found.push(rest.read_element().expect("it was read").parts());
     }
     found
 }

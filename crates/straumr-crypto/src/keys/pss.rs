@@ -275,7 +275,7 @@ impl<'a> Written<'a> {
         };
         let integer = |body| {
             let mut field = Reader::new(body);
-            let integer = field.read_integer_bytes()?;
+            let integer = field.read_integer_body()?;
             field.finish()?;
             Ok::<_, crate::der::Error>(integer)
         };

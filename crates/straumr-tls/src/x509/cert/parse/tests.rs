@@ -405,8 +405,8 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     let known = Fields {
         algorithm: algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, true),
         spki: vec![
-            rsa.read_element().unwrap().to_vec(),
-            rsa.read_element().unwrap().to_vec(),
+            rsa.read_element().unwrap().encoded().to_vec(),
+            rsa.read_element().unwrap().encoded().to_vec(),
         ],
         ..base.clone()
     };
@@ -960,9 +960,9 @@ fn cert_rejects_intra_sequence_trailing_bytes() {
     // before the close.
     let mut outer = Reader::new(good.to_der());
     let mut seq = outer.read_sequence().unwrap();
-    let tbs = seq.read_element().unwrap();
-    let algid = seq.read_element().unwrap();
-    let sig_bit = seq.read_element().unwrap();
+    let tbs = seq.read_element().unwrap().encoded();
+    let algid = seq.read_element().unwrap().encoded();
+    let sig_bit = seq.read_element().unwrap().encoded();
     // Stray trailer: a BOOLEAN(false). 0x01 / 0x01 / 0x00.
     let trailer = encode_tlv(0x01, &[0x00]);
 

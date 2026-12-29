@@ -37,16 +37,16 @@ impl<'a> Parts<'a> {
                 outer.read_sequence()?,
                 |seq| {
                     if seq.peek_tag() == Some(tag::context(0)) {
-                        seq.read_element()?;
+                        seq.read_element()?.encoded();
                     }
                     Ok(())
                 },
-                Reader::read_element,
-                Reader::read_element,
+                |r| Ok(r.read_element()?.encoded().encoded()),
+                |r| Ok(r.read_element()?.encoded().encoded()),
             )?;
             Ok(Self {
                 serial: found.serial,
-                algorithms: [found.algorithm, outer.read_element()?],
+                algorithms: [found.algorithm, outer.read_element()?.encoded()],
                 issuer: found.issuer,
                 subject: found.subject,
                 spki: found.spki,
@@ -68,7 +68,7 @@ impl<'a> Parts<'a> {
         let mut rest = self.rest.clone();
         for unique_id in [tag::context_primitive(1), tag::context_primitive(2)] {
             if rest.peek_tag() == Some(unique_id) {
-                rest.read_element().ok()?;
+                rest.read_element().map(|value| value.encoded()).ok()?;
             }
         }
         let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3).ok()?;

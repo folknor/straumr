@@ -86,13 +86,13 @@ impl SerialNumber {
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {
-        Self::from_integer(reader.read_integer_bytes()?)
+        Self::from_integer(reader.read_integer_body()?)
     }
 
     /// The serial number in the body of an INTEGER, which has to be the shortest one for it
     /// and not negative.
     pub(super) fn from_integer(body: &[u8]) -> Result<Self, Error> {
-        let body = straumr_crypto::der::unsigned_integer(body)?;
+        let body = straumr_crypto::der::unsigned_integer(body)?.body();
         Ok(Self::from_magnitude(body))
     }
 

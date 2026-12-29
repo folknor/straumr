@@ -408,7 +408,7 @@ pub(super) fn parse_subtrees(
     }
     while !r.is_empty() {
         let mut subtree = r.read_sequence()?;
-        let (t, value) = subtree.read_any()?;
+        let (t, value) = subtree.read_element()?.parts();
         use GeneralNameForm as Form;
         match Form::decode(t).ok_or_else(|| list.breaks(ConstraintRule::Form))? {
             Form::Email => out.email.push(text(TextName::Email, value)?.into()),

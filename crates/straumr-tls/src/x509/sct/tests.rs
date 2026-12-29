@@ -431,11 +431,11 @@ fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
     let mut fields = Reader::only_sequence(good.tbs_der().unwrap()).unwrap();
     let mut tbs = Vec::new();
     while fields.peek_tag() != Some(0xa3) {
-        tbs.extend_from_slice(fields.read_element().unwrap());
+        tbs.extend_from_slice(fields.read_element().unwrap().encoded());
     }
     tbs.extend(extension::encode_extensions_field(&twice));
     let mut outer = Reader::only_sequence(good.to_der()).unwrap();
-    outer.read_element().unwrap();
+    outer.read_element().unwrap().encoded();
     let tbs = straumr_crypto::der::encode_sequence(&tbs);
     let der = [&tbs[..], outer.remaining()].concat();
     let bad = Certificate::from_der(straumr_crypto::der::encode_sequence(&der)).unwrap();

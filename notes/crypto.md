@@ -122,12 +122,6 @@ The general writer `der/algorithm.rs::algorithm_identifier_with` appends arbitra
 
 `AlgorithmIdentifier::read` establishes zero or one parameter TLV. `algorithm_identifier(oid, bool)` makes callers remember the polarity of NULL, and `algorithm_identifier_with(oid, &[u8])` accepts arbitrary concatenations. Use `Absent | Null | Element(DerElement)` for writing, with a constructor checking exactly one complete TLV. Keep opaque high-tag elements supported as in `read_unknown`. The element proves framing only. `Oid` and `OidBuf` already demonstrate the value of separating a checked body from raw bytes.
 
-## ALG-075 - The readers of DER return different views of an element as plain slices
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`Reader::read_any` returns a tag and body, `read_element` and `read_unknown` return whole encodings, `read_integer_bytes` returns unchecked content, and `read_unsigned_integer_bytes` returns checked content that may retain a sign octet. Give a framed element accessors for its encoded bytes, tag and body. Give a checked unsigned integer accessors for its canonical body, magnitude, width and bounded conversion. Preserve the distinction between malformed and too large in `unsigned_u32`. Keep the ability to defer semantic checking in `Written`.
-
 ## ALG-076 - Tags and enumerated values above their range panic in the writer, and one that was read need not be writable
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*

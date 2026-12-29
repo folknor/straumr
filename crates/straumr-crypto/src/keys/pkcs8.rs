@@ -55,7 +55,7 @@ impl<'a> PrivateKeyInfo<'a> {
         #[cfg(test)]
         PARSES.set(PARSES.get() + 1);
         let mut seq = Reader::only_sequence(der)?;
-        let v2 = match seq.read_unsigned_integer_bytes()? {
+        let v2 = match seq.read_unsigned_integer()?.body() {
             [0] => false,
             [1] => true,
             _ => return Err(Error::Malformed),

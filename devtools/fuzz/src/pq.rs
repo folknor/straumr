@@ -131,7 +131,8 @@ static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
             .read_sequence()
             .unwrap()
             .read_element()
-            .unwrap();
+            .unwrap()
+            .encoded();
         let pair = encode_sequence(
             &[
                 encode_octet_string(key.seed().unwrap()),

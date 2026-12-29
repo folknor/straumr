@@ -332,9 +332,9 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
         )
         .unwrap();
         let mut fields = Reader::new(&tbs).read_sequence().unwrap();
-        let _version = fields.read_element().unwrap();
+        let _version = fields.read_element().unwrap().encoded();
         let body: alloc::vec::Vec<u8> = (0..6)
-            .flat_map(|_| fields.read_element().unwrap().to_vec())
+            .flat_map(|_| fields.read_element().unwrap().encoded().to_vec())
             .collect();
         let tbs = encode_sequence(&body);
         let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
@@ -762,7 +762,7 @@ fn distrust_ec_key_in_either_point_encoding() {
         .unwrap();
     let compressed = |spki: &[u8]| {
         let mut seq = Reader::new(spki).read_sequence().unwrap();
-        let alg = seq.read_element().unwrap();
+        let alg = seq.read_element().unwrap().encoded();
         let point = seq.read_bit_string().unwrap();
         assert_eq!(point.len(), 65);
         let mut short = point[..33].to_vec();

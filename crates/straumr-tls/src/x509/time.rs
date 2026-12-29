@@ -294,7 +294,7 @@ pub(super) fn read_time(field: TimeField, reader: &mut Reader) -> Result<Time, E
 }
 
 pub(super) fn read_time_as(field: TimeField, reader: &mut Reader, t: u8) -> Result<Time, Error> {
-    let (actual, value) = reader.read_any()?;
+    let (actual, value) = reader.read_element()?.parts();
     let expected_len = match t {
         tag::UTC_TIME if actual == t => 13,
         tag::GENERALIZED_TIME if actual == t => 15,

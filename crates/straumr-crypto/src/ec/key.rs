@@ -271,8 +271,8 @@ impl EcdsaSignature {
         use crate::der::Reader;
         let mut reader = Reader::new(der);
         let mut seq = reader.read_sequence()?;
-        let r = seq.read_unsigned_integer_bytes()?;
-        let s = seq.read_unsigned_integer_bytes()?;
+        let r = seq.read_unsigned_integer()?.body();
+        let s = seq.read_unsigned_integer()?.body();
         seq.finish()?;
         reader.finish()?;
         // Only now, so that broken DER is told before a number out of range.
@@ -360,7 +360,7 @@ impl EcdsaPrivateKey {
         let mut seq = outer.read_sequence()?;
         outer.finish()?;
         // version: ecPrivkeyVer1 (RFC 5915 §3).
-        if seq.read_unsigned_integer_bytes()? != [1] {
+        if seq.read_unsigned_integer()?.body() != [1] {
             return Err(Error::Malformed);
         }
         let priv_bytes = seq.read_octet_string()?;

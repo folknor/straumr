@@ -48,7 +48,7 @@ impl Name {
 
     /// Reads the `Name` that comes next in `reader`.
     pub(crate) fn decode(field: NameField, reader: &mut Reader<'_>) -> Result<Self, Error> {
-        Self::from_field(field, reader.read_element()?)
+        Self::from_field(field, reader.read_element()?.encoded())
     }
 
     /// Reads past one `Name` with the checks of [`Self::from_der`], for whoever
@@ -365,7 +365,7 @@ pub(crate) fn walk_attributes<'a>(
             let oid = atv.read_oid()?;
             // The value has whatever type the attribute gives it, so any tag will do. The first
             // octet of one with a number of 31 or more is that of no type known here.
-            let value_der = atv.read_unknown()?;
+            let value_der = atv.read_unknown()?.encoded();
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
             visit(rdn, oid, value_der)?;
@@ -403,7 +403,7 @@ fn walk<'a>(
             Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
             Ok(kind) => kind,
         };
-        let (tag, contents) = Reader::new(value_der).read_any()?;
+        let (tag, contents) = Reader::new(value_der).read_element()?.parts();
         match kind {
             ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
             ValueKind::Bits if is_canonical_bit_string(contents) => {}

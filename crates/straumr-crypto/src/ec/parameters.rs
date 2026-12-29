@@ -46,7 +46,7 @@ impl CurveId {
         }
         let mut seq = r.read_sequence()?;
         r.finish()?;
-        let version = seq.read_unsigned_integer_bytes()?;
+        let version = seq.read_unsigned_integer()?.body();
         if !matches!(version, [1..=3]) {
             return Err(Error::Malformed);
         }
@@ -58,7 +58,7 @@ impl CurveId {
             return Err(Error::UnsupportedCurve);
         }
         // Bound all input widths before constructing bignums.
-        let p = bounded_uint(field.read_unsigned_integer_bytes()?, MAX_BITS)
+        let p = bounded_uint(field.read_unsigned_integer()?.body(), MAX_BITS)
             .ok_or(Error::UnsupportedCurve)?;
         field.finish()?;
         let flen = p.bit_len().div_ceil(8);
@@ -92,10 +92,10 @@ impl CurveId {
             ),
             _ => return Err(Error::Malformed),
         };
-        let n = bounded_uint(seq.read_unsigned_integer_bytes()?, MAX_BITS)
+        let n = bounded_uint(seq.read_unsigned_integer()?.body(), MAX_BITS)
             .ok_or(Error::UnsupportedCurve)?;
         let cofactor = (seq.peek_tag() == Some(tag::INTEGER))
-            .then(|| seq.read_unsigned_integer_bytes())
+            .then(|| seq.read_unsigned_integer().map(|value| value.body()))
             .transpose()?;
         seq.finish()?;
         let curve = TABLE

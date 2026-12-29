@@ -84,7 +84,7 @@ impl PrivateKey {
             Ok(Self::from_seed(set, seed))
         };
         let mut inner = Reader::new(info.private_key());
-        let (kind, value) = inner.read_any()?;
+        let (kind, value) = inner.read_element()?.parts();
         inner.finish()?;
         let key = match kind {
             t if t == tag::context_primitive(0) => seed(value)?,

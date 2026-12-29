@@ -37,7 +37,7 @@ impl<'a> Envelope<'a> {
     /// Reads the three fields that come next. What may follow them is for the caller, since
     /// an OCSP response has certificates there.
     pub(crate) fn read(fields: &mut Reader<'a>) -> Result<Self, Error> {
-        let tbs = fields.read_element()?;
+        let tbs = fields.read_element()?.encoded();
         Reader::only_sequence(tbs)?;
         let algorithm = AlgorithmIdentifier::read(fields)?;
         // A whole number of octets, as every algorithm here has it.

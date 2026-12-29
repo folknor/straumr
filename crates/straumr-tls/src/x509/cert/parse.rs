@@ -74,10 +74,10 @@ impl<'a, V, A> Located<'a, V, A> {
             version: version(&mut seq)?,
             serial: serial(&mut seq)?,
             algorithm: algorithm(&mut seq)?,
-            issuer: seq.read_element()?,
-            validity: seq.read_element()?,
-            subject: seq.read_element()?,
-            spki: seq.read_element()?,
+            issuer: seq.read_element()?.encoded(),
+            validity: seq.read_element()?.encoded(),
+            subject: seq.read_element()?.encoded(),
+            spki: seq.read_element()?.encoded(),
             rest: seq,
         })
     }
@@ -92,7 +92,7 @@ impl Version {
         // `version [0] EXPLICIT Version DEFAULT v1`, so v1 (0) is never written.
         Ok(if seq.peek_tag() == Some(tag::context(0)) {
             let mut version = Reader::new(seq.read_tlv(tag::context(0))?);
-            let number = version.read_integer_bytes()?;
+            let number = version.read_integer_body()?;
             version.finish()?;
             match number {
                 [1] => Self::V2,
@@ -110,14 +110,14 @@ impl<'a> Tbs<'a> {
         Self::locate(
             Reader::only_sequence(der)?,
             Version::read,
-            |seq| Ok(seq.read_integer_bytes()?),
+            |seq| Ok(seq.read_integer_body()?),
             |seq| Ok(AlgorithmIdentifier::read(seq)?),
         )
     }
 
     /// A serial number is not negative and has a magnitude of at most 20 octets.
     fn serial(&self) -> Result<SerialNumber, Error> {
-        let body = straumr_crypto::der::unsigned_integer(self.serial)?;
+        let body = straumr_crypto::der::unsigned_integer(self.serial)?.body();
         let magnitude = SerialNumber::without_sign_pad(body);
         if magnitude.len() > crate::x509::limits::MAGNITUDE_OCTETS {
             return Err(Error::Malformed(Fault::SerialTooLong));
@@ -872,11 +872,11 @@ fn parse_certificate_policies(value: &[u8]) -> Result<(Vec<PolicyOid>, Processin
                 let mut qualifier = qualifiers.read_sequence()?;
                 let id = qualifier.read_oid()?;
                 if QUALIFIERS.contains(&id) {
-                    qualifier.read_element()?;
+                    qualifier.read_element()?.encoded();
                 } else {
                     processing = Processing::Unsupported;
                     // Its type is up to the identifier, so any tag will do.
-                    qualifier.read_unknown()?;
+                    qualifier.read_unknown()?.encoded();
                 }
                 qualifier.finish()?;
             }
@@ -1059,7 +1059,7 @@ fn walk_general_names<'a>(
     }
     let mut unsupported = false;
     while !seq.is_empty() {
-        let (t, value) = seq.read_any()?;
+        let (t, value) = seq.read_element()?.parts();
         let form = Form::decode(t).ok_or(Error::Malformed(Fault::AltNameForm))?;
         match f(FramedName { form, value }) {
             Err(Error::UnsupportedName) => unsupported = true,
@@ -1089,7 +1089,7 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
         Form::Other => {
             r.read_oid()?;
             let mut value = Reader::new(r.read_tlv(tag::context(0))?);
-            value.read_unknown()?;
+            value.read_unknown()?.encoded();
             value.finish()?;
         }
         // SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL,
@@ -1097,7 +1097,7 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
         Form::EdiParty => {
             let string = |field, der| {
                 let mut string = Reader::new(der);
-                let (tag, text) = string.read_any()?;
+                let (tag, text) = string.read_element()?.parts();
                 string.finish()?;
                 check_directory_string(tag, text)
                     .map_err(|rule| Error::Malformed(Fault::PartyName(field, rule)))
@@ -1151,7 +1151,7 @@ fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
     // The framing first: a name that is not supported must not hide what comes
     // after it.
     let mut reader = Reader::new(value);
-    let name = reader.read_element()?;
+    let name = reader.read_element()?.encoded();
     reader.finish()?;
     if name == EMPTY_NAME {
         return Err(NameField::AltName.breaks(NameRule::Empty));

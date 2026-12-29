@@ -22,7 +22,7 @@ pub(super) fn parse_kdf<'a>(
     let mut p = parameter_sequence(algorithm)?;
     let salt = p.read_octet_string()?;
     limits.validate_salt_len(salt.len())?;
-    let iter_bytes = p.read_integer_bytes()?;
+    let iter_bytes = p.read_integer_body()?;
     let iterations = iteration_count_to_u32(iter_bytes)?;
     let iterations = limits.validate_iterations(iterations)?;
 
@@ -31,7 +31,7 @@ pub(super) fn parse_kdf<'a>(
     if let Some(tag) = p.peek_tag()
         && tag == crate::der::tag::INTEGER
     {
-        let kl_bytes = p.read_integer_bytes()?;
+        let kl_bytes = p.read_integer_body()?;
         let kl = integer_to_u32(kl_bytes)?;
         if kl as usize != KEY_LEN {
             return Err(Error::KeyLength);
@@ -114,7 +114,7 @@ impl CipherParams {
             let icv = if let Some(tag) = gcm.peek_tag()
                 && tag == crate::der::tag::INTEGER
             {
-                integer_to_u32(gcm.read_integer_bytes()?)?
+                integer_to_u32(gcm.read_integer_body()?)?
             } else {
                 12
             };

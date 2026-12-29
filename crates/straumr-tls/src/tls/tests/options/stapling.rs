@@ -87,8 +87,8 @@ fn an_unreadable_stapled_crl_is_refused() {
         use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
         let crl = s.crl(9);
         let mut parts = Reader::only_sequence(&crl).unwrap();
-        let mut body = parts.read_element().unwrap().to_vec();
-        body.extend_from_slice(parts.read_element().unwrap());
+        let mut body = parts.read_element().unwrap().encoded().to_vec();
+        body.extend_from_slice(parts.read_element().unwrap().encoded());
         body.extend_from_slice(&encode_bit_string(&[]));
         encode_sequence(&body)
     };

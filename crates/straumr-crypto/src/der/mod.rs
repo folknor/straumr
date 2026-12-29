@@ -139,12 +139,6 @@ impl core::fmt::Debug for Reader<'_> {
 }
 
 impl<'a> Reader<'a> {
-    /// Reads a canonical unsigned INTEGER and returns its encoded contents and bit length.
-    pub(crate) fn read_unsigned_integer_bits(&mut self) -> Result<(&'a [u8], usize), Error> {
-        let bytes = self.read_unsigned_integer_bytes()?;
-        Ok((bytes, unsigned_magnitude(bytes).1))
-    }
-
     /// Creates a reader over `data`.
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
@@ -258,7 +252,7 @@ impl<'a> Reader<'a> {
         let mut elements = Self::new(bytes);
         let mut previous: &[u8] = &[];
         while !elements.is_empty() {
-            let current = elements.read_unknown()?;
+            let current = elements.read_unknown()?.encoded();
             if current < previous {
                 return Err(Error::Malformed);
             }
@@ -298,7 +292,7 @@ impl<'a> Reader<'a> {
 
     /// Reads an `INTEGER`, returning its raw (big-endian, possibly
     /// `0x00`-prefixed) content bytes.
-    pub fn read_integer_bytes(&mut self) -> Result<&'a [u8], Error> {
+    pub fn read_integer_body(&mut self) -> Result<&'a [u8], Error> {
         self.read_tlv(tag::INTEGER)
     }
 
@@ -317,7 +311,7 @@ impl<'a> Reader<'a> {
     /// `r`/`s`, RSA `n`/`e`/`d`, serial numbers, etc. - where strict-DER
     /// matters for signature non-malleability and cross-implementation
     /// equality.
-    pub fn read_unsigned_integer_bytes(&mut self) -> Result<&'a [u8], Error> {
+    pub fn read_unsigned_integer(&mut self) -> Result<UnsignedInteger<'a>, Error> {
         unsigned_integer(self.read_tlv(tag::INTEGER)?)
     }
 
@@ -377,24 +371,22 @@ impl<'a> Reader<'a> {
         self.data.first().copied()
     }
 
-    /// Reads a tag-length-value of any tag, returning `(tag, value)`.
-    #[inline]
-    pub fn read_any(&mut self) -> Result<(u8, &'a [u8]), Error> {
-        let tag = self.read_tag()?;
-        let len = self.read_length()?;
-        Ok((tag, self.take(len)?))
+    /// Reads a single element with a short tag.
+    pub fn read_element(&mut self) -> Result<DerElement<'a>, Error> {
+        let start = self.data;
+        self.read_tag()?;
+        self.finish_element(start)
     }
 
-    /// Reads one complete element, returning its **entire** encoding including
-    /// tag and length bytes (useful when a signature is computed over the raw
-    /// DER of a nested structure).
-    pub fn read_element(&mut self) -> Result<&'a [u8], Error> {
-        let start = self.data;
-        let _tag = self.read_tag()?;
+    fn finish_element(&mut self, start: &'a [u8]) -> Result<DerElement<'a>, Error> {
+        let tag = &start[..start.len() - self.data.len()];
         let len = self.read_length()?;
-        let header = start.len() - self.data.len();
-        self.take(len)?;
-        Ok(&start[..header + len])
+        let body = self.take(len)?;
+        Ok(DerElement {
+            encoded: &start[..start.len() - self.data.len()],
+            tag,
+            body,
+        })
     }
 
     /// What has not been read yet.
@@ -405,7 +397,7 @@ impl<'a> Reader<'a> {
     /// [`read_element`](Self::read_element) for a type that is not known here, such as the
     /// value of an `otherName` or the parameters of an algorithm. So its tag number can be
     /// 31 or more, in as many octets as it takes and no more (X.690 §8.1.2.4).
-    pub fn read_unknown(&mut self) -> Result<&'a [u8], Error> {
+    pub fn read_unknown(&mut self) -> Result<DerElement<'a>, Error> {
         let start = self.data;
         if self.peek_tag().is_some_and(|tag| tag & 0x1f == 0x1f) {
             self.read_u8()?;
@@ -420,9 +412,7 @@ impl<'a> Reader<'a> {
         } else {
             self.read_tag()?;
         }
-        let len = self.read_length()?;
-        self.take(len)?;
-        Ok(&start[..start.len() - self.data.len()])
+        self.finish_element(start)
     }
 
     /// Succeeds only if all input has been consumed.
@@ -470,12 +460,12 @@ pub(crate) fn unsigned_magnitude(bytes: &[u8]) -> (&[u8], usize) {
     (magnitude, bits)
 }
 
-/// Checks the body of an INTEGER as [`Reader::read_unsigned_integer_bytes`] does, for whoever
+/// Checks the body of an INTEGER as [`Reader::read_unsigned_integer`] does, for whoever
 /// has read it already. Its sign octet stays.
-pub fn unsigned_integer(body: &[u8]) -> Result<&[u8], Error> {
+pub fn unsigned_integer(body: &[u8]) -> Result<UnsignedInteger<'_>, Error> {
     match body {
         [] | [0, 0..=127, ..] | [128..=255, ..] => Err(Error::Malformed),
-        _ => Ok(body),
+        _ => Ok(UnsignedInteger(body)),
     }
 }
 
@@ -483,12 +473,76 @@ pub fn unsigned_integer(body: &[u8]) -> Result<&[u8], Error> {
 /// fit. What is no DER is an error, so a caller can take a large value for a limit or for
 /// a fault of its own.
 pub fn unsigned_u32(body: &[u8]) -> Result<Option<u32>, Error> {
-    let bytes = unsigned_integer(body)?;
-    let bytes = bytes.strip_prefix(&[0]).unwrap_or(bytes);
-    if bytes.len() > 4 {
-        return Ok(None);
+    Ok(unsigned_integer(body)?.as_u32())
+}
+
+/// A complete TLV. Only the framing has been checked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DerElement<'a> {
+    encoded: &'a [u8],
+    tag: &'a [u8],
+    body: &'a [u8],
+}
+impl core::fmt::Debug for DerElement<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DerElement").finish_non_exhaustive()
     }
-    Ok(Some(bytes.iter().fold(0, |n, &b| (n << 8) | u32::from(b))))
+}
+impl<'a> DerElement<'a> {
+    /// Requires exactly one complete element, including for high tag numbers.
+    pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(der);
+        let element = r.read_unknown()?;
+        r.finish()?;
+        Ok(element)
+    }
+    /// All identifier octets.
+    pub const fn tag(self) -> &'a [u8] {
+        self.tag
+    }
+    /// Contents without the header.
+    pub const fn body(self) -> &'a [u8] {
+        self.body
+    }
+    /// The entire encoding, including the header.
+    pub const fn encoded(self) -> &'a [u8] {
+        self.encoded
+    }
+    /// First identifier octet and contents. After Reader::read_element this octet is the full tag.
+    pub const fn parts(self) -> (u8, &'a [u8]) {
+        (self.tag[0], self.body)
+    }
+}
+
+/// A canonical nonnegative DER INTEGER.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct UnsignedInteger<'a>(&'a [u8]);
+impl core::fmt::Debug for UnsignedInteger<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnsignedInteger").finish_non_exhaustive()
+    }
+}
+impl<'a> UnsignedInteger<'a> {
+    /// Contents including any required sign octet.
+    pub const fn body(self) -> &'a [u8] {
+        self.0
+    }
+    /// Magnitude without sign padding. Zero keeps one octet.
+    pub fn magnitude(self) -> &'a [u8] {
+        match self.0 {
+            [0, rest @ ..] if !rest.is_empty() => rest,
+            _ => self.0,
+        }
+    }
+    /// Number of significant bits.
+    pub fn bit_len(self) -> usize {
+        unsigned_magnitude(self.0).1
+    }
+    /// Converts values up to and including u32::MAX.
+    pub fn as_u32(self) -> Option<u32> {
+        let bytes = self.magnitude();
+        (bytes.len() <= 4).then(|| bytes.iter().fold(0, |n, &b| (n << 8) | u32::from(b)))
+    }
 }
 
 #[cfg(test)]
@@ -501,7 +555,7 @@ mod tests {
         let key = encode_octet_string(b"private");
         let der = encode_sequence(&[encode_integer(&[0]), key].concat());
         let mut fields = Reader::only_sequence(&der).unwrap();
-        fields.read_unsigned_integer_bytes().unwrap();
+        fields.read_unsigned_integer().unwrap().body();
         assert_eq!(alloc::format!("{fields:?}"), "Reader { .. }");
     }
 
@@ -535,8 +589,8 @@ mod tests {
 
         let mut r = Reader::new(&seq);
         let mut inner = r.read_sequence().unwrap();
-        assert_eq!(inner.read_integer_bytes().unwrap(), &[0x01]);
-        assert_eq!(inner.read_integer_bytes().unwrap(), &[0x01, 0x00, 0x01]);
+        assert_eq!(inner.read_integer_body().unwrap(), &[0x01]);
+        assert_eq!(inner.read_integer_body().unwrap(), &[0x01, 0x00, 0x01]);
         inner.finish().unwrap();
         r.finish().unwrap();
     }
@@ -559,7 +613,11 @@ mod tests {
             &[0xbf, 0x81, 0x00, 2, 5, 0],
         ] {
             let mut r = Reader::new(good);
-            assert_eq!(r.read_unknown(), Ok(good), "{good:02x?}");
+            assert_eq!(
+                r.read_unknown().map(|value| value.encoded()),
+                Ok(good),
+                "{good:02x?}"
+            );
             assert!(r.is_empty());
         }
         for bad in [
@@ -660,6 +718,18 @@ mod tests {
     /// X.690 §8.3 (INTEGER), §8.2 / §11.1 (BOOLEAN), §8.8 (NULL), §8.6 (BIT
     /// STRING) canonical-form rules on the strict readers.
     #[test]
+    fn framed_views() {
+        let e = DerElement::from_der(&[0x9f, 31, 1, 7]).unwrap();
+        assert_eq!(e.tag(), &[0x9f, 31]);
+        assert_eq!(e.body(), &[7]);
+        assert!(DerElement::from_der(&[5, 0, 5, 0]).is_err());
+        let n = unsigned_integer(&[0, 128]).unwrap();
+        assert_eq!(n.magnitude(), &[128]);
+        assert_eq!(n.bit_len(), 8);
+        assert_eq!(unsigned_u32(&[1, 0, 0, 0, 0]), Ok(None));
+        assert_eq!(unsigned_u32(&[0, 0]), Err(Error::Malformed));
+    }
+    #[test]
     fn rejects_non_canonical_primitive_values() {
         // INTEGER: empty, negative, and non-minimal leading zero all fail the
         // unsigned reader; a needed leading zero and plain zero pass.
@@ -669,21 +739,25 @@ mod tests {
             &[0x02, 0x02, 0x00, 0x7f],
         ] {
             assert_eq!(
-                Reader::new(bad).read_unsigned_integer_bytes(),
+                Reader::new(bad)
+                    .read_unsigned_integer()
+                    .map(|value| value.body()),
                 Err(Error::Malformed),
                 "{bad:02x?}"
             );
         }
         assert_eq!(
             Reader::new(&[0x02, 0x02, 0x00, 0x80])
-                .read_unsigned_integer_bytes()
-                .unwrap(),
+                .read_unsigned_integer()
+                .unwrap()
+                .body(),
             &[0x00, 0x80]
         );
         assert_eq!(
             Reader::new(&[0x02, 0x01, 0x00])
-                .read_unsigned_integer_bytes()
-                .unwrap(),
+                .read_unsigned_integer()
+                .unwrap()
+                .body(),
             &[0x00]
         );
         // BOOLEAN: DER TRUE is exactly 0xFF; any other non-zero octet, or a
@@ -749,7 +823,7 @@ mod tests {
         );
         // Trailing data.
         let mut r = Reader::new(&[0x02, 0x01, 0x01, 0xff]);
-        r.read_integer_bytes().unwrap();
+        r.read_integer_body().unwrap();
         assert_eq!(r.finish(), Err(Error::TrailingData));
     }
 
@@ -767,7 +841,12 @@ mod tests {
     #[test]
     fn rejects_reserved_universal_tags() {
         for tag in [0, 15, 0x20, 0x2f] {
-            assert_eq!(Reader::new(&[tag, 0]).read_element(), Err(Error::Malformed));
+            assert_eq!(
+                Reader::new(&[tag, 0])
+                    .read_element()
+                    .map(|value| value.encoded()),
+                Err(Error::Malformed)
+            );
             assert!(Reader::new(&[tag | 0x80, 0]).read_element().is_ok());
         }
     }
@@ -784,8 +863,18 @@ mod tests {
         // length 4; this reader would see length 0x81 -> 0x00 (long form).
         // Either way, the two disagree, so it must not be parsed at all.
         let ambiguous: &[u8] = &[0x3f, 0x81, 0x00, 0x02, 0x01, 0x01, 0xff];
-        assert_eq!(Reader::new(ambiguous).read_any(), Err(Error::Malformed));
-        assert_eq!(Reader::new(ambiguous).read_element(), Err(Error::Malformed));
+        assert_eq!(
+            Reader::new(ambiguous)
+                .read_element()
+                .map(|value| value.parts()),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            Reader::new(ambiguous)
+                .read_element()
+                .map(|value| value.encoded()),
+            Err(Error::Malformed)
+        );
         assert_eq!(
             Reader::new(ambiguous).read_tlv(tag::SEQUENCE),
             Err(Error::Malformed)
@@ -795,7 +884,7 @@ mod tests {
         for tag in [0x1fu8, 0x3f, 0x5f, 0x7f, 0x9f, 0xbf, 0xdf, 0xff] {
             let buf = [tag, 0x01, 0x00, 0x00];
             assert_eq!(
-                Reader::new(&buf).read_any(),
+                Reader::new(&buf).read_element().map(|value| value.parts()),
                 Err(Error::Malformed),
                 "tag {tag:#04x}"
             );
@@ -805,14 +894,17 @@ mod tests {
         // than silently mis-slicing the members.
         let seq = encode_sequence(&[0x3f, 0x81, 0x00, 0x02, 0x01, 0x01]);
         let mut r = Reader::new(&seq).read_sequence().unwrap();
-        assert_eq!(r.read_element(), Err(Error::Malformed));
+        assert_eq!(
+            r.read_element().map(|value| value.encoded()),
+            Err(Error::Malformed)
+        );
 
         // Low-tag-number tags are unaffected.
         let ok = encode_integer(&[0x2a]);
         assert_eq!(
-            Reader::new(&ok).read_any().unwrap(),
+            Reader::new(&ok).read_element().unwrap().parts(),
             (tag::INTEGER, &[0x2a][..])
         );
-        assert_eq!(Reader::new(&ok).read_element().unwrap(), &ok[..]);
+        assert_eq!(Reader::new(&ok).read_element().unwrap().encoded(), &ok[..]);
     }
 }

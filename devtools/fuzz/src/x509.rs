@@ -105,8 +105,8 @@ fn sign_again(der: &mut Vec<u8>, rng: &mut Rng, key: impl Fn(&[u8]) -> &'static 
 pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) {
     let parts = || {
         let mut fields = Reader::only_sequence(der).ok()?;
-        let (data, algorithm) = (fields.read_element().ok()?, fields.read_element().ok()?);
-        let _old = fields.read_element().ok()?;
+        let (data, algorithm) = (fields.read_element().map(|value| value.encoded()).ok()?, fields.read_element().map(|value| value.encoded()).ok()?);
+        let _old = fields.read_element().map(|value| value.encoded()).ok()?;
         let after = fields.remaining();
         let signature = key(after).sign_natural(data).ok()?.to_der();
         Some([data, algorithm, &encode_bit_string(&signature), after].concat())
@@ -119,9 +119,9 @@ pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) 
 /// The OCSP response `der` with what `change` makes of the BasicOCSPResponse in it.
 fn inside(der: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
     let mut fields = Reader::only_sequence(der).ok()?;
-    let status = fields.read_element().ok()?;
+    let status = fields.read_element().map(|value| value.encoded()).ok()?;
     let mut bytes = Reader::only_sequence(fields.read_tlv(tag::context(0)).ok()?).ok()?;
-    let kind = bytes.read_element().ok()?;
+    let kind = bytes.read_element().map(|value| value.encoded()).ok()?;
     let mut basic = bytes.read_octet_string().ok()?.to_vec();
     change(&mut basic);
     let bytes = encode_sequence(&[kind, &encode_octet_string(&basic)].concat());
@@ -284,7 +284,7 @@ fn without_transparency(cert: &Certificate, rebuilt: &[u8], marks: &mut Marks) {
 fn data_of(der: &[u8]) -> (&[u8], &[u8]) {
     let mut fields = Reader::only_sequence(der).expect("it was read");
     (
-        fields.read_element().expect("it was read"),
+        fields.read_element().expect("it was read").encoded(),
         fields.remaining(),
     )
 }
@@ -297,7 +297,7 @@ fn fields(data: &[u8]) -> (&[u8], Vec<&[u8]>) {
     // Serial number, algorithm, issuer, validity, subject and key, whatever tag those have.
     let fixed = 6 + usize::from(rest.peek_tag() == Some(tag::context(0)));
     for _ in 0..fixed {
-        let _field = rest.read_element().expect("it was read");
+        let _field = rest.read_element().expect("it was read").encoded();
     }
     loop {
         let before = &whole[..whole.len() - rest.remaining().len()];
@@ -311,11 +311,11 @@ fn fields(data: &[u8]) -> (&[u8], Vec<&[u8]>) {
             // Without any the field is not there.
             assert!(!list.is_empty());
             while !list.is_empty() {
-                extensions.push(list.read_element().expect("it was read"));
+                extensions.push(list.read_element().expect("it was read").encoded());
             }
             return (before, extensions);
         }
-        let _field = rest.read_element().expect("it was read");
+        let _field = rest.read_element().expect("it was read").encoded();
     }
 }
 

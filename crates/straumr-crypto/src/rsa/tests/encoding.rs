@@ -371,9 +371,9 @@ fn parser_rejects_inconsistent_private_exponent() {
     let der = synthetic_private_der(1024);
     let mut reader = Reader::new(&der);
     let mut seq = reader.read_sequence().unwrap();
-    let _ = seq.read_integer_bytes().unwrap();
+    let _ = seq.read_integer_body().unwrap();
     fn read_uint(seq: &mut Reader<'_>) -> Uint<32> {
-        let body = seq.read_unsigned_integer_bytes().unwrap();
+        let body = seq.read_unsigned_integer().unwrap().body();
         Uint::from_be_bytes(body.strip_prefix(&[0]).unwrap_or(body))
     }
     let n = read_uint(&mut seq);

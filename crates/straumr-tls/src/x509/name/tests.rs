@@ -68,7 +68,10 @@ fn the_readers_agree() {
             assert_eq!(d.is_empty(), d.attributes().next().is_none());
             assert_eq!(a.is_empty(), b.is_empty());
             assert_eq!(a.is_empty(), c.is_empty());
-            assert_eq!(a.read_element().ok(), b.read_element().ok());
+            assert_eq!(
+                a.read_element().map(|value| value.encoded()).ok(),
+                b.read_element().map(|value| value.encoded()).ok()
+            );
         }
     };
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
