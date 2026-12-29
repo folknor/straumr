@@ -589,6 +589,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
+    pub(crate) verdict: Option<crate::login::Verdict>,
     /// Zero for none.
     pub(crate) session: u64,
     /// Evidence for recognizing SSH login messages. Absent for custom transports.
@@ -596,10 +597,14 @@ pub struct Failure {
     /// An option refusal seen before any observed login success. Shared stderr
     /// can contain remote text. This hint never determines the error category.
     pub rejected_option: Option<crate::RejectedOption>,
-    /// Process exit code, if observed.
-    pub exit_code: Option<i32>,
-    /// Terminating Unix signal, if observed.
-    pub signal: Option<i32>,
+    /// Termination as observed by the driver.
+    pub exit: Option<std::process::ExitStatus>,
+    /// Failure to observe termination, even when another I/O failure came first.
+    pub wait_error: Option<IoCause>,
+    /// Whether the stream was redirected, ended or still incomplete.
+    pub capture: crate::Capture,
+    /// Earlier stderr bytes exceeded the retention limit.
+    pub clipped: bool,
     /// The end of what the process wrote to standard error, from the first whole
     /// line of it on, with plain line breaks and no blanks around it. Part of it
     /// can be text chosen by the server. The marks by which `ssh` was recognised
@@ -708,6 +713,23 @@ fn metadata_omits_ssh_output() {
 }
 
 impl Failure {
+    /// Exit code when the child exited normally.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit?.code()
+    }
+    /// Terminating signal on Unix.
+    pub fn signal(&self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            self.exit?.signal()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Nothing is known yet but whose failure it is.
     pub(crate) fn of(session: u64) -> Self {
         Self {
@@ -722,8 +744,8 @@ impl Failure {
     }
 
     fn is_silent(&self) -> bool {
-        self.exit_code.is_none()
-            && self.signal.is_none()
+        self.exit_code().is_none()
+            && self.signal().is_none()
             && self.message.is_empty()
             && self.io.is_none()
             && self.cleanup.is_none()
@@ -752,15 +774,15 @@ impl fmt::Display for Failure {
             detail = true;
         }
         if detail {
-            if self.exit_code.is_none() && self.signal.is_none() && self.message.is_empty() {
+            if self.exit_code().is_none() && self.signal().is_none() && self.message.is_empty() {
                 return Ok(());
             }
             f.write_str(": ")?;
         }
         let exit = self
-            .exit_code
+            .exit_code()
             .map(|code| ("exit status", code))
-            .or_else(|| self.signal.map(|signal| ("signal", signal)));
+            .or_else(|| self.signal().map(|signal| ("signal", signal)));
         match (exit, self.message.is_empty()) {
             (Some((kind, value)), true) => write!(f, "{kind}: {value}, with no message"),
             (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message),

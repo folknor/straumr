@@ -15,7 +15,7 @@ struct Prepared {
     command: Command,
     collects: bool,
     default_program: bool,
-    login: Option<crate::login::Login>,
+    login: Option<crate::login::Plan>,
 }
 
 impl Launch {

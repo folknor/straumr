@@ -8,7 +8,7 @@ fn a_process_that_fails_says_why() {
         match Sftp::from_command(command, quick()).await.unwrap_err() {
             Error::Connect(failure) => {
                 assert_eq!(failure.message, "went wrong");
-                assert!(failure.exit_code == Some(7));
+                assert!(failure.exit_code() == Some(7));
             }
             error => panic!("{error}"),
         }
@@ -189,7 +189,7 @@ async fn last_words_inline() {
     match result.expect("woken by the end of stderr").unwrap() {
         Err(Error::Closed(failure)) => {
             assert_eq!(
-                (&*failure.message.to_string_lossy(), failure.exit_code),
+                (&*failure.message.to_string_lossy(), failure.exit_code()),
                 ("bye", Some(7))
             );
         }

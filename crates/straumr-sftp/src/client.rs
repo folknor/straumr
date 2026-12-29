@@ -36,7 +36,6 @@ use crate::error::{
 use crate::limits::{MAX_OUTSTANDING, OVERHEAD, UNSTATED_LIMIT};
 use crate::login::Verdict;
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, StatVfs};
-use crate::process::ProcessFailure;
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
 use crate::session::{Answer, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
@@ -152,8 +151,6 @@ pub(crate) struct Client<T: Transport> {
     told: bool,
     /// Whether the observer has heard of the end.
     reported: bool,
-    /// What `ssh` says of the login, until the session has opened.
-    ssh: Option<Arc<crate::locks::KnownLock<ProcessFailure>>>,
     /// On the driver's clock, as every time here.
     deadline: Deadline,
     /// What is left of the idle timeout since the last progress. Only
@@ -201,7 +198,6 @@ impl<T: Transport> Client<T> {
         transport: T,
         options: SessionOptions,
         deadline: Deadline,
-        ssh: Option<Arc<crate::locks::KnownLock<ProcessFailure>>>,
     ) -> Result<Self> {
         let mut client = Self {
             session: Session::numbered(transport.session()),
@@ -216,7 +212,6 @@ impl<T: Transport> Client<T> {
             end: None,
             told: false,
             reported: false,
-            ssh,
             deadline,
             idle_left: None,
             counted: Progress::default(),
@@ -232,7 +227,6 @@ impl<T: Transport> Client<T> {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
                 client.idle_left = Some(client.options.idle_timeout.get());
-                client.ssh = None;
                 report!(Event::SftpStarted {
                     session: client.session.id()
                 });
@@ -258,7 +252,7 @@ impl<T: Transport> Client<T> {
             // those of ssh about the login.
             Error::Closed(failure) if self.session.is_ready() => Error::Connect(failure),
             Error::Closed(failure) => {
-                let verdict = self.ssh.as_ref().and_then(|ssh| ssh.lock().verdict());
+                let verdict = failure.verdict;
                 match verdict {
                     Some(Verdict::HostKey) => Error::HostKey(failure),
                     Some(Verdict::Denied) => Error::Authentication(failure),

@@ -583,10 +583,7 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
             .command(timeout)
             .unwrap()
             .launch();
-        assert_eq!(
-            launch.login.marks != crate::LoginMarks::Disabled,
-            marked.is_some()
-        );
+        assert_eq!(launch.login.marking, marked.is_some());
         let first = launch
             .command
             .get_args()

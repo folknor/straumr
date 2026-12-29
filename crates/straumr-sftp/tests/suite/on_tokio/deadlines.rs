@@ -270,7 +270,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, Error::Connect(failure) if failure.exit_code.is_none()),
+            matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
             "{error}"
         );
         assert_eq!(clock.time() - begun, 2 * second);

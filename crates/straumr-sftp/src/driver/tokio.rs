@@ -84,8 +84,8 @@ impl Drop for Process {
 }
 
 impl Process {
-    fn stop_collecting(&self) {
-        if let Some(task) = &self.stderr_task {
+    fn stop_collecting(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
     }
@@ -371,7 +371,7 @@ impl Pipes {
         self.write = None;
         let mut process = self.process.take()?;
         process.stop_collecting();
-        if crate::process::retire(&process.stderr) {
+        if crate::process::retire(&process.stderr) == crate::process::Disposition::Relinquish {
             process.child.forget();
             return None;
         }
@@ -632,8 +632,7 @@ impl Sftp {
                 "the stderr pipe is missing",
             )));
         }
-        let mut state = ProcessFailure::new(session, collects, login);
-        state.started(Some(stdio.pid));
+        let state = ProcessFailure::new(session, collects, login.map(|plan| plan.bind(stdio.pid)));
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
@@ -682,7 +681,6 @@ impl Sftp {
         deadline: Deadline,
         session: u64,
     ) -> Result<Self> {
-        let ssh = process.as_ref().map(|process| Arc::clone(&process.stderr));
         let pipes = Pipes {
             session,
             timer,
@@ -696,7 +694,7 @@ impl Sftp {
             finished: false,
             failure: None,
         };
-        let client = Client::start(pipes, options, deadline, ssh).await?;
+        let client = Client::start(pipes, options, deadline).await?;
         Ok(Self { client })
     }
 

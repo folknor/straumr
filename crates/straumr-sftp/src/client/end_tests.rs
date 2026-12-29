@@ -14,6 +14,7 @@ struct Script {
     broken: bool,
     /// The process takes its time to end.
     lingers: bool,
+    failure: Failure,
 }
 
 impl Transport for Script {
@@ -75,14 +76,14 @@ impl Transport for Script {
     }
 
     fn known_failure(&mut self) -> Failure {
-        Failure::default()
+        self.failure.clone()
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<Failure> {
         if self.lingers {
             Poll::Pending
         } else {
-            Poll::Ready(Failure::default())
+            Poll::Ready(self.failure.clone())
         }
     }
 
@@ -99,15 +100,16 @@ impl Transport for Script {
 }
 
 /// Poll an opening once, and drop it if that was not enough.
-fn open(script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<Script>>> {
-    let ssh = ssh.map(|said| {
-        let mut login = Login::new(true, true, false);
-        login.started(Some(7));
-        let state = crate::locks::KnownLock::new(ProcessFailure::new(5, true, Some(login)));
+fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<Script>>> {
+    if let Some(said) = ssh {
+        let login = Login::new(true, true, false, 7);
+
+        let state =
+            crate::locks::KnownLock::new(crate::process::ProcessFailure::new(5, true, Some(login)));
         crate::process::record(&state, said, Ok(said.len()));
-        Arc::new(state)
-    });
-    let start = Client::start(script, SessionOptions::default(), Deadline::NEVER, ssh);
+        script.failure = state.lock().last_words();
+    }
+    let start = Client::start(script, SessionOptions::default(), Deadline::NEVER);
     match pin!(start).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
@@ -154,6 +156,7 @@ fn a_session_that_is_over_as_it_opens_does_not_begin() {
             input: [VERSION, rest].into(),
             broken: true,
             lingers: false,
+            failure: Failure::default(),
         };
         let told = told(|| assert!(open(script, None).unwrap().is_err()));
         assert_eq!(told, (false, vec![end]));

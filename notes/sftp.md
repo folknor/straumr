@@ -179,16 +179,6 @@ Keep the builder permissive if useful, but grant checked host, user, nonzero por
 
 # Logins and the process
 
-## SFT-061 - The state of a login has values that cannot occur
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The login lifecycle admits impossible public states.** `SshCommand::launch` always sets Some(Login). Only custom commands have none. Both drivers always call started(Some(pid)) before collection. `LoginMarks::NoPid` is a construction state exposed as a runtime diagnosis. The process unit test that observes it skips started. No production caller passes None. Bind the PID when constructing a running classifier, carry optionality only for custom commands, and make reading before binding impossible. Test Disabled, Unseen and Seen through real driver entry points. Older SSH without a printed PID still has a local child ID and yields Unseen.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`Login::new(new_keys, marking, reads_config)` is three swappable booleans. `pid`, `marks` and the flags can disagree. Use a marking mode disabled for a reason or enabled with a bound PID and selected places. Derive public evidence from it. Replace `Said.function: &'static str` with the parsed place. Keep unmarked text, marked debug, marked message and cut success distinguishable. Replace `first_id`'s three string slices with named fields.
-
 ## SFT-063 - Reading a login depends on the English of ssh
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -206,12 +196,6 @@ Keep the builder permissive if useful, but grant checked host, user, nonzero por
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 **Fallback is silent and incompletely injectable.** `end_of` collapses Linux version, sandbox refusal and descriptor exhaustion to None. Tokio also ignores fcntl, registration, readiness and signal registration failures. Blocking `ProcessEnd::wait` drops non-interruption poll errors. The result is extra polling with no indication why. Unix Tokio fallback also requests a process-wide child signal facility. The Linux unit tests explicitly require pidfd support even where production would fall back. Return a reason-bearing backend choice, count fallback by reason without logging every retry, and inject unsupported, exhausted and failed registration cases. Keep a real descriptor test in a host lane with that prerequisite recorded in docs/test-environment.md.
-
-## SFT-066 - To stop collecting is a request and not an end
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Stopping collection is a request, not a join.** Both drivers snapshot last_words and retire in separate critical sections. `closed` excludes subsequent text but record_read can still change read_error and ended. `retired` stops observe only. A read already underway can still report after the returned Failure was frozen. Tokio requests collector abort in both Pipes::stop and Process::drop. Encode running, frozen and retired transitions in one owner, freeze verdict and failure together, define how late events are marked, and test with a collector held across snapshot and stop. Keep observer calls outside locks.
 
 ## SFT-067 - A worker that is lost looks like a timeout
 
@@ -239,16 +223,6 @@ Blocking `State` spreads writer lifetime across `output_stopped`, `write_failed`
 
 Tokio `write: Option<_>`, `unflushed` and `finished` stand for writable clean or dirty, shutting down, shut down, failed and aborted. A failed write after an earlier short write can leave `unflushed` true with no writer. Nothing can flush it. A writer enum should own the stream only in the states that can use it. Preserve the ability to repoll a pending shutdown.
 
-## SFT-073 - The outcome of a process is a set of options
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`ProcessFailure` exists through successful sessions too. Replace `exit` plus `wait_error` with an observation enum pending, exited with status, or wait failed. Keep retirement separate from the last observation. Replace `retire() -> bool` with a named disposition, relinquish because already gone or transfer to reaper. Both stops currently interpret true by dropping or forgetting the child. The proof should travel with that decision.
-
-Give stderr an independent state redirected, collecting, EOF or failed. Separate it from freezing the caller's snapshot. Today `ended` means stderr ended while `has_ended()` means the process observation finished. `closed` suppresses further text and verdict changes, but `record_read` can still change read error and EOF state. That distinction belongs in the type. Return a frozen record containing the verdict with the message.
-
-Public `Failure` offers independent optional exit code and signal, and empty text for redirected, silent, incomplete and fully clipped stderr. Use an optional termination enum and a capture summary. Preserve whether observation stopped at the budget, whether a line was cut and whether the stream ended. A caller cannot currently distinguish a silent completed child from an unfinished collection by message alone. Keep the earliest I/O failure and separate cleanup failure. A later wait failure can otherwise disappear from the public view when earlier I/O wins.
-
 ## SFT-074 - Failures of the setup say neither the stage nor the pipe
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -264,16 +238,6 @@ Public `Failure` offers independent optional exit code and signal, and empty tex
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 `Error::TimedOut` permits a deadline with a duration and an idle or connect limit without one. Use `Expired::Connect(SessionTimeout) | Idle(SessionTimeout) | Deadline` and project the diagnostic timeout from it. `Client::end_with`, `opening_error` and `timed_out` currently assemble the fields at different stages. The conversion of an opening deadline to Connect is deliberate. Make the active phase explicit instead of using absence of idle time to recognize opening during abort.
-
-## SFT-078 - No one owns the child process
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Build one process owner around spawn, extraction of handles, bound evidence, observation, freezing, retirement and the existing diagnostics reaper. Have both drivers acquire a guarded child before any fallible registration. Tokio already does this in `child::Child::spawn`. Blocking installs the child in `Pipes` before adapting the pipes. Preserve blocking's worker reservation before spawn and the rule that a failed setup never strands a child.
-
-Keep the lock ordering in `src/locks.rs`. Child access may be nested under Known. Pipes and Known must stay separate. Emit diagnostics, wake tasks, and drop foreign callbacks outside the locks. Preserve the existing `observe` serialization, `is_gone` proof and reaper. Abstract only the notification mechanism behind the process owner. The Linux writer waiting on a pidfd and wake pipe, Tokio AsyncFd and signal fallback, and Windows polling have genuinely different scheduling needs.
-
-Move the process evidence handed to `Client::start` into the transport's terminal snapshot. Today the blocking driver passes a second Arc separately, Tokio reconstructs one from the process, and `Client::opening_error` relocks it after `last_words`. The freeze flag and `the_verdict_is_that_of_the_last_words` keep this consistent today. A frozen outcome would make a mismatched or missing second handle impossible. Keep the client's independent SFTP readiness check. Only the session knows whether the server has already spoken SFTP. The login parser knows whether a marked login success closed its own evidence window.
 
 ## SFT-079 - The drivers hold the mechanics of each system
 

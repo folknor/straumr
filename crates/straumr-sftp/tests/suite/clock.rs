@@ -339,7 +339,7 @@ fn a_moved_clock_ends_the_wait_for_a_process() {
         clock.run_out(2 * SECOND, || true);
         let error = Sftp::from_command(shell(NEVER_SPEAKS, &marker), on(&clock)).unwrap_err();
         assert!(
-            matches!(&error, Error::Connect(failure) if failure.exit_code.is_none()),
+            matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
             "{error}"
         );
         assert_eq!(clock.time() - begun, 2 * SECOND);

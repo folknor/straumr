@@ -32,7 +32,7 @@ fn a_timeout_has_what_was_said_by_then() {
         assert_eq!(limit, Timeout::Connect);
         assert!(duration.is_some());
         assert_eq!(failure.message, "waiting for the token");
-        assert_eq!(failure.exit_code, None);
+        assert_eq!(failure.exit_code(), None);
         assert!(shown.contains("waiting for the token"), "{shown}");
     }
 }

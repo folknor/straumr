@@ -92,8 +92,6 @@ enum Phase {
 pub enum LoginMarks {
     /// A percent sign in the resolved program path precludes safe marking.
     Disabled,
-    /// The process ID was unavailable.
-    NoPid,
     /// No matching line yet. Even a current client can fail before emitting one.
     Unseen,
     /// At least one recognised line bore the expected process ID.
@@ -145,13 +143,25 @@ impl Notice {
     }
 }
 
+pub(crate) struct Plan {
+    pub(crate) new_keys: bool,
+    pub(crate) marking: bool,
+    pub(crate) reads_config: bool,
+}
+
+impl Plan {
+    pub(crate) fn bind(self, pid: u32) -> Login {
+        Login::new(self.new_keys, self.marking, self.reads_config, pid)
+    }
+}
+
 impl Login {
     /// `new_keys` as for [`log_verbose`].
-    pub(crate) fn new(new_keys: bool, marking: bool, reads_config: bool) -> Self {
+    pub(crate) fn new(new_keys: bool, marking: bool, reads_config: bool, pid: u32) -> Self {
         Self {
-            pid: None,
+            pid: marking.then_some(pid),
             marks: if marking {
-                LoginMarks::NoPid
+                LoginMarks::Unseen
             } else {
                 LoginMarks::Disabled
             },
@@ -167,16 +177,6 @@ impl Login {
                 Notice::Unasked
             },
             weak_key_exchange: Notice::Awaited,
-        }
-    }
-
-    /// Whose lines count. Said before anything is read.
-    pub(crate) fn started(&mut self, pid: Option<u32>) {
-        if self.marks != LoginMarks::Disabled {
-            self.pid = pid;
-            if pid.is_some() {
-                self.marks = LoginMarks::Unseen;
-            }
         }
     }
 
@@ -386,8 +386,8 @@ mod tests {
             ("stdinnull", RejectedOption::StdinNull, "8.7"),
             ("LogVerbose", RejectedOption::LogVerbose, "8.5"),
         ] {
-            let mut reader = Login::new(false, false, true);
-            reader.started(Some(PID));
+            let mut reader = Login::new(false, false, true, PID);
+
             let text = format!("command-line: line 0: Bad configuration option: {option}");
             for byte in text.as_bytes() {
                 reader.read(&[*byte]);
@@ -412,9 +412,7 @@ mod tests {
     }
 
     fn login() -> Login {
-        let mut login = Login::new(true, true, false);
-        login.started(Some(PID));
-        login
+        Login::new(true, true, false, PID)
     }
 
     /// As OpenSSH 8.7 and as 10.0 mark it.
@@ -525,8 +523,8 @@ mod tests {
         // Said in the right place, but about something else.
         let debug = format!("debug2: {}we did not send a packet", marks(DENIAL, PID)[0]);
         assert_eq!(verdict(&format!("{debug}\r\n")), None);
-        // Nothing counts as long as nobody has said whose lines do.
-        let mut unknown = Login::new(true, true, false);
+        // A line with an unrelated PID is never evidence.
+        let mut unknown = Login::new(true, true, false, PID);
         unknown.read(format!("{}Host key verification failed.\n", marks(KEY, 0)[0]).as_bytes());
         assert_eq!(unknown.verdict(), None);
     }
@@ -599,8 +597,8 @@ mod tests {
             assert!(!login.take_new_host_key());
             login.read(format!("{mark}{added}").as_bytes());
             assert!(!login.take_new_host_key());
-            let mut unasked = Login::new(false, true, false);
-            unasked.started(Some(PID));
+            let mut unasked = Login::new(false, true, false, PID);
+
             let line = format!("{mark}{added}");
             assert_eq!(unasked.read(line.as_bytes()), line.as_bytes());
             assert_eq!(unasked.marks, LoginMarks::Unseen);

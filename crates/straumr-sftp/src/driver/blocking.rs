@@ -726,7 +726,7 @@ impl Pipes {
             stderr,
             reaper,
         } = self.process.take()?;
-        if crate::process::retire(&stderr) {
+        if crate::process::retire(&stderr) == crate::process::Disposition::Relinquish {
             return None;
         }
         crate::process::stop(reaper, child, self.shared.session)
@@ -1025,9 +1025,7 @@ impl Sftp {
             login,
         } = launch.prepare();
         let session = next_id();
-        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
-            session, collects, login,
-        )));
+        let tail = Arc::new(KnownLock::new(ProcessFailure::new(session, collects, None)));
         let mut pipes = Pipes::new(clock, session);
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
@@ -1040,7 +1038,6 @@ impl Sftp {
             .map_err(|source| crate::process::spawn_error(source, default_program))?;
         #[cfg(target_os = "linux")]
         let pid = child.id();
-        tail.lock().started(Some(child.id()));
         // From here `pipes` owns the child: an error below stops it.
         let child = &mut pipes
             .process
@@ -1050,6 +1047,7 @@ impl Sftp {
                 reaper,
             })
             .child;
+        tail.lock().bind(login, child.id());
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         // Release the rendered environment and redirected handles before login.
@@ -1095,7 +1093,7 @@ impl Sftp {
         }
         give(&reader, stdout)?;
         give(&writer, (stdin, end))?;
-        Self::start(pipes, options, deadline, Some(tail))
+        Self::start(pipes, options, deadline)
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -1130,16 +1128,11 @@ impl Sftp {
         })?;
         give(&reader, read)?;
         give(&writer, (write, None))?;
-        Self::start(pipes, options, deadline, None)
+        Self::start(pipes, options, deadline)
     }
 
-    fn start(
-        pipes: Pipes,
-        options: SessionOptions,
-        deadline: Deadline,
-        ssh: Option<Arc<KnownLock<ProcessFailure>>>,
-    ) -> Result<Self> {
-        run(Client::start(pipes, options, deadline, ssh))?.map(|client| Self { client })
+    fn start(pipes: Pipes, options: SessionOptions, deadline: Deadline) -> Result<Self> {
+        run(Client::start(pipes, options, deadline))?.map(|client| Self { client })
     }
 
     shared_methods!(block, Blocking, [Read], [Write]);

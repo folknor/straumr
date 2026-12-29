@@ -14,6 +14,7 @@ mod login;
 pub mod model;
 mod options;
 mod process;
+pub use process::Capture;
 pub mod session;
 pub use options::RejectedOption;
 mod ssh;

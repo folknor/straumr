@@ -150,7 +150,7 @@ fn a_process_that_fails_says_why() {
             panic!("{error}");
         };
         assert_eq!(failure.message, FAILURE);
-        assert!(failure.exit_code == Some(i32::from(EXIT)));
+        assert!(failure.exit_code() == Some(i32::from(EXIT)));
     }
 }
 
@@ -161,7 +161,7 @@ fn the_end_of_a_long_complaint_is_kept() {
             panic!("{error}");
         };
         assert_eq!(failure.message, FINAL);
-        assert!(failure.exit_code == Some(i32::from(EXIT)));
+        assert!(failure.exit_code() == Some(i32::from(EXIT)));
     }
 }
 
@@ -223,7 +223,7 @@ fn failed_without_words(error: &Error) {
         panic!("{error}");
     };
     assert!(failure.message.is_empty(), "{}", failure.message);
-    assert_eq!(failure.exit_code, Some(i32::from(EXIT)));
+    assert_eq!(failure.exit_code(), Some(i32::from(EXIT)));
 }
 
 fn still() -> SessionOptions {

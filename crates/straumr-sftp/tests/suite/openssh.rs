@@ -380,7 +380,7 @@ fn unknown_and_changed_host_keys_are_refused() {
                     );
                     let marked = failure.message.to_string_lossy().contains("():");
                     assert!(!marked, "{failure}");
-                    assert!(failure.exit_code == Some(255));
+                    assert!(failure.exit_code() == Some(255));
                 }
                 error => panic!("{known}: {error}"),
             }

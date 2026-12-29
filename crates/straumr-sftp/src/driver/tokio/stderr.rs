@@ -138,7 +138,7 @@ mod tests {
     const LINES: &[u8] = b"\n\n\n\nmore\n\n\n\n";
 
     fn state() -> Arc<KnownLock<ProcessFailure>> {
-        let login = Some(Login::new(true, true, false));
+        let login = Some(Login::new(true, true, false, 7));
         Arc::new(KnownLock::new(ProcessFailure::new(1, true, login)))
     }
 

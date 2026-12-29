@@ -15,7 +15,7 @@ use straumr_crypto::Zeroizing;
 
 use crate::SessionTimeout;
 use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};
-use crate::login::{Login, log_verbose};
+use crate::login::{Plan, log_verbose};
 
 /// A password or a passphrase. Its `Debug` output hides the value, and dropping it overwrites
 /// the value with zeros. That does not reach the copies in the environment that each `ssh` is
@@ -337,7 +337,11 @@ impl SshCommand {
             .as_os_str()
             .as_encoded_bytes()
             .contains(&b'%');
-        let login = Login::new(new_keys, marking, self.template.reads_config);
+        let login = Plan {
+            new_keys,
+            marking,
+            reads_config: self.template.reads_config,
+        };
         let marks = if marking {
             log_verbose(new_keys)
         } else {
@@ -355,7 +359,7 @@ pub(crate) struct SshLaunch {
     pub(crate) command: Command,
     pub(crate) default_program: bool,
     /// Even without marks the reader can collect option hints.
-    pub(crate) login: Login,
+    pub(crate) login: Plan,
 }
 
 impl SshConfig {

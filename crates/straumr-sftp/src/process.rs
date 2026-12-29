@@ -15,25 +15,65 @@ use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, REAP_BACKOFF_PART, S
 use crate::locks::KnownLock;
 use crate::login::{Login, Verdict};
 
+/// How much of standard error had been collected when observation stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Capture {
+    /// No process stream was configured.
+    #[default]
+    None,
+    /// A file supplied by the caller owns the stream.
+    Redirected,
+    /// Collection stopped before EOF.
+    Incomplete,
+    /// The reader reached EOF.
+    Complete,
+    /// The reader failed.
+    Failed,
+}
+
+#[derive(Default)]
+enum Observation {
+    #[default]
+    Pending,
+    Exited(ExitStatus),
+    Failed(PipeFailure),
+}
+
+#[derive(Default)]
+enum Stream {
+    Redirected,
+    #[default]
+    Reading,
+    Eof,
+    Failed(PipeFailure),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Running,
+    Frozen,
+    Retired,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    Relinquish,
+    Reap,
+}
+
 /// Process outcome and bounded stderr collected independently by the driver.
 /// No Debug, which would show the output.
 #[derive(Default)]
 pub(crate) struct ProcessFailure {
     /// The number of the session.
     session: u64,
-    exit: Option<ExitStatus>,
-    wait_error: Option<PipeFailure>,
+    observation: Observation,
     tail: Tail,
     /// Reads what an `ssh` that was started here says, on its way to `tail`.
     login: Option<Login>,
-    read_error: Option<PipeFailure>,
-    /// Whether the stream has ended.
-    ended: bool,
-    /// Whether somebody has the last words. What is read after them changes nothing,
-    /// so that the verdict is about the text that goes with it.
-    closed: bool,
-    /// Whether the process is being cleaned up, and nobody looks at it here any more.
-    retired: bool,
+    stream: Stream,
+    phase: Phase,
     /// Whom to wake when the stream or the process ends.
     #[cfg(feature = "tokio")]
     pub(crate) waker: Option<CallerWaker>,
@@ -45,12 +85,14 @@ struct Tail {
     bytes: Vec<u8>,
     /// Whether `bytes` begins inside a line.
     cut: bool,
+    clipped: bool,
 }
 
 impl Tail {
     fn push(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
         if self.bytes.len() > STDERR_TAIL {
+            self.clipped = true;
             let surplus = self.bytes.len() - STDERR_TAIL;
             self.cut = self.bytes[surplus - 1] != b'\n';
             self.bytes.drain(..surplus);
@@ -87,6 +129,9 @@ pub(crate) fn record(
     let result = result.map_err(|error| PipeFailure::untold(PipeOp::ReadStderr, error));
     let failure = result.as_ref().err().cloned();
     let mut state = state.lock();
+    if state.phase != Phase::Running {
+        return true;
+    }
     let session = state.session;
     let ended = state.record_read(buf, result);
     let (new_host_key, weak_key_exchange) = state.login.as_mut().map_or((false, false), |login| {
@@ -139,17 +184,19 @@ pub(crate) fn observe(
     look: impl FnOnce() -> io::Result<Option<ExitStatus>>,
 ) -> RankedGuard<'_, ProcessFailure> {
     let mut known = state.lock();
-    if known.has_ended() || known.retired {
+    if known.has_ended() || known.phase != Phase::Running {
         return known;
     }
     match look() {
         Ok(exit) => {
-            known.exit = exit;
+            if let Some(exit) = exit {
+                known.observation = Observation::Exited(exit);
+            }
             known
         }
         Err(error) => {
             let failure = PipeFailure::untold(PipeOp::Wait, error);
-            known.wait_error = Some(failure.clone());
+            known.observation = Observation::Failed(failure.clone());
             let session = known.session;
             // The watcher can unwind in the report before it reaches its final wake.
             #[cfg(feature = "tokio")]
@@ -169,13 +216,13 @@ pub(crate) fn observe(
 
 /// From now on the process belongs to whoever cleans it up. Whether there is nothing to
 /// do for that, since a look has found that it [is gone](is_gone), which whoever looked tells.
-pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> bool {
+pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> Disposition {
     let mut state = state.lock();
-    state.retired = true;
-    state
-        .wait_error
-        .as_ref()
-        .is_some_and(|failure| is_gone(&failure.source))
+    state.phase = Phase::Retired;
+    match &state.observation {
+        Observation::Failed(failure) if is_gone(&failure.source) => Disposition::Relinquish,
+        _ => Disposition::Reap,
+    }
 }
 
 impl ProcessFailure {
@@ -183,17 +230,18 @@ impl ProcessFailure {
     pub(crate) fn new(session: u64, collects_stderr: bool, login: Option<Login>) -> Self {
         Self {
             session,
-            ended: !collects_stderr,
+            stream: if collects_stderr {
+                Stream::Reading
+            } else {
+                Stream::Redirected
+            },
             login,
             ..Self::default()
         }
     }
 
-    /// The process runs. Said before anything of it is recorded.
-    pub(crate) fn started(&mut self, pid: Option<u32>) {
-        if let Some(login) = &mut self.login {
-            login.started(pid);
-        }
+    pub(crate) fn bind(&mut self, plan: Option<crate::login::Plan>, pid: u32) {
+        self.login = plan.map(|plan| plan.bind(pid));
     }
 
     /// What `ssh` has said of the login so far.
@@ -202,17 +250,22 @@ impl ProcessFailure {
     }
 
     fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> bool {
-        let count = result.unwrap_or_else(|error| {
-            self.read_error = Some(error);
-            0
-        });
-        self.push(&buf[..count]);
-        self.ended = count == 0;
-        self.ended
+        if self.phase != Phase::Running || !matches!(self.stream, Stream::Reading) {
+            return true;
+        }
+        match result {
+            Ok(0) => self.stream = Stream::Eof,
+            Ok(n) => {
+                self.push(&buf[..n]);
+                return false;
+            }
+            Err(error) => self.stream = Stream::Failed(error),
+        }
+        true
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        if self.closed {
+        if self.phase != Phase::Running {
             return;
         }
         match &mut self.login {
@@ -223,47 +276,54 @@ impl ProcessFailure {
 
     /// Whether nothing more is to be learned from the process itself.
     pub(crate) fn has_ended(&self) -> bool {
-        self.exit.is_some() || self.wait_error.is_some()
+        !matches!(self.observation, Observation::Pending)
     }
 
     /// Whether [`observe`] does not look any more.
     #[cfg(feature = "tokio")]
     pub(crate) fn is_settled(&self) -> bool {
-        self.has_ended() || self.retired
+        self.has_ended() || self.phase != Phase::Running
     }
 
     pub(crate) fn is_complete(&self) -> bool {
-        self.has_ended() && self.ended
+        self.has_ended() && !matches!(self.stream, Stream::Reading)
     }
 
     /// What is known now, and nothing that comes later counts.
     pub(crate) fn last_words(&mut self) -> Failure {
-        self.closed = true;
+        if self.phase == Phase::Running {
+            self.phase = Phase::Frozen;
+        }
         self.failure()
     }
 
     pub(crate) fn failure(&self) -> Failure {
-        let message = match self.login.as_ref().map(Login::pending) {
-            None | Some([]) => self.tail.text(),
-            Some(pending) => {
-                let mut tail = self.tail.clone();
-                tail.push(pending);
-                tail.text()
-            }
+        let mut tail = self.tail.clone();
+        if let Some(login) = &self.login {
+            tail.push(login.pending());
+        }
+        let (exit, wait) = match &self.observation {
+            Observation::Pending => (None, None),
+            Observation::Exited(exit) => (Some(*exit), None),
+            Observation::Failed(error) => (None, Some(error.clone())),
+        };
+        let (capture, read) = match &self.stream {
+            Stream::Redirected => (Capture::Redirected, None),
+            Stream::Reading => (Capture::Incomplete, None),
+            Stream::Eof => (Capture::Complete, None),
+            Stream::Failed(error) => (Capture::Failed, Some(error.clone())),
         };
         Failure {
             session: self.session,
-            exit_code: self.exit.and_then(|exit| exit.code()),
-            #[cfg(unix)]
-            signal: self
-                .exit
-                .and_then(|exit| std::os::unix::process::ExitStatusExt::signal(&exit)),
-            #[cfg(not(unix))]
-            signal: None,
-            message,
+            verdict: self.verdict(),
+            exit,
+            wait_error: wait.as_ref().map(|error| error.source.clone()),
+            capture,
+            clipped: tail.clipped,
+            message: tail.text(),
             login_marks: self.login.as_ref().map(|login| login.marks),
             rejected_option: self.login.as_ref().and_then(|login| login.hint),
-            io: PipeFailure::first(self.read_error.clone(), self.wait_error.clone()),
+            io: PipeFailure::first(read, wait),
             cleanup: None,
         }
     }
@@ -388,8 +448,8 @@ mod tests {
     /// kept too.
     #[test]
     fn a_verdict_outlives_the_text_it_was_read_from() {
-        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false)));
-        state.started(Some(7));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false, 7)));
+
         state.push(b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n");
         assert_eq!(state.failure().message, "no");
         assert_eq!(state.verdict(), Some(Verdict::HostKey));
@@ -401,13 +461,13 @@ mod tests {
 
     #[test]
     fn an_option_hint_survives_the_stderr_tail() {
-        let mut state = ProcessFailure::new(1, true, Some(Login::new(false, true, false)));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(false, true, false, 7)));
         state.push(b"command-line: line 0: Bad configuration option: permitremoteopen\n");
         state.push(&vec![b'x'; STDERR_TAIL * 2]);
         state.push(b"\nthe end");
         let failure = state.last_words();
         assert_eq!(failure.message, "the end");
-        assert_eq!(failure.login_marks, Some(crate::LoginMarks::NoPid));
+        assert_eq!(failure.login_marks, Some(crate::LoginMarks::Unseen));
         assert_eq!(
             failure.rejected_option,
             Some(crate::RejectedOption::PermitRemoteOpen)
@@ -418,10 +478,19 @@ mod tests {
     #[test]
     fn the_verdict_is_that_of_the_last_words() {
         let refusal = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
-        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false)));
-        state.started(Some(7));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false, 7)));
+
         assert_eq!(state.last_words().message, "");
-        assert!(!state.record_read(refusal, Ok(refusal.len())));
+        assert!(state.record_read(refusal, Ok(refusal.len())));
+        assert!(state.record_read(
+            &[],
+            Err(PipeFailure::untold(
+                PipeOp::ReadStderr,
+                io::ErrorKind::Other.into()
+            ))
+        ));
+        assert!(state.failure().io.is_none());
+        assert_eq!(state.failure().capture, Capture::Incomplete);
         assert_eq!(state.verdict(), None);
         assert_eq!(state.failure().message, "");
         assert!(state.record_read(&[], Ok(0)));
@@ -430,7 +499,7 @@ mod tests {
     /// The tail is not longer for the line that is still held back.
     #[test]
     fn a_line_without_an_end_counts_for_the_limit() {
-        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false)));
+        let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false, 7)));
         state.push(b"cut\n");
         for _ in 0..STDERR_TAIL / 16 - 1 {
             state.push(b"fifteen letters\n");
@@ -587,7 +656,7 @@ mod tests {
     #[test]
     fn nobody_looks_at_a_process_that_is_being_cleaned_up() {
         let state = KnownLock::new(ProcessFailure::default());
-        assert!(!retire(&state));
+        assert_eq!(retire(&state), Disposition::Reap);
         assert!(!observe(&state, || unreachable!()).has_ended());
     }
 
@@ -599,7 +668,7 @@ mod tests {
         let state = KnownLock::new(ProcessFailure::default());
         let ((), told) = straumr_test_support::observed(|| {
             assert!(observe(&state, gone).has_ended());
-            assert!(retire(&state));
+            assert_eq!(retire(&state), Disposition::Relinquish);
         });
         assert_eq!(failed_ops(&told), (vec![PipeOp::Wait], vec![]));
     }

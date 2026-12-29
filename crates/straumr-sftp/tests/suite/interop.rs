@@ -421,7 +421,7 @@ fn transfers_resume_after_the_server_is_killed() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, Error::Closed(f) if f.signal == Some(9)),
+        matches!(&error, Error::Closed(f) if f.signal() == Some(9)),
         "{error}"
     );
     assert!(!sftp.is_usable());
@@ -572,7 +572,7 @@ fn processes_that_hang_fail_or_talk_are_handled() {
     match start("echo went wrong >&2; exit 7", 5000) {
         Error::Connect(failure) => {
             assert_eq!(failure.message, "went wrong");
-            assert!(failure.exit_code == Some(7));
+            assert!(failure.exit_code() == Some(7));
         }
         error => panic!("{error}"),
     }
