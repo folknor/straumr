@@ -52,6 +52,7 @@ fn each_event_level_can_enable_diagnostics() {
         listener: 0,
     };
     let handshake = |failure| Event::ServerFailed {
+        stream: None,
         connection,
         cause: ServerCause::Tls(failure),
         phase: ServerPhase::Handshake,

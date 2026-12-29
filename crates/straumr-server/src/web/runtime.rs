@@ -1015,6 +1015,7 @@ impl App {
             let clock = Arc::clone(&next.clock);
             let deadline = Deadline::after(straumr_time::now(clock.as_ref()), budget);
             let (id, listener) = (req.info().id, req.info().listener);
+            let stream = req.stream_id();
             if !deadline.passed(straumr_time::now(clock.as_ref()))
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
                 && !deadline.passed(straumr_time::now(clock.as_ref()))
@@ -1023,6 +1024,7 @@ impl App {
             }
             // diagnostics only: a layer has no server, and `Reply::timed_out` tells the others.
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout {
+                stream,
                 id,
                 listener
             });

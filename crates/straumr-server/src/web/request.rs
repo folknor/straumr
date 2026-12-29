@@ -139,6 +139,7 @@ pub struct Request {
 /// coordinates come from the same immutable context that the handler reads.
 #[derive(Default)]
 struct Reporting {
+    stream: Option<u32>,
     events: crate::events::WeakSink,
     busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
     exchange: Option<Arc<crate::exchange::UploadState>>,
@@ -146,6 +147,7 @@ struct Reporting {
 impl From<&Whose> for Reporting {
     fn from(whose: &Whose) -> Self {
         Self {
+            stream: whose.stream,
             events: whose.events.clone(),
             busy: whose.busy.clone(),
             exchange: whose.exchange.clone(),
@@ -192,6 +194,11 @@ impl Request {
         &self.info
     }
 
+    /// HTTP/2 stream number for this request, absent for HTTP/1 and synthetic requests.
+    pub fn stream_id(&self) -> Option<u32> {
+        self.reporting.stream
+    }
+
     /// Construct an in-process request with an explicit connection context.
     pub fn with_info(head: OwnedRequestHead, data: Vec<u8>, info: ContextInfo) -> Self {
         Self {
@@ -209,6 +216,7 @@ impl Request {
     /// alone. That it was refused is for its caller to see, in the reply.
     pub(super) fn whose(&self) -> Whose {
         Whose {
+            stream: self.reporting.stream,
             events: self.reporting.events.clone(),
             busy: self.reporting.busy.clone(),
             exchange: self.reporting.exchange.clone(),
@@ -411,8 +419,10 @@ mod tests {
             threads: &Threads::shared(),
             cfg: &Config::default(),
         };
-        for mode in [Mode::Sequential, Mode::Duplex(Arc::default())] {
-            let (state, whose) = connection.start(BodyFraming::None, mode, &Whose::default());
+        for stream in [None, Some(1), Some(3)] {
+            let mode = stream.map_or(Mode::Sequential, |_| Mode::Duplex(Arc::default()));
+            let (state, mut whose) = connection.start(BodyFraming::None, mode, &Whose::default());
+            whose.stream = stream;
             let head = Request::build(crate::Method::GET, "/")
                 .header("host", "a")
                 .body("")
@@ -422,6 +432,8 @@ mod tests {
                 .prepare(head, &whose)
                 .attach(Body::empty(Arc::clone(&state)));
             assert_eq!((req.info().id, req.info().listener), (19, 3));
+            assert_eq!(req.stream_id(), stream);
+            assert_eq!(req.whose().stream, stream);
             assert!(Arc::ptr_eq(&req.body.state, &state));
             assert!(Arc::ptr_eq(&req.whose().exchange.unwrap(), &state));
             assert!(req.body.is_empty());

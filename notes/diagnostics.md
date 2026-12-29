@@ -59,16 +59,6 @@ TlsKeyLogFailed still lacks an opaque sink identifier. Keep paths and key materi
 
 **Process owner is too coarse for a helper.** Proxy system/process.rs `Running::drop` supplies only `ProxyHelper`. Helper exit events know the query but lack the PID, while stop events know the PID but lack the query. A delayed event can even name a recycled PID. Carry the query and an invocation number from launch into both families. Test two overlapping queries. SFTP already carries its session.
 
-## DIAG-012 - Events of HTTP/2 do not name the stream
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**HTTP/2 request diagnostics lose stream identity.** `h2.rs::track` has the stream number and constructs Mail with it, but `Whose` gets only busy and exchange state in addition to the connection identity. `Job::run`, `Whose::failure` and the request-timeout layer cannot correlate simultaneous failures to streams. The layer's event also lacks a server number by design. Carry a request subject containing connection and optional stream through the request, worker and event types. Test two simultaneous streams with the same phase and cause. Keep paths and request headers out of both channels.
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Request attribution stops at the connection.** `refusal.rs::diagnostic` maps to a bounded reason and `Whose::turned_away` supplies connection, listener and total. The same connection can have many concurrent HTTP/2 exchanges, with no stream or exchange identifier in that event. File failures add only tail length and coding. Carry an opaque exchange ID through the event sink and diagnostic conversion, with an optional registered route ID for matched requests. Test simultaneous requests on one connection and keep the once-per-exchange assertion in `tests/refusals.rs`. No raw URLs are needed.
-
 ## DIAG-015 - Multiple address races on one connection
 
 The address event now gives position, family and trigger within one race. Distinct

@@ -12,7 +12,10 @@ fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         straumr_diagnostics::set_observer(|event| {
-            if let Event::ServerPanicked { connection, phase } = event {
+            if let Event::ServerPanicked {
+                connection, phase, ..
+            } = event
+            {
                 let seen = (connection.listener, connection.id, phase);
                 SEEN.lock().unwrap().push(seen);
             }

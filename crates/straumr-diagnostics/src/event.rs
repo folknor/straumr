@@ -377,6 +377,7 @@ events! {
         total: u64,
     },
     ServerFailed {
+        stream: Option<u32>,
         connection: ServerConnection,
         cause: ServerCause,
         phase: ServerPhase,
@@ -437,6 +438,7 @@ events! {
         connection: ServerConnection,
     },
     ServerPanicked {
+        stream: Option<u32>,
         connection: ServerConnection,
         phase: ServerPhase,
     },
@@ -453,6 +455,7 @@ events! {
     /// There was no room for a request, or a stream of HTTP/2, which was turned away for it.
     /// Told once for each. What the client got can be another answer.
     ServerRefused {
+        stream: Option<u32>,
         connection: ServerConnection,
         cause: ServerRefusal,
     },
@@ -467,6 +470,7 @@ events! {
     /// connection and listener, both zero for a request made in the process. The layer that
     /// found it out does not know the server.
     ServerRequestTimeout {
+        stream: Option<u32>,
         id: u64,
         listener: usize,
     },

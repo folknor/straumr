@@ -866,7 +866,10 @@ fn refused_sockets_are_told_once_per_streak() {
                 listener,
                 error,
             } => {
-                assert_eq!((id, listener), (expected, if expected == 7 { 10 } else { 9 }));
+                assert_eq!(
+                    (id, listener),
+                    (expected, if expected == 7 { 10 } else { 9 })
+                );
                 assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             }
             other => panic!("{other:?}"),
@@ -1124,7 +1127,11 @@ fn web_diagnostics_reach_the_observer() {
         assert_eq!(reply.response().status(), 503);
         crate::web::runtime::evict_idle_connection();
         let mut events = expected;
-        events.push(Event::ServerRequestTimeout { id: 7, listener: 2 });
+        events.push(Event::ServerRequestTimeout {
+            id: 7,
+            listener: 2,
+            stream: None,
+        });
         events.push(Event::ServerEvicted {
             connection: connection(1, 3),
         });

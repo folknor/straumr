@@ -283,6 +283,7 @@ where
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
     let whose = Whose {
+        stream: None,
         id: info.id,
         listener: info.listener,
         peer: info.peer,

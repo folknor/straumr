@@ -467,6 +467,7 @@ mod tests {
     fn failure_severity_and_judgement_follow_the_cause() {
         use crate::TlsFailureLimit::*;
         let server = |cause| Event::ServerFailed {
+            stream: None,
             connection: ServerConnection {
                 server: 1,
                 id: 2,
@@ -563,7 +564,11 @@ mod tests {
 
     #[test]
     fn a_zero_is_no_subject() {
-        let request = |id| Event::ServerRequestTimeout { id, listener: 0 };
+        let request = |id| Event::ServerRequestTimeout {
+            id,
+            listener: 0,
+            stream: None,
+        };
         assert_eq!(request(0).subject(), None);
         assert_eq!(request(2).subject(), Some(EventSubject::Connection(2)));
         let late = |owner| Event::ProcessOutlivesKill {

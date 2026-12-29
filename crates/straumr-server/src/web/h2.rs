@@ -1011,9 +1011,11 @@ impl<'a> Conn<'a> {
                         }
                     }
                     Event::Reset { stream, cause, .. } => self.reset_by_peer(stream.value(), cause),
-                    Event::Rejected { reason, .. } => {
+                    Event::Rejected { stream, reason, .. } => {
                         let refused = Http2Error::Request(reason);
-                        self.whose.failure(Phase::Head, refused.into());
+                        self.whose
+                            .on_stream(stream.value())
+                            .failure(Phase::Head, refused.into());
                     }
                     Event::Priority { stream, priority } => {
                         if let Some(known) = self.streams.get_mut(&stream.value()) {
@@ -1060,7 +1062,9 @@ impl<'a> Conn<'a> {
         let room = if self.draining {
             Room::Gone
         } else if self.places() >= self.max_streams {
-            self.whose.turned_away(Refusal::Streams);
+            self.whose
+                .on_stream(stream.value())
+                .turned_away(Refusal::Streams);
             Room::Full
         } else if self.busy(link, phase) {
             self.farewell = None;
@@ -1115,7 +1119,8 @@ impl<'a> Conn<'a> {
         if too_large {
             // The engine of HTTP/1.1 refuses such a head itself.
             let error = limit.exceeded();
-            self.whose
+            known
+                .whose
                 .failure(Phase::Head, HeadFailure::Parse(error).failed());
             self.refuse(&mut known, error, Some(&head.view().method()));
         } else {
@@ -1144,7 +1149,9 @@ impl<'a> Conn<'a> {
         let room = self.admit(on, stream, Phase::Response);
         if !matches!(room, Room::Full) {
             let reason = Http2Error::Request(head.reason());
-            self.whose.failure(Phase::Head, reason.into());
+            self.whose
+                .on_stream(stream.value())
+                .failure(Phase::Head, reason.into());
         }
         let Room::Yes = room else {
             return;
@@ -1183,11 +1190,12 @@ impl<'a> Conn<'a> {
         let cfg = &self.cfg;
         let clock = cfg.transport.clocks.clock();
         let busy = Arc::default();
-        let (state, whose) = self.connection().start(
+        let (state, mut whose) = self.connection().start(
             framing,
             super::request::Mode::Duplex(Arc::clone(&busy)),
             &self.whose,
         );
+        whose.stream = Some(stream.value());
         let mail = Mail::new(
             stream.value(),
             Arc::clone(&self.bell),
@@ -1302,7 +1310,7 @@ impl<'a> Conn<'a> {
         if stream.work.is_none() {
             self.remove(number);
         }
-        self.whose.failure(phase, failed);
+        self.whose.on_stream(number).failure(phase, failed);
     }
 
     fn end_of_input(&mut self) {
@@ -1423,7 +1431,9 @@ impl<'a> Conn<'a> {
                     let failed = Failed::internal(io::Error::other(error));
                     let failed = stream.whose.break_off(failed);
                     stream.whose.upload_over();
-                    self.whose.failure(Phase::Response, failed);
+                    self.whose
+                        .on_stream(number)
+                        .failure(Phase::Response, failed);
                     stream.halt();
                 }
                 self.engine.reset(id(number), ErrorCode::INTERNAL_ERROR);
@@ -1722,7 +1732,9 @@ impl<'a> Conn<'a> {
                 stream.halt();
             }
         });
-        self.whose.failure(Phase::Response, failed);
+        self.whose
+            .on_stream(number)
+            .failure(Phase::Response, failed);
         self.engine.reset(id(number), ErrorCode::CANCEL);
         self.remove(number);
     }

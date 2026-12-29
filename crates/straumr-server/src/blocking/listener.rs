@@ -975,6 +975,7 @@ where
         let Events { stop, sink } = &self.events;
         let Arrival { id, socket, origin } = arrival;
         let whose = Whose {
+            stream: None,
             id,
             peer: origin.peer,
             listener: origin.listener,

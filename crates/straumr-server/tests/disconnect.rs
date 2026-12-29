@@ -182,6 +182,7 @@ impl Served {
             let (peer, id, listener) = (info.peer, info.id, info.listener);
             if let Err(ended) = web::serve_connection(stream, &app, config, info, sink.into()) {
                 let _told = tx.send(ListenerEvent::Failure {
+                    stream: None,
                     id,
                     peer,
                     listener,

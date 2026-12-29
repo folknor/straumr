@@ -70,6 +70,7 @@ pub enum ListenerEvent {
     /// Something failed that the server has answered, or that ended the
     /// connection.
     Failure {
+        stream: Option<u32>,
         id: u64,
         peer: Peer,
         listener: usize,
@@ -78,6 +79,7 @@ pub enum ListenerEvent {
         error: io::Error,
     },
     Panicked {
+        stream: Option<u32>,
         id: u64,
         peer: Peer,
         listener: usize,
@@ -113,6 +115,7 @@ pub enum ListenerEvent {
     /// thread is a [`Failure`](Self::Failure).
     #[cfg(feature = "web")]
     Refused {
+        stream: Option<u32>,
         id: u64,
         peer: Peer,
         listener: usize,
@@ -243,6 +246,7 @@ impl fmt::Debug for ListenerEvent {
                 .field("error", &shown(error))
                 .finish(),
             Self::Failure {
+                stream,
                 id,
                 peer,
                 listener,
@@ -251,6 +255,7 @@ impl fmt::Debug for ListenerEvent {
                 error,
             } => f
                 .debug_struct("Failure")
+                .field("stream", stream)
                 .field("id", id)
                 .field("peer", peer)
                 .field("listener", listener)
@@ -259,12 +264,14 @@ impl fmt::Debug for ListenerEvent {
                 .field("error", &shown(error))
                 .finish(),
             Self::Panicked {
+                stream,
                 id,
                 peer,
                 listener,
                 phase,
             } => f
                 .debug_struct("Panicked")
+                .field("stream", stream)
                 .field("id", id)
                 .field("peer", peer)
                 .field("listener", listener)
@@ -290,6 +297,7 @@ impl fmt::Debug for ListenerEvent {
                 .finish(),
             #[cfg(feature = "web")]
             Self::Refused {
+                stream,
                 id,
                 peer,
                 listener,
@@ -297,6 +305,7 @@ impl fmt::Debug for ListenerEvent {
                 total,
             } => f
                 .debug_struct("Refused")
+                .field("stream", stream)
                 .field("id", id)
                 .field("peer", peer)
                 .field("listener", listener)
@@ -407,6 +416,7 @@ impl ListenerEvent {
                 kind: error.kind(),
             },
             Self::Failure {
+                stream,
                 id,
                 listener,
                 phase,
@@ -414,17 +424,20 @@ impl ListenerEvent {
                 error,
                 ..
             } => Event::ServerFailed {
+                stream: *stream,
                 connection: connection(id, listener),
                 cause: cause.diagnostic(),
                 phase: *phase,
                 kind: error.kind(),
             },
             Self::Panicked {
+                stream,
                 id,
                 listener,
                 phase,
                 ..
             } => Event::ServerPanicked {
+                stream: *stream,
                 connection: connection(id, listener),
                 phase: *phase,
             },
@@ -441,11 +454,13 @@ impl ListenerEvent {
             },
             #[cfg(feature = "web")]
             Self::Refused {
+                stream,
                 id,
                 listener,
                 refusal,
                 ..
             } => Event::ServerRefused {
+                stream: *stream,
                 connection: connection(id, listener),
                 cause: refusal.diagnostic(),
             },
@@ -831,6 +846,7 @@ pub(crate) struct Hold(#[expect(dead_code, reason = "held for its drop")] Option
 /// The connection that something is reported for, and where to.
 #[derive(Clone, Default)]
 pub(crate) struct Whose {
+    pub stream: Option<u32>,
     pub id: u64,
     pub peer: Peer,
     pub listener: usize,
@@ -844,6 +860,14 @@ pub(crate) struct Whose {
     pub exchange: Option<Arc<UploadState>>,
 }
 impl Whose {
+    #[cfg(feature = "web")]
+    pub(crate) fn on_stream(&self, number: u32) -> Self {
+        Self {
+            stream: Some(number),
+            ..self.clone()
+        }
+    }
+
     /// For an event of the diagnostics.
     #[cfg(any(feature = "stub", feature = "tls"))]
     pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
@@ -866,6 +890,7 @@ impl Whose {
     }
     pub fn failure(&self, phase: Phase, failed: Failed) {
         self.events.emit(ListenerEvent::Failure {
+            stream: self.stream,
             id: self.id,
             peer: self.peer,
             listener: self.listener,
@@ -900,6 +925,7 @@ impl Whose {
     pub fn turned_away(&self, refusal: crate::web::Refusal) {
         let counts = self.events.counts.as_ref();
         self.events.emit(ListenerEvent::Refused {
+            stream: self.stream,
             id: self.id,
             peer: self.peer,
             listener: self.listener,
@@ -917,6 +943,7 @@ impl Whose {
     }
     pub fn panicked(&self, phase: Phase) {
         self.events.emit(ListenerEvent::Panicked {
+            stream: self.stream,
             id: self.id,
             peer: self.peer,
             listener: self.listener,
