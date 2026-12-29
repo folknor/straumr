@@ -245,6 +245,15 @@ enum Port {
     Number(u16),
 }
 
+/// The component preventing use of an authority as an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityIssue {
+    /// Missing or malformed host or ambiguous authority.
+    Host,
+    /// Nondecimal port or number outside the 16-bit range.
+    Port,
+}
+
 impl<'a> HostPort<'a> {
     #[must_use]
     pub const fn port(self) -> Option<u16> {
@@ -263,14 +272,26 @@ impl<'a> HostPort<'a> {
     /// Parses an authority exactly as given, without whitespace or userinfo.
     #[must_use]
     pub fn parse(s: &'a [u8]) -> Option<Self> {
-        let (host, digits) = super::wire_authority(s)?;
-        let host = Host::parse(host)?;
+        Self::checked(s).ok()
+    }
+
+    /// Parse once and identify the component responsible for failure.
+    pub fn checked(s: &'a [u8]) -> Result<Self, AuthorityIssue> {
+        let (host, digits) = super::authority_parts(s).ok_or(AuthorityIssue::Host)?;
+        let host = Host::parse(host).ok_or(AuthorityIssue::Host)?;
         let port = match digits {
             None => Port::Absent,
             Some([]) => Port::Empty,
-            Some(digits) => Port::Number(std::str::from_utf8(digits).ok()?.parse().ok()?),
+            Some(d) if d.contains(&b':') => return Err(AuthorityIssue::Host),
+            Some(d) if d.iter().all(u8::is_ascii_digit) => Port::Number(
+                std::str::from_utf8(d)
+                    .ok()
+                    .and_then(|d| d.parse().ok())
+                    .ok_or(AuthorityIssue::Port)?,
+            ),
+            Some(_) => return Err(AuthorityIssue::Port),
         };
-        Some(Self { host, port })
+        Ok(Self { host, port })
     }
 }
 

@@ -27,10 +27,6 @@ place is said in the hygiene accounts.
 
 # Openings
 
-## WSK-009 - Schemes are parsed twice, and dialing changes what a URL may be
-
-WsUrl still rescans invalid target and authority input to distinguish escape and port errors. A shared typed error in HTTP core would remove these diagnostic rescans. No differing acceptance was established for the rescans.
-
 ## WSK-013 - Errors of the opening's settings leave out what was wrong
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*

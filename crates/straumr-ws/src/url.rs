@@ -175,28 +175,14 @@ impl WsUrl {
         {
             return Err(UrlError::MissingHost);
         }
-        if !straumr_http_core::grammar::is_target_chars(target.as_bytes()) {
-            if target.split('%').skip(1).any(|part| {
-                !part
-                    .as_bytes()
-                    .get(..2)
-                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-            }) {
-                return Err(UrlError::InvalidEscape);
-            }
-            return Err(UrlError::InvalidTarget);
-        }
-        let parsed = HostPort::parse(authority.as_bytes()).ok_or_else(|| {
-            // Diagnose a port only after HTTP core accepts the entire host,
-            // including brackets on IPv6. All acceptance stays in HostPort.
-            if let Some((host, _)) = authority.rsplit_once(':')
-                && HostPort::parse(host.as_bytes())
-                    .is_some_and(|part| part.port().is_none() && !part.empty_port())
-            {
-                UrlError::InvalidPort
-            } else {
-                UrlError::InvalidAuthority
-            }
+        use straumr_http_core::grammar::{AuthorityIssue, TargetIssue, check_target_chars};
+        check_target_chars(target.as_bytes()).map_err(|e| match e {
+            TargetIssue::Character => UrlError::InvalidTarget,
+            TargetIssue::Escape => UrlError::InvalidEscape,
+        })?;
+        let parsed = HostPort::checked(authority.as_bytes()).map_err(|e| match e {
+            AuthorityIssue::Host => UrlError::InvalidAuthority,
+            AuthorityIssue::Port => UrlError::InvalidPort,
         })?;
         let default = scheme.default_port();
         // budget: caller: parts of the URL the caller passes
@@ -384,6 +370,8 @@ mod tests {
             ("ws://a/x#frag", UrlError::Fragment),
             ("ws://a:65536", UrlError::InvalidPort),
             ("ws://a:8x", UrlError::InvalidPort),
+            ("ws://a:+80", UrlError::InvalidPort),
+            ("ws://a:80:1", UrlError::InvalidAuthority),
             ("ws://[::1]:65536", UrlError::InvalidPort),
             ("ws://[::1", UrlError::InvalidAuthority),
             ("ws://::1/", UrlError::InvalidAuthority),

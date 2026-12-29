@@ -6,8 +6,8 @@
 
 mod authority;
 pub use authority::{
-    Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority, PathAndQuery,
-    RequestPath,
+    Authority, AuthorityIssue, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority,
+    PathAndQuery, RequestPath,
 };
 
 mod class;
@@ -150,22 +150,37 @@ pub(crate) fn is_reason(s: &[u8]) -> bool {
 #[inline]
 #[must_use]
 pub fn is_target_chars(s: &[u8]) -> bool {
+    check_target_chars(s).is_ok()
+}
+
+/// The first invalid component of a request target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetIssue {
+    /// A byte outside the target grammar.
+    Character,
+    /// A percent sign without two hex digits.
+    Escape,
+}
+
+/// Check the request target, preserving the reason for a rejection.
+#[inline]
+pub fn check_target_chars(s: &[u8]) -> Result<(), TargetIssue> {
     let mut i = 0;
     while i < s.len() {
         let b = s[i];
         if !is_target_char(b) {
-            return false;
+            return Err(TargetIssue::Character);
         }
         if b == b'%' {
             match (s.get(i + 1), s.get(i + 2)) {
                 (Some(&h1), Some(&h2)) if class::is_hexdig(h1) && class::is_hexdig(h2) => i += 3,
-                _ => return false,
+                _ => return Err(TargetIssue::Escape),
             }
         } else {
             i += 1;
         }
     }
-    true
+    Ok(())
 }
 
 /// Whether `s` is a `Host` field value as the server accepts it:
@@ -191,6 +206,12 @@ pub fn is_host_value(s: &[u8]) -> bool {
 /// Split the wire grammar once. The port can be absent, empty, or a digit
 /// string too large for an endpoint. Only the concrete parser narrows it.
 pub(crate) fn wire_authority(s: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let (host, port) = authority_parts(s)?;
+    port.is_none_or(|digits| digits.iter().all(u8::is_ascii_digit))
+        .then_some((host, port))
+}
+
+fn authority_parts(s: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     let (host, rest) = if s.first() == Some(&b'[') {
         let close = s.iter().position(|&b| b == b']')?;
         if !is_ip_literal(&s[1..close]) {
@@ -209,7 +230,7 @@ pub(crate) fn wire_authority(s: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     };
     let port = match rest {
         [] => None,
-        [b':', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => Some(digits),
+        [b':', digits @ ..] => Some(digits),
         _ => return None,
     };
     Some((host, port))
