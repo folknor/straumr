@@ -14,7 +14,7 @@ license.workspace = true
 
 [dependencies]
 futures-lite.workspace = true
-straumr-http.workspace = true
+straumr-http = { workspace = true, features = ["high-level-client"] }
 straumr-http-core.workspace = true
 straumr-fuzz-engine.workspace = true
 straumr-test-ws.workspace = true
