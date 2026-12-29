@@ -663,12 +663,35 @@ fn envelope(kdf_params: &[u8], cipher_algid: Vec<u8>, ciphertext: &[u8]) -> Vec<
 }
 
 #[cfg(test)]
-pub(crate) fn weak_iteration_envelope() -> Vec<u8> {
+pub(crate) fn test_params(cipher: CipherChoice) -> Pbes2Params {
+    Pbes2Params {
+        kdf: KdfChoice::Pbkdf2HmacSha256 {
+            iterations: Pbes2Params::MIN_ITERATIONS,
+        },
+        cipher,
+        ..Pbes2Params::default()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn weak_iteration_envelope() -> (Vec<u8>, Error) {
+    let limits = Pbes2Limits::DEFAULT;
+    let iterations = limits.min_iterations - 1;
+    let expected = Error::IterationsOutOfRange {
+        iterations,
+        min: limits.min_iterations,
+        max: limits.max_iterations,
+    };
+    (iteration_envelope(iterations), expected)
+}
+
+#[cfg(test)]
+fn iteration_envelope(iterations: u32) -> Vec<u8> {
     let prf = algorithm_identifier(algorithm_oid::HMAC_WITH_SHA256, true);
     let params = encode_sequence(
         &[
-            encode_octet_string(&[7; 16]),
-            encode_integer(&999u32.to_be_bytes()),
+            encode_octet_string(&[0; 16]),
+            encode_integer(&iterations.to_be_bytes()),
             prf,
         ]
         .concat(),

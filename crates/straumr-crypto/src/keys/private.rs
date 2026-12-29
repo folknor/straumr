@@ -356,6 +356,7 @@ fn decrypt_pkcs8(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::der::pkcs8::pbes2::CipherChoice;
     use crate::ec::CurveId;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
@@ -512,11 +513,7 @@ mod tests {
         };
         let opts = PrivateKeyReadOptions::new().rsa_policy(strict);
         assert!(AnyPrivateKey::from_pkcs8_der(&der, opts.clone()).is_err());
-        let params = crate::der::pkcs8::pbes2::Pbes2Params {
-            kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-            cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
-            salt_len: 16,
-        };
+        let params = pbes2::test_params(CipherChoice::Aes256Gcm);
         let pem = key
             .to_pkcs8_pem_encrypted(b"pw", &params, &mut rng(b"rsa-policy"))
             .unwrap();
@@ -542,11 +539,7 @@ mod tests {
     fn encrypted_roundtrip_and_password_errors() {
         let mut r = rng(b"any-enc");
         let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
-        let params = crate::der::pkcs8::pbes2::Pbes2Params {
-            kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-            cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
-            salt_len: 16,
-        };
+        let params = pbes2::test_params(CipherChoice::Aes256Gcm);
         let pem = sk
             .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut r)
             .unwrap();
@@ -575,18 +568,13 @@ mod tests {
     /// inside of a CBC envelope never says that its padding was right.
     #[test]
     fn a_refused_envelope_says_why() {
-        use crate::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
         use crate::der::{encode_octet_string, encode_oid, encode_sequence};
         let mut r = rng(b"refused-envelope");
         let read = |der: &[u8]| {
             AnyPrivateKey::from_pkcs8_der(der, PrivateKeyReadOptions::new().password(b"p"))
         };
         for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
-            let params = Pbes2Params {
-                kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-                cipher,
-                salt_len: 16,
-            };
+            let params = pbes2::test_params(cipher);
             // It decrypts, and there is no key in it.
             let envelope = pbes2::encrypt(b"not a key", b"p", &params, &mut r).unwrap();
             assert!(matches!(
@@ -597,28 +585,14 @@ mod tests {
 
         // Fewer iterations than anybody should use.
         let sequence = |parts: &[Vec<u8>]| encode_sequence(&parts.concat());
-        let envelope = pbes2::weak_iteration_envelope();
+        let (envelope, expected) = pbes2::weak_iteration_envelope();
         let error = read(&envelope).unwrap_err();
-        let cause = core::error::Error::source(&error).and_then(|cause| cause.downcast_ref());
-        assert!(matches!(
-            cause,
-            Some(pbes2::Error::IterationsOutOfRange {
-                iterations: 999,
-                ..
-            })
-        ));
-        assert!(matches!(
-            read(&envelope),
-            Err(PrivateKeyError::Decryption(
-                pbes2::Error::IterationsOutOfRange {
-                    iterations: 999,
-                    min: 1_000,
-                    ..
-                }
-            ))
-        ));
+        let cause = core::error::Error::source(&error)
+            .and_then(|cause| cause.downcast_ref::<pbes2::Error>());
+        assert_eq!(cause, Some(&expected));
+        assert_eq!(error, PrivateKeyError::Decryption(expected));
         let truncated = sequence(&[
-            sequence(&[encode_oid(crate::oid!(1, 2, 840, 113549, 1, 5, 13))]),
+            sequence(&[encode_oid(algorithm_oid::PBES2)]),
             encode_octet_string(&[]),
         ]);
         assert!(matches!(

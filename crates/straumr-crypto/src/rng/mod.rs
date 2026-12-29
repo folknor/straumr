@@ -295,8 +295,9 @@ mod tests {
     /// A number says all there is. What comes without one is kept, and printed once.
     #[test]
     fn a_failure_of_the_system_keeps_its_cause() {
-        let known = std::fs::File::open("/straumr/no/such/file").unwrap_err();
-        let number = RngError::Os(known.raw_os_error().unwrap());
+        let code = 5;
+        let known = std::io::Error::from_raw_os_error(code);
+        let number = RngError::Os(code);
         assert_eq!(number.to_string(), format!("OS entropy failed: {known}"));
         assert!(number.source().is_none());
 

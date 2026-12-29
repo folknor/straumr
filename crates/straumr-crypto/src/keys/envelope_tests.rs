@@ -5,7 +5,7 @@
 use super::*;
 use crate::algorithm_oid;
 use crate::der::pkcs8::PrivateKeyInfo;
-use crate::der::pkcs8::pbes2::{self, CipherChoice, KdfChoice, Pbes2Params};
+use crate::der::pkcs8::pbes2::{self, CipherChoice, Pbes2Params};
 use crate::der::{
     Oid, algorithm_identifier_with, encode_bit_string, encode_context, encode_null,
     encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
@@ -432,13 +432,7 @@ fn encryption_hides_only_a_broken_envelope() {
         let foreign = public_field(0, &sample.foreign);
         let public = public_field(0, &sample.public);
         for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
-            let params = Pbes2Params {
-                kdf: KdfChoice::Pbkdf2HmacSha256 {
-                    iterations: Pbes2Params::MIN_ITERATIONS,
-                },
-                cipher,
-                salt_len: 16,
-            };
+            let params = pbes2::test_params(cipher);
             for (tail, expected) in [
                 (&[&usage[..], &public][..], Ok(sample.written.clone())),
                 (&[&usage], Ok(sample.written.clone())),
@@ -472,13 +466,7 @@ fn encryption_hides_only_a_broken_envelope() {
 /// Each type writes what `AnyPrivateKey` does, and that reads all of it.
 #[test]
 fn every_type_of_key_is_written_in_every_form() {
-    let params = Pbes2Params {
-        kdf: KdfChoice::Pbkdf2HmacSha256 {
-            iterations: Pbes2Params::MIN_ITERATIONS,
-        },
-        cipher: CipherChoice::Aes256Gcm,
-        salt_len: 16,
-    };
+    let params = pbes2::test_params(CipherChoice::Aes256Gcm);
     macro_rules! check {
         ($key:expr, $any:path) => {{
             let key = $key;

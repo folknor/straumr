@@ -142,7 +142,7 @@ mod tests {
         let parse = |attrs: &[u8]| {
             let body = [
                 encode_integer(&[0]),
-                crate::der::algorithm_identifier(crate::oid!(1, 3, 101, 112), false),
+                crate::der::algorithm_identifier(crate::algorithm_oid::ID_ED25519, false),
                 encode_octet_string(&[0; 32]),
                 encode_context(0, attrs),
             ]
