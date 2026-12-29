@@ -5,9 +5,8 @@
 //! typed messages to go through and back: a mistake made in both of its halves
 //! would cancel out, and here it does not.
 
-mod common;
+use crate::common;
 
-#[path = "wire/session.rs"]
 mod session;
 
 use std::collections::BTreeSet;

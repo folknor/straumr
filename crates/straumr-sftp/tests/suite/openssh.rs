@@ -4,9 +4,8 @@
 //! and no other host is involved. On macOS the proxy command connects to an
 //! `sshd -i` on a loopback port of the test instead. All keys and known hosts
 //! are made for the test in a temporary directory.
-#![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -15,7 +14,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -100,6 +99,7 @@ impl Loopback {
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        // joined: as this is dropped.
         let accept = thread::spawn(move || {
             let mut servers = Servers(Vec::new());
             while !stopped.load(Ordering::SeqCst) {
@@ -228,10 +228,12 @@ impl World {
         assert!(status.success());
     }
 
+    /// A new one each time: the last of the same name can still be running.
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        let path = self.dir.path(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = self.dir.path(&format!("{name}-{count}"));
+        common::script(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 

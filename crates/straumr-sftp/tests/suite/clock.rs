@@ -1,6 +1,6 @@
 //! Sessions on a clock of their own: it alone ends their waits.
 
-mod common;
+use crate::common;
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use common::{HANGS_UP, NEVER_SPEAKS, STAYS, process, shell};
-use common::{HandClock, attrs, on, quick, read_request, remote, scripted, version};
+use common::{
+    HandClock, Served, attrs, expect_request, on, quick, remote, scripted, silent, version,
+};
 use straumr_sftp::{
     Clock, Error, SessionOptions, SessionTimeout, Sftp, Sleep, Timeout, UploadCheckpoint,
     UploadOptions,
@@ -17,7 +19,7 @@ use straumr_sftp::{
 const SECOND: Duration = Duration::from_secs(1);
 
 /// Says its version and answers nothing.
-fn mute(options: SessionOptions) -> Sftp {
+fn mute(options: SessionOptions) -> Served {
     scripted(options, |read, write| {
         write.write_all(&version(&[]))?;
         read.read_to_end(&mut Vec::new()).map(drop)
@@ -32,10 +34,7 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
 
         let clock = HandClock::new();
         clock.run_out(5 * SECOND, || true);
-        let error = scripted(on(&clock), |read, _| {
-            read.read_to_end(&mut Vec::new()).map(drop)
-        })
-        .unwrap_err();
+        let error = silent(on(&clock)).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -75,7 +74,7 @@ fn a_clock_that_stands_still_ends_nothing() {
     };
     let mut sftp = scripted(options, |read, write| {
         write.write_all(&version(&[]))?;
-        let request = read_request(read)?;
+        let request = expect_request(read)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the test peer stalls while the session clock stands still"
@@ -100,7 +99,7 @@ fn a_session_can_begin_at_the_end_of_the_clock() {
         let clock = HandClock::at(last - SECOND);
         let mut sftp = scripted(on(&clock), |read, write| {
             write.write_all(&version(&[]))?;
-            let request = read_request(read)?;
+            let request = expect_request(read)?;
             write.write_all(&attrs(request.id, 1, 1))?;
             read.read_to_end(&mut Vec::new()).map(drop)
         })
@@ -259,10 +258,7 @@ fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
             clock: Some(Arc::new(Tricky(now, trick))),
             ..quick()
         };
-        let error = scripted(options, |read, _| {
-            read.read_to_end(&mut Vec::new()).map(drop)
-        })
-        .unwrap_err();
+        let error = silent(options).unwrap_err();
         assert!(
             matches!(
                 error,

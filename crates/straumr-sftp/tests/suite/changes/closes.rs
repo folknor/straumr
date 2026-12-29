@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn a_dropped_open_closes_its_file_once() {
-    run(async {
-        let (mut sftp, stage) = staged(Act::Answer).await;
+    with_peers(async |peers| {
+        let (mut sftp, stage) = staged(peers, Act::Answer).await;
         let new = OpenOptions::write().create_new();
         let file = Attrs::default();
         drop_at_request(&stage, sftp.open(remote("/a"), new, &file)).await;
@@ -16,10 +16,10 @@ fn a_dropped_open_closes_its_file_once() {
 }
 
 /// Refuses every close and says how many there were.
-async fn refuses_closes() -> (Sftp, Arc<Mutex<Vec<u8>>>) {
+async fn refuses_closes(peers: &Peers) -> (Sftp, Arc<Mutex<Vec<u8>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&log);
-    let sftp = scripted_async(&[], move |r| {
+    let sftp = scripted_async(peers, &[], move |r| {
         seen.lock().unwrap().push(r.kind);
         async move {
             Some(match r.kind {
@@ -34,8 +34,8 @@ async fn refuses_closes() -> (Sftp, Arc<Mutex<Vec<u8>>>) {
 
 #[test]
 fn closes_dropped_before_they_were_sent_are_made_up_for_and_told() {
-    run(async {
-        let (mut sftp, log) = refuses_closes().await;
+    with_peers(async |peers| {
+        let (mut sftp, log) = refuses_closes(peers).await;
         let one = open_for_writing(&mut sftp).await;
         let two = open_for_writing(&mut sftp).await;
         // Never polled, and polled once.
@@ -63,8 +63,8 @@ fn closes_dropped_before_they_were_sent_are_made_up_for_and_told() {
 
 #[test]
 fn a_close_on_a_dead_session_is_not_sent() {
-    run(async {
-        let (mut sftp, stage) = staged(Act::HangUp).await;
+    with_peers(async |peers| {
+        let (mut sftp, stage) = staged(peers, Act::HangUp).await;
         let one = open_for_writing(&mut sftp).await;
         let two = open_for_writing(&mut sftp).await;
         let three = open_for_writing(&mut sftp).await;
@@ -113,11 +113,11 @@ impl<F: FnMut() -> Vec<u8> + Unpin> AsyncRead for Once<F> {
 /// still cleans up after something else.
 #[test]
 fn an_outcome_survives_until_its_call_has_returned() {
-    run(async {
+    with_peers(async |peers| {
         let cleaning = Arc::new(Notify::new());
         let at_cleanup = Arc::clone(&cleaning);
         let mut opened = 0;
-        let mut sftp = scripted_async(&[], move |r| {
+        let mut sftp = scripted_async(peers, &[], move |r| {
             opened += u32::from(r.kind == OPEN);
             let name = if opened == 1 { b"x" } else { b"y" };
             let of_first = r.kind == CLOSE && r.field().0 == b"x";
@@ -125,7 +125,7 @@ fn an_outcome_survives_until_its_call_has_returned() {
             async move {
                 if of_first {
                     cleaning.notify_one();
-                    std::future::pending::<()>().await;
+                    return Some(Vec::new());
                 }
                 Some(match r.kind {
                     OPEN => handle(r.id, name),
@@ -174,8 +174,11 @@ async fn open_named(sftp: &mut Sftp, path: &str) -> RemoteFile {
 }
 
 /// Every file has its path for a handle, and `close` answers for it.
-async fn closing(mut close: impl FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send + 'static) -> Sftp {
-    scripted_async(&[], move |r| {
+async fn closing(
+    peers: &Peers,
+    mut close: impl FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send + 'static,
+) -> Sftp {
+    scripted_async(peers, &[], move |r| {
         let reply = match r.kind {
             OPEN => Some(handle(r.id, r.field().0)),
             CLOSE => close(r.id, r.field().0),
@@ -200,9 +203,9 @@ fn closes(dropped: &DroppedChanges) -> Vec<(String, Outcome)> {
 /// is dropped or the session ends.
 #[test]
 fn closes_of_dropped_files_are_told_one_by_one() {
-    paused::run(|| async {
+    with_peers_paused(async |peers| {
         for last in ["/fine", "/end"] {
-            let mut sftp = closing(|id, name| match name {
+            let mut sftp = closing(peers, |id, name| match name {
                 b"/late" => Some(Vec::new()),
                 b"/refused" => Some(status(id, StatusCode::Failure.as_raw())),
                 b"/end" => None,
@@ -244,7 +247,7 @@ fn closes_of_dropped_files_are_told_one_by_one() {
 
 #[test]
 fn a_close_batch_straddles_the_last_byte_sent() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     run(async {
         for shutdown in [false, true] {
             // Each CLOSE has a one-byte handle. Leave the final byte of the
@@ -253,16 +256,13 @@ fn a_close_batch_straddles_the_last_byte_sent() {
             let (read, mut replies) = tokio::io::duplex(256);
             replies.write_all(&common::version(&[])).await.unwrap();
             let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
-            requests.read_exact(&mut [0; 9]).await.unwrap();
+            common::take_opening_async(&mut requests).await.unwrap();
             let mut files = Vec::new();
             for (id, path) in (0..).zip(["/lost", "/ok", "/no", "/short"]) {
                 replies.write_all(&handle(id, b"h")).await.unwrap();
                 files.push(open_named(&mut sftp, path).await);
-                let len = requests.read_u32().await.unwrap();
-                requests
-                    .read_exact(&mut vec![0; len as usize])
-                    .await
-                    .unwrap();
+                let open = common::read_request_async(&mut requests).await;
+                assert_eq!(open.unwrap().unwrap().kind, OPEN);
             }
             drop(files);
             replies
@@ -295,9 +295,9 @@ fn a_close_batch_straddles_the_last_byte_sent() {
 
 #[test]
 fn many_files_that_close_well_hide_no_refusal_and_are_no_failure() {
-    run(async {
+    with_peers(async |peers| {
         for refuses in [true, false] {
-            let mut sftp = closing(move |id, name| {
+            let mut sftp = closing(peers, move |id, name| {
                 let refused = refuses && name == b"/3";
                 let code = if refused {
                     StatusCode::Failure
@@ -332,9 +332,9 @@ fn many_files_that_close_well_hide_no_refusal_and_are_no_failure() {
 /// refusal is neither blamed on that nor lost with it.
 #[test]
 fn a_file_dropped_while_another_is_closed_is_told_by_itself() {
-    run(async {
+    with_peers(async |peers| {
         for refused in ["/one", "/two"] {
-            let mut sftp = closing(move |id, name| {
+            let mut sftp = closing(peers, move |id, name| {
                 let code = if name == refused.as_bytes() {
                     StatusCode::Failure
                 } else {

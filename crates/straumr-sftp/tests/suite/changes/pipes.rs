@@ -22,30 +22,35 @@ impl AsyncWrite for Full {
 #[test]
 fn an_endless_delivery_does_not_keep_a_dead_connection() {
     for reply in [BROKEN.to_vec(), Vec::new()] {
-        run(async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        with_peers(async |peers| {
+            use tokio::io::AsyncWriteExt;
             let (client, mut server) = tokio::io::duplex(1000);
             let (read, write) = tokio::io::split(client);
             let asked = Arc::new(Notify::new());
             let ended = Arc::new(Notify::new());
             let (at_sink, let_go) = (Arc::clone(&asked), Arc::clone(&ended));
-            tokio::spawn(async move {
-                let mut request = [0; 100];
-                server.read_exact(&mut request[..9]).await.unwrap();
-                server.write_all(&common::version(&[])).await.unwrap();
-                for answer in [handle(0, b"h"), attrs(1, 3, 1), data(2, b"abc")] {
-                    assert_ne!(server.read(&mut request).await.unwrap(), 0);
-                    server.write_all(&answer).await.unwrap();
+            peers.start(async move {
+                common::take_opening_async(&mut server).await?;
+                server.write_all(&common::version(&[])).await?;
+                for (kind, answer) in [
+                    (OPEN, handle(0, b"h")),
+                    (FSTAT, attrs(1, 3, 1)),
+                    (READ, data(2, b"abc")),
+                ] {
+                    let request = common::read_request_async(&mut server).await?;
+                    assert_eq!(request.map(|r| r.kind), Some(kind));
+                    server.write_all(&answer).await?;
                 }
                 at_sink.notified().await;
                 if reply.is_empty() {
                     // Only our end of the writing: the client sees the end.
-                    server.shutdown().await.unwrap();
+                    server.shutdown().await?;
                 } else {
-                    server.write_all(&reply).await.unwrap();
+                    server.write_all(&reply).await?;
                 }
-                drop(server.read_to_end(&mut Vec::new()).await);
+                common::until_gone(&mut server).await?;
                 let_go.notify_one();
+                Ok(())
             });
             let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
             tokio::select! {
@@ -128,14 +133,15 @@ impl Drop for Failing {
 
 #[test]
 fn a_writer_that_failed_is_let_go_and_its_error_is_kept() {
-    run(async {
+    with_peers(async |peers| {
         use tokio::io::AsyncWriteExt;
         let gone = Arc::new(Notify::new());
         let hung_up = Arc::clone(&gone);
         let (read, mut server) = tokio::io::duplex(1000);
-        tokio::spawn(async move {
-            server.write_all(&common::version(&[])).await.unwrap();
+        peers.start(async move {
+            server.write_all(&common::version(&[])).await?;
             hung_up.notified().await;
+            Ok(())
         });
         let write = Failing::after(1).saying_when_gone(gone);
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
@@ -206,15 +212,16 @@ fn a_failed_flush_is_not_forgotten() {
         }
     }
     use tokio::io::AsyncWriteExt;
-    run(async {
+    with_peers(async |peers| {
         let gone = Arc::new(Notify::new());
         let at_failure = Arc::clone(&gone);
         let (read, mut server) = tokio::io::duplex(1000);
-        tokio::spawn(async move {
-            server.write_all(&common::version(&[])).await.unwrap();
+        peers.start(async move {
+            server.write_all(&common::version(&[])).await?;
             at_failure.notified().await;
-            server.write_all(&status(0, 0)).await.unwrap();
-            std::future::pending::<()>().await;
+            server.write_all(&status(0, 0)).await?;
+            // It does not hang up before the client does.
+            common::until_gone(&mut server).await
         });
         let write = NoFlush(Failing::after(9).saying_when_gone(gone), false);
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();

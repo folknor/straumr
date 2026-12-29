@@ -65,13 +65,13 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
         // be ready before the writer has begun. It would then take the request
         // together with the opening message, and that is a request sent.
         in_flush.recv().unwrap();
-        std::thread::spawn(move || {
+        let _releases = common::Peer::start(move || {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "nothing tells that the caller waits for the session"
             )]
             std::thread::sleep(Duration::from_millis(50));
-            release.send(()).unwrap();
+            release.send(()).map_err(io::Error::other)
         });
         let result = if close {
             sftp.close()
@@ -112,6 +112,7 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
     let (read, mut server) = io::pipe().unwrap();
     io::Write::write_all(&mut server, &common::version(&[])).unwrap();
     let (failing, failed) = std::sync::mpsc::channel();
+    // joined: below, where it gives the pipe back.
     let answer = std::thread::spawn(move || {
         failed.recv().unwrap();
         io::Write::write_all(&mut server, &status(0, 0)).unwrap();
@@ -286,9 +287,9 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
 #[test]
 fn an_end_between_two_calls_is_told_before_a_local_mistake() {
     let mut sftp = common::scripted(quick(), |read, write| {
-        io::Write::write_all(write, &common::version(&[]))?;
-        let request = common::read_request(read)?;
-        io::Write::write_all(write, &attrs(request.id, 1, 1))
+        common::send(write, &common::version(&[]))?;
+        let request = common::expect_request(read)?;
+        common::send(write, &attrs(request.id, 1, 1)).map(drop)
     })
     .unwrap();
     sftp.stat(remote("/a")).unwrap();

@@ -1,21 +1,14 @@
 //! What is known about a change whose answer is late, lost or never read.
-#![cfg(feature = "tokio")]
 
-mod common;
+use crate::common;
 
-#[path = "changes/blocking.rs"]
 mod blocking;
-#[path = "changes/closes.rs"]
 mod closes;
-#[path = "changes/pipes.rs"]
 mod pipes;
 // Its peers are shell scripts.
 #[cfg(unix)]
-#[path = "changes/process.rs"]
 mod process;
-#[path = "changes/publication.rs"]
 mod publication;
-#[path = "changes/transfers.rs"]
 mod transfers;
 
 use std::future::Future;
@@ -26,7 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use common::{attrs, data, handle, quick, remote, scripted_async, scripted_async_with, status};
+use common::{
+    Peers, attrs, data, handle, quick, remote, scripted_async, scripted_async_with, status,
+    with_peers, with_peers_paused,
+};
 use straumr_sftp::Extension;
 use straumr_sftp::proto::StatusCode;
 use straumr_sftp::proto::kinds::{
@@ -94,10 +90,10 @@ struct Stage {
 
 /// Answers everything, but for the first request once the stage is armed: it
 /// says that this one has come, waits to be let go, and then does `act`.
-async fn staged(act: Act) -> (Sftp, Arc<Stage>) {
+async fn staged(peers: &Peers, act: Act) -> (Sftp, Arc<Stage>) {
     let stage = Arc::new(Stage::default());
     let server = Arc::clone(&stage);
-    let sftp = scripted_async(EXTENSIONS, move |r| {
+    let sftp = scripted_async(peers, EXTENSIONS, move |r| {
         let stage = Arc::clone(&server);
         async move {
             stage.requests.lock().unwrap().push(r.kind);
@@ -254,9 +250,9 @@ impl AsyncRead for Stuck {
 #[test]
 fn a_change_says_what_is_known_when_the_session_ends_under_it() {
     for op in OPS {
-        run(async {
+        with_peers(async |peers| {
             for act in [Act::HangUp, Act::AnswerAndBreak, Act::RefuseAndBreak] {
-                let (mut sftp, stage) = staged(act).await;
+                let (mut sftp, stage) = staged(peers, act).await;
                 let file = open_for_writing(&mut sftp).await;
                 stage.armed.store(true, Ordering::SeqCst);
                 stage.go.notify_one();
@@ -293,8 +289,8 @@ fn a_change_says_what_is_known_when_the_session_ends_under_it() {
 #[test]
 fn a_change_that_begins_too_late_leaves_no_trace() {
     for op in OPS {
-        run(async {
-            let (mut sftp, stage) = staged(Act::Answer).await;
+        with_peers(async |peers| {
+            let (mut sftp, stage) = staged(peers, Act::Answer).await;
             let file = open_for_writing(&mut sftp).await;
             let before = stage.requests.lock().unwrap().clone();
             sftp.set_deadline(Duration::ZERO);
@@ -319,9 +315,9 @@ fn a_change_that_begins_too_late_leaves_no_trace() {
 #[test]
 fn a_dropped_change_is_told_and_blamed_on_no_other_call() {
     for op in OPS {
-        run(async {
+        with_peers(async |peers| {
             for act in [Act::Answer, Act::Refuse, Act::HangUp] {
-                let (mut sftp, stage) = staged(act).await;
+                let (mut sftp, stage) = staged(peers, act).await;
                 let file = open_for_writing(&mut sftp).await;
                 drop_at_request(&stage, perform(&mut sftp, op, file)).await;
                 // The file went with the call, and its close is still to come.
@@ -368,9 +364,9 @@ fn a_dropped_change_is_told_and_blamed_on_no_other_call() {
 
 #[test]
 fn closing_tells_what_nobody_has_asked_about() {
-    run(async {
+    with_peers(async |peers| {
         for act in [Act::Refuse, Act::HangUp, Act::Answer] {
-            let (mut sftp, stage) = staged(act).await;
+            let (mut sftp, stage) = staged(peers, act).await;
             drop_at_request(&stage, sftp.create_dir(remote("/d"), None)).await;
             stage.go.notify_one();
             let result = sftp.close().await;
@@ -397,14 +393,12 @@ fn closing_tells_what_nobody_has_asked_about() {
 /// request, so such a status is no refusal.
 #[test]
 fn a_status_no_server_may_send_confirms_nothing() {
-    run(async {
+    with_peers(async |peers| {
         for code in [StatusCode::NoConnection, StatusCode::ConnectionLost] {
-            let mut sftp =
-                scripted_async(
-                    &[],
-                    move |r| async move { Some(status(r.id, code.as_raw())) },
-                )
-                .await;
+            let mut sftp = scripted_async(peers, &[], move |r| async move {
+                Some(status(r.id, code.as_raw()))
+            })
+            .await;
             let error = sftp.remove_file(remote("/a")).await.unwrap_err();
             let Error::Unconfirmed { source, .. } = error else {
                 panic!("{error}");
@@ -420,8 +414,8 @@ fn a_status_no_server_may_send_confirms_nothing() {
 
 #[test]
 fn directories_made_before_the_end_do_not_hide_it() {
-    run(async {
-        let mut sftp = scripted_async(&[], |r| async move {
+    with_peers(async |peers| {
+        let mut sftp = scripted_async(peers, &[], |r| async move {
             Some(match r.kind {
                 STAT => status(r.id, StatusCode::NoSuchFile.as_raw()),
                 MKDIR => [status(r.id, 0), BROKEN.to_vec()].concat(),
@@ -437,22 +431,20 @@ fn directories_made_before_the_end_do_not_hide_it() {
 
 #[test]
 fn a_session_that_ends_with_its_first_answer_is_not_connected() {
-    run(async {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    with_peers(async |peers| {
         let (client, mut server) = tokio::io::duplex(1000);
         let (read, write) = tokio::io::split(client);
-        tokio::spawn(async move {
-            let mut init = [0; 9];
-            server.read_exact(&mut init).await.unwrap();
+        peers.start(async move {
+            common::take_opening_async(&mut server).await?;
             let version = common::version(&[(Extension::LIMITS.name, "1")]);
-            server.write_all(&version).await.unwrap();
-            let mut request = [0; 9];
-            server.read_exact(&mut request).await.unwrap();
+            common::send_async(&mut server, &version).await?;
+            let request = common::read_request_async(&mut server).await?;
+            assert_eq!(request.map(|r| (r.kind, r.id)), Some((EXTENDED, 0)));
             let limits = common::fields().u32(0).u64(0).u64(0).u64(0).u64(0);
             let reply = [limits.message(EXTENDED_REPLY), BROKEN.to_vec()].concat();
-            server.write_all(&reply).await.unwrap();
+            common::send_async(&mut server, &reply).await?;
             // The client hangs up.
-            drop(server.read_to_end(&mut Vec::new()).await);
+            common::until_gone(&mut server).await
         });
         let result = Sftp::from_io(read, write, quick()).await;
         assert!(broken(result));
@@ -475,8 +467,8 @@ fn a_session_that_has_not_begun_can_still_begin() {
 /// What a session has still to tell comes before any mistake in the next call.
 #[test]
 fn the_end_is_told_before_a_mistake_in_the_next_call() {
-    run(async {
-        let mut sftp = scripted_async(&[], |r| async move {
+    with_peers(async |peers| {
+        let mut sftp = scripted_async(peers, &[], |r| async move {
             Some([done(r.kind, r.id), BROKEN.to_vec()].concat())
         })
         .await;

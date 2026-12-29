@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn a_publication_that_was_answered_is_known_whatever_follows() {
-    run(async {
+    with_peers(async |peers| {
         // In one read with the end of the session.
-        let mut sftp = scripted_async(EXTENSIONS, |r| async move {
+        let mut sftp = scripted_async(peers, EXTENSIONS, |r| async move {
             Some(match r.kind {
                 EXTENDED => [done(r.kind, r.id), BROKEN.to_vec()].concat(),
                 kind => done(kind, r.id),
@@ -22,12 +22,12 @@ fn a_publication_that_was_answered_is_known_whatever_follows() {
 #[test]
 fn a_dropped_atomic_upload_outlives_the_next_one() {
     for (code, publication) in [(0, Publication::Published), (4, Publication::NotPublished)] {
-        run(async {
+        with_peers(async |peers| {
             let asked = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
             let (at_rename, go) = (Arc::clone(&asked), Arc::clone(&gate));
             let mut renames = 0;
-            let mut sftp = scripted_async(EXTENSIONS, move |r| {
+            let mut sftp = scripted_async(peers, EXTENSIONS, move |r| {
                 renames += u32::from(r.kind == EXTENDED);
                 let first = r.kind == EXTENDED && renames == 1;
                 let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
@@ -74,11 +74,11 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
 #[test]
 fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
     for asks in [true, false] {
-        run(async {
+        with_peers(async |peers| {
             let asked = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
             let (at_removal, go) = (Arc::clone(&asked), Arc::clone(&gate));
-            let mut sftp = scripted_async(EXTENSIONS, move |r| {
+            let mut sftp = scripted_async(peers, EXTENSIONS, move |r| {
                 let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
                 async move {
                     Some(match r.kind {
@@ -139,8 +139,8 @@ fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
 /// was cut off before anything was sent leaves something behind.
 #[test]
 fn an_atomic_upload_that_begins_too_late_keeps_the_last_record() {
-    run(async {
-        let mut sftp = scripted_async(EXTENSIONS, |r| async move {
+    with_peers(async |peers| {
+        let mut sftp = scripted_async(peers, EXTENSIONS, |r| async move {
             Some(match r.kind {
                 EXTENDED => status(r.id, StatusCode::Failure.as_raw()),
                 kind => done(kind, r.id),
@@ -168,12 +168,12 @@ fn exclusive() -> UploadOptions {
 }
 
 /// Holds back the first exclusive open. The file exists from then on if `made`.
-async fn creates(made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<(u32, Vec<u8>)>>>) {
+async fn creates(peers: &Peers, made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<(u32, Vec<u8>)>>>) {
     let stage = Arc::new(Stage::default());
     let server = Arc::clone(&stage);
     let opens = Arc::new(Mutex::new(Vec::new()));
     let flags = Arc::clone(&opens);
-    let sftp = scripted_async(&[], move |r| {
+    let sftp = scripted_async(peers, &[], move |r| {
         let stage = Arc::clone(&server);
         let mut held = false;
         let mut refused = false;
@@ -204,8 +204,8 @@ async fn creates(made: bool) -> (Sftp, Arc<Stage>, Arc<Mutex<Vec<(u32, Vec<u8>)>
 #[test]
 fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
     for made in [true, false] {
-        run(async {
-            let (mut sftp, stage, opens) = creates(made).await;
+        with_peers(async |peers| {
+            let (mut sftp, stage, opens) = creates(peers, made).await;
             let options = UploadOptions {
                 mode: UploadMode::OnCreate(Mode::new(0o640)),
                 ..exclusive()
@@ -272,8 +272,8 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
 
 #[test]
 fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgotten() {
-    run(async {
-        let (mut one, stage, _) = creates(true).await;
+    with_peers(async |peers| {
+        let (mut one, stage, _) = creates(peers, true).await;
         let options = exclusive();
         let path = remote("/a");
         let mut checkpoint = UploadCheckpoint::default();
@@ -285,7 +285,7 @@ fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgo
         }
         let opens = Arc::new(Mutex::new(Vec::new()));
         let flags = Arc::clone(&opens);
-        let mut two = scripted_async(&[], move |r| {
+        let mut two = scripted_async(peers, &[], move |r| {
             assert_eq!(r.kind, OPEN);
             flags.lock().unwrap().push(r.field().1[3]);
             async move { Some(status(r.id, StatusCode::Failure.as_raw())) }
@@ -304,8 +304,8 @@ fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgo
 
 #[test]
 fn a_request_that_is_refused_here_leaves_no_trace() {
-    run(async {
-        let mut sftp = scripted_async(&[], |r| async move {
+    with_peers(async |peers| {
+        let mut sftp = scripted_async(peers, &[], |r| async move {
             assert_eq!(r.kind, STAT);
             Some(done(r.kind, r.id))
         })
@@ -326,7 +326,7 @@ fn a_request_that_is_refused_here_leaves_no_trace() {
 
 #[test]
 fn a_temporary_name_is_never_the_target() {
-    run(async {
+    with_peers(async |peers| {
         let settings = SessionOptions {
             entropy: straumr_sftp::straumr_crypto::rng::entropy_source(|bytes| {
                 bytes.fill(0);
@@ -334,7 +334,7 @@ fn a_temporary_name_is_never_the_target() {
             }),
             ..quick()
         };
-        let mut sftp = common::scripted_async_with(settings, EXTENSIONS, |r| async move {
+        let mut sftp = common::scripted_async_with(peers, settings, EXTENSIONS, |r| async move {
             panic!("request {}", r.kind);
             #[expect(unreachable_code, reason = "gives the block its type")]
             None

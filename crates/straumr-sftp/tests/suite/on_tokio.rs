@@ -1,15 +1,10 @@
 //! The Tokio driver, and futures dropped at every point.
-#![cfg(all(unix, feature = "tokio"))]
 
-mod common;
+use crate::common;
 
-#[path = "tokio/cancellation.rs"]
 mod cancellation;
-#[path = "tokio/deadlines.rs"]
 mod deadlines;
-#[path = "tokio/local_files.rs"]
 mod local_files;
-#[path = "tokio/process.rs"]
 mod process;
 
 use straumr_sftp::Extension;
@@ -25,8 +20,9 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use common::{
-    HandClock, Scratch, attrs, handle, on, pattern, quick, scripted_async as scripted,
-    scripted_async_with as scripted_with, sftp_server, status, version,
+    HandClock, Peers, Scratch, attrs, handle, on, pattern, quick, scripted_async as scripted,
+    scripted_async_with as scripted_with, sftp_server, status, version, with_peers,
+    with_peers_paused,
 };
 use straumr_sftp::Attrs;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
@@ -100,8 +96,8 @@ fn the_round_trip_works() {
 
 #[test]
 fn any_stream_will_do() {
-    run(async {
-        let (client, server) = tokio::io::duplex(100);
+    with_peers(async |peers| {
+        let (client, mut server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
         let mut child = tokio::process::Command::from(sftp_server())
             .stdin(std::process::Stdio::piped())
@@ -109,9 +105,9 @@ fn any_stream_will_do() {
             .spawn()
             .unwrap();
         let mut pipes = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        tokio::spawn(async move {
-            let mut server = server;
-            drop(tokio::io::copy_bidirectional(&mut server, &mut pipes).await);
+        peers.start(async move {
+            let copied = tokio::io::copy_bidirectional(&mut server, &mut pipes).await;
+            copied.map(drop)
         });
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
         let dir = Scratch::new();
@@ -149,10 +145,10 @@ impl AsyncRead for InStep {
 fn chunks_are_sent_while_the_source_waits() {
     // The pipe takes a hundred bytes at a time, so each chunk needs many
     // turns of the writer while the upload waits for its source.
-    run(async {
+    with_peers(async |peers| {
         let (sender, arrived) = tokio::sync::mpsc::unbounded_channel();
         sender.send(()).unwrap();
-        let mut sftp = scripted(&[], move |r| {
+        let mut sftp = scripted(peers, &[], move |r| {
             if r.kind == WRITE {
                 let _sent = sender.send(());
             }
@@ -190,10 +186,10 @@ impl std::task::Wake for Woken {
 
 #[test]
 fn a_later_waker_replaces_an_earlier_one() {
-    paused::run(|| async {
+    with_peers_paused(async |peers| {
         let (asked, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let (at_request, go) = (Arc::clone(&asked), Arc::clone(&gate));
-        let mut sftp = scripted(&[], move |r| {
+        let mut sftp = scripted(peers, &[], move |r| {
             let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
             async move {
                 asked.notify_one();
@@ -223,8 +219,8 @@ fn a_later_waker_replaces_an_earlier_one() {
 
 #[test]
 fn a_lost_connection_ends_an_upload_that_waits_for_its_source() {
-    run(async {
-        let mut sftp = scripted(&[], move |r| async move {
+    with_peers(async |peers| {
+        let mut sftp = scripted(peers, &[], move |r| async move {
             (r.kind == OPEN).then(|| handle(r.id, b"h"))
         })
         .await;

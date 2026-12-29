@@ -125,11 +125,11 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
         (Some(4), Publication::NotPublished),
         (None, Publication::Unknown),
     ] {
-        run(async {
+        with_peers(async |peers| {
             let asked = Arc::new(Notify::new());
             let gate = Arc::new(Notify::new());
             let (at_rename, go) = (Arc::clone(&asked), Arc::clone(&gate));
-            let mut sftp = scripted(&[(Extension::POSIX_RENAME.name, "1")], move |r| {
+            let mut sftp = scripted(peers, &[(Extension::POSIX_RENAME.name, "1")], move |r| {
                 let (asked, gate) = (Arc::clone(&asked), Arc::clone(&gate));
                 async move {
                     match r.kind {
@@ -181,11 +181,11 @@ impl Wire {
         let (write, mut requests) = tokio::io::duplex(room);
         let (read, mut replies) = tokio::io::duplex(1000);
         replies.write_all(&version(&[])).await.unwrap();
-        let mut init = [0; 9];
-        let (sftp, _) = straumr_test_support::join_woken!(
+        let (sftp, opening) = straumr_test_support::join_woken!(
             Sftp::from_io(read, write, quick()),
-            requests.read_exact(&mut init)
+            common::take_opening_async(&mut requests)
         );
+        opening.unwrap();
         let wire = Self {
             requests,
             replies,
@@ -207,7 +207,7 @@ impl Wire {
     async fn next(&mut self) -> Option<common::Seen> {
         loop {
             let length = self.begun.first_chunk::<4>();
-            let whole = length.map_or(4, |length| 4 + u32::from_be_bytes(*length) as usize);
+            let whole = length.map_or(4, |length| 4 + common::body_length(*length).unwrap());
             let missing = whole - self.begun.len();
             if missing == 0 {
                 break;
@@ -218,7 +218,7 @@ impl Wire {
             }
         }
         let packet = std::mem::take(&mut self.begun);
-        let request = common::read_request(&mut packet.as_slice()).unwrap();
+        let request = common::Seen::parse(&packet).unwrap();
         self.came.push(request.kind);
         Some(request)
     }

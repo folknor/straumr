@@ -1,17 +1,16 @@
 //! Which permissions an upload asks for, with which request, and when.
 
-mod common;
+use crate::common;
 
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use common::{Seen, answering, attrs, handle, quick, remote, status};
+use common::{Seen, Served, answering, attrs, handle, quick, remote, status};
 use straumr_sftp::Extension;
 use straumr_sftp::proto::StatusCode;
 use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSETSTAT, FSTAT, OPEN, REMOVE, RENAME, WRITE};
 use straumr_sftp::{
-    Error, Leftover, Mode, Mutation, Op, Publication, Sftp, UploadCheckpoint, UploadMode,
-    UploadOptions,
+    Error, Leftover, Mode, Mutation, Op, Publication, UploadCheckpoint, UploadMode, UploadOptions,
 };
 
 const EXTENSIONS: &[(&str, &str)] = &[
@@ -111,7 +110,7 @@ impl Server {
         })
     }
 
-    fn connect(&self) -> Sftp {
+    fn connect(&self) -> Served {
         let mut server = self.clone();
         answering(quick(), EXTENSIONS, move |r| server.answer(r))
     }
@@ -130,26 +129,22 @@ fn asked_by_tokio(
     checkpoint: Option<UploadCheckpoint>,
 ) -> Vec<String> {
     let mut scripted = server.clone();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut sftp = common::scripted_async(EXTENSIONS, move |r| {
-                let reply = scripted.answer(&r);
-                async move { reply }
-            })
-            .await;
-            let (path, source) = (remote("/a"), &b"x"[..]);
-            match checkpoint {
-                Some(mut checkpoint) => {
-                    sftp.upload_with(path, source, options, &mut checkpoint)
-                        .await
-                }
-                None => sftp.upload_atomic(path, source, options).await,
+    common::with_peers(async |peers| {
+        let mut sftp = common::scripted_async(peers, EXTENSIONS, move |r| {
+            let reply = scripted.answer(&r);
+            async move { reply }
+        })
+        .await;
+        let (path, source) = (remote("/a"), &b"x"[..]);
+        match checkpoint {
+            Some(mut checkpoint) => {
+                sftp.upload_with(path, source, options, &mut checkpoint)
+                    .await
             }
-            .unwrap();
-        });
+            None => sftp.upload_atomic(path, source, options).await,
+        }
+        .unwrap();
+    });
     server.asked()
 }
 

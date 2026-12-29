@@ -2,9 +2,7 @@ use super::*;
 
 /// A server for atomic uploads: `fault` picks the status for a request or ends
 /// the connection.
-fn atomic(
-    fault: impl Fn(&Seen) -> Option<u32> + Send + 'static,
-) -> (straumr_sftp::Sftp, Arc<Mutex<Vec<u8>>>) {
+fn atomic(fault: impl Fn(&Seen) -> Option<u32> + Send + 'static) -> (Served, Arc<Mutex<Vec<u8>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let kinds = Arc::clone(&log);
     let sftp = answering(quick(), POSIX_RENAME, move |r| {

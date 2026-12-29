@@ -1,16 +1,11 @@
 //! Servers that lie, stall or vanish.
 
-mod common;
+use crate::common;
 
-#[path = "hostile/atomic.rs"]
 mod atomic;
-#[path = "hostile/downloads.rs"]
 mod downloads;
-#[path = "hostile/files.rs"]
 mod files;
-#[path = "hostile/paths.rs"]
 mod paths;
-#[path = "hostile/uploads.rs"]
 mod uploads;
 
 use straumr_sftp::proto::StatusCode;
@@ -119,10 +114,7 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
         let clock = HandClock::new();
         clock.run_out(Duration::from_secs(5), || true);
         let options = on(&clock);
-        let error = scripted(options, |read, _| {
-            read.read_to_end(&mut Vec::new()).map(drop)
-        })
-        .unwrap_err();
+        let error = silent(options).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -157,9 +149,11 @@ fn a_trickle_of_bytes_is_not_progress() {
     let clock = HandClock::new();
     let mut sftp = scripted(on(&clock), move |read, write| {
         write.write_all(&version(&[]))?;
-        let request = read_request(read)?;
+        let request = expect_request(read)?;
         for byte in attrs(request.id, 1, 1) {
-            write.write_all(&[byte])?;
+            if !send(write, &[byte])? {
+                break;
+            }
             clock.advance(Duration::from_secs(1));
         }
         read.read_to_end(&mut Vec::new()).map(drop)
@@ -212,10 +206,10 @@ fn a_server_that_stops_reading_cannot_hold_an_upload() {
         let (release, stopped) = mpsc::channel::<()>();
         let mut sftp = scripted(on(&clock), move |read, write| {
             write.write_all(&version(&[]))?;
-            let open = read_request(read)?;
+            let open = expect_request(read)?;
             write.write_all(&handle(open.id, b"h"))?;
             // Leave the upload in the pipe until the client has timed out.
-            read_request(read)?;
+            expect_request(read)?;
             clock.run_out(Duration::from_secs(5), || true);
             let _released = stopped.recv();
             Ok(())
@@ -346,16 +340,16 @@ fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
             counts,
         };
         let init = release.clone();
-        let peer = std::thread::spawn(move || {
-            writing.recv().unwrap();
-            init.send(()).unwrap();
-            server.write_all(&version(&[])).unwrap();
-            writing.recv().unwrap();
+        let peer = Peer::start(move || {
+            writing.recv().map_err(io::Error::other)?;
+            init.send(()).map_err(io::Error::other)?;
+            server.write_all(&version(&[]))?;
+            writing.recv().map_err(io::Error::other)
         });
         let interrupt = Box::new(move || drop(release));
         let mut sftp = straumr_sftp::Sftp::from_io(read, writer, Some(interrupt), quick()).unwrap();
         let result = sftp.remove_file(RemotePath::new(vec![b'a'; length]).unwrap());
-        peer.join().unwrap();
+        drop(peer);
         if length == 1 {
             assert!(
                 matches!(result, Err(Error::Unconfirmed { .. })),

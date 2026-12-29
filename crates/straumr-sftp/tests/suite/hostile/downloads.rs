@@ -37,8 +37,7 @@ fn replies_out_of_order_are_put_in_order() {
         let mut answer = file(served.clone(), usize::MAX);
         let mut held = Vec::new();
         let mut reads = 0;
-        loop {
-            let request = read_request(read)?;
+        while let Some(request) = read_request(read)? {
             let reply = answer(&request).unwrap();
             if request.kind != READ {
                 write.write_all(&reply)?;
@@ -53,6 +52,7 @@ fn replies_out_of_order_are_put_in_order() {
                 }
             }
         }
+        Ok(())
     })
     .unwrap();
     assert_eq!(sftp.read(common::remote("/a"), 500_000).unwrap(), content);

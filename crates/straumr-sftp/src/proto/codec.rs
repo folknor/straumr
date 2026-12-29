@@ -104,7 +104,7 @@ impl Attrs {
     }
 }
 
-// Give each new variant a row in `check_requests` in tests/wire.rs. The
+// Give each new variant a row in `check_requests` in tests/suite/wire.rs. The
 // compiler checks the encoder's match, but cannot spot a missing wire example.
 /// A request from the client.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -66,25 +66,27 @@ fn the_last_instant_of_the_clock_is_a_usable_deadline() {
         let content = pattern(1000);
 
         let (source, mut writer) = tokio::io::duplex(10);
-        let late = content.clone();
-        tokio::spawn(async move { writer.write_all(&late).await.unwrap() });
-        assert_eq!(sftp.upload(dir.remote("f"), source).await.unwrap(), 1000);
+        // The end of the source comes with the end of this.
+        let write = async {
+            let written = writer.write_all(&content).await;
+            drop(writer);
+            written
+        };
+        let upload = sftp.upload(dir.remote("f"), source);
+        let (sent, written) = straumr_test_support::join_woken!(upload, write);
+        written.unwrap();
+        assert_eq!(sent.unwrap(), 1000);
 
         let (sink, mut reader) = tokio::io::duplex(10);
-        let got = tokio::spawn(async move {
-            let mut got = Vec::new();
-            reader.read_to_end(&mut got).await.unwrap();
-            got
-        });
-        sftp.download_with(
-            dir.remote("f"),
-            sink,
-            &DownloadOptions::default(),
-            &mut DownloadCheckpoint::default(),
-        )
-        .await
-        .unwrap();
-        assert!(got.await.unwrap() == content);
+        let mut got = Vec::new();
+        let (options, mut checkpoint) = (DownloadOptions::default(), DownloadCheckpoint::default());
+        let (received, read) = straumr_test_support::join_woken!(
+            sftp.download_with(dir.remote("f"), sink, &options, &mut checkpoint),
+            reader.read_to_end(&mut got)
+        );
+        received.unwrap();
+        read.unwrap();
+        assert!(got == content);
         sftp.close().await.unwrap();
     });
 }
@@ -108,8 +110,8 @@ impl AsyncRead for Silent<'_> {
 #[test]
 fn a_deadline_days_away_is_met_when_it_comes() {
     let now = || tokio::time::Instant::now().into_std();
-    paused::run(move || async move {
-        let mut sftp = scripted(&[], |r| async move {
+    with_peers_paused(async move |peers| {
+        let mut sftp = scripted(peers, &[], |r| async move {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 _ => status(r.id, StatusCode::OpUnsupported.as_raw()),
@@ -149,13 +151,13 @@ fn a_deadline_days_away_is_met_when_it_comes() {
 }
 
 /// Opens files, and never answers a STAT.
-async fn mute(options: SessionOptions) -> Sftp {
-    scripted_with(options, &[], |r| async move {
-        match r.kind {
-            OPEN => Some(handle(r.id, b"h")),
-            STAT => std::future::pending().await,
-            _ => Some(status(r.id, StatusCode::OpUnsupported.as_raw())),
-        }
+async fn mute(peers: &Peers, options: SessionOptions) -> Sftp {
+    scripted_with(peers, options, &[], |r| async move {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            STAT => Vec::new(),
+            _ => status(r.id, StatusCode::OpUnsupported.as_raw()),
+        })
     })
     .await
 }
@@ -169,9 +171,9 @@ async fn is_woken<T>(operation: impl Future<Output = T>) -> T {
 
 #[test]
 fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
-    run(async {
+    with_peers(async |peers| {
         let clock = HandClock::new();
-        let mut sftp = mute(on(&clock)).await;
+        let mut sftp = mute(peers, on(&clock)).await;
         let hour = Duration::from_secs(3600);
         sftp.set_deadline(hour);
         let (source, _writer) = tokio::io::duplex(10);
@@ -197,7 +199,7 @@ fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
 #[test]
 fn a_moved_clock_wakes_every_wait_for_the_server() {
     let second = Duration::from_secs(1);
-    run(async {
+    with_peers(async |peers| {
         let clock = HandClock::new();
         clock.run_out(5 * second, || true);
         let (client, _server) = tokio::io::duplex(100);
@@ -218,7 +220,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         );
 
         let clock = HandClock::new();
-        let mut sftp = mute(on(&clock)).await;
+        let mut sftp = mute(peers, on(&clock)).await;
         clock.run_out(5 * second, || true);
         let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
             .await
@@ -293,9 +295,9 @@ impl AsyncRead for Slow {
 
 #[test]
 fn time_that_runs_out_while_the_source_is_asked_is_noticed_at_once() {
-    run(async {
+    with_peers(async |peers| {
         let clock = HandClock::new();
-        let mut sftp = mute(on(&clock)).await;
+        let mut sftp = mute(peers, on(&clock)).await;
         sftp.set_deadline(Duration::from_secs(1));
         let asked = Arc::new(AtomicUsize::new(0));
         let source = Slow(Arc::clone(&clock), Arc::clone(&asked));
@@ -318,8 +320,8 @@ fn time_that_runs_out_while_the_source_is_asked_is_noticed_at_once() {
 
 #[test]
 fn without_a_clock_a_session_runs_on_the_time_of_its_runtime() {
-    paused::run(|| async {
-        let mut sftp = mute(quick()).await;
+    with_peers_paused(async |peers| {
+        let mut sftp = mute(peers, quick()).await;
         #[expect(
             clippy::disallowed_methods,
             reason = "real time that passes means nothing here"
@@ -349,8 +351,8 @@ fn without_a_clock_a_session_runs_on_the_time_of_its_runtime() {
 #[test]
 fn dropped_operations_add_up_to_the_idle_timeout() {
     let second = Duration::from_secs(1);
-    paused::run(move || async move {
-        let mut sftp = mute(quick()).await;
+    with_peers_paused(async move |peers| {
+        let mut sftp = mute(peers, quick()).await;
         let stat = sftp.stat(common::remote("/a"));
         paused::within(4 * second, stat).await.unwrap_err();
         // Time between operations is free.
@@ -371,19 +373,19 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
         assert!(took > second / 2 && took < second * 3 / 2, "{took:?}");
     });
     // Bytes that make no whole reply give nothing back.
-    paused::run(move || async move {
+    with_peers_paused(async move |peers| {
         let (client, mut server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
-        tokio::spawn(async move {
-            let mut init = [0; 9];
-            server.read_exact(&mut init).await.unwrap();
-            server.write_all(&version(&[])).await.unwrap();
+        peers.start(async move {
+            common::take_opening_async(&mut server).await?;
+            common::send_async(&mut server, &version(&[])).await?;
             for byte in attrs(0, 1, 1) {
                 paused::pass(second).await;
-                if server.write_all(&[byte]).await.is_err() {
-                    return;
+                if !common::send_async(&mut server, &[byte]).await? {
+                    break;
                 }
             }
+            common::until_gone(&mut server).await
         });
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
         let begun = tokio::time::Instant::now();
@@ -409,13 +411,13 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
 #[test]
 fn a_reply_alone_gives_the_idle_time_back() {
     let second = Duration::from_secs(1);
-    paused::run(move || async move {
+    with_peers_paused(async move |peers| {
         let options = SessionOptions {
             chunk_size: straumr_sftp::ChunkSize::new(10).unwrap(),
             ..quick()
         };
         // One request after the other, and four and a half seconds for a write.
-        let mut sftp = scripted_with(options, &[], move |r| async move {
+        let mut sftp = scripted_with(peers, options, &[], move |r| async move {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 WRITE => {
@@ -441,9 +443,9 @@ fn a_reply_alone_gives_the_idle_time_back() {
 
 #[test]
 fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
-    run(async {
+    with_peers(async |peers| {
         let clock = HandClock::new();
-        let mut sftp = mute(on(&clock)).await;
+        let mut sftp = mute(peers, on(&clock)).await;
         assert_eq!(clock.sleeps(), 0, "the connection is made");
         let stat = straumr_test_support::when_woken(sftp.stat(common::remote("/a")));
         let mut stat = Box::pin(stat);
@@ -472,18 +474,19 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
 #[test]
 fn connecting_respects_the_connect_timeout_after_sending_init() {
     let second = Duration::from_secs(1);
-    paused::run(move || async move {
+    with_peers_paused(async move |peers| {
         let options = SessionOptions {
             idle_timeout: straumr_sftp::SessionTimeout::new(second).unwrap(),
             ..quick()
         };
         let (client, mut server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
-        tokio::spawn(async move {
-            server.read_exact(&mut [0; 9]).await.unwrap();
+        peers.start(async move {
+            common::take_opening_async(&mut server).await?;
             paused::pass(2 * second).await;
-            server.write_all(&version(&[])).await.unwrap();
-            std::future::pending::<()>().await;
+            common::send_async(&mut server, &version(&[])).await?;
+            // Nobody answers what comes then.
+            common::until_gone(&mut server).await
         });
         let mut sftp = Sftp::from_io(read, write, options).await.unwrap();
         let begun = tokio::time::Instant::now();

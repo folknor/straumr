@@ -2,6 +2,7 @@ use super::*;
 
 /// One byte per write, and the third gets `reply` once it is let go.
 async fn third_write(
+    peers: &Peers,
     reply: impl Fn(u32) -> Option<Vec<u8>> + Send + Clone + 'static,
 ) -> (Sftp, Arc<Stage>) {
     let options = SessionOptions {
@@ -11,7 +12,7 @@ async fn third_write(
     let stage = Arc::new(Stage::default());
     let server = Arc::clone(&stage);
     let mut writes = 0;
-    let sftp = scripted_async_with(options, &[], move |r| {
+    let sftp = scripted_async_with(peers, options, &[], move |r| {
         writes += u32::from(r.kind == WRITE);
         let reply = (r.kind == WRITE && writes == 3).then(|| reply.clone());
         let stage = Arc::clone(&server);
@@ -32,9 +33,9 @@ async fn third_write(
 
 #[test]
 fn a_write_that_fails_halfway_says_how_far_it_came() {
-    run(async {
+    with_peers(async |peers| {
         let refuse = |id| Some(status(id, StatusCode::PermissionDenied.as_raw()));
-        let (mut sftp, stage) = third_write(refuse).await;
+        let (mut sftp, stage) = third_write(peers, refuse).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
         let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
@@ -42,7 +43,7 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
         assert!(error.is_permission_denied());
         assert!(sftp.is_usable());
 
-        let (mut sftp, stage) = third_write(|_| None).await;
+        let (mut sftp, stage) = third_write(peers, |_| None).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
         let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
@@ -61,7 +62,7 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
 
         // The third is confirmed, and the fourth cannot be sent any more.
         let end = |id| Some([status(id, 0), BROKEN.to_vec()].concat());
-        let (mut sftp, stage) = third_write(end).await;
+        let (mut sftp, stage) = third_write(peers, end).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
         let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
@@ -80,8 +81,8 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
 
 #[test]
 fn a_dropped_write_stops_where_it_was() {
-    run(async {
-        let (mut sftp, stage) = third_write(|id| Some(status(id, 0))).await;
+    with_peers(async |peers| {
+        let (mut sftp, stage) = third_write(peers, |id| Some(status(id, 0))).await;
         let append = OpenOptions::write().append();
         let file = sftp.open(remote("/a"), append, &Attrs::default()).await;
         let file = file.unwrap();
@@ -133,7 +134,7 @@ impl AsyncRead for Sentinel {
 
 #[test]
 fn the_error_of_a_sink_or_source_comes_back_as_it_was() {
-    run(async {
+    with_peers(async |peers| {
         let serve = |r: common::Seen| async move {
             Some(match r.kind {
                 FSTAT => attrs(r.id, 3, 1),
@@ -141,7 +142,7 @@ fn the_error_of_a_sink_or_source_comes_back_as_it_was() {
                 kind => done(kind, r.id),
             })
         };
-        let mut sftp = scripted_async(&[], serve).await;
+        let mut sftp = scripted_async(peers, &[], serve).await;
         let down = sftp.download(remote("/a"), Sentinel).await.unwrap_err();
         let up = sftp.upload(remote("/a"), Sentinel).await.unwrap_err();
         for (error, on, mark) in [(down, LocalOp::WriteSink, 7), (up, LocalOp::ReadSource, 8)] {
@@ -161,13 +162,13 @@ fn the_error_of_a_sink_or_source_comes_back_as_it_was() {
 /// is shorter than asked for.
 #[test]
 fn a_download_delivers_what_came_before_the_end() {
-    run(async {
+    with_peers(async |peers| {
         let options = SessionOptions {
             chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
         };
         let mut reads = Vec::new();
-        let mut sftp = scripted_async_with(options, &[], move |r| {
+        let mut sftp = scripted_async_with(peers, options, &[], move |r| {
             let mut reply = Vec::new();
             match r.kind {
                 FSTAT => reply = attrs(r.id, 16, 1),
@@ -203,13 +204,13 @@ fn a_download_delivers_what_came_before_the_end() {
 #[test]
 fn a_refused_write_ends_the_wait_for_the_source() {
     for breaks in [false, true] {
-        run(async {
+        with_peers(async |peers| {
             let options = SessionOptions {
                 chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
                 ..quick()
             };
             let mut writes = Vec::new();
-            let mut sftp = scripted_async_with(options, &[], move |r| {
+            let mut sftp = scripted_async_with(peers, options, &[], move |r| {
                 let mut reply = Vec::new();
                 if r.kind == WRITE {
                     writes.push(r.id);
@@ -253,13 +254,19 @@ fn a_refused_write_ends_the_wait_for_the_source() {
 /// if the upload is dropped there.
 #[test]
 fn a_checkpoint_moves_while_the_source_is_waited_for() {
-    paused::run(|| async {
+    with_peers_paused(async |peers| {
         let options = SessionOptions {
             chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
         };
         let mut sftp =
-            scripted_async_with(options, &[], |r| async move { Some(done(r.kind, r.id)) }).await;
+            scripted_async_with(
+                peers,
+                options,
+                &[],
+                |r| async move { Some(done(r.kind, r.id)) },
+            )
+            .await;
         let mut checkpoint = UploadCheckpoint::default();
         let options = UploadOptions::default();
         let upload = sftp.upload_with(remote("/a"), Stuck(3), &options, &mut checkpoint);
@@ -275,12 +282,12 @@ fn a_checkpoint_moves_while_the_source_is_waited_for() {
 /// waited for: the upload ends at once, and the write counts.
 #[test]
 fn an_answer_with_the_end_behind_it_moves_the_checkpoint() {
-    run(async {
+    with_peers(async |peers| {
         let options = SessionOptions {
             chunk_size: straumr_sftp::ChunkSize::new(4).unwrap(),
             ..quick()
         };
-        let mut sftp = scripted_async_with(options, &[], |r| async move {
+        let mut sftp = scripted_async_with(peers, options, &[], |r| async move {
             let mut reply = done(r.kind, r.id);
             if r.kind == WRITE {
                 reply.extend(BROKEN);
@@ -302,9 +309,9 @@ fn an_answer_with_the_end_behind_it_moves_the_checkpoint() {
 /// A check that could not be made is not a change of the file.
 #[test]
 fn a_download_that_cannot_be_checked_keeps_its_checkpoint() {
-    run(async {
+    with_peers(async |peers| {
         let mut stats = 0;
-        let mut sftp = scripted_async(&[], move |r| {
+        let mut sftp = scripted_async(peers, &[], move |r| {
             stats += u32::from(r.kind == FSTAT);
             let first = stats == 1;
             async move {
@@ -341,8 +348,8 @@ fn a_download_that_cannot_be_checked_keeps_its_checkpoint() {
 
 #[test]
 fn a_server_that_begins_to_say_more_has_changed_no_file() {
-    run(async {
-        let mut sftp = scripted_async(&[], |r| async move {
+    with_peers(async |peers| {
+        let mut sftp = scripted_async(peers, &[], |r| async move {
             Some(match r.kind {
                 FSTAT => attrs(r.id, 6, 7),
                 READ => data(r.id, b"def"),
@@ -368,9 +375,9 @@ fn a_server_that_begins_to_say_more_has_changed_no_file() {
 /// said counts for the next attempt.
 #[test]
 fn a_checkpoint_learns_from_an_incomplete_answer() {
-    run(async {
+    with_peers(async |peers| {
         let mut stats = 0;
-        let mut sftp = scripted_async(&[], move |r| {
+        let mut sftp = scripted_async(peers, &[], move |r| {
             stats += u32::from(r.kind == FSTAT);
             let only_size = common::fields().u32(r.id).u32(1).u64(3);
             let only_time = common::fields().u32(r.id).u32(8).u32(0).u32(7);

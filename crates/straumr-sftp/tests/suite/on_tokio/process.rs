@@ -20,19 +20,16 @@ fn a_process_that_fails_says_why() {
 #[cfg(unix)]
 #[test]
 fn only_the_process_started_here_says_how_the_login_went() {
-    use std::os::unix::fs::PermissionsExt;
     run(async {
         let dir = Scratch::new();
-        let program = dir.path("ssh");
         for (pid, refused) in [("$$", true), ("1$$", false)] {
             let line =
                 format!("sshconnect2.c:userauth():1 (pid={pid}): u@h: Permission denied (x).");
-            fs::write(
+            let program = dir.path(&format!("ssh-{refused}"));
+            common::script(
                 &program,
-                format!("#!/bin/sh\necho \"{line}\" >&2\nexit 255\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+                &format!("#!/bin/sh\necho \"{line}\" >&2\nexit 255\n"),
+            );
             let config = straumr_sftp::SshConfig::new("h.invalid").program(&program);
             let error = Sftp::connect_with(&config, quick()).await.unwrap_err();
             match error {
@@ -115,15 +112,14 @@ fn inherited_stderr_does_not_delay_process_failure() {
 fn the_file_for_stderr_is_not_kept() {
     let (scratch, mut stderr, command, file) = common::closes_stderr();
     let marker = scratch.path("closed");
-    let seen = std::thread::spawn(move || {
-        assert_eq!(io::Read::read(&mut stderr, &mut [0]).unwrap(), 0);
-        fs::write(marker, "").unwrap();
+    let _seen = common::Peer::start(move || {
+        assert_eq!(io::Read::read(&mut stderr, &mut [0])?, 0);
+        fs::write(marker, "")
     });
     run(async {
         let sftp = Sftp::from_command_with_stderr(command, file, quick()).await;
         sftp.unwrap().close().await.unwrap();
     });
-    seen.join().unwrap();
 }
 
 /// An executor that polls its one task inside `wake`.
@@ -159,14 +155,9 @@ impl std::task::Wake for Inline {
 #[test]
 fn an_executor_that_polls_while_it_is_woken_gets_the_last_words() {
     // What this looks for can stop the thread of the runtime for good.
-    let (done, ended) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    straumr_test_support::watched(straumr_test_support::patience(), || {
         run(last_words_inline());
-        done.send(()).unwrap();
     });
-    ended
-        .recv_timeout(straumr_test_support::patience())
-        .expect("a deadlock, or a failure said above");
 }
 
 async fn last_words_inline() {
