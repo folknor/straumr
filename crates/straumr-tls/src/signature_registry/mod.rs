@@ -135,6 +135,25 @@ impl From<SignatureRefusal> for Error {
 }
 
 impl SignaturePolicy {
+    /// Assess a link already verified by the platform. No local operation
+    /// follows to reject a namesake of the wrong key type. For PSS-only
+    /// keys require explicit parameters as evidence of the platform's
+    /// choice, even for unrestricted keys and fixed SHAKE identifiers.
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    pub(crate) fn check_verified_link(
+        &self,
+        key: &AnyPublicKey,
+        algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
+    ) -> Result<(), SignatureRefusal> {
+        let unsupported = SignatureRefusal::UnsupportedAlgorithm;
+        let entry = resolve(key, algorithm).ok_or(unsupported)?;
+        if matches!(key, AnyPublicKey::RsaPss(..)) && algorithm.pss_params().is_none() {
+            return Err(unsupported);
+        }
+        let op = operation(Use::Chain, entry, key).ok_or(unsupported)?;
+        self.check(Use::Chain, op, key)
+    }
+
     /// Resolve the signature with the actual issuer key (including PSS
     /// restrictions) before consulting the certificate-path policy.
     pub(crate) fn check_chain_signature(

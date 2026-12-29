@@ -46,21 +46,41 @@ const PEM_LABEL: PemLabel = PemLabel::Certificate;
 /// The fields of a `TBSCertificate` (RFC 5280 §4.1), found in one pass. Apart from the version
 /// and the algorithm they are what the encoding has there, and nobody has looked into them:
 /// whoever needs one asks for it, so a certificate can be inspected as far as it is sound.
-struct Tbs<'a> {
-    /// The number that people use: 1, 2 or 3.
-    version: Version,
-    /// The body of the INTEGER.
-    serial: &'a [u8],
-    algorithm: AlgorithmIdentifier<'a>,
-    /// This and the next three are elements with tag and length.
-    issuer: &'a [u8],
+type Tbs<'a> = Located<'a, Version, AlgorithmIdentifier<'a>>;
+
+/// The platform needs locations even if a serial or algorithm cannot be
+/// decoded. Local parsing checks those as it goes to preserve error order.
+pub(crate) struct Located<'a, V, A> {
+    version: V,
+    pub(crate) serial: &'a [u8],
+    pub(crate) algorithm: A,
+    pub(crate) issuer: &'a [u8],
     validity: &'a [u8],
-    subject: &'a [u8],
-    spki: &'a [u8],
-    /// All the fields, without the tag and length of the SEQUENCE.
+    pub(crate) subject: &'a [u8],
+    pub(crate) spki: &'a [u8],
     fields: &'a [u8],
-    /// What comes after the key.
-    rest: Reader<'a>,
+    pub(crate) rest: Reader<'a>,
+}
+
+impl<'a, V, A> Located<'a, V, A> {
+    pub(crate) fn locate<E: From<straumr_crypto::der::Error>>(
+        mut seq: Reader<'a>,
+        version: impl FnOnce(&mut Reader<'a>) -> Result<V, E>,
+        serial: impl FnOnce(&mut Reader<'a>) -> Result<&'a [u8], E>,
+        algorithm: impl FnOnce(&mut Reader<'a>) -> Result<A, E>,
+    ) -> Result<Self, E> {
+        Ok(Self {
+            fields: seq.remaining(),
+            version: version(&mut seq)?,
+            serial: serial(&mut seq)?,
+            algorithm: algorithm(&mut seq)?,
+            issuer: seq.read_element()?,
+            validity: seq.read_element()?,
+            subject: seq.read_element()?,
+            spki: seq.read_element()?,
+            rest: seq,
+        })
+    }
 }
 
 impl Version {
@@ -83,20 +103,12 @@ impl Version {
 
 impl<'a> Tbs<'a> {
     fn read(der: &'a [u8]) -> Result<Self, Error> {
-        let mut seq = Reader::only_sequence(der)?;
-        let fields = seq.remaining();
-        let version = Version::read(&mut seq)?;
-        Ok(Self {
-            version,
-            serial: seq.read_integer_bytes()?,
-            algorithm: AlgorithmIdentifier::read(&mut seq)?,
-            issuer: seq.read_element()?,
-            validity: seq.read_element()?,
-            subject: seq.read_element()?,
-            spki: seq.read_element()?,
-            fields,
-            rest: seq,
-        })
+        Self::locate(
+            Reader::only_sequence(der)?,
+            Version::read,
+            |seq| Ok(seq.read_integer_bytes()?),
+            |seq| Ok(AlgorithmIdentifier::read(seq)?),
+        )
     }
 
     /// A serial number is not negative and has a magnitude of at most 20 octets.

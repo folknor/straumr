@@ -2,6 +2,8 @@
 
 mod build;
 mod parse;
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+pub(crate) use parse::Located;
 
 use alloc::vec::Vec;
 

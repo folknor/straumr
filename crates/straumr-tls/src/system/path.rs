@@ -3,7 +3,7 @@
 //! that all of it is tested on any host.
 use super::machine::{AcceptedPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
-use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use, operation, resolve};
+use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use};
 use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
 use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, PathLimit, VerifierError};
 use crate::x509::extension::Extensions;
@@ -168,30 +168,16 @@ fn refused_signature(
     key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Option<CertificateReason> {
-    let judged = || {
-        let algorithm = algorithm?;
-        let entry = resolve(key, &algorithm)?;
-        let permitted = match key {
-            AnyPublicKey::RsaPss(_, restriction) => algorithm
-                .pss_params()
-                .is_some_and(|params| restriction.permits_params(params)),
-            // These carry no restriction of their own.
-            AnyPublicKey::Rsa(_)
-            | AnyPublicKey::Ecdsa(_)
-            | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => true,
-        };
-        if !permitted {
-            return None;
-        }
-        let operation = operation(Use::Chain, entry, key)?;
-        Some(policy.check(Use::Chain, operation, key))
+    let Some(algorithm) = algorithm else {
+        return Some(CertificateReason::UnsupportedAlgorithm);
     };
-    match judged() {
-        Some(Ok(())) => None,
-        Some(Err(SignatureRefusal::DisallowedKey)) => Some(CertificateReason::DisallowedKey),
-        Some(Err(_)) => Some(CertificateReason::DisallowedAlgorithm),
-        None => Some(CertificateReason::UnsupportedAlgorithm),
+    match policy.check_verified_link(key, &algorithm) {
+        Ok(()) => None,
+        Err(SignatureRefusal::DisallowedKey) => Some(CertificateReason::DisallowedKey),
+        Err(SignatureRefusal::DisallowedAlgorithm) => Some(CertificateReason::DisallowedAlgorithm),
+        Err(SignatureRefusal::UnsupportedAlgorithm) => {
+            Some(CertificateReason::UnsupportedAlgorithm)
+        }
     }
 }
 
@@ -226,22 +212,24 @@ impl<'a> Parts<'a> {
     pub(super) fn of(cert: &'a [u8]) -> Option<Self> {
         let read = || -> Result<Self, straumr_crypto::der::Error> {
             let mut outer = Reader::new(cert).read_sequence()?;
-            let mut fields = outer.read_sequence()?;
-            // The version is left out in the first one.
-            if fields.peek_tag() == Some(tag::context(0)) {
-                fields.read_element()?;
-            }
-            let serial = fields.read_element()?;
-            let inner = fields.read_element()?;
-            let issuer = fields.read_element()?;
-            let _validity = fields.read_element()?;
+            let found = crate::x509::cert::Located::locate(
+                outer.read_sequence()?,
+                |seq| {
+                    if seq.peek_tag() == Some(tag::context(0)) {
+                        seq.read_element()?;
+                    }
+                    Ok(())
+                },
+                Reader::read_element,
+                Reader::read_element,
+            )?;
             Ok(Self {
-                serial,
-                algorithms: [inner, outer.read_element()?],
-                issuer,
-                subject: fields.read_element()?,
-                spki: fields.read_element()?,
-                rest: fields,
+                serial: found.serial,
+                algorithms: [found.algorithm, outer.read_element()?],
+                issuer: found.issuer,
+                subject: found.subject,
+                spki: found.spki,
+                rest: found.rest,
             })
         };
         read().ok()

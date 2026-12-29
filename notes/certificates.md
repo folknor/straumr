@@ -161,24 +161,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 The outcomes differ. PKI keeps `SignatureFault::Refused` distinct from `Invalid`. `Evidence` distinguishes `Unverified::Unchecked` and `Failed`, then `From<Unverified> for Error` erases the stage for certificate and CRL callers. The same `UnsupportedAlgorithm` can mean either stage. OCSP retains invalid signature separately but maps disallowed key and disallowed algorithm to one `SignaturePolicy`. Give evidence a policy admission operation producing an admitted verification with a typed refusal on failure. Execution can be charged or memoized by the caller and return a typed failure. Use that result for public policy-aware methods too. Most faults here already have structured causes. The loss happens in conversion.
 
-## CERT-033 - The platform path and the registry disagree about SHAKE signatures with a PSS key
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-A real difference is recorded by `system/path.rs::shake_signatures_count_under_a_plain_rsa_key_alone`. `refused_signature` separately resolves, tests PSS parameters, obtains an operation and checks policy. It requires explicit parameters for a PSS-only key where the built-in policy in the test allows SHAKE with an unrestricted PSS key. It also treats a missing operation as unsupported, while `SignaturePolicy::check_chain_signature` can leave an incompatible namesake to actual verification. The platform relies on verification performed elsewhere. Give the registry explicit modes for local verification and assessing an already verified link. Keep the stricter platform behavior explicit and covered. Simply replacing the platform function with the local precheck would lose a distinction.
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/path.rs::Parts` walks the certificate fields independently of the full X.509 reader, including version, unique IDs, extensions and the two algorithm fields. That selective reading is deliberate. The OS can accept a certificate whose unrelated fields the full reader declines. `refused_signature` also reassembles policy from registry resolution, key restrictions, operation and check. The test `shake_signatures_count_under_a_plain_rsa_key_alone` records a concrete difference from `SignaturePolicy::check_chain_signature` under a deliberately extended test policy. This does not establish that the default profile reaches the difference. Give the registry an explicit mode for a platform-verified signature where no later signature operation will decide compatibility. Share field location with the X.509 reader without forcing full validation. Use paired fixtures to pin both common outcomes and the deliberate exceptions.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`src/system/path.rs::refused_signature` calls `resolve`, checks the restriction of an RSA-PSS key itself, derives an operation and calls the policy. Compare `src/signature_registry/resolve.rs::resolve`, `algorithm.rs`'s operation/key matching and `SignaturePolicy::check_chain_signature` in `mod.rs`. The local check requires explicit PSS parameters for every PSS-only key. The registry knows that the two SHAKE identifiers carry none and fit an unrestricted PSS key. Both sides check ordinary PSS parameters with the same restriction primitive.
-
-They **disagree**. The test `shake_signatures_count_under_a_plain_rsa_key_alone` explicitly expects registry success and platform-path `UnsupportedAlgorithm` under a policy permitting SHAKE. This is a deliberate divergence pinned by a test. It is also a second definition of the relation. `ClientConfig`'s trust check requires `has_public_chains()`, which compares for equality with modern chain permissions, and modern excludes SHAKE. Thus the test's opt-in policy cannot reach this route through normal configuration. With the public profile the distinction is unsupported versus disallowed if such a pair reaches the check. I found no evidence of a successful handshake changing today.
-
-Give the registry an operation to resolve a **definite** issuer and identifier, with an explicit failure for a mismatched key. Share resolution, parameter restrictions and policy classification. A blind substitution of `check_chain_signature` would lose a distinction. That function can leave a namesake with the wrong kind of key for subsequent mathematical verification. The machine-path code relies on the OS for that verification. If a stricter platform rule is intended, make it a named policy on the resolved operation and document its independent rationale in code. Keep the two SHAKE cases as tests of that decision.
-
 ## CERT-034 - Which OCSP signer may speak and when the search stops is decided in two loops
 
 *Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
