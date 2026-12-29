@@ -140,6 +140,13 @@ pub(crate) fn extended_master_secret(
     })
 }
 
+/// The PRF owns serialization order for this pair.
+#[derive(Clone, Copy)]
+pub(crate) struct Randoms<'a> {
+    pub(crate) client: &'a [u8; 32],
+    pub(crate) server: &'a [u8; 32],
+}
+
 /// Derives the `key_block` (RFC 5246 §6.3):
 ///
 /// ```text
@@ -151,16 +158,10 @@ pub(crate) fn extended_master_secret(
 /// `master_secret`. `out.len()` is the total number of key-block bytes the
 /// caller wants. Each direction takes a key and a fixed IV. The IV is
 /// four bytes for AES-GCM and twelve for ChaCha20-Poly1305.
-pub(crate) fn key_block(
-    hash: HashAlg,
-    master: &[u8; 48],
-    server_random: &[u8; 32],
-    client_random: &[u8; 32],
-    out: &mut [u8],
-) {
+pub(crate) fn key_block(hash: HashAlg, master: &[u8; 48], randoms: Randoms<'_>, out: &mut [u8]) {
     let mut seed = [0u8; 64];
-    seed[..32].copy_from_slice(server_random);
-    seed[32..].copy_from_slice(client_random);
+    seed[..32].copy_from_slice(randoms.server);
+    seed[32..].copy_from_slice(randoms.client);
     prf(hash, master, Label::KEY_EXPANSION, &seed, out);
 }
 
@@ -403,25 +404,65 @@ mod tests {
         let sr = [0x88u8; 32];
 
         let mut kb1 = [0u8; 40];
-        key_block(HashAlg::Sha256, &master, &sr, &cr, &mut kb1);
+        key_block(
+            HashAlg::Sha256,
+            &master,
+            Randoms {
+                server: &sr,
+                client: &cr,
+            },
+            &mut kb1,
+        );
         let mut kb2 = [0u8; 40];
-        key_block(HashAlg::Sha256, &master, &sr, &cr, &mut kb2);
+        key_block(
+            HashAlg::Sha256,
+            &master,
+            Randoms {
+                server: &sr,
+                client: &cr,
+            },
+            &mut kb2,
+        );
         assert_eq!(kb1, kb2);
 
         // Swapping sr and cr changes the result.
         let mut kb3 = [0u8; 40];
-        key_block(HashAlg::Sha256, &master, &cr, &sr, &mut kb3);
+        key_block(
+            HashAlg::Sha256,
+            &master,
+            Randoms {
+                server: &cr,
+                client: &sr,
+            },
+            &mut kb3,
+        );
         assert_ne!(kb1, kb3);
 
         // Longer expansion is a prefix-extension of the shorter call (since
         // both invocations start with the same A(1) chain).
         let mut kb_long = [0u8; 80];
-        key_block(HashAlg::Sha256, &master, &sr, &cr, &mut kb_long);
+        key_block(
+            HashAlg::Sha256,
+            &master,
+            Randoms {
+                server: &sr,
+                client: &cr,
+            },
+            &mut kb_long,
+        );
         assert_eq!(&kb_long[..40], &kb1[..]);
 
         // SHA-384 path produces a different stream.
         let mut kb_sha384 = [0u8; 40];
-        key_block(HashAlg::Sha384, &master, &sr, &cr, &mut kb_sha384);
+        key_block(
+            HashAlg::Sha384,
+            &master,
+            Randoms {
+                server: &sr,
+                client: &cr,
+            },
+            &mut kb_sha384,
+        );
         assert_ne!(kb1, kb_sha384);
     }
 

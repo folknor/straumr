@@ -63,11 +63,18 @@ impl Keys12 {
             log.log_master_secret(cr, keys.master.bytes());
         }
         // `key_block` is laid out per the suite's AEAD (RFC 5288 §3 / RFC 7905 §2).
-        let (client, server) =
-            RecordCrypter12::derive_pair(hash, aead, keys.master.bytes(), sr, cr);
+        let writes = RecordCrypter12::derive_pair(
+            hash,
+            aead,
+            keys.master.bytes(),
+            crate::tls::crypto::prf::Randoms {
+                server: sr,
+                client: cr,
+            },
+        );
         let pair = Pair12 {
-            client: client.into(),
-            server: server.into(),
+            client: writes.client.into(),
+            server: writes.server.into(),
         };
         (keys, pair)
     }

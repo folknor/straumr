@@ -30,7 +30,7 @@ pub(crate) const AEAD_TAG_LEN: usize = AeadTag::LEN;
 /// plus the static IV and a record sequence counter.
 pub(crate) struct RecordCrypter {
     aead: Aead,
-    iv: [u8; 12],
+    iv: [u8; Nonce96::LEN],
     seq: u64,
     /// The write-side per-key ceiling for this AEAD
     /// ([`crate::tls::limits::write_records_per_key`]).
@@ -67,19 +67,19 @@ impl RecordCrypter {
     /// fails the AEAD check was never accepted, and the RFC 8446 §4.2.10
     /// "skip rejected early data" path must be able to discard it and try the
     /// *same* sequence number against the next record.
-    fn peek_nonce(&self, cap: Bound<u64>) -> Result<[u8; 12], Error> {
+    fn peek_nonce(&self, cap: Bound<u64>) -> Result<Nonce96, Error> {
         cap.check_next(self.seq)?;
         let mut nonce = self.iv;
         let seq = self.seq.to_be_bytes();
         for i in 0..8 {
             nonce[4 + i] ^= seq[i];
         }
-        Ok(nonce)
+        Ok(Nonce96(nonce))
     }
 
     /// [`Self::peek_nonce`] followed by the counter increment (the write-side
     /// behaviour: a record we emit always consumes its sequence number).
-    fn next_nonce(&mut self) -> Result<[u8; 12], Error> {
+    fn next_nonce(&mut self) -> Result<Nonce96, Error> {
         let nonce = self.peek_nonce(self.max_write)?;
         self.seq += 1;
         Ok(nonce)
@@ -154,9 +154,7 @@ impl RecordCrypter {
         let inner_start = out.len();
         out.extend_from_slice(content);
         out.push(content_type.as_u8());
-        let sealed = self
-            .aead
-            .seal(Nonce96(nonce), &header, &mut out[inner_start..]);
+        let sealed = self.aead.seal(nonce, &header, &mut out[inner_start..]);
         #[cfg(test)]
         let sealed = if self.fail_seals {
             Err(straumr_crypto::cipher::AeadLengthError::Payload(0))
@@ -204,7 +202,7 @@ impl RecordCrypter {
         // Peek, don't consume: the sequence number advances only once the
         // AEAD has actually accepted the record (see `peek_nonce`).
         let nonce = self.peek_nonce(MAX_READ_KEY_RECORDS)?;
-        if self.aead.open(Nonce96(nonce), header, buf, &tag).is_err() {
+        if self.aead.open(nonce, header, buf, &tag).is_err() {
             return Err(Error::BadRecordMac);
         }
         self.seq += 1;

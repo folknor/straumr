@@ -69,7 +69,7 @@ impl NonceLayout {
     fn fixed_iv_len(self) -> usize {
         match self {
             Self::Explicit => 4,
-            Self::Xor => 12,
+            Self::Xor => Nonce96::LEN,
         }
     }
 
@@ -92,7 +92,7 @@ enum NonceScheme {
     /// wire ahead of the ciphertext.
     Explicit { salt: [u8; 4] },
     /// RFC 7905: `write_iv(12) XOR (0x00^4 || seq(8))`, nothing on the wire.
-    Xor { iv: [u8; 12] },
+    Xor { iv: [u8; Nonce96::LEN] },
 }
 
 /// One direction's TLS 1.2 record protection: an AEAD keyed from the
@@ -118,6 +118,11 @@ pub(crate) struct RecordCrypter12 {
     seq: u64,
     #[cfg(test)]
     fail_seals: bool,
+}
+
+pub(crate) struct WritePair {
+    pub(crate) client: RecordCrypter12,
+    pub(crate) server: RecordCrypter12,
 }
 
 impl RecordCrypter12 {
@@ -158,14 +163,13 @@ impl RecordCrypter12 {
         hash: HashAlg,
         alg: AeadAlgorithm,
         master: &[u8; 48],
-        server_random: &[u8; 32],
-        client_random: &[u8; 32],
-    ) -> (Self, Self) {
+        randoms: prf::Randoms<'_>,
+    ) -> WritePair {
         let key_len = alg.key_len();
         let layout = NonceLayout::of(alg);
         let iv_len = layout.fixed_iv_len();
         let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
-        prf::key_block(hash, master, server_random, client_random, &mut kb);
+        prf::key_block(hash, master, randoms, &mut kb);
         let (c_key, rest) = kb.split_at(key_len);
         let (s_key, rest) = rest.split_at(key_len);
         let (c_iv, s_iv) = rest.split_at(iv_len);
@@ -173,7 +177,7 @@ impl RecordCrypter12 {
         let server_key = alg.import_key(s_key).expect("split at key length");
         let client = Self::bound(client_key, layout.bind(c_iv));
         let server = Self::bound(server_key, layout.bind(s_iv));
-        (client, server)
+        WritePair { client, server }
     }
 
     /// The current sequence counter (next record's `seq_num`).
@@ -218,8 +222,8 @@ impl RecordCrypter12 {
     /// the read side, `seq` on the write side - and the nonce is `salt ||
     /// explicit`. For ChaCha20-Poly1305 `explicit` is ignored and the nonce
     /// is `write_iv XOR (0^4 || seq)` (RFC 7905 §2).
-    fn aead_nonce(&self, seq: u64, explicit: &[u8]) -> [u8; 12] {
-        let mut nonce = [0u8; 12];
+    fn aead_nonce(&self, seq: u64, explicit: &[u8]) -> Nonce96 {
+        let mut nonce = [0u8; Nonce96::LEN];
         match &self.nonce {
             NonceScheme::Explicit { salt } => {
                 nonce[..4].copy_from_slice(salt);
@@ -232,7 +236,7 @@ impl RecordCrypter12 {
                 }
             }
         }
-        nonce
+        Nonce96(nonce)
     }
 
     /// Reserve space for an entire application write before the first
@@ -306,7 +310,7 @@ impl RecordCrypter12 {
         out.extend_from_slice(explicit);
         let start = out.len();
         out.extend_from_slice(payload);
-        let sealed = self.aead.seal(Nonce96(nonce), aad, &mut out[start..]);
+        let sealed = self.aead.seal(nonce, aad, &mut out[start..]);
         #[cfg(test)]
         let sealed = if self.fail_seals {
             Err(straumr_crypto::cipher::AeadLengthError::Payload(0))
@@ -343,7 +347,7 @@ impl RecordCrypter12 {
         let nonce = self.aead_nonce(seq, explicit);
         if self
             .aead
-            .open(Nonce96(nonce), aad.as_ref(), body, &AeadTag(*tag))
+            .open(nonce, aad.as_ref(), body, &AeadTag(*tag))
             .is_err()
         {
             return Err(Error::BadRecordMac);
@@ -642,12 +646,17 @@ mod tests {
             "e8e28391119fef9c3476f3d04aaa22f0dba4b71040a9349161b4e8da0c6595b2\
              2d532f486fafcc8e8628b6db7b77fc1b",
         );
-        let (mut client, mut server) = RecordCrypter12::derive_pair(
+        let WritePair {
+            mut client,
+            mut server,
+        } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
             &master,
-            &server_random,
-            &client_random,
+            prf::Randoms {
+                server: &server_random,
+                client: &client_random,
+            },
         );
         // Client → server: Finished, then close_notify - under the client
         // write keys, which are the server's read side.
@@ -687,12 +696,17 @@ mod tests {
 
         // And the same keys seal what OpenSSL sent, byte for byte: the
         // construction is deterministic in the sequence number.
-        let (mut client, mut server) = RecordCrypter12::derive_pair(
+        let WritePair {
+            mut client,
+            mut server,
+        } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
             &master,
-            &server_random,
-            &client_random,
+            prf::Randoms {
+                server: &server_random,
+                client: &client_random,
+            },
         );
         assert_eq!(
             client
@@ -741,7 +755,15 @@ mod tests {
         ] {
             let iv_len = NonceLayout::of(alg).fixed_iv_len();
             let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
-            prf::key_block(hash, &master, &sr, &cr, &mut kb);
+            prf::key_block(
+                hash,
+                &master,
+                prf::Randoms {
+                    server: &sr,
+                    client: &cr,
+                },
+                &mut kb,
+            );
             let (c_key, s_key) = (&kb[..key_len], &kb[key_len..2 * key_len]);
             let (c_iv, s_iv) = kb[2 * key_len..].split_at(iv_len);
             // One by-hand instance per direction to write, one to read.
@@ -750,8 +772,18 @@ mod tests {
             let mut reads_client = RecordCrypter12::new(test_key(alg, c_key), c_iv);
             let mut reads_server = RecordCrypter12::new(test_key(alg, s_key), s_iv);
 
-            let (mut client, mut server) =
-                RecordCrypter12::derive_pair(hash, alg, &master, &sr, &cr);
+            let WritePair {
+                mut client,
+                mut server,
+            } = RecordCrypter12::derive_pair(
+                hash,
+                alg,
+                &master,
+                prf::Randoms {
+                    server: &sr,
+                    client: &cr,
+                },
+            );
             let payload = b"layout";
             let a = client
                 .encrypt(ContentType::ApplicationData, payload)

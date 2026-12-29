@@ -838,8 +838,16 @@ fn tls12_client_drops_application_data_received_before_finished() {
 
     // Server write crypter, then an application record at seq 0 - the
     // position the server's Finished would normally occupy.
-    let (_client_writer, mut server_writer) =
-        RecordCrypter12::derive_pair(suite.hash, suite.aead, &master, &sr, &cr);
+    let mut server_writer = RecordCrypter12::derive_pair(
+        suite.hash,
+        suite.aead,
+        &master,
+        crate::tls::crypto::prf::Randoms {
+            server: &sr,
+            client: &cr,
+        },
+    )
+    .server;
     // `encrypt` yields the fragment; the record header is framed here,
     // as the engine would.
     let app = server_writer

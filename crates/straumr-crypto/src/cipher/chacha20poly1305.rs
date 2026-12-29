@@ -115,7 +115,7 @@ impl ChaCha20Poly1305 {
     /// Wiped through [`crate::zeroize::Zeroize`]. This runs once per AEAD
     /// record, where a wipe by volatile bytes measured ~3% slower for 1 KiB.
     /// One range is one fill.
-    fn poly_key(&self, nonce: &[u8; 12]) -> OneTimeKey {
+    fn poly_key(&self, nonce: &[u8; crate::cipher::Nonce96::LEN]) -> OneTimeKey {
         let block0 = Zeroizing::new(self.cipher.block(nonce, KEY_BLOCK));
         let mut otk = Zeroizing::new([0u8; 32]);
         otk.copy_from_slice(&block0[..32]);
@@ -145,7 +145,7 @@ impl ChaCha20Poly1305 {
     fn stitched<'a, D: Direction<'a>>(
         &self,
         mac: &mut Poly1305,
-        nonce: &[u8; 12],
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
         buf: &'a mut [u8],
         direction: D,
     ) -> Progress<'a, D::Prefix, u32> {
@@ -197,7 +197,12 @@ impl ChaCha20Poly1305 {
         Ok(AeadTag(self.encrypt_inner(&nonce.0, aad, buffer)))
     }
 
-    fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
+    fn encrypt_inner(
+        &self,
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> [u8; 16] {
         let mut mac = self.mac_with_aad(self.poly_key(nonce), aad);
         let Progress {
             tail: rest, next, ..
@@ -227,7 +232,7 @@ impl ChaCha20Poly1305 {
 
     fn decrypt_inner(
         &self,
-        nonce: &[u8; 12],
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
         aad: &[u8],
         buffer: &mut [u8],
         tag: &AeadTag,
@@ -297,7 +302,7 @@ cpu::entry! { Avx512Ifma => @CHACHA20POLY1305_STITCHED_LOOP
     fn stitched_loop(
         cipher: &ChaCha20,
         mac: &mut Poly1305,
-        nonce: &[u8; 12],
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
         passes: &mut [[u8; PASS_BYTES]],
         open: bool,
     ) => stitched_body;
@@ -309,7 +314,7 @@ fn stitched_body(
     isa: Avx512Ifma,
     cipher: &ChaCha20,
     mac: &mut Poly1305,
-    nonce: &[u8; 12],
+    nonce: &[u8; crate::cipher::Nonce96::LEN],
     passes: &mut [[u8; PASS_BYTES]],
     open: bool,
 ) {

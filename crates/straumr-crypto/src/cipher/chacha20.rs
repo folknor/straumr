@@ -75,7 +75,7 @@ impl ChaCha20 {
     }
 
     /// Builds the initial state matrix for a nonce and block counter.
-    fn state(&self, nonce: &[u8; 12], counter: u32) -> [u32; 16] {
+    fn state(&self, nonce: &[u8; crate::cipher::Nonce96::LEN], counter: u32) -> [u32; 16] {
         let mut s = [0u32; 16];
         s[0..4].copy_from_slice(&CONSTANTS);
         s[4..12].copy_from_slice(&self.key[..]);
@@ -90,7 +90,7 @@ impl ChaCha20 {
     ///
     /// Both matrices are wiped, since the key is in the one and can be computed from the
     /// other. The block is as good as the key for the bytes it covers, and the caller's to wipe.
-    pub fn block(&self, nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+    pub fn block(&self, nonce: &[u8; crate::cipher::Nonce96::LEN], counter: u32) -> [u8; 64] {
         let initial = Zeroizing::new(self.state(nonce, counter));
         let mut s = Zeroizing::new(*initial);
         // 20 rounds = 10 double-rounds (column rounds then diagonal rounds).
@@ -125,7 +125,12 @@ impl ChaCha20 {
     /// silently produce a two-time pad. Use
     /// [`try_apply_keystream`](Self::try_apply_keystream) to get an error
     /// instead.
-    pub fn apply_keystream(&self, nonce: &[u8; 12], counter: u32, buf: &mut [u8]) {
+    pub fn apply_keystream(
+        &self,
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
+        counter: u32,
+        buf: &mut [u8],
+    ) {
         self.try_apply_keystream(nonce, counter, buf)
             .expect("ChaCha20 counter overflow");
     }
@@ -138,7 +143,7 @@ impl ChaCha20 {
     /// the process in the same case.
     pub fn try_apply_keystream(
         &self,
-        nonce: &[u8; 12],
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
         counter: u32,
         buf: &mut [u8],
     ) -> Result<(), CounterOverflow> {
@@ -156,7 +161,7 @@ impl ChaCha20 {
     pub(super) fn keystream16<H: Interleave>(
         &self,
         isa: crate::cpu::Avx512f,
-        nonce: &[u8; 12],
+        nonce: &[u8; crate::cipher::Nonce96::LEN],
         counter: u32,
         between: &mut H,
     ) -> [core::arch::x86_64::__m512i; 16] {
@@ -165,7 +170,7 @@ impl ChaCha20 {
 
     /// The RFC 8439 keystream XOR without the range check: the caller
     /// guarantees `counter + ⌈len/64⌉ ≤ 2³²`.
-    fn xor_ctr32(&self, nonce: &[u8; 12], counter: u32, buf: &mut [u8]) {
+    fn xor_ctr32(&self, nonce: &[u8; crate::cipher::Nonce96::LEN], counter: u32, buf: &mut [u8]) {
         // On x86_64, generate the keystream many blocks at a time - ChaCha20
         // blocks are independent, so the wide layout needs no diagonal
         // shuffles. AVX-512 does sixteen blocks per pass, AVX2 eight; both are
@@ -386,7 +391,7 @@ mod xmm;
 /// The three nonce words (state words 13-15).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
+fn nonce_words(nonce: &[u8; crate::cipher::Nonce96::LEN]) -> [u32; 3] {
     core::array::from_fn(|i| {
         u32::from_le_bytes([
             nonce[4 * i],

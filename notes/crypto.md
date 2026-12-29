@@ -25,18 +25,6 @@ place is said in the hygiene accounts.
 
 ---
 
-# Authenticated encryption
-
-## ALG-006 - The nonce has a type but no length to read, and pairs of write states and randoms can be swapped
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Nonce and tag lengths have different ownership.** `cipher/mod.rs` gives AeadTag a LEN used in TLS's AEAD_TAG_LEN, while Nonce96 embeds 12 directly. TLS's record IV and nonce signatures in `tls/crypto/aead.rs`, GCM's copy range and ChaCha's nonce parameters repeat 12. They agree and array conversions check several boundaries. Provide the analogous nonce length and use the nonce type through the common boundary. Preserve independent protocol assertions where a TLS layout is specified separately. Keep variable-length GCM vectors test-only as they are today.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Nonce96` establishes width. The caller owns uniqueness, and the TLS drivers already have the sequence and direction that justify it. Keep that ownership there. Making the byte wrapper non-Copy would do little when its public array can simply be reconstructed. For TLS 1.2, return a named pair of client and server write states from `derive_pair`. Both elements of today's tuple have the same type, and the PRF also takes two same-shaped randoms in a particular order.
-
 # Elliptic curves
 
 ## ALG-028 - Which curves exist, and which engine each has, is enumerated many times
