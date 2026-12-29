@@ -63,10 +63,10 @@ fn h2_a_431_before_a_stop_has_the_time_of_a_reply() {
     client.send_request(&parts(Method::GET), true).unwrap();
     answer(&mut conn, &mut link, client.output());
     let now = hand::now();
-    assert!(matches!(conn.settle(&mut link), Turn::Wait(_)));
+    assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
     conn.drain();
     conn.write(&mut link, &mut cx).unwrap();
-    assert!(matches!(conn.settle(&mut link), Turn::Wait(_)));
+    assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
     let end = Deadline::after(now, cfg.transport.write_timeout);
     assert_eq!(conn.farewell, Some(end));
 }
@@ -92,7 +92,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
         if keep_alive {
             conn.drain();
             conn.write(&mut link, &mut cx).unwrap();
-            assert!(matches!(conn.settle(&mut link), Turn::Wait(_)));
+            assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
             let linger = Deadline::after(hand::now(), cfg.transport.linger_timeout);
             assert_eq!(conn.farewell, Some(linger));
             later(cfg.transport.linger_timeout / 2);

@@ -7,7 +7,7 @@ use super::*;
 use crate::clock::{hand, system};
 use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web::body::Feed};
 use futures_lite::future::block_on;
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Duration};
 use straumr_http_core::{
     Authority, OriginForm,
     h2::{
@@ -146,7 +146,7 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
             moved |= conn.fill();
             moved |= conn.write(&mut link, &mut cx).unwrap();
             if !moved {
-                return conn.settle(&mut link);
+                return conn.settle(&mut link, &mut cx);
             }
         }
     };
@@ -259,6 +259,9 @@ impl<L: Link> Link for Stuck<L> {
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.0.poll_evicted(cx)
     }
+    fn evicted(&mut self) -> bool {
+        self.0.evicted()
+    }
     fn release(self) -> L::Left {
         self.0.release()
     }
@@ -302,6 +305,9 @@ impl<L: Link> Link for Quiet<L> {
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.0.poll_evicted(cx)
     }
+    fn evicted(&mut self) -> bool {
+        self.0.evicted()
+    }
     fn release(self) -> L::Left {
         self.0.release()
     }
@@ -331,6 +337,9 @@ struct Script {
     /// How many writes found no room.
     stuck: usize,
     over: Option<Cancelled>,
+    stopped: Arc<AtomicBool>,
+    /// Somebody else is to have the place. Word of that never comes.
+    evicted: Arc<AtomicBool>,
     /// What was reported, if that is for the link to tell, as in a listener.
     reports: Option<Vec<Failed>>,
 }
@@ -399,7 +408,11 @@ impl Stay for Script {
         Poll::Pending
     }
     fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        Poll::Pending
+        if self.stopped.load(Ordering::SeqCst) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 impl Link for Script {
@@ -429,6 +442,9 @@ impl Link for Script {
     }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
         Poll::Pending
+    }
+    fn evicted(&mut self) -> bool {
+        self.evicted.load(Ordering::SeqCst)
     }
     fn report(&mut self, failed: Failed) -> Result<(), Failed> {
         match &mut self.reports {
@@ -491,6 +507,9 @@ impl<L: Link> Link for Buffered<L> {
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.0.poll_evicted(cx)
     }
+    fn evicted(&mut self) -> bool {
+        self.0.evicted()
+    }
     fn release(self) -> L::Left {
         self.0.release()
     }
@@ -526,12 +545,12 @@ fn h2_reply_remains_busy_until_flushed() {
         conn.write(&mut link, &mut cx).unwrap();
         assert!(conn.engine.output().is_empty());
         assert!(!conn.flushed);
-        conn.heads(&mut link, Instant::now()).unwrap();
+        conn.heads(&mut link, &mut cx, Instant::now()).unwrap();
         assert!(conn.idle.is_none());
         let Turn::Over(Over {
             result: Err(failed),
             ..
-        }) = conn.settle(&mut link)
+        }) = conn.settle(&mut link, &mut cx)
         else {
             panic!("expected a write timeout");
         };
@@ -552,6 +571,12 @@ fn later(time: Duration) -> Instant {
 fn digest(conn: &mut Conn<'_>, link: &mut impl Link) {
     let mut cx = Context::from_waker(Waker::noop());
     conn.digest(link, &mut cx).unwrap();
+}
+fn heads(conn: &mut Conn<'_>, link: &mut impl Link, now: Instant) -> Option<Deadline> {
+    conn.heads(link, &mut Context::from_waker(Waker::noop()), now)
+}
+fn settle(conn: &mut Conn<'_>, link: &mut impl Link) -> Turn<Over> {
+    conn.settle(link, &mut Context::from_waker(Waker::noop()))
 }
 /// Take `input`, and answer all there is of it.
 fn answer(conn: &mut Conn<'_>, link: &mut impl Link, input: &[u8]) {

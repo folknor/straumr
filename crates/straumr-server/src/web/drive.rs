@@ -740,6 +740,9 @@ impl h2::Link for &mut Memory<'_> {
     fn poll_evicted(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
         Poll::Pending
     }
+    fn evicted(&mut self) -> bool {
+        false
+    }
     fn release(self) -> Self {
         self
     }

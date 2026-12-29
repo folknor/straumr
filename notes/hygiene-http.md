@@ -23,20 +23,6 @@ square brackets is a question of the hunt's brief.
 
 ---
 
-## HTTP-183 - An HTTP/2 connection can report a head timeout although the server has stopped
-
-*Paths relative to `crates/straumr-server/src/web/`. From reading, not reproduced.*
-
-A connection looks for the stop (`hear_stop` in `h2.rs`) when a turn begins and for each request that it admits. If the
-stop comes after the last of these looks, and the deadline for a head passes later in the same turn, `head_timeout`
-runs first, from `turn` or from `heads`. It reports a timeout in the head phase, and an idle connection is closed at
-once, without the `PING` that `docs/timeouts-and-errors.md` says a stop sends. It takes a stop and a deadline within one
-turn, so it is rare and costs one event too many and a shorter goodbye.
-
-Move: let `head_timeout` look for the stop once it has the time.
-
-Bench: N/A
-
 ## HTTP-194 - A digest in the trailers of a compressed reply is that of the uncompressed bytes
 
 *Paths relative to `crates/straumr-server/src/web/`. From reading, by two readers, not reproduced.*

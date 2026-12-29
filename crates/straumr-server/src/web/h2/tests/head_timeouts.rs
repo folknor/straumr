@@ -37,7 +37,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     begin_next(&mut conn);
     digest(&mut conn, &mut link);
     let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
-    assert_eq!(conn.heads(&mut link, since), deadline(since));
+    assert_eq!(heads(&mut conn, &mut link, since), deadline(since));
 
     // Finish the first reply while the second head is still incomplete.
     assert!(conn.hear(&Context::from_waker(Waker::noop())));
@@ -45,12 +45,12 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     conn.written = conn.engine.output_end();
     conn.engine.consume_output(conn.engine.output().len());
     let later = since + Duration::from_secs(1);
-    assert_eq!(conn.heads(&mut link, later), deadline(since));
+    assert_eq!(heads(&mut conn, &mut link, later), deadline(since));
 
     // In one read finish the second head and begin the third.
     begin_next(&mut conn);
     digest(&mut conn, &mut link);
-    assert_eq!(conn.heads(&mut link, later), deadline(later));
+    assert_eq!(heads(&mut conn, &mut link, later), deadline(later));
 }
 
 /// Somebody else could have the place of a connection that is idle, if only for a moment. The
@@ -194,7 +194,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
     conn.input = wire.into();
     digest(&mut conn, &mut link);
     let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
-    assert_eq!(conn.heads(&mut link, since), deadline(since));
+    assert_eq!(heads(&mut conn, &mut link, since), deadline(since));
 
     client.send_request(&parts(Method::GET), true).unwrap();
     let next = client.output();
@@ -203,7 +203,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
     digest(&mut conn, &mut link);
     assert!(conn.streams.values().all(|stream| !stream.open));
     let later = since + Duration::from_secs(1);
-    assert_eq!(conn.heads(&mut link, later), deadline(later));
+    assert_eq!(heads(&mut conn, &mut link, later), deadline(later));
 }
 
 /// Trailers for a request that was given up are received without any event.
@@ -230,15 +230,15 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     conn.input = begun.to_vec().into();
     digest(&mut conn, &mut link);
     let deadline = |start| Some(Deadline::after(start, cfg.exchange.head_timeouts.head));
-    assert_eq!(conn.heads(&mut link, since), deadline(since));
+    assert_eq!(heads(&mut conn, &mut link, since), deadline(since));
 
     let later = since + Duration::from_secs(1);
     // Still the same block.
-    assert_eq!(conn.heads(&mut link, later), deadline(since));
+    assert_eq!(heads(&mut conn, &mut link, later), deadline(since));
     conn.input = rest[..rest.len() - 1].to_vec().into();
     digest(&mut conn, &mut link);
     assert!(conn.block().is_some());
-    assert_eq!(conn.heads(&mut link, later), deadline(later));
+    assert_eq!(heads(&mut conn, &mut link, later), deadline(later));
 }
 
 #[test]
@@ -261,12 +261,12 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
     }
     conn.write(&mut link, &mut cx).unwrap();
     let deadline = Some(Deadline::after(since, cfg.exchange.head_timeouts.head));
-    assert_eq!(conn.heads(&mut link, since), deadline);
+    assert_eq!(heads(&mut conn, &mut link, since), deadline);
     client.send_request(&parts(Method::GET), true).unwrap();
     conn.input = client.output()[..client.output().len() - 1].to_vec().into();
     digest(&mut conn, &mut link);
     assert_eq!(
-        conn.heads(&mut link, since + Duration::from_secs(1)),
+        heads(&mut conn, &mut link, since + Duration::from_secs(1)),
         deadline
     );
 }
@@ -319,7 +319,7 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
             assert!(conn.block().is_some());
             conn.end_of_input();
         }
-        assert_eq!(conn.heads(&mut link, since), Some(Deadline::NEVER));
+        assert_eq!(heads(&mut conn, &mut link, since), Some(Deadline::NEVER));
     }
 }
 
@@ -344,9 +344,9 @@ fn h2_a_late_head_leaves_the_last_reply_its_time() {
     assert!(conn.owed > 0 && conn.idle.is_none());
 
     let now = later(cfg.exchange.head_timeouts.head);
-    conn.head_timeout(now);
+    conn.head_timeout(&mut link, &mut Context::from_waker(Waker::noop()), now);
     assert!(conn.last.is_none());
-    assert!(matches!(conn.settle(&mut link), Turn::Wait(_)));
+    assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
     let end = Deadline::after(now, cfg.transport.linger_timeout);
     assert_eq!(conn.farewell, Some(end));
     // It leaves with that head unfinished, of which all has been said.
@@ -436,6 +436,93 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         }
         assert!(replied);
         assert!(refused || stays);
+    }
+}
+
+/// The stop or the eviction comes after the turn has asked for them, and the time is up as the
+/// clock is asked next: behind a read that brings the rest of the head, or at the end of the turn.
+#[test]
+fn h2_a_head_is_not_late_once_the_server_does_not_wait_for_it() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Stopped,
+        Evicted,
+    }
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::Stopped, Meanwhile::Evicted] {
+        for completed in [false, true] {
+            let mut link = Script::open();
+            let mut cfg = Config::default();
+            let head = cfg.exchange.head_timeouts.head;
+            let armed = Arc::new(AtomicBool::new(false));
+            let clock = straumr_test_support::HandClock::asked({
+                let armed = Arc::clone(&armed);
+                let (stopped, evicted) = (Arc::clone(&link.stopped), Arc::clone(&link.evicted));
+                move |clock| {
+                    if armed.swap(false, Ordering::SeqCst) {
+                        clock.advance(head);
+                        stopped.store(meanwhile == Meanwhile::Stopped, Ordering::SeqCst);
+                        evicted.store(meanwhile == Meanwhile::Evicted, Ordering::SeqCst);
+                    }
+                }
+            });
+            cfg.transport.clocks.monotonic = Some(clock.handle());
+            let mut conn = conn(&app, cfg.clone(), &info, &threads, clock.time());
+            let (tx, events) = std::sync::mpsc::sync_channel(4);
+            let sink = crate::EventSink::new(tx);
+            conn.whose.events = sink.weak();
+            let mut client = ClientConn::new(crate::h2::conn::Config::default());
+            let stream = client.send_request(&parts(Method::GET), true).unwrap();
+            let mut begun = said(&mut client);
+            let mut rest = begun.split_off(begun.len() - 1);
+            link.give(begun);
+            assert!(run(&mut conn, &mut link).is_pending());
+            assert!(conn.block().is_some());
+
+            armed.store(true, Ordering::SeqCst);
+            if completed {
+                link.give(std::mem::take(&mut rest));
+            }
+            let over = run(&mut conn, &mut link);
+            assert!(!armed.load(Ordering::SeqCst) && !conn.served);
+            let told: Vec<_> = events.try_iter().collect();
+            if meanwhile == Meanwhile::Nothing {
+                assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
+                let [
+                    crate::ListenerEvent::Failure {
+                        cause: crate::FailureCause::Timeout,
+                        ..
+                    },
+                ] = told[..]
+                else {
+                    panic!("{told:?}");
+                };
+                continue;
+            }
+            assert!(told.is_empty(), "{told:?}");
+            if meanwhile == Meanwhile::Evicted {
+                // It has no reply to confirm.
+                assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
+                continue;
+            }
+
+            // The goodbye of a stop, with all of its time and the PING.
+            assert!(over.is_pending());
+            let end = Deadline::after(clock.time(), cfg.transport.linger_timeout);
+            assert_eq!(conn.farewell, Some(end));
+            let refused = (stream.value(), Err(ErrorCode::REFUSED_STREAM));
+            let mut seen = read(&mut client, &std::mem::take(&mut link.wrote));
+            assert_eq!(client.peer_goaway().unwrap().last_stream, StreamId::MAX);
+            rest.extend(said(&mut client));
+            link.give(rest);
+            let over = run(&mut conn, &mut link);
+            assert!(matches!(over, Poll::Ready(Over { result: Ok(()), .. })));
+            seen.extend(read(&mut client, &link.wrote));
+            assert_eq!(seen, [refused]);
+            assert!(!conn.served && events.try_iter().next().is_none());
+        }
     }
 }
 

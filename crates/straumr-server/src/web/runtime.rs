@@ -833,6 +833,10 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.evicted.as_mut().poll(cx)
     }
+    fn evicted(&mut self) -> bool {
+        // The notification comes after this is set, and from another thread.
+        self.socket.place.evicted()
+    }
     fn shared(&self) -> Option<h2::Shared> {
         self.socket.owner.shared()
     }

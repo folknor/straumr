@@ -727,7 +727,8 @@ client has not read by then can be lost:
 - if another peer needs the place, or no request came in time: `linger_timeout` from
   when the connection became idle. One that has been idle for longer, or has
   confirmed its last reply, is closed at once. That no request came in time is
-  reported as a timeout all the same.
+  reported as a timeout all the same, unless the server has stopped or the place is
+  wanted by the time that it is noticed. Then the connection ends for that reason.
 
 If a field block is late (`HeadTimeouts::head`) while requests are open, the server reports
 the timeout and takes no more requests, as at a stop. The client can send nothing else before it

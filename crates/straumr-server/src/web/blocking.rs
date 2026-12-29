@@ -1232,11 +1232,15 @@ impl<'d> h2::Link for Line<'d> {
         done.map_or(Poll::Pending, |()| Poll::Ready(Ok(())))
     }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.wire.slot().evicted() {
-            self.told = true;
+        if h2::Link::evicted(self) {
             return Poll::Ready(());
         }
         Poll::Pending
+    }
+    fn evicted(&mut self) -> bool {
+        let evicted = self.wire.slot().evicted();
+        self.told |= evicted;
+        evicted
     }
     fn report(&mut self, failed: Failed) -> Result<(), Failed> {
         self.wire.slot().failure(failed);

@@ -284,8 +284,11 @@ pub(super) trait Link: Stay {
     /// Called again with the same bytes, and maybe more behind them.
     fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>>;
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    /// The connection has to make room. Not asked again after that.
+    /// The connection has to make room. Neither this nor [`evicted`](Self::evicted) is asked
+    /// again after either has said so.
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// Whether that has been decided, also if the word of it is still on its way.
+    fn evicted(&mut self) -> bool;
     /// Tell why the connection has ended, now that it has: work on its requests
     /// may go on for longer than anybody waits. Given back if that is for the
     /// caller of the driver to tell.
@@ -767,8 +770,7 @@ impl<'a> Conn<'a> {
             return Turn::Over(failed);
         }
         if !self.evicted && link.poll_evicted(cx).is_ready() {
-            self.evicted = true;
-            self.dismiss(self.now());
+            self.make_room();
         }
         self.hear_stop(link, cx);
         let found = self.read(link, cx);
@@ -777,7 +779,7 @@ impl<'a> Conn<'a> {
         if self.last.is_none() && !self.input.is_empty() {
             let now = self.now();
             if self.head_deadline().passed(now) {
-                self.head_timeout(now);
+                self.head_timeout(link, cx, now);
                 return Turn::Again;
             }
         }
@@ -838,7 +840,7 @@ impl<'a> Conn<'a> {
         if moved && self.round != 0 {
             return Turn::Again;
         }
-        match self.settle(link) {
+        match self.settle(link, cx) {
             Turn::Wait(_) if moved => Turn::Again,
             Turn::Wait(end) => {
                 // The next request may be a long time away, and a client that asks for nothing
@@ -1041,9 +1043,9 @@ impl<'a> Conn<'a> {
             self.served = true;
             return Room::Yes;
         } else {
-            // The stop may have come since. It has to be known before the rest of this turn
-            // finds that the time for a head is up. The next one hears if somebody else has
-            // the place.
+            // The stop may have come since. The goodbye begins with this refusal then: its time
+            // runs from this turn, and what is still to be read cannot end the connection
+            // without it. The next turn hears if somebody else has the place.
             self.hear_stop(link, cx);
             Room::Gone
         };
@@ -1447,7 +1449,7 @@ impl<'a> Conn<'a> {
     /// Nothing moves, or much has. See whether that is all, and how long it may last. Output has been tried
     /// before this: a wait whose time is up, but which is over by now, is not held against the
     /// client. The connection may have been busy with the work of another request all along.
-    fn settle<L: Link>(&mut self, link: &mut L) -> Turn<Over> {
+    fn settle<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
         let now = self.now();
         let silent = self.engine.output().is_empty() && self.flushed;
         let room = self.engine.connection_send_window() > 0;
@@ -1513,7 +1515,7 @@ impl<'a> Conn<'a> {
             self.finish(Ok(()));
             return Turn::Again;
         }
-        let Some(until) = self.heads(link, now) else {
+        let Some(until) = self.heads(link, cx, now) else {
             return Turn::Again;
         };
         end = end.min(until);
@@ -1579,7 +1581,12 @@ impl<'a> Conn<'a> {
     }
     /// How long the client may take for its next request. None if it has had
     /// that time.
-    fn heads<L: Link>(&mut self, link: &mut L, now: Instant) -> Option<Deadline> {
+    fn heads<L: Link>(
+        &mut self,
+        link: &mut L,
+        cx: &mut Context<'_>,
+        now: Instant,
+    ) -> Option<Deadline> {
         let mut kept = true;
         let ended = self.idle.is_none() && !self.busy_now();
         if ended {
@@ -1605,7 +1612,7 @@ impl<'a> Conn<'a> {
         if !end.passed(now) {
             return Some(end);
         }
-        self.head_timeout(now);
+        self.head_timeout(link, cx, now);
         None
     }
     /// The number of the field block that has begun and is not whole yet.
@@ -1653,7 +1660,20 @@ impl<'a> Conn<'a> {
             (None, _) => block,
         }
     }
-    fn head_timeout(&mut self, now: Instant) {
+    /// The time for a head was up at `now`. As over HTTP/1.1, that counts only if the server still
+    /// waited: a stop or an eviction can have come since this turn asked for them, and has a
+    /// goodbye of its own. Both are asked for behind the clock, so none that was there as it was
+    /// read is missed.
+    fn head_timeout<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>, now: Instant) {
+        // Once either is known there is no time for a head.
+        debug_assert!(!self.evicted && !self.stopped);
+        if link.evicted() {
+            return self.make_room();
+        }
+        self.hear_stop(link, cx);
+        if self.stopped {
+            return;
+        }
         self.dismiss(now);
         self.whose
             .failure(Phase::Head, HeadFailure::Timeout.failed());
@@ -1685,6 +1705,12 @@ impl<'a> Conn<'a> {
             self.draining = true;
             self.engine.shutdown();
         }
+    }
+    /// Another peer is to have the place. How much time is left for the goodbye is judged after
+    /// that is known.
+    fn make_room(&mut self) {
+        self.evicted = true;
+        self.dismiss(self.now());
     }
     /// End a connection that asks for nothing. If its last reply is a moment old,
     /// the client gets `linger_timeout` to say that it has read it, counted from when

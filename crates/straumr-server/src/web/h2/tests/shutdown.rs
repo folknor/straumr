@@ -37,7 +37,7 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
     digest(&mut conn, &mut link);
     conn.drain();
     conn.write(&mut link, &mut cx).unwrap();
-    assert!(matches!(conn.settle(&mut link), Turn::Wait(_)));
+    assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
     assert!(conn.farewell.is_some());
 
     // The client sends a PING of its own. Its ACK cannot be written.
