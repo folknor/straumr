@@ -147,7 +147,7 @@ impl Decoder {
         self.decode_collect(block, list, Summary::empty())
     }
 
-    pub(crate) fn decode_collect(
+    pub(in crate::h2) fn decode_collect(
         &mut self,
         block: &[u8],
         list: &mut HeaderList,
