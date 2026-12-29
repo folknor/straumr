@@ -41,10 +41,6 @@ ClientSetting now identifies refused limits and InvalidSetting retains the proto
 
 # Offloaded work
 
-## CLI-059 - TLS source selection and reference names
-
-A factory can still carry a second client policy, rejected by check_factory, and a disabled policy can hold unused settings. Restrict policy selection to built-in sources and carry a parsed ReferenceName through the TLS boundary. Preserve rooted lookup names, bracketed authorities, the factory name comparison and ALPN subset check.
-
 # Addresses and transports
 
 ## CLI-071 - The connector layer needs the whole client

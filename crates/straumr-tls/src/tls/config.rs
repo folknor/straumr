@@ -689,6 +689,12 @@ impl<T> ClientConfigBuilder<T> {
         self.pending_name = Some(name.into());
         self
     }
+    /// Use an already validated peer name, replacing any pending textual name.
+    pub fn reference_name(mut self, name: super::ReferenceName) -> Self {
+        self.pending_name = None;
+        self.server_name = Some(name);
+        self
+    }
     /// The ALPN protocols to offer, best first. With `h2` see
     /// [`ConfigError::Http2Baseline`].
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {

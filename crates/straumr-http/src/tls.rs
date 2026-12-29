@@ -13,9 +13,7 @@ use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
 #[cfg(test)]
 use straumr_tls::tls::RootCertStore;
-use straumr_tls::tls::{
-    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, NoTrustYet, Trust,
-};
+use straumr_tls::tls::{ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Trust};
 
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
 /// proxy, and inside of it that with the origin.
@@ -35,8 +33,10 @@ type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync;
 #[derive(Clone)]
 enum Source {
     /// [`straumr_tls::tls::RootCertStore::configured`], once it is needed.
-    Configured(Arc<roots::Configured>),
-    Trust(Trust),
+    Configured(Arc<roots::Configured>, ClientPolicy),
+    Trust(Trust, ClientPolicy),
+    /// A policy beside a factory is rejected without retaining either.
+    Conflict,
     /// All of it is the caller's.
     Factory(Arc<Make>),
     /// There is to be no TLS.
@@ -50,13 +50,11 @@ enum Source {
 #[derive(Clone)]
 pub struct TlsPolicy {
     source: Source,
-    /// Not set is the public profile, and a factory's own policy.
-    client: Option<ClientPolicy>,
     overrides: Option<Overrides>,
 }
 impl Default for TlsPolicy {
     fn default() -> Self {
-        Self::of(Source::Configured(Arc::default()))
+        Self::of(Source::Configured(Arc::default(), ClientPolicy::default()))
     }
 }
 #[derive(Clone, Default)]
@@ -77,9 +75,10 @@ fn alpn(offer: &[&[u8]]) -> Vec<Vec<u8>> {
 impl TlsPolicy {
     /// Select lazy configured roots with a shared group limit.
     pub fn lazy(pool: RootPool) -> Self {
-        Self::of(Source::Configured(Arc::new(roots::Configured::limited(
-            pool,
-        ))))
+        Self::of(Source::Configured(
+            Arc::new(roots::Configured::limited(pool)),
+            ClientPolicy::default(),
+        ))
     }
 
     /// Load configured roots at startup under both the policy and process limits.
@@ -99,7 +98,7 @@ impl TlsPolicy {
     /// A custom factory still runs only for an actual server name and offer.
     pub async fn preload(&self) -> io::Result<()> {
         self.check()?;
-        if let Source::Configured(cache) = &self.source {
+        if let Source::Configured(cache, _) = &self.source {
             cache.load().await?;
         }
         Ok(())
@@ -107,13 +106,16 @@ impl TlsPolicy {
 
     /// Check static settings without reading files or invoking a factory.
     pub fn check(&self) -> io::Result<()> {
-        let settings = self.overridden(self.settings());
+        let settings = |policy: &ClientPolicy| {
+            self.overridden(ClientConfig::builder_without_trust(policy.clone()))
+        };
         let checked = match &self.source {
             Source::Disabled => return Ok(()),
-            Source::Factory(_) => return self.check_factory(),
+            Source::Factory(_) => return Ok(()),
+            Source::Conflict => return Err(conflict()),
             // Root loading is deferred until preload or the first TLS request.
-            Source::Configured(_) => settings.check(),
-            Source::Trust(trust) => settings.trust(trust.clone()).check(),
+            Source::Configured(_, policy) => settings(policy).check(),
+            Source::Trust(trust, policy) => settings(policy).trust(trust.clone()).check(),
         };
         checked.map_err(unusable)
     }
@@ -130,20 +132,6 @@ impl TlsPolicy {
     /// Whether final configuration is built only when a host is known.
     pub fn uses_factory(&self) -> bool {
         matches!(self.source, Source::Factory(_))
-    }
-
-    fn settings(&self) -> ClientConfigBuilder<NoTrustYet> {
-        ClientConfig::builder_without_trust(self.client.clone().unwrap_or_default())
-    }
-
-    fn check_factory(&self) -> io::Result<()> {
-        if self.client.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PolicyBesideFactory,
-            ));
-        }
-        Ok(())
     }
 
     /// Decide about peers as `trust` says: by roots of the caller's, by what this machine
@@ -164,7 +152,7 @@ impl TlsPolicy {
     ///
     /// [blocks]: straumr_tls::tls::CertificateVerifier::blocks
     pub fn with_trust(trust: Trust) -> Self {
-        Self::of(Source::Trust(trust))
+        Self::of(Source::Trust(trust, ClientPolicy::default()))
     }
     /// Make no TLS connection, for a program that goes on without certificates. It fails
     /// with [`TlsDisabled`] before anything is dialled, whatever else is set here, and
@@ -175,7 +163,6 @@ impl TlsPolicy {
     fn of(source: Source) -> Self {
         Self {
             source,
-            client: None,
             overrides: None,
         }
     }
@@ -202,7 +189,11 @@ impl TlsPolicy {
     /// Beside [`custom`](Self::custom) this is refused before a dial with
     /// [`PolicyBesideFactory`], whatever the policy says.
     pub fn with_client_policy(mut self, policy: ClientPolicy) -> Self {
-        self.client = Some(policy);
+        match &mut self.source {
+            Source::Configured(_, client) | Source::Trust(_, client) => *client = policy,
+            Source::Factory(_) => return Self::of(Source::Conflict),
+            Source::Disabled | Source::Conflict => {}
+        }
         self
     }
     /// Set to false only to reach TLS 1.2 servers that predate RFC 7627.
@@ -210,17 +201,26 @@ impl TlsPolicy {
     /// whatever the configuration says, for every constructor. The private profile does not
     /// permit it.
     pub fn require_extended_master_secret(mut self, required: bool) -> Self {
+        if matches!(self.source, Source::Disabled | Source::Conflict) {
+            return self;
+        }
         self.overrides.get_or_insert_default().ems = Some(required);
         self
     }
     /// Overrides the TLS entropy source for any trust policy.
     pub fn with_entropy(mut self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
+        if matches!(self.source, Source::Disabled | Source::Conflict) {
+            return self;
+        }
         self.overrides.get_or_insert_default().entropy = Some(entropy);
         self
     }
 
     /// The time by the calendar that certificates are judged by, for any trust policy.
     pub fn with_clock(mut self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
+        if matches!(self.source, Source::Disabled | Source::Conflict) {
+            return self;
+        }
         self.overrides.get_or_insert_default().clock = Some(clock);
         self
     }
@@ -239,14 +239,6 @@ impl TlsPolicy {
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<TlsSession> {
         // A factory can fail with an error about the certificate of somebody else.
         let config = self.config(name, offer).await?;
-        if matches!(self.source, Source::Factory(_)) {
-            let expected = straumr_tls::tls::ReferenceName::parse(name).map_err(|reason| {
-                unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason))
-            })?;
-            if config.server_name() != Some(&expected) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
-            }
-        }
         config.check_automatic_signing().map_err(unusable)?;
         let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
         if !config.alpn_protocols().iter().all(asked) {
@@ -271,24 +263,38 @@ impl TlsPolicy {
         self.client(name, offer).await?.open(io).await
     }
     async fn config(&self, name: &str, offer: &[&[u8]]) -> io::Result<ClientConfig> {
-        let ours = |trust| {
-            let settings = self.settings().server_name(name).alpn(alpn(offer));
+        match self.source {
+            Source::Disabled => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
+            }
+            Source::Conflict => return Err(conflict()),
+            _ => {}
+        }
+        let expected = straumr_tls::tls::ReferenceName::parse(name)
+            .map_err(|reason| unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason)))?;
+        let ours = |trust, policy: &ClientPolicy| {
+            let settings = ClientConfig::builder_without_trust(policy.clone())
+                .reference_name(expected.clone())
+                .alpn(alpn(offer));
             settings.trust(trust)
         };
         let builder = match &self.source {
             Source::Factory(make) => {
-                self.check_factory()?;
                 let config = make(name, offer)?;
+                if config.server_name() != Some(&expected) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
+                }
                 if self.overrides.is_none() {
                     return Ok(config);
                 }
                 config.to_builder()
             }
-            Source::Configured(cache) => {
+            Source::Configured(cache, policy) => {
                 let roots = cache.load().await?;
-                ours(Trust::roots(roots).map_err(unusable)?)
+                ours(Trust::roots(roots).map_err(unusable)?, policy)
             }
-            Source::Trust(trust) => ours(trust.clone()),
+            Source::Trust(trust, policy) => ours(trust.clone(), policy),
+            Source::Conflict => return Err(conflict()),
             Source::Disabled => {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, TlsDisabled));
             }
@@ -317,7 +323,11 @@ impl TlsPolicy {
         builder
     }
 }
-/// A [`TlsPolicy`] has both a factory, from [`TlsPolicy::custom`], and a
+fn conflict() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, PolicyBesideFactory)
+}
+
+/// A caller tried to combine a factory from [`TlsPolicy::custom`] and a
 /// [`ClientPolicy`]. The configurations of the factory have one of their own, which nothing can
 /// replace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,10 +438,10 @@ mod tests {
         let clone = policy.clone().require_extended_master_secret(true);
         futures_lite::future::block_on(async {
             let load = || Ok(RootCertStore::new());
-            let Source::Configured(first) = &policy.source else {
+            let Source::Configured(first, _) = &policy.source else {
                 panic!()
             };
-            let Source::Configured(second) = &clone.source else {
+            let Source::Configured(second, _) = &clone.source else {
                 panic!()
             };
             assert!(Arc::ptr_eq(first, second));
@@ -439,7 +449,7 @@ mod tests {
             let again = || panic!("already loaded");
             second.get(again).await.unwrap();
             let failed = || Err(straumr_tls::RootsError::NoSource);
-            let Source::Configured(cache) = TlsPolicy::default().source else {
+            let Source::Configured(cache, _) = TlsPolicy::default().source else {
                 panic!()
             };
             let other = cache.get(failed).await;
@@ -456,6 +466,7 @@ mod tests {
         let off = TlsPolicy::disabled();
         assert!(off.check_required().is_err());
         for policy in [off.clone(), off.require_extended_master_secret(false)] {
+            assert!(policy.overrides.is_none());
             policy.check().unwrap();
             futures_lite::future::block_on(policy.preload()).unwrap();
             let session = futures_lite::future::block_on(policy.client("a.test", &[]));
@@ -891,6 +902,7 @@ mod tests {
         // Not even the policy that the factory uses, and it is not asked.
         let custom = TlsPolicy::custom(|_, _| panic!("the factory was asked"));
         let both = custom.with_client_policy(ClientPolicy::public());
+        assert!(matches!(both.source, Source::Conflict));
         let error = futures_lite::future::block_on(both.client("a.test", &[])).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.get_ref().unwrap().is::<PolicyBesideFactory>());
