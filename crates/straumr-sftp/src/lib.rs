@@ -46,6 +46,6 @@ pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
     ChunkSize, DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    Publication, RemoteFile, SessionOptions, SessionTimeout, TransferLimits, TransferWindow,
-    UploadCheckpoint, UploadMode, UploadOptions,
+    LimitNegotiation, Publication, RemoteFile, SessionOptions, SessionTimeout, TransferLimits,
+    TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
 };

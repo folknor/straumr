@@ -250,6 +250,56 @@ fn both_sides_writing_at_once_do_not_deadlock() {
 }
 
 #[test]
+fn limits_preserve_the_reason_for_fallback() {
+    use straumr_sftp::LimitNegotiation as Outcome;
+    const V1: &[(&str, &str)] = &[(Extension::LIMITS.name, "1")];
+    for (extensions, expected) in [
+        (&[][..], Outcome::Absent),
+        (&[(Extension::LIMITS.name, "2")][..], Outcome::OtherVersion),
+    ] {
+        let sftp = answering(quick(), extensions, |_| panic!("unexpected query"));
+        assert_eq!(sftp.limit_negotiation(), &expected);
+    }
+    for code in [
+        StatusCode::Failure,
+        StatusCode::OpUnsupported,
+        StatusCode::PermissionDenied,
+    ] {
+        let sftp = answering(quick(), V1, move |r| Some(status(r.id, code.as_raw())));
+        assert!(matches!(sftp.limit_negotiation(), Outcome::Declined(s) if s.code == code));
+        assert_eq!(sftp.limits(), Default::default());
+    }
+    let sftp = answering(quick(), V1, |r| {
+        Some(
+            fields()
+                .u32(r.id)
+                .u64(0)
+                .u64(0)
+                .u64(0)
+                .u64(0)
+                .message(kind::EXTENDED_REPLY),
+        )
+    });
+    assert_eq!(
+        sftp.limit_negotiation(),
+        &Outcome::Reported(Default::default())
+    );
+    let broken = scripted(quick(), |read, write| {
+        send(write, &version(V1))?;
+        let request = read_request(read)?.unwrap();
+        send(
+            write,
+            &fields()
+                .u32(request.id)
+                .u64(1)
+                .message(kind::EXTENDED_REPLY),
+        )?;
+        Ok(())
+    });
+    assert!(matches!(broken, Err(Error::Protocol { .. })));
+}
+
+#[test]
 fn transfer_limits_without_an_extension() {
     let options = SessionOptions {
         chunk_size: straumr_sftp::ChunkSize::new(128 * 1024).unwrap(),

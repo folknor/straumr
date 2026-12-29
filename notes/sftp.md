@@ -67,12 +67,6 @@ I found no swapped request pair. There is a real representational discrepancy. `
 
 Use a prepared mutation that borrows the actual operands and yields both the typed call and an owned receipt on admission. Retain only the evidence needed after cancellation. A write receipt needs its range and progress, never the file contents. Derive the operation from the same row, and give handle operations a subject from the owning file. Keep separate reporting policies for ordinary calls, checkpointed writes, dropped files and atomic steps. Neither a generic Call nor a free-standing Mutation should suffice to submit a tracked change.
 
-## SFT-005 - Refused and absent server limits look the same
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The extension result loses its provenance.** `Client::handshake` treats any error of `require_extension` as absence and every STATUS refusal of an advertised LIMITS request as success with all fields unknown. No advertisement, a different version, explicit refusal, generic failure and four stated zeroes have the same effective limits. The advertisement remains inspectable but the refusal disappears. Use a negotiation result distinguishing absent, declined with status, and reported. Decide explicitly which refusals permit fallback. Keep a typed reason available to callers and report fallback without peer text. Script each outcome, including a malformed extended reply, which currently does fail.
-
 ## SFT-007 - Ids of sessions, requests, changes and positions are plain numbers
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*

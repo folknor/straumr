@@ -19,6 +19,12 @@ macro_rules! shared_methods {
             self.client.extensions()
         }
 
+        /// The advertisement and query outcome behind the effective limits.
+        /// Every valid refusal permits fallback to the unstated limits.
+        pub fn limit_negotiation(&self) -> &$crate::LimitNegotiation {
+            self.client.limit_negotiation()
+        }
+
         /// The server's limits, if it states any.
         pub fn limits(&self) -> $crate::Limits {
             self.client.limits()

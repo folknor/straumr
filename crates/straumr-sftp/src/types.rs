@@ -540,6 +540,28 @@ impl DirEntry {
     }
 }
 
+/// How the server answered the optional limits query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LimitNegotiation {
+    /// No advertisement for this extension.
+    Absent,
+    /// The server listed only other versions. See the advertised extensions.
+    OtherVersion,
+    /// The supported query was refused. Transfers use the unstated defaults.
+    Declined(crate::proto::Status),
+    /// A valid reply, possibly with every limit unstated.
+    Reported(crate::Limits),
+}
+
+impl LimitNegotiation {
+    pub(crate) fn effective(&self) -> crate::Limits {
+        match self {
+            Self::Reported(limits) => *limits,
+            Self::Absent | Self::OtherVersion | Self::Declined(_) => crate::Limits::default(),
+        }
+    }
+}
+
 /// An open remote file. It belongs to the session that opened it.
 ///
 /// Use `close_file` to receive the server's close status. A file that is dropped

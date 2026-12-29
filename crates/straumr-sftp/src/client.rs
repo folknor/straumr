@@ -79,7 +79,7 @@ pub(crate) struct Client<T: Transport> {
     session: Session,
     pub(crate) transport: T,
     options: SessionOptions,
-    limits: Limits,
+    limits: crate::LimitNegotiation,
     dropped_files: Arc<DroppedFiles>,
     /// Handles opened by an operation for its own use.
     transient: Vec<Handle>,
@@ -147,7 +147,7 @@ impl<T: Transport> Client<T> {
         let mut client = Self {
             session: Session::numbered(transport.session()),
             transport,
-            limits: Limits::default(),
+            limits: crate::LimitNegotiation::Absent,
             dropped_files: Arc::default(),
             transient: Vec::new(),
             changes: Changes::default(),
@@ -224,12 +224,20 @@ impl<T: Transport> Client<T> {
         while !self.session.is_ready() {
             self.step().await?;
         }
-        if self.session.require_extension(Extension::LIMITS).is_ok() {
-            // A server may list the extension and still refuse the request.
-            if let (_, Ok(limits)) = self.call(calls::limits()).await? {
-                self.limits = limits;
+        use crate::LimitNegotiation;
+        let extension = Extension::LIMITS;
+        self.limits = if self.extensions().supports(extension) {
+            // LIMITS is advisory. Any valid refusal permits fallback. Malformed
+            // replies and transport failures still end the opening.
+            match self.call(calls::limits()).await?.1 {
+                Ok(limits) => LimitNegotiation::Reported(limits),
+                Err(status) => LimitNegotiation::Declined(status),
             }
-        }
+        } else if self.extensions().get(extension.name.as_bytes()).is_some() {
+            LimitNegotiation::OtherVersion
+        } else {
+            LimitNegotiation::Absent
+        };
         Ok(())
     }
 
@@ -242,7 +250,11 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn limits(&self) -> Limits {
-        self.limits
+        self.limits.effective()
+    }
+
+    pub(crate) fn limit_negotiation(&self) -> &crate::LimitNegotiation {
+        &self.limits
     }
 
     pub(crate) fn set_deadline(&mut self, timeout: Duration) {
@@ -1092,7 +1104,7 @@ impl<T: Transport> Client<T> {
     pub(crate) fn read_chunk(&self) -> u32 {
         let most = MAX_PACKET as u64 - OVERHEAD;
         let limit = self
-            .limits
+            .limits()
             .read
             .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(most);
@@ -1101,10 +1113,10 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn write_chunk(&self) -> usize {
-        let packet = self.limits.packet.unwrap_or(MAX_PACKET as u64);
+        let packet = self.limits().packet.unwrap_or(MAX_PACKET as u64);
         let packet = packet.min(MAX_PACKET as u64).saturating_sub(OVERHEAD);
         let limit = self
-            .limits
+            .limits()
             .write
             .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(packet);
