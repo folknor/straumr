@@ -387,7 +387,7 @@ fn element_end(s: &[u8]) -> usize {
 }
 
 /// Walks a `Transfer-Encoding` value, handing `each` every coding's name and
-/// whether it has parameters. `false` when the value is off the grammar
+/// whether it has parameters. Rejects values outside the grammar below.
 ///
 /// ```text
 /// coding *( OWS "," OWS coding )
@@ -397,23 +397,28 @@ fn element_end(s: &[u8]) -> usize {
 /// The caller supplies the remaining allowance for empty elements.
 pub(crate) fn transfer_codings<'a>(
     value: &'a [u8],
-    empty: &mut usize,
+    empty: &mut Option<usize>,
     mut each: impl FnMut(&'a [u8], bool),
-) -> bool {
+) -> Result<(), crate::PeerError> {
     let mut rest = value;
     loop {
         let Some((name, after)) = split_token(rest) else {
-            if *empty == 0 {
-                return false;
+            if !matches!(rest, [] | [b',', ..]) {
+                return Err(crate::PeerError::InvalidTransferEncoding);
             }
-            *empty -= 1;
+            let left = empty
+                .as_mut()
+                .ok_or(crate::PeerError::InvalidTransferEncoding)?;
+            *left = left
+                .checked_sub(1)
+                .ok_or(crate::PeerError::OverLimit(crate::OverLimit::EMPTY_CODINGS))?;
             match rest {
-                [] => return true,
+                [] => return Ok(()),
                 [b',', next @ ..] => {
                     rest = skip_ows(next);
                     continue;
                 }
-                _ => return false,
+                _ => return Err(crate::PeerError::InvalidTransferEncoding),
             }
         };
         rest = skip_ows(after);
@@ -423,16 +428,16 @@ pub(crate) fn transfer_codings<'a>(
                 .and_then(|(_, after)| skip_ows(after).strip_prefix(b"="))
                 .and_then(|value| skip_value(skip_ows(value)));
             let Some(after) = after else {
-                return false;
+                return Err(crate::PeerError::InvalidTransferEncoding);
             };
             rest = skip_ows(after);
             params = true;
         }
         each(name, params);
         match rest {
-            [] => return true,
+            [] => return Ok(()),
             [b',', next @ ..] => rest = skip_ows(next),
-            _ => return false,
+            _ => return Err(crate::PeerError::InvalidTransferEncoding),
         }
     }
 }
@@ -728,10 +733,11 @@ mod tests {
     fn test_transfer_codings_grammar() {
         fn walk(value: &str) -> Option<Vec<(&str, bool)>> {
             let mut all = Vec::new();
-            transfer_codings(value.as_bytes(), &mut 0, |name, params| {
+            transfer_codings(value.as_bytes(), &mut None, |name, params| {
                 all.push((std::str::from_utf8(name).unwrap(), params));
             })
-            .then_some(all)
+            .ok()
+            .map(|()| all)
         }
         assert_eq!(walk("chunked"), Some(vec![("chunked", false)]));
         assert_eq!(

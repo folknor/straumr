@@ -174,7 +174,7 @@ fn run_refusing(conn: &mut ServerConn, wire: &[u8]) -> Vec<Ev> {
             let Rejection::OverLimit(over) = reason else {
                 panic!("unexpected oversized reason: {reason:?}")
             };
-            refuse(conn, stream, end, over.status());
+            refuse(conn, stream, end, over.status().into());
         }
     }
     evs

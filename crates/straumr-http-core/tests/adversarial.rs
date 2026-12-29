@@ -357,7 +357,7 @@ fn test_from_error_uses_the_status_and_static_text_of_every_variant() {
     assert_eq!(ALL_ERRORS.len(), 28);
     for e in ALL_ERRORS {
         let r = Response::from_error(e);
-        assert_eq!(r.status(), e.status(), "{e:?}");
+        assert_eq!(r.status().as_status(), e.status().as_status(), "{e:?}");
         let detail = e.message();
         assert_eq!(r.body_bytes(), Some(detail.as_bytes()), "{e:?}");
         assert!(r.closes(), "{e:?}");

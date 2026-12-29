@@ -313,17 +313,19 @@ impl Decoder {
 /// leading zeros included, so the size cannot overflow. Returns it and the
 /// number of digits. This is the only code that reads a chunk size.
 #[inline(always)]
-fn chunk_size(input: &[u8]) -> Option<(u64, usize)> {
+fn chunk_size(input: &[u8]) -> Result<(u64, usize), PeerError> {
     let mut size = 0u64;
     let mut digits = 0;
     while let Some(d) = input.get(digits).and_then(|&b| hex_value(b)) {
         if digits == crate::tuning::MAX_CHUNK_DIGITS {
-            return None;
+            return Err(PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS));
         }
         size = (size << 4) | u64::from(d);
         digits += 1;
     }
-    (digits > 0).then_some((size, digits))
+    (digits > 0)
+        .then_some((size, digits))
+        .ok_or(PeerError::InvalidChunkSize)
 }
 
 /// A chunk line of a size and CR LF, nothing else: returns the size and the
@@ -331,7 +333,7 @@ fn chunk_size(input: &[u8]) -> Option<(u64, usize)> {
 /// yet complete, so [`parse_chunk_line`] decides it.
 #[inline(always)]
 fn bare_chunk_line(input: &[u8]) -> Option<(u64, usize)> {
-    let (size, digits) = chunk_size(input)?;
+    let (size, digits) = chunk_size(input).ok()?;
     input[digits..]
         .starts_with(b"\r\n")
         .then_some((size, digits + 2))
@@ -344,7 +346,7 @@ fn bare_chunk_line(input: &[u8]) -> Option<(u64, usize)> {
 /// `ext-val` is a token or a quoted string. Extensions are validated and
 /// discarded: their meaning is defined per extension and none is in use.
 pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), PeerError> {
-    let (size, digits) = chunk_size(line).ok_or(PeerError::InvalidChunkSize)?;
+    let (size, digits) = chunk_size(line)?;
     let mut rest = &line[digits..];
     if rest.first().is_some_and(|&b| b != b';' && !is_ows(b)) {
         return Err(PeerError::InvalidChunkSize);
@@ -494,7 +496,7 @@ mod tests {
             (b" 5", None),
             (b"x", None),
         ] {
-            assert_eq!(chunk_size(line), size, "{line:?}");
+            assert_eq!(chunk_size(line).ok(), size, "{line:?}");
         }
         assert_eq!(bare_chunk_line(b"5\r\nhello"), Some((5, 3)));
         for line in [&b"5;x\r\n"[..], b"5 \r\n", b"5\r", b"5\n", b"5", b"\r\n"] {
@@ -556,7 +558,7 @@ mod tests {
         assert_eq!(parse_chunk_line(b"0000000000000001"), Ok((1, 0)));
         assert_eq!(
             parse_chunk_line(b"00000000000000001"),
-            Err(PeerError::InvalidChunkSize)
+            Err(PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS))
         );
         assert_eq!(parse_chunk_line(b"ffffffffffffffff"), Ok((u64::MAX, 0)));
         assert_eq!(parse_chunk_line(b""), Err(PeerError::InvalidChunkSize));

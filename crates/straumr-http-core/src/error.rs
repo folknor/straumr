@@ -119,9 +119,8 @@ pub enum PeerError {
     /// `Transfer-Encoding` in an HTTP/1.0 message, whose framing is then
     /// faulty by RFC 9112 section 6.1.
     TransferEncodingInHttp10,
-    /// A chunk-size line is not hexadecimal, has more than 16 hex digits
-    /// (even when the value fits, as in `00000000000000001`), or overflows
-    /// 64 bits.
+    /// A chunk-size line is not hexadecimal. Too many digits instead
+    /// reports [LimitKind::ChunkDigits].
     InvalidChunkSize,
     /// A chunk extension does not follow the `;name[=value]` grammar.
     InvalidChunkExtension,
@@ -141,14 +140,38 @@ pub enum PeerError {
 impl PeerError {
     /// Status to send for this refusal.
     #[must_use]
-    pub const fn status(self) -> crate::FinalStatus {
+    pub const fn status(self) -> crate::RefusalStatus {
         match self {
             Self::OverLimit(over) => over.status(),
             Self::UnsupportedVersion | Self::Http2Preface => {
-                crate::FinalStatus::HTTP_VERSION_NOT_SUPPORTED
+                crate::RefusalStatus::HTTP_VERSION_NOT_SUPPORTED
             }
-            Self::UnsupportedTransferEncoding => crate::FinalStatus::NOT_IMPLEMENTED,
-            _ => crate::FinalStatus::BAD_REQUEST,
+            Self::UnsupportedTransferEncoding => crate::RefusalStatus::NOT_IMPLEMENTED,
+            Self::InvalidStartLine
+            | Self::InvalidMethod
+            | Self::InvalidTarget
+            | Self::InvalidVersion
+            | Self::InvalidStatus
+            | Self::BareCr
+            | Self::BareLf
+            | Self::ObsFold
+            | Self::InvalidHeaderName
+            | Self::WhitespaceBeforeColon
+            | Self::InvalidHeaderValue
+            | Self::MissingHost
+            | Self::InvalidHost
+            | Self::InvalidContentLength
+            | Self::DuplicateContentLength
+            | Self::ConflictingFraming
+            | Self::ConnectBody
+            | Self::InvalidTransferEncoding
+            | Self::TransferEncodingInHttp10
+            | Self::InvalidChunkSize
+            | Self::InvalidChunkExtension
+            | Self::InvalidChunkTerminator
+            | Self::UnexpectedEof
+            | Self::UnexpectedData
+            | Self::UnexpectedUpgrade => crate::RefusalStatus::BAD_REQUEST,
         }
     }
     /// Which limit was reached, if that is what this is.

@@ -563,7 +563,23 @@ mod tests {
         };
         assert_eq!(head.view().framing(), BodyFraming::Chunked);
         let excessive = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,,,,,,,,,,,,,,,,,chunked\r\n\r\n";
-        assert!(parse_response_head(excessive, &limits, Method::GET, &mut fields).is_err());
+        let over = Some(ParseError::Peer(PeerError::OverLimit(
+            crate::OverLimit::EMPTY_CODINGS,
+        )));
+        assert_eq!(
+            parse_response_head(excessive, &limits, Method::GET, &mut fields).err(),
+            over
+        );
+        for n in [8, 9] {
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: ,,,,,,,\r\nTransfer-Encoding: {}chunked\r\n\r\n",
+                ",".repeat(n)
+            );
+            assert_eq!(
+                parse_response_head(wire.as_bytes(), &limits, Method::GET, &mut fields).err(),
+                if n == 8 { None } else { over }
+            );
+        }
     }
 
     #[test]

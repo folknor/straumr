@@ -132,6 +132,20 @@ fn not_begun(e: h1::UsageError) -> Error {
 
 /// The limits are those that `Config::derive` gives the core. What it does not
 /// set is a default that no setting changes.
+#[test]
+fn fixed_framing_limits_retain_the_bound() {
+    for (over, kind) in [
+        (h1::OverLimit::CHUNK_DIGITS, LimitKind::ResponseLine),
+        (h1::OverLimit::EMPTY_CODINGS, LimitKind::ResponseHeadBytes),
+    ] {
+        assert_eq!(over.max(), 16);
+        assert_eq!(
+            peer_kind(h1::PeerError::OverLimit(over)),
+            ErrorKind::Limit(kind)
+        );
+    }
+}
+
 fn peer_kind(e: h1::PeerError) -> ErrorKind {
     use h1::LimitKind as Core;
     let Some(limit) = e.limit() else {
@@ -143,12 +157,15 @@ fn peer_kind(e: h1::PeerError) -> ErrorKind {
     ErrorKind::Limit(match limit {
         Core::Interim => LimitKind::InterimResponses,
         Core::HeadBytes
+        | Core::EmptyCodings
         | Core::HeaderBytes
         | Core::TrailerBytes
         | Core::ChunkExtensionBytes
         | Core::InterimBytes => LimitKind::ResponseHeadBytes,
         Core::Headers | Core::TrailerFields => LimitKind::ResponseFields,
-        Core::StartLine | Core::FieldLine | Core::ChunkLine => LimitKind::ResponseLine,
+        Core::StartLine | Core::FieldLine | Core::ChunkLine | Core::ChunkDigits => {
+            LimitKind::ResponseLine
+        }
         // No body is too long for this core, and the others are of HTTP/2.
         _ => return ErrorKind::Protocol,
     })

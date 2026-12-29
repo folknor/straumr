@@ -114,7 +114,7 @@ const VECTORS: &[(&str, &[u8], PeerError)] = &[
     (
         "chunk size wrapping past 64 bits",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff1\r\n",
-        PeerError::InvalidChunkSize,
+        PeerError::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
     ),
     (
         "chunk size followed by junk instead of an extension",

@@ -55,7 +55,7 @@ fn invalid_upgrade_lines_write_nothing() {
 
 /// Writes `n` in lowercase hexadecimal.
 pub(crate) fn push_hex<O: Output + ?Sized>(out: &mut O, n: u64) {
-    let mut digits = [0u8; 16];
+    let mut digits = [0u8; crate::tuning::MAX_CHUNK_DIGITS];
     let mut i = digits.len();
     let mut v = n;
     loop {

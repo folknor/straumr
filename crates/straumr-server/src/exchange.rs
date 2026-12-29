@@ -177,7 +177,7 @@ impl HeadErrors {
     pub(crate) fn refusal(self, error: PeerError) -> Response {
         match self {
             Self::Detailed => Response::from_error(&error),
-            Self::Empty => Response::new(error.status()),
+            Self::Empty => Response::new(error.status().into()),
         }
     }
 

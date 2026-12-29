@@ -130,9 +130,9 @@ impl Message {
 fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldFacts, PeerError> {
     let mut facts = FieldFacts::default();
     let mut empty_codings = match message {
-        Message::Request => 0,
+        Message::Request => None,
         #[cfg(feature = "client")]
-        Message::Response { .. } => crate::tuning::EMPTY_CODINGS,
+        Message::Response { .. } => Some(crate::tuning::EMPTY_CODINGS),
     };
     let tunnel = message.response() == Some(ResponseKind::HandOff(crate::HandOff::Tunnel));
     // The lengths of the seven names below: most fields are ruled out before
@@ -152,12 +152,12 @@ fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldF
                 facts.transfer = Transfer::Empty;
             }
             let mut chunked_params = false;
-            let on_grammar = transfer_codings(value, &mut empty_codings, |coding, params| {
+            transfer_codings(value, &mut empty_codings, |coding, params| {
                 let chunked = coding.eq_ignore_ascii_case(b"chunked");
                 facts.transfer = facts.transfer.observe(chunked);
                 chunked_params |= chunked && params;
-            });
-            if !on_grammar || chunked_params {
+            })?;
+            if chunked_params {
                 return Err(PeerError::InvalidTransferEncoding);
             }
         } else if name.eq_ignore_ascii_case(b"connection")

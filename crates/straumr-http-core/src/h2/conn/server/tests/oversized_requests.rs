@@ -30,7 +30,12 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
     );
     assert!(conn.output().is_empty());
     assert_eq!(conn.open_streams(), 2);
-    refuse(&mut conn, 1, true, OverLimit::header_list(200).status());
+    refuse(
+        &mut conn,
+        1,
+        true,
+        OverLimit::header_list(200).status().into(),
+    );
     assert_eq!(conn.open_streams(), 1);
     assert_eq!(
         reader.read(&mut conn),
@@ -506,7 +511,12 @@ fn an_oversized_request_holds_its_slot() {
         let _ = c.headers(1, &[(b":method", b"GET"), (b"x-big", &big)], end);
         assert_eq!(run(&mut conn, &c.take()).len(), 1);
         assert_eq!(run(&mut conn, &c.get(3, "/").take()), refused(3));
-        refuse(&mut conn, 1, end, OverLimit::header_list(250).status());
+        refuse(
+            &mut conn,
+            1,
+            end,
+            OverLimit::header_list(250).status().into(),
+        );
         assert_eq!(conn.open_streams(), 0);
         assert_eq!(run(&mut conn, &c.get(5, "/").take()), refused(5));
         let _ = reader.read(&mut conn);

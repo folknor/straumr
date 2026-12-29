@@ -152,7 +152,7 @@ impl Response {
     /// ```
     #[must_use]
     pub fn from_error(error: &PeerError) -> Self {
-        Self::text(error.status(), error.message()).close()
+        Self::text(error.status().into(), error.message()).close()
     }
 
     /// A `101 Switching Protocols` response handing the connection to

@@ -56,10 +56,9 @@ pub(crate) const MIN_ALLOC: usize = 4096;
 /// The most hex digits a chunk size may have, leading zeros included: as many
 /// as a `u64` holds, so no size within it overflows. Refusing longer runs of
 /// zeros costs nothing legitimate.
-pub(crate) const MAX_CHUNK_DIGITS: usize = 16;
+pub(crate) const MAX_CHUNK_DIGITS: usize = u64::BITS as usize / 4;
 /// Empty elements in the `transfer-encoding` of a response, all its fields together. RFC 9110
 /// section 5.6.1.2 has a recipient take a reasonable number of them. A request may have none.
-#[cfg(feature = "client")]
 pub(crate) const EMPTY_CODINGS: usize = 16;
 /// The fields of an upgrade that are kept without an allocation, which is enough for the
 /// opening of a typical browser. More of them are kept too, within the budget of the head.

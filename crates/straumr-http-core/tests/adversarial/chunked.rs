@@ -36,7 +36,10 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
 #[test]
 fn test_chunk_size_edges() {
     let cases: &[(&[u8], PeerError)] = &[
-        (b"1ffffffffffffffff\r\n", PeerError::InvalidChunkSize),
+        (
+            b"1ffffffffffffffff\r\n",
+            PeerError::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
+        ),
         (b"ffffffffffffffff\r\n", Limits::new().max_body().exceeded()),
         (b"-1\r\n", PeerError::InvalidChunkSize),
         (b"\r\n", PeerError::InvalidChunkSize),

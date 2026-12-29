@@ -152,14 +152,6 @@ In `server.rs::HeadPlan`, `Option<Encoder>` and `BodyPlan` can disagree. Commit 
 
 `ClientConn::end_body_with_trailers` and `ServerConn::end_body_with_trailers` each select allowed encoders, validate, emit or finish, and then transition their own state. They agree for length and chunked. The server validates and discards trailers for a close-delimited HTTP/1.0 fallback. Put that distinction in `Encoder::finish_with_trailers`, retaining validation before output and keeping the connection-specific success transitions outside. On input, both `poll_body` implementations filter forbidden fields and suppress an empty filtered event. Put that policy in the shared reporting path. Standalone `ChunkedDecoder` intentionally locates raw trailer bytes and needs a separate projection.
 
-## MSG-038 - Two fixed limits are reported as faults of syntax
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`body.rs::chunk_size` uses the same None for no digits and more than MAX_CHUNK_DIGITS, including a longer run of leading zeroes. `grammar.rs::transfer_codings` and `parse/interpret.rs::scan_fields` collapse exhaustion of EMPTY_CODINGS into InvalidTransferEncoding along with grammar failures. Both thresholds are named in tuning.rs. Neither can be identified from the returned error. The guide's default table covers the adjustable budgets. The error model distinguishes exceeding a local bound from malformed input.
-
-Keep the same refusals and peer text. Give the fixed ceilings typed reasons carrying the bound, distinct from request-side prohibition of empty elements. Carry those through `straumr-http/src/session/http1.rs::peer_kind`, whose fallback currently classifies unknown limits as Protocol. Exercise the last accepted and first refused counts, including totals across fields, and assert the outer kind and inner reason. Derive the digit ceiling from u64 width or assert at compile time that the shift accumulator supports the configured width. `wire.rs::push_hex` separately sizes its array at 16.
-
 ## MSG-039 - A refused field loses its position
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
@@ -181,12 +173,6 @@ Use one structured field failure with section, insertion or input index and caus
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 `PeerError::UnexpectedUpgrade` covers incomplete upload, absent Connection option, no selection, invalid selection and unoffered protocol. `UsageError::InterimNotAllowed` merges wrong version, final already started, already continued and body started or finished. Use nested reason enums without retaining field values. `BodyLengthMismatch` loses whether a write exceeded the remainder or finish came early. `BodyLength::consume/finish` know the remainder and attempted size.
-
-## MSG-041 - The status of a refusal has a type that also allows successes
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`PeerError::status` and `OverLimit::status` only return refusals but expose `FinalStatus`, which includes 101 and successes. Return the existing `RefusalStatus` and widen at response construction. Replace the wildcard 400 with explicit groups so a new peer failure requires a decision. Keep `straumr-server/src/exchange.rs::HeadErrors::response` as the owner of deliberate suppression and masking for the empty-error policy.
 
 ## MSG-042 - A remaining budget travels apart from its name
 

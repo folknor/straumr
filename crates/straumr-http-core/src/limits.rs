@@ -130,7 +130,7 @@ macro_rules! settings {
         impl OverLimit {
             /// Status for refusing a request. Interim responses never receive an answer.
             #[must_use]
-            pub const fn status(self)->crate::FinalStatus { match self.limit { $($(LimitKind::$kind => crate::FinalStatus::$status,)*)* } }
+            pub const fn status(self)->crate::RefusalStatus { match self.limit { $($(LimitKind::$kind => crate::RefusalStatus::$status,)*)* } }
             /// Static text safe for a refusal body.
             #[must_use]
             pub const fn message(self)->&'static str { match self.limit { $($(LimitKind::$kind => $message,)*)* } }
@@ -174,6 +174,14 @@ settings! {
     TrailerFields max_trailer_fields {
         /// The trailer fields.
         TrailerFields REQUEST_HEADER_FIELDS_TOO_LARGE "more trailer fields than the configured limit" => over_trailer_fields;
+    }
+    ChunkDigits max_chunk_digits {
+        /// Hex digits in a chunk size, including leading zeros.
+        ChunkDigits BAD_REQUEST "invalid chunk size";
+    }
+    EmptyCodings max_empty_codings {
+        /// Empty transfer-coding elements across one response.
+        EmptyCodings BAD_REQUEST "Transfer-Encoding is malformed or does not end in a single chunked";
     }
     ChunkLine max_chunk_line {
         /// One chunk-size line.
@@ -239,6 +247,15 @@ pub struct OverLimit {
 }
 
 impl OverLimit {
+    pub const CHUNK_DIGITS: Self = Self {
+        limit: LimitKind::ChunkDigits,
+        max: tuning::MAX_CHUNK_DIGITS as u64,
+    };
+    pub const EMPTY_CODINGS: Self = Self {
+        limit: LimitKind::EmptyCodings,
+        max: tuning::EMPTY_CODINGS as u64,
+    };
+
     /// What there was too much of.
     #[must_use]
     pub const fn limit(self) -> LimitKind {
@@ -973,6 +990,8 @@ impl Setting {
             Self::HeaderBytes | Self::TrailerBytes => (2, CAP),
             Self::Headers | Self::TrailerFields => (0, FIELDS),
             Self::FieldLine => (4, CAP),
+            Self::ChunkDigits => (OverLimit::CHUNK_DIGITS.max, OverLimit::CHUNK_DIGITS.max),
+            Self::EmptyCodings => (OverLimit::EMPTY_CODINGS.max, OverLimit::EMPTY_CODINGS.max),
             Self::ChunkLine => (3, CAP),
             Self::ChunkExtensionBytes | Self::InterimBytes => (0, CAP),
             Self::Interim => (0, u16::MAX as u64),

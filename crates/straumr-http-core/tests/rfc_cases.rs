@@ -546,7 +546,7 @@ const REJECT: &[(&str, &[u8], PeerError)] = &[
     (
         "chunk size overflow",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
-        PeerError::InvalidChunkSize,
+        PeerError::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
     ),
     (
         "chunk size with trailing space",

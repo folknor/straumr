@@ -215,8 +215,8 @@ impl BodyError {
         match self {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
             Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
-            Self::Malformed(error) => error.status(),
-            Self::OverLimit(over) => over.status(),
+            Self::Malformed(error) => error.status().into(),
+            Self::OverLimit(over) => over.status().into(),
             Self::UnsupportedType(_) | Self::UnsupportedCoding => {
                 FinalStatus::UNSUPPORTED_MEDIA_TYPE
             }
