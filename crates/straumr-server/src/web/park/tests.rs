@@ -1106,11 +1106,15 @@ fn web_diagnostics_reach_the_observer() {
     let expected = {
         let mut app = crate::web::App::default();
         app.request_timeout(Duration::ZERO);
-        let mut request = crate::web::Request::build(crate::Method::GET, "/")
+        let request = crate::web::Request::build(crate::Method::GET, "/")
             .header("host", "a")
+            .info(crate::web::ContextInfo {
+                id: 7,
+                listener: 2,
+                ..Default::default()
+            })
             .body("")
             .unwrap();
-        (request.info.id, request.info.listener) = (7, 2);
         let reply = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()

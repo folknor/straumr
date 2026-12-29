@@ -448,7 +448,7 @@ async fn web_driver_cancelling_the_listener_signals_its_workers() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut app = App::default();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |req| {
-        tx.try_send(req.info).unwrap();
+        tx.try_send(req.info().clone()).unwrap();
         Response::new(FinalStatus::OK)
     });
     let serving = tokio::spawn(Server::new(app).tcp(listener, std::future::pending()));
@@ -1049,8 +1049,8 @@ async fn what_the_application_gave_a_server_is_dropped_in_time() {
         let told = Arc::clone(&stop);
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), move |req| {
-            told.set(req.info.stop.clone()).unwrap();
-            tx.send(req.info.stop).unwrap();
+            told.set(req.info().stop.clone()).unwrap();
+            tx.send(req.info().stop.clone()).unwrap();
             async { Response::new(FinalStatus::OK) }
         });
         let seen = Arc::new(AtomicBool::new(false));

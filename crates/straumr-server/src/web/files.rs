@@ -476,7 +476,7 @@ mod disk {
         /// the device names of Windows, and those of the form it gives its
         /// short ones, such as `REPORT~1.PDF`.
         ///
-        /// `now` is the wall time of the driver, `req.info.clocks.time()`, as for
+        /// `now` is the wall time of the driver, `req.info().clocks.time()`, as for
         /// [`conditional::plan`]. It also bounds the Last-Modified date when
         /// the file's timestamp is ahead of that clock.
         pub fn serve(

@@ -121,14 +121,14 @@ fn plain_handlers_layers_and_errors() {
 fn several_listeners_share_one_server() {
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |req| {
-        let peer = match req.info.peer {
+        let peer = match req.info().peer {
             Peer::Tcp(addr) => addr.ip().to_string(),
             Peer::Unix => "unix".into(),
             Peer::InProcess => unreachable!(),
         };
         Response::text(
             straumr_server::FinalStatus::OK,
-            &format!("{peer} {} {}", req.info.id, req.info.listener),
+            &format!("{peer} {} {}", req.info().id, req.info().listener),
         )
     });
     let second = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -226,7 +226,7 @@ fn shutdown_with_requests_in_flight() {
         BodyLimit(0),
         move |req| {
             entered.send(()).unwrap();
-            assert!(req.info.wait_stop(BEYOND));
+            assert!(req.info().wait_stop(BEYOND));
             finished.lock().unwrap().recv_timeout(patience()).unwrap();
             Response::text(straumr_server::FinalStatus::OK, "finished")
         },
@@ -291,7 +291,7 @@ fn async_code_awaits_the_stop_without_a_runtime() {
         let entered = entered.clone();
         async move {
             entered.send(()).unwrap();
-            req.info.stop.stopped().await;
+            req.info().stop.stopped().await;
             Response::text(straumr_server::FinalStatus::OK, "stopped")
         }
     });
@@ -465,7 +465,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
         BodyLimit(0),
         move |req| {
             entered.send(()).unwrap();
-            req.info.wait_stop(BEYOND);
+            req.info().wait_stop(BEYOND);
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
@@ -624,7 +624,7 @@ fn event_stream_ends_with_the_server() {
         "/events",
         BodyLimit(0),
         |req| {
-            let info = req.info;
+            let info = req.info().clone();
             Reply::events(move |out| {
                 loop {
                     out.write_all(sse::HEARTBEAT)?;
@@ -979,7 +979,7 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
         move |req| {
             entered.send(()).unwrap();
             // Nobody can interrupt this, so the slot stays taken.
-            assert!(req.info.wait_stop(BEYOND));
+            assert!(req.info().wait_stop(BEYOND));
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );

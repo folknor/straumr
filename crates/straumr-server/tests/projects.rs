@@ -16,8 +16,8 @@ async fn shared_receiver_on_two_listeners() {
     let mut app = App::default();
     app.request_timeout(std::time::Duration::from_secs(5));
     app.layer(|req, next| async move {
-        assert!(matches!(req.info.peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
-        assert_ne!(req.info.id, 0);
+        assert!(matches!(req.info().peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
+        assert_ne!(req.info().id, 0);
         assert_eq!(headers::bearer(&req.head.view()), Some("test"));
         next.run(req).await
     });

@@ -172,7 +172,7 @@ async fn idle_and_handshake_do_not_block_drain() {
         "/",
         BodyLimit(0),
         |r| async move {
-            let stop = r.info.stop;
+            let stop = r.info().stop.clone();
             let (mut tx, reply) = runtime::sse();
             tokio::spawn(async move {
                 stop.stopped().await;
@@ -306,8 +306,8 @@ async fn unix_listener() {
         "/",
         BodyLimit(0),
         |r| async move {
-            assert!(matches!(r.info.peer, Peer::Unix));
-            assert_eq!(r.info.listener, 7);
+            assert!(matches!(r.info().peer, Peer::Unix));
+            assert_eq!(r.info().listener, 7);
             Response::new(straumr_server::FinalStatus::NO_CONTENT).close()
         },
     );
@@ -782,7 +782,7 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         |r| async move {
             Response::text(
                 straumr_server::FinalStatus::OK,
-                &format!("{}-{};", r.info.listener, r.info.id),
+                &format!("{}-{};", r.info().listener, r.info().id),
             )
         },
     );
@@ -907,8 +907,8 @@ async fn mixed_listeners_share_slots_and_shutdown() {
         "/",
         BodyLimit(0),
         |r| async move {
-            assert!(matches!(r.info.peer, Peer::Unix));
-            assert_eq!(r.info.listener, 1);
+            assert!(matches!(r.info().peer, Peer::Unix));
+            assert_eq!(r.info().listener, 1);
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
@@ -1158,7 +1158,7 @@ async fn local_listener_removes_its_path_before_drain() {
     let mut app = App::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
-        tx.try_send(req.info.stop).unwrap();
+        tx.try_send(req.info().stop.clone()).unwrap();
         std::future::pending::<Response>()
     });
     let (stop, shutdown) = oneshot::channel();

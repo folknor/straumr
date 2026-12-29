@@ -522,8 +522,14 @@ fn parts_and_whole_requests_are_arguments() {
         Ok::<_, PathError>(next.run(req).await)
     });
 
-    let mut from_tcp = get("/info");
-    from_tcp.info.peer = Peer::Tcp(SocketAddr::from(([127, 0, 0, 1], 9)));
+    let from_tcp = Request::build(Method::GET, "/info")
+        .header("host", "a")
+        .info(straumr_server::web::ContextInfo {
+            peer: Peer::Tcp(SocketAddr::from(([127, 0, 0, 1], 9))),
+            ..Default::default()
+        })
+        .body("")
+        .unwrap();
     assert_eq!(text(&app.call_blocking(from_tcp)), r#"[9,0,"/info"]"#);
     let form = "application/x-www-form-urlencoded";
     let multipart = "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nhi\r\n--b--";

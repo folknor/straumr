@@ -93,7 +93,7 @@ fn start_with(
     let mut app = App::default();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| answer());
     app.blocking_route(Method::GET, "/watch", BodyLimit(0), move |req| {
-        *WATCHED.lock().unwrap() = Some(req.info);
+        *WATCHED.lock().unwrap() = Some(req.info().clone());
         answer()
     });
     app.blocking_route(Method::GET, "/slow", BodyLimit(0), move |_| {

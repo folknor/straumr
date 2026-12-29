@@ -360,8 +360,13 @@ fn a_body_runs_on_the_workers_it_is_given() {
         } else {
             request
         };
-        let mut request = request.body("").unwrap();
-        request.info.id = 7;
+        let request = request
+            .info(crate::web::ContextInfo {
+                id: 7,
+                ..Default::default()
+            })
+            .body("")
+            .unwrap();
         runtime.block_on(app.call(request))
     };
     assert_eq!(read(ask(true)).unwrap(), b"x");

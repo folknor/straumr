@@ -232,12 +232,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 **Capture shape is checked on the first matching request.** `extract/path.rs::read` can return `PathError::Route` for a fixed tuple arity or absent required field. `typed` has erased the argument contract by the time `Routes::try_mount` adds prefix captures. Its own example of a scalar mounted under a tenant prefix becomes a 500 at use. Carry declared capture requirements with the handler, validate against the final mounted pattern when finishing the app, and identify the registered pattern and argument position on failure. A builder that only serves a finished table and mount tests can enforce this for explicit schemas. Arbitrary Serde visitors can depend on values, so inference of every requirement from `DeserializeOwned` is not enforceable. Keep runtime errors for those.
 
-## SRV-037 - A request shows two identities of its connection
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Two connection identities can be visible in one request.** In `../web.rs`, public mutable `Request::info` supplies the IDs for Debug and handlers. Driver-created requests also have a private `whose`, which wins in `Request::whose`. A layer editing info before an inner app can change what the inner handler reports while events still identify the original connection. In-process requests derive the event identity from info instead. Keep immutable driver identity in one shared object with read-only accessors and give synthetic requests a constructor for it. Test nested calls and match the handler's identity to the listener event. Keep the existing per-exchange `claim_refusal` guard in `../events.rs` when doing this. Multiple calls in `Next::run` do not imply multiple counts.
-
 ## SRV-039 - Head, body and framing of a request can be changed apart
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

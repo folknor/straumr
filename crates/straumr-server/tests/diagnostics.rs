@@ -42,10 +42,16 @@ fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
 fn app() -> App {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-        let body = format!("{} {}", req.info.id, req.info.listener);
+        let body = format!("{} {}", req.info().id, req.info().listener);
         Response::text(FinalStatus::OK, &body)
     });
-    app
+    let inner = Arc::new(app);
+    let mut outer = App::default();
+    outer.route(Method::GET, "/", BodyLimit(0), move |req| {
+        let inner = Arc::clone(&inner);
+        async move { inner.call(req).await }
+    });
+    outer
 }
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 fn ask(addr: SocketAddr) -> (u64, usize) {

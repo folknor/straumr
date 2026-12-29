@@ -167,7 +167,7 @@ impl ContextInfo {
 pub struct Request {
     pub head: OwnedRequestHead,
     pub body: Body,
-    pub info: ContextInfo,
+    info: ContextInfo,
     pub params: Params,
     /// What the layers so far have attached for those after them and for the handler,
     /// see [`value`](Self::value). A layer that makes another request moves them over.
@@ -177,8 +177,25 @@ pub struct Request {
     /// caller. None means those of the chain of layers it is given to, or the
     /// process-wide default.
     threads: Option<Threads>,
-    /// The connection to report for, set by its driver.
-    whose: Option<Whose>,
+    reporting: Reporting,
+}
+
+/// The driver supplies the destinations and the exchange guard. All connection
+/// coordinates come from the same immutable context that the handler reads.
+#[derive(Default)]
+struct Reporting {
+    events: crate::events::WeakSink,
+    busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    exchange: Option<Arc<crate::exchange::UploadState>>,
+}
+impl From<&Whose> for Reporting {
+    fn from(whose: &Whose) -> Self {
+        Self {
+            events: whose.events.clone(),
+            busy: whose.busy.clone(),
+            exchange: whose.exchange.clone(),
+        }
+    }
 }
 #[cfg(feature = "form")]
 fn query<T: serde::de::DeserializeOwned>(
@@ -212,21 +229,36 @@ impl Request {
     /// from its parts. Nothing compares the two: a route's limit is on the
     /// bytes, whatever length the head declares.
     pub fn new(head: OwnedRequestHead, data: Vec<u8>) -> Self {
+        Self::with_info(head, data, ContextInfo::default())
+    }
+
+    /// The connection context assigned at construction, including for nested calls.
+    pub fn info(&self) -> &ContextInfo {
+        &self.info
+    }
+
+    /// Construct an in-process request with an explicit connection context.
+    pub fn with_info(head: OwnedRequestHead, data: Vec<u8>, info: ContextInfo) -> Self {
         Self {
             head,
             body: Body::from(data),
-            info: ContextInfo::default(),
+            info,
             params: Params::default(),
             values: Values::new(),
             route_unknown_expectations: false,
             threads: None,
-            whose: None,
+            reporting: Reporting::default(),
         }
     }
     /// What goes wrong with a request that no driver has made reaches the diagnostics
     /// alone. That it was refused is for its caller to see, in the reply.
     fn whose(&self) -> Whose {
-        self.whose.clone().unwrap_or_else(|| self.info.whose())
+        Whose {
+            events: self.reporting.events.clone(),
+            busy: self.reporting.busy.clone(),
+            exchange: self.reporting.exchange.clone(),
+            ..self.info.whose()
+        }
     }
     /// Run this request's offloaded synchronous work, and its reply's
     /// synchronous body, on `threads` instead of [`Threads::shared`]. It is for a request made

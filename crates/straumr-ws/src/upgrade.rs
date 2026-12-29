@@ -20,7 +20,7 @@ impl AcceptPolicy {
     /// Pass the request head through unchanged, including Origin and Host.
     ///
     /// `connection` is the number that the HTTP server has for the connection, which is
-    /// `req.info.id` in straumr-server. The diagnostic events about the WebSocket then have the
+    /// `req.info().id` in straumr-server. The diagnostic events about the WebSocket then have the
     /// same. Pass `None` to allocate a new number.
     ///
     /// # Errors

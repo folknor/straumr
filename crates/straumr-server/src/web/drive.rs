@@ -1903,7 +1903,7 @@ fn request<W: Wire>(
         exchange: Some(Arc::clone(&state)),
         ..site.whose.clone()
     };
-    req.whose = Some(whose.clone());
+    req.reporting = (&whose).into();
     async move {
         let site = Site {
             whose: &whose,

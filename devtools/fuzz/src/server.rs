@@ -483,7 +483,7 @@ const UPGRADE: u8 = b'h';
 async fn handle(req: Request, own: Own) -> io::Result<Reply> {
     let ok = || Response::new(FinalStatus::OK);
     let letter = locked(&own.log)[own.number].letter;
-    let clock = Arc::clone(req.info.clocks.clock());
+    let clock = Arc::clone(req.info().clocks.clock());
     let protocol = upgrade(&req);
     let mut body = req.body;
     if matches!(letter, b'a' | b'd' | b'e' | b'f' | b'j' | b'l' | b'm') {

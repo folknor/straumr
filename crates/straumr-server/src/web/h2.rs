@@ -1128,7 +1128,7 @@ impl<'a> Conn<'a> {
             req.route_unknown_expectations = self.cfg.exchange.route_unknown_expectations;
             req.info = self.info.clone();
             req.threads = Some(self.threads.clone());
-            req.whose = Some(known.whose.clone());
+            req.reporting = (&known.whose).into();
             known.work = Some(self.start(req, mail, known.whose.clone()));
         }
         self.keep(stream, known);

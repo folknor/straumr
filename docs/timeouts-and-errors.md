@@ -1059,7 +1059,7 @@ events during a poll and delivers them after the outermost poll returns the conn
 
 Every event of a WebSocket has the number of its connection, which `straumr_ws::Connection::id()` gives
 as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id` of the HTTP server's
-connection (`req.info.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
+connection (`req.info().id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
 WebSocket go on under the number that the server's have. Zero there, and every opening on a stream of your own,
 gives a new number. The Tokio driver keeps the first 64 reports in a turn in order, including those of nested
 connections, and sends one `WsReportsOmitted` with debug and warning counts for the rest.

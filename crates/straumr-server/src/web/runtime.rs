@@ -1024,7 +1024,7 @@ impl App {
         self.layer(move |req, next| async move {
             let clock = Arc::clone(&next.clock);
             let deadline = Deadline::after(straumr_time::now(clock.as_ref()), budget);
-            let (id, listener) = (req.info.id, req.info.listener);
+            let (id, listener) = (req.info().id, req.info().listener);
             if !deadline.passed(straumr_time::now(clock.as_ref()))
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
                 && !deadline.passed(straumr_time::now(clock.as_ref()))

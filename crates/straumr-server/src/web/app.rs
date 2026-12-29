@@ -352,7 +352,7 @@ impl App {
                 matched,
                 leave,
                 #[cfg(feature = "tokio")]
-                Arc::clone(req.info.clocks.clock()),
+                Arc::clone(req.info().clocks.clock()),
                 sync::Offload {
                     workers: sync::Workers {
                         permits: Arc::clone(&self.workers),

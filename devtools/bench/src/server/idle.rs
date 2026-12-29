@@ -349,14 +349,14 @@ fn app(plan: Plan, shared: &Arc<Shared>) -> App {
     app.max_workers(plan.places());
     let all = Arc::clone(shared);
     app.route(Method::GET, "/", BodyLimit(0), move |req| {
-        all.request(req.info.id);
+        all.request(req.info().id);
         async { Source::ordinary().reply() }
     });
     let all = Arc::clone(shared);
     match plan.state {
         State::Async => {
             app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info.id);
+                all.request(req.info().id);
                 let all = Arc::clone(&all);
                 async move {
                     // Before it counts as waiting, so that no release is missed.
@@ -369,22 +369,22 @@ fn app(plan: Plan, shared: &Arc<Shared>) -> App {
         }
         State::Sync => {
             app.blocking_route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info.id);
+                all.request(req.info().id);
                 let mut inside = Inside::enter(&all);
-                inside.good = req.info.wait_stop(DAY);
+                inside.good = req.info().wait_stop(DAY);
                 done()
             });
         }
         State::Stalled => {
             app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info.id);
+                all.request(req.info().id);
                 let reply = Source::counted(&all).reply();
                 async { reply }
             });
         }
         State::Session => {
             app.blocking_route(Method::GET, "/session", BodyLimit(0), move |req| {
-                all.request(req.info.id);
+                all.request(req.info().id);
                 session(&all)
             });
         }

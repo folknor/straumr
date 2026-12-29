@@ -58,9 +58,15 @@ fn request(id: u64, listener: usize) -> Request {
     let straumr_http_core::ServerEvent::Request(head) = conn.poll().unwrap() else {
         panic!("request")
     };
-    let mut request = Request::new(head.to_owned(), Vec::new());
-    (request.info.id, request.info.listener) = (id, listener);
-    request
+    Request::with_info(
+        head.to_owned(),
+        Vec::new(),
+        straumr_server::web::ContextInfo {
+            id,
+            listener,
+            ..Default::default()
+        },
+    )
 }
 
 #[test]
@@ -99,7 +105,7 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
     );
     // A layer that makes a request of its own does not hide the connection.
     app.layer(|req, next| {
-        let id = req.info.id;
+        let id = req.info().id;
         BOMB.store(id == 2, std::sync::atomic::Ordering::SeqCst);
         next.run(request(0, 0))
     });

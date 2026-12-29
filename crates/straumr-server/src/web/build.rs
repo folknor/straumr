@@ -9,6 +9,7 @@ pub struct RequestBuilder {
     target: String,
     fields: Vec<(String, Vec<u8>)>,
     limits: Limits,
+    info: super::ContextInfo,
 }
 /// The method and the names of the fields, and nothing a client could keep
 /// secret.
@@ -58,11 +59,18 @@ impl Request {
             method,
             target: target.into(),
             fields: Vec::new(),
+            info: super::ContextInfo::default(),
             limits: Config::default().exchange.limits,
         }
     }
 }
 impl RequestBuilder {
+    /// Assign a connection context to this in-process request.
+    pub fn info(mut self, info: super::ContextInfo) -> Self {
+        self.info = info;
+        self
+    }
+
     /// Add a field after those there are, also one of the same name. All that
     /// describe the connection can be given, such as `upgrade`, but for
     /// `content-length` and `transfer-encoding`, which are up to
@@ -108,7 +116,7 @@ impl RequestBuilder {
         }
         let fields = self.fields.iter().map(|(name, value)| (&**name, &**value));
         OwnedRequestHead::build(&self.method, &self.target, fields, &self.limits)
-            .map(|head| Request::new(head, body))
+            .map(|head| Request::with_info(head, body, self.info))
             .map_err(UsageError::InvalidRequest)
     }
 }

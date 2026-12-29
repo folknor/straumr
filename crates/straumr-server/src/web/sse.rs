@@ -65,7 +65,7 @@ impl Reply {
     ///
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::GET, "/clock", BodyLimit(0), |req| {
-    ///     let info = req.info;
+    ///     let info = req.info().clone();
     ///     Reply::events(move |out| {
     ///         while !info.wait_stop(Duration::from_secs(1)) {
     ///             out.write_all(sse::event(None, None, "tick")?.as_bytes())?;
