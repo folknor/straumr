@@ -215,7 +215,8 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
 
 #[test]
 fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
-    let (mut pipes, _wake) = pipes_of(None);
+    let (reader, _held) = io::pipe().unwrap();
+    let (mut pipes, _wake) = pipes_of(Some(reader.into()));
     let process = pipes.process.as_ref().unwrap();
     assert!(crate::process::record(
         &process.stderr,
