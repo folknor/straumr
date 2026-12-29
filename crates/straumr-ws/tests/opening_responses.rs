@@ -236,6 +236,10 @@ fn test_tcp_opening_deadline() {
     .err()
     .unwrap();
     assert!(error.is_timeout());
+    assert_eq!(
+        error.interruption(),
+        Some(straumr_ws::Interruption::OpeningExpired)
+    );
 }
 
 #[cfg(feature = "tokio")]
@@ -252,6 +256,10 @@ async fn test_tokio_opening_deadline() {
             .err()
             .unwrap();
     assert!(error.is_timeout());
+    assert_eq!(
+        error.interruption(),
+        Some(straumr_ws::Interruption::OpeningExpired)
+    );
     assert!(start.elapsed() >= limit);
 }
 

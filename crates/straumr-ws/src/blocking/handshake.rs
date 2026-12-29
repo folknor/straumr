@@ -572,6 +572,14 @@ mod tests {
                         let Error::Io(error) = error else {
                             panic!("{error:?}")
                         };
+                        assert_eq!(
+                            error.operation,
+                            if flush {
+                                crate::IoOperation::Flush
+                            } else {
+                                crate::IoOperation::Write
+                            }
+                        );
                         let first = straumr_time::ended_by(&error);
                         assert_eq!(first.is_some(), kind == TimedOut);
                         let first = first.unwrap_or(&error);

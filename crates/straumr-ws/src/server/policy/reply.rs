@@ -74,7 +74,7 @@ impl<'a> Decision<'a> {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidExtraHeader`] for a bad extra header.
+    /// [`ConfigError::InvalidExtraHeader`] for malformed syntax or [`ConfigError::ReservedHeader`] for a managed field.
     /// Nothing is written then.
     ///
     /// # Examples
@@ -132,7 +132,10 @@ impl<'a> Decision<'a> {
         Ok(())
     }
 
-    pub(in crate::server) fn try_write_response(&self, out: &mut Vec<u8>) -> Result<(), RequestRefusal> {
+    pub(in crate::server) fn try_write_response(
+        &self,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RequestRefusal> {
         let mut size = fields::Size(0);
         self.write_fields(&mut size, &[]);
         // budget: max_head: fixed fields plus the selected protocol

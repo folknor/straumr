@@ -355,7 +355,7 @@ impl<K> ClientRequest<K> {
     /// # Errors
     ///
     /// [`ConfigError::InvalidExtraHeader`] for an invalid name or value,
-    /// including surrounding whitespace. Reserved names include `Host`,
+    /// including surrounding whitespace. [`ConfigError::ReservedHeader`] covers `Host`,
     /// `Origin`, `Expect`, `Proxy-Authorization`, `Sec-WebSocket-*`, framing
     /// fields and hop-by-hop fields.
     ///
@@ -480,7 +480,7 @@ impl<K> ClientRequest<K> {
                 tokens[index] = protocol.as_str();
             }
             upgrade_tokens(out, fields::PROTOCOL_FIELD, &tokens[..self.protocols.len()])
-                .map_err(|_| ConfigError::InvalidProtocol(0))?;
+                .expect("nonempty list of validated tokens and fixed field name");
         }
         for ExtraHeader { name, value } in &self.headers {
             upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;

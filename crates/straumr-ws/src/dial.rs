@@ -41,7 +41,10 @@ pub struct DialFailure {
 }
 impl fmt::Display for DialFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.reason.fmt(f)
+        match self.connection {
+            Some(id) => write!(f, "WebSocket dial {} failed", id.get()),
+            None => f.write_str("WebSocket dial failed before connection setup"),
+        }
     }
 }
 impl std::error::Error for DialFailure {
