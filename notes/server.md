@@ -232,16 +232,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 **Capture shape is checked on the first matching request.** `extract/path.rs::read` can return `PathError::Route` for a fixed tuple arity or absent required field. `typed` has erased the argument contract by the time `Routes::try_mount` adds prefix captures. Its own example of a scalar mounted under a tenant prefix becomes a 500 at use. Carry declared capture requirements with the handler, validate against the final mounted pattern when finishing the app, and identify the registered pattern and argument position on failure. A builder that only serves a finished table and mount tests can enforce this for explicit schemas. Arbitrary Serde visitors can depend on values, so inference of every requirement from `DeserializeOwned` is not enforceable. Keep runtime errors for those.
 
-## SRV-036 - A failed rewrite of the path loses the step and the reason
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Rewriting loses both the reason and the responsible step.** `App::rewrite` validates every intermediate result with `router::is_path` and calls `OwnedRequestHead::set_path` for the final edit. The latter can also refuse the start-line ceiling or head size. `serve` reduces all failures to `is_err()`, and `Miss::Path` invents the same InvalidInput sentence for all. Carry the step index and original `UsageError` through a typed miss, with no path text. Share the path syntax predicate with HTTP core while retaining the intermediate checks. Test invalid syntax versus a syntactically valid overlong rewrite through `Reply::error`. Extend `tests/routes.rs::a_path_that_is_rewritten_into_none_is_a_500`.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`App::rewrite` can fail from validation or from `OwnedRequestHead::set_path`, including length ceilings. `serve` throws away that distinction with `is_err` and `Miss::Path` manufactures a string. Carry the rewrite index and underlying `UsageError` without exposing the request path.
-
 ## SRV-037 - A request shows two identities of its connection
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

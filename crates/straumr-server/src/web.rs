@@ -75,7 +75,7 @@ mod routes;
 mod stage;
 pub use crate::{Peer, threads::Threads};
 use app::Task;
-pub use app::{App, Next};
+pub use app::{App, Next, RewriteError};
 pub use body::{BlockingBody, Body, BodyWatch};
 use body::{Demand, Incoming, Packet, Piece};
 pub use build::RequestBuilder;

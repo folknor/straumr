@@ -16,19 +16,40 @@ use std::{
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
+/// A rejected intermediate path or a request head that could not hold the final path.
+#[derive(Debug)]
+pub struct RewriteError {
+    /// Zero-based position in registration order.
+    pub step: usize,
+    pub cause: UsageError,
+}
+impl std::fmt::Display for RewriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "App::rewrite_path step {} failed ({})",
+            self.step, self.cause
+        )
+    }
+}
+impl std::error::Error for RewriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 /// Why no route is looked for, or none was found.
 enum Miss {
     Answer(Box<Response>),
     /// [`App::rewrite_path`] has made one that is none.
-    Path,
+    Path(RewriteError),
 }
 impl Miss {
     fn reply(self) -> Reply {
         match self {
             Self::Answer(response) => (*response).into(),
-            Self::Path => {
-                let told = "App::rewrite_path has made a path that no request can have";
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, told).into()
+            Self::Path(error) => {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into()
             }
         }
     }
@@ -277,13 +298,13 @@ impl App {
         self.rewrites.push(Box::new(rewrite));
     }
     /// All of it or nothing.
-    fn rewrite(&self, head: &mut OwnedRequestHead) -> Result<(), UsageError> {
+    fn rewrite(&self, head: &mut OwnedRequestHead) -> Result<(), RewriteError> {
         let view = head.view();
         if self.rewrites.is_empty() || !view.target_form().has_path() {
             return Ok(());
         }
         let mut path = Cow::Borrowed(view.path());
-        for rewrite in &self.rewrites {
+        for (step, rewrite) in self.rewrites.iter().enumerate() {
             path = match path {
                 Cow::Borrowed(path) => rewrite(path),
                 Cow::Owned(path) => rewrite(&path).into_owned().into(),
@@ -291,14 +312,20 @@ impl App {
             if path.is_empty() {
                 path = "/".into();
             } else if !is_path(&path) {
-                return Err(UsageError::InvalidTarget);
+                return Err(RewriteError {
+                    step,
+                    cause: UsageError::InvalidTarget,
+                });
             }
         }
         if path == view.path() {
             return Ok(());
         }
         let path = path.into_owned();
-        head.set_path(&path)
+        head.set_path(&path).map_err(|cause| RewriteError {
+            step: self.rewrites.len() - 1,
+            cause,
+        })
     }
     /// Register a method and raw path with optional :param and final *rest.
     /// Capture shared state in the closure. A duplicate route shape is a
@@ -418,8 +445,8 @@ impl App {
         async move {
             let rewritten = self.rewrite(&mut req.head);
             let head = req.head.view();
-            let refusal = if rewritten.is_err() {
-                Some(Miss::Path)
+            let refusal = if let Err(error) = rewritten {
+                Some(Miss::Path(error))
             } else {
                 crate::exchange::expectation_refusal(&head, req.route_unknown_expectations)
                     .map(|response| Miss::Answer(Box::new(response)))

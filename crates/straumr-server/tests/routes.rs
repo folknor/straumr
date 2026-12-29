@@ -543,7 +543,15 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
         app.sync_layer(|req, next| {
             assert_eq!(req.head.view().target(), "/a?q");
             let reply = next.run(req);
-            assert!(reply.error().unwrap().to_string().contains("rewrite_path"));
+            let error = reply.error().unwrap();
+            assert!(error.to_string().contains("rewrite_path"));
+            let error = error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<straumr_server::web::RewriteError>()
+                .unwrap();
+            assert_eq!(error.step, 1);
+            assert_eq!(error.cause, straumr_server::UsageError::InvalidTarget);
             reply
         });
         app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
@@ -558,6 +566,30 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
         let reply = app.call_blocking(preflight.body("").unwrap());
         assert_eq!(reply.response().status(), 500, "{to}");
     }
+}
+
+#[test]
+fn a_rewrite_that_exceeds_the_line_ceiling_keeps_the_refusal() {
+    let mut app = App::default();
+    app.rewrite_path(|_| {
+        "/".repeat(straumr_server::Limits::ceilings().max_start_line())
+            .into()
+    });
+    let reply = ask(&app, "GET /a", "");
+    assert_eq!(reply.response().status(), 500);
+    let error = reply
+        .error()
+        .unwrap()
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<straumr_server::web::RewriteError>()
+        .unwrap();
+    assert_eq!(error.step, 0);
+    assert!(matches!(
+        error.cause,
+        straumr_server::UsageError::InvalidRequest(_)
+    ));
+    assert!(format!("{error:?}").len() < 512);
 }
 
 /// A set is made before anybody knows which app it goes into.
