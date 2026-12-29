@@ -230,8 +230,6 @@ impl Connection<Server> {
                 end_stream,
                 self.config.connect_protocol,
                 &self.limits,
-                &mut self.synth,
-                &mut self.slots,
             )
         };
         let mapped = mapped.map_err(|reason| OversizedHead::new(reason, &self.list));

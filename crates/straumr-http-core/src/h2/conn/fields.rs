@@ -4,8 +4,8 @@
 //! A request is written out as the HTTP/1.1 head a translating proxy would
 //! send (`:method :path HTTP/1.1`, `host` from `:authority`, the `cookie`
 //! fields joined with "; " as section 8.2.3 says, and `transfer-encoding:
-//! chunked` when a body follows without `content-length`) and parsed by
-//! [`parse_request_head`], so an HTTP/2 request gets the same accessors, the
+//! chunked` when a body follows without `content-length`) and indexed as it is written for
+//! the common interpreter, so an HTTP/2 request gets the same accessors, the
 //! same type, and the same strictness as an HTTP/1.1 one. The head's framing
 //! then tells the truth about the body.
 //!
@@ -14,9 +14,8 @@
 //! decoded section with it.
 
 use crate::{
-    FieldSpan, Limits, OverLimit, OwnedRequestHead, ParseError, Parsed, PeerError,
+    Limits, OverLimit, OwnedRequestHead, PeerError,
     method::Kind,
-    parse_request_head,
     status::{ResponseKind, response_kind},
 };
 
@@ -241,8 +240,7 @@ fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool
 }
 
 /// Checks a request's field section and maps it onto an HTTP/1.1 head.
-/// `synth` is scratch space for the HTTP/1.1 rendering; `slots` holds the
-/// parser's field records. `extended` accepts `:protocol` (this side
+/// `extended` accepts `:protocol` (this side
 /// sent `SETTINGS_ENABLE_CONNECT_PROTOCOL`, RFC 8441): an extended
 /// `CONNECT` is written out as the `GET` it replaces (RFC 8441 section 5),
 /// since its target is a path, which HTTP/1.1 does not allow on `CONNECT`.
@@ -251,10 +249,8 @@ pub(crate) fn map_request(
     end_stream: bool,
     extended: bool,
     limits: &Limits,
-    synth: &mut Vec<u8>,
-    slots: &mut Vec<FieldSpan>,
 ) -> Result<Mapped, Rejection> {
-    map(list, end_stream, extended, limits, synth, slots).map_err(|reason| match reason {
+    map(list, end_stream, extended, limits).map_err(|reason| match reason {
         Malformed::Http(error) => refusal(error),
         reason => Rejection::Malformed(reason),
     })
@@ -265,8 +261,6 @@ fn map(
     end_stream: bool,
     extended: bool,
     limits: &Limits,
-    synth: &mut Vec<u8>,
-    slots: &mut Vec<FieldSpan>,
 ) -> Result<Mapped, Malformed> {
     let mut p = Pseudo::default();
     let mut regular = false;
@@ -348,11 +342,35 @@ fn map(
     if authority.is_some_and(|a| a.is_empty() || a.contains(&b'@')) {
         return Err(Malformed::Authority);
     }
-    // The HTTP/1.1 rendering.
-    synth.clear();
-    crate::wire::write_request_line(synth, method, target);
+    // No field contains CR or LF, and the regular names and values have
+    // already passed the grammar above. Keep a single indexed projection.
+    let start = crate::wire::request_line_len(method.len(), target.len());
+    let allowance = crate::parse::scanner::start_budget(limits, 0, true);
+    if start > allowance.left {
+        return Err(Malformed::Http(allowance.error));
+    }
+    let mut bytes = Vec::with_capacity(start);
+    crate::wire::write_request_line(&mut bytes, method, target);
+    let mut fields = Vec::new();
+    let budget = crate::parse::scanner::SectionBudget::new(limits, false);
+    let mut record = |offset: usize, name: &[u8], value: usize| -> Result<(), Malformed> {
+        let line = name.len() + value + crate::wire::FIELD_OVERHEAD;
+        let allowance = budget.head_line(offset - start, offset, limits);
+        if line > allowance.left {
+            return Err(Malformed::Http(allowance.error));
+        }
+        budget
+            .check(offset - start + line, fields.len())
+            .map_err(Malformed::Http)?;
+        let (span, _) =
+            crate::wire::field_layout(offset, name.len(), value, limits.max_head_bytes())
+                .map_err(|_| Malformed::Http(limits.over_head()))?;
+        fields.push(span);
+        Ok(())
+    };
     if let Some(a) = authority {
-        crate::wire::write_field(synth, "host", a);
+        record(bytes.len(), b"host", a.len())?;
+        crate::wire::write_field(&mut bytes, "host", a);
     }
     let mut cookies = 0usize;
     for f in list.iter() {
@@ -363,10 +381,18 @@ fn map(
             cookies += 1;
             continue;
         }
-        crate::wire::write_field(synth, f.name, f.value);
+        record(bytes.len(), f.name, f.value.len())?;
+        crate::wire::write_field(&mut bytes, f.name, f.value);
     }
     if cookies > 0 {
-        crate::wire::write_field_parts(synth, b"cookie", |out| {
+        let len = list
+            .iter()
+            .filter(|f| f.name == b"cookie")
+            .map(|f| f.value.len())
+            .sum::<usize>()
+            + (cookies - 1) * crate::wire::COOKIE_SEPARATOR.len();
+        record(bytes.len(), b"cookie", len)?;
+        crate::wire::write_field_parts(&mut bytes, b"cookie", |out| {
             let mut first = true;
             for f in list.iter().filter(|f| f.name == b"cookie") {
                 if !first {
@@ -380,25 +406,26 @@ fn map(
     // An open CONNECT stream carries tunnel data, even when the
     // HTTP/1.1 rendering of an extended CONNECT says GET.
     if !tunnel && !end_stream && !has_content_length {
-        synth.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        record(bytes.len(), b"transfer-encoding", b"chunked".len())?;
+        crate::wire::push_framing(&mut bytes, crate::body::Encoder::Chunked);
     }
-    synth.extend_from_slice(b"\r\n");
-
-    slots.clear();
-    // Two more than were sent, for a `host` and a `transfer-encoding`.
-    slots.resize(list.len() + 2, FieldSpan::default());
-    let parsed = match parse_request_head(synth, limits, slots) {
-        Ok(Parsed::Complete { head, .. }) => head,
-        Ok(_) => return Err(Malformed::Http(crate::PeerError::UnexpectedEof)),
-        Err(ParseError::Peer(e)) => return Err(Malformed::Http(e)),
-        Err(ParseError::FewSlots) => unreachable!("a slot for each field"),
-    };
-    let view = parsed.view();
+    let tail = budget.head_line(bytes.len() - start, bytes.len(), limits);
+    if tail.left < 2 {
+        return Err(Malformed::Http(tail.error));
+    }
+    bytes.extend_from_slice(b"\r\n");
+    let head = OwnedRequestHead::indexed(
+        crate::headers::FieldBlock { bytes, fields },
+        start - 2,
+        limits,
+    )
+    .map_err(Malformed::Http)?;
+    let view = head.view();
     let content_length = view.content_length();
     if (end_stream || tunnel) && content_length.is_some_and(|n| n != 0) {
         return Err(Malformed::ContentLength);
     }
-    let head = view.to_owned();
+    let kind = view.parts().2.method;
     Ok(Mapped {
         head,
         scheme,
@@ -406,7 +433,7 @@ fn map(
         method: if extended_connect {
             Kind::Connect
         } else {
-            view.parts().2.method
+            kind
         },
         protocol: p.protocol.map(Box::from),
     })
@@ -573,14 +600,7 @@ mod tests {
     }
 
     fn map(fields: &[(&[u8], &[u8])], end: bool) -> Result<Mapped, Malformed> {
-        super::map(
-            &list(fields),
-            end,
-            false,
-            &Limits::new(),
-            &mut vec![],
-            &mut vec![],
-        )
+        super::map(&list(fields), end, false, &Limits::new())
     }
 
     const BASE: [(&[u8], &[u8]); 4] = [

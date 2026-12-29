@@ -101,7 +101,7 @@ use std::{
 };
 
 use crate::{
-    FieldSpan, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, PeerError, Setting,
+    InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, PeerError, Setting,
     limits::validate, method::Kind, redact::Hidden, tuning,
 };
 use budget::{Bound, Ledger, Paid};
@@ -1202,8 +1202,6 @@ pub struct Connection<R: Role> {
     // An outbound head can interleave with an inbound CONTINUATION chain.
     outbound: Vec<u8>,
     collecting: Option<Block>,
-    synth: Vec<u8>,
-    slots: Vec<FieldSpan>,
     limits: Limits,
     streams: BTreeMap<u32, Stream<R::StreamState>>,
     recent_resets: Ordered<Late>,
@@ -1342,8 +1340,6 @@ impl<R: Role> Connection<R> {
             block: Vec::new(),
             outbound: Vec::new(),
             collecting: None,
-            synth: Vec::new(),
-            slots: Vec::new(),
             limits: config
                 .request_limits
                 .with_max_body(crate::BodyLimit(u64::MAX)),
@@ -1598,11 +1594,6 @@ impl<R: Role> Connection<R> {
             self.block.clear();
         }
         self.outbound.clear();
-        self.synth.clear();
-        self.slots.clear();
-        if self.slots.capacity() * size_of::<FieldSpan>() > retained_bytes {
-            self.slots.shrink_to_fit();
-        }
         self.list.shrink_above(retained_bytes);
         if self.streams.is_empty() && ordered::release_roots(retained_bytes) {
             self.streams = BTreeMap::new();
@@ -1618,7 +1609,6 @@ impl<R: Role> Connection<R> {
             &mut self.out,
             &mut self.block,
             &mut self.outbound,
-            &mut self.synth,
         ] {
             if buffer.is_empty() && buffer.capacity() > retained_bytes {
                 buffer.shrink_to_fit();

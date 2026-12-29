@@ -374,6 +374,10 @@ impl SectionBudget {
     pub(crate) fn line(&self, used: usize) -> ByteBudget {
         self.bytes.after(used).tighter(self.line)
     }
+    pub(crate) fn head_line(&self, used: usize, offset: usize, limits: &Limits) -> ByteBudget {
+        self.line(used)
+            .tighter(ByteBudget::new(limits.over_head()).after(offset))
+    }
     pub(crate) fn check(&self, bytes: usize, previous: usize) -> Result<(), PeerError> {
         if bytes.saturating_add(2) > self.bytes.left {
             return Err(self.bytes.error);
@@ -490,12 +494,11 @@ impl LineScan {
         }
         let section = SectionBudget::new(limits, kind == HeadKind::Trailer);
         loop {
-            let mut allowance = section.line(self.field_bytes);
-            if kind == HeadKind::Head {
-                allowance = allowance.tighter(
-                    ByteBudget::new(limits.over_head()).after(self.skipped + self.line_start),
-                );
-            }
+            let allowance = if kind == HeadKind::Head {
+                section.head_line(self.field_bytes, self.skipped + self.line_start, limits)
+            } else {
+                section.line(self.field_bytes)
+            };
             let budget = allowance.left;
             let start = self.line_start;
             // A line is read at once when its search has not begun, which is

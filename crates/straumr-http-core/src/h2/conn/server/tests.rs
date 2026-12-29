@@ -2021,23 +2021,18 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     }
     assert_eq!(events.len(), 2);
     assert_eq!(
-        [
-            conn.input.capacity(),
-            conn.synth.capacity(),
-            conn.slots.capacity(),
-            conn.list.len(),
-        ],
-        [0; 4],
+        [conn.input.capacity(), conn.list.len(),],
+        [0; 2],
         "nothing is left in them"
     );
     // An ordinary request leaves nothing that is worth giving back, whatever the limit is
     // for the section of a large one.
     run_ok(&mut conn, &c.get(5, "/c").take());
-    let kept = |conn: &ServerConn| (conn.list.allocations(), conn.slots.as_ptr());
+    let kept = |conn: &ServerConn| conn.list.allocations();
     let before = kept(&conn);
     conn.shrink_idle_above(4096);
     assert_eq!(kept(&conn), before);
-    assert_ne!(before.0, [0; 2]);
+    assert_ne!(before, [0; 2]);
     let sent = conn.send_headers(sid(1), crate::status::OK, &[], true);
     assert_eq!(sent, Ok(ResponsePlan::Ended));
     conn.shrink_idle_above(0);

@@ -342,6 +342,14 @@ impl OwnedRequestHead {
         check_target(Kind::from(method), target.as_bytes())?;
         let line = crate::wire::request_line(method.as_str().as_bytes(), target.as_bytes());
         let (block, start_line) = parts::build(&line, fields, limits)?;
+        Self::indexed(block, start_line, limits)
+    }
+
+    pub(crate) fn indexed(
+        block: crate::headers::FieldBlock,
+        start_line: usize,
+        limits: &Limits,
+    ) -> Result<Self, PeerError> {
         let info = interpret_request(&block.bytes, start_line, &block.fields, limits)?;
         Ok(Self {
             block,

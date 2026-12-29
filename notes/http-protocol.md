@@ -170,16 +170,6 @@ Use one structured field failure with section, insertion or input index and caus
 
 Move method, target, field roles, status, announcement and common head views into a message layer within http-core. Keep HTTP/1 line framing, connection persistence, preface recognition and transfer coding below it. At present HTTP/2 imports `write::Announced` from a module implementing ServerConn methods, `http_types.rs` routes generic map collection through HTTP/2 HeaderField, and `limits.rs` depends on frame and HPACK constants while estimating HTTP/2 list room from HTTP/1 line costs. Move the shared borrowed field including sensitivity above both protocols. Put protocol-specific bounds with the protocol and the conversion budget with the mapper that incurs it. Preserve a common public configuration error vocabulary.
 
-## MSG-045 - An HTTP/2 request is written as HTTP/1.1 text and parsed again
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-The largest payoff is `h2/conn/fields.rs::map`. It renders an HTTP/1.1 request, joins cookies, creates a Host, sometimes invents chunked transfer encoding, maps extended CONNECT to GET, allocates slots, parses the rendering, then copies it to an owned head. The true method, scheme and protocol travel separately. `straumr-server/src/web/h2.rs::request` uses that rendering's framing and expectations. Build a common indexed head directly from validated sections with explicit body extent, original method, application projection and provenance. Keep a deliberate HTTP/1 rendering adapter for callers that require raw text. Account for both the HTTP/2 list and the existing rendered limits before accepting a mapped message. Preserve duplicate checks, cookie joining, authority agreement, error precedence and the distinction between open DATA and a tunnel. Removing the intermediate rendering must not remove the interpreter's checks.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Split `conn/fields.rs` into shared field rules, request-form validation, HTTP/1 projection and response planning. Keep reusing the HTTP/1 parser while separating the projection from the actual request identity. Long term, extract the common interpretation and limit operations from the HTTP/1 parser so the projector can build an owned head from checked parts without serializing, scanning and copying a temporary HTTP/1 message. Require the same host checks, cookie joining, synthesized framing, field order and first-limit results before removing the current round trip. Keep `outgoing::Section`'s validate-before-encoding boundary. Its refusal tests verify that a failed send leaves even pending HPACK size updates untouched.
-
 ## MSG-046 - Storage, preparation and state of an exchange share modules
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
@@ -216,12 +206,6 @@ Model never-indexing as a property of the value that moves. `RequestMarks::recei
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `fields::check_response` and `Section::response` independently exclude 101. Client response_block and Section::response independently forbid informational END_STREAM and a final end with a positive required body. `../status.rs::response_kind`, must_be_empty, `../write.rs::OutgoingBody::announce` and ResponseFraming::new already own useful parts. Put HTTP/2 status eligibility and the final framing decision around those owners in one typed head plan. Make direction explicit. Outgoing 204 refuses Content-Length, incoming 204 parses a valid length but requires zero content. Successful CONNECT ignores received length and forbids sending one. The 205 empty-content restriction is deliberately sender-only in status.rs. These are real asymmetries to preserve, not evidence that one side should blindly adopt the other's checks.
-
-## MSG-054 - Mapping fields relies on a count made by hand
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Field mapping relies on a hand-counted impossibility.** `conn/fields.rs::map` sizes slots as list length plus two and calls `unreachable!` on `FewSlots`. Its argument is the current synthesis of host and chunked framing. The rendering duplicates the exact chunked line from `../wire.rs::push_framing`. Use that writer and have the rendering count emitted fields or own a growable parser workspace. Keep an unexpected shortage distinguishable from a peer error. Test the maximum additions with and without cookies and a supplied host. The peer-facing panic lint described in `docs/lints.md` does not cover this module. No actual shortage was established.
 
 ## MSG-055 - An incomplete field list looks like a complete one
 
