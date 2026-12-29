@@ -460,11 +460,11 @@ fn email_in_subtree_semantics() {
         &"a@victim.example".into()
     ));
     assert!(super::uri_in_subtree(
-        "https://victim.example./x",
+        &[true, false].map(|mode| super::uri_host("https://victim.example./x", mode)),
         &"victim.example".into()
     ));
     assert!(super::uri_in_subtree(
-        "https://a.victim.example.:443/",
+        &[true, false].map(|mode| super::uri_host("https://a.victim.example.:443/", mode)),
         &".victim.example".into()
     ));
 }

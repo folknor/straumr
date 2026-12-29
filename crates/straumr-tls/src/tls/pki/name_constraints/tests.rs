@@ -729,3 +729,30 @@ fn every_plausible_common_name_is_constrained_on_a_sanless_server_leaf() {
         leaf_under(nc(), &subject, &[Dns("www.corp.example".into())]).unwrap();
     }
 }
+
+#[test]
+fn charged_names_follow_the_role_and_mail_selection() {
+    use crate::x509::GeneralName::{Dns, Email};
+    let ca = DistinguishedName::common_name("ca");
+    let subject = DistinguishedName::common_name("www.corp.example");
+    for (san, mail, legacy) in [
+        (vec![], 1, 1),
+        (vec![Dns("www.corp.example".into())], 1, 0),
+        (vec![Email("san@corp.example".into())], 0, 0),
+    ] {
+        let (_, _, leaf) = build_nc_chain(None, None, &ca, &[], &subject, &san, &[]);
+        let mut fields = Certificate::decode_fields(leaf.to_der()).unwrap();
+        fields.subject_emails.push("subject@corp.example".into());
+        for role in [None, Some(ChainPurpose::Client), Some(ChainPurpose::Server)] {
+            let names = Names::select(&fields, role);
+            let cn = if role == Some(ChainPurpose::Server) {
+                legacy
+            } else {
+                0
+            };
+            assert_eq!(names.candidates.len(), cn);
+            assert_eq!(names.fallback.len(), mail);
+            assert_eq!(names.cost(), 1 + san.len() + cn + mail);
+        }
+    }
+}

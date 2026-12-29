@@ -7,25 +7,52 @@ use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, NameValue, cert::CertFi
 use alloc::{string::String, vec::Vec};
 use straumr_crypto::der::Oid;
 
+use crate::x509::cert::ChainPurpose;
+
+struct Names<'a> {
+    cert: &'a CertFields<'a>,
+    legacy_server: bool,
+    candidates: &'a [String],
+    fallback: &'a [String],
+}
+
+impl<'a> Names<'a> {
+    fn select(cert: &'a CertFields<'a>, leaf: Option<ChainPurpose>) -> Self {
+        let legacy_server = leaf == Some(ChainPurpose::Server) && cert.san.count == 0;
+        Self {
+            cert,
+            legacy_server,
+            candidates: if legacy_server {
+                &cert.common_names
+            } else {
+                &[]
+            },
+            fallback: if cert.san.emails.is_empty() {
+                &cert.subject_emails
+            } else {
+                &[]
+            },
+        }
+    }
+
+    // Charge the subject even when empty, all SANs including unhandled
+    // forms, and every selected CN before filtering for DNS syntax.
+    fn cost(&self) -> usize {
+        self.cert.san.count + 1 + self.candidates.len() + self.fallback.len()
+    }
+}
+
 /// Charge all comparisons on this edge to the shared search budget.
 pub(super) fn check_names(
     cert: &CertFields<'_>,
     in_scope: &[&crate::x509::NameConstraints],
-    server_leaf: bool,
+    leaf: Option<ChainPurpose>,
     work: &mut super::search::Work,
 ) -> Result<(), CertificateReason> {
     if in_scope.is_empty() {
         return Ok(());
     }
-    // Charge the subject DN even when empty, plus every candidate CN
-    // before filtering for DNS syntax.
-    let mut names = cert.san.count + 1;
-    if server_leaf && cert.san.count == 0 {
-        names += cert.common_names.len();
-    }
-    if cert.san.emails.is_empty() {
-        names += cert.subject_emails.len();
-    }
+    let names = Names::select(cert, leaf);
     for nc in in_scope {
         for set in [&nc.excluded, &nc.permitted] {
             let count = set.dns.len()
@@ -33,10 +60,10 @@ pub(super) fn check_names(
                 + set.email.len()
                 + set.uri.len()
                 + set.directory.len();
-            work.compare_names(names, count)?;
+            work.compare_names(names.cost(), count)?;
         }
     }
-    enforce_constraints_on_cert(cert, in_scope, server_leaf)
+    enforce_constraints_on_cert(names, in_scope)
 }
 
 /// Enforces the accumulated, in-scope name constraints (`active`) against a
@@ -91,22 +118,24 @@ pub(super) fn check_names(
 /// to exist. Intermediates are exempt: their names are never authenticated,
 /// and a CA certificate carries no SAN as a rule.
 fn enforce_constraints_on_cert(
-    cert: &CertFields<'_>,
+    Names {
+        cert,
+        candidates,
+        fallback,
+        legacy_server,
+    }: Names<'_>,
     active: &[&crate::x509::NameConstraints],
-    server_leaf: bool,
 ) -> Result<(), CertificateReason> {
     let san = &cert.san;
-    let has_san = san.count != 0;
     let ips = &san.ips;
-    let uris = &san.uris;
+    let uris: Vec<_> = san
+        .uris
+        .iter()
+        .map(|uri| [uri_host(uri, true), uri_host(uri, false)])
+        .collect();
     let forms = san.forms;
 
     // Conservatively constrain legacy CN assertions without authenticating them.
-    let candidates = if server_leaf && !has_san {
-        cert.common_names.as_slice()
-    } else {
-        &[]
-    };
     let common_names: Vec<_> = candidates
         .iter()
         .map(String::as_str)
@@ -115,11 +144,6 @@ fn enforce_constraints_on_cert(
     let dns = san.dns.iter().copied().chain(common_names.iter().copied());
     // RFC 5280 §4.2.1.10 falls back to all subject emailAddress attributes
     // only in the absence of an rfc822Name.
-    let fallback = if san.emails.is_empty() {
-        cert.subject_emails.as_slice()
-    } else {
-        &[]
-    };
     let emails = san
         .emails
         .iter()
@@ -143,7 +167,7 @@ fn enforce_constraints_on_cert(
     // CN. A SAN holding only names of other forms is not nameless - those
     // names are simply of forms a dNSName / iPAddress subtree does not
     // restrict.
-    if server_leaf && !has_san && common_names.is_empty() {
+    if legacy_server && common_names.is_empty() {
         let any_permitted_host = active
             .iter()
             .any(|nc| !nc.permitted.dns.is_empty() || !nc.permitted.ip.is_empty());
@@ -200,7 +224,7 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Email));
         }
         if (!nc.permitted.uri.is_empty() || !nc.excluded.uri.is_empty())
-            && !uris.iter().all(|uri| uri_names_host(uri))
+            && !uris.iter().all(uri_names_host)
         {
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
@@ -407,17 +431,17 @@ fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
     Some(host)
 }
 
+type UriHosts<'a> = [Option<&'a str>; 2];
+
 /// Whether `uri` has a host name that a URI subtree can be compared with, in
 /// both readings of [`uri_host`]. RFC 5280 §4.2.1.10: under a URI constraint a
 /// URI without an authority, or with an IP address in it, MUST be refused. A
 /// host in another spelling (`victim%2eexample`) would escape an excluded
 /// subtree just the same. A single label counts as a name, as in the trust
 /// domains of SPIFFE.
-fn uri_names_host(uri: &str) -> bool {
-    [true, false].into_iter().all(|backslash_ends_authority| {
-        uri_host(uri, backslash_ends_authority)
-            .is_some_and(|host| is_plain_host(strip_trailing_dot(host)))
-    })
+fn uri_names_host(uri: &UriHosts<'_>) -> bool {
+    uri.iter()
+        .all(|reading| reading.is_some_and(|host| is_plain_host(strip_trailing_dot(host))))
 }
 
 /// True if the host component of `uri` falls within the URI subtree `base`
@@ -425,9 +449,9 @@ fn uri_names_host(uri: &str) -> bool {
 /// name component ([`uri_host`]) matches no subtree. Used for `permitted`
 /// subtrees, so it fails closed: when a `\` makes the host ambiguous, both
 /// readings must fall within `base`.
-fn uri_in_subtree(uri: &str, base: &HostSubtree) -> bool {
-    uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
-        && uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
+fn uri_in_subtree(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
+    uri.iter()
+        .all(|reading| reading.is_some_and(|host| host_in_subtree(host, base)))
 }
 
 /// Whether `uri` falls within the `excluded` URI subtree `base`. Fails
@@ -435,10 +459,9 @@ fn uri_in_subtree(uri: &str, base: &HostSubtree) -> bool {
 /// authority falls within `base` (see [`uri_host`]); without a backslash the
 /// two readings coincide and this is [`uri_in_subtree`]. A `base` that cannot
 /// be read excludes every URI.
-fn uri_excluded_hit(uri: &str, base: &HostSubtree) -> bool {
+fn uri_excluded_hit(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
     matches!(base, HostSubtree::Invalid)
-        || uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
-        || uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
+        || uri.iter().flatten().any(|host| host_in_subtree(host, base))
 }
 
 /// A prepared attribute. An undefined comparison still requires equal OIDs.
@@ -679,7 +702,7 @@ fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
     in_directory(&dn_rdns(name), &dn_rdns(base), fail_closed)
 }
 
-/// Apply the SAN dNSName rules to the common name used for CN fallback.
+/// A legacy CN that constraints must cover, never an authenticated identity.
 pub(super) fn cn_is_plausible_dns_name(cn: &str) -> bool {
     crate::x509::cert::dns_san_name(cn.as_bytes()).is_ok()
 }

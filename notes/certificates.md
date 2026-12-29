@@ -333,18 +333,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 **Name preparation is distributed.** `src/ident.rs` encodes the ASCII alphabet negatively in `DENIED` and positively in `is_plain_host`. The exhaustive ASCII test checks the reference parser against another positive spelling. `strip_trailing_dot` preserves the bare root, while `looks_like_ip_literal` and `has_empty_dns_label` use a direct strip. The parser already strips before calling the numeric classifier. The predicates have distinct contracts, including different treatment of edge hyphens and label lengths. Name the common alphabet and root-dot operation, expose separately typed normalized references and comparable ASCII labels, and extend the exhaustive test across the shared alphabet with explicit exceptions for grammar and the root. Keep the original input checks for empty labels.
 
-## CERT-062 - Accounting and evaluation of name constraints choose the names separately
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Constraint accounting and evaluation independently choose the names.** `check_names` counts the subject allowance, SANs and fallback mail addresses. `enforce_constraints_on_cert` independently selects fallback mail, CN and directory names. It calls the server-leaf flag `is_leaf`, though client leaves do not get this rule. `cn_is_plausible_dns_name` calls this "CN fallback" even though authentication only uses SANs. Give both operations one prepared view with an explicit role and a documented conservative cost. Test charged counts and selected forms for server and client leaves with and without SAN and subject mail. Preserve the conservative charge. In `uri_names_host`, `uri_in_subtree` and `uri_excluded_hit` the two interpretations of an authority are independently enumerated and reparsed per subtree. Prepare the pair once and express the required all/any decisions over that pair. Existing ambiguous-authority cases can enforce both decisions.
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`check_names` manually lists five subtree vectors and repeats the subject-email fallback from `enforce_constraints_on_cert`. The latter separately lists each form in excluded and permitted evaluation. `x509/name_constraints.rs` owns the form set and subtree decoding, and `SubjectAltNames::add` owns SAN projection. The five supported forms agree today. The charge is deliberately coarse, including a subject allowance. Give the projected names and subtree collections their own cost methods and require an exhaustive decision per `GeneralNameForm` for supported comparison or unsupported-form intersection. Preserve per-CA permitted sets, excluded precedence and the conservative accounting contract.
-
-`uri_names_host`, `uri_in_subtree` and `uri_excluded_hit` independently request both readings of a backslash and reparse per base. They agree on the readings. Construct a checked pair of hosts once when URI constraints apply. Require both for permission and either for exclusion. Likewise parse a constrained mailbox once. The preflight splits at the first at-sign and rules out another, while `email_in_subtree` splits at the last. They agree after preflight. The constraint grammar in `EmailSubtree::from` is a different input language.
-
 ## CERT-064 - A directory name is walked by two pieces of code
 
 *Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*

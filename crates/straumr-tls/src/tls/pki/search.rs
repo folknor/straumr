@@ -471,7 +471,7 @@ impl<'a> PathState<'a> {
                 .remaining
                 .checked_sub(1)
                 .ok_or(CertificateReason::PathLen)?;
-            check_names(&child.cert, &self.names, false, work)?;
+            check_names(&child.cert, &self.names, None, work)?;
         }
         let ca = &child.cert.constraints;
         next.constrain(ca, &ca.names, CaRole::Intermediate)?;
@@ -486,12 +486,7 @@ impl<'a> PathState<'a> {
         if work.closures > VERIFY_LIMITS.closures {
             return Err(CertificateReason::Limit(PathLimit::Closures));
         }
-        check_names(
-            &leaf.cert,
-            &self.names,
-            self.purpose == ChainPurpose::Server,
-            work,
-        )?;
+        check_names(&leaf.cert, &self.names, Some(self.purpose), work)?;
         self.policies.finish(&leaf.cert.policies)
     }
 
