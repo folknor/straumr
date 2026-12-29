@@ -619,20 +619,27 @@ impl Config {
 
     /// Effective [`reset_budget`](Self::reset_budget) as (burst, rate).
     #[must_use]
-    pub const fn get_reset_budget(&self) -> (u32, u32) {
-        (self.reset_burst(), self.reset_rate)
+    pub const fn get_reset_budget(&self) -> ResetBudget {
+        ResetBudget {
+            burst: self.reset_burst(),
+            per_response: self.reset_rate,
+        }
     }
 
     /// Effective [`control_budget`](Self::control_budget) as (burst, rate).
     #[must_use]
-    pub const fn get_control_budget(&self) -> (u32, u32) {
-        (self.control_burst(), self.control_rate)
+    pub const fn get_control_budget(&self) -> ControlBudget {
+        ControlBudget {
+            burst: self.control_burst(),
+            per_work: self.control_rate,
+        }
     }
 
     /// Output budget for [`send_data`](ServerConn::send_data), including
     /// DATA frame headers (default 256 KiB, and no less than a frame
-    /// takes that carries one byte). Field sections, control frames and empty end
-    /// markers can still go out when the buffer is full.
+    /// takes that carries one byte). Control frames and empty end markers
+    /// remain available. Field sections have a separate 256 KiB limit and
+    /// wait while at least that much output is queued.
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_output(mut self, n: u32) -> Result<Self, InvalidLimit> {
@@ -859,6 +866,19 @@ pub enum Probe {
     Finished,
 }
 
+/// Reset credits earned per completed response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetBudget {
+    pub burst: u32,
+    pub per_response: u32,
+}
+/// Control credits earned per unit of useful work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlBudget {
+    pub burst: u32,
+    pub per_work: u32,
+}
+
 /// Identity of a field block within one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockId(u64);
@@ -979,11 +999,7 @@ struct Stream<S> {
     /// Body bytes the peer may still send, and bytes handed out not yet
     /// released.
     recv_window: i64,
-    held: u32,
-    /// Bytes that arrive now are parked, and those that were and are still not
-    /// released: the connection has them back already.
-    parks: bool,
-    parked: u32,
+    credit: ReceiveCredit,
     unreleased: u32,
     send_window: i64,
     wants_write: bool,
@@ -1017,18 +1033,53 @@ impl Late {
     }
 }
 
-impl<S> Stream<S> {
+#[derive(Default, Debug)]
+struct ReceiveCredit {
+    held: u32,
+    parked: u32,
+    parks: bool,
+}
+struct Released {
+    stream: u32,
+    connection: u32,
+}
+impl ReceiveCredit {
+    fn receive(&mut self, n: u32) -> u32 {
+        if self.parks {
+            self.parked += n;
+            n
+        } else {
+            self.held += n;
+            0
+        }
+    }
+    fn park(&mut self, on: bool) -> u32 {
+        self.parks = on;
+        if !on {
+            return 0;
+        }
+        let held = std::mem::take(&mut self.held);
+        self.parked += held;
+        held
+    }
+    fn retire(self) -> u32 {
+        self.held
+    }
     /// Up to `n` bytes that were handed out and are done with: how many of them
     /// were parked, and how many the connection has yet to get back.
-    fn take(&mut self, n: usize) -> (u32, u32) {
+    fn take(&mut self, n: usize) -> Released {
         let n = u32::try_from(n).unwrap_or(u32::MAX);
         let parked = n.min(self.parked);
         let held = (n - parked).min(self.held);
         self.parked -= parked;
         self.held -= held;
-        (parked, held)
+        Released {
+            stream: parked + held,
+            connection: held,
+        }
     }
-
+}
+impl<S> Stream<S> {
     fn take_writable(&mut self) -> bool {
         !self.local_ended && self.send_window > 0 && std::mem::take(&mut self.wants_write)
     }
@@ -1569,9 +1620,7 @@ impl<R: Role> Connection<R> {
             request_length: None,
             sent: 0,
             recv_window: i64::from(self.config.stream_window),
-            held: 0,
-            parks: false,
-            parked: 0,
+            credit: ReceiveCredit::default(),
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
@@ -2172,24 +2221,22 @@ impl<R: Role> Connection<R> {
     /// Resets an open stream for the peer's error. `ended` is whether the frame
     /// at fault also ended the stream, so that nothing can follow it.
     fn reset_for_peer(&mut self, stream: StreamId, error: StreamError, ended: bool) -> Handled {
-        self.give_up(stream, error.code(), Some(error), ended)
-    }
-
-    /// Without a `cause` there is no event: the rejection had its own.
-    fn give_up(
-        &mut self,
-        stream: StreamId,
-        code: ErrorCode,
-        cause: Option<StreamError>,
-        ended: bool,
-    ) -> Handled {
+        let code = error.code();
+        let rejection_only = if let StreamError::Fields(reason) = error
+            && R::CLIENT
+        {
+            self.events.push_back(Queued::Rejected { stream, reason });
+            code == ErrorCode::CANCEL
+        } else {
+            false
+        };
         let paid = self.charge_reset(stream);
         self.answer(&Frame::RstStream { stream, code })?;
         if let Some(mut s) = self.streams.remove(&stream.value()) {
             s.peer_ended |= ended;
             self.remember(stream, &s);
-            self.release_connection(s.held);
-            if let Some(error) = cause {
+            self.release_connection(s.credit.retire());
+            if !rejection_only {
                 self.events.push_back(Queued::Reset {
                     stream,
                     outcome: ResetOutcome::Other(ResetCause::Local(error)),
@@ -2352,13 +2399,7 @@ impl<R: Role> Connection<R> {
                     self.ledger.control()?
                 };
                 let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                let parked = if s.parks {
-                    s.parked = s.parked.saturating_add(data_len);
-                    data_len
-                } else {
-                    s.held = s.held.saturating_add(data_len);
-                    0
-                };
+                let parked = s.credit.receive(data_len);
                 // Padding is never handed out, so it goes back at once. Even
                 // without any, this frame may have used up what the peer had
                 // left, so that it needs the credit released before.
@@ -2470,7 +2511,7 @@ impl<R: Role> Connection<R> {
                 }
                 // Body bytes the application still held go back to
                 // the connection window.
-                self.release_connection(s.held);
+                self.release_connection(s.credit.retire());
                 self.events.push_back(Queued::Reset {
                     stream,
                     outcome: Self::peer_outcome(&s, ResetCause::Peer(code)),
@@ -2602,7 +2643,7 @@ impl<R: Role> Connection<R> {
                         if let Some(s) = self.streams.remove(&id) {
                             // A server that had begun to answer it may go on.
                             self.remember(StreamId::masked(id), &s);
-                            self.release_connection(s.held);
+                            self.release_connection(s.credit.retire());
                             self.events.push_back(Queued::Reset {
                                 stream: StreamId::masked(id),
                                 outcome: Self::peer_outcome(
@@ -2683,12 +2724,6 @@ impl<R: Role> Connection<R> {
             .get(&stream.value())
             .is_some_and(|s| !s.peer_ended && s.response == Some(ResponseFraming::Tunnel))
         {
-            if R::CLIENT {
-                self.events.push_back(Queued::Rejected {
-                    stream,
-                    reason: Rejection::Malformed(Malformed::TunnelHeaders),
-                });
-            }
             return self.reset_for_peer(
                 stream,
                 StreamError::Fields(Rejection::Malformed(Malformed::TunnelHeaders)),
@@ -2736,7 +2771,7 @@ impl<R: Role> Connection<R> {
             .is_some_and(|s| s.peer_ended && s.local_ended)
             && let Some(s) = self.streams.remove(&stream.value())
         {
-            self.release_connection(s.held);
+            self.release_connection(s.credit.retire());
             self.hold_slot(stream, s.last_output_end);
         }
     }
@@ -2792,9 +2827,9 @@ impl<R: Role> Connection<R> {
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };
-        let (parked, held) = s.take(n);
-        self.stream_released(stream, parked + held);
-        self.release_connection(held);
+        let credit = s.credit.take(n);
+        self.stream_released(stream, credit.stream);
+        self.release_connection(credit.connection);
     }
 
     /// Whether the application leaves this stream's body alone for now, such as
@@ -2811,12 +2846,8 @@ impl<R: Role> Connection<R> {
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };
-        s.parks = on;
-        if on {
-            let held = std::mem::take(&mut s.held);
-            s.parked += held;
-            self.release_connection(held);
-        }
+        let returned = s.credit.park(on);
+        self.release_connection(returned);
     }
 
     /// Gives `n` bytes handed out in [`Event::Data`] back to the peer's
@@ -2827,8 +2858,8 @@ impl<R: Role> Connection<R> {
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };
-        let (_, held) = s.take(n);
-        self.release_connection(held);
+        let credit = s.credit.take(n);
+        self.release_connection(credit.connection);
     }
 
     /// How many body bytes the peer takes now on this stream, by the stream's
@@ -3063,7 +3094,7 @@ impl<R: Role> Connection<R> {
             self.write_frame(&Frame::RstStream { stream, code });
             self.hold_slot(stream, self.written());
             self.remember(stream, &s);
-            self.release_connection(s.held);
+            self.release_connection(s.credit.retire());
         }
     }
 }

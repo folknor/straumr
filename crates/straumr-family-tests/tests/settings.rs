@@ -322,11 +322,17 @@ fn guide_http_core() {
                     ),
                     (
                         method!(Config::reset_budget),
-                        format!("{}, {} for each response", resets.0, resets.1),
+                        format!(
+                            "{}, {} for each response",
+                            resets.burst, resets.per_response
+                        ),
                     ),
                     (
                         method!(Config::control_budget),
-                        format!("{}, {} for each piece of work", controls.0, controls.1),
+                        format!(
+                            "{}, {} for each piece of work",
+                            controls.burst, controls.per_work
+                        ),
                     ),
                     (
                         method!(Config::try_max_unread_answers),
@@ -387,8 +393,20 @@ fn guide_http_core_dependent_defaults() {
     }
     for (streams, counted) in [(1, 100), (150, 150)] {
         let changed = c.try_max_concurrent_streams(streams).unwrap();
-        assert_eq!(changed.get_reset_budget(), (2 * counted, 4));
-        assert_eq!(changed.get_control_budget(), (10 * counted, 10));
+        assert_eq!(
+            changed.get_reset_budget(),
+            straumr_http_core::h2::conn::ResetBudget {
+                burst: 2 * counted,
+                per_response: 4
+            }
+        );
+        assert_eq!(
+            changed.get_control_budget(),
+            straumr_http_core::h2::conn::ControlBudget {
+                burst: 10 * counted,
+                per_work: 10
+            }
+        );
         assert_eq!(changed.get_max_unread_answers(), 10 * counted);
     }
 }

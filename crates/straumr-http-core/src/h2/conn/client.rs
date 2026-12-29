@@ -55,7 +55,6 @@ impl Connection<Client> {
             return self.reset_for_peer(stream, StreamError::StreamClosed, end_stream);
         }
         let reject = |this: &mut Self, reason: Rejection| -> Handled {
-            this.events.push_back(Queued::Rejected { stream, reason });
             this.reset_for_peer(stream, StreamError::Fields(reason), end_stream)
         };
         let most = self.config.get_max_header_list_size();
@@ -87,11 +86,8 @@ impl Connection<Client> {
         }
         if status.status.is_informational() {
             if s.role.interim == self.config.max_interim {
-                self.events.push_back(Queued::Rejected {
-                    stream,
-                    reason: Rejection::OverLimit(OverLimit::interim(self.config.max_interim)),
-                });
-                return self.give_up(stream, ErrorCode::CANCEL, None, false);
+                let reason = Rejection::OverLimit(OverLimit::interim(self.config.max_interim));
+                return reject(self, reason);
             }
             let size = s.role.interim_size.saturating_add(self.list.size());
             if size > most as usize {

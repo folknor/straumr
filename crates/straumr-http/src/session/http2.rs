@@ -633,7 +633,7 @@ mod tests {
     fn too_many_bad_responses_retire_the_connection() {
         let now = Instant::now();
         let cfg = Settings::new(Config::default()).unwrap();
-        let (burst, _) = cfg.h2.get_reset_budget();
+        let burst = cfg.h2.get_reset_budget().burst;
         let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut wire = Vec::new();
         frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();

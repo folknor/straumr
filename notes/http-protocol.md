@@ -119,14 +119,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 Replace `send_data(..., end_stream: bool) -> Result<usize, SendError>` with a typed offer and outcome recording accepted bytes, whether the end was committed and whether to await writability. Zero today covers a blocked nonempty write, a no-op and a successfully queued empty end. For partial writes check the entire offer against the remaining length as today, then debit only the accepted prefix. Split SendError::Body into content forbidden, length exceeded, premature end and continuation expectation without a body. StreamError::BodyLength also loses whether the total exceeded or fell short. Most errors here already have typed causes. These distinctions are currently lost even by walking the source chain.
 
-## MSG-061 - What follows a rejected section is chosen in several places
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`conn/error.rs::StreamError::code` already maps Fields(TooManyStreams) to REFUSED_STREAM, Fields(OverLimit(Interim)) to CANCEL and other field errors to PROTOCOL_ERROR. `server.rs::request_block` chooses REFUSED_STREAM and PROTOCOL_ERROR itself for refuse. `client.rs::response_block` chooses CANCEL itself for give_up. Its ordinary reject closure and `mod.rs::field_block` for tunnel headers each queue Rejected and then call reset_for_peer. Server trailers instead arrive through reset_for_peer alone. The code choices agree, including the distinction between interim count and cumulative interim bytes. The server test `a_refused_section_has_the_code_that_its_rejection_documents` checks agreement but cannot enforce it for future reasons.
-
-Give a typed rejection disposition the only mapping to code and event sequence. Separate unopened refusal, answerable oversized request, and failure of an open exchange. Make refuse and give_up consume that disposition with no independent code parameter. Preserve explicit application resets. A client currently gets Rejected followed by Reset for most field errors, Rejected alone for excessive interim count. `straumr-http/src/session/http2.rs::poll` maps both event kinds to ExchangeEvent::Failed. Prefer one terminal event with reason and reset origin together. Keep the connection-wide ResetsSpent ordering tested in the budget suites.
-
 ## MSG-062 - Budgets lose their size and are listed several times, and two limits of the client become one
 
 *Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -150,12 +142,6 @@ Give a typed rejection disposition the only mapping to code and event sequence. 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 Keep StreamId for the 31-bit wire space including zero. Add nonzero stream IDs for stream-only frames and a client-initiated ID for the live map and scheduling. Represent WINDOW_UPDATE's target as connection or stream and its increment as a checked positive 31-bit value. Leave GOAWAY's last ID and priority's dependency able to name zero. Restrict masking to wire extraction. `next_stream` uses an out-of-range u32 to mean exhausted and `last_peer_stream`, `forgotten`, `last_writable` use zero sentinels. Use an allocator with an exhausted state and typed optional cursors.
-
-## MSG-067 - Credit, content and wire length are plain numbers in pairs
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Separate wire DATA octets (including padding), content octets and credit. `Stream::take` returns two u32s in parked, held order. release returns both to the stream and only held to the connection, discard returns only held to the connection. Name that result and let a receive-credit object implement park, take, release, discard and retire. Keep signed send windows for settings reductions. Use distinct initial capacities, current balances and positive increments. `Config::get_reset_budget` and get_control_budget also return interchangeable pairs whose rates have different denominators.
 
 ## MSG-073 - The growth of the window depends on which poll is called
 

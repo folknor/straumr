@@ -289,7 +289,9 @@ impl Connection<Server> {
     }
 
     /// Resets a request that never became a stream here, for the client's fault.
-    fn refuse(&mut self, stream: StreamId, code: ErrorCode, end_stream: bool) -> Handled {
+    fn refuse(&mut self, stream: StreamId, reason: Rejection, end_stream: bool) -> Handled {
+        self.events.push_back(Queued::Rejected { stream, reason });
+        let code = StreamError::Fields(reason).code();
         let paid = self.pay_for_reset();
         self.answer(&Frame::RstStream { stream, code })?;
         let window = self.config.stream_window;
@@ -331,11 +333,7 @@ impl Connection<Server> {
         }
         let held = self.streams.len() + self.closing.len();
         if held >= self.config.max_concurrent_streams as usize {
-            self.events.push_back(Queued::Rejected {
-                stream,
-                reason: Rejection::TooManyStreams,
-            });
-            return self.refuse(stream, ErrorCode::REFUSED_STREAM, end_stream);
+            return self.refuse(stream, Rejection::TooManyStreams, end_stream);
         }
         let mut s = self.opening_stream(ServerStream::default(), end_stream);
         let mapped = if self.list.is_oversized() {
@@ -373,8 +371,7 @@ impl Connection<Server> {
                 (Err(head), Paid::by(Bound::Stream))
             }
             Admission::Reject(reason) => {
-                self.events.push_back(Queued::Rejected { stream, reason });
-                return self.refuse(stream, ErrorCode::PROTOCOL_ERROR, end_stream);
+                return self.refuse(stream, reason, end_stream);
             }
         };
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
