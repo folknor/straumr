@@ -19,7 +19,9 @@ pub use private::{
     AnyPrivateKey, KeyOrigin, LoadedPrivateKey, PrivateKeyError, PrivateKeyKind,
     PrivateKeyReadOptions, SigningKeyRef,
 };
-pub use pss::{PssParams, PssParamsError, PssRestriction, PssRule};
+pub use pss::{
+    ExactSalt, MinimumSalt, NamedDigests, PssParams, PssParamsError, PssRestriction, PssRule,
+};
 pub use public::{AnyPublicKey, PublicKeyError};
 
 mod spki;

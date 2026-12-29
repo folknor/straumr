@@ -216,11 +216,12 @@ fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
     let key = rsa_test_key_a();
     let pk = key.public_key();
     let mut rng = crate::test_util::drbg(b"cert-pss-salt", b"n");
-    let salt = |salt_len| PssParams {
-        hash: straumr_crypto::hash::HashId::Sha256,
-        mgf1_hash: straumr_crypto::hash::HashId::Sha256,
-        salt_len,
-        trailer_field: 1,
+    let salt = |salt_len| {
+        PssParams::new(
+            straumr_crypto::hash::HashId::Sha256,
+            straumr_crypto::hash::HashId::Sha256,
+            salt_len,
+        )
     };
     let algid20 = pss_algid(salt(20));
     let cert = assemble_rsa_cert(&algid20, &algid20, |tbs| {
@@ -236,16 +237,16 @@ fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
         .unwrap();
     for restriction in [
         PssRestriction::Unrestricted,
-        PssRestriction::Restricted(salt(20)),
-        PssRestriction::Restricted(salt(16)),
-        PssRestriction::Restricted(salt(0)),
+        PssRestriction::Restricted(salt(20).minimum()),
+        PssRestriction::Restricted(salt(16).minimum()),
+        PssRestriction::Restricted(salt(0).minimum()),
     ] {
         cert.verify_signature_with(&AnyPublicKey::RsaPss(pk.clone(), restriction))
             .unwrap();
     }
     for restriction in [
         PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256),
-        PssRestriction::Restricted(salt(21)),
+        PssRestriction::Restricted(salt(21).minimum()),
     ] {
         assert_eq!(
             cert.verify_signature_with(&AnyPublicKey::RsaPss(pk.clone(), restriction))

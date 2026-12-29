@@ -62,11 +62,11 @@ pub(super) fn verify_pss(
         RsaForm::RsassaPss => restriction.permits_params(params),
     })?;
     // No modulus has room for a salt that does not even fit into the memory.
-    let Ok(salt_len) = usize::try_from(params.salt_len) else {
+    let Ok(salt_len) = usize::try_from(params.salt_len()) else {
         return Err(Error::Rsa(rsa::Error::Verification));
     };
     let salt = PssSalt::Exact(salt_len);
-    with_digest!(params.hash, D => with_digest!(params.mgf1_hash, M => {
+    with_digest!(params.hash(), D => with_digest!(params.mgf1_hash(), M => {
         PssSpec::<Mgf1Scheme<D, M>>::new(salt).verify(key, message, signature)
     }))
     .map_err(Error::Rsa)
@@ -408,12 +408,7 @@ mod tests {
             .unwrap();
         let algo = crate::signature_registry::AlgorithmId::PssPssSha256;
         let params = |salt_len| {
-            SignatureParams::RsaPss(PssParams {
-                hash: HashId::Sha256,
-                mgf1_hash: HashId::Sha256,
-                salt_len,
-                trailer_field: 1,
-            })
+            SignatureParams::RsaPss(PssParams::new(HashId::Sha256, HashId::Sha256, salt_len))
         };
         let unrestricted = pss_spki(None);
         for (sig, salt) in [(&sig32, 32), (&sig20, 20), (&sig0, 0)] {
@@ -440,7 +435,7 @@ mod tests {
             algo.verify_with_params(&unrestricted, b"hi", &sig20, SignatureParams::None)
                 .is_err()
         );
-        // Parameters for another digest, MGF1 digest or trailer: refused.
+        // Parameters for another digest or MGF1 digest: refused.
         assert_eq!(
             algo.verify_with_params(
                 &unrestricted,
@@ -456,31 +451,22 @@ mod tests {
                 &unrestricted,
                 b"hi",
                 &sig32,
-                SignatureParams::RsaPss(PssParams {
-                    hash: HashId::Sha256,
-                    mgf1_hash: HashId::Sha384,
-                    salt_len: 32,
-                    trailer_field: 1,
-                })
+                SignatureParams::RsaPss(PssParams::new(HashId::Sha256, HashId::Sha384, 32))
             )
             .err(),
             Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
         );
-        assert_eq!(
-            algo.verify_with_params(
-                &unrestricted,
-                b"hi",
-                &sig32,
-                SignatureParams::RsaPss(PssParams {
-                    hash: HashId::Sha256,
-                    mgf1_hash: HashId::Sha256,
-                    salt_len: 32,
-                    trailer_field: 2,
-                })
-            )
-            .err(),
-            Some(Error::UnsupportedAlgorithm)
+
+        // Unsupported trailers cannot reach verification.
+        let valid = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA256, 32);
+        let body = straumr_crypto::der::Reader::only_sequence(&valid).unwrap();
+        let bad =
+            straumr_crypto::der::encode_sequence(&[body.remaining(), &[0xa3, 3, 2, 1, 2]].concat());
+        let id = straumr_crypto::der::algorithm_identifier(
+            algorithm_oid::ID_RSASSA_PSS,
+            straumr_crypto::der::Parameters::element(&bad).unwrap(),
         );
+        assert!(SignatureAlgorithmIdentifier::from_der(&id).is_err());
         // A key restricted to salt 32 refuses a salt-20 signature even with
         // honest parameters; a key restricted to salt 20 accepts both.
         let r32 = pss_spki(Some(pss_params(
@@ -530,14 +516,8 @@ mod tests {
             .sign(&key, b"hi", &mut rng)
             .unwrap();
         let algo = crate::signature_registry::AlgorithmId::PssPssSha256;
-        let params = |mgf1_hash| {
-            SignatureParams::RsaPss(PssParams {
-                hash: HashId::Sha256,
-                mgf1_hash,
-                salt_len: 32,
-                trailer_field: 1,
-            })
-        };
+        let params =
+            |mgf1_hash| SignatureParams::RsaPss(PssParams::new(HashId::Sha256, mgf1_hash, 32));
         let unrestricted = pss_spki(None);
         let r_mixed = pss_spki(Some(pss_params(
             algorithm_oid::ID_SHA256,
@@ -616,12 +596,7 @@ mod tests {
         let sig = PssSpec::<Mgf1Scheme<Sha512, Sha256>>::new(PssSalt::Exact(32))
             .sign(&key, b"hi", &mut rng)
             .unwrap();
-        let p = SignatureParams::RsaPss(PssParams {
-            hash: HashId::Sha512,
-            mgf1_hash: HashId::Sha256,
-            salt_len: 32,
-            trailer_field: 1,
-        });
+        let p = SignatureParams::RsaPss(PssParams::new(HashId::Sha512, HashId::Sha256, 32));
         let a512 = crate::signature_registry::AlgorithmId::PssPssSha512;
         a512.verify_with_params(&unrestricted, b"hi", &sig, p)
             .unwrap();
@@ -643,12 +618,11 @@ mod tests {
         );
         // The same through the identifier.
         let any = r;
-        let alg = SignatureAlgorithmIdentifier::rsa_pss(PssParams {
-            hash: HashId::Sha512,
-            mgf1_hash: HashId::Sha256,
-            salt_len: 32,
-            trailer_field: 1,
-        });
+        let alg = SignatureAlgorithmIdentifier::rsa_pss(PssParams::new(
+            HashId::Sha512,
+            HashId::Sha256,
+            32,
+        ));
         assert_eq!(
             resolve(&any, &alg).unwrap(),
             crate::signature_registry::AlgorithmId::PssPssSha512

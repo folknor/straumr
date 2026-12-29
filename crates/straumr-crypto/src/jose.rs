@@ -225,9 +225,7 @@ mod tests {
 
         let unsupported = Some(PublicKeyError::PssRestriction);
         let restricted = |salt_len, hash, mgf1_hash| {
-            let mut params = PssParams::for_hash(hash);
-            params.salt_len = salt_len;
-            params.mgf1_hash = mgf1_hash;
+            let params = PssParams::new(hash, mgf1_hash, salt_len).minimum();
             refused(AnyPublicKey::RsaPss(
                 key.clone(),
                 PssRestriction::Restricted(params),

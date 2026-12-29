@@ -65,7 +65,7 @@ fn public_seeds() -> Vec<Seed> {
     let keys = &*KEYS;
     let small = keys.rsa512.public_key();
     let large = keys.rsa2048.public_key();
-    let restricted = PssRestriction::Restricted(PssParams::for_hash(HashId::Sha256));
+    let restricted = PssRestriction::Restricted(PssParams::for_hash(HashId::Sha256).minimum());
     let point = keys.leaf.public_key();
     let signature = keys.leaf.sign_natural(b"m").unwrap();
     let mut seeds = vec![

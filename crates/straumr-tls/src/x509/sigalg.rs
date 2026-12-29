@@ -194,7 +194,8 @@ pub(crate) fn uses_broken_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<bo
         let broken = |oid: Oid<'_>| {
             oid == algorithm_oid::ID_SHA1 || matches!(oid.below(oid::DIGESTS), Some([2 | 4 | 5]))
         };
-        let (message, mask) = PssParams::named_digests(algorithm)?;
+        let straumr_crypto::keys::NamedDigests { message, mask } =
+            PssParams::named_digests(algorithm)?;
         return Ok(broken(message) || mask.is_some_and(broken));
     }
     // One octet is one arc below 128. In the arc of the OIW: 2 to 4 are RSA with MD4 or MD5, 13
@@ -338,14 +339,7 @@ mod tests {
             ];
             encode_sequence(&fields.concat())
         };
-        let read = |mgf1_hash| {
-            Ok(PssParams {
-                hash: HashId::Sha256,
-                mgf1_hash,
-                salt_len: 32,
-                trailer_field: 1,
-            })
-        };
+        let read = |mgf1_hash| Ok(PssParams::new(HashId::Sha256, mgf1_hash, 32));
         for (params, expected) in [
             // The default of the trailer field is written out here, and may be.
             (good.clone(), read(HashId::Sha384)),
@@ -412,7 +406,7 @@ mod tests {
             });
             let params = [encode_context::<0>(&hash), encode_context::<1>(&mgf), salt].concat();
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&encode_sequence(&params)))
-                .map(|alg| alg.pss_params().unwrap().salt_len)
+                .map(|alg| alg.pss_params().unwrap().salt_len())
         };
         for (salt, len) in [
             (Some(&[0][..]), 0),

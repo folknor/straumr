@@ -75,20 +75,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 # Meaning of keys and DER
 
-## ALG-070 - PSS parameters have a field with one legal value, and one type for two meanings
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`keys/pss.rs` reads only trailer 1 and constructs 1 in both ordinary constructors. Public fields allow other values. `encode` writes those values, and `AnyPublicKey::to_spki_der` can therefore write parameters its reader refuses. TLS checks 1 again in `signature_registry/algorithm.rs` and `resolve.rs`. Tests in the registry construct 2, so the alternate path has real test callers. I would remove the field from the validated representation, keep the wire rule in the decoder and put deliberately invalid construction in raw test fixtures. Keep tests of refusal at the wire boundary. Round-trip every constructible profile. The default salt length 20 is also spelled separately in omission, rejection, encoding and diagnostic text. Give it one named constant and retain independent DER examples.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`keys/pss.rs` gives a key's minimum and a signature's exact salt length the identical representation `PssParams { hash, mgf1_hash, salt_len: u32, trailer_field: u8 }`. A caller can pass a restriction's contents directly as an exact signature specification. A constructed trailer of 2 can be emitted by `encode` and hence `AnyPublicKey::to_spki_der`, while the same crate refuses to read it. `PssRestriction::Unrestricted` permits every supplied value, even one outside the supported parameter domain. That predicate tests restrictions only. TLS separately checks support.
-
-Keep `Written` for structural inspection, including unknown algorithms and defaulted SHA-1. Make its supported conversion produce private, checked fields with distinct `ExactSalt` and `MinimumSalt` roles. Eliminate the variable trailer from the supported type. Preserve acceptance of both absent and explicitly encoded 1, and canonical emission of absence. Preserve the explicit-default salt refusal, the order of faults tested by `of_several_faults_the_first_is_told`, and different message and mask hashes. Use named digest roles for the pair returned by `named_digests`. An absent MGF1 digest there can mean an unrecognised mask. An omitted mask field already resolves to MGF1-SHA1.
-
-`from_algorithm` and `named_digests` read the parameters without establishing the outer OID. The SPKI reader and TLS `x509/sigalg.rs` establish it today. Give these functions a PSS identifier view produced by classification, or explicitly accept just a parameter element. Keep the separate meanings of absent parameters for a key and a signature.
-
 ## ALG-071 - What a PS256 or PSS key must allow is stated apart from the operation that runs
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

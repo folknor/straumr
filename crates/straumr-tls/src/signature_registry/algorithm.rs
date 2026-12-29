@@ -255,7 +255,7 @@ impl AlgorithmId {
         let Kind::One(Operation::Pss(form, hash)) = self.kind() else {
             return Err(Error::UnsupportedAlgorithm);
         };
-        if params.hash != hash || params.trailer_field != 1 {
+        if params.hash() != hash {
             return Err(Error::UnsupportedAlgorithm);
         }
         rsa::verify_pss(form, &params, key, message, signature)
@@ -315,7 +315,7 @@ impl Operation {
                 AnyPublicKey::RsaPss(_, PssRestriction::Restricted(params))
                     if usage == super::Use::Chain =>
                 {
-                    params.hash == hash && params.trailer_field == 1
+                    params.hash() == hash
                 }
                 AnyPublicKey::RsaPss(_, restriction) => restriction.permits(hash),
                 AnyPublicKey::Rsa(_)

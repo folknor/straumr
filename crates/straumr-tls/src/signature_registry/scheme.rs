@@ -291,11 +291,11 @@ pub(crate) fn tls12_names(
 ) -> Option<Vec<SignatureScheme>> {
     if let Some(params) = algorithm.pss_params() {
         // The schemes are for one mask and one length of the salt.
-        if *params != PssParams::for_hash(params.hash) {
+        if *params != PssParams::for_hash(params.hash()) {
             return None;
         }
-        let rsae = pss_scheme(RsaForm::RsaEncryption, params.hash);
-        let pss = pss_scheme(RsaForm::RsassaPss, params.hash);
+        let rsae = pss_scheme(RsaForm::RsaEncryption, params.hash());
+        let pss = pss_scheme(RsaForm::RsassaPss, params.hash());
         return Some(match issuer {
             Some(AnyPublicKey::Rsa(_)) => alloc::vec![rsae],
             Some(AnyPublicKey::RsaPss(..)) => alloc::vec![pss],

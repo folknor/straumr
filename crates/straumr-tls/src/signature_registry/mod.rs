@@ -109,7 +109,7 @@ fn has_room(usage: Use, operation: Operation, key: &AnyPublicKey) -> bool {
             rsa_fits(usage, operation, k, 0)
         }
         AnyPublicKey::RsaPss(k, PssRestriction::Restricted(params)) => {
-            rsa_fits(usage, operation, k, params.salt_len)
+            rsa_fits(usage, operation, k, params.salt_len())
         }
         // Only a modulus can be too short. What else such a key cannot do is asked elsewhere.
         AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => true,
@@ -598,8 +598,7 @@ mod tests {
     #[test]
     fn a_pss_key_with_other_parameters_signs_certificates_only() {
         use straumr_crypto::keys::{PssParams, PssRestriction};
-        let mut params = PssParams::for_hash(HashId::Sha256);
-        params.salt_len = 48;
+        let params = PssParams::new(HashId::Sha256, HashId::Sha256, 48).minimum();
         let demanding = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Restricted(params));
         let (policy, algo) = (SignaturePolicy::modern(), AlgorithmId::PssPssSha256);
         assert!(policy.permits(Use::Chain, algo, &demanding));
@@ -613,23 +612,15 @@ mod tests {
         let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
         let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
         let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
-        let mut long_salt = PssParams::for_hash(HashId::Sha256);
-        long_salt.salt_len = 222;
-        let mut wrong_trailer = long_salt;
-        wrong_trailer.trailer_field = 2;
-        let mut too_long = long_salt;
-        too_long.salt_len += 1;
+        let minimum = |n| PssParams::new(HashId::Sha256, HashId::Sha256, n).minimum();
+        let long_salt = minimum(222);
+        let too_long = minimum(223);
         for (key, by_sha256, by_shake) in [
             (with(PssRestriction::Unrestricted), true, true),
             (with(PssRestriction::for_hash(HashId::Sha256)), true, false),
             (with(PssRestriction::for_hash(HashId::Sha384)), false, false),
             (with(PssRestriction::Restricted(long_salt)), true, false),
             (with(PssRestriction::Restricted(too_long)), false, false),
-            (
-                with(PssRestriction::Restricted(wrong_trailer)),
-                false,
-                false,
-            ),
         ] {
             assert_eq!(sha256.admit_key(Use::Chain, &key).is_ok(), by_sha256);
             assert_eq!(
@@ -663,7 +654,7 @@ mod tests {
         assert_eq!(names(&sha256, Some(&rsa)).unwrap(), [0x0804]);
         assert_eq!(names(&sha256, Some(&pss)).unwrap(), [0x0809]);
         assert_eq!(names(&sha256, None).unwrap(), [0x0804, 0x0809]);
-        params.salt_len = 20;
+        params = PssParams::new(HashId::Sha256, HashId::Sha256, 20);
         assert_eq!(names(&Algorithm::rsa_pss(params), Some(&rsa)), None);
     }
 

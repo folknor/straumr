@@ -489,21 +489,17 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
     );
     assert_eq!(permitted(LeafRsaForm::Other), all);
 
-    let mut params = straumr_crypto::keys::PssParams::for_hash(HashId::Sha256);
+    let params =
+        |mask, len| straumr_crypto::keys::PssParams::new(HashId::Sha256, mask, len).minimum();
     let accepts = |params| {
         leaf_permits(
             LeafRsaForm::RsaPss(PssRestriction::Restricted(params)),
             Operation::Pss(RsaForm::RsassaPss, HashId::Sha256),
         )
     };
-    params.salt_len = 20;
-    assert!(accepts(params));
-    params.salt_len = 33;
-    assert!(!accepts(params));
-    params.salt_len = 32;
-    params.mgf1_hash = HashId::Sha384;
-    assert!(!accepts(params));
-
+    assert!(accepts(params(HashId::Sha256, 20)));
+    assert!(!accepts(params(HashId::Sha256, 33)));
+    assert!(!accepts(params(HashId::Sha384, 32)));
     let key = SigningKey::Rsa(rsa.clone());
     for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
         let form = LeafRsaForm::RsaPss(PssRestriction::Unrestricted);

@@ -73,35 +73,59 @@ pub enum PssRule {
 impl core::fmt::Display for PssRule {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::ExplicitDefaultSaltLength => "spell out the default saltLength of 20",
+            Self::ExplicitDefaultSaltLength => {
+                return write!(f, "spell out the default saltLength of {DEFAULT_SALT_LEN}");
+            }
             Self::SaltLengthTooWide => "have a saltLength of more than 32 bits",
             Self::TrailerField => "have a trailerField that is not the DER encoding of 1",
         })
     }
 }
 
-/// The `RSASSA-PSS-params` (RFC 4055 §3.1) an `id-RSASSA-PSS` SPKI carries
-/// when the issuer restricted the key to one parameter set.
-///
-/// The parser requires `trailer_field` to be 1, as RFC 4055 does, and `hash`
-/// and `mgf1_hash` to be SHA-2 digests, not necessarily the same one.
-///
-/// The same structure describes the parameters of an `id-RSASSA-PSS`
-/// *signature* `AlgorithmIdentifier`. There the salt length is the exact one,
-/// and in a key it is the least that a signature may have (RFC 4055 §3.3).
+const DEFAULT_SALT_LEN: u32 = 20;
+
+/// The exact salt length in a signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PssParams {
-    /// `hashAlgorithm`.
-    pub hash: HashId,
-    /// The digest `maskGenAlgorithm` (always MGF1) is parameterised with.
-    pub mgf1_hash: HashId,
-    /// `saltLength`, in octets.
-    pub salt_len: u32,
-    /// `trailerField`: 1 (`0xBC`). RFC 4055 allows no other, and none is read.
-    pub trailer_field: u8,
+pub struct ExactSalt;
+/// A key's minimum salt length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinimumSalt;
+/// Named digest roles, including unsupported algorithms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamedDigests<'a> {
+    /// Message hash.
+    pub message: Oid<'a>,
+    /// MGF1 hash, absent only for an unknown mask.
+    pub mask: Option<Oid<'a>>,
 }
 
+/// Supported RSASSA-PSS parameters. RFC 4055 fixes the trailer to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PssParams<S = ExactSalt> {
+    hash: HashId,
+    mgf1_hash: HashId,
+    salt_len: u32,
+    role: core::marker::PhantomData<S>,
+}
 impl PssParams {
+    /// A signature with these exact parameters.
+    pub const fn new(hash: HashId, mgf1_hash: HashId, salt_len: u32) -> Self {
+        Self {
+            hash,
+            mgf1_hash,
+            salt_len,
+            role: core::marker::PhantomData,
+        }
+    }
+    /// Require these hashes and at least this salt length on a key.
+    pub const fn minimum(self) -> PssParams<MinimumSalt> {
+        PssParams {
+            hash: self.hash,
+            mgf1_hash: self.mgf1_hash,
+            salt_len: self.salt_len,
+            role: core::marker::PhantomData,
+        }
+    }
     /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
     /// a salt as long as the digest output.
     pub fn for_hash(hash: HashId) -> Self {
@@ -109,7 +133,7 @@ impl PssParams {
             hash,
             mgf1_hash: hash,
             salt_len: u32::try_from(hash.output_len()).expect("SHA-2 digest length fits u32"),
-            trailer_field: 1,
+            role: core::marker::PhantomData,
         }
     }
 
@@ -131,10 +155,12 @@ impl PssParams {
             .ok_or(PssParamsError::UnsupportedAlgorithm)?;
         let mgf1_hash = supported_hash(&mgf1_hash)?;
         let salt_len = match written.salt_len {
-            None => 20,
+            None => DEFAULT_SALT_LEN,
             Some(body) => match crate::der::unsigned_u32(body)? {
                 None => return Err(PssParamsError::Rule(PssRule::SaltLengthTooWide)),
-                Some(20) => return Err(PssParamsError::Rule(PssRule::ExplicitDefaultSaltLength)),
+                Some(DEFAULT_SALT_LEN) => {
+                    return Err(PssParamsError::Rule(PssRule::ExplicitDefaultSaltLength));
+                }
                 Some(len) => len,
             },
         };
@@ -145,7 +171,7 @@ impl PssParams {
             hash,
             mgf1_hash,
             salt_len,
-            trailer_field: 1,
+            role: core::marker::PhantomData,
         })
     }
 
@@ -156,18 +182,30 @@ impl PssParams {
     /// This does not judge the salt length or the trailer field.
     pub fn named_digests<'a>(
         algorithm: &AlgorithmIdentifier<'a>,
-    ) -> Result<(Oid<'a>, Option<Oid<'a>>), Error> {
+    ) -> Result<NamedDigests<'a>, Error> {
         let written = Written::read(algorithm)?;
-        Ok((
-            written.hash.oid(),
-            written.mgf1_hash.map(|mgf1_hash| mgf1_hash.oid()),
-        ))
+        Ok(NamedDigests {
+            message: written.hash.oid(),
+            mask: written.mgf1_hash.map(|a| a.oid()),
+        })
     }
-
+}
+impl<S> PssParams<S> {
+    /// Message digest.
+    pub const fn hash(&self) -> HashId {
+        self.hash
+    }
+    /// MGF1 digest.
+    pub const fn mgf1_hash(&self) -> HashId {
+        self.mgf1_hash
+    }
+    /// Salt length in octets, exact for a signature and a lower bound for a key.
+    pub const fn salt_len(&self) -> u32 {
+        self.salt_len
+    }
     /// Encodes the DER `RSASSA-PSS-params` SEQUENCE (fields equal to their
     /// `DEFAULT` omitted, as DER requires; the digest `AlgorithmIdentifier`s
-    /// carry absent parameters per RFC 4055 §2.1). A `trailer_field` other than 1 is
-    /// written as it is, and [`from_algorithm`](Self::from_algorithm) refuses it.
+    /// carry absent parameters per RFC 4055 §2.1). The trailer is always omitted.
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.
@@ -179,13 +217,9 @@ impl PssParams {
             crate::der::Parameters::element(&mgf1_hash).expect("one encoded parameter"),
         );
         body.extend_from_slice(&encode_context::<1>(&mgf));
-        if self.salt_len != 20 {
+        if self.salt_len != DEFAULT_SALT_LEN {
             let salt = encode_integer(&self.salt_len.to_be_bytes());
             body.extend_from_slice(&encode_context::<2>(&salt));
-        }
-        if self.trailer_field != 1 {
-            let trailer = encode_integer(&[self.trailer_field]);
-            body.extend_from_slice(&encode_context::<3>(&trailer));
         }
         encode_sequence(&body)
     }
@@ -207,14 +241,14 @@ pub enum PssRestriction {
     Unrestricted,
     /// These parameters: the digest, MGF1 digest and trailer field exactly,
     /// and at least this salt length ([`permits_params`](Self::permits_params)).
-    Restricted(PssParams),
+    Restricted(PssParams<MinimumSalt>),
 }
 
 impl PssRestriction {
     /// The restriction that pins the key to the TLS 1.3 / X.509 profile for
     /// `hash` ([`PssParams::for_hash`]).
     pub fn for_hash(hash: HashId) -> Self {
-        PssRestriction::Restricted(PssParams::for_hash(hash))
+        PssRestriction::Restricted(PssParams::for_hash(hash).minimum())
     }
 
     /// Whether a signature with the parameters [`PssParams::for_hash`] (MGF1
@@ -235,7 +269,6 @@ impl PssRestriction {
             PssRestriction::Restricted(k) => {
                 k.hash == params.hash
                     && k.mgf1_hash == params.mgf1_hash
-                    && k.trailer_field == params.trailer_field
                     && params.salt_len >= k.salt_len
             }
         }
@@ -256,6 +289,9 @@ struct Written<'a> {
 
 impl<'a> Written<'a> {
     fn read(algorithm: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
+        if algorithm.oid() != algorithm_oid::ID_RSASSA_PSS {
+            return Err(Error::Malformed);
+        }
         let mut params = algorithm.parameters().read_sequence()?;
         let mut field = |number| {
             let number = tag::ShortTag::new(number)
@@ -305,6 +341,27 @@ fn supported_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<HashId, PssPara
 mod tests {
     use super::*;
     use crate::der::encode_tlv;
+
+    #[test]
+    fn supported_parameters_roundtrip() {
+        let hashes = [HashId::Sha256, HashId::Sha384, HashId::Sha512];
+        for hash in hashes {
+            for mask in hashes {
+                for len in [0, 20, 32, u32::MAX] {
+                    let params = PssParams::new(hash, mask, len);
+                    let encoded = params.encode();
+                    let element = crate::der::Parameters::element(&encoded).unwrap();
+                    let der = algorithm_identifier(algorithm_oid::ID_RSASSA_PSS, element);
+                    let alg = AlgorithmIdentifier::from_der(&der).unwrap();
+                    assert_eq!(PssParams::from_algorithm(&alg), Ok(params));
+                    let wrong = algorithm_identifier(algorithm_oid::RSA_ENCRYPTION, element);
+                    let wrong = AlgorithmIdentifier::from_der(&wrong).unwrap();
+                    assert!(PssParams::from_algorithm(&wrong).is_err());
+                    assert!(PssParams::named_digests(&wrong).is_err());
+                }
+            }
+        }
+    }
 
     /// Every salt length has one encoding, also one that is its default, which
     /// is not written.

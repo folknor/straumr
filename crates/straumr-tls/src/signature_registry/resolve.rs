@@ -62,9 +62,6 @@ pub fn resolve(
 ) -> Option<AlgorithmId> {
     let (id, params) = if algorithm.oid() == algorithm_oid::ID_RSASSA_PSS {
         let params = algorithm.pss_params()?;
-        if params.trailer_field != 1 {
-            return None;
-        }
         let form = match key {
             AnyPublicKey::Rsa(_) => RsaForm::RsaEncryption,
             // ECDSA and X25519 make no RSA signature. They get an entry all the same, which
@@ -74,7 +71,7 @@ pub fn resolve(
             | AnyPublicKey::X25519(_)
             | AnyPublicKey::MlDsa(_) => RsaForm::RsassaPss,
         };
-        (Operation::Pss(form, params.hash).id(), Some(params))
+        (Operation::Pss(form, params.hash()).id(), Some(params))
     } else {
         (find_by_oid(algorithm.oid())?, None)
     };
@@ -143,13 +140,8 @@ mod tests {
     }
 
     /// `id-RSASSA-PSS` over SHA-256.
-    fn pss_sha256(mgf1_hash: HashId, salt_len: u32, trailer_field: u8) -> Algorithm<'static> {
-        Algorithm::rsa_pss(PssParams {
-            hash: HashId::Sha256,
-            mgf1_hash,
-            salt_len,
-            trailer_field,
-        })
+    fn pss_sha256(mgf1_hash: HashId, salt_len: u32) -> Algorithm<'static> {
+        Algorithm::rsa_pss(PssParams::new(HashId::Sha256, mgf1_hash, salt_len))
     }
 
     /// Every kind of key with every identifier: which entry it is, and whether that
@@ -284,7 +276,7 @@ mod tests {
             // Another mask, a salt that is shorter than the pinned key's, and one that
             // is longer than the modulus has room for.
             (
-                pss_sha256(HashId::Sha384, 32, 1),
+                pss_sha256(HashId::Sha384, 32),
                 [
                     Some(Id::PssRsaeSha256),
                     Some(Id::PssPssSha256),
@@ -294,7 +286,7 @@ mod tests {
                 [yes, yes, no, no, no],
             ),
             (
-                pss_sha256(HashId::Sha256, 20, 1),
+                pss_sha256(HashId::Sha256, 20),
                 [
                     Some(Id::PssRsaeSha256),
                     Some(Id::PssPssSha256),
@@ -304,7 +296,7 @@ mod tests {
                 [yes, yes, no, no, no],
             ),
             (
-                pss_sha256(HashId::Sha256, 223, 1),
+                pss_sha256(HashId::Sha256, 223),
                 [
                     Some(Id::PssRsaeSha256),
                     Some(Id::PssPssSha256),
@@ -313,9 +305,6 @@ mod tests {
                 ],
                 [yes, yes, yes, no, no],
             ),
-            // A trailer that is not allowed and identifiers that
-            // nothing here verifies.
-            (pss_sha256(HashId::Sha256, 32, 2), [NONE; 4], nobody),
             // Bare PSS is refused by the constructor, before resolution.
             (by_oid(oid::ECDSA_WITH_SHA1), [NONE; 4], nobody),
             (by_oid(algorithm_oid::ID_ED25519), [NONE; 4], nobody),
@@ -390,8 +379,10 @@ mod tests {
         let (rsa, x25519, ml) = (rsa(), x25519(), mldsa(ParameterSet::MlDsa44));
         let [p256, p384, p521] = [CurveId::P256, CurveId::P384, CurveId::P521].map(ecdsa);
         let unrestricted = pss(PssRestriction::Unrestricted);
-        let long = pss_sha256(HashId::Sha256, 223, 1);
-        let demands_long = pss(PssRestriction::Restricted(*long.pss_params().unwrap()));
+        let long = pss_sha256(HashId::Sha256, 223);
+        let demands_long = pss(PssRestriction::Restricted(
+            long.pss_params().unwrap().minimum(),
+        ));
         let sha256 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha256));
         let by_oid = |oid| Algorithm::from_oid(oid).unwrap();
         for (key, algorithm, by_modern, by_private) in [
@@ -538,12 +529,7 @@ mod tests {
         let key = sk.public_key();
         let alg256 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha256));
         let alg384 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha384));
-        let alg256_salt20 = Algorithm::rsa_pss(PssParams {
-            hash: HashId::Sha256,
-            mgf1_hash: HashId::Sha256,
-            salt_len: 20,
-            trailer_field: 1,
-        });
+        let alg256_salt20 = Algorithm::rsa_pss(PssParams::new(HashId::Sha256, HashId::Sha256, 20));
         assert_eq!(
             Algorithm::from_oid(algorithm_oid::ID_RSASSA_PSS),
             Err(Error::UnsupportedAlgorithm)
@@ -609,21 +595,13 @@ mod tests {
         // (RFC 4055 §3.3) but not a shorter-still one.
         let salt20_key = AnyPublicKey::RsaPss(
             key.clone(),
-            PssRestriction::Restricted(PssParams {
-                hash: HashId::Sha256,
-                mgf1_hash: HashId::Sha256,
-                salt_len: 20,
-                trailer_field: 1,
-            }),
+            PssRestriction::Restricted(
+                PssParams::new(HashId::Sha256, HashId::Sha256, 20).minimum(),
+            ),
         );
         verify(&salt20_key, &alg256, b"hi", &pss256).unwrap();
         verify(&salt20_key, &alg256_salt20, b"hi", &pss256_salt20).unwrap();
-        let alg256_salt16 = Algorithm::rsa_pss(PssParams {
-            hash: HashId::Sha256,
-            mgf1_hash: HashId::Sha256,
-            salt_len: 16,
-            trailer_field: 1,
-        });
+        let alg256_salt16 = Algorithm::rsa_pss(PssParams::new(HashId::Sha256, HashId::Sha256, 16));
         assert!(resolve(&salt20_key, &alg256_salt16).is_none());
         // MGF1 over another digest (RFC 8017 §8.1 allows it): a key
         // restricted to SHA-256 / MGF1-SHA-384 refuses the SHA-256 /
@@ -632,13 +610,11 @@ mod tests {
         // so the plain-profile signature fails under it and a signature
         // made with that pair succeeds, under the plain, the unrestricted
         // and the matching restricted key alike.
-        let odd_params = PssParams {
-            hash: HashId::Sha256,
-            mgf1_hash: HashId::Sha384,
-            salt_len: 32,
-            trailer_field: 1,
-        };
-        let odd = AnyPublicKey::RsaPss(key.clone(), PssRestriction::Restricted(odd_params));
+        let odd_params = PssParams::new(HashId::Sha256, HashId::Sha384, 32);
+        let odd = AnyPublicKey::RsaPss(
+            key.clone(),
+            PssRestriction::Restricted(odd_params.minimum()),
+        );
         assert!(resolve(&odd, &alg256).is_none());
         assert!(verify(&odd, &alg256, b"hi", &pss256).is_err());
         let odd_alg = Algorithm::rsa_pss(odd_params);

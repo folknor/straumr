@@ -220,7 +220,9 @@ impl AnyPublicKey {
             // RFC 4055 §1.2: a key without parameters goes with any.
             let restriction = match algorithm.raw_parameters() {
                 None => PssRestriction::Unrestricted,
-                Some(_) => PssRestriction::Restricted(PssParams::from_algorithm(&algorithm)?),
+                Some(_) => {
+                    PssRestriction::Restricted(PssParams::from_algorithm(&algorithm)?.minimum())
+                }
             };
             Ok(AnyPublicKey::RsaPss(rsa(key)?, restriction))
         } else if alg == algorithm_oid::EC_PUBLIC_KEY {
@@ -499,12 +501,9 @@ mod tests {
             PssRestriction::for_hash(HashId::Sha256),
             PssRestriction::for_hash(HashId::Sha384),
             PssRestriction::for_hash(HashId::Sha512),
-            PssRestriction::Restricted(PssParams {
-                hash: HashId::Sha256,
-                mgf1_hash: HashId::Sha384,
-                salt_len: 20,
-                trailer_field: 1,
-            }),
+            PssRestriction::Restricted(
+                PssParams::new(HashId::Sha256, HashId::Sha384, 20).minimum(),
+            ),
         ] {
             let any = AnyPublicKey::RsaPss(key.clone(), restriction);
             let der = any.to_spki_der();
