@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
-use straumr_test_support::HandClock;
+use straumr_test_support::{HandClock, patience, woken_within};
 use straumr_test_tls::ServerCertificate;
 use straumr_time::Cutoff;
 use straumr_tls::{
@@ -271,6 +271,35 @@ async fn websockets_go_on() {
     assert_eq!(heard, Message::text("two"));
 }
 
+#[derive(Clone, Default)]
+struct Peers(Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>);
+
+impl Peers {
+    fn start(&self, peer: impl Future<Output = ()> + Send + 'static) {
+        self.0.lock().unwrap().spawn(peer);
+    }
+
+    async fn finish(self) {
+        let mut tasks = std::mem::take(&mut *self.0.lock().unwrap());
+        assert!(!tasks.is_empty());
+        woken_within(patience(), async {
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .expect("peer did not finish");
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "late peer failure")]
+async fn a_peer_failure_reaches_the_test() {
+    let peers = Peers::default();
+    peers.start(async { panic!("late peer failure") });
+    peers.finish().await;
+}
+
 /// Speaks for a server on `io`: `answer` gives what follows one request of the length that
 /// `whole` finds.
 async fn answers(
@@ -282,8 +311,7 @@ async fn answers(
     while io.read_buf(&mut heard).await.unwrap() > 0 {
         while let Some(n) = whole(&heard) {
             let request: Vec<u8> = heard.drain(..n).collect();
-            // The client can have what it wants and be gone.
-            drop(io.write_all(&answer(&request)).await);
+            io.write_all(&answer(&request)).await.unwrap();
         }
     }
 }
@@ -309,7 +337,8 @@ async fn sftp_goes_on() {
     goes_on_until_its_time_is_up("connect", &calls, opening);
 
     let (near, far) = tokio::io::duplex(1024);
-    tokio::spawn(answers(far, sftp_message, |request| {
+    let peers = Peers::default();
+    peers.start(answers(far, sftp_message, |request| {
         if request[4] == 1 {
             return b"\0\0\0\x05\x02\0\0\0\x03".to_vec();
         }
@@ -326,6 +355,8 @@ async fn sftp_goes_on() {
     assert_eq!(sftp.stat(place()).await.unwrap().size, Some(9));
     calls.all.store(true, SeqCst);
     goes_on_until_its_time_is_up("request", &calls, sftp.stat(place()));
+    drop(sftp);
+    peers.finish().await;
 }
 
 fn http_head(heard: &[u8]) -> Option<usize> {
@@ -369,7 +400,8 @@ async fn proxies_go_on() {
     }
 
     let (near, mut far) = tokio::io::duplex(1024);
-    tokio::spawn(async move {
+    let peers = Peers::default();
+    peers.start(async move {
         let mut heard = Vec::new();
         while http_head(&heard).is_none() {
             assert!(far.read_buf(&mut heard).await.unwrap() > 0);
@@ -378,7 +410,7 @@ async fn proxies_go_on() {
         let mut asked = [0; 4];
         far.read_exact(&mut asked).await.unwrap();
         far.write_all(&asked).await.unwrap();
-        far.read_buf(&mut heard).await
+        assert_eq!(far.read_buf(&mut heard).await.unwrap(), 0);
     });
     let (near, calls) = Cut::new(near);
     let near = std::sync::Mutex::new(Some(Lite(near)));
@@ -399,6 +431,8 @@ async fn proxies_go_on() {
     calls.all.store(true, SeqCst);
     let reading = futures_lite::AsyncReadExt::read(&mut tunnel, &mut heard);
     goes_on_until_its_time_is_up("tunnel", &calls, reading);
+    drop(tunnel);
+    peers.finish().await;
 }
 
 struct Connector(
@@ -458,9 +492,11 @@ async fn http_goes_on() {
         assert_eq!(answer.err().unwrap().kind(), ErrorKind::TotalTimeout);
     }
 
-    let open = Arc::new(|| {
+    let peers = Peers::default();
+    let servers = peers.clone();
+    let open = Arc::new(move || {
         let (near, far) = tokio::io::duplex(1024);
-        tokio::spawn(answers(far, http_head, |_| {
+        servers.start(answers(far, http_head, |_| {
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
         }));
         Cut::new(near).0
@@ -471,6 +507,8 @@ async fn http_goes_on() {
         let response = client.send(request).await.unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
     }
+    drop(client);
+    peers.finish().await;
 }
 
 /// Reads of `io` are put off while `hold` is set, as our sockets do with an interruption.
@@ -523,7 +561,8 @@ struct Layered {
     bare: bool,
     hold: Arc<AtomicBool>,
     held: Arc<AtomicUsize>,
-    stray: Stray,
+    peers: Peers,
+    stray: std::sync::Mutex<Option<Stray>>,
 }
 impl straumr_http::Connector for Layered {
     fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect<'_> {
@@ -554,7 +593,8 @@ impl straumr_http::Connector for Layered {
                 });
                 far = Box::new(outer.unwrap());
             }
-            tokio::spawn(answers_twice(far, self.stray.clone()));
+            self.peers
+                .start(answers_twice(far, self.stray.lock().unwrap().take()));
             Ok(straumr_http::Transport::origin(
                 near,
                 straumr_http::Protocol::Http1,
@@ -573,29 +613,31 @@ struct Stray {
 }
 
 /// A server that sends one more response than it was asked for.
-async fn answers_twice(mut io: Box<dyn Both>, stray: Stray) {
+async fn answers_twice(mut io: Box<dyn Both>, stray: Option<Stray>) {
     let mut heard = Vec::new();
-    let mut asked = 0;
-    while io.read_buf(&mut heard).await.is_ok_and(|n| n > 0) {
-        while let Some(n) = http_head(&heard) {
-            heard.drain(..n);
-            asked += 1;
-            // The client can have what it wants and be gone.
-            drop(
-                io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await,
-            );
-            drop(io.flush().await);
-        }
-        if asked == 1 {
-            stray.send.notified().await;
-            drop(
-                io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstray")
-                    .await,
-            );
-            drop(io.flush().await);
-            stray.sent.notify_one();
-        }
+    while http_head(&heard).is_none() {
+        assert!(io.read_buf(&mut heard).await.unwrap() > 0);
+    }
+    io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+    io.flush().await.unwrap();
+    // Only the first connection gets an unsolicited reply. The replacement
+    // has no second notification to wait for.
+    if let Some(stray) = stray {
+        stray.send.notified().await;
+        io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstray")
+            .await
+            .unwrap();
+        io.flush().await.unwrap();
+        stray.sent.notify_one();
+    }
+    // Keep the transport open until the client discards it. Dropping a TLS
+    // transport without close_notify can surface as an unexpected EOF.
+    match io.read_buf(&mut heard).await {
+        Ok(0) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+        other => panic!("unexpected read after response: {other:?}"),
     }
 }
 
@@ -609,6 +651,7 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
             let hold = Arc::<AtomicBool>::default();
             let held = Arc::<AtomicUsize>::default();
             let stray = Stray::default();
+            let peers = Peers::default();
             let client = Client::tokio(Config {
                 protocol: ProtocolPolicy::Http1,
                 connector: Arc::new(Layered {
@@ -616,7 +659,8 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
                     bare,
                     hold: Arc::clone(&hold),
                     held: Arc::clone(&held),
-                    stray: stray.clone(),
+                    peers: peers.clone(),
+                    stray: std::sync::Mutex::new(Some(stray.clone())),
                 }),
                 ..Config::default()
             });
@@ -648,6 +692,8 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
             assert_eq!(refused.dispatch(), Some(straumr_http::Dispatch::NotSent));
             let third = client.send(request()).await.unwrap();
             assert_eq!(third.text().await.unwrap(), "ok");
+            drop(client);
+            peers.finish().await;
         }
     }
 }

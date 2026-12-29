@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Helpers with several copies
 
-## TST-130 - Peers of the family tests of interruption can fail unseen
-
-*Found while the peers of the SFTP tests got owners, 2026-12-29; read, not run.*
-
-`crates/straumr-family-tests/tests/interrupted.rs` starts its SFTP and HTTP peers and one inline task with `tokio::spawn` as a bare statement and drops the handles. An assertion or an I/O error in such a peer does not fail the test; the client only sees that the connection ended. `Peers` and `with_peers` in `crates/straumr-sftp/tests/suite/common/peer.rs` are a scope that would do here.
-
 ## TST-002 - That a child test ran is proven by the English of the test harness, in many copies
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
