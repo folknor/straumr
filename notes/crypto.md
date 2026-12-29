@@ -75,20 +75,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 # RSA and big integers
 
-## ALG-038 - Plain and Montgomery values have the same type
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`bignum/mod.rs` already distinguishes `PublicExponent` from `SecretExponent`. The next important distinctions are missing.
-
-`BoxedMontModulus::{to_mont,demont,mont_mul,mont_sqr,mul_mod,reduce}` and `PowerTable::gather` all exchange `BoxedUint`. In `rsa/private_op.rs`, `Walk::advance` multiplies two Montgomery values and keeps a Montgomery value. Both raw private operations multiply a plain value by a Montgomery blinder and keep a plain value. A blanket rule requiring two Montgomery inputs would lose an intentional operation. Give the context separate operations for those two products, with opaque residue types and a blinder that owns the converted pair. Keep limb kernels private. A lifetime alone does not distinguish two live moduli. Use a scoped brand where feasible or keep cross-context operations behind the owning factor and check context identity at the boundary.
-
-## ALG-039 - A secret exponent and the bound of its public width travel separately
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`pow_bits` takes a secret exponent and an independent public `usize`. Its contract explicitly ignores bits beyond that bound. `pow_bits_pair` accepts two triples and one bound. `raw_private_crt` constructs both bounds from limb counts. Have the factor context prepare a bounded exponentiation job when the exponent is derived. Pairing two jobs can take the maximum of their public widths. Keep the separate full-storage contract of `pow`, including overwide exponents. Never infer a schedule from a secret's significant bits. The partial-window, overwide and dispatched-versus-portable tests in `bignum/boxed_montgomery/tests.rs` are useful independent checks.
-
 ## ALG-046 - An exhausted search is reported as a failure of the random source
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

@@ -24,7 +24,7 @@ fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
 fn wrong_on_both_paths() -> RsaPrivateKey {
     let mut key = rsa_test_key_a();
     key.d = key.d.sub(&BoxedUint::from_u64(2));
-    key.crt.p.d = BoxedUint::from_u64(0x1337);
+    key.crt.p.power.corrupt(BoxedUint::from_u64(0x1337));
     key
 }
 
@@ -148,7 +148,7 @@ fn corrupted_crt_half_falls_back_to_correct_signature() {
     let mut key = rsa_test_key_a();
     let good = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
     assert!(key.blinding.cache.uses_left() > 0);
-    key.crt.p.d = BoxedUint::from_u64(0x1337);
+    key.crt.p.power.corrupt(BoxedUint::from_u64(0x1337));
 
     // The first time there is a cached blinding pair. The fault may be in there, so
     // none is left for the next operation.

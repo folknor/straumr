@@ -44,7 +44,11 @@ pub(super) fn raw_input(k: usize, n: &BoxedUint, input: &[u8]) -> Result<BoxedUi
 /// `dmq1`, `iqmp`) - as the private operation uses them. A multi-prime key's
 /// per-prime `(dᵢ, tᵢ)` are not included.
 pub(super) fn crt_params(key: &RsaPrivateKey) -> (&BoxedUint, &BoxedUint, &BoxedUint) {
-    (&key.crt.p.d, &key.crt.q.d, &key.crt.qinv)
+    (
+        key.crt.p.power.exponent(),
+        key.crt.q.power.exponent(),
+        &key.crt.qinv,
+    )
 }
 
 /// The modulus of `key` and its factors with the exponents `e = d = 1`. The private

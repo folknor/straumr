@@ -111,8 +111,8 @@ pub(super) fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), E
 /// The full-width (non-CRT) private operation `c^d mod n`, blinded with `pair`.
 fn raw_private_full_width(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> BoxedUint {
     let mont = &key.public.mont;
-    let c_blind = mont.mont_mul(c, &pair.a);
-    mont.mont_mul(&mont.pow(&c_blind, SecretExponent(&key.d)), &pair.b)
+    let c_blind = mont.mul_plain(c, &pair.a);
+    mont.mul_plain(&mont.pow(&c_blind, SecretExponent(&key.d)), &pair.b)
 }
 
 /// Check every private result before release: one that went wrong in one half of the

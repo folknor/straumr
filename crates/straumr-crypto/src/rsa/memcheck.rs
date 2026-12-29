@@ -48,11 +48,11 @@ fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
 /// The marks of the parts are on what is derived from them, as far as this looks.
 fn assert_derived(key: &RsaPrivateKey) {
     let crt = &key.crt;
-    for value in [&crt.p.d, &crt.q.d, &crt.qinv] {
+    for value in [crt.p.power.exponent(), crt.q.power.exponent(), &crt.qinv] {
         assert!(is_secret(value));
     }
     for other in &crt.others {
-        assert!(is_secret(&other.factor.d) && is_secret(&other.t));
+        assert!(is_secret(other.factor.power.exponent()) && is_secret(&other.t));
     }
     assert!(all_hidden(&key.blinding.seed[..]));
 }
@@ -104,13 +104,16 @@ fn the_other_private_operations() {
             let c = BoxedUint::from_u64(2);
             let salt = salt_from(&mut rng()).unwrap();
             let pair = Blinder::draw(&key, 1, &salt, &c).unwrap();
-            assert!(is_secret(&pair.a) && is_secret(&pair.b));
+            assert!(is_secret(pair.a.stored()) && is_secret(pair.b.stored()));
             assert!(is_secret(&full_for_test(&key, &c, &pair)));
             let work = || raw_private_checked(&key, &c, &salt).unwrap();
             let m = key.blinding.cache.held_during(work);
             assert!(is_secret(&m));
 
-            key.crt.p.d = secret(&BoxedUint::from_u64(0x1337));
+            key.crt
+                .p
+                .power
+                .corrupt(secret(&BoxedUint::from_u64(0x1337)));
             let (m, told) = observed(|| raw_private_checked(&key, &c, &salt).unwrap());
             assert_eq!(told, [Event::RsaFault { recovered: true }]);
             assert!(is_secret(&m));

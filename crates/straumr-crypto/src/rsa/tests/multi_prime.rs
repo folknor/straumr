@@ -71,8 +71,8 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     let pq_inv = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
     assert_eq!(crt.others[0].t, pq_inv);
     assert_eq!(
-        crt.others[0].factor.d,
-        c.d.reduce(&c.r.sub(&BoxedUint::from_u64(1)))
+        crt.others[0].factor.power.exponent(),
+        &c.d.reduce(&c.r.sub(&BoxedUint::from_u64(1)))
     );
 
     // Raw private op: blinded multi-prime CRT == direct c^d mod n.
@@ -82,7 +82,10 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     assert_crt(&key, &c.n.sub(&BoxedUint::from_u64(12345)));
 
     let mut plain = key.clone();
-    plain.crt.others[0].factor.d = BoxedUint::from_u64(0x1337);
+    plain.crt.others[0]
+        .factor
+        .power
+        .corrupt(BoxedUint::from_u64(0x1337));
     for msg in [&b"three primes"[..], b"", b"garner"] {
         let signature = without_a_fault(|| key.sign_pkcs1v15::<Sha256>(msg)).unwrap();
         let (full_width, told) = observed(|| plain.sign_pkcs1v15::<Sha256>(msg).unwrap());
@@ -147,8 +150,8 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
                 },
             },
             SuppliedCrt {
-                dp: key.crt.p.d.clone(),
-                dq: key.crt.q.d.clone(),
+                dp: key.crt.p.power.exponent().clone(),
+                dq: key.crt.q.power.exponent().clone(),
                 qinv: key.crt.qinv.clone(),
                 others: vec![ExtraCrt {
                     exponent: d3.clone(),
@@ -312,7 +315,10 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let c = three_prime_components(b"rsa-three-prime-fault");
     let mut key = c.key();
     let sig_good = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
-    key.crt.others[0].factor.d = BoxedUint::from_u64(0x1337);
+    key.crt.others[0]
+        .factor
+        .power
+        .corrupt(BoxedUint::from_u64(0x1337));
     let sig = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
     assert_eq!(sig, sig_good);
     key.public_key()

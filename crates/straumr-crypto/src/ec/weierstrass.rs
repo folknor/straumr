@@ -903,26 +903,34 @@ mod tests {
             let vals = residues(&p);
             for a in &vals {
                 let am = c.to_mont(&narrow(a));
-                assert_eq!(widen(&am), fp.to_mont(a), "{id:?} field to_mont");
+                assert_eq!(widen(&am), *fp.to_mont(a).stored(), "{id:?} field to_mont");
                 assert_eq!(widen(&c.to_plain(&am)), *a, "{id:?} field to_plain");
                 for b in &vals {
                     // The edges as the kernel itself gets them, and as residues.
                     let raw = c.mul(&narrow(a), &narrow(b));
-                    assert_eq!(widen(&raw), fp.mont_mul(a, b), "{id:?} field kernel");
+                    assert_eq!(
+                        widen(&raw),
+                        fp.raw_product_for_test(a, b),
+                        "{id:?} field kernel"
+                    );
                     let bm = c.to_mont(&narrow(b));
                     for (got, want, op) in [
                         (c.mul(&am, &bm), fp.mul_mod(a, b), "mul"),
                         (c.add(&am, &bm), fp.add_mod(a, b), "add"),
                         (c.sub(&am, &bm), fp.sub_residues(a, b), "sub"),
                     ] {
-                        assert_eq!(widen(&got), fp.to_mont(&want), "{id:?} field {op}");
+                        assert_eq!(
+                            widen(&got),
+                            *fp.to_mont(&want).stored(),
+                            "{id:?} field {op}"
+                        );
                     }
                 }
                 // Zero is its own "inverse" on both sides.
                 let inv = fp.pow_public(a, PublicExponent(&p.sub(&two)));
                 assert_eq!(
                     widen(&c.invert_mont(&am)),
-                    fp.to_mont(&inv),
+                    *fp.to_mont(&inv).stored(),
                     "{id:?} field inverse"
                 );
             }

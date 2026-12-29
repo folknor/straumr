@@ -213,8 +213,8 @@ impl RsaPrivateKey {
             int(&self.d),
             int(&crt.p.value),
             int(&crt.q.value),
-            int(&crt.p.d),
-            int(&crt.q.d),
+            int(crt.p.power.exponent()),
+            int(crt.q.power.exponent()),
             int(&crt.qinv),
         ];
         if multi {
@@ -222,7 +222,7 @@ impl RsaPrivateKey {
             for other in &crt.others {
                 let fields = [
                     int(&other.factor.value),
-                    int(&other.factor.d),
+                    int(other.factor.power.exponent()),
                     int(&other.t),
                 ];
                 let body = crate::der::SecretWriter::concat(&[&fields[0], &fields[1], &fields[2]]);

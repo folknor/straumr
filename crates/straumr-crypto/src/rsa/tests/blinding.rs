@@ -169,8 +169,8 @@ fn cached_blinding_through_refreshes() {
 fn a_discard_during_a_refresh_is_not_lost() {
     let key = gen_small_key(b"blinding-discard");
     let one = || Blinder {
-        a: BoxedUint::from_u64(1),
-        b: BoxedUint::from_u64(1),
+        a: key.public.mont.to_mont(&BoxedUint::from_u64(1)),
+        b: key.public.mont.to_mont(&BoxedUint::from_u64(1)),
     };
     blinding_pair(&key, crate::bignum::Digit::low(0), || {
         key.blinding.cache.discard();

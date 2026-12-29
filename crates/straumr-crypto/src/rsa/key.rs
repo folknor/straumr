@@ -419,9 +419,11 @@ impl RsaPrivateKey {
             if s.others.len() != crt.others.len() {
                 return Err(Error::InvalidKey);
             }
-            let mut ok = crt.p.d.ct_eq(&s.dp) & crt.q.d.ct_eq(&s.dq) & crt.qinv.ct_eq(&s.qinv);
+            let mut ok = crt.p.power.exponent().ct_eq(&s.dp)
+                & crt.q.power.exponent().ct_eq(&s.dq)
+                & crt.qinv.ct_eq(&s.qinv);
             for (a, b) in crt.others.iter().zip(&s.others) {
-                ok &= a.factor.d.ct_eq(&b.exponent) & a.t.ct_eq(&b.coefficient);
+                ok &= a.factor.power.exponent().ct_eq(&b.exponent) & a.t.ct_eq(&b.coefficient);
             }
             if !ok.declassify() {
                 return Err(Error::InvalidKey);

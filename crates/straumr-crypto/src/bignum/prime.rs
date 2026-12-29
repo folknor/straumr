@@ -157,10 +157,9 @@ pub(crate) fn miller_rabin<R: RngCore>(
     // against `mul_mod`'s two multiplies), compared with M(n - 1).
     let n_minus_1_m = modulus.to_mont(&n_minus_1);
     // `d < n`, so the modulus's (public) width bounds the ladder.
-    let bits = 64 * modulus.limbs();
     for _ in 0..rounds {
         let a = random_base(&n_minus_1, rng)?;
-        let x = modulus.pow_bits(&a, SecretExponent(&d), bits);
+        let x = modulus.pow(&a, SecretExponent(&d));
         let mut pass = x.ct_eq(&one) | x.ct_eq(&n_minus_1);
         let mut x = modulus.to_mont(&x);
         for j in 1..MR_FIXED_SQUARINGS {

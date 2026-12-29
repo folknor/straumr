@@ -19,6 +19,7 @@ use super::uint::{Limb, adc, sbb};
 use crate::bignum::{PublicExponent, SecretExponent};
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::Zeroizing;
+use alloc::sync::Arc;
 
 #[cfg(target_arch = "x86_64")]
 use super::ifma::{self, IfmaModulus, Job};
@@ -107,6 +108,7 @@ pub(super) fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Limbs {
 /// tells of it wipes itself, and `Debug` never prints them.
 #[derive(Clone)]
 pub(crate) struct BoxedMontModulus {
+    identity: Arc<()>,
     n: Limbs,
     n_prime: Zeroizing<Limb>,
     r2: Limbs,
@@ -129,8 +131,86 @@ impl core::fmt::Debug for BoxedMontModulus {
 
 impl crate::zeroize::ZeroizeOnDrop for BoxedMontModulus {}
 
+/// Cloning a context preserves its identity. Even a same-width modulus built
+/// independently is a different context. Comparing identities reads no limbs.
+#[derive(Clone)]
+pub(crate) struct Montgomery {
+    identity: Arc<()>,
+    value: BoxedUint,
+}
+impl ConstantTimeEq for Montgomery {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        assert!(Arc::ptr_eq(&self.identity, &other.identity));
+        self.value.ct_eq(&other.value)
+    }
+}
+#[cfg(test)]
+impl Montgomery {
+    pub(crate) fn stored(&self) -> &BoxedUint {
+        &self.value
+    }
+}
+
+/// The context and exponent stay together from factor preparation to use.
+#[derive(Clone)]
+pub(crate) struct FactorPower {
+    modulus: BoxedMontModulus,
+    exponent: BoxedUint,
+}
+impl FactorPower {
+    pub(crate) fn new(modulus: BoxedMontModulus, exponent: BoxedUint) -> Self {
+        assert!(exponent.limbs() <= modulus.limbs());
+        Self { modulus, exponent }
+    }
+    pub(crate) fn exponent(&self) -> &BoxedUint {
+        &self.exponent
+    }
+    #[cfg(test)]
+    pub(crate) fn corrupt(&mut self, value: BoxedUint) {
+        self.exponent = value
+    }
+    pub(crate) fn modulus(&self) -> &BoxedMontModulus {
+        &self.modulus
+    }
+    pub(crate) fn run(&self, base: &BoxedUint) -> BoxedUint {
+        let m = &self.modulus;
+        m.pow_bits(
+            &m.reduce(base),
+            SecretExponent(&self.exponent),
+            m.limbs() * 64,
+        )
+    }
+    pub(crate) fn pair(&self, other: &Self, base: &BoxedUint) -> (BoxedUint, BoxedUint) {
+        let (a, b) = (&self.modulus, &other.modulus);
+        BoxedMontModulus::pow_bits_pair(
+            a,
+            &a.reduce(base),
+            SecretExponent(&self.exponent),
+            b,
+            &b.reduce(base),
+            SecretExponent(&other.exponent),
+            64 * a.limbs().max(b.limbs()),
+        )
+    }
+}
+
+pub(crate) struct MontgomeryPowers {
+    identity: Arc<()>,
+    table: PowerTable,
+}
+impl MontgomeryPowers {
+    pub(crate) fn gather(&self, i: Digit) -> Montgomery {
+        let mut limbs = Limbs::zeroed(self.table.width);
+        self.table.gather_into(i, &mut limbs);
+        Montgomery {
+            identity: self.identity.clone(),
+            value: BoxedUint { limbs },
+        }
+    }
+}
+
 /// Sixteen numbers as wide as a modulus, for a choice among them that is a secret.
-pub(crate) struct PowerTable {
+struct PowerTable {
     entries: Limbs,
     /// Limbs of each.
     width: usize,
@@ -163,13 +243,6 @@ impl PowerTable {
                 *o |= e & mask;
             }
         }
-    }
-
-    /// Entry `i`, a secret, found by reading them all.
-    pub(crate) fn gather(&self, i: Digit) -> BoxedUint {
-        let mut limbs = Limbs::zeroed(self.width);
-        self.gather_into(i, &mut limbs);
-        BoxedUint { limbs }
     }
 }
 
@@ -214,6 +287,7 @@ impl BoxedMontModulus {
         let n_prime = Zeroizing::new(inv_mod_2_64(n[0]).wrapping_neg());
 
         let mut m = BoxedMontModulus {
+            identity: Arc::new(()),
             n,
             n_prime,
             r2: Limbs::zeroed(limbs),
@@ -368,27 +442,47 @@ impl BoxedMontModulus {
         self.mont_mul_limbs(x, &one)
     }
 
-    /// Converts a plain value `< n` into the Montgomery domain.
-    pub(crate) fn to_mont(&self, x: &BoxedUint) -> BoxedUint {
-        BoxedUint {
-            limbs: self.to_mont_limbs(&x.limbs_at(self.limbs)),
-        }
-    }
-
     #[cfg(test)]
-    /// Converts a Montgomery-domain value back to a plain value.
-    pub(crate) fn demont(&self, x: &BoxedUint) -> BoxedUint {
-        BoxedUint {
-            limbs: self.demont_limbs(&x.limbs_at(self.limbs)),
-        }
-    }
-
-    /// Montgomery-domain multiply: given `a, b` in Montgomery form, returns
-    /// `a·b` in Montgomery form (a single CIOS reduction).
-    pub(crate) fn mont_mul(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+    pub(crate) fn raw_product_for_test(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint {
             limbs: self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs)),
         }
+    }
+    fn residue(&self, value: BoxedUint) -> Montgomery {
+        Montgomery {
+            identity: self.identity.clone(),
+            value,
+        }
+    }
+    fn checked<'a>(&self, x: &'a Montgomery) -> &'a BoxedUint {
+        assert!(
+            Arc::ptr_eq(&self.identity, &x.identity),
+            "wrong Montgomery context"
+        );
+        &x.value
+    }
+    pub(crate) fn to_mont(&self, x: &BoxedUint) -> Montgomery {
+        self.residue(BoxedUint {
+            limbs: self.to_mont_limbs(&x.limbs_at(self.limbs)),
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn demont(&self, x: &Montgomery) -> BoxedUint {
+        BoxedUint {
+            limbs: self.demont_limbs(&self.checked(x).limbs_at(self.limbs)),
+        }
+    }
+    /// One Montgomery reduction cancels the blinder's R, leaving a plain product.
+    pub(crate) fn mul_plain(&self, a: &BoxedUint, b: &Montgomery) -> BoxedUint {
+        BoxedUint {
+            limbs: self.mont_mul_limbs(
+                &a.limbs_at(self.limbs),
+                &self.checked(b).limbs_at(self.limbs),
+            ),
+        }
+    }
+    pub(crate) fn mont_mul(&self, a: &Montgomery, b: &Montgomery) -> Montgomery {
+        self.residue(self.mul_plain(self.checked(a), b))
     }
 
     /// Reduces `x` (of any width) modulo `n` - the result is `limbs` wide.
@@ -437,11 +531,12 @@ impl BoxedMontModulus {
     /// Montgomery-domain squaring: given `a` in Montgomery form, returns `a²`
     /// in Montgomery form - [`mont_mul`](Self::mont_mul)`(a, a)` with the
     /// dedicated squaring's roughly halved multiply count.
-    pub(crate) fn mont_sqr(&self, a: &BoxedUint) -> BoxedUint {
+    pub(crate) fn mont_sqr(&self, a: &Montgomery) -> Montgomery {
+        let a = self.checked(a);
         let mut t = Limbs::zeroed(2 * self.limbs);
         let mut out = Limbs::zeroed(self.limbs);
         self.mont_sqr_to(&a.limbs_at(self.limbs), &mut t, &mut out);
-        BoxedUint { limbs: out }
+        self.residue(BoxedUint { limbs: out })
     }
 
     /// Returns `(a * b) mod n` for `a, b < n`.
@@ -500,7 +595,7 @@ impl BoxedMontModulus {
     /// On x86_64 CPUs with AVX-512 IFMA the same ladder runs on the 52-bit
     /// radix kernels of `bignum::ifma` (5-bit windows, 32-entry table), with
     /// the identical constant-time structure.
-    pub(crate) fn pow_bits(
+    fn pow_bits(
         &self,
         base: &BoxedUint,
         SecretExponent(exp): SecretExponent<'_>,
@@ -522,7 +617,13 @@ impl BoxedMontModulus {
 
     /// The first sixteen powers of `base`, which is in Montgomery form and below `n`.
     /// So are they, the first of them the one of that form.
-    pub(crate) fn powers(&self, base: &BoxedUint) -> PowerTable {
+    pub(crate) fn powers(&self, base: &Montgomery) -> MontgomeryPowers {
+        MontgomeryPowers {
+            identity: self.identity.clone(),
+            table: self.raw_powers(self.checked(base)),
+        }
+    }
+    fn raw_powers(&self, base: &BoxedUint) -> PowerTable {
         let l = self.limbs;
         let mut table = PowerTable::zeroed(l);
         let mut t = Limbs::zeroed(l);
@@ -568,7 +669,7 @@ impl BoxedMontModulus {
         digit: impl Fn(usize) -> Digit,
     ) -> BoxedUint {
         let l = self.limbs;
-        let table = self.powers(&self.power_base_to_mont(base));
+        let table = self.raw_powers(&self.power_base_to_mont(base));
         // Reused scratch: accumulator `t` (sized 2·limbs for the squaring's
         // full product; `mont_mul_to` uses its low half), ping-pong output
         // `nxt`, and the gather buffer `sel`.
@@ -654,7 +755,7 @@ impl BoxedMontModulus {
                 }
             }
         } else {
-            let table = self.powers(&base_m);
+            let table = self.raw_powers(&base_m);
             let mut w = nibble_count(lower) + (bits - 1) / Digit::BITS;
             acc = Limbs::copied(table.entry(nibble(exp, w).0)); // the top window is nonzero
             while w > 0 {
@@ -681,7 +782,7 @@ impl BoxedMontModulus {
     /// the same number of digits, and not too many for a pair, run in lock step (the CRT
     /// halves of most RSA keys, see `IfmaModulus::pairs_with`); otherwise this is
     /// two `pow_bits` calls.
-    pub(crate) fn pow_bits_pair(
+    fn pow_bits_pair(
         ma: &Self,
         base_a: &BoxedUint,
         SecretExponent(exp_a): SecretExponent<'_>,

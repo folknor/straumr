@@ -1,4 +1,5 @@
-use super::{Blinder, BoxedMontModulus, BoxedUint, RsaPrivateKey, SecretExponent, Vec};
+use super::{Blinder, BoxedMontModulus, BoxedUint, RsaPrivateKey, Vec};
+use crate::bignum::FactorPower;
 use crate::bignum::safegcd::invert_odd;
 /// Precomputed CRT parameters for the runtime-sized private key: the
 /// exponents `dP`/`dQ` and the recombination coefficient
@@ -27,8 +28,7 @@ pub(in crate::rsa) struct ExtraFactor {
 #[derive(Clone)]
 pub(in crate::rsa) struct Factor {
     pub(in crate::rsa) value: BoxedUint,
-    pub(in crate::rsa) d: BoxedUint,
-    mont: BoxedMontModulus,
+    pub(in crate::rsa) power: FactorPower,
 }
 
 impl core::fmt::Debug for RsaCrt {
@@ -46,13 +46,15 @@ pub(in crate::rsa) fn derive_crt(
 ) -> Option<alloc::boxed::Box<RsaCrt>> {
     let prepare = |value: BoxedUint| {
         Some(Factor {
-            d: crate::rsa::key::crt_exponent(e, d, &value).ok()?,
-            mont: BoxedMontModulus::new(&value),
+            power: FactorPower::new(
+                BoxedMontModulus::new(&value),
+                crate::rsa::key::crt_exponent(e, d, &value).ok()?,
+            ),
             value,
         })
     };
     let inverse = |x: &BoxedUint, r: &Factor| {
-        let (inverse, present) = invert_odd(&r.mont.reduce(x), &r.value);
+        let (inverse, present) = invert_odd(&r.power.modulus().reduce(x), &r.value);
         present.declassify().then_some(inverse)
     };
     let p = prepare(factors.p)?;
@@ -106,21 +108,8 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
     let (mont, crt) = (&key.public.mont, &*key.crt);
     // The pair is in Montgomery form, so one Montgomery multiply by a plain
     // value yields the plain product.
-    let c_blind = mont.mont_mul(c, &pair.a);
-    let (mont_p, mont_q) = (&crt.p.mont, &crt.q.mont);
-    // The two halves are independent: run them as one pair (in lock step on the
-    // IFMA backend). Both exponents are below the prime, so its (public) width
-    // bounds them.
-    let bits = 64 * mont_p.limbs().max(mont_q.limbs());
-    let (m_p, m_q) = BoxedMontModulus::pow_bits_pair(
-        mont_p,
-        &mont_p.reduce(&c_blind),
-        SecretExponent(&crt.p.d),
-        mont_q,
-        &mont_q.reduce(&c_blind),
-        SecretExponent(&crt.q.d),
-        bits,
-    );
+    let c_blind = mont.mul_plain(c, &pair.a);
+    let (m_p, m_q) = crt.p.power.pair(&crt.q.power, &c_blind);
     let mut m = garner(key, &m_p, &m_q);
     drop((m_p, m_q));
 
@@ -132,18 +121,15 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
         for extra in &crt.others {
             let op = &extra.factor;
             let r_i = &op.value;
-            let m_i = op.mont.pow_bits(
-                &op.mont.reduce(&c_blind),
-                SecretExponent(&op.d),
-                64 * op.mont.limbs(),
-            );
-            let diff = op.mont.sub_residues(&m_i, &op.mont.reduce(&m));
-            let h = op.mont.mul_mod(&diff, &extra.t);
+            let m_i = op.power.run(&c_blind);
+            let mont = op.power.modulus();
+            let diff = mont.sub_residues(&m_i, &mont.reduce(&m));
+            let h = mont.mul_mod(&diff, &extra.t);
             m = m.add(&big_r.mul(&h));
             big_r = big_r.mul(r_i);
         }
     }
-    mont.mont_mul(&m, &pair.b)
+    mont.mul_plain(&m, &pair.b)
 }
 
 /// Garner recombination of the two-prime CRT residues:
@@ -152,7 +138,7 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
 /// (masked `sub_residues`, Montgomery `mul_mod`, fixed-schedule `add` / `mul`).
 fn garner(key: &RsaPrivateKey, m_p: &BoxedUint, m_q: &BoxedUint) -> BoxedUint {
     let crt = &key.crt;
-    let mont_p = &crt.p.mont;
+    let mont_p = crt.p.power.modulus();
     let diff = mont_p.sub_residues(m_p, &mont_p.reduce(m_q));
     let h = mont_p.mul_mod(&diff, &crt.qinv);
     m_q.add(&crt.q.value.mul(&h))

@@ -307,7 +307,7 @@ mod tests {
         let (result, events) = observed(|| check(&key, &mut rng));
         result.unwrap();
         assert!(events.is_empty());
-        key.crt.p.d = BoxedUint::from_u64(0x1337);
+        key.crt.p.power.corrupt(BoxedUint::from_u64(0x1337));
         let (result, events) = observed(|| check(&key, &mut rng));
         assert_eq!(result, Err(Error::SelfCheck));
         assert_eq!(events, [Event::RsaFault { recovered: false }]);

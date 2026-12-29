@@ -1,5 +1,5 @@
 use super::{BoxedMontModulus, BoxedUint, ConstantTimeEq, PublicExponent, RsaPrivateKey};
-use crate::bignum::{Digit, PowerTable};
+use crate::bignum::{Digit, Montgomery, MontgomeryPowers};
 use crate::hash::HmacSha256;
 use crate::locks::BlindingLock;
 use crate::zeroize::Zeroizing;
@@ -76,9 +76,9 @@ use crate::rsa::work::{BLINDER_ATTEMPTS, REFRESH_INTERVAL};
 #[derive(Clone)]
 pub(in crate::rsa) struct Blinder {
     /// `A = rᵉ`.
-    pub(in crate::rsa) a: BoxedUint,
+    pub(in crate::rsa) a: Montgomery,
     /// `B = r⁻¹`.
-    pub(in crate::rsa) b: BoxedUint,
+    pub(in crate::rsa) b: Montgomery,
 }
 
 impl Blinder {
@@ -125,9 +125,9 @@ pub(in crate::rsa) struct BlindingCache {
 struct Walk {
     pair: Blinder,
     /// The multipliers `Xₜ = x^(e·t)`.
-    x: PowerTable,
+    x: MontgomeryPowers,
     /// The multipliers `Yₜ = x^(−t)`.
-    y: PowerTable,
+    y: MontgomeryPowers,
     /// Pairs to come before the next refresh.
     uses_left: u32,
 }
@@ -287,7 +287,10 @@ pub fn assert_fresh_blinding<R>(
         walk.pair.a.clone()
     });
     // Not `assert_ne!`, which would print them.
-    assert!(used[0] != used[1], "both signatures were blinded alike");
+    assert!(
+        !used[0].ct_eq(&used[1]).declassify(),
+        "both signatures were blinded alike"
+    );
     made
 }
 

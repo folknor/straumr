@@ -622,3 +622,14 @@ fn pow_pairs_match_portable() {
         assert_eq!(rb, mb.pow_bits_portable(&xb, &eb, bits), "{ba}/{bb}");
     }
 }
+
+#[test]
+#[should_panic(expected = "wrong Montgomery context")]
+fn rejects_a_residue_from_another_modulus_of_the_same_width() {
+    let m = BoxedMontModulus::new(&BoxedUint::from_u64(17));
+    let n = BoxedMontModulus::new(&BoxedUint::from_u64(19));
+    let two = BoxedUint::from_u64(2);
+    let r = m.to_mont(&two);
+    assert_eq!(m.clone().mul_plain(&two, &r), BoxedUint::from_u64(4));
+    let _ = n.mul_plain(&two, &r);
+}
