@@ -103,10 +103,18 @@ impl<T: Transport> Client<T> {
         for dir in missing.into_iter().rev() {
             if let Err(fault) = self.create_dir(&dir, None).await {
                 // Somebody else may have made it in the meantime.
-                let made = fault.error.status().is_some()
-                    && matches!(self.is_directory(&dir).await, Ok(Some(true)));
-                if !made {
+                if fault.error.status().is_none() {
                     return Err(fault);
+                }
+                match self.is_directory(&dir).await {
+                    Ok(Some(true)) => {}
+                    Ok(Some(false) | None) => return Err(fault),
+                    Err(check) => {
+                        return Err(check.within(|source| Error::DirectoryCheck {
+                            creation: Box::new(fault.error),
+                            source,
+                        }));
+                    }
                 }
             }
         }

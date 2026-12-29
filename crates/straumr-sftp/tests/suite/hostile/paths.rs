@@ -282,3 +282,50 @@ fn mkdir_all_reports_a_known_non_directory() {
         std::io::ErrorKind::NotADirectory
     );
 }
+
+#[test]
+fn mkdir_all_retains_both_failures_and_delivers_the_end_once() {
+    for reply in 0..4 {
+        let mut refused = false;
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                STAT if !refused => status(r.id, 2),
+                MKDIR => {
+                    refused = true;
+                    status(r.id, 4)
+                }
+                STAT => match reply {
+                    0 => fields().u32(r.id).u32(4).u32(0o40755).message(kind::ATTRS),
+                    1 => status(r.id, 2),
+                    2 => status(r.id, 3),
+                    _ => status(r.id + 1, 3),
+                },
+                _ => panic!("unexpected request {}", r.kind),
+            })
+        });
+        let result = sftp.create_dir_all(common::remote("/dir"));
+        if reply == 0 {
+            result.unwrap();
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::Failure));
+        if reply == 1 {
+            assert!(matches!(error, Error::Status { .. }));
+            continue;
+        }
+        let Error::DirectoryCheck { creation, source } = error else {
+            panic!("{error}")
+        };
+        assert!(matches!(*creation, Error::Status { ref path, .. } if path.as_bytes() == b"/dir"));
+        if reply == 2 {
+            assert!(source.is_permission_denied());
+        } else {
+            assert!(source.session().is_some());
+            assert!(matches!(
+                sftp.stat(common::remote("/dir")),
+                Err(Error::Disconnected)
+            ));
+        }
+    }
+}

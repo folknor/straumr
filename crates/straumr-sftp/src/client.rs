@@ -283,7 +283,7 @@ impl<T: Transport> Client<T> {
         self.changes.delivered();
         self.cut_words_short();
         result.map_err(|fault| {
-            self.told |= fault.ended;
+            self.told |= fault.delivers_end();
             fault.error
         })
     }
@@ -455,10 +455,7 @@ impl<T: Transport> Client<T> {
             wait.over = true;
         }
         match &self.end {
-            Some(End::Finished(error)) if !self.told => Fault {
-                error: error.clone(),
-                ended: true,
-            },
+            Some(End::Finished(error)) if !self.told => Fault::pending_end(error.clone()),
             _ => Error::Disconnected.into(),
         }
     }
@@ -1246,13 +1243,16 @@ impl<T: Transport> Client<T> {
         if !dropped.matters() {
             return result;
         }
-        let (source, ended) = match result {
-            Ok(()) => (None, false),
-            Err(fault) => (Some(Box::new(fault.error)), fault.ended),
-        };
-        Err(Fault {
-            error: Error::Unsettled { dropped, source },
-            ended,
+        Err(match result {
+            Ok(()) => Error::Unsettled {
+                dropped,
+                source: None,
+            }
+            .into(),
+            Err(fault) => fault.within(|source| Error::Unsettled {
+                dropped,
+                source: Some(source),
+            }),
         })
     }
 

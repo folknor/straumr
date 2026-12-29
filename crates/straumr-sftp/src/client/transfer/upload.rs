@@ -272,5 +272,5 @@ impl<T: Transport> Client<T> {
 }
 
 fn ended(result: &Res<()>) -> bool {
-    matches!(result, Err(fault) if fault.ended)
+    matches!(result, Err(fault) if fault.delivers_end())
 }

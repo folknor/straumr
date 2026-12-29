@@ -925,6 +925,13 @@ pub enum Error {
         /// What ended the session.
         source: Box<Error>,
     },
+    /// MKDIR was refused and the follow-up directory check itself failed.
+    DirectoryCheck {
+        /// The original refusal, including the directory name.
+        creation: Box<Error>,
+        /// The failure of STAT or OPENDIR.
+        source: Box<Error>,
+    },
     /// `write_at` failed after part of the data was written.
     PartialWrite {
         /// How many bytes, from the first on, the server says it has written. Of
@@ -1083,7 +1090,8 @@ impl Error {
             | Error::TimedOut { failure, .. }
             | Error::Closed(failure) => failure.session(),
             Error::Protocol { session, .. } => *session,
-            Error::CommitUnknown { source, .. }
+            Error::DirectoryCheck { source, .. }
+            | Error::CommitUnknown { source, .. }
             | Error::Unconfirmed { source, .. }
             | Error::PartialWrite { source, .. } => source.session(),
             Error::Unsettled { source, .. } => source.as_deref().and_then(Error::session),
@@ -1103,6 +1111,7 @@ impl Error {
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Error::Status { code, .. } => Some(*code),
+            Error::DirectoryCheck { creation, .. } => creation.status(),
             Error::PartialWrite { source, .. } => source.status(),
             _ => None,
         }
@@ -1177,6 +1186,9 @@ impl fmt::Display for Error {
                 f,
                 "the SFTP session ended before the server confirmed: {change}"
             ),
+            Error::DirectoryCheck { creation, .. } => {
+                write!(f, "{creation}, then checking the directory failed")
+            }
             Error::PartialWrite { confirmed, .. } => {
                 write!(f, "writing failed after {confirmed} bytes")
             }
@@ -1252,7 +1264,8 @@ where
             | Error::Authentication(failure)
             | Error::TimedOut { failure, .. }
             | Error::Closed(failure) => failure.cause(),
-            Error::CommitUnknown { source, .. }
+            Error::DirectoryCheck { source, .. }
+            | Error::CommitUnknown { source, .. }
             | Error::Unconfirmed { source, .. }
             | Error::PartialWrite { source, .. } => Some(source.as_ref()),
             Error::Unsettled { source, .. } => source.as_deref().map(|source| source as _),
@@ -1292,6 +1305,7 @@ impl From<Error> for io::Error {
             Error::Connect(_)
             | Error::HostKey(_)
             | Error::Unconfirmed { .. }
+            | Error::DirectoryCheck { .. }
             | Error::PartialWrite { .. }
             | Error::Unsettled { .. }
             | Error::CommitUnknown { .. }
@@ -1317,24 +1331,41 @@ pub(crate) fn protocol(violation: Violation) -> Error {
 #[derive(Debug)]
 pub(crate) struct Fault {
     pub(crate) error: Error,
-    pub(crate) ended: bool,
+    delivery: Delivery,
+}
+
+#[derive(Debug)]
+enum Delivery {
+    Call,
+    PendingEnd,
 }
 
 impl From<Error> for Fault {
     fn from(error: Error) -> Self {
         Self {
             error,
-            ended: false,
+            delivery: Delivery::Call,
         }
     }
 }
 
 impl Fault {
+    pub(crate) fn pending_end(error: Error) -> Self {
+        Self {
+            error,
+            delivery: Delivery::PendingEnd,
+        }
+    }
+
+    pub(crate) fn delivers_end(&self) -> bool {
+        matches!(self.delivery, Delivery::PendingEnd)
+    }
+
     /// Put the error into another.
     pub(crate) fn within(self, wrap: impl FnOnce(Box<Error>) -> Error) -> Self {
         Self {
             error: wrap(Box::new(self.error)),
-            ended: self.ended,
+            delivery: self.delivery,
         }
     }
 }

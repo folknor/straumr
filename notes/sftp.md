@@ -149,12 +149,6 @@ A single slot table keyed by RequestId can express Awaiting with disposition or 
 
 **Optional FSTAT conflates failure with absent information.** `Client::fstat_if_possible` maps Failure and OpUnsupported to empty attributes. Fresh downloads silently change to EOF reads, final upload size checks disappear, and resumed uploads report Unsupported even for a generic failure with explanatory text. In contrast `download::compare` returns the status directly when it requires prior evidence. `tests/suite/hostile/uploads.rs::resume_requires_a_size_from_the_open_file` explicitly expects both codes to yield Unsupported. Keep the compatibility choice visible in a typed outcome distinguishing omitted fields, unsupported and failed, with the original status available. Have each required or optional check consume that outcome. Test fresh, resumed and final checks against the same matrix, including a successful ATTRS with no size. Document when a successful transfer had no size check.
 
-## SFT-016 - The second failure of creating a directory disappears
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The second failure of recursive creation disappears.** After MKDIR refusal, `create_dir_all` uses `matches!` on the verification probe. A failed STAT or OPENDIR is indistinguishable from verification that the directory was not made. Only the original refusal travels, even if verification ended the connection. The terminal failure may still be reported by the next call. Preserve both causes and the directory, retaining success when the race was actually resolved. Script refusal followed by a directory, missing path, denied probe and session loss. Check the once-only terminal error contract.
-
 ## SFT-017 - What a refusal names depends on the way through the client
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
@@ -496,12 +490,6 @@ Public `Failure` offers independent optional exit code and signal, and empty tex
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 `Error::TimedOut` permits a deadline with a duration and an idle or connect limit without one. Use `Expired::Connect(SessionTimeout) | Idle(SessionTimeout) | Deadline` and project the diagnostic timeout from it. `Client::end_with`, `opening_error` and `timed_out` currently assemble the fields at different stages. The conversion of an opening deadline to Connect is deliberate. Make the active phase explicit instead of using absence of idle time to recognize opening during abort.
-
-## SFT-077 - A flag decides whether the end of a session was told
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`Fault.ended` controls whether `deliver` consumes the session's one terminal report. A boolean beside an arbitrary error permits a repeated or call-local error to consume it. Name the distinction between call failure and delivery of a pending end. Keep it through `within` and the manually reconstructed `Unsettled` in close. Avoid deriving it from the error variant alone.
 
 ## SFT-078 - No one owns the child process
 
