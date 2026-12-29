@@ -8,6 +8,27 @@ use std::{
 };
 use straumr_base::nothing_locked;
 
+/// A clock whose timers progress independently of the thread being blocked.
+/// The driver vouches for this for the duration of the wait. In particular a
+/// runtime clock needs another thread driving that runtime until the wait ends.
+#[derive(Clone)]
+pub struct BlockingClock(Arc<dyn Clock>);
+impl BlockingClock {
+    #[must_use]
+    pub fn independent(clock: Arc<dyn Clock>) -> Self {
+        Self(clock)
+    }
+}
+/// An absolute wake on the operating system's monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SystemWake(Instant);
+impl SystemWake {
+    #[must_use]
+    pub fn at(system: Instant) -> Self {
+        Self(system)
+    }
+}
+
 /// Bounds the wait of a thread in a poll of the system's or the like by a [`Clock`]. A thread
 /// that waits on a condition variable, or for a waker alone, has a [`Sleeper`](crate::Sleeper).
 ///
@@ -26,7 +47,7 @@ use straumr_base::nothing_locked;
 /// let clock = Arc::new(SystemClock);
 /// let end = Deadline::after(clock.now(), Duration::from_millis(1));
 /// // It has nothing to wake on this clock.
-/// let mut timer = Timer::new(clock, Waker::noop().clone());
+/// let mut timer = Timer::new(straumr_time::BlockingClock::independent(clock), Waker::noop().clone());
 /// while let Some(left) = timer.wait(end).left(None) {
 ///     std::thread::sleep(left);
 /// }
@@ -43,7 +64,7 @@ pub enum TimerWait {
     /// Nothing is to be waited for: the time is up.
     Expired,
     /// The thread itself, at this time of the system's. There can be more left then.
-    Until(Instant),
+    Until(SystemWake),
     /// The waker, or nothing if there is no end.
     Signalled,
 }
@@ -52,7 +73,7 @@ impl TimerWait {
     /// How long to wait now, a day at most, and no longer than until `cap` by the time of
     /// the system. `None` once the time is up. Ask again after a wait that ended for nothing.
     #[must_use]
-    pub fn left(self, cap: Option<Instant>) -> Option<Duration> {
+    pub fn left(self, cap: Option<SystemWake>) -> Option<Duration> {
         let end = match self {
             Self::Expired => return None,
             Self::Until(end) => Some(end),
@@ -60,7 +81,7 @@ impl TimerWait {
         };
         let left = end.into_iter().chain(cap).min().map(|end| {
             // real-time: both are.
-            end.saturating_duration_since(Instant::now())
+            end.0.saturating_duration_since(Instant::now())
         });
         Some(wait_step(left.unwrap_or(Duration::MAX)))
     }
@@ -68,9 +89,9 @@ impl TimerWait {
 
 impl Timer {
     #[must_use]
-    pub fn new(clock: Arc<dyn Clock>, waker: Waker) -> Self {
+    pub fn new(clock: BlockingClock, waker: Waker) -> Self {
         Self {
-            alarm: Cutoff::after(clock, Duration::MAX).alarm(),
+            alarm: Cutoff::after(clock.0, Duration::MAX).alarm(),
             waker,
         }
     }
@@ -95,7 +116,10 @@ impl Timer {
             if end.passed(now) {
                 return TimerWait::Expired;
             }
-            return end.wake(now).map_or(TimerWait::Signalled, TimerWait::Until);
+            return end
+                .wake(now)
+                .map(SystemWake::at)
+                .map_or(TimerWait::Signalled, TimerWait::Until);
         }
         self.alarm.set(end);
         let polled = self.alarm.poll(&mut Context::from_waker(&self.waker));
@@ -177,17 +201,20 @@ mod tests {
 
     #[test]
     fn the_time_of_the_system_arms_nothing() {
-        let mut timer = Timer::new(Arc::new(Unarmed), Waker::noop().clone());
+        let mut timer = Timer::new(
+            crate::BlockingClock::independent(Arc::new(Unarmed)),
+            Waker::noop().clone(),
+        );
         let now = Instant::now();
         assert_eq!(timer.wait(Deadline::NEVER), TimerWait::Signalled);
         assert_eq!(timer.wait(Deadline::at(now)), TimerWait::Expired);
         let end = now + HOUR;
         let wait = timer.wait(Deadline::at(end));
-        assert_eq!(wait, TimerWait::Until(end));
+        assert_eq!(wait, TimerWait::Until(SystemWake::at(end)));
         let left = wait.left(None).unwrap();
         assert!(left <= HOUR && left > HOUR / 2);
         let far = timer.wait(Deadline::after(now, MAX_WAIT * 3));
-        assert!(matches!(far, TimerWait::Until(at) if at <= Instant::now() + MAX_WAIT));
+        assert!(matches!(far, TimerWait::Until(at) if at.0 <= Instant::now() + MAX_WAIT));
         assert!(SystemClock.keeps_system_time());
     }
 
@@ -197,7 +224,10 @@ mod tests {
         let start = *time.lock().unwrap();
         let woken = Arc::new(Woken::default());
         let clock = Arc::new(Hand(Arc::clone(&time)));
-        let mut timer = Timer::new(clock, Arc::clone(&woken).into());
+        let mut timer = Timer::new(
+            crate::BlockingClock::independent(clock),
+            Arc::clone(&woken).into(),
+        );
         assert_eq!(timer.wait(Deadline::NEVER), TimerWait::Signalled);
         assert_eq!(woken.0.load(Ordering::Relaxed), 0);
         let end = Deadline::after(start, HOUR);
@@ -211,12 +241,23 @@ mod tests {
     #[test]
     fn a_cap_of_the_systems_counts_beside_the_clock() {
         let now = Instant::now();
-        let soon = Some(now + HOUR);
+        let soon = Some(SystemWake::at(now + HOUR));
         assert_eq!(TimerWait::Expired.left(soon), None);
         assert_eq!(TimerWait::Signalled.left(None), Some(MAX_WAIT));
-        assert_eq!(TimerWait::Signalled.left(Some(now)), Some(Duration::ZERO));
+        assert_eq!(
+            TimerWait::Signalled.left(Some(SystemWake::at(now))),
+            Some(Duration::ZERO)
+        );
         assert!(TimerWait::Signalled.left(soon).unwrap() <= HOUR);
-        assert!(TimerWait::Until(now + HOUR * 2).left(soon).unwrap() <= HOUR);
-        assert_eq!(TimerWait::Until(now).left(soon), Some(Duration::ZERO));
+        assert!(
+            TimerWait::Until(SystemWake::at(now + HOUR * 2))
+                .left(soon)
+                .unwrap()
+                <= HOUR
+        );
+        assert_eq!(
+            TimerWait::Until(SystemWake::at(now)).left(soon),
+            Some(Duration::ZERO)
+        );
     }
 }

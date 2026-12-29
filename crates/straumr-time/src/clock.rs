@@ -14,10 +14,8 @@ pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Monotonic timestamps, and wakeups on the same time.
 ///
-/// An instance has one time, whatever thread asks. Its sleeps end without the
-/// help of whoever waits for them, who can be blocking a thread, and for as
-/// long as anything uses the clock, which can be longer than the call it was
-/// given to.
+/// An instance has one time, whatever thread asks. Async sleeps may depend
+/// on an executor. A blocking wait additionally requires [`crate::BlockingClock`].
 pub trait Clock: Send + Sync {
     /// A nondecreasing timestamp.
     fn now(&self) -> Instant;

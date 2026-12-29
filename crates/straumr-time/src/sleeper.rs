@@ -1,5 +1,5 @@
 //! A thread that sleeps until it is woken or a time comes, by whatever clock.
-use crate::{Clock, Deadline, Timer, locks::AloneLock};
+use crate::{BlockingClock, Deadline, SystemWake, Timer, locks::AloneLock};
 use std::{
     fmt,
     sync::{
@@ -34,7 +34,7 @@ impl<W: Watched> Watched for Arc<W> {
 }
 
 /// A thread that sleeps until something [`Watched`] changes, its [`waker`](Self::waker) is woken
-/// or a time on a [`Clock`] comes. The clock does not have to keep the system's time.
+/// or a time on a [`crate::Clock`] comes. The clock does not have to keep the system's time.
 ///
 /// Each has a mark of its own for its wakes, so none takes that of another, and a wake that comes
 /// before the sleep is not lost. It leaves the token of `std::thread::park` alone, which any code
@@ -48,7 +48,7 @@ impl<W: Watched> Watched for Arc<W> {
 /// use straumr_time::{Clock, Deadline, Sleeper, SystemClock};
 ///
 /// let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-/// let mut sleeper = Sleeper::alone(Arc::clone(&clock));
+/// let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(&clock)));
 /// let (waker, done) = (sleeper.waker(), Arc::new(AtomicBool::new(false)));
 /// let does = Arc::clone(&done);
 /// std::thread::spawn(move || {
@@ -61,7 +61,7 @@ impl<W: Watched> Watched for Arc<W> {
 ///     if done.load(Ordering::Acquire) {
 ///         break;
 ///     }
-///     assert!(sleeper.sleep(end, None, |()| true), "it took too long");
+///     assert!(sleeper.sleep(end, None, |()| true).recheck(), "it took too long");
 /// }
 /// ```
 pub struct Sleeper<W: Watched> {
@@ -78,6 +78,24 @@ struct Told<W> {
 }
 
 /// What the wakers hold. A clock may keep one for longer than its sleep.
+/// Only Expired proves logical expiry. A cap, signal or spurious wake
+/// all require a fresh observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepOutcome {
+    Expired,
+    Recheck,
+}
+impl SleepOutcome {
+    #[must_use]
+    pub fn recheck(self) -> bool {
+        self == Self::Recheck
+    }
+}
+
+thread_local! {
+    static CHECKING:std::cell::Cell<*const Signal>=const {std::cell::Cell::new(std::ptr::null())};
+}
+
 struct Wakes<W>(Weak<Told<W>>);
 
 impl<W: Watched> Wake for Wakes<W> {
@@ -89,6 +107,13 @@ impl<W: Watched> Wake for Wakes<W> {
             return;
         };
         told.mark.swap(true, Ordering::AcqRel);
+        // A synchronous wake from a predicate already owns the lock.
+        // Its own mark is rechecked before sleeping. Other sleepers can
+        // be notified under the shared lock without reacquiring it.
+        if std::ptr::eq(CHECKING.get(), told.watched.changed()) {
+            told.watched.changed().notify_all();
+            return;
+        }
         // A thread that has just looked holds the lock until it sleeps.
         drop(told.watched.lock());
         told.watched.changed().notify_all();
@@ -97,7 +122,7 @@ impl<W: Watched> Wake for Wakes<W> {
 
 impl<W: Watched> Sleeper<W> {
     #[must_use]
-    pub fn new(watched: W, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(watched: W, clock: BlockingClock) -> Self {
         let told = Arc::new(Told {
             watched,
             mark: AtomicBool::new(false),
@@ -110,7 +135,8 @@ impl<W: Watched> Sleeper<W> {
         }
     }
 
-    /// For whatever else is to end the sleep.
+    /// For whatever else is to end the sleep. Writers must release the
+    /// watched lock before waking. The sleep predicate itself can wake inline.
     #[must_use]
     pub fn waker(&self) -> Waker {
         self.waker.clone()
@@ -131,28 +157,35 @@ impl<W: Watched> Sleeper<W> {
     /// Sleep for as long as `stays` holds, which is asked under the lock, until `end` on the
     /// clock, or until `cap` by the time of the system.
     ///
-    /// False only if the clock says that `end` has passed. That is asked before the sleep and not
-    /// behind it, and there is none then. True is a call to look again. It says nothing of why
+    /// [`SleepOutcome::Expired`] only if the clock says that `end` has passed. That is asked before the sleep and not
+    /// behind it, and there is none then. Recheck is a call to look again. It says nothing of why
     /// the sleep has ended, which can be for nothing, or because it was long.
     #[must_use]
     pub fn sleep(
         &mut self,
         end: Deadline,
-        cap: Option<Instant>,
+        cap: Option<SystemWake>,
         mut stays: impl FnMut(&W::State) -> bool,
-    ) -> bool {
+    ) -> SleepOutcome {
         let wait = self.timer.wait(end);
         let Told { watched, mark } = &*self.told;
         let state = watched.lock();
         // Asked behind the lock, which may have taken its time.
         let Some(left) = wait.left(cap) else {
-            return false;
+            return SleepOutcome::Expired;
         };
         // real-time: on a clock of another time, the waker ends it.
         let _woken = watched.changed().wait_timeout_while(state, left, |state| {
-            !mark.load(Ordering::Acquire) && stays(state)
+            struct Restore(*const Signal);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    CHECKING.set(self.0);
+                }
+            }
+            let _restore = Restore(CHECKING.replace(watched.changed()));
+            !mark.load(Ordering::Acquire) && stays(state) && !mark.load(Ordering::Acquire)
         });
-        true
+        SleepOutcome::Recheck
     }
 
     /// No time is waited for any more, and the clock has no sleep of this one.
@@ -195,7 +228,7 @@ impl fmt::Debug for Alone {
 impl Sleeper<Alone> {
     /// For a thread that polls something, or that nothing else wakes.
     #[must_use]
-    pub fn alone(clock: Arc<dyn Clock>) -> Self {
+    pub fn alone(clock: BlockingClock) -> Self {
         Self::new(Alone::default(), clock)
     }
 }
@@ -203,7 +236,7 @@ impl Sleeper<Alone> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Sleep, SystemClock};
+    use crate::{Clock, Sleep, SystemClock};
     use std::{
         sync::{Mutex, mpsc},
         thread,
@@ -252,16 +285,36 @@ mod tests {
     }
 
     #[test]
+    fn a_predicate_can_wake_itself_without_locking_twice() {
+        ends(|| {
+            let mut sleep = Sleeper::alone(BlockingClock::independent(Arc::new(SystemClock)));
+            let waker = sleep.waker();
+            sleep.begin();
+            assert_eq!(
+                sleep.sleep(Deadline::NEVER, None, |_| {
+                    waker.wake_by_ref();
+                    true
+                }),
+                SleepOutcome::Recheck
+            );
+        });
+    }
+    #[test]
     fn a_wake_before_the_sleep_ends_it_and_one_before_that_does_not() {
         ends(|| {
-            let mut sleeper = Sleeper::alone(Arc::new(SystemClock));
+            let mut sleeper =
+                Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
             // Whether it would have slept. The state is not asked if it was woken.
             let sleeps = |sleeper: &mut Sleeper<Alone>| {
                 let mut asked = false;
-                assert!(sleeper.sleep(Deadline::NEVER, None, |()| {
-                    asked = true;
-                    false
-                }));
+                assert!(
+                    sleeper
+                        .sleep(Deadline::NEVER, None, |()| {
+                            asked = true;
+                            false
+                        })
+                        .recheck()
+                );
                 asked
             };
             assert!(sleeps(&mut sleeper));
@@ -277,10 +330,11 @@ mod tests {
     #[test]
     fn the_token_of_the_thread_is_left_alone() {
         ends(|| {
-            let mut sleeper = Sleeper::alone(Arc::new(SystemClock));
+            let mut sleeper =
+                Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
             thread::current().unpark();
             sleeper.waker().wake();
-            assert!(sleeper.sleep(Deadline::NEVER, None, |()| true));
+            assert!(sleeper.sleep(Deadline::NEVER, None, |()| true).recheck());
             thread::park();
         });
     }
@@ -288,18 +342,23 @@ mod tests {
     #[test]
     fn a_cap_that_has_passed_is_no_end() {
         let hand = Hand::new();
-        let mut sleeper = Sleeper::alone(Arc::new(hand.clone()));
+        let mut sleeper = Sleeper::alone(crate::BlockingClock::independent(Arc::new(hand.clone())));
         let end = Deadline::after(sleeper.now(), HOUR);
-        assert!(sleeper.sleep(end, Some(Instant::now()), |()| true));
+        assert!(
+            sleeper
+                .sleep(end, Some(SystemWake::at(Instant::now())), |()| true)
+                .recheck()
+        );
         hand.pass(HOUR);
-        assert!(!sleeper.sleep(end, None, |()| true));
+        assert!(!sleeper.sleep(end, None, |()| true).recheck());
     }
 
     #[test]
     fn a_clock_that_moves_wakes_who_sleeps() {
         ends(|| {
             let hand = Hand::new();
-            let mut sleeper = Sleeper::alone(Arc::new(hand.clone()));
+            let mut sleeper =
+                Sleeper::alone(crate::BlockingClock::independent(Arc::new(hand.clone())));
             let end = Deadline::after(sleeper.now(), HOUR);
             let (asleep, sleeps) = mpsc::channel();
             let moving = thread::spawn(move || {
@@ -308,12 +367,16 @@ mod tests {
                 hand.pass(HOUR);
             });
             sleeper.begin();
-            assert!(sleeper.sleep(end, None, |()| {
-                let _told = asleep.send(());
-                true
-            }));
+            assert!(
+                sleeper
+                    .sleep(end, None, |()| {
+                        let _told = asleep.send(());
+                        true
+                    })
+                    .recheck()
+            );
             sleeper.begin();
-            assert!(!sleeper.sleep(end, None, |()| true));
+            assert!(!sleeper.sleep(end, None, |()| true).recheck());
             moving.join().unwrap();
         });
     }
@@ -339,16 +402,23 @@ mod tests {
             let count = Arc::<Count>::default();
             let (tells, told) = mpsc::channel();
             let sleeps = |name: &'static str| {
-                let mut sleeper = Sleeper::new(Arc::clone(&count), Arc::new(SystemClock));
+                let mut sleeper = Sleeper::new(
+                    Arc::clone(&count),
+                    crate::BlockingClock::independent(Arc::new(SystemClock)),
+                );
                 let (waker, tells) = (sleeper.waker(), tells.clone());
                 let thread = thread::spawn(move || {
                     let mut asleep = false;
-                    assert!(sleeper.sleep(Deadline::NEVER, None, |n| {
-                        if !std::mem::replace(&mut asleep, true) {
-                            tells.send((name, None)).unwrap();
-                        }
-                        *n == 0
-                    }));
+                    assert!(
+                        sleeper
+                            .sleep(Deadline::NEVER, None, |n| {
+                                if !std::mem::replace(&mut asleep, true) {
+                                    tells.send((name, None)).unwrap();
+                                }
+                                *n == 0
+                            })
+                            .recheck()
+                    );
                     let seen = *sleeper.told.watched.lock();
                     tells.send((name, Some(seen))).unwrap();
                 });
@@ -374,9 +444,12 @@ mod tests {
     fn a_waker_that_is_left_over_keeps_nothing() {
         let hand = Hand::new();
         let count = Arc::<Count>::default();
-        let mut sleeper = Sleeper::new(Arc::clone(&count), Arc::new(hand.clone()));
+        let mut sleeper = Sleeper::new(
+            Arc::clone(&count),
+            crate::BlockingClock::independent(Arc::new(hand.clone())),
+        );
         let end = Deadline::after(sleeper.now(), HOUR);
-        assert!(sleeper.sleep(end, None, |_| false));
+        assert!(sleeper.sleep(end, None, |_| false).recheck());
         assert_eq!(hand.wakers(), 1);
         drop(sleeper);
         assert_eq!(Arc::strong_count(&count), 1);
@@ -389,7 +462,8 @@ mod tests {
     fn whatever_was_done_before_a_wake_is_seen() {
         ends(|| {
             let done = Arc::new(AtomicBool::new(false));
-            let mut sleeper = Sleeper::alone(Arc::new(SystemClock));
+            let mut sleeper =
+                Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
             for _ in 0..500 {
                 done.store(false, Ordering::Relaxed);
                 let (sets, waker) = (Arc::clone(&done), sleeper.waker());
@@ -403,7 +477,7 @@ mod tests {
                     if done.load(Ordering::Relaxed) {
                         break;
                     }
-                    assert!(sleeper.sleep(Deadline::NEVER, None, |()| true));
+                    assert!(sleeper.sleep(Deadline::NEVER, None, |()| true).recheck());
                 }
                 sets.join().unwrap();
             }

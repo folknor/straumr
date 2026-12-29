@@ -27,18 +27,6 @@ place is said in the hygiene accounts.
 
 # Clocks, deadlines and sleeps
 
-## WAIT-002 - A time on a clock and a time of the system have one type
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Timer::wait` takes a deadline on its clock. `TimerWait::Until`, `TimerWait::left`'s cap and `Sleeper::sleep`'s cap use system instants. All accept the same underlying Instant. Introduce a system wake/cap type with explicit constructors. Keep logical expiry distinct from a system cap that has elapsed. The latter yields Some(zero), as `a_cap_that_has_passed_is_no_end` requires. `Sleeper::sleep`'s bool distinguishes expiry from rechecking, even when no physical sleep occurred. Name those outcomes. A turn guard returned by `begin` could also enforce clearing the mark before observing work and sleeping, preserving wakes in between.
-
-## WAIT-003 - A clock may need the thread that waits for it
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Clock` requires sleeps that progress while a caller blocks. `TokioClock` explicitly warns that a current-thread runtime cannot provide that while its thread is blocked. `Timer` and `Sleeper` accept either through the same trait object. Separate the blocking wake capability from observing time and scheduling an async sleep. Require an explicit guarantee of independent progress when constructing a blocking timer on a non-system clock. Runtime flavor alone cannot prove that a runtime stays alive.
-
 ## WAIT-004 - Off, unlimited and inherited are special durations
 
 *Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
@@ -157,14 +145,6 @@ Share a prepared socket type with explicit blocking handoff and write shutdown, 
 Carry the option and stage through setup, apply the exception only at the eligible operation, and preserve a distinct already-over outcome for callers that need to know. Exercise the code table, a closed peer and injected per-stage failures. An errno alone cannot prove the connection ended. Keep that residual assumption explicit and avoid diagnostics containing addresses.
 
 # Wake-ups and foreign code
-
-## WAIT-027 - To wake a sleeper takes the lock that its caller may hold
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Wakes::wake_by_ref` swaps the mark and acquires the watched lock before notifying. This closes the check-to-sleep race. It also means calling the waker from `stays`, or from a writer still holding the watched lock, reacquires that lock. With ranked checks this can end the process, otherwise it can deadlock. The public `waker` docs do not state this restriction. `Watched` separately returns the lock and signal, and callers must remember to call `begin` before observing state. Clearing the mark after the observation can lose the only wake.
-
-Bundle state and signal in a waitable object with a mutation API that releases the guard before notifying. Make beginning a check return a token consumed by sleep. Document the synchronous wake restriction and keep arbitrary callbacks outside the guard. Test wake before and during the transition, two sleepers and a clock waking under its own lock. Ranked checks can catch some violations. No lint can prove a foreign callback never waits for this lock.
 
 # Locks
 

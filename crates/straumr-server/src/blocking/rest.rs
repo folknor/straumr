@@ -32,7 +32,9 @@ pub(super) struct Beside<'a> {
 
 impl<'a> Rest<'a> {
     pub fn alone(clock: &Arc<dyn Clock>) -> Self {
-        Self::Alone(Sleeper::alone(Arc::clone(clock)))
+        Self::Alone(Sleeper::alone(straumr_time::BlockingClock::independent(
+            Arc::clone(clock),
+        )))
     }
     /// Alone if the system has no descriptor for it.
     pub fn beside(slot: &'a Slot, clock: &Arc<dyn Clock>) -> Self {
@@ -40,7 +42,10 @@ impl<'a> Rest<'a> {
             return Self::alone(clock);
         };
         Self::Beside(Beside {
-            timer: Timer::new(Arc::clone(clock), bell.bell.waker()),
+            timer: Timer::new(
+                straumr_time::BlockingClock::independent(Arc::clone(clock)),
+                bell.bell.waker(),
+            ),
             bell,
             client: slot.socket(),
         })
@@ -71,7 +76,7 @@ impl<'a> Rest<'a> {
         match self {
             Self::Alone(sleeper) => {
                 // That the time is up is found by the next look.
-                let _late = sleeper.sleep(until, cap, |()| true);
+                let _late = sleeper.sleep(until, cap.map(straumr_time::SystemWake::at), |()| true);
                 Rested::Again
             }
             Self::Beside(beside) => beside.rest(until, cap),
@@ -81,7 +86,11 @@ impl<'a> Rest<'a> {
 
 impl Beside<'_> {
     fn rest(&mut self, until: Deadline, cap: Option<Instant>) -> Rested {
-        let Some(left) = self.timer.wait(until).left(cap) else {
+        let Some(left) = self
+            .timer
+            .wait(until)
+            .left(cap.map(straumr_time::SystemWake::at))
+        else {
             return Rested::Again;
         };
         let mut fds = [

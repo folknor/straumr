@@ -763,8 +763,16 @@ impl Poller {
         panics: &mut Failing,
     ) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
-        let mut timer = Timer::new(Arc::clone(clock), waker);
-        let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
+        let mut timer = Timer::new(
+            straumr_time::BlockingClock::independent(Arc::clone(clock)),
+            waker,
+        );
+        let mut left = |next: Until| {
+            timer
+                .wait(next.clock)
+                .left(next.system.map(straumr_time::SystemWake::at))
+                .unwrap_or_default()
+        };
         while let Some(next) = self.plan(false) {
             // Retry the batch left by a panic before asking the system again.
             // In particular, poll reports the same ready sockets on every try,

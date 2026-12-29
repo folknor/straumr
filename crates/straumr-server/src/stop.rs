@@ -211,7 +211,9 @@ impl StopToken {
     /// `web::ContextInfo::wait_stop` does with the clocks of its server.
     pub fn wait(&self, timeout: Duration, clocks: &Clocks) -> bool {
         let end = Deadline::after(clocks.now(), timeout);
-        let mut sleeper = Sleeper::alone(Arc::clone(clocks.clock()));
+        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(
+            clocks.clock(),
+        )));
         let waker = sleeper.waker();
         let mut stopped = self.stopped();
         let mut cx = Context::from_waker(&waker);
@@ -220,7 +222,7 @@ impl StopToken {
             if Pin::new(&mut stopped).poll(&mut cx).is_ready() {
                 return true;
             }
-            if !sleeper.sleep(end, None, |()| true) {
+            if !sleeper.sleep(end, None, |()| true).recheck() {
                 // The clock may have caused it.
                 return self.stopping();
             }

@@ -288,7 +288,11 @@ impl ShutdownHandle {
         loop {
             sleeper.begin();
             let count = self.left();
-            if count == 0 || !sleeper.sleep(deadline, None, |state| state.places.len() > 0) {
+            if count == 0
+                || !sleeper
+                    .sleep(deadline, None, |state| state.places.len() > 0)
+                    .recheck()
+            {
                 return self.left();
             }
         }
@@ -297,7 +301,10 @@ impl ShutdownHandle {
     /// For a thread that sleeps until something happens to the registry, or a time comes on
     /// `clock`.
     pub(crate) fn sleeper(&self, clock: &Arc<dyn Clock>) -> Sleeper {
-        Sleeper::new(Connections(self.clone()), Arc::clone(clock))
+        Sleeper::new(
+            Connections(self.clone()),
+            straumr_time::BlockingClock::independent(Arc::clone(clock)),
+        )
     }
 
     /// Wait for the connections after a stop, until they have ended or are cut off.
@@ -322,7 +329,9 @@ impl ShutdownHandle {
     fn pause(&self, end: Deadline, cap: Instant) {
         let mut sleeper = self.sleeper(self.0.clock());
         sleeper.begin();
-        let _late = sleeper.sleep(end, Some(cap), |state| !state.stopped());
+        let _late = sleeper.sleep(end, Some(straumr_time::SystemWake::at(cap)), |state| {
+            !state.stopped()
+        });
     }
 }
 
@@ -889,7 +898,10 @@ where
         wake: &Arc<Bell>,
     ) -> io::Result<()> {
         let Events { stop, sink } = &self.events;
-        let mut timer = Timer::new(Arc::clone(stop.0.clock()), wake.waker());
+        let mut timer = Timer::new(
+            straumr_time::BlockingClock::independent(Arc::clone(stop.0.clock())),
+            wake.waker(),
+        );
         let mut waits = Failing::default();
         loop {
             let wait = match door.next() {
@@ -920,7 +932,7 @@ where
             fds.push(PollFd::new(&wake.0, PollFlags::IN));
             fds.extend(door.open(wait.now).map(|(_, source)| source.poll_fd()));
             // It may have passed since, which is no wait at all.
-            let Some(timeout) = until.left(wait.retry) else {
+            let Some(timeout) = until.left(wait.retry.map(straumr_time::SystemWake::at)) else {
                 continue;
             };
             let limit = super::endpoint::timespec(timeout);

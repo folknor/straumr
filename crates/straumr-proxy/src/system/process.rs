@@ -182,7 +182,9 @@ fn supervise(mut command: Command, slot: Lease, end: &Cutoff) -> Output {
     // stdout by ending, and are usually over before this thread has heard of it. Back off
     // for one that closed it early, and wake on the caller's clock even when the next exit
     // check would come much later.
-    let mut sleeper = straumr_time::Sleeper::alone(Arc::clone(end.clock()));
+    let mut sleeper = straumr_time::Sleeper::alone(straumr_time::BlockingClock::independent(
+        Arc::clone(end.clock()),
+    ));
     let mut pauses = helper::backoff();
     loop {
         sleeper.begin();
@@ -195,7 +197,12 @@ fn supervise(mut command: Command, slot: Lease, end: &Cutoff) -> Output {
             Ok(None) => {
                 // real-time: a process knows no other, and its end is only looked for.
                 let look = Instant::now() + pauses.pause();
-                if !sleeper.sleep(end.end(), Some(look), |()| true) {
+                if !sleeper
+                    .sleep(end.end(), Some(straumr_time::SystemWake::at(look)), |()| {
+                        true
+                    })
+                    .recheck()
+                {
                     return Err(Failure::Deadline);
                 }
             }

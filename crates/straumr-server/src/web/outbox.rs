@@ -436,13 +436,19 @@ impl Outbox {
                 return Ok(None);
             }
             drop(state);
-            let sleeper = sleeper
-                .get_or_insert_with(|| Sleeper::new(Arc::clone(self), Arc::clone(&self.clock)));
+            let sleeper = sleeper.get_or_insert_with(|| {
+                Sleeper::new(
+                    Arc::clone(self),
+                    straumr_time::BlockingClock::independent(Arc::clone(&self.clock)),
+                )
+            });
             // real-time: a stop can cut the time short, and tells nobody here.
             let look = Instant::now() + SAMPLE;
-            let _late = sleeper.sleep(Deadline::after(now, left), Some(look), |state| {
-                state.pumping && !state.fin && !state.over && state.failed.is_none()
-            });
+            let _late = sleeper.sleep(
+                Deadline::after(now, left),
+                Some(straumr_time::SystemWake::at(look)),
+                |state| state.pumping && !state.fin && !state.over && state.failed.is_none(),
+            );
             sleeper.begin();
             now = self.now();
         };

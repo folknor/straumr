@@ -460,7 +460,8 @@ impl<S> Socket<S> {
                 }
             })
         };
-        let mut sleeper = Sleeper::alone(Arc::clone(&clock));
+        let mut sleeper =
+            Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(&clock)));
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         loop {
@@ -484,7 +485,11 @@ impl<S> Socket<S> {
             if !more {
                 let end = self.io.end()?.min(until);
                 // Whose time is up is found above.
-                let _late = sleeper.sleep(end, Some(self.glance_at()), |()| true);
+                let _late = sleeper.sleep(
+                    end,
+                    Some(straumr_time::SystemWake::at(self.glance_at())),
+                    |()| true,
+                );
             }
         }
     }
@@ -603,7 +608,9 @@ impl<S: Stream> Wire for &mut Socket<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let mut sleeper = Sleeper::alone(Arc::clone(self.io.clock()));
+        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(
+            self.io.clock(),
+        )));
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         let mut work = std::pin::pin!(work);
@@ -619,7 +626,11 @@ impl<S: Stream> Wire for &mut Socket<S> {
             if !more {
                 let look = ends.then(|| self.glance_at());
                 // As in `pull`.
-                let _late = sleeper.sleep(self.io.end()?, look, |()| true);
+                let _late = sleeper.sleep(
+                    self.io.end()?,
+                    look.map(straumr_time::SystemWake::at),
+                    |()| true,
+                );
             }
         }
     }

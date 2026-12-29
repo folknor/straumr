@@ -433,7 +433,10 @@ impl Pipes {
             ..Shared::default()
         });
         Self {
-            sleeper: Sleeper::new(Arc::clone(&shared), clock),
+            sleeper: Sleeper::new(
+                Arc::clone(&shared),
+                straumr_time::BlockingClock::independent(clock),
+            ),
             shared,
             process: None,
             interrupt: None,
@@ -484,7 +487,11 @@ impl Pipes {
     fn wait(&mut self, deadline: Deadline, cap: Option<Duration>) {
         // real-time: a pause between two looks at a process, which knows no other.
         let cap = cap.map(|cap| Instant::now() + cap);
-        let _late = self.sleeper.sleep(deadline, cap, |state| !state.news);
+        let _late = self
+            .sleeper
+            .sleep(deadline, cap.map(straumr_time::SystemWake::at), |state| {
+                !state.news
+            });
     }
 
     fn step(

@@ -40,11 +40,11 @@ pub use loss::{
 #[doc(hidden)]
 pub use over::known;
 pub use over::{ended_by, lasting, over, poll_again, poll_stream, terminal_timeout};
-pub use sleeper::{Alone, Sleeper, Watched};
+pub use sleeper::{Alone, SleepOutcome, Sleeper, Watched};
 #[cfg(feature = "socket")]
 pub use socket::{HandoffError, Socket, TimedSocket};
 pub use system::SystemClock;
-pub use timer::{Timer, TimerWait};
+pub use timer::{BlockingClock, SystemWake, Timer, TimerWait};
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]
 pub use unix::UnixStream;
 pub use waits::{
