@@ -3,6 +3,7 @@
 //! them can use it. Those above `straumr-time` get it from `straumr-test-support`.
 #![forbid(unsafe_code)]
 
+pub mod child;
 mod guard;
 mod look;
 mod patience;

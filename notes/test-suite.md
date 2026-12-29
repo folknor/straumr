@@ -29,13 +29,7 @@ place is said in the hygiene accounts.
 
 ## TST-002 - That a child test ran is proven by the English of the test harness, in many copies
 
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Subprocess tests share an implicit libtest protocol.** B/lock.rs and D/thread.rs independently re-exec current_exe with hardcoded exact names, ignored flags and captured output. One checks absence of a summary and the other an English success substring. Both wait without a parent deadline. A renamed test, changed harness wording or hung child affects these tests independently of the invariant. Share a small dependency-free child harness with an explicit start token, completion token where appropriate, timeout and cleanup. Check the expected abort separately from a generic unsuccessful exit where the platform permits it.
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Child harness.** `body::tests::a_blocking_read_that_nobody_waits_for_ends_no_process` and `straumr-diagnostics/src/thread.rs` both invoke the current executable with an ignored exact test and parse the same English success fragment. `straumr-test-support/src/machine.rs` uses a longer fragment for its own child. The shorter check catches zero tests but all depend on libtest formatting. Put subprocess execution, hang guarding and an explicit completion marker in test support where dependency direction permits. Test a nonexistent child and a child that exits successfully before completing. A text rule can restrict copies of the success fragment.
+The base, diagnostics, HTTP body and proxy worker tests now use the supervised child helper in straumr-test-wait. Migrate the remaining process tests below, including the TLS native roots tests.
 
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
@@ -51,7 +45,7 @@ place is said in the hygiene accounts.
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
 
-`straumr-test-support/src/machine.rs`, `straumr-family-tests/tests/proxy_variables.rs` and `straumr-proxy/tests/{diagnostics,shared}.rs` look for a libtest success summary with one pass, zero failures and zero ignored. `straumr-http/src/body.rs`, `straumr-diagnostics/src/thread.rs` and `straumr-crypto/src/memcheck.rs` use a shorter one-pass prefix. The predicates differ even if the usual exact runs agree. A successful zero-test process is a real concern already covered by the nested closure test in `machine.rs`.
+`straumr-test-support/src/machine.rs`, `straumr-family-tests/tests/proxy_variables.rs` and `straumr-proxy/tests/{diagnostics,shared}.rs` look for a libtest success summary with one pass, zero failures and zero ignored. `straumr-crypto/src/memcheck.rs` uses a shorter one-pass prefix. The predicates differ even if the usual exact runs agree. A successful zero-test process is a real concern already covered by the nested closure test in `machine.rs`.
 
 Put exact-test selection and completion evidence in a small dependency-light child-test helper. Make the child acknowledge the selected case on completion and require success as well. Allow wrapping the process for a memory checker. Keep environment edits, machine setup and checker-specific evidence local. Avoid deriving an executable test ID from a closure's diagnostic type name. The signals test's interactive child has its own synchronization needs.
 
@@ -118,12 +112,6 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
 
 `tls.rs` includes the sibling TLS crate's test support by relative path for system trust. This assumes the workspace layout for that test feature combination. Move the shared fixture into straumr-test-tls if dependencies permit, or one dedicated test-support owner below both consumers. Check for cross-crate source inclusions and run the relevant workspace feature combinations. The fixed validity interval in a_root and the manual signer test serves configuration-only tests. The live verification tests already use recent_validity. Keep that distinction explicit.
-
-## TST-129 - A filtered run fails on a child test that only its parent can run
-
-*Found when the tree was brought to green, 2026-12-29.*
-
-`brokkr test -p straumr-proxy work:: --debug` reports `work::tests::the_child_gets_no_thread` as failed while the full gate passes. It is the `#[ignore]`d child half of `a_refused_thread_is_the_error_of_one_caller` and only works with the `RUST_MIN_STACK` that its parent sets. `brokkr test` runs every match with `--include-ignored`, so any name filter that matches the child runs it without that setting. Make a child do nothing when its parent did not start it, without letting the parent count that as a pass, and check the other ignored children of the tree for the same.
 
 ## TST-131 - Test trees hide unused helpers behind a blanket exemption
 

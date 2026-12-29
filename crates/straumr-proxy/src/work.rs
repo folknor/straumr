@@ -721,21 +721,22 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_refused_thread_is_the_error_of_one_caller() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "work::tests::the_child_gets_no_thread"])
-            .args(["--ignored", "--nocapture", "--test-threads=1"])
-            .env("RUST_MIN_STACK", (1_u64 << 62).to_string())
-            .output()
-            .unwrap();
-        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-        // A name that no test has is a success too.
-        let ran = out.contains("test result: ok. 1 passed;");
-        assert!(run.status.success() && ran, "{out}{err}");
+        use straumr_test_support::child;
+        const NAME: &str = "work::tests::the_child_gets_no_thread";
+        let mut command = child::command(NAME, "");
+        command.arg("--ignored");
+        command.env("RUST_MIN_STACK", (1_u64 << 62).to_string());
+        child::run(&mut command, NAME, "");
     }
 
     #[test]
     #[ignore = "run in a process of its own by the test that wants it to have no thread"]
     fn the_child_gets_no_thread() {
+        use straumr_test_support::child;
+        const NAME: &str = "work::tests::the_child_gets_no_thread";
+        if !child::enter(NAME, "") {
+            return;
+        }
         let runner = Runner::with_places(1);
         let free = places(&runner);
         let clock = HandClock::new();
@@ -767,6 +768,7 @@ mod tests {
             assert_eq!(*second.await.unwrap(), 2);
             assert!(a.is_whole() && b.is_whole());
         });
+        child::complete(NAME, "");
     }
 
     /// The clock is the application's.

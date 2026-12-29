@@ -35,7 +35,7 @@ pub use peer::{Peer, accept_until};
 pub use server::Server;
 // How a test waits, for every crate that can use this one.
 pub use straumr_test_wait::{
-    Guard, Unfinished, WhenWoken, end_of, eventually, guarded, joined, patience, watched,
+    Guard, Unfinished, WhenWoken, child, end_of, eventually, guarded, joined, patience, watched,
     when_woken,
 };
 #[cfg(feature = "tokio")]

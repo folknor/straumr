@@ -585,20 +585,21 @@ mod tests {
     /// came of the read. The process would end if a panic got away, so it is one of its own.
     #[test]
     fn a_blocking_read_that_nobody_waits_for_ends_no_process() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "body::tests::the_child_gives_up_its_reads"])
-            .args(["--ignored", "--nocapture"])
-            .output()
-            .unwrap();
-        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-        // A name that no test has is a success too.
-        let ran = out.contains("test result: ok. 1 passed;");
-        assert!(run.status.success() && ran, "{out}{err}");
+        use straumr_test_support::child;
+        const NAME: &str = "body::tests::the_child_gives_up_its_reads";
+        let mut command = child::command(NAME, "");
+        command.arg("--ignored");
+        child::run(&mut command, NAME, "");
     }
 
     #[test]
     #[ignore = "run in a process of its own by the test that wants to see it survive"]
     fn the_child_gives_up_its_reads() {
+        use straumr_test_support::child;
+        const NAME: &str = "body::tests::the_child_gives_up_its_reads";
+        if !child::enter(NAME, "") {
+            return;
+        }
         // The one thread takes the next work when it is done with all of the last.
         blocking::set_max_blocking_threads(std::num::NonZeroUsize::MIN);
         for (ends, drops) in [(Ends::Reads, 1), (Ends::Fails, 2), (Ends::Panics, 2)] {
@@ -614,6 +615,7 @@ mod tests {
             block_on(blocking::unblock(|| ()));
             assert_eq!(dropped.count(), drops, "{ends:?}");
         }
+        child::complete(NAME, "");
     }
 
     /// The error is the reader's own, and so is what it panicked with.

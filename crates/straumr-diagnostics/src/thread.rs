@@ -122,7 +122,7 @@ impl<T> fmt::Debug for ThreadHandle<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, panic::panic_any, process::Command, sync::mpsc};
+    use std::{cell::RefCell, panic::panic_any, sync::mpsc};
     use straumr_test_wait::patience;
 
     #[test]
@@ -157,20 +157,21 @@ mod tests {
     /// still there at the end is the point.
     #[test]
     fn what_nobody_joins_a_thread_for_ends_no_process() {
-        let run = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "thread::tests::the_child_joins_nobody"])
-            .args(["--ignored", "--nocapture"])
-            .output()
-            .unwrap();
-        let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-        // A name that no test has is a success too.
-        let ran = out.contains("test result: ok. 1 passed;");
-        assert!(run.status.success() && ran, "{out}{err}");
+        use straumr_test_wait::child;
+        const NAME: &str = "thread::tests::the_child_joins_nobody";
+        let mut command = child::command(NAME, "");
+        command.arg("--ignored");
+        child::run(&mut command, NAME, "");
     }
 
     #[test]
     #[ignore = "run in a process of its own by the test that wants to see it survive"]
     fn the_child_joins_nobody() {
+        use straumr_test_wait::child;
+        const NAME: &str = "thread::tests::the_child_joins_nobody";
+        if !child::enter(NAME, "") {
+            return;
+        }
         for panics in [false, true] {
             for handle_first in [false, true] {
                 let (dropped, drops) = mpsc::channel();
@@ -199,6 +200,7 @@ mod tests {
                 }
             }
         }
+        child::complete(NAME, "");
     }
 
     /// Elsewhere the standard library may not take such a size for the system to refuse.

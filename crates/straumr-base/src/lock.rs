@@ -1,8 +1,6 @@
 #[cfg(debug_assertions)]
-use std::{
-    any::TypeId,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::any::TypeId;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fmt,
     marker::PhantomData,
@@ -51,13 +49,11 @@ impl<T: ?Sized> Lock<T> {
     }
 }
 
-impl<T: ?Sized + fmt::Debug> fmt::Debug for Lock<T> {
+impl<T: ?Sized> fmt::Debug for Lock<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut shown = f.debug_tuple("Lock");
-        match self.try_lock() {
-            Some(value) => shown.field(&&*value).finish(),
-            None => shown.finish_non_exhaustive(),
-        }
+        // Release even a successful probe before invoking the formatter.
+        let free = self.try_lock().is_some();
+        f.write_str(if free { "Lock(free)" } else { "Lock(held)" })
     }
 }
 
@@ -132,7 +128,6 @@ macro_rules! lock_classes {
 /// stop one: a test would go on and pass. Without them this is a [`Lock`] and nothing else.
 pub struct Ranked<T, R: Rank> {
     lock: Lock<T>,
-    #[cfg(debug_assertions)]
     identity: Identity,
     rank: PhantomData<fn() -> R>,
 }
@@ -151,7 +146,6 @@ impl<T, R: Rank> Ranked<T, R> {
     const fn of(lock: Lock<T>) -> Self {
         Self {
             lock,
-            #[cfg(debug_assertions)]
             identity: Identity::new(),
             rank: PhantomData,
         }
@@ -166,7 +160,6 @@ impl<T, R: Rank> Ranked<T, R> {
         order::check::<R>();
         RankedGuard {
             guard: self.lock.lock(),
-            #[cfg(debug_assertions)]
             identity: &self.identity,
             entered: Entered::new::<R>(),
         }
@@ -179,7 +172,6 @@ impl<T, R: Rank> Ranked<T, R> {
         order::check::<R>();
         Some(RankedGuard {
             guard: self.lock.try_lock()?,
-            #[cfg(debug_assertions)]
             identity: &self.identity,
             entered: Entered::new::<R>(),
         })
@@ -196,7 +188,6 @@ impl<T: Default, R: Rank> Default for Ranked<T, R> {
 pub struct RankedGuard<'a, T> {
     // Before the entry: the lock is free by the time that it counts as free.
     guard: MutexGuard<'a, T>,
-    #[cfg(debug_assertions)]
     identity: &'a Identity,
     entered: Entered,
 }
@@ -233,11 +224,9 @@ pub fn nothing_locked() {
 
 /// Which lock it is, wherever it is moved to. Another one in its place has another number. Zero
 /// until somebody asks.
-#[cfg(debug_assertions)]
 #[derive(Debug, Default)]
 struct Identity(AtomicU64);
 
-#[cfg(debug_assertions)]
 impl Identity {
     const fn new() -> Self {
         Self(AtomicU64::new(0))
@@ -255,7 +244,12 @@ impl Identity {
     fn number(&self) -> u64 {
         static LAST: AtomicU64 = AtomicU64::new(0);
         match self.0.load(Ordering::Relaxed) {
-            0 => self.settle(LAST.fetch_add(1, Ordering::Relaxed) + 1),
+            0 => {
+                let before = LAST
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .unwrap_or_else(|_| std::process::abort());
+                self.settle(before + 1)
+            }
             number => number,
         }
     }
@@ -307,9 +301,7 @@ impl Entered {
 #[cfg(debug_assertions)]
 mod order {
     use super::{Locks, Rank};
-    use std::{
-        any::TypeId, backtrace::Backtrace, cell::Cell, io::Write, panic::Location, process::abort,
-    };
+    use std::{any::TypeId, cell::Cell, io::Write, panic::Location, process::abort};
 
     /// What tells a crate from others, and its name.
     type Of = (fn() -> TypeId, &'static str);
@@ -366,10 +358,12 @@ mod order {
             .map(|(_, name)| name.get())
             .collect();
         let (names, of) = (names.join(", "), held.of.get().1);
-        let mut out = std::io::stderr();
-        let _told = writeln!(out, "straumr: {next} with a lock held: {names} of {of}");
-        let _told = writeln!(out, "at {}", Location::caller());
-        let _told = writeln!(out, "{}", Backtrace::force_capture());
+        // One best-effort write. A backtrace can itself need locks.
+        let message = format!(
+            "straumr: {next} with a lock held: {names} of {of}\nat {}\n",
+            Location::caller()
+        );
+        let _told = std::io::stderr().write(message.as_bytes());
         abort()
     }
 }
@@ -383,13 +377,12 @@ mod order {
 /// The condition variable for a [`Ranked`]. That one is all that the thread may hold as it waits.
 ///
 /// It belongs to the first lock that anybody waits with, for as long as it is there. On macOS, among
-/// others, the standard library panics at a wait with a second one. With debug assertions that
-/// ends the process on every system, as a wrong order does.
+/// others, the standard library panics at a wait with a second one. A mismatch ends the process
+/// on every system in every build.
 #[derive(Debug, Default)]
 pub struct Signal {
     condvar: Condvar,
     /// That of its lock, once somebody has waited.
-    #[cfg(debug_assertions)]
     of: Identity,
 }
 
@@ -397,7 +390,6 @@ impl Signal {
     pub const fn new() -> Self {
         Self {
             condvar: Condvar::new(),
-            #[cfg(debug_assertions)]
             of: Identity::new(),
         }
     }
@@ -406,10 +398,12 @@ impl Signal {
     #[track_caller]
     fn check<T>(&self, held: &RankedGuard<'_, T>) {
         held.entered.alone();
-        #[cfg(debug_assertions)]
         {
             let number = held.identity.number();
             if self.of.settle(number) != number {
+                #[cfg(not(debug_assertions))]
+                std::process::abort();
+                #[cfg(debug_assertions)]
                 order::HELD
                     .with(|held| order::violated("a wait on the signal of another lock", held));
             }
@@ -481,7 +475,7 @@ mod tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     #[cfg(debug_assertions)]
-    use std::{io::Write, process::Stdio};
+    use straumr_test_wait::child;
     use straumr_test_wait::{patience, watched};
 
     fn poisoned() -> Lock<u8> {
@@ -502,8 +496,19 @@ mod tests {
         assert_eq!(*lock.lock(), 2);
         assert_eq!(*lock.try_lock().unwrap(), 2);
         assert_eq!(*lock.get_mut(), 2);
-        assert_eq!(format!("{lock:?}"), "Lock(2)");
+        assert_eq!(format!("{lock:?}"), "Lock(free)");
         assert_eq!(lock.into_inner(), 2);
+    }
+
+    #[test]
+    fn debug_never_calls_the_protected_value() {
+        struct Foreign;
+        impl fmt::Debug for Foreign {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("foreign formatter");
+            }
+        }
+        assert_eq!(format!("{:?}", Lock::new(Foreign)), "Lock(free)");
     }
 
     #[test]
@@ -511,7 +516,7 @@ mod tests {
         for lock in [Lock::new(2), poisoned()] {
             let held = lock.lock();
             assert!(lock.try_lock().is_none());
-            assert_eq!(format!("{lock:?}"), "Lock(..)");
+            assert_eq!(format!("{lock:?}"), "Lock(held)");
             drop(held);
             assert!(lock.try_lock().is_some());
         }
@@ -641,18 +646,29 @@ mod tests {
     /// None of them is stopped by what stops a panic. Each ends a process of its own.
     #[cfg(debug_assertions)]
     #[test]
+    fn a_violation_ends_the_process_even_without_output() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lock::tests::the_child_violates_the_order",
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "0").unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn a_violation_ends_the_process() {
         for (at, (next, held, _)) in VIOLATIONS.iter().enumerate() {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "lock::tests::the_child_violates_the_order"])
-                .args(["--ignored", "--nocapture"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            write!(child.stdin.take().unwrap(), "{at}").unwrap();
-            let run = child.wait_with_output().unwrap();
+            let case = at.to_string();
+            let command = &mut child::command(VIOLATION, &case);
+            command.arg("--ignored");
+            let run = child::observe(command, VIOLATION, &case, patience(), false);
             let err = String::from_utf8_lossy(&run.stderr);
             assert!(
                 err.contains(&format!(
@@ -660,23 +676,43 @@ mod tests {
                 )),
                 "{at}: {err}"
             );
-            let out = String::from_utf8_lossy(&run.stdout);
-            assert!(
-                !run.status.success() && !out.contains("test result"),
-                "{out}"
-            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(run.status.signal(), Some(6), "expected SIGABRT");
+            }
+            #[cfg(not(unix))]
+            assert!(!run.status.success());
         }
     }
+
+    #[cfg(debug_assertions)]
+    const VIOLATION: &str = "lock::tests::the_child_violates_the_order";
 
     #[cfg(debug_assertions)]
     #[test]
     #[ignore = "run in a process of its own by the test that wants to see it end"]
     fn the_child_violates_the_order() {
-        let at = std::io::read_to_string(std::io::stdin()).unwrap();
-        // It has none if somebody runs all that is ignored.
-        let Ok(at) = at.parse::<usize>() else { return };
+        let Some(case) = child::case(VIOLATION) else {
+            return;
+        };
+        assert!(child::enter(VIOLATION, &case));
+        let at: usize = case.parse().unwrap();
         let (.., violate) = VIOLATIONS[at];
         crate::panics::contain(violate);
+    }
+
+    #[test]
+    fn signal_identity_survives_a_move() {
+        let lock = OuterLock::new(0);
+        let signal = Signal::new();
+        drop(signal.wait_timeout(lock.lock(), Duration::ZERO));
+        let moved = Box::new((signal, lock));
+        drop(moved.0.wait_timeout(moved.1.lock(), Duration::ZERO));
+        assert_ne!(
+            moved.1.identity.number(),
+            OuterLock::new(0).identity.number()
+        );
     }
 
     #[test]
