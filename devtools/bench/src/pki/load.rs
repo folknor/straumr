@@ -68,6 +68,7 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         ("pem" | "directory" | "again", Manifest::Roots { roots }) => (roots, None),
         _ => return Err("wrong roots manifest for source".into()),
     };
+    let iteration;
     let source = match name.as_str() {
         "bundled" => {
             let (found, actual) = bundled_roots();
@@ -85,7 +86,10 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             let (held, _) = Source::Pem(file.clone()).load()?;
             Source::Again { file, held }
         }
-        _ => split_bundle(&args.path("bundle")?, args.path("scratch")?)?,
+        _ => {
+            iteration = crate::common::Iteration::create(args.path("scratch")?)?;
+            split_bundle(&args.path("bundle")?, iteration.0.clone())?
+        }
     };
     let (store, skipped) = source.load()?;
     if store.len() + skipped != expected {
@@ -118,7 +122,8 @@ fn split_bundle(bundle: &Path, directory: PathBuf) -> Result<Source, Failure> {
     let text = String::from_utf8(read_fixture(bundle)?).map_err(|e| e.to_string())?;
     let write = |i: usize, pem: &str| {
         let path = directory.join(format!("{i:08x}.0"));
-        std::fs::write(&path, pem).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::common::write_new(&path, pem.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok::<_, Failure>(path)
     };
     let mut first = None;

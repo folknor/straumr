@@ -97,12 +97,6 @@ Move host discovery to a leaf test utility without diagnostics. The bench curren
 
 # Files and scratch space
 
-## KIT-027 - Some benches write into a folder that may be in use
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Proxy isolation writes resolv.conf and nsswitch.conf before making home, roots-load writes numbered files, and settings appends starts. Reusing a supplied scratch directory can overwrite files, retain extra roots or count old starts. Give each a freshly created private subdirectory under the runner's iteration root and exclusive file creation. Validate the resolved root before covering /run. Check reuse and a symlinked parent. The fixture generator's explicit output belongs to the fixture maintainer. Stage a complete set beside that destination and validate before replacing existing files, with a failure test that preserves the original.
-
 # Fuzzers
 
 ## KIT-029 - Which sources a pass covers is approximated

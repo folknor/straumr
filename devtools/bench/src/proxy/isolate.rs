@@ -61,18 +61,44 @@ fn read(path: &str) -> Result<String, Failure> {
 pub fn enter(args: &mut Args, helpers: Option<&str>) -> Result<PathBuf, Failure> {
     let scratch = args.path("scratch")?;
     match args.optional("inside") {
-        Some(outside) => check(&outside).map(|()| scratch),
-        None => Err(leave(&scratch, helpers)?),
+        Some(outside) => check(&outside).map(|()| scratch.join("instrument")),
+        None => {
+            let root = isolated_root(&scratch)?;
+            let iteration = crate::common::Iteration::create(root)?;
+            // A successful exec transfers cleanup to the runner.
+            Err(leave(&iteration.0, helpers)?)
+        }
     }
+}
+
+fn isolated_root(path: &Path) -> Result<PathBuf, Failure> {
+    if !path.is_absolute() {
+        return Err("--scratch must be absolute".into());
+    }
+    let root = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if root.starts_with("/run") || root.starts_with("/var/run") || root != path {
+        return Err("--scratch must be a resolved directory outside /run".into());
+    }
+    Ok(root)
+}
+
+#[test]
+fn peer_isolation_rejects_redirected_scratch() {
+    let root = straumr_test_support::Scratch::new("isolation");
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(root.path(), &link).unwrap();
+    assert!(isolated_root(&link).is_err());
+    assert!(isolated_root(root.path()).is_ok());
+    assert!(isolated_root(Path::new("/run")).is_err());
 }
 
 /// Becomes the isolated process. What it returns is why it could not.
 fn leave(scratch: &Path, helpers: Option<&str>) -> Result<Failure, Failure> {
-    if !scratch.is_absolute() || scratch.starts_with("/run") || scratch.starts_with("/var/run") {
-        return Err("--scratch must be absolute and not below /run".to_owned());
-    }
     let write = |name: &str, text: &str| {
-        std::fs::write(scratch.join(name), text).map_err(|e| format!("{name}: {e}"))
+        crate::common::write_new(&scratch.join(name), text.as_bytes())
+            .map_err(|e| format!("{name}: {e}"))
     };
     write("resolv.conf", RESOLV)?;
     write("nsswitch.conf", NSSWITCH)?;

@@ -162,7 +162,7 @@ impl Fakes<'_> {
 
 fn install(dir: &Path, name: &str, text: &str) -> Outcome {
     let path = dir.join(name);
-    std::fs::write(&path, text)
+    crate::common::write_new(&path, text.as_bytes())
         .and_then(|()| std::fs::set_permissions(&path, PermissionsExt::from_mode(0o700)))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -214,7 +214,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     let mut phases = Phases::start(markers);
     let dir = scratch.join(HELPERS);
-    let noted = scratch.join(STARTS).display().to_string();
+    let log = scratch.join(STARTS);
+    crate::common::write_new(&log, b"").map_err(|e| format!("{}: {e}", log.display()))?;
+    let noted = log
+        .to_str()
+        .ok_or("non-Unicode helper log path")?
+        .to_owned();
     let fakes = Fakes {
         answer: &answer,
         profiles: if answer == "idle" { 0 } else { profiles },

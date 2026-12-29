@@ -42,8 +42,8 @@
 //!   ```
 //!
 //!   (`-traditional` writes PKCS#1 `RSA PRIVATE KEY`, which the instrument
-//!   reads). The generator checks each one present parses and has its bits,
-//!   and notes each one missing.
+//!   reads). Both must be present, parse and have the expected bit length.
+//!   Generation stages all files beside DIR before replacing generated files.
 //! * `json/roads.json`: a MiB of made-up map data, the body the compression
 //!   bench sends.
 //!
@@ -107,6 +107,14 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 
 fn generate(args: &mut Args, report: &mut Report) -> Outcome {
     let out = args.path("out")?;
+    args.finish()?;
+    let written = stage(&out, build)?;
+    report.put("files_written", written);
+    report.put("out", out.display());
+    Ok(())
+}
+
+fn build(out: &Path, original: &Path) -> Result<u64, Failure> {
     let mut written = 0u64;
     for (size, entries) in CRL_SIZES {
         written += crl_fixture(&out.join(format!("pki/crl-{size}")), size, entries)?;
@@ -124,13 +132,11 @@ fn generate(args: &mut Args, report: &mut Report) -> Outcome {
     written += tls_fixture(&out.join("tls/rsa2048"), Kind::Rsa)?;
     written += tls_fixture(&out.join("tls/rsa3072"), Kind::Rsa3072)?;
     written += tls_fixture(&out.join("tls/mldsa65"), Kind::MlDsa65)?;
-    written += rsa_fixtures(&out.join("rsa"))?;
+    written += rsa_fixtures(&out.join("rsa"), &original.join("rsa"))?;
     written += json_fixture(&out.join("json"))?;
     // After the TLS identities, whose keys it encrypts.
-    written += web::generate(&out)?;
-    report.put("files_written", written);
-    report.put("out", out.display());
-    Ok(())
+    written += web::generate(out)?;
+    Ok(written)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -401,7 +407,7 @@ fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<V
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<u64, Failure> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(name);
-    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::common::write_new(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(1)
 }
 
@@ -693,19 +699,12 @@ fn json_fixture(dir: &Path) -> Result<u64, Failure> {
 }
 
 /// Copies the 2048-bit test key and checks the `openssl`-made ones.
-fn rsa_fixtures(dir: &Path) -> Result<u64, Failure> {
+fn rsa_fixtures(dir: &Path, original: &Path) -> Result<u64, Failure> {
     let n = write(dir, "rsa2048.pem", RSA_A.as_bytes())?;
     for bits in [3072usize, 4096] {
-        let path = dir.join(format!("rsa{bits}.pem"));
-        if !path.exists() {
-            eprintln!(
-                "note: {} is missing; make it with openssl genrsa -traditional -out {} {bits}",
-                path.display(),
-                path.display()
-            );
-            continue;
-        }
-        let pem = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = original.join(format!("rsa{bits}.pem"));
+        let pem =
+            String::from_utf8(crate::common::read_fixture(&path)?).map_err(failed("RSA PEM"))?;
         let key = RsaPrivateKey::from_pkcs1_pem(&pem)
             .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
         let found = key.modulus().bit_len();
@@ -714,4 +713,98 @@ fn rsa_fixtures(dir: &Path) -> Result<u64, Failure> {
         }
     }
     Ok(n)
+}
+
+/// Generate and validate the entire set before publishing any file. Retain
+/// external inputs and unrelated files in place. A failed replacement rolls
+/// back previously replaced files from backups on the same filesystem.
+fn stage(
+    destination: &Path,
+    generate: impl FnOnce(&Path, &Path) -> Result<u64, Failure>,
+) -> Result<u64, Failure> {
+    use std::fs;
+    let destination = destination
+        .canonicalize()
+        .map_err(failed("fixture directory"))?;
+    let parent = destination.parent().ok_or("fixture output has no parent")?;
+    let staging = crate::common::Iteration::create(parent.to_owned())?;
+    let generated = staging.0.join("new");
+    fs::create_dir(&generated).map_err(failed("staging"))?;
+    let written = generate(&generated, &destination)?;
+    let mut pending = vec![generated.clone()];
+    let mut files = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in dir.read_dir().map_err(failed("reading staging"))? {
+            let path = entry.map_err(failed("staged file"))?.path();
+            let target = destination.join(
+                path.strip_prefix(&generated)
+                    .map_err(failed("relative path"))?,
+            );
+            let existing = match target.symlink_metadata() {
+                Ok(info) => Some(info.file_type()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", target.display())),
+            };
+            if path.is_dir() {
+                if existing.is_some_and(|kind| !kind.is_dir()) {
+                    return Err(format!("expected directory {}", target.display()));
+                }
+                pending.push(path);
+            } else {
+                if existing.is_some_and(|kind| !kind.is_file()) {
+                    return Err(format!("expected regular file {}", target.display()));
+                }
+                if path.file_name().is_some_and(|n| n == "manifest.json") {
+                    Manifest::read(&path)?;
+                }
+                let backup = staging.0.join(files.len().to_string());
+                if existing.is_some() {
+                    fs::hard_link(&target, &backup).map_err(failed("backing up fixture"))?;
+                }
+                files.push((path, target, existing.map(|_| backup)));
+            }
+        }
+    }
+    if files.len() as u64 != written {
+        return Err("incomplete fixture set".into());
+    }
+    for (index, (path, target, _)) in files.iter().enumerate() {
+        let replace =
+            fs::create_dir_all(target.parent().unwrap()).and_then(|()| fs::rename(path, target));
+        if let Err(error) = replace {
+            for (_, original, backup) in files[..index].iter().rev() {
+                let restored = match backup {
+                    Some(old) => fs::rename(old, original),
+                    None => fs::remove_file(original),
+                };
+                if let Err(rollback) = restored {
+                    let message = format!(
+                        "installing {}: {error}, rollback: {rollback}, retained backups in {}",
+                        target.display(),
+                        staging.0.display()
+                    );
+                    std::mem::forget(staging);
+                    return Err(message);
+                }
+            }
+            return Err(format!("installing {}: {error}", target.display()));
+        }
+    }
+    Ok(written)
+}
+
+#[test]
+fn peer_fixture_failure_preserves_originals() {
+    let root = straumr_test_support::Scratch::new("staging");
+    let out = root.path().join("output");
+    write(&out, "a", b"old").unwrap();
+    let result = stage(&out, |dir, _| {
+        write(dir, "a", b"replacement")?;
+        write(dir, "manifest.json", b"invalid")?;
+        Ok(2)
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(out.join("a")).unwrap(), b"old");
+    stage(&out, |dir, _| write(dir, "a", b"new")).unwrap();
+    assert_eq!(std::fs::read(out.join("a")).unwrap(), b"new");
 }

@@ -88,7 +88,7 @@ impl Args {
     }
 
     /// Refuses any argument no reader took.
-    pub fn finish(self) -> Outcome {
+    pub fn finish(&self) -> Outcome {
         match self.values.keys().next() {
             None => Ok(()),
             Some(name) => Err(format!("unknown argument --{name}")),
