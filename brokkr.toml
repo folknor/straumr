@@ -362,7 +362,7 @@ message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}, or
 [[textlint]]
 name = "tls-limits-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)|(?:\w+::)*Bound<\w+>) ='
-except = ['\bconst (?:COLON|HTTPS_PORT): u16 =', '\bconst (?:USER_SIZE|ACL_SIZE|HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
+except = ['const PRIVATE_MODE: u32 = 0o600;', '\bconst (?:COLON|HTTPS_PORT): u16 =', '\bconst (?:USER_SIZE|ACL_SIZE|HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/pki/**/*.rs"]
@@ -376,7 +376,7 @@ message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here
 [[textlint]]
 name = "tls-trust-limits-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)) ='
-except = ['= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
+except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/signature_registry/**/*.rs","crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/system/**/*.rs", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/roots/**/*.rs"]
 exclude = ["crates/straumr-tls/src/x509/limits.rs"]
@@ -1542,8 +1542,8 @@ message = "use straumr_http_core::Limits::for_head"
 # `Setting::bounds`, HPACK and Huffman codes, and the frames of HTTP/2 and a date.
 [[textlint]]
 name = "http-core-tuning-owner"
-pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) ='
-except = ['\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_LINE|PER_COOKIE|PSEUDO|SHORTEST_LINE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE|ANY): u64 =', '\bconst (?:MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
+pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) =|\b\d+ \* \(frame::HEADER_LEN'
+except = ['pub const COUNT: usize = 8;', 'const PARAMETER_WIDTH: usize = size_of::<u16>\(\) \+ size_of::<u32>\(\);', 'const COUNT: usize = \[\$\(\$value as &\[u8\]\),\+\]\.len\(\);', 'const FIRST: usize = first_index\(\$name\);', 'const JOIN: usize = crate::wire::COOKIE_SEPARATOR\.len\(\);', '\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_LINE|PER_COOKIE|PSEUDO|SHORTEST_LINE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE|ANY): u64 =', '\bconst (?:MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs"]
 exclude = ["crates/straumr-http-core/src/tuning.rs"]
@@ -1771,7 +1771,7 @@ message = "declare proxy bounds and defaults in crates/straumr-proxy/src/tuning.
 [[textlint]]
 name = "ws-tuning-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?const \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) = (?:[0-9]|(?:\w+::)*Duration::from_)|\bwith_capacity\(\d|\bDuration::from_(?:secs|millis|micros)\(\d'
-except = ['pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
+except = ['const (?:SHORT: u8 = 126|LONG: u8 = 127);', 'let step = Duration::from_micros\(1\);', 'pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
 require_live_paths = true
 paths = ["crates/straumr-ws/src/**/*.rs"]
 exclude = ["crates/straumr-ws/src/tuning.rs"]
