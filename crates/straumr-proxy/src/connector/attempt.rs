@@ -6,12 +6,11 @@ use crate::{
     TimeLimit,
     down::{DownList, Reader, Wait},
     forward::Mode,
-    network::{Dial, Lookup, Means, News, Term},
+    network::{Addresses, Dial, Lookup, LookupPurpose, Means, News, Term},
     socket::DialError,
 };
 use std::{
     io,
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -242,14 +241,14 @@ impl Attempt {
         Term::new(WaitSink(Arc::clone(self)))
     }
     /// The addresses of a host. None, unless one is needed, if the network connects by name.
-    pub async fn lookup(
+    async fn lookup(
         self: &Arc<Self>,
         network: &dyn Network,
         target: DialTarget,
         (host, port): (&str, u16),
-        needs_address: bool,
+        purpose: LookupPurpose,
         means: &Means,
-    ) -> Result<Vec<SocketAddr>> {
+    ) -> Result<Option<Addresses>> {
         let step = DialStep::Lookup;
         self.start(ConnectStep::Dial(target, step))?;
         let found = if let Some(list) = known_host(host, port) {
@@ -259,24 +258,35 @@ impl Attempt {
             let end = self.plan.end.clone();
             let context = means.context.clone();
             let peer = (host, port);
-            let ask = Lookup::new(target, peer, needs_address, context, end, term.report());
+            let ask = Lookup::new(target, peer, purpose, context, end, term.report());
             network.lookup(ask).await
         };
         let list = match found {
-            Ok(Found::Addresses(list)) if list.is_empty() => {
-                Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
-            }
-            Ok(Found::Addresses(mut list)) => {
-                list.iter_mut().for_each(|address| address.set_port(port));
-                Ok(list)
-            }
-            Ok(Found::ByName) if needs_address => {
-                Err(DialError::Local(io::ErrorKind::InvalidData.into()))
-            }
-            Ok(Found::ByName) => Ok(Vec::new()),
+            Ok(Found::Addresses(list)) => Addresses::new(list, port).map(Some),
+            Ok(Found::ByName) => Ok(None),
             Err(error) => Err(error),
         };
         list.map_err(self.undialled(target, step))
+    }
+    pub async fn socks_destination(
+        self: &Arc<Self>,
+        network: &dyn Network,
+        peer: (&str, u16),
+        means: &Means,
+    ) -> Result<Addresses> {
+        self.lookup(
+            network,
+            DialTarget::Origin,
+            peer,
+            LookupPurpose::SocksDestination,
+            means,
+        )
+        .await?
+        .ok_or_else(|| {
+            self.undialled(DialTarget::Origin, DialStep::Lookup)(DialError::Local(
+                io::ErrorKind::InvalidData.into(),
+            ))
+        })
     }
     /// Look the host up and connect to it.
     pub async fn dial(
@@ -286,7 +296,9 @@ impl Attempt {
         peer: (&str, u16),
         means: &Means,
     ) -> Result<NetworkStream> {
-        let list = self.lookup(network, target, peer, false, means).await?;
+        let list = self
+            .lookup(network, target, peer, LookupPurpose::Dial, means)
+            .await?;
         let step = DialStep::Connect;
         self.start(ConnectStep::Dial(target, step))?;
         let term = self.term();
@@ -295,7 +307,7 @@ impl Attempt {
         let stream = network.connect(ask).await;
         drop(term);
         let stream = stream.map_err(self.undialled(target, step))?;
-        if means.needs_socket && !stream.is_socket() {
+        if means.stream_kind == crate::StreamKind::BlockingSocket && !stream.is_socket() {
             // Now, and not once a proxy has heard the login.
             return Err(Error::Unsupported(
                 crate::UnsupportedFeature::BlockingStream,
@@ -403,7 +415,7 @@ pub(super) struct AttemptProgress {
     pub attempt: Arc<Attempt>,
     pub reach: Arc<ProgressMark>,
     /// The latest refusal, while other addresses of the origin are tried.
-    pub refusal: RefusalLock<Option<Error>>,
+    pub refusal: RefusalLock<Option<crate::SocksReply>>,
     pub down: DownList,
     pub proxy: Proxy,
     /// The proxy for an event.

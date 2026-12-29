@@ -87,8 +87,54 @@ pub enum Found {
     /// empty list is a name that does not resolve.
     Addresses(Vec<SocketAddr>),
     /// [`Network::connect`] goes by the name. Not for a lookup that
-    /// [needs an address](Lookup::needs_address), which fails with this.
+    /// [needs an address](Lookup::purpose), which fails with this.
     ByName,
+}
+
+/// What will use a lookup result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupPurpose {
+    Dial,
+    SocksDestination,
+}
+
+/// What the caller will take from the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    Duplex,
+    BlockingSocket,
+}
+
+/// Whether another address could still answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Partial,
+    All,
+}
+
+/// Validated addresses in preference order. There is always a first address.
+#[derive(Clone, Debug)]
+pub(crate) struct Addresses(Vec<SocketAddr>);
+impl Addresses {
+    pub(crate) fn new(mut addresses: Vec<SocketAddr>, port: u16) -> Result<Self, DialError> {
+        if addresses.is_empty() {
+            return Err(DialError::Unreachable(io::ErrorKind::NotFound.into()));
+        }
+        for address in &mut addresses {
+            address.set_port(port);
+        }
+        Ok(Self(addresses))
+    }
+    pub fn as_slice(&self) -> &[SocketAddr] {
+        &self.0
+    }
+    pub(crate) fn split(self) -> (SocketAddr, std::vec::IntoIter<SocketAddr>) {
+        let mut addresses = self.0.into_iter();
+        (
+            addresses.next().expect("validated nonempty addresses"),
+            addresses,
+        )
+    }
 }
 
 /// Where a request goes.
@@ -131,13 +177,13 @@ macro_rules! peer {
 pub struct Lookup {
     peer: Peer,
     context: DialContext,
-    needs_address: bool,
+    purpose: LookupPurpose,
 }
 impl Lookup {
     pub(crate) fn new(
         target: DialTarget,
         (host, port): (&str, u16),
-        needs_address: bool,
+        purpose: LookupPurpose,
         context: DialContext,
         end: Cutoff,
         report: Report,
@@ -151,7 +197,7 @@ impl Lookup {
                 report,
             },
             context,
-            needs_address,
+            purpose,
         }
     }
     peer!();
@@ -163,8 +209,8 @@ impl Lookup {
     }
     /// The address itself is asked for, to be sent to a SOCKS proxy that takes no names.
     /// Otherwise it is only for [`Network::connect`].
-    pub fn needs_address(&self) -> bool {
-        self.needs_address
+    pub fn purpose(&self) -> LookupPurpose {
+        self.purpose
     }
     /// Call this right before a resolver is asked. From then on it is what is waited for.
     /// Fails with [`DialError::Expired`] if it is too late for that, which changes nothing
@@ -183,14 +229,14 @@ impl fmt::Debug for Lookup {
 #[derive(Clone)]
 pub struct Dial {
     peer: Peer,
-    addresses: Vec<SocketAddr>,
+    addresses: Option<Addresses>,
     means: Means,
 }
 impl Dial {
     pub(crate) fn new(
         target: DialTarget,
         (host, port): (&str, u16),
-        addresses: Vec<SocketAddr>,
+        addresses: Option<Addresses>,
         means: Means,
         end: Cutoff,
         report: Report,
@@ -208,10 +254,10 @@ impl Dial {
         }
     }
     peer!();
-    /// Where to connect to, whatever the host is called. Empty only if the lookup
+    /// Where to connect to, whatever the host is called. None only if the lookup
     /// said [`Found::ByName`].
-    pub fn addresses(&self) -> &[SocketAddr] {
-        &self.addresses
+    pub fn addresses(&self) -> Option<&[SocketAddr]> {
+        self.addresses.as_ref().map(Addresses::as_slice)
     }
     /// Which sockets the caller can use.
     pub fn driver(&self) -> Driver {
@@ -225,11 +271,11 @@ impl Dial {
     /// Only a stream of [`SystemNetwork`] will do, since blocking code gets its socket.
     /// Any other fails with
     /// [`UnsupportedFeature::BlockingStream`](crate::UnsupportedFeature::BlockingStream).
-    pub fn needs_socket(&self) -> bool {
-        self.means.needs_socket
+    pub fn stream_kind(&self) -> StreamKind {
+        self.means.stream_kind
     }
     /// Call this right before an address, or the name, is tried. From then on the peer is
-    /// what is waited for. As long as `all_tried` is false there is another one that might
+    /// what is waited for. With [partial coverage](Coverage::Partial) there is another one that might
     /// have answered, so its silence is not held against a proxy.
     ///
     /// Fails with [`DialError::Expired`] if it is too late for that, which changes nothing
@@ -238,7 +284,8 @@ impl Dial {
     /// Once an address has met a [`DialError::Local`], that is what the dial fails with if
     /// no other one answers. From then on ask [`Self::cutoff`] in place of this, after
     /// [`Self::waiting_here`].
-    pub fn trying(&self, all_tried: bool) -> Result<(), DialError> {
+    pub fn trying(&self, coverage: Coverage) -> Result<(), DialError> {
+        let all_tried = coverage == Coverage::All;
         self.peer.begin(|left| News::Peer { all_tried, left })
     }
 }
@@ -263,7 +310,7 @@ impl Peer {
 pub(crate) struct Means {
     pub driver: Driver,
     pub context: DialContext,
-    pub needs_socket: bool,
+    pub stream_kind: StreamKind,
 }
 
 /// What a lookup or a dial has come to wait on, and how much time was `left` then.
@@ -379,15 +426,15 @@ impl Network for SystemNetwork {
     fn connect(&self, ask: Dial) -> Dialling {
         let term = ask.peer.report.part();
         Box::pin(async move {
-            if ask.addresses.is_empty() {
+            let Some(Addresses(addresses)) = ask.addresses else {
                 // Whoever wanted to go by the name has to.
                 return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
-            }
+            };
             let Means {
                 driver, context, ..
             } = ask.means;
             let observer = term.observer(&ask.peer.end);
-            let dial = context.dial(ask.addresses, driver, &ask.peer.end, &observer);
+            let dial = context.dial(addresses, driver, &ask.peer.end, &observer);
             let socket = dial.await?;
             Ok(NetworkStream(Kind::Socket(socket)))
         })
@@ -533,7 +580,7 @@ mod tests {
         let ask = Lookup::new(
             DialTarget::Proxy,
             ("proxy.test", 80),
-            false,
+            LookupPurpose::Dial,
             DialContext::new(straumr_http::DialOptions {
                 resolver: Some(Arc::new(Unexpected)),
                 ..Default::default()

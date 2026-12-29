@@ -10,13 +10,16 @@ fn a_local_socks_lookup_goes_through_the_network() {
         let fake = Fake::with(
             move |ask| {
                 let origin = ask.target() == DialTarget::Origin;
-                assert_eq!(ask.needs_address(), origin);
+                assert_eq!(
+                    ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination,
+                    origin
+                );
                 assert_eq!(ask.host(), if origin { "o.test" } else { "s.test" });
                 let found = if origin { found.clone() } else { Found::ByName };
                 Box::pin(async { Ok(found) })
             },
             move |ask| {
-                assert!(ask.addresses().is_empty());
+                assert!(ask.addresses().is_none());
                 let mut peer = Peer::new(&[5, 0]);
                 peer.takes = 3;
                 peer.heard = Arc::clone(&log);
@@ -53,7 +56,7 @@ fn a_local_socks_lookup_goes_through_the_network() {
     let log = Arc::clone(&heard);
     let fake = Fake::with(
         move |ask| {
-            let found = if ask.needs_address() {
+            let found = if ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
                 found.clone()
             } else {
                 Found::ByName
@@ -121,7 +124,7 @@ fn an_answer_is_news_on_every_connection() {
     let fake = Fake::with(
         |ask| {
             let addresses = ["192.0.2.7:9", "192.0.2.8:9"].map(|a| a.parse().unwrap());
-            let found = match ask.needs_address() {
+            let found = match ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
                 true => Found::Addresses(addresses.to_vec()),
                 false => Found::ByName,
             };
@@ -138,7 +141,7 @@ fn an_answer_is_news_on_every_connection() {
                 1 => {
                     let there = Arc::clone(&open_now);
                     Box::pin(async move {
-                        ask.trying(true)?;
+                        ask.trying(straumr_proxy::Coverage::All)?;
                         std::future::poll_fn(|_| match there.load(SeqCst) {
                             true => Poll::Ready(()),
                             false => Poll::Pending,
@@ -191,7 +194,7 @@ fn the_latest_refusal_of_a_socks_proxy_counts() {
         let fake = Fake::with(
             move |ask| {
                 let list = (1..=addresses).map(|n| format!("192.0.2.{n}:9").parse().unwrap());
-                let found = match ask.needs_address() {
+                let found = match ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
                     true => Found::Addresses(list.collect()),
                     false => Found::ByName,
                 };
@@ -221,7 +224,7 @@ fn a_socks_refusal_survives_another_route_opening() {
     let count = AtomicUsize::new(0);
     let fake = Fake::with(
         |ask| {
-            let found = if ask.needs_address() {
+            let found = if ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
                 let list = ["192.0.2.7:9", "192.0.2.8:9"].map(|a| a.parse().unwrap());
                 Found::Addresses(list.to_vec())
             } else {
@@ -233,7 +236,7 @@ fn a_socks_refusal_survives_another_route_opening() {
             let socks = ask.host() == "a.test";
             let retry = socks && count.fetch_add(1, SeqCst) > 0;
             Box::pin(async move {
-                ask.trying(true)?;
+                ask.trying(straumr_proxy::Coverage::All)?;
                 if retry {
                     return std::future::pending().await;
                 }

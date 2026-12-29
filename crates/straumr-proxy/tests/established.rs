@@ -284,7 +284,7 @@ impl Network for Net {
             flight: 0,
         };
         Box::pin(async move {
-            ask.trying(true)?;
+            ask.trying(straumr_proxy::Coverage::All)?;
             Ok(NetworkStream::new(stream))
         })
     }

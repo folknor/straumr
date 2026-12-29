@@ -238,7 +238,7 @@ impl HttpConnector {
         let means = Means {
             driver: request.driver,
             context: request.context.clone(),
-            needs_socket: false,
+            stream_kind: crate::StreamKind::Duplex,
         };
         let found;
         let routes = if let Some(given) = given {

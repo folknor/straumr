@@ -54,7 +54,7 @@ impl Two {
                 let left = ask.cutoff().left();
                 let left = left.saturating_sub(Duration::from_millis(millis));
                 Box::pin(async move {
-                    ask.trying(true)?;
+                    ask.trying(straumr_proxy::Coverage::All)?;
                     std::future::poll_fn(|_| match ask.cutoff().left() > left {
                         true => Poll::Pending,
                         false => Poll::Ready(()),
@@ -73,7 +73,7 @@ impl Two {
                 Does::Mute => open(mute()),
                 Does::MuteLater(millis) => later(ask, millis, mute()),
                 Does::Silent => Box::pin(async move {
-                    ask.trying(true)?;
+                    ask.trying(straumr_proxy::Coverage::All)?;
                     std::future::pending().await
                 }),
                 Does::OpenLater(millis) => later(ask, millis, Peer::new(OPEN)),
@@ -120,7 +120,7 @@ impl Two {
                 Does::Hang => {
                     let hand = Arc::clone(&hand);
                     Box::pin(async move {
-                        ask.trying(true)?;
+                        ask.trying(straumr_proxy::Coverage::All)?;
                         hand.slip(Duration::from_secs(60));
                         Err(DialError::Expired)
                     })
@@ -507,7 +507,9 @@ fn a_wait_here_after_a_refusal_ends_the_search() {
         assert!(block_on(poll_once(&mut connect)).is_none());
         two.clock.slip(Duration::from_millis(1400));
         if dialled_late {
-            two.queued.lock().unwrap()[0].trying(true).unwrap();
+            two.queued.lock().unwrap()[0]
+                .trying(straumr_proxy::Coverage::All)
+                .unwrap();
         }
         two.clock.advance(Duration::from_millis(100));
         let error = block_on(poll_once(&mut connect)).unwrap().unwrap_err();
@@ -762,13 +764,16 @@ fn no_address_is_tried_too_late() {
     let fake = Fake::new(move |ask| {
         let count = Arc::clone(&count);
         Box::pin(async move {
-            ask.trying(false)?;
+            ask.trying(straumr_proxy::Coverage::Partial)?;
             std::future::poll_fn(|_| match ask.cutoff().expired() {
                 true => Poll::Ready(()),
                 false => Poll::Pending,
             })
             .await;
-            assert!(matches!(ask.trying(true), Err(DialError::Expired)));
+            assert!(matches!(
+                ask.trying(straumr_proxy::Coverage::All),
+                Err(DialError::Expired)
+            ));
             count.fetch_add(1, SeqCst);
             Err(DialError::Expired)
         })

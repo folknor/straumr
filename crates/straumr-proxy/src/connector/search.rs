@@ -110,7 +110,7 @@ impl Running {
             .proxy
             .as_ref()
             .and_then(|seen| seen.refusal.lock().take());
-        told(error, refusal)
+        told(error, refusal.map(Error::Socks))
     }
 
     /// Tells the memory, if there is a proxy to hold it against. The result is that of

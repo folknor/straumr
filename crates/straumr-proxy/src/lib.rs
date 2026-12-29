@@ -55,7 +55,8 @@ pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Step};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
 pub use crate::network::{
-    Dial, Dialling, Found, Looking, Lookup, Network, NetworkStream, SystemNetwork,
+    Coverage, Dial, Dialling, Found, Looking, Lookup, LookupPurpose, Network, NetworkStream,
+    StreamKind, SystemNetwork,
 };
 #[cfg(feature = "pac")]
 pub use crate::pac::PacScript;

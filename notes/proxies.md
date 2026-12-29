@@ -103,16 +103,6 @@ Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4
 
 Embed `ProxyAddress` in Proxy. Its derived equality and hash drive down tracking while `ProxyAddress::matches` independently compares the same three fields for configured logins and down-list checks. They agree today. One borrowed key avoids hand-maintained equality and cloning a host just to format it. Keep credentials and headers outside address equality. Use a normalized host and nonzero port in the address and Target. Preserve the original IP family for rendering and a separate canonical view for comparisons. `TargetScheme::Other(String)` publicly admits a web spelling or invalid scheme although Target construction checks it. Use a checked other scheme and project a bypass protocol key from it, retaining distinct non-web schemes even when their route slot is the same.
 
-## PXY-016 - An address by name turns into an empty list
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`network.rs` exposes Found::ByName, then `connector/attempt.rs::lookup` turns it into an empty Vec while an empty Addresses means an error. `Dial::addresses` and `SystemNetwork::connect` must remember the inversion. Preserve ByName versus a nonempty address list through Dial. Replace needs_address with lookup purpose, needs_socket with required stream kind and trying(bool) with address coverage. Retain the port repair at the network boundary. A custom network can still return an unusable answer, so check that answer against the typed request. Preserve Term's scoped reporting for work outliving an attempt.
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Attempt::lookup` erases `Found::ByName` to an empty vector and carries `needs_address` separately. The local SOCKS consumer then has an EmptyPlan branch for a list the producer already required to be nonempty. Retain ByName or a nonempty address list through dial, and return only the latter for a local SOCKS lookup. Replace `rejected_v4: Option<bool>` with a family, retain the nonzero address cap accepted by the setter, and use a typed SOCKS refusal for `AttemptProgress.refusal`, currently any Error.
-
 # What the desktop and the system say
 
 ## PXY-017 - Helpers can speak for another session than the settings do

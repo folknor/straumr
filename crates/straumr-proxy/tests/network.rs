@@ -241,7 +241,12 @@ fn what_is_known_is_not_looked_up() {
     let fake = Fake::with(
         |_| panic!("a lookup"),
         |ask| {
-            let found: Vec<_> = ask.addresses().iter().map(ToString::to_string).collect();
+            let found: Vec<_> = ask
+                .addresses()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
             let expected: &[&str] = match ask.host() {
                 "::1" => &["[::1]:25"],
                 "192.0.2.1" => &["192.0.2.1:25"],
@@ -290,36 +295,36 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
     };
     let silent: Wait = |ask| {
         Box::pin(async move {
-            ask.trying(true)?;
+            ask.trying(straumr_proxy::Coverage::All)?;
             never().await
         })
     };
     let unreported: Wait = |_| Box::pin(never());
     let partial: Wait = |ask| {
         Box::pin(async move {
-            ask.trying(false)?;
+            ask.trying(straumr_proxy::Coverage::Partial)?;
             never().await
         })
     };
     let began_late: Wait = |ask| {
         Box::pin(async move {
             late(&ask).await;
-            ask.trying(true)?;
+            ask.trying(straumr_proxy::Coverage::All)?;
             never().await
         })
     };
     let queued_before: Wait = |ask| {
         Box::pin(async move {
-            ask.trying(true)?;
+            ask.trying(straumr_proxy::Coverage::All)?;
             ask.waiting_here();
-            ask.trying(false)?;
+            ask.trying(straumr_proxy::Coverage::Partial)?;
             never().await
         })
     };
     let queued_after: Wait = |ask| {
         Box::pin(async move {
             let clone = ask.clone();
-            clone.trying(true)?;
+            clone.trying(straumr_proxy::Coverage::All)?;
             ask.waiting_here();
             never().await
         })
@@ -414,7 +419,7 @@ fn silence_until_the_clients_deadline_counts() {
             }
             let asked = asked.clone();
             Box::pin(async move {
-                ask.trying(true)?;
+                ask.trying(straumr_proxy::Coverage::All)?;
                 asked.send(()).unwrap();
                 std::future::pending().await
             })
@@ -442,7 +447,7 @@ fn silence_until_the_clients_deadline_counts() {
 #[test]
 fn time_that_is_left_has_not_run_out() {
     let fake = Fake::new(|ask| {
-        ask.trying(true).unwrap();
+        ask.trying(straumr_proxy::Coverage::All).unwrap();
         fails(DialError::Expired)
     });
     let c = through(&["http://a.test", "http://b.test"], &fake);
@@ -665,7 +670,7 @@ fn a_request_can_be_passed_on_to_the_system() {
         }
         fn connect(&self, ask: Dial) -> Dialling {
             Box::pin(async move {
-                assert!(ask.needs_socket());
+                assert!(ask.stream_kind() == straumr_proxy::StreamKind::BlockingSocket);
                 futures_lite::future::yield_now().await;
                 SystemNetwork.connect(ask.clone()).await
             })

@@ -526,7 +526,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
             let does = self.0[usize::from(ask.host() == "b.test")].load(SeqCst);
             self.0[2].fetch_add(1, SeqCst);
             Box::pin(async move {
-                ask.trying(true)?;
+                ask.trying(straumr_proxy::Coverage::All)?;
                 match does {
                     GONE => Err(DialError::Unreachable(
                         std::io::ErrorKind::ConnectionRefused.into(),

@@ -85,7 +85,7 @@ pub struct ProxyConnector {
     keepalive: Duration,
     limits: Limits,
     down_ttl: Duration,
-    socks_addresses: usize,
+    socks_addresses: std::num::NonZeroUsize,
     login_backoff: Duration,
     proxy_tls: TlsPolicy,
     pub(crate) origin_tls: TlsPolicy,
@@ -148,7 +148,7 @@ impl ProxyConnector {
             keepalive: self.keepalive,
             limits: self.limits,
             down_ttl: self.down_ttl,
-            socks_addresses: self.socks_addresses,
+            socks_addresses: self.socks_addresses.get(),
             login_backoff: self.login_backoff,
         }
     }
@@ -255,7 +255,8 @@ impl ProxyConnector {
             keepalive: straumr_http::socket::DEFAULT_TCP_KEEPALIVE,
             limits: Limits::default(),
             down_ttl: crate::tuning::DOWN_TTL,
-            socks_addresses: crate::tuning::SOCKS_ADDRESSES,
+            socks_addresses: std::num::NonZeroUsize::new(crate::tuning::SOCKS_ADDRESSES)
+                .expect("positive address limit"),
             login_backoff: crate::tuning::LOGIN_BACKOFF,
             proxy_tls: TlsPolicy::default(),
             origin_tls: TlsPolicy::default(),
@@ -330,7 +331,7 @@ impl ProxyConnector {
     /// A `socks4` proxy is asked for the first IPv4 address alone, since its reply does
     /// not say why it refused.
     pub fn with_socks_addresses(mut self, addresses: std::num::NonZeroUsize) -> Self {
-        self.socks_addresses = addresses.get();
+        self.socks_addresses = addresses;
         self
     }
 
@@ -483,7 +484,8 @@ impl ProxyConnector {
     /// Open a stream to the target on async-io sockets. It works under any
     /// executor. TLS to the origin is up to the caller.
     pub async fn connect(&self, target: &Target) -> std::result::Result<Tunnel, ConnectError> {
-        self.tunnel(target, Driver::Blocking, false).await
+        self.tunnel(target, Driver::Blocking, crate::StreamKind::Duplex)
+            .await
     }
     /// The same on sockets of the tokio runtime this is called in.
     #[cfg(feature = "tokio")]
@@ -491,13 +493,14 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<Tunnel, ConnectError> {
-        self.tunnel(target, Driver::Tokio, false).await
+        self.tunnel(target, Driver::Tokio, crate::StreamKind::Duplex)
+            .await
     }
     async fn tunnel(
         &self,
         target: &Target,
         driver: Driver,
-        needs_socket: bool,
+        stream_kind: crate::StreamKind,
     ) -> Connected<Tunnel> {
         let clock = self.clock.clone().unwrap_or_else(|| driver.clock());
         let plan = Plan {
@@ -512,7 +515,7 @@ impl ProxyConnector {
                 keepalive: self.keepalive,
                 ..DialOptions::default()
             }),
-            needs_socket,
+            stream_kind,
         };
         let opened = async {
             let routes = self.find(target, &plan.end, plan.limit).await?;
@@ -527,7 +530,11 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
-        let tunnel = future::block_on(self.tunnel(target, Driver::Blocking, true))?;
+        let tunnel = future::block_on(self.tunnel(
+            target,
+            Driver::Blocking,
+            crate::StreamKind::BlockingSocket,
+        ))?;
         let way = tunnel.way.clone();
         let blocking = tunnel.into_blocking();
         self.report(target, blocking.map_err(|e| way.failed(Error::Io(e))))
@@ -689,24 +696,37 @@ impl ProxyConnector {
         }
         seen.tunnel.store(true, Relaxed);
         // As the handshake sends it: a mapped address goes out as the IPv4 one it stands for.
-        let is_v4 = |a: &SocketAddr| a.ip().to_canonical().is_ipv4();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Family {
+            V4,
+            V6,
+        }
+        let family = |ip: std::net::IpAddr| {
+            if ip.to_canonical().is_ipv4() {
+                Family::V4
+            } else {
+                Family::V6
+            }
+        };
         let mut addresses = Vec::new().into_iter();
         let mut current = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let peer = (&*bare(&target.host), target.port);
-            addresses = attempt
-                .lookup(self.network.as_ref(), DialTarget::Origin, peer, true, means)
+            let (first, rest) = attempt
+                .socks_destination(self.network.as_ref(), peer, means)
                 .await?
-                .into_iter();
+                .split();
+            addresses = rest;
             attempt.start(ConnectStep::Login)?;
-            let address = if proxy.scheme == crate::Scheme::Socks4 {
-                addresses.find(is_v4).ok_or(Error::Unsupported(
-                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
-                ))?
-            } else {
-                addresses
-                    .next()
-                    .ok_or(Error::Internal(crate::Invariant::EmptyPlan))?
-            };
+            let address =
+                if proxy.scheme == crate::Scheme::Socks4 && family(first.ip()) != Family::V4 {
+                    addresses
+                        .find(|address| family(address.ip()) == Family::V4)
+                        .ok_or(Error::Unsupported(
+                            crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                        ))?
+                } else {
+                    first
+                };
             target.at_address(address)?
         } else {
             target.clone()
@@ -731,7 +751,7 @@ impl ProxyConnector {
             },
         };
         let mut tried = 1;
-        let mut rejected_v4 = None;
+        let mut rejected_family = None;
         loop {
             // Before the request is made: that can use up a Digest nonce count.
             attempt.start(ConnectStep::Login)?;
@@ -768,16 +788,16 @@ impl ProxyConnector {
                 | Socks5Reply::CONNECTION_REFUSED
                 | Socks5Reply::TTL_EXPIRED => {}
                 // Only two families. A second such refusal rules out both.
-                Socks5Reply::ADDRESS_TYPE_UNSUPPORTED if rejected_v4.is_none() => {
-                    rejected_v4 = current.ip().map(|ip| ip.is_ipv4());
+                Socks5Reply::ADDRESS_TYPE_UNSUPPORTED if rejected_family.is_none() => {
+                    rejected_family = current.ip().map(family);
                 }
                 _ => return Err(Error::Socks(reply)),
             }
-            *seen.refusal.lock() = Some(Error::Socks(reply));
-            if tried == self.socks_addresses {
+            *seen.refusal.lock() = Some(reply);
+            if tried == self.socks_addresses.get() {
                 return Err(Error::Socks(reply));
             }
-            let Some(next) = addresses.find(|a| Some(is_v4(a)) != rejected_v4) else {
+            let Some(next) = addresses.find(|a| Some(family(a.ip())) != rejected_family) else {
                 return Err(Error::Socks(reply));
             };
             tried += 1;
