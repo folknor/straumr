@@ -210,10 +210,8 @@ impl<T: Transport> Client<T> {
         let mut remaining = limit;
         loop {
             let names = match self.call(calls::read_dir(&handle)).await? {
-                // OpenSSH's own client takes an empty answer as the end too.
-                (_, Ok(names)) if names.is_empty() => return Ok(entries),
-                (_, Ok(names)) => names,
-                (_, Err(s)) if s.code == StatusCode::Eof => return Ok(entries),
+                (_, Ok(Some(names))) => names,
+                (_, Ok(None)) => return Ok(entries),
                 (op, Err(status)) => return Err(refused(op, &status, path)),
             };
             seen = seen.saturating_add(names.len());

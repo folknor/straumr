@@ -58,7 +58,7 @@ fn debug_shows_no_file_contents() {
     session.receive(&data(1, secret)).unwrap();
     shown += &format!("{session:?}");
     let answer = session.take_reply(ticket).unwrap().unwrap().unwrap();
-    assert_eq!(answer, Answer::Data(secret.to_vec()));
+    assert_eq!(answer, Answer::Data(Some(secret.to_vec())));
     shown += &format!("{answer:?} {:?}", Reply::Extended(secret.to_vec()));
     assert!(
         !shown.contains("sent1nel") && !shown.contains("115, 101"),
@@ -130,12 +130,20 @@ fn every_typed_call_takes_its_wire_reply() {
     ] {
         check(call, &status(0, 0));
     }
-    assert_eq!(check(calls::read(&file, 1, 2), &data(0, b"ab")), b"ab");
+    assert_eq!(check(calls::read(&file, 1, 2), &status(0, 1)), None);
+    assert_eq!(check(calls::read_dir(&file), &status(0, 1)), None);
+    assert_eq!(check(calls::read_dir(&file), &names(0, &[])), None);
+    assert_eq!(
+        check(calls::read(&file, 1, 2), &data(0, b"ab")).unwrap(),
+        b"ab"
+    );
     for call in [calls::read_link(&p), calls::real_path(&p)] {
         assert_eq!(check(call, &names(0, &[b"abc"])), b"abc");
     }
     assert_eq!(
-        check(calls::read_dir(&file), &names(0, &[b"a", b"b"])).len(),
+        check(calls::read_dir(&file), &names(0, &[b"a", b"b"]))
+            .unwrap()
+            .len(),
         2
     );
     let extended = |count| (0..count).fold(fields().u32(0), Fields::u64).message(201);

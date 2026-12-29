@@ -49,14 +49,6 @@ On input, `Message::decode_reusing` admits a numeric range plus EXTENDED_REPLY, 
 
 Move operation identity to the protocol. Give each changing request one constructor that produces its call and change record together, deriving the operation once. Keep the operation with the recorded request after the ticket goes away. Make the common description supply the display name and extension requirement too. `Request::extension` currently has a wildcard for all ordinary requests. The encoder already consumes its answer, so there is no competing extension lookup in that encoder.
 
-## SFT-003 - Success, refusal and end of input are told apart again by each caller
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`Session::accept` validates whether OK fits and diagnoses refused CLOSE, `remove_reply` splits failure from success, `was_refused` answers the upload watcher separately, and the Status projector checks OK again. They agree. The projector is a defensive re-check. The stored `Answer::Status` still leaves every observer to classify it. Store a checked completion as success or refusal at acceptance, with successful unit distinct from the non-OK status. Derive both peeking and taking from that value. Preserve the original bytes for raw protocol users.
-
-`Client::read_at` and `download_inner` independently turn EOF into the end of READ. `read_dir_inner` accepts EOF and an empty NAME batch for READDIR. Other operations surface EOF as a status error. Give READ and READDIR typed end results, with empty-list compatibility specific to the latter. Whether an early end means Changed belongs to the download plan. Optional FSTAT tolerating Failure or OpUnsupported in `fstat_if_possible` and mandatory FSTAT propagating either in `compare` serve different contracts.
-
 ## SFT-004 - A described change can differ from what was sent
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

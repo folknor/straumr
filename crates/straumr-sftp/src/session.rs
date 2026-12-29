@@ -45,14 +45,14 @@ impl<R> Clone for Ticket<R> {
 /// A reply checked against the original request.
 #[derive(PartialEq, Eq)]
 pub enum Answer {
-    /// A status, including success for requests with no response body.
-    Status(Status),
+    /// Successful completion with no response body.
+    Done,
     /// An opened file or directory.
     Handle(Handle),
-    /// Bytes returned for a read.
-    Data(Vec<u8>),
-    /// A directory listing batch.
-    Name(Vec<Name>),
+    /// Bytes returned for a read, or the end of the file.
+    Data(Option<Vec<u8>>),
+    /// A directory listing batch, or the end of the directory.
+    Name(Option<Vec<Name>>),
     /// A single pathname returned by realpath or readlink.
     OneName(Vec<u8>),
     /// File metadata.
@@ -67,9 +67,12 @@ pub enum Answer {
 impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Status(status) => f.debug_tuple("Status").field(status).finish(),
+            Self::Done => f.write_str("Done"),
             Self::Handle(handle) => f.debug_tuple("Handle").field(handle).finish(),
-            Self::Data(data) => f.debug_tuple("Data").field(&Hidden(data.len())).finish(),
+            Self::Data(data) => f
+                .debug_tuple("Data")
+                .field(&data.as_ref().map(|bytes| Hidden(bytes.len())))
+                .finish(),
             Self::Name(names) => f.debug_tuple("Name").field(names).finish(),
             Self::OneName(name) => f.debug_tuple("OneName").field(&Hidden(name.len())).finish(),
             Self::Attrs(attrs) => f.debug_tuple("Attrs").field(attrs).finish(),
@@ -129,7 +132,7 @@ pub mod calls {
                 request: $request,
                 expect: Expect::Status,
                 project: |answer| match answer {
-                    Answer::Status(status) if status.code == StatusCode::Ok => Some(()),
+                    Answer::Done => Some(()),
                     _ => None,
                 },
             }
@@ -174,8 +177,8 @@ pub mod calls {
         fn close<'a>(handle: &'a Handle) -> Call<'a, ()>;
             Close { handle } => Status;
 
-        /// Build the read operation.
-        fn read<'a>(handle: &'a Handle, offset: u64, len: u32) -> Call<'a, Vec<u8>>;
+        /// Read a nonempty chunk. EOF yields `None`.
+        fn read<'a>(handle: &'a Handle, offset: u64, len: u32) -> Call<'a, Option<Vec<u8>>>;
             Read { handle, offset, len } => Data;
 
         /// Build the write operation.
@@ -202,8 +205,8 @@ pub mod calls {
         fn open_dir<'a>(path: &'a RemotePath) -> Call<'a, Handle>;
             OpenDir { path } => Handle;
 
-        /// Build the read dir operation.
-        fn read_dir<'a>(handle: &'a Handle) -> Call<'a, Vec<Name>>;
+        /// Read a batch. EOF and an empty batch both yield `None`.
+        fn read_dir<'a>(handle: &'a Handle) -> Call<'a, Option<Vec<Name>>>;
             ReadDir { handle } => Name;
 
         /// Build the remove operation.
@@ -281,6 +284,11 @@ struct Pending {
     end: u64,
 }
 
+struct Completion {
+    end: u64,
+    outcome: std::result::Result<Answer, Status>,
+}
+
 /// The client side of one SFTP connection.
 pub struct Session {
     id: u64,
@@ -293,7 +301,7 @@ pub struct Session {
     sent: u64,
     next_id: u32,
     pending: HashMap<u32, Pending>,
-    replies: HashMap<u32, (u64, Answer)>,
+    replies: HashMap<u32, Completion>,
     extensions: Option<Extensions>,
     completed: u64,
     ended: bool,
@@ -494,8 +502,8 @@ impl Session {
         if self.used_slots() >= MAX_OUTSTANDING + CLOSE_RESERVE {
             return Err(Error::LimitExceeded(Limit::Cleanup));
         }
-        self.queue(&Request::Close { handle }, Expect::Status, true)
-            .map(drop)
+        let close = calls::close(handle);
+        self.queue(&close.request, close.expect, true).map(drop)
     }
 
     fn queue(
@@ -592,61 +600,64 @@ impl Session {
         if pending.end > sent {
             return Err(protocol(Violation::EarlyReply(operation)));
         }
-        // The draft forbids servers to send these two. One that lost what is
-        // behind it has not said what became of the request.
-        if let Reply::Status(status) = &reply
-            && status.code.client_only()
-        {
-            return Err(protocol(Violation::ClientStatus(operation, status.code)));
-        }
         let mismatch = || protocol(Violation::UnfitReply(operation));
-        let answer = match (reply, pending.expect) {
-            (Reply::Status(status), expect)
-                if expect == Expect::Status || status.code != StatusCode::Ok =>
-            {
-                Answer::Status(status)
-            }
-            (Reply::Handle(handle), Expect::Handle) => Answer::Handle(handle),
-            (Reply::Name(names), Expect::Name) => Answer::Name(names),
-            (Reply::Attrs(attrs), Expect::Attrs) => Answer::Attrs(attrs),
-            (Reply::Name(mut names), Expect::OneName) if names.len() == 1 => {
-                Answer::OneName(names.remove(0).filename)
-            }
-            (Reply::Extended(payload), Expect::StatVfs) => {
-                Answer::StatVfs(StatVfs::decode(&payload).map_err(|_| mismatch())?)
-            }
-            (Reply::Extended(payload), Expect::Limits) => {
-                Answer::Limits(Limits::decode(&payload).map_err(|_| mismatch())?)
-            }
-            (Reply::Data(data), Expect::Data(asked))
-                if !data.is_empty() && data.len() <= asked as usize =>
-            {
-                Answer::Data(data)
-            }
-            _ => return Err(mismatch()),
+        let outcome = match reply {
+            Reply::Status(status) => match (status.code, pending.expect) {
+                (code, _) if code.client_only() => {
+                    return Err(protocol(Violation::ClientStatus(operation, code)));
+                }
+                (StatusCode::Ok, Expect::Status) => Ok(Answer::Done),
+                (StatusCode::Ok, _) => return Err(mismatch()),
+                (StatusCode::Eof, Expect::Data(_)) => Ok(Answer::Data(None)),
+                (StatusCode::Eof, Expect::Name) => Ok(Answer::Name(None)),
+                _ => Err(status),
+            },
+            reply => Ok(match (reply, pending.expect) {
+                (Reply::Handle(handle), Expect::Handle) => Answer::Handle(handle),
+                // OpenSSH also takes an empty READDIR batch as the end.
+                (Reply::Name(names), Expect::Name) => {
+                    Answer::Name((!names.is_empty()).then_some(names))
+                }
+                (Reply::Attrs(attrs), Expect::Attrs) => Answer::Attrs(attrs),
+                (Reply::Name(mut names), Expect::OneName) if names.len() == 1 => {
+                    Answer::OneName(names.remove(0).filename)
+                }
+                (Reply::Extended(payload), Expect::StatVfs) => {
+                    Answer::StatVfs(StatVfs::decode(&payload).map_err(|_| mismatch())?)
+                }
+                (Reply::Extended(payload), Expect::Limits) => {
+                    Answer::Limits(Limits::decode(&payload).map_err(|_| mismatch())?)
+                }
+                (Reply::Data(data), Expect::Data(asked))
+                    if !data.is_empty() && data.len() <= asked as usize =>
+                {
+                    Answer::Data(Some(data))
+                }
+                _ => return Err(mismatch()),
+            }),
         };
         let abandoned = pending.abandoned;
-        let end = pending.end;
-        if operation == Op::Close
-            && let Answer::Status(status) = &answer
-            && status.code != StatusCode::Ok
-        {
+        let completion = Completion {
+            end: pending.end,
+            outcome,
+        };
+        if operation == Op::Close && completion.outcome.is_err() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
                 session: self.id
             });
         }
         self.pending.remove(&id);
         if abandoned {
-            self.discard(answer)?;
+            self.discard(completion)?;
         } else {
-            self.replies.insert(id, (end, answer));
+            self.replies.insert(id, completion);
         }
         Ok(())
     }
 
-    fn discard(&mut self, reply: Answer) -> Result<()> {
-        match reply {
-            Answer::Handle(handle) => self.close_abandoned(&handle),
+    fn discard(&mut self, reply: Completion) -> Result<()> {
+        match reply.outcome {
+            Ok(Answer::Handle(handle)) => self.close_abandoned(&handle),
             _ => Ok(()),
         }
     }
@@ -658,15 +669,10 @@ impl Session {
     }
 
     fn remove_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<Answer, Status>> {
-        if id.session != self.id || self.replies.get(&id.number)?.0 != id.end {
+        if id.session != self.id || self.replies.get(&id.number)?.end != id.end {
             return None;
         }
-        self.replies
-            .remove(&id.number)
-            .map(|(_, answer)| match answer {
-                Answer::Status(status) if status.code != StatusCode::Ok => Err(status),
-                other => Ok(other),
-            })
+        self.replies.remove(&id.number).map(|reply| reply.outcome)
     }
 
     /// An erased change keeps the entire answer, including any refusal.
@@ -717,10 +723,11 @@ impl Session {
 
     /// Whether the reply to `id` is here and is a refusal.
     pub(crate) fn was_refused<R>(&self, id: Ticket<R>) -> bool {
-        matches!(
-            self.replies.get(&id.number),
-            Some((end, Answer::Status(status))) if *end == id.end && status.code != StatusCode::Ok
-        )
+        id.session == self.id
+            && self
+                .replies
+                .get(&id.number)
+                .is_some_and(|reply| reply.end == id.end && reply.outcome.is_err())
     }
 
     /// Give up on every request made so far.
@@ -731,7 +738,7 @@ impl Session {
         for pending in self.pending.values_mut() {
             pending.abandoned = true;
         }
-        for (_, (_, reply)) in std::mem::take(&mut self.replies) {
+        for (_, reply) in std::mem::take(&mut self.replies) {
             self.discard(reply)?;
         }
         Ok(())

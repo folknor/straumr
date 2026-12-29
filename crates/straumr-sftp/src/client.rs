@@ -1027,13 +1027,13 @@ impl<T: Transport> Client<T> {
                     .min(self.read_chunk()),
             );
             match self.call(request).await? {
-                (_, Ok(data)) => {
+                (_, Ok(Some(data))) => {
                     next = advance(next, data.len() as u64)?;
                     buf[filled..filled + data.len()].copy_from_slice(&data);
                     filled += data.len();
                     self.session.recycle(data);
                 }
-                (_, Err(s)) if s.code == StatusCode::Eof => break,
+                (_, Ok(None)) => break,
                 (op, Err(status)) => return Err(refused(op, &status, &file.path)),
             }
         }

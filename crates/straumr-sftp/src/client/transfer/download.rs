@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 struct Slot {
     offset: u64,
     len: u32,
-    id: Ticket<Vec<u8>>,
+    id: Ticket<Option<Vec<u8>>>,
 }
 
 struct Reads {
@@ -98,8 +98,8 @@ impl<T: Transport> Client<T> {
                 break;
             };
             let data = match self.wait(slot.id).await? {
-                (_, Ok(data)) => data,
-                (_, Err(s)) if s.code == StatusCode::Eof => {
+                (_, Ok(Some(data))) => data,
+                (_, Ok(None)) => {
                     if end.is_some() && !options.allow_changes {
                         return Err(Error::Changed(Change::EarlyEof).into());
                     }
