@@ -58,6 +58,7 @@ struct Refusals {
     told: Option<Instant>,
     /// Since then.
     untold: u64,
+    total: u64,
 }
 
 impl Refusals {
@@ -65,12 +66,14 @@ impl Refusals {
         Self {
             told: None,
             untold: 0,
+            total: 0,
         }
     }
 
     /// One more. If it is to be told, so many there were since the last time, and how long ago
     /// that is.
     fn add(&mut self, now: Instant) -> Option<(u64, Option<Duration>)> {
+        self.total = self.total.saturating_add(1);
         self.untold = self.untold.saturating_add(1);
         let since = self.told.map(|told| now.saturating_duration_since(told));
         if since.is_some_and(|since| since < VERIFIER_REFUSALS_QUIET) {
@@ -83,7 +86,39 @@ impl Refusals {
 
 static CHECKS: Checks = Checks::new(VERIFIER_THREADS, ABANDONED_VERIFIER_THREADS);
 
+/// Process-wide verifier occupancy and cumulative saturating refusal counts.
+/// Abandoned checks are included in the number taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifierStats {
+    pub taken: usize,
+    pub abandoned: usize,
+    pub at_once_limit: usize,
+    pub abandoned_limit: usize,
+    pub refused_at_once: u64,
+    pub refused_abandoned: u64,
+}
+
+impl VerifierStats {
+    /// A consistent snapshot including refusals suppressed by rate limiting.
+    pub fn current() -> Self {
+        CHECKS.stats()
+    }
+}
+
 impl Checks {
+    fn stats(&self) -> VerifierStats {
+        let load = self.load();
+        VerifierStats {
+            taken: load.taken,
+            abandoned: load.abandoned,
+            at_once_limit: self.at_once,
+            abandoned_limit: self.abandoned,
+            refused_at_once: load.refused_at_once.total,
+            refused_abandoned: load.refused_abandoned.total,
+        }
+    }
+
     const fn new(at_once: usize, abandoned: usize) -> Self {
         let load = Load {
             taken: 0,
@@ -434,10 +469,15 @@ mod tests {
                 for _ in 0..3 {
                     assert_eq!(refused(), VerifierLimit::Abandoned);
                 }
+                let snapshot = checks.stats();
+                assert_eq!((snapshot.taken, snapshot.abandoned), (3, 2));
                 places.clear();
                 places.extend((0..3).map(|_| checks.take().unwrap()));
                 assert_eq!(refused(), VerifierLimit::AtOnce);
             });
+            let snapshot = checks.stats();
+            assert_eq!((snapshot.taken, snapshot.abandoned), (0, 0));
+            assert_eq!((snapshot.refused_at_once, snapshot.refused_abandoned), (4, 3));
             assert!(
                 begun.elapsed() < VERIFIER_REFUSALS_QUIET,
                 "too slow to tell"

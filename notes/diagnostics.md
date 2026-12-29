@@ -185,14 +185,6 @@ Use a shared inventory in the lower crate or a build check comparing both varian
 
 Keep the opened/retired pairing, distinguish startup refusal, cancellation and caught panic at the task owner, and carry the local category and connection through retirement. Use the diagnostics level rule for panics and avoid logging payloads. Test the event sequence on refused spawn, runtime teardown and panic for both drivers. Keep normal cancellation distinct from a bug.
 
-## DIAG-032 - Refused verifiers are counted until the next refusal
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`Checks::take` and `Refusals::add` report the first refusal for each limit and accumulate the rest until another refusal arrives at least a minute later. A short burst followed by recovery leaves only the first count visible. The pending count can instead turn up in a much later incident. `Event::TlsVerifierLimitReached` gives the category, count and elapsed time but neither the threshold nor the current taken and abandoned counts. There is no recovery observation. A connection ID would misdescribe a process-wide aggregate.
-
-Keep the rate limit. Expose cumulative counters and current occupancy, or publish a coalesced summary on a timer with the threshold and load snapshot. Capture the snapshot under the existing lock and report afterwards. Test a burst followed by silence and another after the window. Check both categories and the warning level. Thread creation failures already go through `NamedThread` and need no duplicate log.
-
 # What an error keeps
 
 ## DIAG-037 - Errors are shown by lists in several crates that overlap

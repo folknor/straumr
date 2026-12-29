@@ -71,7 +71,7 @@ pub mod x509;
 )]
 mod stream;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub use stream::VerifierLimit;
+pub use stream::{VerifierLimit, VerifierStats};
 #[doc(hidden)]
 pub use stream::failure_cause;
 pub use stream::{Awaited, SignerPause, SignerWait, TlsStream, transport_error};

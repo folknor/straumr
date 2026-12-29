@@ -506,7 +506,7 @@ mod blocking;
 mod crew;
 mod drive;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub use crew::VerifierLimit;
+pub use crew::{VerifierLimit, VerifierStats};
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod reactorless;
 #[cfg(test)]
