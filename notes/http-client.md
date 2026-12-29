@@ -35,19 +35,9 @@ Admission still hands a full Request to the session alongside OriginHost. Repres
 
 Admitted::sent still takes replay bytes even for manual redirects, and eligible pooled requests clone the URL and headers before a loss. Share prepared metadata and retain body state only when a redirect or replay may need it.
 
-## CLI-004 - The evidence of what was processed is folded in several places
+## CLI-004 - Encode the phase of exchange evidence
 
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Hop` actually spans the whole call. It keeps an optional current Progress, earlier live progress handles and already frozen lost errors. `Progress::evidence` folds redirects using maximum dispatch with at least MaybeSent and forces unprocessed false. `Hop::failure` separately folds lost attempts using maximum dispatch and conjunction of unprocessed. These are different contributions to one aggregate. `Hop::lose` deliberately records the current attempt alone. Preserve all three semantics.
-
-Make session expose an attempt snapshot and put the fold in a call history with explicit Redirected and Lost contributions. Use a named dispatch join instead of depending on enum declaration order. Keep stream, reuse, GOAWAY and silent end on the last attempt only. Keep live handles until their final state can be observed, in particular after reader drop. `From<Unbuilt>` and `Error::of_dial` currently ask the session for `Progress::evidence(None, &[])` to mean nothing sent. Give that fact its own constructor. Separate unknown evidence from known unsent and distinguish dial-only from begun exchanges. The current independent options permit a stream without a connection and a reuse bit with no begun exchange.
-
-## CLI-013 - The history of a chain is copied again and again
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**History grows with the caller's redirect cap.** `Hop::earlier` retains every prior Progress, `lost` retains whole replay errors and `follow` clones the hop into Response. `Progress::evidence` walks the earlier records and `Error::of` copies the loss list again. Manual mode is the default and enabled redirects have a finite cap. This is not unlimited growth under a fixed small cap. Move history into the response once and share immutable loss storage. Compact only finalized progress, since a pump may still update evidence. Test a long chain with delayed completion and check dispatch and the full lost-attempts contract before and after body failure.
+The session now snapshots an attempt, and history folds redirects and losses separately. Evidence still stores independent optional connection, reuse and stream values. Combine them into states for unsent, dial-only and begun exchanges without losing unknown evidence.
 
 ## CLI-014 - The call as a state machine lives in one large module
 

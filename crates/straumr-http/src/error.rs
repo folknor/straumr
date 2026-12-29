@@ -364,6 +364,17 @@ pub enum Dispatch {
     Sent,
 }
 
+impl Dispatch {
+    pub(crate) fn join(self, other: Self) -> Self {
+        use Dispatch::*;
+        match (self, other) {
+            (Sent, _) | (_, Sent) => Sent,
+            (MaybeSent, _) | (_, MaybeSent) => MaybeSent,
+            (NotSent, NotSent) => NotSent,
+        }
+    }
+}
+
 /// What is known of the request that an error is about. The client makes it from
 /// what it recorded of that very exchange, and [`Unbuilt`] for a request that
 /// never got to a client.
@@ -376,6 +387,31 @@ pub(crate) struct Evidence {
     pub redirected: bool,
     pub goaway: Option<PeerGoAway>,
     pub ended_without_input: bool,
+}
+
+impl Evidence {
+    pub(crate) fn unsent() -> Self {
+        Self {
+            connection: None,
+            dispatch: Dispatch::NotSent,
+            unprocessed: true,
+            reused: None,
+            redirected: false,
+            goaway: None,
+            ended_without_input: false,
+        }
+    }
+    pub(crate) fn redirect(&mut self, dispatch: Dispatch) {
+        self.dispatch = self.dispatch.join(dispatch).join(Dispatch::MaybeSent);
+        self.unprocessed = false;
+        self.redirected = true;
+    }
+    pub(crate) fn loss(&mut self, lost: &Error) {
+        self.dispatch = self
+            .dispatch
+            .join(lost.dispatch().unwrap_or(Dispatch::MaybeSent));
+        self.unprocessed &= lost.unprocessed();
+    }
 }
 
 /// Why a request could not be made. Only what makes one gives this. It becomes an
@@ -404,7 +440,7 @@ impl From<Unbuilt> for Error {
             Unbuilt::Random(e) => Self::with_source(ErrorKind::Local(LocalKind::Random), e),
         };
         // As of a call that failed before it had a connection.
-        let (_, evidence) = crate::session::Progress::evidence(None, &[]);
+        let evidence = Evidence::unsent();
         Self {
             evidence: Some(Box::new(evidence)),
             ..error
@@ -785,7 +821,7 @@ impl Error {
     /// The dial of this connection failed with this, whatever the connector's error says of
     /// another one.
     pub(crate) fn of_dial(mut self, connection: ClientConnection) -> Self {
-        let (_, evidence) = crate::session::Progress::evidence(None, &[]);
+        let evidence = Evidence::unsent();
         self.evidence = Some(Box::new(Evidence {
             connection: Some(connection),
             ..evidence
@@ -876,7 +912,7 @@ impl Error {
         origin: &Arc<url::Origin>,
         stream: Option<StreamId>,
         evidence: Evidence,
-        lost: &[Self],
+        lost: Option<Arc<Vec<Self>>>,
     ) -> Self {
         self.origin = Some(Arc::clone(origin));
         self.stream = stream;
@@ -885,7 +921,7 @@ impl Error {
             connection,
             ..evidence
         }));
-        self.lost = (!lost.is_empty()).then(|| Arc::new(lost.to_vec()));
+        self.lost = lost;
         self
     }
 

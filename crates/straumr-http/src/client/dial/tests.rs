@@ -149,11 +149,11 @@ impl Scene {
             let total = Cutoff::after(home.clock(), total);
             let host = OriginHost::from_parts(h2::conn::Scheme::Http, host, "/").unwrap();
             let mut call = Connecting {
-                hop: Hop {
+                hop: History {
                     origin: Arc::new(host.url().origin()),
                     progress: None,
-                    earlier: Vec::new(),
-                    lost: Vec::new(),
+                    earlier: Default::default(),
+                    lost: None,
                 },
                 stage: None,
                 connects: Arc::default(),

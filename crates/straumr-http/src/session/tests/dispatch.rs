@@ -22,10 +22,12 @@ fn a_request_is_sent_with_its_last_byte_also_when_its_exchange_is_over() {
     w.work.session.written(1, w.now);
     assert_eq!(evidence(&call).dispatch, Dispatch::Sent);
     assert!(w.work.session.departed.is_empty());
-    let earlier = [Arc::clone(&call.pipe.progress)];
-    let (stream, behind) = Progress::evidence(None, &earlier);
-    assert_eq!((stream, behind.dispatch), (None, Dispatch::Sent));
-    assert!(behind.redirected && !behind.unprocessed);
+    let behind = crate::client::History::after_redirect(call.pipe.progress.clone());
+    assert_eq!(
+        (behind.stream(), behind.dispatch()),
+        (None, Some(Dispatch::Sent))
+    );
+    assert!(behind.redirected() && !behind.unprocessed());
 }
 
 /// Gives up the request as its caller does who drops it.

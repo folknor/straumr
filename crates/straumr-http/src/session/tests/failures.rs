@@ -226,7 +226,7 @@ fn every_end_has_the_last_goaway_before_it() {
     p.push(&SETTINGS);
     p.run();
     let code = |progress: &Progress| {
-        let (_, evidence) = Progress::evidence(Some(progress), &[]);
+        let (_, evidence) = progress.snapshot();
         evidence.goaway.map(|goaway| goaway.code.value())
     };
     p.push(&goaway(3, 0));
@@ -247,8 +247,8 @@ fn every_end_has_the_last_goaway_before_it() {
     drop(answer);
     assert_eq!(known(&call), Some(11));
     // A redirect that led to no connection has none of the one before.
-    let earlier = [Arc::clone(&call.pipe.progress)];
-    assert_eq!(Progress::evidence(None, &earlier).1.goaway, None);
+    let behind = crate::client::History::after_redirect(call.pipe.progress.clone());
+    assert_eq!(behind.peer_goaway(), None);
 }
 
 /// The runtime can go away with the pump, or something of the caller's panic
@@ -421,9 +421,7 @@ fn a_request_that_never_began_learns_of_an_end_without_input() {
 }
 
 fn quiet_end(progress: &Progress) -> bool {
-    Progress::evidence(Some(progress), &[])
-        .1
-        .ended_without_input
+    progress.snapshot().1.ended_without_input
 }
 
 /// A write has failed, and the answer can still come: whoever leaves then does not know.

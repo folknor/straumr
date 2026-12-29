@@ -1188,34 +1188,19 @@ impl Progress {
     pub(crate) fn dispatch(&self) -> Dispatch {
         self.lock().dispatch()
     }
-    /// What an error of the call says that failed at the exchange `last`,
-    /// or before it had a connection, behind the redirects that `earlier`
-    /// ones gave.
-    pub(crate) fn evidence(
-        last: Option<&Self>,
-        earlier: &[Arc<Self>],
-    ) -> (Option<StreamId>, Evidence) {
-        let record = last.map_or_else(
-            || Record {
-                dispatch: Some(Dispatch::NotSent),
-                ..Record::default()
-            },
-            |progress| *progress.lock(),
-        );
-        let own = record.dispatch();
-        let redirected = !earlier.is_empty();
-        // An exchange that was answered was not without effect, whatever
-        // was seen of its last bytes.
-        let furthest = earlier
-            .iter()
-            .map(|progress| progress.dispatch().max(Dispatch::MaybeSent))
-            .fold(own, Dispatch::max);
+    /// Only a settled dispatch can be folded permanently into call history.
+    pub(crate) fn settled(&self) -> Option<Dispatch> {
+        self.lock().dispatch
+    }
+
+    pub(crate) fn snapshot(&self) -> (Option<StreamId>, Evidence) {
+        let record = *self.lock();
         let evidence = Evidence {
-            connection: last.map(Self::connection),
-            dispatch: furthest,
-            unprocessed: !redirected && record.unprocessed(),
+            connection: Some(self.connection()),
+            dispatch: record.dispatch(),
+            unprocessed: record.unprocessed(),
             reused: record.begun.map(|begun| begun.reused),
-            redirected,
+            redirected: false,
             goaway: record.goaway,
             ended_without_input: record.ended_without_input,
         };

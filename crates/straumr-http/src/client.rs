@@ -489,19 +489,8 @@ impl Default for Config {
         }
     }
 }
-/// Where a call has got to. The total deadline sees it too, even while the
-/// request itself is owned by the connection task.
-#[derive(Clone)]
-struct Hop {
-    origin: Arc<url::Origin>,
-    /// `None` until the request has a place on a connection.
-    progress: Option<Arc<session::Progress>>,
-    /// The requests that were answered with a redirect. The last bytes of one
-    /// can still be on their way out when the next is made.
-    earlier: Vec<Arc<session::Progress>>,
-    /// The attempts at this request and at those before it that were made again.
-    lost: Vec<Error>,
-}
+mod history;
+pub(crate) use history::History;
 
 struct Acquisition {
     place: Reservation,
@@ -530,7 +519,7 @@ impl Attempt {
 /// Only the caller waiting for a connection needs a stage. A response keeps
 /// the hop alone to attribute later body errors.
 struct Connecting {
-    hop: Hop,
+    hop: History,
     /// What the request does as long as it has no connection. Kept here, so that
     /// a deadline that ends all of it from outside can say what it ended.
     stage: Option<ConnectStage>,
@@ -546,30 +535,6 @@ impl Connecting {
             Some(ConnectStage::Pool) if self.connects.load(SeqCst) => Some(ConnectStage::Connector),
             stage => stage,
         }
-    }
-}
-
-impl Hop {
-    /// Everything that `error` says of a request is replaced by what is known of
-    /// this one.
-    fn failure(&self, error: Error) -> Error {
-        let (stream, mut evidence) =
-            session::Progress::evidence(self.progress.as_deref(), &self.earlier);
-        for attempt in &self.lost {
-            evidence.dispatch = evidence
-                .dispatch
-                .max(attempt.dispatch().unwrap_or(crate::Dispatch::MaybeSent));
-            evidence.unprocessed &= attempt.unprocessed();
-        }
-        error.of(&self.origin, stream, evidence, &self.lost)
-    }
-
-    /// The request is made again behind `error`, which is about this attempt alone.
-    fn lose(&mut self, error: Error) {
-        let progress = self.progress.take();
-        let (stream, evidence) = session::Progress::evidence(progress.as_deref(), &[]);
-        self.lost
-            .push(error.of(&self.origin, stream, evidence, &[]));
     }
 }
 
@@ -806,12 +771,7 @@ impl Client {
 
     async fn send_until(&self, req: Request, outer: Option<&Cutoff>) -> Result<Response> {
         let mut call = Connecting {
-            hop: Hop {
-                origin: Arc::new(req.url.origin()),
-                progress: None,
-                earlier: Vec::new(),
-                lost: Vec::new(),
-            },
+            hop: History::new(req.url.origin()),
             stage: None,
             connects: Arc::default(),
             dial: None,
@@ -838,13 +798,15 @@ impl Client {
             .await;
         // A request that fails is no event, whatever its reason and its time limit: this goes to
         // the one who made it. What it says of a connection or a dial is told as the end of that.
-        within_total(&total, result).map_err(|error| {
-            let error = match (error.connection(), call.dial) {
-                (None, Some(dial)) => error.of_dial(dial),
-                _ => error,
-            };
-            call.hop.failure(error.timed_out_in(call.stage()))
-        })
+        within_total(&total, result)
+            .map_err(|error| {
+                let error = match (error.connection(), call.dial) {
+                    (None, Some(dial)) => error.of_dial(dial),
+                    _ => error,
+                };
+                call.hop.failure(error.timed_out_in(call.stage()))
+            })
+            .map(|finish| finish(call.hop))
     }
     async fn follow(
         &self,
@@ -852,7 +814,7 @@ impl Client {
         total: &Cutoff,
         home: &Home,
         call: &mut Connecting,
-    ) -> Result<Response> {
+    ) -> Result<impl FnOnce(History) -> Response + use<>> {
         let cfg = &self.cfg;
         let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
         let replay = req.replay.unwrap_or(cfg.replay);
@@ -945,7 +907,7 @@ impl Client {
                     drop(reader);
                     admitted = next;
                     hop.origin = Arc::new(origin);
-                    hop.earlier.extend(hop.progress.take());
+                    hop.redirect();
                     attempt = Attempt::Initial;
                     continue;
                 }
@@ -962,8 +924,10 @@ impl Client {
             } else {
                 reader
             };
-            return Ok(Response {
-                hop: hop.clone(),
+            let alarm = total.alarm();
+            let buffered = cfg.limits.buffered_body;
+            return Ok(move |hop| Response {
+                hop,
                 status: head.status.into(),
                 url: sent.url,
                 protocol: head.protocol,
@@ -972,8 +936,8 @@ impl Client {
                 redirect_refused,
                 body: ResponseBody::Reading(Reading {
                     reader,
-                    total: total.alarm(),
-                    budget: BodyBudget::new(sent.decoded_limit, expected, cfg.limits.buffered_body),
+                    total: alarm,
+                    budget: BodyBudget::new(sent.decoded_limit, expected, buffered),
                 }),
             });
         }
@@ -1026,7 +990,7 @@ impl Reading {
 /// It does not get back one from an `io::Error` that you make of an [`Error`]
 /// yourself. The `io::Error` is never `TimedOut`, since reading on would not help.
 pub struct Response {
-    hop: Hop,
+    hop: History,
     pub status: StatusCode,
     pub url: Url,
     pub protocol: Protocol,
@@ -1066,7 +1030,7 @@ impl Response {
     /// [`unprocessed`](Error::unprocessed), the server can have acted on it before the
     /// request that this response answers.
     pub fn lost_attempts(&self) -> &[Error] {
-        &self.hop.lost
+        self.hop.lost_attempts()
     }
     /// Read the next portion into a caller-owned buffer, resizing it as needed.
     pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {

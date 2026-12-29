@@ -547,7 +547,7 @@ fn take(reader: &mut Reader, n: usize) -> Result<Vec<u8>> {
 }
 
 fn evidence(call: &Call) -> Evidence {
-    Progress::evidence(Some(&call.pipe.progress), &[]).1
+    call.pipe.progress.snapshot().1
 }
 
 fn source(error: &Error) -> Option<&Error> {

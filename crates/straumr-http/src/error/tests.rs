@@ -54,7 +54,7 @@ fn a_foreign_error_says_nothing_about_a_request() {
             ended_without_input: false,
         };
         let origin = Arc::new(url::Origin::new_opaque());
-        Error::new(ErrorKind::PingTimeout).of(&origin, None, known, &[])
+        Error::new(ErrorKind::PingTimeout).of(&origin, None, known, None)
     };
     // An early answer can end a request of which nothing had gone.
     for dispatch in [Dispatch::NotSent, Dispatch::MaybeSent, Dispatch::Sent] {
@@ -99,7 +99,7 @@ fn a_goaway_is_told_beside_the_cause() {
             ended_without_input: false,
         };
         let reset = io::Error::from(io::ErrorKind::ConnectionReset);
-        let error = Error::with_source(kind, reset).of(&origin, None, known, &[]);
+        let error = Error::with_source(kind, reset).of(&origin, None, known, None);
         let code = error.peer_goaway().map(|goaway| goaway.code);
         assert_eq!(code, Some(h2::ErrorCode::ENHANCE_YOUR_CALM));
         assert_eq!(error.to_string().contains("ENHANCE_YOUR_CALM"), said);
@@ -356,8 +356,13 @@ fn the_total_timeout_keeps_what_it_replaces() {
 fn an_error_can_do_without_its_origin() {
     let origin = Arc::new(url::Url::parse("https://o.invalid/").unwrap().origin());
     let of = |error: Error, lost: &[Error]| {
-        let (stream, evidence) = crate::session::Progress::evidence(None, &[]);
-        error.of(&origin, stream, evidence, lost)
+        let (stream, evidence) = (None, Evidence::unsent());
+        error.of(
+            &origin,
+            stream,
+            evidence,
+            (!lost.is_empty()).then(|| Arc::new(lost.to_vec())),
+        )
     };
     let lost = of(Error::new(ErrorKind::Truncated), &[]);
     let inner = of(
@@ -391,14 +396,14 @@ fn a_route_failure_cannot_assign_another_requests_connection() {
         .of_dial(foreign)
         .connector_failure();
     let origin = Arc::new(url::Url::parse("https://o.invalid/").unwrap().origin());
-    let (stream, evidence) = crate::session::Progress::evidence(None, &[]);
-    let failed = error.clone().of(&origin, stream, evidence, &[]);
+    let (stream, evidence) = (None, Evidence::unsent());
+    let failed = error.clone().of(&origin, stream, evidence, None);
     assert_eq!(failed.connection(), None);
     assert_eq!(failed.connect_stage(), Some(ConnectStage::Connector));
     assert!(failed.unprocessed());
 
     let ours = ClientConnection::next(crate::ClientPurpose::Application);
-    let dial = error.of_dial(ours).of(&origin, stream, evidence, &[]);
+    let dial = error.of_dial(ours).of(&origin, stream, evidence, None);
     assert_eq!(dial.connection(), Some(ours));
 }
 
