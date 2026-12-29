@@ -1,5 +1,10 @@
 //! Signed lazy butterflies and rounding, adapted from purecrypto's field
 //! and reduce modules. Only a sum of Montgomery products can be inverted.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "low Montgomery words and masks, residues below Q and indices below 256"
+)]
+
 use super::{Params, Vec, Zeroize, Zeroizing};
 use crate::ct::barrier::mask_from_bit;
 pub(super) const N: usize = 256;

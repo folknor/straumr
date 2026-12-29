@@ -8,10 +8,6 @@
 //!
 //! Raw key sizes depend on the parameter set. RFC 9881 DER encodings carry
 //! that choice explicitly. Private DER export prefers the seed.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "low Montgomery words, packed bytes, and indices bounded by the ML-DSA parameter table"
-)]
 
 mod encoding;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -255,6 +251,9 @@ impl PublicKey {
 #[derive(Clone)]
 pub struct PrivateKey(Arc<Prepared>);
 
+#[cfg(test)]
+const _: () = <PrivateKey as crate::secret_debug::Check<_>>::OK;
+
 struct Prepared {
     public: PublicKey,
     seed: Option<Zeroizing<[u8; 32]>>,
@@ -280,9 +279,17 @@ impl PrivateKey {
     pub fn from_seed(set: ParameterSet, seed: &[u8; 32]) -> Self {
         let p = set.params();
         let mut material = Zeroizing::new([0; 128]);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the largest parameter set has eight rows and seven columns"
+        )]
         shake(&[seed, &[p.k as u8, p.l as u8]], &mut material[..]);
         let mut noise = vector(p.k + p.l, Poly::zero);
         for (i, v) in noise.iter_mut().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the noise vector has k + l entries, at most 15"
+            )]
             sample::noise(&material[32..96], p.eta, i as u16, v);
         }
         Self::prepare(

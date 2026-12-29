@@ -263,7 +263,7 @@ fn rfc9881_encodings() {
         ],
     ];
     for (set, expected) in SETS.into_iter().zip(digests) {
-        let key = PrivateKey::from_seed(set, &core::array::from_fn(|i| i as u8));
+        let key = PrivateKey::from_seed(set, &core::array::from_fn(|i| u8::try_from(i).unwrap()));
         let expanded = PrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
         let pair = both(&key, key.expanded_bytes());
         assert_eq!(

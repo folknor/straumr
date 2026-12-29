@@ -65,6 +65,20 @@ pub use zeroize::{SecretBytes, SecretPem, SharedSecret, Zeroize, ZeroizeOnDrop, 
 struct Readme;
 
 #[cfg(test)]
+mod secret_debug {
+    // A Debug implementation would give the compiler two possible markers.
+    pub(crate) trait Check<Marker> {
+        const OK: ();
+    }
+    impl<T> Check<()> for T {
+        const OK: () = ();
+    }
+    impl<T: core::fmt::Debug> Check<u8> for T {
+        const OK: () = ();
+    }
+}
+
+#[cfg(test)]
 mod test_util;
 #[cfg(test)]
 mod wycheproof;

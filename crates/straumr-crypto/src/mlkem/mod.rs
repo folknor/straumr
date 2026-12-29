@@ -67,6 +67,9 @@ macro_rules! keys {
         /// An ML-KEM decapsulation key, erased on drop.
         pub struct $dk(Zeroizing<[u8; $set::DECAPS_KEY_BYTES]>);
 
+        #[cfg(test)]
+        const _: () = <$dk as crate::secret_debug::Check<_>>::OK;
+
         /// An ML-KEM encapsulation key with a cached SHA3-256 digest.
         #[derive(Clone, Copy)]
         pub struct $ek([u8; $set::ENCAPS_KEY_BYTES], [u8; 32]);

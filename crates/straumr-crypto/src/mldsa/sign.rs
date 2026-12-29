@@ -6,12 +6,17 @@ use crate::ct::{barrier::opaque, declassify, declassify_mut};
 // 821 attempts per the July 2026 proposed correction to Appendix C.
 // At L=7 the largest nonce consumed is 5746.
 const ATTEMPTS: u16 = 821;
+/// The step of the nonce from one attempt to the next.
+fn columns(l: usize) -> u16 {
+    u16::try_from(l).expect("at most seven columns")
+}
 fn retry<T>(
     l: usize,
     mut attempt: impl FnMut(u16) -> Result<Option<T>, RngError>,
 ) -> Result<T, RngError> {
+    let l = columns(l);
     for i in 0..ATTEMPTS {
-        if let Some(result) = attempt(i * l as u16)? {
+        if let Some(result) = attempt(i * l)? {
             return Ok(result);
         }
     }
@@ -111,7 +116,8 @@ impl PrivateKey {
                     weight += hint;
                 }
             }
-            bad |= u64::from(weight > i32::from(p.omega as u8));
+            let limit = i32::try_from(p.omega).expect("the largest hint limit is 80");
+            bad |= u64::from(weight > limit);
             let rejected = declassify(opaque(bad) != 0);
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             memcheck::candidate(rejected, digest, &z, &hints);
@@ -135,11 +141,11 @@ impl PrivateKey {
             for (i, v) in hints.iter().enumerate() {
                 for (j, &hint) in v.0.iter().enumerate() {
                     if hint != 0 {
-                        h[count] = j as u8;
+                        h[count] = u8::try_from(j).expect("256 coefficients per polynomial");
                         count += 1;
                     }
                 }
-                h[p.omega + i] = count as u8;
+                h[p.omega + i] = u8::try_from(count).expect("at most 80 accepted hints");
             }
             Ok(Some(sig))
         })
@@ -241,11 +247,11 @@ impl PublicKey {
 
 #[test]
 fn last_attempt() {
-    for l in [4, 5, 7] {
+    for l in [4u16, 5, 7] {
         for accept in [true, false] {
             let mut calls = 0;
-            let result = retry(l, |nonce| {
-                assert_eq!(nonce, calls * l as u16);
+            let result = retry(usize::from(l), |nonce| {
+                assert_eq!(nonce, calls * l);
                 calls += 1;
                 Ok((accept && calls == 821).then_some(nonce))
             });
@@ -253,7 +259,7 @@ fn last_attempt() {
             assert_eq!(
                 result,
                 if accept {
-                    Ok(820 * l as u16)
+                    Ok(820 * l)
                 } else {
                     Err(RngError::RetryLimitExceeded)
                 }

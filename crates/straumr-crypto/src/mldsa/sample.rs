@@ -8,6 +8,10 @@ const CHALLENGE_BYTES: usize = 2 * Shake256::BLOCK_LEN;
 pub(super) fn matrix(rho: &[u8], row: usize, column: usize, out: &mut Ntt) {
     let mut h = Shake128::new();
     h.update(rho);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the matrix has at most seven columns and eight rows"
+    )]
     h.update(&[column as u8, row as u8]);
     let mut xof = h.finalize_xof();
     let mut block = [0; Shake128::BLOCK_LEN];
@@ -64,6 +68,10 @@ pub(super) fn masks(p: Params, seed: &[u8; 64], nonce: u16, out: &mut [Poly]) {
     let mut buf = Zeroizing::new([0; Z_MAX_BYTES]);
     let bytes = &mut buf[..p.z_bytes()];
     for (j, v) in out.iter_mut().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the mask vector has l entries, at most seven"
+        )]
         shake(&[seed, &(nonce + j as u16).to_le_bytes()], bytes);
         v.unpack(bytes, p.gamma1());
     }
@@ -138,7 +146,7 @@ mod tests {
             late[start] = 255;
             let mut same = last;
             for (i, x) in same[start..].iter_mut().enumerate() {
-                *x = (N - usize::from(tau) + i) as u8;
+                *x = u8::try_from(N - usize::from(tau) + i).unwrap();
             }
             for bytes in [
                 [0; CHALLENGE_BYTES],

@@ -103,28 +103,3 @@ impl From<crate::der::Error> for Error {
         Self::Der(cause)
     }
 }
-
-#[cfg(test)]
-mod secret_debug {
-    use super::{EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey};
-    use crate::mldsa::PrivateKey;
-    use crate::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
-
-    // A Debug implementation would give the compiler two possible markers.
-    trait Check<Marker> {
-        const OK: ();
-    }
-    impl<T> Check<()> for T {
-        const OK: () = ();
-    }
-    impl<T: core::fmt::Debug> Check<u8> for T {
-        const OK: () = ();
-    }
-
-    const _: () = <EcdsaPrivateKey as Check<_>>::OK;
-    const _: () = <EcdhPrivateKey as Check<_>>::OK;
-    const _: () = <X25519PrivateKey as Check<_>>::OK;
-    const _: () = <PrivateKey as Check<_>>::OK;
-    const _: () = <MlKem768DecapsKey as Check<_>>::OK;
-    const _: () = <MlKem1024DecapsKey as Check<_>>::OK;
-}

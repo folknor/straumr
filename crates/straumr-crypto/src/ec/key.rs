@@ -21,6 +21,9 @@ pub struct EcPublicKey(PointOn);
 #[derive(Clone)]
 pub struct EcdsaPrivateKey(SecretOn);
 
+#[cfg(test)]
+const _: () = <EcdsaPrivateKey as crate::secret_debug::Check<_>>::OK;
+
 /// An ECDSA signature `(r, s)`. It is bound to the curve that it was read or made for, and
 /// two on different curves are not equal.
 #[derive(Clone, PartialEq, Eq)]
@@ -29,6 +32,9 @@ pub struct EcdsaSignature(SignatureOn);
 /// An ECDH private key, a number as that of [`EcdsaPrivateKey`].
 #[derive(Clone)]
 pub struct EcdhPrivateKey(SecretOn);
+
+#[cfg(test)]
+const _: () = <EcdhPrivateKey as crate::secret_debug::Check<_>>::OK;
 
 impl core::fmt::Debug for EcPublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

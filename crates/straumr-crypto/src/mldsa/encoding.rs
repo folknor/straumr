@@ -1,4 +1,6 @@
 //! FIPS 204 bit strings and the RFC 9881 containers.
+#![forbid(clippy::cast_possible_truncation)]
+
 use super::*;
 use crate::der::{self, AlgorithmIdentifier, Oid, Reader, pkcs8::PrivateKeyInfo, tag};
 use crate::keys::SubjectPublicKeyInfo;
@@ -14,7 +16,7 @@ impl Poly {
             acc |= value.cast_unsigned() << bits;
             bits += width;
             while bits >= 8 {
-                out[index] = acc as u8;
+                out[index] = acc.to_le_bytes()[0];
                 index += 1;
                 acc >>= 8;
                 bits -= 8;
