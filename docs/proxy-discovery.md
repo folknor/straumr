@@ -424,8 +424,11 @@ matches hostnames without a dot.
 ### macOS (System Configuration)
 
 Read with `SCDynamicStoreCopyProxies`, which gives the settings that
-`scutil --proxy` prints. Only top-level values and arrays are read; per-interface
-nested dictionaries (`__SCOPED__`) are ignored. Settings that System
+`scutil --proxy` prints. Only top-level values and arrays are read. If
+per-interface dictionaries (`__SCOPED__`) are present without any top-level
+proxy, PAC or discovery enable flag, the resolver reports
+`Error::InvalidSystemSettings`. It also reports that error for a nonnumeric
+enable flag or a nonnumeric `ExcludeSimpleHostnames`. Settings that System
 Configuration cannot be asked for, or not in time, are an
 `Error::MacOsSettings` (wrapped in `Error::SystemRead`), never a direct
 connection.
@@ -441,6 +444,8 @@ connection.
   discovered URL in `ProxyAutoConfigURLString` with `ProxyAutoConfigEnable`
   set. `straumr-proxy` treats that as discovery only, not a configured PAC
   script, so `PacFailure::Error` will not fail on networks that have no script.
+  The resolver keeps the discovered URL with the settings that supplied it.
+  A change to that URL takes effect on the next settings refresh.
 - A configured PAC script is a location (`ProxyAutoConfigURLString`) or, as a VPN
   profile can have it, the text itself (`ProxyAutoConfigJavaScript`). The location
   takes precedence. `configd` never publishes a text for discovery, so a text
