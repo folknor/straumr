@@ -287,6 +287,8 @@ pub enum Limit {
         /// Maximum accounted bytes.
         limit: usize,
     },
+    /// The listing cannot fit in local memory.
+    Collection,
     /// Ordinary request slots.
     Outstanding,
     /// Abandoned handle close reserve.
@@ -307,6 +309,7 @@ impl fmt::Display for Limit {
             Self::ListingBytes { limit } => {
                 write!(f, "directory listing exceeds {limit} bytes")
             }
+            Self::Collection => f.write_str("cannot allocate the directory listing"),
             Self::Outstanding => f.write_str("too many outstanding requests"),
             Self::Cleanup => f.write_str("too many handles to clean up"),
             Self::RequestTooLong => f.write_str("the request is too long"),

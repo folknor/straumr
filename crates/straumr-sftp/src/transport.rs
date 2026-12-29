@@ -120,6 +120,52 @@ pub(crate) trait Sink {
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
+/// The allocation limit is independent of the remote file offset limit.
+#[derive(Default)]
+pub(crate) struct Collection(pub(crate) Vec<u8>);
+
+impl Collection {
+    fn append(&mut self, data: &[u8], ceiling: usize) -> io::Result<usize> {
+        if data.len() > ceiling.saturating_sub(self.0.len()) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        reserve(&mut self.0, data.len())?;
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+}
+
+pub(crate) fn reserve<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
+    items
+        .try_reserve(additional)
+        .map_err(|_| io::ErrorKind::OutOfMemory.into())
+}
+
+impl Sink for Collection {
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.append(data, isize::MAX as usize))
+    }
+
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn collection_failures_preserve_the_existing_prefix() {
+    let mut sink = Collection::default();
+    sink.append(b"one", 3).unwrap();
+    assert_eq!(
+        sink.append(b"x", 3).unwrap_err().kind(),
+        io::ErrorKind::OutOfMemory
+    );
+    assert_eq!(
+        reserve(&mut sink.0, usize::MAX).unwrap_err().kind(),
+        io::ErrorKind::OutOfMemory
+    );
+    assert_eq!(sink.0, b"one");
+}
+
 /// A standard reader or writer, which blocks.
 pub(crate) struct Blocking<T>(pub(crate) T);
 

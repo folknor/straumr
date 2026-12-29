@@ -224,20 +224,19 @@ impl<T: Transport> Client<T> {
                 if name.filename == b"." || name.filename == b".." {
                     continue;
                 }
-                let mut cost = size_of::<DirEntry>() + name.filename.len();
-                for record in name.attrs.extended.iter() {
-                    cost += size_of_val(record) + record.name.len() + record.data.len();
-                }
+                let entry = DirEntry {
+                    name: RemoteName::from_server(name.filename)?,
+                    attrs: name.attrs,
+                };
                 remaining = remaining
-                    .checked_sub(cost)
+                    .checked_sub(entry.retained_bytes())
                     .ok_or(Error::LimitExceeded(Limit::ListingBytes { limit }))?;
                 if entries.len() >= self.options.max_entries {
                     return Err(self.too_many_entries());
                 }
-                entries.push(DirEntry {
-                    name: RemoteName::from_server(name.filename)?,
-                    attrs: name.attrs,
-                });
+                crate::transport::reserve(&mut entries, 1)
+                    .map_err(|_| Error::LimitExceeded(Limit::Collection))?;
+                entries.push(entry);
             }
         }
     }

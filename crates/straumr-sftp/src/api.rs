@@ -308,15 +308,14 @@ macro_rules! shared_methods {
 
         /// Read a whole remote file of at most `max_size` bytes.
         pub $($async)? fn read(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>, max_size: u64) -> Result<Vec<u8>> {
-            let mut data = Vec::new();
+            let mut sink = $crate::transport::Collection::default();
             let options = DownloadOptions {
                 max_size: Some(max_size),
                 ..DownloadOptions::default()
             };
             let mut checkpoint = DownloadCheckpoint::default();
-            let mut sink = $adapter(&mut data);
             $run!(self.client, download(path.borrow(), &mut sink, &options, &mut checkpoint))?;
-            Ok(data)
+            Ok(sink.0)
         }
 
         /// Copy `source` to a remote file, created or replaced, and return the

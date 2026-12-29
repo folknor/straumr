@@ -193,12 +193,6 @@ Where: `Client::guarded`, `Wait`, `Transport::poll_close`
 
 Representation and proposed invariant: Option<LocalOp> controls pumping, ReadSource controls whether a transport end interrupts local work, and a callback bool can stop the wait. Use explicit wait modes for pre-settlement open, source and sink. Return a named stop reason. Replace the close bool with Finished or Expired and the deadline pair with a deadline carrying its winning timeout. Keep the existing tie rule explicit.
 
-## SFT-027 - Reading into memory can fail to allocate
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**A byte count in the transfer API is not necessarily a possible allocation.** `api.rs::read` accepts a `u64` cap and grows a plain Vec through the sink. The offset checks protect the transfer arithmetic, but the in-memory helper has no fallible reservation or target-size check. A large allowed transfer can reach allocation failure or Vec capacity overflow, particularly on a 32-bit host. The same distinction applies to a listing with raised budgets. Use a fallible collecting sink and fallible listing growth, preserving streaming for large files. Test an injected small collection ceiling and reservation failures. Keep the documented exclusion of spare capacity and allocator overhead explicit.
-
 ## SFT-028 - Atomic publication and cancellation are kept in two states
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
@@ -246,12 +240,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
 **Correctness of the change ledger depends on a calling convention.** Both dispatch macros must pair `begin` with `deliver` exactly once, except cancellation. `begin_close` is special, and `Changes::delivered` infers ownership from an ID watermark plus a dropped-file exception. The sweep depends on no live caller using the entries. A write can reopen a final entry only if `write_on` also rewinds `settled`. Missing IDs are silently ignored by `conclude`, `write_on` and `send_one`, and `Entry::conclude` ignores a duplicate OnceLock set. These are internal assumptions, not demonstrated missing answers. Make a call own its entries via a guard whose completion and drop have distinct transitions. Put queued, waiting and final transitions behind one checked API and return an internal fault for impossible transitions. Model-test cancellation at each suspension, out-of-order replies, a reopened write and file drops during unrelated work. The tests in `tests/suite/changes/closes.rs` give concrete schedules to preserve.
-
-## SFT-035 - The size kept for a directory entry is computed away from the entry
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`read_dir_inner` computes the retained cost of an entry by walking the internals of extended attributes. Move that calculation to the retained representation so a future owned field must participate. Preserve separate accounting for seen names including dots, retained entries, and retained bytes. The present byte limit excludes spare capacity and the temporary decoded batch.
 
 # Local files
 
