@@ -18,7 +18,7 @@ fn foreign() -> io::Error {
 }
 
 #[test]
-fn registration_errors_quote_the_input_only_when_printed_directly() {
+fn registration_errors_redact_input_even_when_printed_directly() {
     use crate::{Method, router::Router};
 
     let mut router = Router::default();
@@ -31,7 +31,7 @@ fn registration_errors_quote_the_input_only_when_printed_directly() {
 
     for error in [&route as &dyn Error, &prefix, &mounted] {
         for text in [error.to_string(), format!("{error:?}")] {
-            assert!(text.contains("private"), "{text}");
+            assert!(!text.contains("private"), "{text}");
             assert!(!text.contains('\n'), "{text}");
         }
     }
