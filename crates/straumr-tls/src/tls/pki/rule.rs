@@ -57,7 +57,7 @@ fn of_fault(fault: Fault) -> C {
                 project!(rule, ExtensionsRule [Empty Duplicate Unexpected CriticalFalse] )),
             Fault::Constraint(field, rule) => C::Constraint(
                 project!(field, ConstraintList [Permitted Excluded]),
-                project!(rule, ConstraintRule [Empty Form AddressLength Mask MappedAddress Trailing] ConstraintRule::Text(form) => match form {TextName::Email => model::ConstraintRule::TextEmail, TextName::Uri => model::ConstraintRule::TextUri, TextName::Dns => model::ConstraintRule::TextDns},)),
+                project!(rule, ConstraintRule [Empty Form AddressLength Mask InvalidBase MappedAddress Trailing] ConstraintRule::Text(form) => match form {TextName::Email => model::ConstraintRule::TextEmail, TextName::Uri => model::ConstraintRule::TextUri, TextName::Dns => model::ConstraintRule::TextDns},)),
             Fault::PartyName(field, rule) => C::PartyName(
                 project!(field, PartyNameField [NameAssigner PartyName]),
                 project!(rule, PartyNameRule [Type Empty Encoding Control Supplementary] )),

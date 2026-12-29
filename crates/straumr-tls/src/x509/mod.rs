@@ -95,8 +95,8 @@ pub use csr::{
     AuthorizedRequest, CertificationRequest, PreparedRequest, RequestReview, VerifiedRequest,
 };
 pub use extension::{
-    DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit,
-    KeyUsageBits, PolicyOid,
+    ConstraintSet, DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage,
+    KeyUsageBit, KeyUsageBits, PolicyOid, Subtree,
 };
 pub use fault::Fault;
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};

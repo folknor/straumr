@@ -292,8 +292,11 @@ fn a_refused_staple_leaves_another_path() {
 
     // What an unusable response stops is reported before what stopped a path
     // that was worse off, in either order.
-    let elsewhere =
-        extension::name_constraints(&[GeneralName::Dns("elsewhere.test".into())], &[]).unwrap();
+    let elsewhere = extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns("elsewhere.test".into())]),
+        excluded: &[],
+    })
+    .unwrap();
     let barred = two.ca_with("staple cross", 5, &[elsewhere]);
     let a = (first.der(), one.says(&first.cert, Says::Stale));
     let b = (barred.der(), None);
@@ -816,7 +819,12 @@ fn compressed(issuer: &Ca, ca: &Ca) -> Certificate {
     let algorithm = outer.read_element().unwrap().encoded();
     let spki = ca.cert.spki_der().unwrap();
     let mut parts = Reader::new(spki);
-    let key_type = parts.read_sequence().unwrap().read_element().unwrap().encoded();
+    let key_type = parts
+        .read_sequence()
+        .unwrap()
+        .read_element()
+        .unwrap()
+        .encoded();
     let point = ca.key.public_key().to_sec1();
     let mut short = vec![2 | (point[64] & 1)];
     short.extend_from_slice(&point[1..33]);

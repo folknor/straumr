@@ -191,17 +191,17 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let limits = [
         basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
         key_usage(signs).unwrap(),
-        name_constraints(
-            &[
+        name_constraints(straumr_tls::x509::ConstraintSet {
+            permitted: &straumr_tls::x509::Subtree::from_names(&[
                 dns("fuzz.example"),
                 GeneralName::Email("fuzz.example".into()),
-            ],
-            &[
+            ]),
+            excluded: &straumr_tls::x509::Subtree::from_names(&[
                 dns("no.fuzz.example"),
                 GeneralName::Uri(".fuzz.example".into()),
                 GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
-            ],
-        )
+            ]),
+        })
         .unwrap(),
         certificate_policies(&[&own, &other]).unwrap(),
         policy_mappings(&[(&own, &other)]).unwrap(),

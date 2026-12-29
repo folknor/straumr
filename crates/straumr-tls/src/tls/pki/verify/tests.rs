@@ -47,7 +47,10 @@ fn a_serial_of_zero_is_for_anchors_only() {
     use straumr_crypto::hash::Sha256;
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("zero root");
-    let algorithm = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null);
+    let algorithm = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let leaf = Certificate::issue(
         &key,
         &name,
@@ -186,7 +189,13 @@ fn platform_and_builtin_leaf_profiles_agree() {
             false,
         ),
         (
-            name_constraints(&[GeneralName::Dns(".example".into())], &[]).unwrap(),
+            name_constraints(crate::x509::ConstraintSet {
+                permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
+                    ".example".into(),
+                )]),
+                excluded: &[],
+            })
+            .unwrap(),
             false,
         ),
         (

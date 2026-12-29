@@ -45,7 +45,11 @@ fn not_by_the_issuer() -> Reason {
 #[test]
 fn a_supplied_root_is_held_to_its_own_limits() {
     let any = IssuerPolicy::accept_p256();
-    let within = name_constraints(&[San::Dns("server.example".into())], &[]).unwrap();
+    let within = name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[San::Dns("server.example".into())]),
+        excluded: &[],
+    })
+    .unwrap();
     let mut limits = limits();
     limits.push((None, Some(within), None));
     limits.push((None, Some(inhibit_any_policy(0)), None));

@@ -329,7 +329,10 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
 
     // Inner algid = sha256WithRSAEncryption (what we actually sign with).
-    let inner_algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null);
+    let inner_algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let mut body = alloc::vec::Vec::new();
     body.extend_from_slice(&encode_integer(&1u64.to_be_bytes())); // serial
     body.extend_from_slice(&inner_algid);
@@ -342,7 +345,10 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
 
     // Outer algid = sha1WithRSAEncryption - a *different* OID. The
     // signature itself still validates over the TBS bytes.
-    let outer_algid = algorithm_identifier(algorithm_oid::SHA1_WITH_RSA, straumr_crypto::der::Parameters::Null);
+    let outer_algid = algorithm_identifier(
+        algorithm_oid::SHA1_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
     let cert = Certificate::from_der(der).unwrap();
 
@@ -431,7 +437,10 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     let rsa = AnyPublicKey::Rsa(rsa_test_key_a().public_key().clone()).to_spki_der();
     let mut rsa = Reader::new(&rsa).read_sequence().unwrap();
     let known = Fields {
-        algorithm: algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null),
+        algorithm: algorithm_identifier(
+            algorithm_oid::SHA256_WITH_RSA,
+            straumr_crypto::der::Parameters::Null,
+        ),
         spki: vec![
             rsa.read_element().unwrap().encoded().to_vec(),
             rsa.read_element().unwrap().encoded().to_vec(),
@@ -733,13 +742,13 @@ fn policy_and_name_builders_round_trip() {
         assert_eq!(parse_policy_constraints(&limits.value).unwrap(), fields);
     }
 
-    let names = name_constraints(
-        &[
+    let names = name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[
             GeneralName::Ip([1, 2, 3, 4].into()),
             GeneralName::Dns(String::new()),
-        ],
-        &[GeneralName::Ip([1; 16].into())],
-    )
+        ]),
+        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Ip([1; 16].into())]),
+    })
     .unwrap();
     let read = parse_name_constraints(&names.value).unwrap();
     assert_eq!(read.permitted.dns, [DnsSubtree::Any]);
@@ -1217,7 +1226,10 @@ fn forge_cert_with_splices(
 
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("spliced");
-    let algid = algorithm_identifier(algorithm_oid::SHA256_WITH_RSA, straumr_crypto::der::Parameters::Null);
+    let algid = algorithm_identifier(
+        algorithm_oid::SHA256_WITH_RSA,
+        straumr_crypto::der::Parameters::Null,
+    );
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
     let mut body = alloc::vec::Vec::new();
     if version != 0 {

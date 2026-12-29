@@ -502,18 +502,47 @@ pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
     }
 }
 
-/// `nameConstraints` (RFC 5280 §4.2.1.10). Critical when present in a CA.
-/// IP addresses constrain a single host (/32 or /128).
-///
-/// # Errors
-///
-/// At least one subtree is required. DNS, email and URI constraints must be
-/// printable ASCII. An empty DNS constraint matches all DNS names. An IPv4-mapped
-/// IPv6 address is refused, as in [`subject_alt_name`]: no certificate can have it, so
-/// it would constrain nobody. Give the IPv4 address.
+/// Subtrees to issue. A URI constraint is a host or a suffix, never a URL.
+pub enum Subtree {
+    Dns(String),
+    Email(String),
+    UriHost(String),
+    Ip(super::IpSubtree),
+    Directory(Name),
+}
+
+impl Subtree {
+    /// Interpret text as constraint bases and single addresses as host prefixes.
+    pub fn from_names(names: &[GeneralName]) -> Vec<Self> {
+        names
+            .iter()
+            .map(|name| match name {
+                GeneralName::Dns(text) => Self::Dns(text.clone()),
+                GeneralName::Email(text) => Self::Email(text.clone()),
+                GeneralName::Uri(text) => Self::UriHost(text.clone()),
+                GeneralName::DirectoryName(name) => Self::Directory(name.clone()),
+                GeneralName::Ip(ip) => Self::Ip(
+                    super::IpSubtree::new(*ip, if ip.is_ipv4() { 32 } else { 128 })
+                        .expect("address width"),
+                ),
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+pub struct ConstraintSet<'a> {
+    pub permitted: &'a [Subtree],
+    pub excluded: &'a [Subtree],
+}
+
+/// Critical nameConstraints. Empty DNS covers every DNS name. Refuse
+/// unmappable bases and IPv4-mapped IPv6 addresses before signing.
 pub fn name_constraints(
-    permitted: &[GeneralName],
-    excluded: &[GeneralName],
+    ConstraintSet {
+        permitted,
+        excluded,
+    }: ConstraintSet<'_>,
 ) -> Result<Extension, Error> {
     if permitted.is_empty() && excluded.is_empty() {
         return Err(Error::Malformed(Fault::EmptyNameConstraints));
@@ -536,45 +565,61 @@ pub fn name_constraints(
     })
 }
 
-fn encode_subtrees(list: ConstraintList, names: &[GeneralName]) -> Result<Vec<u8>, Error> {
-    // GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
-    // GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] DEFAULT 0, maximum [1] OPTIONAL }
-    // We only emit `base`; minimum defaults to 0 (and per RFC 5280 §4.2.1.10
-    // MUST NOT be set to anything else).
+fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, Error> {
+    use super::{DnsSubtree, EmailSubtree, HostSubtree};
     let mut out = Vec::new();
-    for n in names {
-        let text = match n {
-            GeneralName::Dns(s) => Some((TextName::Dns, s)),
-            GeneralName::Email(s) => Some((TextName::Email, s)),
-            GeneralName::Uri(s) => Some((TextName::Uri, s)),
-            GeneralName::Ip(_) | GeneralName::DirectoryName(_) => None,
-        };
-        if let Some((form, s)) = text
-            && ia5_name(s.as_bytes()).is_none()
-        {
+    let text = |value: &str, form, tag: GeneralNameForm, valid: bool| {
+        if ia5_name(value.as_bytes()).is_none() {
             return Err(list.breaks(ConstraintRule::Text(form)));
         }
-        // A constraint carries address || mask, whereas a SAN carries just the address.
+        if !valid {
+            return Err(list.breaks(ConstraintRule::InvalidBase));
+        }
+        Ok(encode_tlv(tag as u8, value.as_bytes()))
+    };
+    for n in names {
         let base = match n {
-            GeneralName::Ip(IpAddr::V4(ip)) => host_subtree(&ip.octets()),
-            GeneralName::Ip(IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_some() => {
-                return Err(list.breaks(ConstraintRule::MappedAddress));
+            Subtree::Dns(s) => text(
+                s,
+                TextName::Dns,
+                GeneralNameForm::Dns,
+                !matches!(DnsSubtree::from(s.as_str()), DnsSubtree::Invalid),
+            )?,
+            Subtree::Email(s) => text(
+                s,
+                TextName::Email,
+                GeneralNameForm::Email,
+                !matches!(
+                    EmailSubtree::from(s.as_str()),
+                    EmailSubtree::Host(HostSubtree::Invalid)
+                ),
+            )?,
+            Subtree::UriHost(s) => text(
+                s,
+                TextName::Uri,
+                GeneralNameForm::Uri,
+                !matches!(HostSubtree::from(s.as_str()), HostSubtree::Invalid),
+            )?,
+            Subtree::Directory(name) => encode_tlv(GeneralNameForm::Directory as u8, name.to_der()),
+            Subtree::Ip(network) => {
+                let mut bytes = match network.address() {
+                    IpAddr::V4(ip) => ip.octets().to_vec(),
+                    IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => {
+                        return Err(list.breaks(ConstraintRule::MappedAddress));
+                    }
+                    IpAddr::V6(ip) => ip.octets().to_vec(),
+                };
+                let prefix = usize::from(network.prefix_len());
+                for i in 0..bytes.len() {
+                    let ones = prefix.saturating_sub(i * 8).min(8);
+                    bytes.push((0xff00_u16 >> ones) as u8);
+                }
+                encode_tlv(GeneralNameForm::Ip as u8, &bytes)
             }
-            GeneralName::Ip(IpAddr::V6(ip)) => host_subtree(&ip.octets()),
-            GeneralName::Dns(_)
-            | GeneralName::Email(_)
-            | GeneralName::Uri(_)
-            | GeneralName::DirectoryName(_) => n.to_der(),
         };
         out.extend_from_slice(&encode_sequence(&base));
     }
     Ok(out)
-}
-
-fn host_subtree(ip: &[u8]) -> Vec<u8> {
-    let mut bytes = ip.to_vec();
-    bytes.resize(2 * ip.len(), 0xff);
-    encode_tlv(GeneralNameForm::Ip as u8, &bytes)
 }
 
 /// `certificatePolicies` (RFC 5280 §4.2.1.4). Non-critical.

@@ -137,7 +137,11 @@ fn nc_ext(
     excluded: &[crate::x509::GeneralName],
     critical: bool,
 ) -> crate::x509::Extension {
-    let mut ext = crate::x509::extension::name_constraints(permitted, excluded).unwrap();
+    let mut ext = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(permitted),
+        excluded: &crate::x509::Subtree::from_names(excluded),
+    })
+    .unwrap();
     ext.critical = critical;
     ext
 }

@@ -526,9 +526,13 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
     let (root_b, root_b_cert) = root("bench alternate root B", keys.draw()?, &pki_validity(), 2)?;
     let shared = keys.draw()?;
     let shared_name = "bench alternate intermediate";
-    let constrained =
-        extension::name_constraints(&[GeneralName::Dns("example.com".to_owned())], &[])
-            .map_err(failed("name constraints"))?;
+    let constrained = extension::name_constraints(straumr_tls::x509::ConstraintSet {
+        permitted: &straumr_tls::x509::Subtree::from_names(&[GeneralName::Dns(
+            "example.com".to_owned(),
+        )]),
+        excluded: &[],
+    })
+    .map_err(failed("name constraints"))?;
     let shared_public = shared.public();
     let (int_ca, int_a_cert) = intermediate(&root_a, shared_name, shared, 3, &[constrained])?;
     let int_b_cert = root_b.key.issue(

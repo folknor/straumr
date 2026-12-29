@@ -232,6 +232,7 @@ described! {
         Form = "have a base with a tag that no form of name has",
         AddressLength = "have an iPAddress that is no address with a mask of the same length",
         Mask = "have an iPAddress with a mask that is not contiguous",
+        InvalidBase = "have an invalid subtree base",
         MappedAddress = "have an IPv4-mapped IPv6 address",
         Trailing = "have a subtree with something after its base",
         ;

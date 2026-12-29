@@ -807,17 +807,35 @@ fn limits() -> Vec<Limit> {
         (None, purpose(oid::ID_KP_CLIENT_AUTH), Some(Reason::Purpose)),
         (
             None,
-            Some(name_constraints(&[], &dns("other.example")).unwrap()),
+            Some(
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &[],
+                    excluded: &crate::x509::Subtree::from_names(&dns("other.example")),
+                })
+                .unwrap(),
+            ),
             None,
         ),
         (
             None,
-            Some(name_constraints(&[], &dns("server.example")).unwrap()),
+            Some(
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &[],
+                    excluded: &crate::x509::Subtree::from_names(&dns("server.example")),
+                })
+                .unwrap(),
+            ),
             name(),
         ),
         (
             None,
-            Some(name_constraints(&dns("other.example"), &[]).unwrap()),
+            Some(
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &crate::x509::Subtree::from_names(&dns("other.example")),
+                    excluded: &[],
+                })
+                .unwrap(),
+            ),
             name(),
         ),
         (

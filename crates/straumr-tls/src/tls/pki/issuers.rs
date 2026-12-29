@@ -441,7 +441,13 @@ mod tests {
         let (narrow, wide) = (party("narrow", P384), party("wide", P384));
         let elsewhere = [
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
+            name_constraints(crate::x509::ConstraintSet {
+                permitted: &crate::x509::Subtree::from_names(&[San::Dns(
+                    "elsewhere.example".into(),
+                )]),
+                excluded: &[],
+            })
+            .unwrap(),
         ];
         let roots = [narrow.issue(&narrow, 1, &elsewhere), wide.root()];
         let reissue = |serial| {
@@ -517,7 +523,13 @@ mod tests {
         let (narrow, wide) = (party("narrow", P384), party("wide", P384));
         let elsewhere = [
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
+            name_constraints(crate::x509::ConstraintSet {
+                permitted: &crate::x509::Subtree::from_names(&[San::Dns(
+                    "elsewhere.example".into(),
+                )]),
+                excluded: &[],
+            })
+            .unwrap(),
         ];
         let roots = [narrow.issue(&narrow, 1, &elsewhere), wide.root()];
         let mut sent = vec![ca.leaf(&leaf), wide.ca(&ca)];
@@ -623,7 +635,13 @@ mod tests {
         // is work left to look for it, and otherwise what was found stays.
         let elsewhere = [
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
+            name_constraints(crate::x509::ConstraintSet {
+                permitted: &crate::x509::Subtree::from_names(&[San::Dns(
+                    "elsewhere.example".into(),
+                )]),
+                excluded: &[],
+            })
+            .unwrap(),
         ];
         let roots = [strong.issue(&strong, 1, &elsewhere), weak.root()];
         for (tried, expected) in [

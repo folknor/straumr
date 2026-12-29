@@ -43,7 +43,13 @@ fn builders_refuse_missing_or_conflicting_fields() {
         (key_usage(KeyUsageBits::empty()), Fault::KeyUsageEmpty),
         (extended_key_usage(&[]), Fault::EmptyExtendedKeyUsage),
         (subject_alt_name(&[]), Fault::EmptyAltNames),
-        (name_constraints(&[], &[]), Fault::EmptyNameConstraints),
+        (
+            name_constraints(crate::x509::ConstraintSet {
+                permitted: &[],
+                excluded: &[],
+            }),
+            Fault::EmptyNameConstraints,
+        ),
         (certificate_policies(&[]), Fault::EmptyPolicies),
         (
             certificate_policies(&[&policy, &policy]),
@@ -81,14 +87,20 @@ fn a_mapped_address_is_no_constraint() {
     let v4 = core::net::Ipv4Addr::new(192, 0, 2, 1);
     let mapped = [GeneralName::Ip(v4.to_ipv6_mapped().into())];
     assert_eq!(
-        name_constraints(&mapped, &[]),
+        name_constraints(crate::x509::ConstraintSet {
+            permitted: &crate::x509::Subtree::from_names(&mapped),
+            excluded: &[]
+        }),
         Err(Error::Malformed(Fault::Constraint(
             ConstraintList::Permitted,
             ConstraintRule::MappedAddress
         )))
     );
     assert_eq!(
-        name_constraints(&[], &mapped),
+        name_constraints(crate::x509::ConstraintSet {
+            permitted: &[],
+            excluded: &crate::x509::Subtree::from_names(&mapped)
+        }),
         Err(Error::Malformed(Fault::Constraint(
             ConstraintList::Excluded,
             ConstraintRule::MappedAddress
@@ -98,7 +110,13 @@ fn a_mapped_address_is_no_constraint() {
         GeneralName::Ip(v4.into()),
         GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
     ];
-    assert!(name_constraints(&plain, &plain).is_ok());
+    assert!(
+        name_constraints(crate::x509::ConstraintSet {
+            permitted: &crate::x509::Subtree::from_names(&plain),
+            excluded: &crate::x509::Subtree::from_names(&plain)
+        })
+        .is_ok()
+    );
 }
 
 #[test]
@@ -110,14 +128,20 @@ fn ia5_fields_require_printable_ascii() {
             (GeneralName::Uri, TextName::Uri),
         ] {
             assert_eq!(
-                name_constraints(&[name(bad.into())], &[]),
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &crate::x509::Subtree::from_names(&[name(bad.into())]),
+                    excluded: &[]
+                }),
                 Err(Error::Malformed(Fault::Constraint(
                     ConstraintList::Permitted,
                     ConstraintRule::Text(form)
                 )))
             );
             assert_eq!(
-                name_constraints(&[], &[name(bad.into())]),
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &[],
+                    excluded: &crate::x509::Subtree::from_names(&[name(bad.into())])
+                }),
                 Err(Error::Malformed(Fault::Constraint(
                     ConstraintList::Excluded,
                     ConstraintRule::Text(form)
@@ -316,7 +340,11 @@ fn general_name_directory_name_is_explicit_context_4() {
 #[test]
 fn name_constraints_permitted_only() {
     let permitted = [GeneralName::Dns(".internal".into())];
-    let ext = name_constraints(&permitted, &[]).unwrap();
+    let ext = name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&permitted),
+        excluded: &[],
+    })
+    .unwrap();
     assert!(ext.critical);
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
@@ -327,7 +355,11 @@ fn name_constraints_permitted_only() {
 #[test]
 fn name_constraints_excluded_only() {
     let excluded = [GeneralName::Dns(".bad".into())];
-    let ext = name_constraints(&[], &excluded).unwrap();
+    let ext = name_constraints(crate::x509::ConstraintSet {
+        permitted: &[],
+        excluded: &crate::x509::Subtree::from_names(&excluded),
+    })
+    .unwrap();
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
     let (t, _) = seq.read_element().unwrap().parts();
@@ -398,4 +430,29 @@ fn key_usage_named_positions() {
         };
         assert_eq!(parse_key_usage(&bits.to_der()), expected);
     }
+}
+
+#[test]
+fn subtrees_issue_network_prefixes_and_only_uri_hosts() {
+    use crate::x509::{IpSubtree, name_constraints::parse_name_constraints};
+    for ip in [IpAddr::from([192, 0, 2, 9]), IpAddr::from([1; 16])] {
+        for prefix in 0..=if ip.is_ipv4() { 32 } else { 128 } {
+            let network = IpSubtree::new(ip, prefix).unwrap();
+            let ext = name_constraints(ConstraintSet {
+                permitted: &[Subtree::Ip(network)],
+                excluded: &[Subtree::Dns(String::new())],
+            })
+            .unwrap();
+            let read = parse_name_constraints(&ext.value).unwrap();
+            assert_eq!(read.permitted.ip, [network]);
+            assert_eq!(read.excluded.dns, [crate::x509::DnsSubtree::Any]);
+        }
+    }
+    assert!(
+        name_constraints(ConstraintSet {
+            permitted: &[Subtree::UriHost("https://example.org".into())],
+            excluded: &[]
+        })
+        .is_err()
+    );
 }

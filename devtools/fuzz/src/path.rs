@@ -300,7 +300,10 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
                 let count = rng.below(3);
                 (0..count).map(|_| some_name(rng, true)).collect()
             };
-            name_constraints(&some(rng), &some(rng))
+            name_constraints(straumr_tls::x509::ConstraintSet {
+                permitted: &straumr_tls::x509::Subtree::from_names(&some(rng)),
+                excluded: &straumr_tls::x509::Subtree::from_names(&some(rng)),
+            })
         }
         10 => {
             let names: Vec<_> = (0..1 + rng.below(3))
@@ -439,22 +442,22 @@ fn seeds() -> Vec<Seed> {
     let asserts = |policies: &[&PolicyOid]| certificate_policies(policies).unwrap();
     let maps = |pairs: &[(&PolicyOid, &PolicyOid)]| policy_mappings(pairs).unwrap();
     let demand = || policy_constraints(Some(0), None).unwrap();
-    let limits = name_constraints(
-        &[
+    let limits = name_constraints(straumr_tls::x509::ConstraintSet {
+        permitted: &straumr_tls::x509::Subtree::from_names(&[
             GeneralName::Dns("fuzz.example".into()),
             GeneralName::Email("fuzz.example".into()),
             GeneralName::Uri(".fuzz.example".into()),
             GeneralName::Ip([192, 0, 2, 1].into()),
             directory("fuzz"),
-        ],
-        &[
+        ]),
+        excluded: &straumr_tls::x509::Subtree::from_names(&[
             GeneralName::Dns("no.fuzz.example".into()),
             GeneralName::Email("b@fuzz.example".into()),
             GeneralName::Uri("no.fuzz.example".into()),
             GeneralName::Ip([192, 0, 2, 2].into()),
             directory("Other"),
-        ],
-    )
+        ]),
+    })
     .unwrap();
     let names = |host: &str| {
         subject_alt_name(&[

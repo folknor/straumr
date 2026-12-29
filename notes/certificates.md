@@ -77,14 +77,6 @@ Certificate clones share one immutable owner including both caches. The offset p
 
 # Issuing
 
-## CERT-029 - Name constraints to issue are two lists that can be swapped
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `extension::name_constraints` takes two interchangeable SAN slices. The reader already knows `DnsSubtree`, `EmailSubtree`, `HostSubtree` and `IpSubtree`. The writer emits only full-width host masks.
-
-Proposed contract: An issuance constraint set with named permitted and excluded lists and encodable subtree values. Support prefixes using `IpSubtree`. A URI constraint names a host. Empty DNS has meaning here. Keep invalid and unsupported observations in the read model. The mapped-address asymmetry is exercised in `extension/tests.rs` and `cert/parse/tests/constraints.rs`.
-
 # Signatures, OCSP and SCTs
 
 # Path validation

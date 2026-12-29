@@ -93,6 +93,7 @@ vocabulary! { ConstraintRule {
     Form => "Constraint.Form",
     AddressLength => "Constraint.AddressLength",
     Mask => "Constraint.Mask",
+    InvalidBase => "Constraint.InvalidBase",
     MappedAddress => "Constraint.MappedAddress",
     Trailing => "Constraint.Trailing",
     TextDns => "Constraint.Text.Dns",

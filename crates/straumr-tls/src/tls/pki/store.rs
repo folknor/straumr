@@ -514,7 +514,13 @@ mod tests {
         for own in [None, Some("example.tr")] {
             let mut extensions = issuing();
             let own_names = own.map(|name| GeneralName::Dns(name.into()));
-            extensions.extend(own_names.map(|name| name_constraints(&[name], &[]).unwrap()));
+            extensions.extend(own_names.map(|name| {
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &crate::x509::Subtree::from_names(&[name]),
+                    excluded: &[],
+                })
+                .unwrap()
+            }));
             let root = Certificate::self_signed_with_extensions(
                 &ca,
                 &named("root"),

@@ -363,7 +363,13 @@ fn differential_rows(g: &Graph) -> Vec<Row> {
         },
         Row {
             intermediate: issuing(vec![
-                name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
+                name_constraints(straumr_tls::x509::ConstraintSet {
+                    permitted: &straumr_tls::x509::Subtree::from_names(&[San::Dns(
+                        "elsewhere.example".into(),
+                    )]),
+                    excluded: &[],
+                })
+                .unwrap(),
             ]),
             ..refused(
                 "a CA for other names",

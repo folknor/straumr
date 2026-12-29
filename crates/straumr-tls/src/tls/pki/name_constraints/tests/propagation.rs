@@ -67,7 +67,13 @@ fn build_propagation_chain(
         &[
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
-            name_constraints(&[GeneralName::Dns(".example.com".into())], &[]).unwrap(),
+            name_constraints(crate::x509::ConstraintSet {
+                permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
+                    ".example.com".into(),
+                )]),
+                excluded: &[],
+            })
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -281,9 +287,11 @@ fn build_anchor_nc_chain(
 #[test]
 fn anchor_name_constraints_permitted_accepts_in_subtree_leaf() {
     use crate::x509::GeneralName;
-    let nc =
-        crate::x509::extension::name_constraints(&[GeneralName::Dns(".good.example".into())], &[])
-            .unwrap();
+    let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        excluded: &[],
+    })
+    .unwrap();
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
     let mut store = RootCertStore::new();
@@ -306,9 +314,11 @@ fn anchor_name_constraints_permitted_accepts_in_subtree_leaf() {
 #[test]
 fn anchor_name_constraints_permitted_rejects_outside_leaf() {
     use crate::x509::GeneralName;
-    let nc =
-        crate::x509::extension::name_constraints(&[GeneralName::Dns(".good.example".into())], &[])
-            .unwrap();
+    let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        excluded: &[],
+    })
+    .unwrap();
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.evil.example");
     let mut store = RootCertStore::new();
@@ -333,9 +343,11 @@ fn anchor_name_constraints_permitted_rejects_outside_leaf() {
 #[test]
 fn anchor_name_constraints_permitted_rejects_outside_intermediate() {
     use crate::x509::GeneralName;
-    let nc =
-        crate::x509::extension::name_constraints(&[GeneralName::Dns(".good.example".into())], &[])
-            .unwrap();
+    let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        excluded: &[],
+    })
+    .unwrap();
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.evil.example", "host.good.example");
     let mut store = RootCertStore::new();
@@ -358,9 +370,11 @@ fn anchor_name_constraints_permitted_rejects_outside_intermediate() {
 #[test]
 fn anchor_name_constraints_excluded_rejects_matching_leaf() {
     use crate::x509::GeneralName;
-    let nc =
-        crate::x509::extension::name_constraints(&[], &[GeneralName::Dns(".bad.example".into())])
-            .unwrap();
+    let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &[],
+        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+    })
+    .unwrap();
     let (root, int, leaf) = build_anchor_nc_chain(Some(nc), "int.good.example", "host.bad.example");
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();
@@ -405,10 +419,12 @@ fn anchor_without_name_constraints_unaffected() {
 #[test]
 fn add_der_accepts_anchor_with_rfc822_constraints() {
     use crate::x509::GeneralName;
-    let nc = crate::x509::extension::name_constraints(
-        &[GeneralName::Email("admin@example.com".into())],
-        &[],
-    )
+    let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Email(
+            "admin@example.com".into(),
+        )]),
+        excluded: &[],
+    })
     .unwrap();
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
@@ -535,7 +551,11 @@ fn nc_self_issued_intermediate_is_skipped() {
         &root_name,
         &validity(),
         1,
-        &ca_exts(&[name_constraints(&[Dns(".corp.example".into())], &[]).unwrap()]),
+        &ca_exts(&[name_constraints(crate::x509::ConstraintSet {
+            permitted: &crate::x509::Subtree::from_names(&[Dns(".corp.example".into())]),
+            excluded: &[],
+        })
+        .unwrap()]),
     )
     .unwrap();
     let int = Certificate::issue_with_extensions(
