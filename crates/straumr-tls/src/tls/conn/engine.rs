@@ -144,17 +144,85 @@ impl<'a> Received<'a> {
         HandshakeMessage::of(self.kind())
     }
 
-    /// Refuses any other message than one of `kind`, which is what was `due`.
-    pub(super) fn require(&self, kind: u8, due: Due) -> Result<(), Error> {
-        if self.kind() == kind {
-            Ok(())
-        } else {
-            Err(self.out_of_turn(due))
-        }
-    }
-
     pub(super) fn out_of_turn(&self, due: Due) -> Error {
         ProtocolFault::OutOfTurn(self.name(), due).into()
+    }
+}
+
+/// Each turn determines both reassembly and the diagnostic on an unexpected message.
+/// A signing client can hear post-handshake messages. A signing server cannot.
+pub(crate) enum Input<'a> {
+    Certificate(CertificateMessageLimit),
+    CertificateAfterRequest(CertificateMessageLimit),
+    CertificateOrRequest(CertificateMessageLimit),
+    StatusOrKeyExchange,
+    HelloDoneOrRequest,
+    ClientSignature(&'a Unsigned),
+    ServerSignature(&'a Unsigned),
+    ClientHello,
+    ServerHello,
+    EncryptedExtensions,
+    CertificateVerify,
+    ServerKeyExchange,
+    ServerHelloDone,
+    ClientKeyExchange,
+    Finished,
+}
+impl<'a> Input<'a> {
+    fn limit(&self) -> Option<CertificateMessageLimit> {
+        match self {
+            Self::Certificate(n)
+            | Self::CertificateAfterRequest(n)
+            | Self::CertificateOrRequest(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn unsigned(self) -> Option<&'a Unsigned> {
+        match self {
+            Self::ClientSignature(u) | Self::ServerSignature(u) => Some(u),
+            _ => None,
+        }
+    }
+    pub(super) fn accept(self, message: Received<'_>) -> Result<(), Error> {
+        use HandshakeMessage as M;
+        let m = message.name();
+        let (due, accepted) = match self {
+            Self::ClientSignature(_) => return Err(Error::InappropriateState),
+            Self::ServerSignature(_) => return Err(ProtocolFault::BeforeServerFinished(m).into()),
+            Self::CertificateOrRequest(_) => (
+                Due::CertificateOrRequest,
+                matches!(m, M::Certificate | M::CertificateRequest),
+            ),
+            Self::CertificateAfterRequest(_) | Self::ServerHelloDone
+                if m == M::CertificateRequest =>
+            {
+                return Err(ProtocolFault::Repeated(m).into());
+            }
+            Self::Certificate(_) | Self::CertificateAfterRequest(_) => {
+                (Due::Certificate, m == M::Certificate)
+            }
+            Self::StatusOrKeyExchange => (
+                Due::StatusOrKeyExchange,
+                matches!(m, M::CertificateStatus | M::ServerKeyExchange),
+            ),
+            Self::HelloDoneOrRequest => (
+                Due::HelloDoneOrRequest,
+                matches!(m, M::ServerHelloDone | M::CertificateRequest),
+            ),
+            Self::ClientHello => (Due::ClientHello, m == M::ClientHello),
+            Self::ServerHello => (Due::ServerHello, m == M::ServerHello),
+            Self::EncryptedExtensions => (Due::EncryptedExtensions, m == M::EncryptedExtensions),
+            Self::CertificateVerify => (Due::CertificateVerify, m == M::CertificateVerify),
+            Self::ServerKeyExchange => (Due::ServerKeyExchange, m == M::ServerKeyExchange),
+            Self::ServerHelloDone => (Due::ServerHelloDone, m == M::ServerHelloDone),
+            Self::ClientKeyExchange => (Due::ClientKeyExchange, m == M::ClientKeyExchange),
+            Self::Finished => (Due::Finished, m == M::Finished),
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(message.out_of_turn(due))
+        }
     }
 }
 
@@ -224,12 +292,7 @@ pub(crate) trait Side: Sized {
     #[cfg(feature = "ureq")]
     const IS_CLIENT: bool;
 
-    /// How long the peer's Certificate message may be, if `state` waits for one.
-    fn certificate_due(&self, state: &Self::State) -> Option<CertificateMessageLimit>;
-    /// Whether the peer can send a handshake message in `state` at all.
-    fn hears(_state: &Self::State) -> bool {
-        true
-    }
+    fn input<'a>(&self, state: &'a Self::State) -> Input<'a>;
     fn on_message(cx: &mut Cx<'_, Self>, state: Self::State, message: Received<'_>) -> Step<Self>;
     /// A message behind the peer's Finished, wherever our own flight is.
     fn on_post_handshake(records: &mut Self::Records, message: Received<'_>) -> Result<(), Error>;
@@ -237,10 +300,6 @@ pub(crate) trait Side: Sized {
     #[cfg(test)]
     fn holds_key_schedule(_state: &Self::State) -> bool {
         false
-    }
-    /// What `state` waits to have signed.
-    fn unsigned(_state: &Self::State) -> Option<&Unsigned> {
-        None
     }
     fn on_signature(_cx: &mut Cx<'_, Self>, _state: Self::State, _signature: &[u8]) -> Step<Self> {
         Err(Error::InappropriateState)
@@ -393,7 +452,7 @@ impl<S: Side> Engine<S> {
             .inspect_err(|_| self.end())?;
         // The rest of a flight could not follow it.
         if let Phase::Handshaking(state) = &self.phase {
-            self.phase = Phase::Cancelled(self.side.certificate_due(state));
+            self.phase = Phase::Cancelled(self.side.input(state).limit());
         }
         Ok(())
     }
@@ -472,9 +531,10 @@ impl<S: Side> Engine<S> {
         Inbound {
             certificate: match &self.phase {
                 Phase::Cancelled(due) => *due,
-                _ => state.and_then(|state| self.side.certificate_due(state)),
+                _ => state.and_then(|state| self.side.input(state).limit()),
             },
-            handshake: state.is_none_or(S::hears),
+            handshake: state
+                .is_none_or(|s| !matches!(self.side.input(s), Input::ServerSignature(_))),
             complete: self.is_handshake_complete(),
         }
     }
@@ -537,7 +597,7 @@ impl<S: Side> Engine<S> {
 
     /// If a flight waits for an external signature, the scheme and the bytes to sign.
     pub(crate) fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {
-        let unsigned = S::unsigned(self.state()?)?;
+        let unsigned = self.side.input(self.state()?).unsigned()?;
         Some((unsigned.scheme, &unsigned.content))
     }
 
@@ -545,7 +605,11 @@ impl<S: Side> Engine<S> {
     /// error, an alert or a goodbye - it is [`Error::InappropriateState`] and changes nothing.
     /// Any other error has consumed the flight, and the caller sends the alert.
     pub(crate) fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
-        if self.state().and_then(S::unsigned).is_none() {
+        if self
+            .state()
+            .and_then(|s| self.side.input(s).unsigned())
+            .is_none()
+        {
             return Err(Error::InappropriateState);
         }
         self.step(|cx, state| S::on_signature(cx, state, signature))

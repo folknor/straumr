@@ -14,7 +14,7 @@ use super::keys12::Hello12;
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::codec::handshake12::{ServerKeyExchange, signed_message};
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, NamedGroup, SignatureScheme, hs_type,
+    CertificateFormat, CertificateList, CertificateVerify, NamedGroup, SignatureScheme,
 };
 use crate::tls::config::PeerRole;
 use crate::tls::crypto::Sender;
@@ -23,7 +23,7 @@ use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
 use crate::tls::pki::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
 use crate::tls::{
-    CertChain, CertificateMessageLimit, ClientAuth, Due, Error, HandshakeMessage, ProtocolFault,
+    CertChain, CertificateMessageLimit, ClientAuth, Error, HandshakeMessage, ProtocolFault,
     ProtocolVersion, VerifierError,
 };
 use alloc::boxed::Box;
@@ -115,7 +115,6 @@ impl ServerCertificates {
         message: Received<'_>,
     ) -> Result<(VerifiedServer, ServerKeyExchange), Error> {
         const THIS: HandshakeMessage = HandshakeMessage::ServerKeyExchange;
-        message.require(hs_type::SERVER_KEY_EXCHANGE, Due::ServerKeyExchange)?;
         let exchange = ServerKeyExchange::decode(message.body())?;
         if !groups.contains(&exchange.group) {
             return Err(ProtocolFault::UnofferedGroup12.into());
@@ -172,7 +171,6 @@ fn verify_message13<'a>(
     message: Received<'a>,
     offered: &[SignatureScheme],
 ) -> Result<CertificateVerify<'a>, Error> {
-    message.require(hs_type::CERTIFICATE_VERIFY, Due::CertificateVerify)?;
     let verify = CertificateVerify::decode(message.body())?;
     if verify.scheme.is_rsa_pkcs1() {
         return Err(ProtocolFault::Pkcs1Signature.into());
@@ -269,7 +267,6 @@ impl CertificateRequested {
         message: Received<'_>,
     ) -> Result<ClientAnswer, Error> {
         // Nor a `CompressedCertificate` (RFC 8879): we never ask for one.
-        message.require(hs_type::CERTIFICATE, Due::Certificate)?;
         let list = certificate_list(message.body(), format, TlsRole::Server)?;
         let answer = match CertChain::new(list.into_chain()) {
             None if self.auth.required => return Err(Error::CertificateRequired),
@@ -327,7 +324,6 @@ impl JudgedClient {
         message: Received<'_>,
     ) -> Result<ClientIdentity, Error> {
         const THIS: HandshakeMessage = HandshakeMessage::CertificateVerify;
-        message.require(hs_type::CERTIFICATE_VERIFY, Due::CertificateVerify)?;
         let CertificateVerify { scheme, signature } = CertificateVerify::decode(message.body())?;
         if !offered.contains(&scheme) {
             return Err(ProtocolFault::UnofferedScheme(THIS).into());

@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_dates::validity;
+use crate::tls::Due;
 use crate::tls::codec::{with_len_u16, with_len_u24};
 
 use crate::tls::AlertDescription;

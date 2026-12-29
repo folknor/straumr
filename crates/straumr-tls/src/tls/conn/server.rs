@@ -7,6 +7,7 @@
 //! application traffic keys.
 
 use super::completion::{Established, PeerFinished};
+use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, Retry, Side, Step, Unsigned, send};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record13::ConnectionCore;
@@ -17,7 +18,7 @@ use crate::tls::codec::extension as ext;
 use crate::tls::codec::offer::{DecodedHello, OfferedHello};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
-    ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ServerHello, SignatureScheme, hs_type,
+    ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ServerHello, SignatureScheme,
 };
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::{
@@ -26,9 +27,8 @@ use crate::tls::crypto::{
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 use crate::tls::plan::{Request13, ServerPlan};
 use crate::tls::{
-    CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeField as Field,
-    HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, ProtocolVersion, SigningKey,
-    VersionFault,
+    Error, ExtensionRule, HandshakeField as Field, HandshakeMessage as Message, Negotiated,
+    ProtocolFault as Fault, ProtocolVersion, SigningKey, VersionFault,
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -374,19 +374,18 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
     #[cfg(feature = "ureq")]
     const IS_CLIENT: bool = false;
 
-    fn certificate_due(&self, state: &ServerState) -> Option<CertificateMessageLimit> {
+    fn input<'a>(&self, state: &'a ServerState) -> Input<'a> {
+        use ServerState::*;
         match state {
-            ServerState::ClientCertificate(_, requested) => Some(requested.limit()),
-            _ => None,
+            ClientHello(..) | SecondHello(..) => Input::ClientHello,
+            Signature(f) => Input::ServerSignature(&f.unsigned),
+            ClientCertificate(_, r) => Input::Certificate(r.limit()),
+            ClientCertificateVerify(..) => Input::CertificateVerify,
+            ClientFinished(..) => Input::Finished,
         }
     }
-
-    /// The client has said all that it can before our Finished.
-    fn hears(state: &ServerState) -> bool {
-        !matches!(state, ServerState::Signature(_))
-    }
-
     fn on_message(cx: &mut Cx<'_, Self>, state: ServerState, message: Received<'_>) -> Step<Self> {
+        cx.side.input(&state).accept(message)?;
         match state {
             ServerState::ClientHello(alpn, read) => on_client_hello(cx, alpn, read, None, message),
             ServerState::SecondHello(asked) => {
@@ -435,13 +434,6 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
         Err(Fault::AfterFinished(message.name()).into())
     }
 
-    fn unsigned(state: &ServerState) -> Option<&Unsigned> {
-        match state {
-            ServerState::Signature(flight) => Some(&flight.unsigned),
-            _ => None,
-        }
-    }
-
     fn on_signature(cx: &mut Cx<'_, Self>, state: ServerState, signature: &[u8]) -> Step<Self> {
         let ServerState::Signature(flight) = state else {
             return Err(Error::InappropriateState);
@@ -464,7 +456,6 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     asked: Option<Box<Asked>>,
     message: Received<'_>,
 ) -> Step<Server13<R>> {
-    message.require(hs_type::CLIENT_HELLO, Due::ClientHello)?;
     cx.records
         .require_handshake_boundary(Message::ClientHello)?;
     let offer = match read {

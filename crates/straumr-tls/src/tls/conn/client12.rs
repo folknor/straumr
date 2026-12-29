@@ -21,6 +21,7 @@
 //! §7.4.1.4 allows only in answer to a client that asked).
 
 use super::completion::{Established, PeerFinished};
+use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, RecordLayer, Side, Step, send};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
@@ -40,9 +41,8 @@ use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{Transcript, lookup_tls12};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::{
-    CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeField as Field,
-    HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion, ReferenceName,
-    SupportedCipherSuite, VersionFault,
+    Due, Error, ExtensionRule, HandshakeField as Field, HandshakeMessage as Message,
+    ProtocolFault as Fault, ProtocolVersion, ReferenceName, SupportedCipherSuite, VersionFault,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, Versions};
@@ -398,11 +398,18 @@ impl Side for Client12 {
     #[cfg(feature = "ureq")]
     const IS_CLIENT: bool = true;
 
-    fn certificate_due(&self, state: &ClientState12) -> Option<CertificateMessageLimit> {
-        matches!(state, ClientState12::Certificate(..))
-            .then_some(self.config.common.certificate_message)
+    fn input<'a>(&self, state: &'a ClientState12) -> Input<'a> {
+        use ClientState12::*;
+        match state {
+            ServerHello(..) => Input::ServerHello,
+            Certificate(..) => Input::Certificate(self.config.common.certificate_message),
+            CertificateStatus(..) => Input::StatusOrKeyExchange,
+            ServerKeyExchange(..) => Input::ServerKeyExchange,
+            ServerHelloDone(_, CertificateAnswer12::NotAsked) => Input::HelloDoneOrRequest,
+            ServerHelloDone(..) => Input::ServerHelloDone,
+            Finished(..) => Input::Finished,
+        }
     }
-
     fn on_message(
         cx: &mut Cx<'_, Self>,
         state: ClientState12,
@@ -414,10 +421,10 @@ impl Side for Client12 {
             crate::tls::codec::handshake12::empty(Message::HelloRequest, message.body())?;
             return Ok(Progress::Continue(state));
         }
+        cx.side.input(&state).accept(message)?;
         match state {
             ClientState12::ServerHello(offered) => on_server_hello(cx, *offered, message),
             ClientState12::Certificate(mut running, status) => {
-                message.require(hs_type::CERTIFICATE, Due::Certificate)?;
                 // Kept unjudged. The chain, the staple that may follow and the
                 // caller's verifier are judged together at `ServerKeyExchange`, whose
                 // signature is the first use of the leaf key.
@@ -481,7 +488,6 @@ fn on_server_hello(
     message: Received<'_>,
 ) -> Step<Client12> {
     const THIS: Message = Message::ServerHello;
-    message.require(hs_type::SERVER_HELLO, Due::ServerHello)?;
     let Offered12 {
         offer,
         random: client_random,
@@ -649,30 +655,15 @@ fn on_server_hello_done(
     answer: &CertificateAnswer12,
     message: Received<'_>,
 ) -> Step<Client12> {
-    let asked = !matches!(answer, CertificateAnswer12::NotAsked);
     // mTLS: a `CertificateRequest` (RFC 5246 §7.4.4) MAY appear between
     // ServerKeyExchange and ServerHelloDone.
     if message.kind() == hs_type::CERTIFICATE_REQUEST {
-        // RFC 5246 §7.4.4 permits exactly one. Every copy of a repeated one would be
-        // appended to the
-        // transcript, which has no total cap - a
-        // server could grow our heap 1:1 with what it sends,
-        // indefinitely.
-        if asked {
-            return Err(Fault::Repeated(Message::CertificateRequest).into());
-        }
         let request = CertificateRequest12::decode(message.body())?;
         let answer = answer_to(cx.side.config.common.identity.as_ref(), &request)?;
         exchanged.transcript.update(message.raw());
         let next = ClientState12::ServerHelloDone(exchanged, answer);
         return Ok(Progress::Continue(next));
     }
-    let due = if asked {
-        Due::ServerHelloDone
-    } else {
-        Due::HelloDoneOrRequest
-    };
-    message.require(hs_type::SERVER_HELLO_DONE, due)?;
     let _ = ServerHelloDone::decode(message.body())?;
     exchanged.transcript.update(message.raw());
 

@@ -14,6 +14,7 @@
 //! never echoed.
 
 use super::completion::{Established, PeerFinished};
+use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, Side, Step, send};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
@@ -36,8 +37,8 @@ use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{SuiteParams, Transcript};
 use crate::tls::plan::{Request12, ServerPlan};
 use crate::tls::{
-    CertificateMessageLimit, Due, Error, HandshakeMessage as Message, Negotiated,
-    ProtocolFault as Fault, ProtocolVersion, SigningKey,
+    Error, HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, ProtocolVersion,
+    SigningKey,
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -238,19 +239,23 @@ impl<R: RngCore + CryptoRng> Side for Server12<R> {
     #[cfg(feature = "ureq")]
     const IS_CLIENT: bool = false;
 
-    fn certificate_due(&self, state: &ServerState12) -> Option<CertificateMessageLimit> {
+    fn input<'a>(&self, state: &'a ServerState12) -> Input<'a> {
+        use ServerState12::*;
         match state {
-            ServerState12::ClientCertificate(_, requested) => Some(requested.limit()),
-            _ => None,
+            ClientHello(..) => Input::ClientHello,
+            ClientCertificate(_, r) => Input::Certificate(r.limit()),
+            ClientKeyExchange(..) => Input::ClientKeyExchange,
+            CertificateVerify(..) => Input::CertificateVerify,
+            Finished(..) => Input::Finished,
         }
     }
-
     fn on_message(
         cx: &mut Cx<'_, Self>,
         state: ServerState12,
         message: Received<'_>,
     ) -> Step<Self> {
         refuse_hello_request(message)?;
+        cx.side.input(&state).accept(message)?;
         match state {
             ServerState12::ClientHello(alpn, read) => on_client_hello(cx, &alpn, read, message),
             ServerState12::ClientCertificate(mut exchanging, requested) => {
@@ -322,7 +327,6 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     read: Option<Box<DecodedHello>>,
     message: Received<'_>,
 ) -> Step<Server12<R>> {
-    message.require(hs_type::CLIENT_HELLO, Due::ClientHello)?;
     // RFC 5246 §7.4.1.2: `SessionID<0..32>`. The shared codec rejects a
     // longer one with `decode_error`.
     let offer = match read {
@@ -579,7 +583,6 @@ fn on_client_key_exchange<R: RngCore + CryptoRng>(
     client: ClientAnswer,
     message: Received<'_>,
 ) -> Step<Server12<R>> {
-    message.require(hs_type::CLIENT_KEY_EXCHANGE, Due::ClientKeyExchange)?;
     let cke = ClientKeyExchange::decode(message.body())?;
 
     // Complete ECDHE and derive the premaster. Our key is of no use after that.

@@ -8,6 +8,7 @@
 //! traffic keys.
 
 use super::completion::{Established, PeerFinished};
+use super::engine::Input;
 use super::engine::{
     Cx, Engine, Progress, Received, RecordLayer, Retry, Side, Step, Unsigned, send,
 };
@@ -30,8 +31,8 @@ use crate::tls::opts::{ClientCommon, EngineIdentity};
 #[cfg(test)]
 use crate::tls::{CertChain, FormRule, HandshakeField as Field};
 use crate::tls::{
-    CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeMessage as Message, InternalFault,
-    ProtocolFault as Fault, ProtocolVersion, ReferenceName, RetryRequest, VersionFault, Versions,
+    Error, ExtensionRule, HandshakeMessage as Message, InternalFault, ProtocolFault as Fault,
+    ProtocolVersion, ReferenceName, RetryRequest, VersionFault, Versions,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, crypto::default_suites};
@@ -410,12 +411,24 @@ impl Side for Client13 {
     #[cfg(feature = "ureq")]
     const IS_CLIENT: bool = true;
 
-    fn certificate_due(&self, state: &ClientState) -> Option<CertificateMessageLimit> {
-        matches!(state, ClientState::Certificate(..))
-            .then_some(self.config.common.certificate_message)
+    fn input<'a>(&self, state: &'a ClientState) -> Input<'a> {
+        use ClientState::*;
+        match state {
+            ServerHello(..) => Input::ServerHello,
+            EncryptedExtensions(..) => Input::EncryptedExtensions,
+            Certificate(_, CertificateAnswer::NotAsked) => {
+                Input::CertificateOrRequest(self.config.common.certificate_message)
+            }
+            Certificate(..) => {
+                Input::CertificateAfterRequest(self.config.common.certificate_message)
+            }
+            CertificateVerify(..) => Input::CertificateVerify,
+            Finished(..) => Input::Finished,
+            Signature(f) => Input::ClientSignature(&f.unsigned),
+        }
     }
-
     fn on_message(cx: &mut Cx<'_, Self>, state: ClientState, message: Received<'_>) -> Step<Self> {
+        cx.side.input(&state).accept(message)?;
         match state {
             ClientState::ServerHello(offered) => on_server_hello(cx, offered, message),
             ClientState::EncryptedExtensions(keyed) => on_encrypted_extensions(cx, keyed, message),
@@ -464,13 +477,6 @@ impl Side for Client13 {
         state.keyed().is_some()
     }
 
-    fn unsigned(state: &ClientState) -> Option<&Unsigned> {
-        match state {
-            ClientState::Signature(flight) => Some(&flight.unsigned),
-            _ => None,
-        }
-    }
-
     /// If it is by the key of our leaf, the
     /// certificate, the signature and the rest of the flight go out.
     fn on_signature(cx: &mut Cx<'_, Self>, state: ClientState, signature: &[u8]) -> Step<Self> {
@@ -503,7 +509,6 @@ fn on_server_hello(
     offered: Box<Offered>,
     message: Received<'_>,
 ) -> Step<Client13> {
-    message.require(hs_type::SERVER_HELLO, Due::ServerHello)?;
     let sh = ServerHello::decode(message.body())?;
     if is_hello_retry_request(&sh.random) {
         cx.records
@@ -726,7 +731,6 @@ fn on_encrypted_extensions(
     message: Received<'_>,
 ) -> Step<Client13> {
     const THIS: Message = Message::EncryptedExtensions;
-    message.require(hs_type::ENCRYPTED_EXTENSIONS, Due::EncryptedExtensions)?;
     let common = &cx.side.config.common;
     let EncryptedExtensions(extensions) = EncryptedExtensions::decode(message.body())?;
     check_responses(&keyed.extensions, &extensions, THIS)?;
@@ -770,16 +774,8 @@ fn on_certificate(
     answer: CertificateAnswer,
     message: Received<'_>,
 ) -> Step<Client13> {
-    let asked = !matches!(answer, CertificateAnswer::NotAsked);
     // mTLS: the server's `CertificateRequest` may precede `Certificate`.
     if message.kind() == hs_type::CERTIFICATE_REQUEST {
-        // RFC 8446 §4.3.2: at most one CertificateRequest precedes the
-        // server `Certificate` in the handshake flow. A second one here
-        // is a protocol violation - reject it like any other unexpected
-        // message rather than letting it grow the transcript.
-        if asked {
-            return Err(Fault::Repeated(Message::CertificateRequest).into());
-        }
         let request = crate::tls::codec::parse_certificate_request_13(message.body())?;
         let answer = cx.side.config.common.identity.as_ref().and_then(|own| {
             let scheme = own.negotiate(
@@ -797,12 +793,6 @@ fn on_certificate(
         return Ok(Progress::Continue(ClientState::Certificate(keyed, answer)));
     }
     // Nor a `CompressedCertificate` (RFC 8879): we never offer it.
-    let due = if asked {
-        Due::Certificate
-    } else {
-        Due::CertificateOrRequest
-    };
-    message.require(hs_type::CERTIFICATE, due)?;
     let certificates = Box::new(ServerCertificates::tls13(
         message.body(),
         &keyed.extensions,

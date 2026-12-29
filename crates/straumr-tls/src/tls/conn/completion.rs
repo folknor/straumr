@@ -10,11 +10,11 @@ use super::keys12::Keys12;
 use super::peer::{ClientIdentity, VerifiedServer};
 use super::record12::Records12;
 use super::record13::ConnectionCore;
-use crate::tls::codec::{Finished, hs_type};
+use crate::tls::codec::Finished;
 use crate::tls::crypto::Sender;
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::{Secret, TrafficSecret, Transcript, tls_exporter};
-use crate::tls::{CertChain, Due, Error};
+use crate::tls::{CertChain, Error};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -44,7 +44,6 @@ impl<P: PeerEvidence> PeerFinished<P> {
         transcript: &mut Transcript,
         message: Received<'_>,
     ) -> Result<Self, Error> {
-        message.require(hs_type::FINISHED, Due::Finished)?;
         secret.verify_finished(&transcript.current_hash(), message.body())?;
         transcript.update(message.raw());
         Ok(Self(peer))
@@ -59,7 +58,6 @@ impl<P: PeerEvidence> PeerFinished<P> {
         transcript: &mut Transcript,
         message: Received<'_>,
     ) -> Result<Self, Error> {
-        message.require(hs_type::FINISHED, Due::Finished)?;
         let body = Finished::decode_tls12(message.body())?;
         records.check_changed()?;
         keys.verify(P::FINISHED12, transcript, body)?;

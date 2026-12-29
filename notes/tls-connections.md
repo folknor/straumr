@@ -114,12 +114,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `crypto/suite.rs` already has a good single row per supported suite. Its result loses information again. `SuiteParams` is a bundle of independently constructible fields, `sig_kind: Option<SigKind>` doubles as the version, `lookup_tls12` and `lookup` return the same type, and `KeySchedule::new` takes any supported ID. Generate `Suite12` with a required authentication family and `Suite13` with its schedule parameters from those rows. Let the common public ID project to one of them. Carry them into `Hello12`, `Asked`, `Round::Retried`, server plans and the schedule. Generate uniqueness checks for wire codes at compile time. `implemented_suites_round_trip_and_partition_by_version` currently exercises the reverse lookup.
 
-## HND-060 - What a handshake state waits for is spread over four matches
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Let the state describe its next input.** The four `Side::on_message` matches, `certificate_due`, `hears`, `unsigned` and the manually paired `Received::require(kind, due)` encode parts of the same turn. A new state can compile with the generic message limit and the default permission to hear a message. Give each state an exhaustive input description with its allowed kinds, diagnostic expectation, certificate bound and signing suspension. Project reassembly policy and diagnostics from it. Keep state-specific precedence, including TLS 1.2 HelloRequest, optional status, a first CertificateRequest, and the saved certificate bound on cancellation. A complete message and the first byte of a forbidden message both matter.
-
 # Key logs
 
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject

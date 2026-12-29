@@ -2,6 +2,7 @@ use super::*;
 use crate::test_dates::validity;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::ContentType;
+use crate::tls::codec::hs_type;
 use crate::tls::codec::read_record;
 use crate::tls::conn::engine::Phase;
 use crate::tls::refusal::expect::{Fault, *};
