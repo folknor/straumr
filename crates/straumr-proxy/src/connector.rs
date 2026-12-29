@@ -300,7 +300,7 @@ impl ProxyConnector {
     }
     /// Idle time before TCP probes the peer, 60 seconds by default. `None` and
     /// [`Duration::MAX`] leave it to the system. Any other time is rounded and
-    /// capped as in `Config::tcp_keepalive` of straumr-http.
+    /// capped as in `Config::dial.keepalive` of straumr-http.
     /// An HTTP client's own setting takes precedence.
     pub fn with_keepalive(mut self, keepalive: Duration) -> Self {
         self.keepalive = keepalive;
