@@ -7,9 +7,12 @@ use core::fmt;
 use std::io::{self, ErrorKind};
 
 mod failure;
+use drive::WireQueue;
 pub(crate) use failure::known;
-use failure::{Failure, Latch, unmistaken};
+use failure::{Failure, unmistaken};
+mod state;
 pub use failure::{StreamDirection, StreamFailure, failure_cause, transport_error};
+use state::Latch;
 mod signing;
 pub use signing::{Awaited, SignerInput, SignerPause, SignerWait};
 
@@ -170,47 +173,6 @@ enum Goodbye {
     /// The engine has queued it, behind nothing unless another driver had it do so. Output
     /// that fails from here on is the goodbye and costs an open stream no application data.
     Said,
-}
-
-/// Ciphertext the engine queued, and how much of it the transport has
-/// taken. One rule for both drivers: the unsent suffix `buf[written..]`
-/// stays here until the transport accepts it, across a blocking error and
-/// an async `Pending` alike. The buffer goes with its last byte.
-///
-/// That holds for every buffer of a stream, and so for the engine's, which trades them with this
-/// one. A stream that has nothing to send or to hand out holds no room for the next record,
-/// whoever keeps it and whether or not somebody reads. A pool does not poll what it keeps, and a
-/// blocking read cannot tell that it is going to wait.
-#[derive(Default)]
-struct WireQueue {
-    buf: Vec<u8>,
-    written: usize,
-}
-
-impl WireQueue {
-    /// Whether every queued byte reached the transport.
-    fn drained(&self) -> bool {
-        self.written == self.buf.len()
-    }
-    /// The bytes the transport has not taken yet.
-    fn pending(&self) -> &[u8] {
-        &self.buf[self.written..]
-    }
-    fn advance(&mut self, n: usize) {
-        self.written += n;
-        if self.drained() {
-            *self = Self::default();
-        }
-    }
-    /// Takes what the engine queued. An unspent suffix stays first, with the new records
-    /// appended behind it.
-    fn refill(&mut self, conn: &mut Connection) {
-        conn.pop_into(&mut self.buf);
-        if self.buf.is_empty() {
-            // It can have room all the same, from an earlier driver of this session.
-            self.buf = Vec::new();
-        }
-    }
 }
 
 impl<S> fmt::Debug for TlsStream<S> {
@@ -400,64 +362,6 @@ impl<S> TlsStream<S> {
             && !self.output_owed()
             && self.plain.is_empty()
             && self.conn.client_input_drained()
-    }
-    /// Whether neither side's close_notify stands in the way of a write.
-    fn writes_open(&self) -> bool {
-        self.goodbye == Goodbye::Unsaid && !self.conn.reply_required()
-    }
-    fn writable(&self) -> io::Result<()> {
-        self.output.check()?;
-        if !self.writes_open() {
-            return Err(failure::closed());
-        }
-        Ok(())
-    }
-    /// Why the peer may wait for what it will never get, so that nobody may wait
-    /// for the peer. A goodbye that cannot be delivered takes nothing from it.
-    fn lost_output(&self) -> Option<&Failure> {
-        if self.goodbye == Goodbye::Said {
-            None
-        } else {
-            self.output.failure()
-        }
-    }
-    fn ask_goodbye(&mut self) {
-        if self.goodbye == Goodbye::Unsaid {
-            self.goodbye = Goodbye::Asked;
-        }
-    }
-    /// Called with all output sent and flushed. Queues the close_notify if one
-    /// was asked for, which is then to be sent too.
-    fn say_goodbye(&mut self) -> io::Result<bool> {
-        if self.goodbye != Goodbye::Asked {
-            if self.goodbye == Goodbye::Said && self.read_phase == ReadPhase::Answering {
-                self.read_phase = ReadPhase::Ended;
-            }
-            return Ok(false);
-        }
-        if let Err(error) = self.conn.close() {
-            return Err(self.end_output(Failure::Own(error)));
-        }
-        self.goodbye = Goodbye::Said;
-        self.forget_if_over();
-        Ok(true)
-    }
-    /// Called once no decrypted data is left. Whether the stream has ended:
-    /// the peer's close_notify has arrived, and both drivers then report the
-    /// end of the stream, never an error. Where the version requires it, our
-    /// own close_notify is asked for here; the driver sends it, and a peer
-    /// that already went away does not turn the end into a failure.
-    fn reached_end(&mut self) -> bool {
-        if self.read_phase == ReadPhase::Delivering && self.conn.received_close_notify() {
-            self.read_phase = ReadPhase::Ended;
-            if self.conn.reply_required() {
-                self.ask_goodbye();
-                if self.output_owed() {
-                    self.read_phase = ReadPhase::Answering;
-                }
-            }
-        }
-        self.read_phase != ReadPhase::Delivering
     }
 }
 

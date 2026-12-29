@@ -230,16 +230,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 **Make the two directions of record protection own their keys.** In `record13.rs` the read crypter lives in `ReadEpoch`, the write crypter in an option on `ConnectionCore`, application secrets in another optional structure, and the server's active write secret spends time in `server::Flown`. `install_application` takes an optional write secret and checks only that some writer exists. Model read and write epochs separately, with each application direction owning its secret and live crypter. Keep the request/reply state between them. A client awaiting an external signature can already read application records and follow updates while withholding delivery. A server can already have switched its writer while waiting for proof. Neither state is captured by one established flag. Preserve `Engine::take_received_into` as a delivery gate and the sequence continuity tested in `record13/tests.rs`.
 
-# Streams
-
-## HND-080 - The state of a stream is changed far from where it lives
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-Keep `Port`, `Stop`, `WireQueue` and the shared order of operations in `drive.rs`. Factor a handshake controller out of the async and blocking constructors. Move established direction transitions, first failures, close obligations and the predicate for forgetting secrets together. Currently `failure.rs` is both error encoding and a second implementation block for session lifetime. `forget_if_over` depends on calls from feed, close and latch transitions. Have the transition owner derive a named status before and after a change, with projections for forgetting, waking and reporting. Keep two clean goodbyes exportable and a failed, fully ended session forgotten. The existing tests for failed reads followed by close and panic during destruction make these real constraints.
-
-Split `asynchronous.rs` by responsibility. The Tokio and futures-io adapters already share the right mechanism. Separate those adapters, polling and interruption budgets, split-task wake coordination, and handshake job execution. `attend` computes a three-boolean tuple for change detection and indexes a waiter array by enum discriminant, then destructures the same array in reader-writer order during panic recovery. A named pair indexed through an exhaustive Side method and a named observable status would remove the positional contract. Replace the independently mutable `reader`, `alone` and `last_words` flags with explicit output contexts for shared progress, writer-only transport operations and a final best-effort alert. Preserve the distinction tested by `only_the_writer_hears_of_a_flush_or_a_close_of_the_transport`. An async explicit flush can be abandoned and must not pay for a later flush. Its difference from the blocking flush is deliberate.
-
 # Key logs
 
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject

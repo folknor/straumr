@@ -1,16 +1,12 @@
 //! Why a stream is over, kept so that every operation after it can say so.
 //! `io::Error` is not `Clone`, and rebuilding one from its kind and text
 //! would lose its cause.
-//!
-//! Only this module can set a [`Latch`], so whoever does ends the session with it once
-//! the stream is over.
-use super::{Goodbye, TlsStream};
 use crate::tls::Error;
 use alloc::sync::Arc;
 use core::fmt;
 use std::io::{self, ErrorKind};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use straumr_base::{Known, Shown, panics::contain};
+
+use straumr_base::{Known, Shown};
 
 /// The payload of an error that is about the transport under TLS. Its source
 /// is what the transport said.
@@ -214,129 +210,6 @@ pub(super) fn unmistaken(error: io::Error) -> io::Error {
     }
 }
 
-/// The first failure of one direction. Nothing replaces or clears it.
-#[derive(Default)]
-pub(super) struct Latch(Option<Failure>);
-
-impl Latch {
-    /// Gives the first one.
-    fn set(&mut self, failure: Failure) -> &Failure {
-        self.0.get_or_insert(failure)
-    }
-    pub(super) fn is_set(&self) -> bool {
-        self.0.is_some()
-    }
-    pub(super) fn check(&self) -> io::Result<()> {
-        match &self.0 {
-            Some(failure) => Err(failure.error()),
-            None => Ok(()),
-        }
-    }
-    pub(super) fn failure(&self) -> Option<&Failure> {
-        self.0.as_ref()
-    }
-    pub(super) fn into_failure(self) -> Option<Failure> {
-        self.0
-    }
-}
-
-impl<S> TlsStream<S> {
-    /// Status of inbound application data, independent of any failed write.
-    pub fn read_status(&self) -> StreamDirection {
-        if self.input.is_set() {
-            StreamDirection::Failed
-        } else if self.read_phase != super::ReadPhase::Delivering {
-            StreamDirection::Closed
-        } else {
-            StreamDirection::Open
-        }
-    }
-
-    /// Whether new application writes are allowed. A close may still need flushing.
-    pub fn write_status(&self) -> StreamDirection {
-        if self.output.is_set() {
-            StreamDirection::Failed
-        } else if !self.writes_open() {
-            StreamDirection::Closed
-        } else {
-            StreamDirection::Open
-        }
-    }
-
-    /// TLS itself failed: a step that stopped half way leaves nothing sound to
-    /// resume, in either direction.
-    pub(super) fn fail(&mut self, error: Error) -> io::Error {
-        let failure = Failure::Own(error);
-        self.output.set(failure.clone());
-        self.end_input(failure)
-    }
-    /// No more input is taken in. The first failure stays, and is what this gives and every
-    /// later operation repeats.
-    pub(super) fn end_input(&mut self, failure: Failure) -> io::Error {
-        let error = self.input.set(failure).error();
-        self.forget_if_over();
-        error
-    }
-    /// The caller can send no more. The first failure stays, and is what this gives and every
-    /// later operation repeats.
-    pub(super) fn end_output(&mut self, failure: Failure) -> io::Error {
-        // Only a transport failure can leave the engine reading. In particular,
-        // failing to seal a close_notify ends the session, even though failing
-        // to deliver it leaves the read keys in place.
-        if !failure.of_transport() && !self.conn.received_close_notify() {
-            self.input.set(failure.clone());
-        }
-        let error = self.output.set(failure).error();
-        self.forget_if_over();
-        error
-    }
-    /// After a panic the transport is not used again in either direction. An end that
-    /// the peer had already said needs no more input, and is still reached behind the data
-    /// before it.
-    pub(super) fn end_after_panic(&mut self) {
-        self.end_output(Failure::Panicked);
-    }
-    /// Runs one call of an open blocking stream. If it panics, the stream has failed before
-    /// the panic goes on: a write may have passed on a part of a record, and a read may have
-    /// taken input that is lost with it.
-    ///
-    /// It goes around the whole call. The end drops things of the caller's, whose own
-    /// panics can only be contained once the first one has been caught.
-    ///
-    /// Comparing reads and writes of one byte with and without this catch gave no reason to
-    /// have a way around it for a read that finds its data decrypted.
-    pub(super) fn unless_it_panics<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
-        // panic: goes on, once the stream has ended.
-        match catch_unwind(AssertUnwindSafe(|| call(self))) {
-            Ok(result) => result,
-            Err(panic) => {
-                self.end_after_panic();
-                // panic: goes on.
-                resume_unwind(panic)
-            }
-        }
-    }
-    /// Has the session forget its secrets once no record will be opened or sealed any more and
-    /// something failed (RFC 8446 §6). To be called after everything that ends a direction: a
-    /// failure, the peer's close_notify, ours.
-    ///
-    /// One direction alone is not enough: writes go on after a failed read, and input is
-    /// taken after a failed write. After two goodbyes and no failure the session stays as
-    /// it is, for an exporter.
-    ///
-    /// What the caller could read before can still be read, and records that were sealed can still be
-    /// sent, such as our goodbye. An engine drops things of the caller's, and if one panics that is no reason to
-    /// take the transport for lost.
-    pub(super) fn forget_if_over(&mut self) {
-        let failed = self.input.is_set() || self.output.is_set();
-        let no_input = self.input.is_set() || self.conn.received_close_notify();
-        let no_output = self.output.is_set() || self.goodbye == Goodbye::Said;
-        if failed && no_input && no_output {
-            contain(|| self.conn.forget());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,28 +227,6 @@ mod tests {
             assert_eq!(over.kind(), failed.kind());
             assert_eq!(straumr_time::ended_by(&over).unwrap().kind(), kind);
         }
-    }
-
-    #[test]
-    fn a_failure_is_the_same_every_time_and_keeps_its_cause() {
-        let mut latch = Latch::default();
-        latch.set(Failure::terminal(io::Error::new(
-            ErrorKind::TimedOut,
-            "secret",
-        )));
-        latch.set(Failure::System(1));
-        for _ in 0..2 {
-            let error = latch.check().unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-            assert!(!std::format!("{error:?} {error}").contains("secret"));
-            let said = transport_error(&error).unwrap();
-            assert_eq!(said.kind(), ErrorKind::TimedOut);
-            assert_eq!(said.to_string(), "secret");
-            let source = error.source().unwrap().downcast_ref::<io::Error>();
-            assert!(core::ptr::eq(source.unwrap(), said));
-        }
-        let failure = latch.into_failure().unwrap();
-        assert_eq!(failure.into_original().kind(), ErrorKind::TimedOut);
     }
 
     /// A stream that timed out below the transport, and a transport that did below a stream.

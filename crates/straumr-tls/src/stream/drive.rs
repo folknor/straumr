@@ -465,3 +465,44 @@ impl<S> TlsStream<S> {
         Ok(Next::Input(accepted))
     }
 }
+
+/// Ciphertext the engine queued, and how much of it the transport has
+/// taken. One rule for both drivers: the unsent suffix `buf[written..]`
+/// stays here until the transport accepts it, across a blocking error and
+/// an async `Pending` alike. The buffer goes with its last byte.
+///
+/// That holds for every buffer of a stream, and so for the engine's, which trades them with this
+/// one. A stream that has nothing to send or to hand out holds no room for the next record,
+/// whoever keeps it and whether or not somebody reads. A pool does not poll what it keeps, and a
+/// blocking read cannot tell that it is going to wait.
+#[derive(Default)]
+pub(super) struct WireQueue {
+    buf: Vec<u8>,
+    written: usize,
+}
+
+impl WireQueue {
+    /// Whether every queued byte reached the transport.
+    pub(super) fn drained(&self) -> bool {
+        self.written == self.buf.len()
+    }
+    /// The bytes the transport has not taken yet.
+    pub(super) fn pending(&self) -> &[u8] {
+        &self.buf[self.written..]
+    }
+    pub(super) fn advance(&mut self, n: usize) {
+        self.written += n;
+        if self.drained() {
+            *self = Self::default();
+        }
+    }
+    /// Takes what the engine queued. An unspent suffix stays first, with the new records
+    /// appended behind it.
+    pub(super) fn refill(&mut self, conn: &mut Connection) {
+        conn.pop_into(&mut self.buf);
+        if self.buf.is_empty() {
+            // It can have room all the same, from an earlier driver of this session.
+            self.buf = Vec::new();
+        }
+    }
+}
