@@ -596,12 +596,12 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
         BodyLimit, FinalStatus, Method, Response,
         h2::{
             ErrorCode,
-            conn::{ClientConn, Event, RequestMarks, RequestParts, ResetCause, Scheme},
+            conn::{ClientConn, Event, RequestMarks, RequestParts, ResetCause},
             frame::StreamId,
         },
     };
     use std::cell::{Cell, RefCell};
-    use straumr_http_core::{Authority, OriginForm};
+    use straumr_http_core::{Authority, OriginForm, Scheme};
     thread_local! {
         static STOP: RefCell<Option<StopSource>> = const { RefCell::new(None) };
         static ASKED: Cell<Option<u32>> = const { Cell::new(None) };
