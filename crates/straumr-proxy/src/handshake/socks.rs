@@ -115,7 +115,7 @@ impl Socks5 {
         out.push(methods);
         let this = Self {
             state: State::Method(proxy.credentials.clone()),
-            request: Self::request(target),
+            request: Self::request(target)?,
             buf: Vec::new(),
             news: News::none(),
         };
@@ -130,7 +130,7 @@ impl Socks5 {
         matches!(self.state, State::Reply)
     }
 
-    fn request(target: &Target) -> SecretBuf {
+    fn request(target: &Target) -> Result<SecretBuf> {
         let mut out = SecretBuf::default();
         out.push(&[5, 1, 0]);
         match (target.ip(), &target.host) {
@@ -143,18 +143,18 @@ impl Socks5 {
                 out.push(&v6.octets());
             }
             (None, host) => {
-                // A Target holds at most 255 bytes of name.
                 let name = bare(host);
                 out.push(&[
                     3,
-                    u8::try_from(name.len()).expect("SOCKS target names are at most 255 bytes"),
+                    u8::try_from(name.len())
+                        .map_err(|_| Error::Invalid(crate::InvalidInput::TargetHost))?,
                 ]);
                 out.push(name.as_bytes());
             }
         }
         out.push(&target.port.to_be_bytes());
 
-        out
+        Ok(out)
     }
 
     pub fn needed(&self) -> usize {
@@ -192,15 +192,11 @@ impl Socks5 {
             State::Method(credentials) => match (code, credentials) {
                 (0, _) => self.connect(),
                 (2, Some(c)) => {
-                    // Proxy::with_credentials bounds both to 255 bytes.
-                    let len = |field: &[u8]| {
-                        u8::try_from(field.len())
-                            .expect("SOCKS 5 login fields are at most 255 bytes")
-                    };
+                    let lengths = c.socks_lengths()?;
                     let mut login = SecretBuf::with_capacity(3 + c.user.len() + c.password.len());
-                    login.push(&[1, len(&c.user)]);
+                    login.push(&[1, lengths.user.get()]);
                     login.push(&c.user);
-                    login.push(&[len(&c.password)]);
+                    login.push(&[lengths.password]);
                     login.push(&c.password);
 
                     self.state = State::Login;

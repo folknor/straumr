@@ -227,6 +227,44 @@ fn requests() {
     );
 }
 #[test]
+fn socks_login_lengths_on_explicit_and_default_routes() {
+    use straumr_proxy::{Credentials, Resolver, Route};
+    let target = Target::parse("https://o.x/").unwrap();
+    let endpoint = "socks5h://p";
+    for (user, password) in [(255, 255), (255, 0), (256, 1), (1, 256), (0, 1)] {
+        let proxy = Proxy::parse(endpoint)
+            .unwrap()
+            .with_credentials(Credentials::new(vec![b'u'; user], vec![b'p'; password]));
+        if user == 0 || user > 255 || password > 255 {
+            assert!(matches!(proxy, Err(Error::Invalid(_))));
+            continue;
+        }
+        let proxy = proxy.unwrap();
+        let resolver = Resolver::builder()
+            .environment([("ALL_PROXY", endpoint)])
+            .login(proxy.clone())
+            .unwrap()
+            .build();
+        let routes = resolver.lookup(&target).unwrap();
+        let [Route::Proxy(default)] = &routes[..] else {
+            panic!()
+        };
+        for source in [&proxy, default] {
+            let mut h = Handshake::new(source, &target).unwrap();
+            h.sent(4).unwrap();
+            h.flushed().unwrap();
+            h.received(&[5, 2]).unwrap();
+            let Step::Send(bytes) = h.step() else {
+                panic!()
+            };
+            assert_eq!(bytes.len(), user + password + 3);
+            assert_eq!(usize::from(bytes[1]), user);
+            assert_eq!(usize::from(bytes[2 + user]), password);
+        }
+    }
+}
+
+#[test]
 fn unusable_combinations_fail_before_any_byte() {
     for (proxy, url) in [
         ("socks5://p", "http://name.x/"),

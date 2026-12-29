@@ -43,15 +43,24 @@ impl Credentials {
             // RFC 1929 gives each field one length octet. It asks for a
             // password of at least one byte, but curl sends an empty one for
             // `socks5h://user@host` and servers take it, so that is allowed.
-            Scheme::Socks5 | Scheme::Socks5h => {
-                if (1..=255).contains(&self.user.len()) && self.password.len() <= 255 {
-                    Ok(())
-                } else {
-                    Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
-                }
-            }
+            Scheme::Socks5 | Scheme::Socks5h => self.socks_lengths().map(drop),
         }
     }
+
+    pub(crate) fn socks_lengths(&self) -> Result<SocksLengths> {
+        let invalid = || Error::Invalid(crate::InvalidInput::SocksCredentials);
+        let user = u8::try_from(self.user.len())
+            .ok()
+            .and_then(std::num::NonZeroU8::new)
+            .ok_or_else(invalid)?;
+        let password = u8::try_from(self.password.len()).map_err(|_| invalid())?;
+        Ok(SocksLengths { user, password })
+    }
+}
+
+pub(crate) struct SocksLengths {
+    pub user: std::num::NonZeroU8,
+    pub password: u8,
 }
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

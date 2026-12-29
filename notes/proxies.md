@@ -336,12 +336,6 @@ Have `auth` produce a prepared authorization with its provenance, header and non
 
 **Wire names have multiple owners.** `handshake/connect.rs` defines the two proxy authentication fields, `straumr-http/src/session/http1.rs` spells them directly for forwarding and `straumr-http-core/src/fields.rs` classifies literal names. CONNECT emits title case and forwarding supplies lower case, equivalent here. Keep case-insensitive comparison and any deliberate output casing in the core. Both upper crates can depend on it without a cycle. Extend the pattern of `proxy-login-status-name` to these field names. Keep independent wire fixtures and the HPACK static table as protocol evidence, with a test comparing the named fields to their table entries.
 
-## PXY-042 - Lengths for SOCKS are proven far from where they are used
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**SOCKS length proofs travel by convention.** `auth/credentials.rs::check` enforces the two one-octet lengths and the nonempty user. `handshake/socks.rs` later converts both with `expect`, citing one constructor. `ConfiguredLogins::apply` assigns credentials separately after exact address matching. Target length relies on `host::fits_dns` limiting names to 253 bytes. I found no current public path violating those bounds. A checked wire view carrying the lengths would remove the distant assumptions. Test 255 and 256 byte fields through both explicit and default logins and retain the intentional empty-password case.
-
 ## PXY-044 - What a login may use is a set of flags
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
