@@ -14,6 +14,7 @@ pub enum ConfigIssue {
     EmptyRoutes,
     InvalidPacLocation,
     InlineScriptTooLong,
+    MissingHelperPath,
     MissingPacEngine,
     ZeroTimeout(&'static str),
     Ignored(&'static str),
@@ -220,6 +221,9 @@ impl Resolver {
         let desktop = o.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop;
         let helpers =
             cfg!(all(unix, not(target_os = "macos"))) && (live && desktop || scripts.helpers);
+        if helpers && o.helpers.unavailable() {
+            issues.push(MissingHelperPath);
+        }
         for (set, used, name) in [
             (o.helpers.is_pinned(), helpers, "helper_environment"),
             (o.refresh.is_some(), live, "refresh"),

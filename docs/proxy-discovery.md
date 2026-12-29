@@ -332,14 +332,16 @@ The [login limit](#logins) applies to connectors sharing login memory.
 
 ## System settings
 
-Desktop helper programs (`gsettings`, `nmcli`) inherit the application's
-environment, `PATH` and the desktop session included, as it is each time one starts.
+Desktop helpers (`gsettings`, `nmcli`) use the desktop session captured when the
+resolver is built. By default they get absolute `PATH` directories, home and user
+names, display and message bus addresses, XDG session and configuration paths,
+and GSettings and dconf settings. Other application variables are withheld.
 Every launch sets `LC_ALL=C.UTF-8` and `CHARSET=UTF-8` and removes `LANGUAGE`.
 The explicit encoding asks GLib to print UTF-8 even when the locale is missing.
 Use trusted programs and directories. The executable is found anew on each
 launch, and a helper that substitutes `?` for a character can change a password
 or introduce a wildcard in a bypass rule. That output is valid UTF-8.
-Without a `PATH` the system looks where it does for any program.
+Without an absolute directory in `PATH`, inspection reports `MissingHelperPath` where helpers are used and launch fails.
 
 Two independent settings control the environment.
 
@@ -353,11 +355,11 @@ Two independent settings control the environment.
   `XDG_RUNTIME_DIR`. Programs are looked for in the absolute directories of the given
   `PATH`, which are also all that they get of it. An environment without one is refused,
   since a program that is not found counts as a desktop that is not in use. The
-  variables are kept as long as the resolver, with every secret among them. It has no
+  first value for each name wins. Later duplicates are discarded without validation. Retained values are wiped when the last user drops them. It has no
   effect on Windows and macOS, which run no helper.
 
 Use `settings(SettingsSource::reader(read))` to replace settings reads. A search with
-WPAD still asks `nmcli` for the lease. `SystemSettings::read` always inherits.
+WPAD still asks `nmcli` for the lease. `SystemSettings::read` captures a fresh session on each call.
 
 A missing helper or non-zero exit counts as nothing to read, with exceptions
 for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery. A

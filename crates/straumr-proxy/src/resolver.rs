@@ -730,7 +730,13 @@ impl Options {
         self.failure_ttl
             .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)
     }
-    fn build(self, kind: Kind) -> Resolver {
+    fn build(mut self, kind: Kind) -> Resolver {
+        let scripts = Scripts::for_kind(&kind);
+        let desktop = self.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop
+            && matches!(&kind, Kind::System(system) if system.given().is_none());
+        if !(desktop || scripts.helpers) {
+            self.helpers.discard();
+        }
         let system = || straumr_http::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
         let engine = self.engine(
@@ -744,7 +750,7 @@ impl Options {
             #[cfg(feature = "pac")]
             pac_tls: false,
             selection: Arc::new(Selection {
-                scripts: Scripts::for_kind(&kind),
+                scripts,
                 kind,
                 apart: Runner::apart(),
                 clock,
@@ -864,9 +870,8 @@ impl ResolverBuilder {
     }
     /// Runs the helper programs of the system with these variables and none of the
     /// application's: `gsettings` and `nmcli`, for the settings of the desktop and for the DHCP lease
-    /// that WPAD begins with. Without this they inherit the environment of the
-    /// application, as it is whenever one starts, and with it the desktop session it
-    /// reaches by then.
+    /// that WPAD begins with. By default helpers receive selected desktop
+    /// session variables and an absolute search path captured at build time.
     ///
     /// Give all that such a program needs, `DBUS_SESSION_BUS_ADDRESS` and
     /// `XDG_RUNTIME_DIR` among them. `std::env::vars_os()` pins everything there is
@@ -974,12 +979,15 @@ impl ResolverBuilder {
     }
 
     /// Nothing is read from the system until the first lookup.
-    pub fn build(self) -> Resolver {
-        let vars = self
-            .environment
-            .map_or_else(EnvironmentSnapshot::process, |vars| {
-                EnvironmentSnapshot::new(vars, cfg!(windows))
-            });
+    pub fn build(mut self) -> Resolver {
+        let session = EnvironmentSnapshot::process();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if !self.options.helpers.is_pinned() {
+            self.options.helpers = HelperEnvironment::session(&session);
+        }
+        let vars = self.environment.map_or(session, |vars| {
+            EnvironmentSnapshot::new(vars, cfg!(windows))
+        });
         let table = environment(&vars);
         table.bypass.report_skipped(ProxyBypassList::Environment);
         let kind = if !table.proxies.is_empty() || matches!(self.source, SettingsSource::Disabled) {

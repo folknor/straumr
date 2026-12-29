@@ -75,14 +75,13 @@ pub(crate) fn execute(
 /// is gone. The same thread kills it, so it can still be there when this returns,
 /// and one that is held up is not killed before it has started.
 ///
-/// A pinned environment has the `PATH` for that search, which then goes by nothing
-/// else. With that of this process it is the system's, also if there is no `PATH`.
+/// The search uses only absolute directories in the captured helper environment.
 fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cutoff) -> Output {
     if end.expired() {
         return Err(Failure::Deadline);
     }
     let mut command = Command::new(name);
-    environment.apply(&mut command);
+    environment.apply(&mut command).map_err(Failure::Spawn)?;
     // After the environment, whoever gave it.
     command
         .args(args)
@@ -289,7 +288,7 @@ mod tests {
     type Ran = Result<Option<Zeroizing<String>>, Failure>;
 
     fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Ran {
-        let environment = HelperEnvironment::default();
+        let environment = HelperEnvironment::process();
         let done = command(&environment, name, args, end);
         classify(ProxyHelperQuery::GnomeSettings, done, |_| true)
     }
@@ -378,7 +377,7 @@ mod tests {
         assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
         for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
             let end = Cutoff::after(Arc::new(SystemClock), long);
-            let environment = HelperEnvironment::default();
+            let environment = HelperEnvironment::process();
             let done = command(&environment, "sh", &["-c", script], &end);
             let result = classify(ProxyHelperQuery::GnomeSettings, done, |code| code == 1);
             assert!(matches!(result, Err(Failure::Exit(c)) if c == code));

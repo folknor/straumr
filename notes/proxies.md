@@ -105,18 +105,6 @@ Embed `ProxyAddress` in Proxy. Its derived equality and hash drive down tracking
 
 # What the desktop and the system say
 
-## PXY-017 - Helpers can speak for another session than the settings do
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Helpers and desktop settings can describe different sessions.** `system/helpers.rs` validates and filters PATH only for pinned environments. Otherwise `system/process.rs::command` searches anew, inherits the current session and secrets, accepts relative or empty search components and leaves missing PATH to the OS. A captured KDE root and later helper can belong to different users' sessions. A custom discovery environment does not isolate helpers. Require an explicit inherited or pinned launch policy, default to validated absolute search directories, surface unavailable helpers at startup and retain only selected variables where possible. Test inherited and pinned modes with isolated child processes, changed working directories, absent PATH and an unavailable locale. UTF-8 decoding cannot detect a helper that already substituted a printable character. Keep the locale overrides in the launcher and test their actual child values.
-
-## PXY-018 - The variables for helpers have rules and a lifetime of their own
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Helper variables have a second lifetime and duplicate rule.** `checked` validates even a duplicate value before discarding it, so an invalid later value can reject an otherwise valid first value. Discovery discards later copies. Pinned values are plain OsStrings retained by Options even on platforms or plans that never launch helpers. KDE retains the entire filtered environment for future mode 4 references when KDE or no desktop is named, but wipes its values. `docs/security.md` explicitly excludes helper variables. Share first-occurrence selection, specify whether ignored entries are validated, discard unused launch configurations and use a wiped owner for retained secret values. Test duplicate invalid tails and extend `tests/wipe.rs` to owned helper storage. Copies in the child or OS cannot be guaranteed wiped by this crate.
-
 ## PXY-019 - What the exit code of a helper means is decided in several crates
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

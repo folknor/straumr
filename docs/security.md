@@ -465,7 +465,7 @@ These stay as they are:
 - the challenges and tokens that a proxy sends;
 - what the application has: the text given to `Proxy::parse`, the credentials it copied, and what a
   `LoginProvider` of its own allocated before it made a `LoginToken`;
-- the environment of the process, and the variables of `helper_environment`;
+- the process environment and copies made by the command launcher or child. The resolver wipes its own retained helper values on drop, including values from `helper_environment`;
 - the fields given to `ClientHandshake::verify`, and the copy that it makes of them to check them;
 - bypass lists such as `no_proxy`, and the locations and texts of PAC scripts;
 - a request that `straumr-http` sends to an HTTP proxy without a tunnel: its own buffers have

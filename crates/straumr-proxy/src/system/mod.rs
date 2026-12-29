@@ -156,10 +156,8 @@ impl SystemSettings {
     ///
     /// On Unix desktops other than macOS this standalone read samples the
     /// desktop environment on each call. A resolver instead captures desktop
-    /// selection and KDE variables at construction. Here helpers inherit the
-    /// environment of the application as it is when they start, with locale
-    /// overrides, as they do in a resolver without a
-    /// [`helper_environment`](crate::ResolverBuilder::helper_environment).
+    /// selection and KDE variables at construction. Helpers receive the session
+    /// variables from the same snapshot with the usual locale overrides.
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
         crate::work::told_after(|| Self::read_now(end))
     }
@@ -175,10 +173,10 @@ impl SystemSettings {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let vars = posix::DesktopEnvironment::from_snapshot(
-                crate::resolver::EnvironmentSnapshot::process(),
-            );
-            posix::read(end, &vars, &HelperEnvironment::default())
+            let snapshot = crate::resolver::EnvironmentSnapshot::process();
+            let helpers = HelperEnvironment::session(&snapshot);
+            let vars = posix::DesktopEnvironment::from_snapshot(snapshot);
+            posix::read(end, &vars, &helpers)
         }
         #[cfg(not(any(windows, unix)))]
         {

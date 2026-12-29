@@ -1,41 +1,103 @@
 //! What the programs run in that a system keeps its settings behind.
-use crate::{Error, InvalidInput, Result};
+use crate::Result;
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
+use crate::{Error, InvalidInput};
 use std::{ffi::OsString, sync::Arc};
 
 type Variables = Vec<(OsString, OsString)>;
 
-/// None is that of this process, as it is when a program starts. Never made from the
-/// variables for discovery: those are filtered, and can be anybody's idea of a
-/// desktop.
 #[derive(Clone, Default)]
-pub(crate) struct HelperEnvironment(Option<Arc<Variables>>);
+pub(crate) struct HelperEnvironment {
+    pinned: bool,
+    vars: Option<Arc<crate::resolver::Variables>>,
+}
+#[cfg(test)]
+impl HelperEnvironment {
+    pub(crate) fn process() -> Self {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Self::session(&crate::resolver::EnvironmentSnapshot::process())
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            Self {
+                pinned: false,
+                vars: None,
+            }
+        }
+    }
+}
 
 impl HelperEnvironment {
-    pub(crate) fn is_pinned(&self) -> bool {
-        self.0.is_some()
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) fn session(snapshot: &crate::resolver::EnvironmentSnapshot) -> Self {
+        let names = [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CONFIG_DIRS",
+            "XDG_DATA_HOME",
+            "XDG_DATA_DIRS",
+            "XDG_CURRENT_DESKTOP",
+            "GSETTINGS_BACKEND",
+            "GSETTINGS_SCHEMA_DIR",
+            "DCONF_PROFILE",
+        ];
+        let vars = names
+            .into_iter()
+            .filter_map(|name| Some((name.into(), snapshot.get(name)?.to_owned())))
+            .collect();
+        Self {
+            pinned: false,
+            vars: checked(vars).ok().map(Arc::new),
+        }
     }
 
-    /// These and no others. They are judged only where such programs run, since a
-    /// Windows process can have variables that begin with `=`.
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+    pub(crate) fn unavailable(&self) -> bool {
+        self.vars.is_none()
+    }
+    pub(crate) fn discard(&mut self) {
+        self.vars = None;
+    }
+
     pub(crate) fn pinned(vars: Variables) -> Result<Self> {
-        let vars = if cfg!(all(unix, not(target_os = "macos"))) {
-            checked(vars)?
-        } else {
-            vars
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let vars = Some(Arc::new(checked(vars)?));
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let vars = {
+            drop(crate::resolver::hold_variables(vars.into_iter()));
+            None
         };
-        Ok(Self(Some(Arc::new(vars))))
+        Ok(Self { pinned: true, vars })
     }
 
     #[cfg(any(
         all(unix, any(test, not(target_os = "macos"))),
         all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
     ))]
-    pub(super) fn apply(&self, command: &mut std::process::Command) {
-        if let Some(vars) = &self.0 {
-            command
-                .env_clear()
-                .envs(vars.iter().map(|(name, value)| (name, value)));
+    pub(super) fn apply(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let vars = self.vars.as_ref().ok_or(std::io::ErrorKind::InvalidInput)?;
+            command.env_clear().envs(
+                vars.iter()
+                    .map(|(name, value)| (name, std::ffi::OsStr::from_bytes(value))),
+            );
         }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let _ = command;
+        Ok(())
     }
 }
 
@@ -45,27 +107,31 @@ impl HelperEnvironment {
 /// supplies a program. It has to have one. The system would look in places of its own
 /// choice without it, and a program that is not found counts as a desktop that is not
 /// in use: leaving `PATH` out would quietly mean that no proxy is configured.
-fn checked(vars: Variables) -> Result<Variables> {
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
+fn checked(vars: Variables) -> Result<crate::resolver::Variables> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut kept = Variables::new();
+    let mut kept = Vec::new();
     let mut searches = false;
-    for (name, value) in vars {
-        let bytes = name.as_encoded_bytes();
-        if bytes.is_empty()
-            || bytes.iter().any(|b| matches!(b, 0 | b'='))
-            || value.as_encoded_bytes().contains(&0)
-        {
-            return Err(Error::Invalid(InvalidInput::HelperVariable));
-        }
+    for (name, value) in crate::resolver::hold_variables(vars.into_iter()) {
         if !seen.insert(name.clone()) {
             continue;
         }
+        let bytes = name.as_encoded_bytes();
+        if bytes.is_empty() || bytes.iter().any(|b| matches!(b, 0 | b'=')) || value.contains(&0) {
+            return Err(Error::Invalid(InvalidInput::HelperVariable));
+        }
         let value = if name == "PATH" {
-            let mut dirs = std::env::split_paths(&value)
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::OsStr::from_bytes(&value);
+            let mut dirs = std::env::split_paths(path)
                 .filter(|dir| dir.is_absolute())
                 .peekable();
             searches = dirs.peek().is_some();
-            std::env::join_paths(dirs).map_err(|_| Error::Invalid(InvalidInput::HelperPath))?
+            straumr_crypto::Zeroizing::new(
+                std::env::join_paths(dirs)
+                    .map_err(|_| Error::Invalid(InvalidInput::HelperPath))?
+                    .into_encoded_bytes(),
+            )
         } else {
             value
         };
@@ -82,6 +148,32 @@ fn checked(vars: Variables) -> Result<Variables> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn session_is_filtered_and_does_not_use_relative_search_paths() {
+        let snapshot = |path: &str| {
+            let vars = [
+                ("PATH", path),
+                ("TOKEN", "secret"),
+                ("HOME", "/home/session"),
+            ];
+            let vars = crate::resolver::hold_variables(
+                vars.into_iter().map(|(k, v)| (k.into(), v.into())),
+            );
+            HelperEnvironment::session(&crate::resolver::EnvironmentSnapshot::new(vars, false))
+        };
+        assert!(snapshot(".:relative").unavailable());
+        let environment = snapshot(":/absolute:.");
+        let mut cmd = std::process::Command::new("gsettings");
+        environment.apply(&mut cmd).unwrap();
+        let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(vars.len(), 2);
+        assert_eq!(
+            vars[std::ffi::OsStr::new("PATH")],
+            Some(std::ffi::OsStr::new("/absolute"))
+        );
+    }
+
     #[test]
     fn a_pinned_environment_says_where_programs_are() {
         let check = |vars: &[(&str, &str)]| {
@@ -94,16 +186,15 @@ mod tests {
         let good = check(&[
             ("PATH", ":bin:/a/bin:.:/b/bin:"),
             ("X", ""),
-            ("X", "later"),
+            ("X", "later\0"),
             ("PATH", "/evil"),
         ])
         .unwrap();
         assert_eq!(
-            good,
-            [
-                ("PATH".into(), "/a/bin:/b/bin".into()),
-                ("X".into(), "".into())
-            ]
+            good.iter()
+                .map(|(k, v)| (k.to_str().unwrap(), v.as_slice()))
+                .collect::<Vec<_>>(),
+            [("PATH", b"/a/bin:/b/bin".as_slice()), ("X", b"")]
         );
         for (vars, expected) in [
             (&[][..], InvalidInput::HelperPath),

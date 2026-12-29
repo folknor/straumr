@@ -42,7 +42,7 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
     let cache = Arc::new(Cache::new(
         clock.handle(),
         crate::PacTuning::default(),
-        HelperEnvironment::default(),
+        HelperEnvironment::process(),
         TlsPolicy::default(),
     ));
     place.set(Arc::downgrade(&cache)).unwrap();
@@ -416,7 +416,7 @@ fn shown(why: &Cause) -> String {
     }
 }
 fn load_from(source: &Source, budget: &Cutoff, runtime: &Runtime) -> Loaded {
-    let (helpers, tls) = (HelperEnvironment::default(), TlsPolicy::default());
+    let (helpers, tls) = (HelperEnvironment::process(), TlsPolicy::default());
     load_source(source, budget, runtime, &helpers, &tls).loaded
 }
 
@@ -424,7 +424,7 @@ fn cache(clock: Arc<dyn straumr_http::Clock>) -> Cache {
     Cache::new(
         clock,
         crate::PacTuning::default(),
-        HelperEnvironment::default(),
+        HelperEnvironment::process(),
         TlsPolicy::default(),
     )
 }

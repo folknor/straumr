@@ -309,6 +309,17 @@ fn discoveries() -> Vec<Discovery> {
                     ("OTHER_SECRET", PASSWORD),
                 ];
                 has_login(Resolver::builder().environment(vars).build());
+                drop(
+                    Resolver::builder()
+                        .environment([] as [(&str, &str); 0])
+                        .helper_environment([
+                            ("PATH", "/bin"),
+                            ("TOKEN", PASSWORD),
+                            ("TOKEN", PASSWORD),
+                        ])
+                        .unwrap()
+                        .build(),
+                );
                 let other = [("OTHER_SECRET", PASSWORD), ("XDG_CURRENT_DESKTOP", "KDE")];
                 drop(Resolver::builder().environment(other).build());
             }),
