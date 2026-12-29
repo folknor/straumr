@@ -24,7 +24,7 @@ pub struct Vain {
     /// The last wait said at once that the transport is ready, and no attempt has shown yet
     /// whether that is so.
     at_once: bool,
-    in_a_row: u8,
+    in_a_row: u32,
 }
 
 impl Vain {
@@ -52,11 +52,18 @@ impl Vain {
     /// at most for each wait, so whoever makes another attempt after the pause gets to wait then.
     #[must_use]
     pub fn failed(&mut self) -> bool {
+        self.failed_after(u32::from(crate::tuning::MISSES - 1))
+    }
+
+    /// As [failed](Self::failed), allowing extra immediate attempts where
+    /// a transport can make progress invisible to its caller.
+    #[must_use]
+    pub fn failed_after(&mut self, permitted: u32) -> bool {
         if !std::mem::take(&mut self.at_once) {
             return false;
         }
         self.in_a_row = self.in_a_row.saturating_add(1);
-        self.in_a_row >= crate::tuning::MISSES
+        self.in_a_row > permitted
     }
 
     /// Something went through.

@@ -679,27 +679,29 @@ impl Notify {
 /// Tells a socket that says it has room and then takes nothing, as one does
 /// whose system has no memory for it. Without a pause such a connection would
 /// run again and again.
-#[derive(Default)]
 struct Crowd {
     /// How many waits for room in a row have ended at once and for nothing.
-    vain: u32,
+    vain: straumr_time::sockets::Vain,
     /// When the last one began. None after a pause.
     since: Option<Instant>,
+}
+impl Default for Crowd {
+    fn default() -> Self {
+        Self {
+            vain: straumr_time::sockets::Vain::new(endpoint::PACE),
+            since: None,
+        }
+    }
 }
 impl Crowd {
     /// Whether to wait for room, or else for [`PACE`](endpoint::PACE) at most.
     /// After a pause the socket gets another chance.
     fn waits(&mut self, now: Instant) -> bool {
-        match self.since.take() {
-            Some(since) if now.saturating_duration_since(since) < endpoint::PACE => {
-                self.vain += 1;
+        if let Some(since) = self.since.take() {
+            self.vain.waited(true, now.saturating_duration_since(since));
+            if self.vain.failed_after(VAIN_WAITS) {
+                return false;
             }
-            Some(_) => self.vain = 0,
-            None => {}
-        }
-        if self.vain > VAIN_WAITS {
-            self.vain = VAIN_WAITS;
-            return false;
         }
         self.since = Some(now);
         true

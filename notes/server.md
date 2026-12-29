@@ -360,12 +360,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 Pass the full execution context through the handler path and make Offload the only owner of reservation. Keep an explicit choice of capture time for the runtime, and use `Leave::holds` for permission to run a handler inline. Preserve `perform`'s permit lifetime, panic transfer and accounting after cancellation. The worker tests for a replaced request, a reused worker and a body supplied with its own workers belong at that boundary.
 
-## SRV-085 - Two trackers decide when readiness was in vain
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Two implementations decide when readiness was in vain.** `blocking::Crowd` counts short waits against `VAIN_WAITS` (32) and suppresses room interest for PACE. `outbox::room` uses `straumr_time::Vain`, which pauses after the second consecutive fruitless immediate wait. The clocks and threshold differ in what they measure. Partial TLS progress is the stated reason for tolerance in Crowd. Make that an explicit policy of a shared tracker taking elapsed time, observed progress and the permitted streak. Keep transport-specific waiting outside. Test both thresholds, reset after progress and a full-length wait. Equalizing the numbers blindly would discard the TLS rationale.
-
 ## SRV-090 - Removing a watch can fail without a word
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
