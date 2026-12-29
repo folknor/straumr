@@ -24,6 +24,7 @@
 --   brokkr bench sftp-decode --arm session
 
 local result = require("result")
+local plan = require("sftp")
 
 local DECODER_ONLY = { "feed", "packet", "offset" }
 
@@ -43,18 +44,18 @@ function bench(params, keys)
     if params.arm == "decoder" then
         args = {
             arm = "decoder",
-            feed = params.feed or "65536",
-            packet = params.packet or "chunk",
-            offset = params.offset or "straddle",
+            feed = params.feed or plan.feed,
+            packet = params.packet or plan.packet,
+            offset = params.offset or plan.offset,
         }
         -- About a minute: the calibration decoded 37 to 45 GB/s.
-        gib = gib or "2560"
+        gib = gib or plan.decode.decoder
     else
         args = { arm = "session" }
         -- About a minute: the calibration downloaded about 9 GB/s.
-        gib = gib or "512"
+        gib = gib or plan.decode.session
     end
-    args.bytes = tonumber(gib) * 1073741824
+    args.bytes = tonumber(gib) * plan.gib_bytes
 
     local r = binary_with(result.options(), "sftp-decode", args):ok()
     local required = { "window_ms", "bytes" }

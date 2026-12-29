@@ -27,6 +27,7 @@
 --   brokkr bench --rounds 6 --commit A --commit B sftp-release --how drop
 
 local result = require("result")
+local plan = require("sftp")
 
 function validate(params)
     if params.clock == "tokio" and params.driver == "tokio" then
@@ -35,12 +36,7 @@ function validate(params)
     if params.transport ~= "process" and params.sftp_server ~= nil then
         fail("--sftp_server is for the process transport")
     end
-    if params.rtt ~= nil and params.transport ~= "io" then
-        fail("--rtt is for the io transport")
-    end
-    if params.rtt ~= nil and params.batches == nil then
-        fail("with --rtt nearly all the time is waiting: give --batches")
-    end
+    plan.check_rtt(params, "batches")
 end
 
 function preflight(params)
@@ -53,7 +49,7 @@ function preflight(params)
 end
 
 function bench(params, keys)
-    local batches = params.batches or "40000"
+    local batches = params.batches or plan.batches
     local r = binary_with(result.options(), "sftp-release", {
         scratch = scratch("sftp"),
         how = params.how,

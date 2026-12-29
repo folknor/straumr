@@ -25,6 +25,7 @@ def commands(source):
 
 
 def errors(config, load=read, text=lambda path: path.read_text(encoding="utf-8")):
+    yield from sftp_errors(load(ROOT / "brokkr.d/benches-sftp.toml"), text)
     files = sorted((ROOT / "brokkr.d").glob("benches*.toml"))
     if sorted(config.get("include", [])) != sorted(str(path.relative_to(ROOT)) for path in files):
         yield "bench include list differs from family tables"
@@ -75,3 +76,37 @@ def errors(config, load=read, text=lambda path: path.read_text(encoding="utf-8")
     for name in sorted(dispatch.keys() | expected):
         if name not in expected or dispatch[name] != 1:
             yield f"{name}: expected exactly one registered command, found {dispatch[name]}"
+
+
+def sftp_errors(config, text):
+    """Check the public unit conversions against the direct command domains."""
+    directory = ROOT / "benches"
+    module = text(directory / "lib/sftp.lua")
+    src = ROOT / "devtools/bench/src/sftp"
+    opener = text(src / "open.rs")
+    for shift, unit in ((10, "kib"), (20, "mib"), (30, "gib_bytes")):
+        if f"{unit} = {1 << shift}," not in module:
+            yield f"SFTP conversion for {unit}"
+    for name, work in (("ops", "count"), ("release", "batches"), ("list", "lists"),
+                       ("files", "files"), ("transfer", "gib")):
+        recipe = config["bench"]["sftp-" + name]
+        lua = text(directory / f"sftp/sftp-{name}.lua")
+        rtt = recipe["params"]["rtt"]
+        if (f'plan.check_rtt(params, "{work}")' not in lua
+                or f"params.{work} or plan.{work}" not in lua
+                or f"needs --{work}" not in rtt["help"]
+                or rtt["min"] != 1 or f'args.bounded("rtt-ms", 0, {rtt["max"]})' not in opener):
+            yield f"sftp-{name}: RTT work or bounds"
+        if name in ("files", "transfer"):
+            if "chunk = tonumber(params.chunk) * plan.kib," not in lua:
+                yield f"sftp-{name}: chunk units"
+        elif f'positive(args, "{work}")' not in text(src / "ops.rs"):
+            yield f"sftp-{name}: missing direct work reader"
+    for key, scale in (("chunk", 1024), ("window", 1)):
+        p = config["bench_params"]["sftp_transfer"][key]
+        if f'args.bounded("{key}", {p["min"] * scale}, {p["max"] * scale})' not in opener:
+            yield f"SFTP {key} bounds"
+    for name, pattern in (("decode", "args.bytes = tonumber(gib) * plan.gib_bytes"),
+                          ("transfer", "local size = tonumber(params.file_mib) * plan.mib")):
+        if pattern not in text(directory / f"sftp/sftp-{name}.lua"):
+            yield f"sftp-{name}: byte units"

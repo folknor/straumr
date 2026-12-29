@@ -213,10 +213,12 @@ pub fn release(args: &mut Args, report: &mut Report, markers: &Markers) -> Outco
 }
 
 fn positive(args: &mut Args, name: &str) -> Result<u64, Failure> {
-    match args.u64(name)? {
-        0 => Err(format!("--{name} must be at least 1")),
-        value => Ok(value),
-    }
+    let max = match name {
+        "entries" => 1_000_000,
+        "held" => 512,
+        _ => u64::from(u32::MAX),
+    };
+    args.bounded(name, 1, max)
 }
 
 /// Runs `work`, and checks that the in-process server was asked `wanted` times

@@ -264,6 +264,17 @@ class Checks(unittest.TestCase):
             self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)), text)
         self.assertFalse(list(workspace.instrument_errors(Path("process.rs"), "command.spawn()")))
 
+    def test_sftp_domains(self):
+        config = workspace.read(release.ROOT / "brokkr.toml")
+        for source, replacement, expected in [
+            ("mib = 1048576", "mib = 1000000", "SFTP conversion for mib"),
+            ('plan.check_rtt(params, "lists")', "", "sftp-list: RTT work or bounds"),
+            ('bounded("chunk", 1024', 'bounded("chunk", 1', "SFTP chunk bounds"),
+        ]:
+            def mutate(path):
+                return path.read_text(encoding="utf-8").replace(source, replacement)
+            self.assertEqual(list(workspace.registry_errors(config, text=mutate)), [expected])
+
     def test_registry(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
 

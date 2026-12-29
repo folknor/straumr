@@ -47,10 +47,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let case = args.choice("case", &["idle", "stop-to-join"])?;
     let driver = Driver::take(args, report)?;
     let server = sftp_server(args)?;
-    let sessions = args.u64("sessions")?;
-    if sessions == 0 {
-        return Err("--sessions must be at least 1".to_owned());
-    }
+    let sessions = args.bounded("sessions", 1, 256)?;
     report.put("case", case.as_str());
     report.put("sessions", sessions);
     if case == "idle" {
@@ -62,7 +59,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             }
         }
     } else {
-        let hold = args.u64("hold")?;
+        let hold = args.bounded("hold", 1, 600)?;
         match driver {
             Driver::Blocking => stop_to_join(&server, sessions, hold, report, markers),
             Driver::Tokio => {
@@ -195,7 +192,7 @@ fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
 /// In the server's descendant, keep stderr open until teardown or the hold limit.
 pub(super) fn holder(args: &mut Args) -> Outcome {
     let address = args.string("address")?;
-    let hold = args.u64("hold")?;
+    let hold = args.bounded("hold", 1, 600)?;
     let barrier = match args.optional("start")?.as_deref() {
         Some("barrier") => true,
         None => false, // The sessions workload starts its holder after stdin closes.

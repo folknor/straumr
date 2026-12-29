@@ -25,6 +25,7 @@
 --   brokkr bench sftp-files --transport io --rtt 5 --files 1000
 
 local result = require("result")
+local plan = require("sftp")
 
 local NAMES = "256"
 
@@ -49,12 +50,7 @@ function validate(params)
     if params.transport ~= "process" and params.sftp_server ~= nil then
         fail("--sftp_server is for the process transport")
     end
-    if params.rtt ~= nil and params.transport ~= "io" then
-        fail("--rtt is for the io transport")
-    end
-    if params.rtt ~= nil and params.files == nil then
-        fail("with --rtt nearly all the time is waiting: give --files")
-    end
+    plan.check_rtt(params, "files")
 end
 
 function preflight(params)
@@ -68,10 +64,10 @@ end
 
 function bench(params, keys)
     local size = tonumber(params.size)
-    local files = params.files or "500000"
+    local files = params.files or plan.files
     local target = "none"
     if writes_here(params) then
-        target = params.target or "new"
+        target = params.target or plan.target
     end
     local r = binary_with(result.options(), "sftp-transfer", {
         scratch = scratch("sftp"),
@@ -81,9 +77,9 @@ function bench(params, keys)
         ["sftp-server"] = params.sftp_server,
         clock = params.clock,
         ["rtt-ms"] = params.rtt or "0",
-        chunk = tonumber(params.chunk) * 1024,
+        chunk = tonumber(params.chunk) * plan.kib,
         window = params.window,
-        publish = params.publish or "plain",
+        publish = params.publish or plan.publish,
         ["local"] = params["local"],
         target = target,
         size = params.size,
@@ -96,7 +92,7 @@ function bench(params, keys)
     end
     child.us_per_file = child.window_ms * 1000 / child.files
     -- The settings that hold, after the server's limits.
-    local chunk = tonumber(params.chunk) * 1024
+    local chunk = tonumber(params.chunk) * plan.kib
     if child.read_chunk ~= chunk or child.write_chunk ~= chunk
         or child.window ~= tonumber(params.window) then
         fail("the session does not have the chunk and window that were asked for")

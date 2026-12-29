@@ -127,13 +127,13 @@ impl Opener {
         let driver = Driver::take(args, report)?;
         let transport = args.choice("transport", &["io", "process"])?;
         report.put("transport", transport.as_str());
-        let rtt = args.u64("rtt-ms")?;
+        let rtt = args.bounded("rtt-ms", 0, 1000)?;
         report.put("rtt_ms", rtt);
         let transport = if transport == "io" {
             Transport::Io
         } else {
             if rtt != 0 {
-                return Err("--rtt-ms is for --transport io".to_owned());
+                return Err(args.reject("--rtt-ms is for --transport io"));
             }
             Transport::Process(sftp_server(args)?)
         };
@@ -144,7 +144,7 @@ impl Opener {
             None
         } else {
             if driver == Driver::Tokio {
-                return Err("--clock tokio is for the blocking driver".to_owned());
+                return Err(args.reject("--clock tokio is for the blocking driver"));
             }
             let runtime = Builder::new_multi_thread()
                 .worker_threads(1)
@@ -173,12 +173,12 @@ impl Opener {
 
     /// Takes `--chunk` (bytes) and `--window` too.
     pub fn take_sizes(&mut self, args: &mut Args) -> Result<(), Failure> {
-        let chunk = args.u64("chunk")?;
+        let chunk = args.bounded("chunk", 1024, 261120)?;
         self.options.chunk_size = u32::try_from(chunk)
             .ok()
             .and_then(ChunkSize::new)
             .ok_or("--chunk is out of range")?;
-        let window = args.u64("window")?;
+        let window = args.bounded("window", 1, 512)?;
         self.options.window = usize::try_from(window)
             .ok()
             .and_then(TransferWindow::new)

@@ -32,6 +32,7 @@
 --   brokkr bench sftp-idle --case stop-to-join
 
 local result = require("result")
+local plan = require("sftp")
 
 function validate(params)
     if params.case == "idle" and params.hold ~= nil then
@@ -64,17 +65,17 @@ function bench(params, keys)
     local reader = params.driver == "tokio" and "stderr_tasks" or "stderr_threads"
     local args = {
         case = params.case,
-        driver = params.driver or "blocking",
+        driver = params.driver or plan.driver,
         sessions = params.sessions,
         ["sftp-server"] = params.sftp_server,
     }
     local required = { "window_ms", "sessions" }
     if params.case == "idle" then
-        args.seconds = params.seconds or "60"
+        args.seconds = params.seconds or plan.seconds
         required = { "window_ms", "sessions", "live_sessions", "observation_s",
             reader }
     else
-        args.hold = params.hold or "20"
+        args.hold = params.hold or plan.hold
         required = { "window_ms", "sessions", "close_ms", "workers_gone_ms",
             reader, reader .. "_left", "holders_alive" }
     end

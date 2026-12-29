@@ -34,6 +34,7 @@
 --   brokkr bench --rounds 6 --commit A --commit B sftp-transfer --transport process
 
 local result = require("result")
+local plan = require("sftp")
 
 -- Whether the transfers write files on this machine's disk.
 local function writes_here(params)
@@ -44,7 +45,7 @@ local function writes_here(params)
 end
 
 function validate(params)
-    if tonumber(params.gib or "128") * 1024 % tonumber(params.file_mib) ~= 0 then
+    if tonumber(params.gib or plan.gib) * plan.kib % tonumber(params.file_mib) ~= 0 then
         fail("--gib is no whole number of files of --file_mib")
     end
     if params.publish ~= nil and (params.direction ~= "upload" or params["local"] ~= "memory") then
@@ -59,12 +60,7 @@ function validate(params)
     if params.transport ~= "process" and params.sftp_server ~= nil then
         fail("--sftp_server is for the process transport")
     end
-    if params.rtt ~= nil and params.transport ~= "io" then
-        fail("--rtt is for the io transport")
-    end
-    if params.rtt ~= nil and params.gib == nil then
-        fail("with --rtt nearly all the time is waiting: give --gib")
-    end
+    plan.check_rtt(params, "gib")
 end
 
 function preflight(params)
@@ -77,11 +73,11 @@ function preflight(params)
 end
 
 function bench(params, keys)
-    local size = tonumber(params.file_mib) * 1048576
-    local files = tonumber(params.gib or "128") * 1024 / tonumber(params.file_mib)
+    local size = tonumber(params.file_mib) * plan.mib
+    local files = tonumber(params.gib or plan.gib) * plan.kib / tonumber(params.file_mib)
     local target = "none"
     if writes_here(params) then
-        target = params.target or "new"
+        target = params.target or plan.target
     end
     local r = binary_with(result.options(), "sftp-transfer", {
         scratch = scratch("sftp"),
@@ -91,9 +87,9 @@ function bench(params, keys)
         ["sftp-server"] = params.sftp_server,
         clock = params.clock,
         ["rtt-ms"] = params.rtt or "0",
-        chunk = tonumber(params.chunk) * 1024,
+        chunk = tonumber(params.chunk) * plan.kib,
         window = params.window,
-        publish = params.publish or "plain",
+        publish = params.publish or plan.publish,
         ["local"] = params["local"],
         target = target,
         size = size,
@@ -106,7 +102,7 @@ function bench(params, keys)
     end
     child.mib_per_s = child.bytes / 1048576 / (child.window_ms / 1000)
     -- The settings that hold, after the server's limits.
-    local chunk = tonumber(params.chunk) * 1024
+    local chunk = tonumber(params.chunk) * plan.kib
     if child.read_chunk ~= chunk or child.write_chunk ~= chunk
         or child.window ~= tonumber(params.window) then
         fail("the session does not have the chunk and window that were asked for")

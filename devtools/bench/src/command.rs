@@ -26,6 +26,10 @@ impl Args {
         message
     }
 
+    pub fn reject(&mut self, message: impl Into<String>) -> Failure {
+        self.invalid(Usage::Range, message.into())
+    }
+
     pub fn failure_code(&self) -> std::process::ExitCode {
         if self.usage.is_some() {
             2.into()

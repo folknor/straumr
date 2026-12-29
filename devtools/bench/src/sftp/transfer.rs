@@ -90,19 +90,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let local = args.choice("local", &["memory", "file"])?;
     let publish = args.choice("publish", &["plain", "atomic"])?;
     let target = args.choice("target", &["none", "new", "existing"])?;
-    let size = args.u64("size")?;
-    let files = args.u64("files")?;
-    let names = args.u64("names")?.min(files);
-    if size == 0 || files == 0 || names == 0 {
-        return Err("--size, --files and --names must be at least 1".to_owned());
-    }
+    let size = args.bounded("size", 1, 1 << 32)?;
+    let files = args.bounded("files", 1, u64::MAX)?;
+    let names = args.bounded("names", 1, u64::MAX)?.min(files);
+    let bytes = size
+        .checked_mul(files)
+        .ok_or_else(|| args.reject("transfer size overflows"))?;
     let call = match (direction.as_str(), local.as_str(), publish.as_str()) {
         ("upload", "memory", "plain") => Call::Upload,
         ("upload", "memory", _) => Call::UploadAtomic,
         ("upload", _, "plain") => Call::UploadFile,
         ("download", "memory", "plain") => Call::Download,
         ("download", _, "plain") => Call::DownloadFile,
-        _ => return Err("--publish atomic is for uploads from memory".to_owned()),
+        _ => return Err(args.reject("--publish atomic is for uploads from memory")),
     };
     for (key, value) in [
         ("direction", &direction),
@@ -115,7 +115,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("size", size);
     report.put("files", files);
     report.put("names", names);
-    report.put("bytes", size * files);
+    report.put("bytes", bytes);
 
     let root = args.path("scratch")?;
     let disk = !opener.is_io() || local == "file";

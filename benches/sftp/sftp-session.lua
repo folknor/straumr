@@ -37,6 +37,7 @@
 -- once, and without processes, need more sessions for a time that counts.
 
 local result = require("result")
+local plan = require("sftp")
 
 function validate(params)
     if params.clock == "tokio" and params.driver == "tokio" then
@@ -48,7 +49,7 @@ function validate(params)
     if params.beside == nil and params.beside_as ~= nil then
         fail("--beside_as says what the --beside sessions do")
     end
-    if tonumber(params.sessions or "20480") % tonumber(params.concurrency) ~= 0 then
+    if tonumber(params.sessions or plan.sessions) % tonumber(params.concurrency) ~= 0 then
         fail("--sessions is no multiple of --concurrency")
     end
 end
@@ -63,7 +64,7 @@ function preflight(params)
 end
 
 function bench(params, keys)
-    local sessions = params.sessions or "20480"
+    local sessions = params.sessions or plan.sessions
     local r = binary_with(result.options(), "sftp-session", {
         driver = params.driver,
         transport = params.transport,
@@ -72,8 +73,8 @@ function bench(params, keys)
         ["rtt-ms"] = "0",
         sessions = sessions,
         concurrency = params.concurrency,
-        beside = params.beside or "0",
-        ["beside-as"] = params.beside_as or "closing",
+        beside = params.beside or plan.beside,
+        ["beside-as"] = params.beside_as or plan.beside_as,
     }):ok()
     local child = result.parse(r, { "window_ms", "sessions_done", "peak_sessions",
         "beside", "beside_after", "open_ms_mean", "close_ms_mean" }, keys)
@@ -83,7 +84,7 @@ function bench(params, keys)
     if tonumber(params.concurrency) > 1 and child.peak_sessions < 2 then
         fail("the sessions did not go on at once")
     end
-    if child.beside ~= tonumber(params.beside or "0") or child.beside_after ~= child.beside then
+    if child.beside ~= tonumber(params.beside or plan.beside) or child.beside_after ~= child.beside then
         fail(child.beside_after .. " sessions beside were left at the end of the window")
     end
     child.ms_per_session = child.window_ms / child.sessions_done

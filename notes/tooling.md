@@ -31,10 +31,6 @@ place is said in the hygiene accounts.
 
 The bench argument reader now classifies missing, non-Unicode text, malformed numbers, choices and leftover flags as usage, and keeps paths in OS strings. Workload-specific range checks and some optional numeric conversions still return runtime failures. Complete the typed usage classification there. The fuzz CLI still collects Unicode arguments.
 
-## KIT-002 - Parameters of the benches are described several times
-
-SFTP now shares driver, server override, clock, transport and transfer parameter groups. The idle driver deliberately remains optional for historical children. The per-workload RTT requirements, conditional defaults and conversions from MiB, GiB or KiB in Lua still lack an inventory checked against the direct Rust argument readers.
-
 ## KIT-006 - The times of the benches have no plan
 
 The idle observations now enforce the script ranges even on direct invocation. HTTP, server and SFTP share one deliberately distant timer, and SFTP uses a start barrier after preparation. Budget relationships for setup, observation, shutdown and outer guards still need a shared plan and fake-clock checks against Lua deadlines, including TLS connect entry, abandonment and drain. Guard new literal sleeps outside these definitions.

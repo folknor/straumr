@@ -20,6 +20,7 @@
 --   brokkr bench sftp-list --entries 100,100000 --lists 1000
 
 local result = require("result")
+local plan = require("sftp")
 
 function validate(params)
     if params.clock == "tokio" and params.driver == "tokio" then
@@ -28,12 +29,7 @@ function validate(params)
     if params.transport ~= "process" and params.sftp_server ~= nil then
         fail("--sftp_server is for the process transport")
     end
-    if params.rtt ~= nil and params.transport ~= "io" then
-        fail("--rtt is for the io transport")
-    end
-    if params.rtt ~= nil and params.lists == nil then
-        fail("with --rtt nearly all the time is waiting: give --lists")
-    end
+    plan.check_rtt(params, "lists")
 end
 
 function preflight(params)
@@ -46,7 +42,7 @@ function preflight(params)
 end
 
 function bench(params, keys)
-    local lists = params.lists or "5000"
+    local lists = params.lists or plan.lists
     local r = binary_with(result.options(), "sftp-list", {
         scratch = scratch("sftp"),
         driver = params.driver,
