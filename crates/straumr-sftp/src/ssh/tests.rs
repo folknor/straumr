@@ -182,6 +182,7 @@ fn preparation_uses_only_the_supplied_environment() {
             ),
             ("SSH_AUTH_SOCK", "agent".into()),
             ("SSH_ASKPASS_REQUIRE", "never".into()),
+            ("EXTRA", "zero".into()),
             ("EXTRA", "one".into()),
             ("some.name", "hidden".into()),
         ])
@@ -221,6 +222,17 @@ fn preparation_uses_only_the_supplied_environment() {
         .command(timeout)
         .unwrap()
         .into_command();
+    assert_eq!(
+        user.get_envs()
+            .filter(|(k, _)| *k == "EXTRA")
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>(),
+        [Some(OsStr::new("one"))]
+    );
+    assert!(
+        user.get_envs()
+            .any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v == Some(OsStr::new("force")))
+    );
     assert!(user.get_envs().any(|(k, _)| k == "some.name"));
     assert!(!user.get_envs().any(|(k, _)| k == "HOME"));
     let explicit = SshConfig::new("h")

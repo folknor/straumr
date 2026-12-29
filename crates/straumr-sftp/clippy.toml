@@ -6,6 +6,8 @@
 # directions, which the peer can do at any moment. docs/lints.md says what to do instead.
 # `allow-invalid` is for what a platform or a feature lacks.
 disallowed-methods = [
+    { path = "std::env::var", reason = "use the environment supplied to SSH preparation" },
+    { path = "std::env::vars", reason = "snapshot only at SSH preparation" },
     { path = "std::env::var_os", reason = "use the environment supplied to SSH preparation" },
     { path = "std::env::vars_os", reason = "snapshot only at SSH preparation" },
     { path = "std::env::current_dir", reason = "resolve paths at SSH preparation or local transfer start" },

@@ -112,8 +112,8 @@ impl SshConfig {
 /// alias or else the host, which main in ssh.c has replaced, lowercased and made canonical.
 ///
 /// This covers what is ordinary. What is known to depend on more, such as expansion, is
-/// refused, since the login could fail with a password that is right. It does not foresee an IPv6
-/// address that `ssh` leaves as it was written, since `AddressFamily` excludes it.
+/// refused, since the login could fail with a password that is right. This includes a family
+/// selection that could leave an IPv6 address in its original spelling.
 pub(super) fn asked_host(
     host: Host<'_>,
     options: &[(String, String)],

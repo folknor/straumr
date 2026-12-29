@@ -20,7 +20,7 @@
 //! nobody can read it while `ssh` runs.
 
 use crate::limits::LINE_MAX;
-use crate::ssh::RejectedOption;
+use crate::options::RejectedOption;
 
 /// The functions of OpenSSH that are made to mark what they say, and their files.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,18 +242,7 @@ impl Login {
                     .or_else(|| content.strip_prefix("command-line: "))
                     .unwrap_or(content);
                 if let Some(option) = diagnostic.strip_prefix("Bad configuration option: ") {
-                    self.hint = match option {
-                        s if s.eq_ignore_ascii_case("permitremoteopen") => {
-                            Some(RejectedOption::PermitRemoteOpen)
-                        }
-                        s if s.eq_ignore_ascii_case("logverbose") => {
-                            Some(RejectedOption::LogVerbose)
-                        }
-                        s if self.reads_config && s.eq_ignore_ascii_case("stdinnull") => {
-                            Some(RejectedOption::StdinNull)
-                        }
-                        _ => None,
-                    };
+                    self.hint = RejectedOption::hint(option, self.reads_config);
                 }
             }
             if self.phase == Phase::LoggingIn && is_cut_success(content) {

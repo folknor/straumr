@@ -188,28 +188,7 @@ fn standalone_settings_hide_paths() {
     assert!(!format!("{key:?}{key:#?}{file:?}{file:#?}").contains("secret-path"));
 }
 
-/// A minimum-version option named in a diagnostic on shared standard error.
-/// This is a hint only. A jump host or the server can supply that text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum RejectedOption {
-    /// The command sets `PermitRemoteOpen` even in isolated mode.
-    PermitRemoteOpen,
-    /// Commands reading configuration files also set `StdinNull`.
-    StdinNull,
-    /// Login diagnostics use `LogVerbose`.
-    LogVerbose,
-}
-
-impl RejectedOption {
-    /// Minimum OpenSSH release required by this client for the named option.
-    pub fn required_version(self) -> &'static str {
-        match self {
-            Self::PermitRemoteOpen | Self::LogVerbose => "8.5",
-            Self::StdinNull => "8.7",
-        }
-    }
-}
+use crate::options::{RejectedOption, TIMEOUT};
 
 /// How to reach a server with the system's `ssh`.
 ///
@@ -263,7 +242,7 @@ impl ValidatedSshConfig {
 fn connect_timeout_arg(command: &mut Command, timeout: Duration) {
     // OpenSSH accepts whole seconds. The driver enforces the precise deadline.
     let seconds = timeout.as_secs() + u64::from(timeout.subsec_nanos() != 0);
-    command.arg("-o").arg(format!("ConnectTimeout={seconds}"));
+    command.arg("-o").arg(format!("{TIMEOUT}={seconds}"));
 }
 
 impl fmt::Debug for SshConfig {
@@ -323,7 +302,10 @@ impl SshCommand {
     fn render(self, log_verbose: Option<&str>) -> Command {
         let mut command = Command::new(self.template.program.0);
         if let Some(log_verbose) = log_verbose {
-            command.arg("-o").arg(format!("LogVerbose={log_verbose}"));
+            command.arg("-o").arg(format!(
+                "{}={log_verbose}",
+                RejectedOption::LogVerbose.name()
+            ));
         }
         connect_timeout_arg(&mut command, self.connect_timeout.get());
         command.args(self.template.args);
@@ -491,6 +473,7 @@ impl SshConfig {
     /// Replace the parent environment for program lookup and inheritance.
     /// Missing names stay absent. The last value wins, ignoring ASCII case
     /// on Windows. Isolated commands still inherit only the selected names.
+    /// The launch always replaces SSH_ASKPASS and SSH_ASKPASS_REQUIRE.
     /// Trust these values as you would the environment of this process.
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
@@ -547,6 +530,26 @@ impl SshConfig {
                 ));
             }
         }
+        for (index, (name, value)) in self.options.iter().enumerate() {
+            if name.is_empty() {
+                return Err(Error::config(
+                    Setting::OptionName(index),
+                    SettingFault::Empty,
+                ));
+            }
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(Error::config(
+                    Setting::OptionName(index),
+                    SettingFault::NotAlphanumeric,
+                ));
+            }
+            if value.contains(['\r', '\n', '\0']) {
+                return Err(Error::config(
+                    Setting::OptionValue(index),
+                    SettingFault::LineBreakOrNul,
+                ));
+            }
+        }
         let mut paths = Paths::new(self.base.as_deref())?;
         let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut args = Vec::new();
@@ -563,7 +566,7 @@ impl SshConfig {
         // Options in front win, so these hold against everything after them. That
         // goes for `-p` and `-l` too, which an earlier `-o Port` or `-o User`
         // would silently replace.
-        let mut fixed = vec!["ConnectTimeout", "LogVerbose"];
+        let mut fixed = vec![TIMEOUT, RejectedOption::LogVerbose.name()];
         if let Some(port) = self.port {
             fixed.push("Port");
             if port == 0 {
@@ -592,7 +595,7 @@ impl SshConfig {
         set("ClearAllForwardings", "yes");
         // This minimum-version option is inert with all forwards cleared. Older
         // clients fail in their option parser before they can prompt on a tty.
-        set("PermitRemoteOpen", "none");
+        set(RejectedOption::PermitRemoteOpen.name(), "none");
         set("ForwardAgent", "no");
         set("ForwardX11", "no");
         set("ControlMaster", "no");
@@ -607,9 +610,9 @@ impl SshConfig {
                 HostKeyPolicy::AcceptNew => "accept-new",
             },
         );
-        if !isolated {
+        if RejectedOption::StdinNull.applies(!isolated) {
             set("RemoteCommand", "none");
-            set("StdinNull", "no");
+            set(RejectedOption::StdinNull.name(), "no");
             set("ForkAfterAuthentication", "no");
         }
         if let Some(path) = &self.known_hosts {
@@ -655,24 +658,6 @@ impl SshConfig {
             },
         );
         for (index, (name, value)) in self.options.iter().enumerate() {
-            if name.is_empty() {
-                return Err(Error::config(
-                    Setting::OptionName(index),
-                    SettingFault::Empty,
-                ));
-            }
-            if !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Err(Error::config(
-                    Setting::OptionName(index),
-                    SettingFault::NotAlphanumeric,
-                ));
-            }
-            if value.contains(['\r', '\n', '\0']) {
-                return Err(Error::config(
-                    Setting::OptionValue(index),
-                    SettingFault::LineBreakOrNul,
-                ));
-            }
             if fixed.iter().any(|key| name.eq_ignore_ascii_case(key)) {
                 return Err(Error::config(
                     Setting::OptionName(index),
@@ -691,7 +676,7 @@ impl SshConfig {
         let environment = if isolated {
             self.isolated_environment(&parent)
         } else {
-            parent.into_owned()
+            parent
         };
         Ok(CommandTemplate {
             program,
@@ -716,23 +701,31 @@ impl SshConfig {
         clippy::disallowed_methods,
         reason = "the process snapshot is the default input at preparation"
     )]
-    fn variables(&self) -> Result<std::borrow::Cow<'_, Variables>> {
-        if let Some(vars) = &self.environment {
-            for (index, (key, value)) in vars.iter().enumerate() {
-                if key.is_empty()
-                    || key.as_encoded_bytes().iter().any(|b| matches!(b, 0 | b'='))
-                    || value.as_encoded_bytes().contains(&0)
-                {
-                    return Err(Error::config(
-                        Setting::EnvironmentEntry(index),
-                        SettingFault::InvalidEnvironment,
-                    ));
-                }
+    fn variables(&self) -> Result<Variables> {
+        let vars = self
+            .environment
+            .clone()
+            .unwrap_or_else(|| std::env::vars_os().collect());
+        let mut unique = std::collections::BTreeMap::new();
+        for (index, (key, value)) in vars.into_iter().enumerate() {
+            if key.is_empty()
+                || key.as_encoded_bytes().iter().any(|b| matches!(b, 0 | b'='))
+                || value.as_encoded_bytes().contains(&0)
+            {
+                return Err(Error::config(
+                    Setting::EnvironmentEntry(index),
+                    SettingFault::InvalidEnvironment,
+                ));
             }
-            Ok(std::borrow::Cow::Borrowed(vars))
-        } else {
-            Ok(std::borrow::Cow::Owned(std::env::vars_os().collect()))
+            let mut identity = key.clone();
+            if cfg!(windows) {
+                identity.make_ascii_uppercase();
+            }
+            if identity != "SSH_ASKPASS" && identity != "SSH_ASKPASS_REQUIRE" {
+                unique.insert(identity, (key, value));
+            }
         }
+        Ok(unique.into_values().collect())
     }
 
     fn isolated_environment(&self, vars: &Variables) -> Variables {

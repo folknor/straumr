@@ -12,8 +12,10 @@ mod local;
 mod locks;
 mod login;
 pub mod model;
+mod options;
 mod process;
 pub mod session;
+pub use options::RejectedOption;
 mod ssh;
 mod text;
 #[cfg(feature = "tokio")]
@@ -38,8 +40,8 @@ pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatV
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
-    AnswerSource, Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, RejectedOption, Secret, SshCommand,
-    SshConfig, SshConfigFile, ValidatedSshConfig,
+    AnswerSource, Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, Secret, SshCommand, SshConfig,
+    SshConfigFile, ValidatedSshConfig,
 };
 pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which [`SessionOptions::entropy`] takes.

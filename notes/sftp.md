@@ -185,29 +185,11 @@ The Tokio connection path does synchronous path metadata, file opening, environm
 
 **Two entry points choose when configuration becomes real.** `connect_with` in each driver re-resolves paths, environment and executable on every attempt. `connect_validated` reuses a snapshot. The latter still leaves relative PATH entries for subprocesses, raw option paths, child working directory, user SSH files and the contents of named files live. `base_directory` explicitly excludes relative PATH entries and the child. A service can validate once and get different helper behavior after a directory change. Make a prepared launch the ordinary driver input, separate the convenience that snapshots now, and offer a pinned child directory and explicit search base. Test both in isolated processes with different working directories, including empty and absent PATH. A type can enforce which inputs were captured. It cannot freeze files that SSH reopens.
 
-## SFT-048 - The environment follows two rules
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Environment precedence has two implementations.** In `ssh.rs`, `variable` reverse-searches with ASCII case folding on Windows for PATH and isolated inheritance. Nonisolated inheritance passes all duplicates to `Command::envs` and delegates key identity and replacement to the platform. The documented last-value rule is tested for PATH in isolated mode, with no equivalent assertion for the full environment. Explicit entries are validated, the ambient snapshot bypasses the same validation. `inherit_env` is validated even where it does nothing, and names such as SSH_ASKPASS can be requested only to be overwritten during render. Normalize once into an environment with a single lookup and iteration policy, mark reserved names there and check duplicated, empty, absent, case-variant and overridden entries against the actual child environment in both modes. Keep the crate Clippy bans and include the UTF-8 environment getters as well as the OS-string ones.
-
 ## SFT-049 - A program that is not found gives no reason
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 **Executable lookup loses the reason for absence.** `Paths::resolve_program` discards every relative resolution and executable error in PATH, including failure to obtain the current directory. An unusable default /usr/bin/ssh also silently switches to PATH. `printenv_program` tries only /usr/bin/printenv and /bin/printenv, merging missing, inaccessible and unusable into NoBuiltInAskpass. The explicit program and askpass settings are useful escape hatches. On Unix `executable` rejects only ACCESS from accessat, accepting all other errors after the mode-bit check. Several targets skip the effective access check entirely. Windows checks regular files and appends .exe only on bare searches. A candidate can therefore fail later at spawn or helper invocation. Give lookup a platform policy with injectable candidate roots and access results. Keep a redacted candidate index, stage and cause on exhaustion, distinguish unsupported checks from actual errors, and test fallback, unsupported, permission and unexpected errors separately. Do not dump PATH or candidate names.
-
-## SFT-052 - Names of ssh's options are spelled in several places
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The SSH vocabulary is split.** ConnectTimeout and LogVerbose are reserved in `template` and independently formatted later. PermitRemoteOpen, StdinNull and LogVerbose have command spellings, lowercase matches in `Login::read_line`, and version facts in `RejectedOption::required_version`. The config-only condition for StdinNull is repeated. NumberOfPasswordPrompts is set to one in two branches. `SshCommand::into_command` omits marks while `launch` adds them, so submitting the extracted command through from_command loses the built-in login classifier. Use option descriptors for emission, reservation, hint recognition, applicability and minimum release, and a distinct raw-command escape. Test each emitted option against its own rejection and both config modes. Keep independent recorded SSH lines and version fixtures as external oracles. As docs/lints.md observes, a blanket ban on version literals would also catch legitimate history in login.rs.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`SshConfig::template` emits PermitRemoteOpen always and StdinNull when reading configuration. `SshCommand::launch/render` emits LogVerbose for a managed launch, including the value none when marks are disabled. `Login::read_line` independently spells these three names and reconstructs the StdinNull condition from `reads_config`. `RejectedOption::required_version` maps the same identities to version strings. They agree for managed launches. The tests in `src/login.rs` repeat the three name/version pairs. The two late-bound names ConnectTimeout and LogVerbose are also manually reserved in `template` and spelled again at emission. The ordinary `set` closure already derives reservations from emission, which is a good property to extend.
-
-Give the known options one typed identity with spelling, multiplicity, and optional version hint. Build an ordered plan of actual emissions, including slots filled at launch. Derive the reserved set and recognized hints from it. Keep unknown caller options open, ordered and indexed. Preserve the difference between a raw `into_command` and a managed launch. A hint remains a hint even if its spelling matches. It never proves a login refusal.
 
 ## SFT-054 - The built-in helper answers more questions than it says
 
