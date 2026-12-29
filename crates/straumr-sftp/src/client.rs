@@ -15,6 +15,8 @@
 
 mod atomic;
 mod paths;
+mod prepared;
+use prepared::Prepared;
 mod transfer;
 use atomic::Atomic;
 use std::future::poll_fn;
@@ -603,13 +605,9 @@ impl<T: Transport> Client<T> {
 
     /// Ask for a change. Its entry is there once the request is queued, with
     /// nothing in between that waits.
-    async fn ask<R>(
-        &mut self,
-        change: Mutation,
-        cell: Option<CreationCell>,
-        request: Call<'_, R>,
-    ) -> Res<u64> {
-        let ticket = self.admit(request.erase()).await?;
+    async fn ask(&mut self, prepared: Prepared<'_>, cell: Option<CreationCell>) -> Res<u64> {
+        let ticket = self.admit(prepared.call()).await?;
+        let change = prepared.receipt();
         // An atomic upload accounts for all it does by itself.
         let listed = self.atomic.is_none();
         let state = State::Waiting(ticket);
@@ -648,8 +646,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// Ask for a change and wait for the answer.
-    async fn change<R>(&mut self, change: Mutation, request: Call<'_, R>) -> Res<()> {
-        let id = self.ask(change, None, request).await?;
+    async fn change(&mut self, prepared: Prepared<'_>) -> Res<()> {
+        let id = self.ask(prepared, None).await?;
         self.accepted(id).await
     }
 
@@ -931,14 +929,10 @@ impl<T: Transport> Client<T> {
         attrs: &Attrs,
         creates_for: Option<&mut UploadCheckpoint>,
     ) -> Res<()> {
-        let change = Mutation::Open {
-            path: path.clone(),
-            options,
-            attrs: Box::new(attrs.clone()),
-        };
         let cell = creates_for.as_deref().map(UploadCheckpoint::witness);
-        let request = calls::open(path, options, attrs);
-        let id = self.ask(change, cell.clone(), request).await?;
+        let id = self
+            .ask(Prepared::open(path, options, attrs), cell.clone())
+            .await?;
         if let (Some(checkpoint), Some(cell)) = (creates_for, cell) {
             checkpoint.asked(cell);
         }
@@ -967,31 +961,19 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    async fn simple_file(
-        &mut self,
-        file: &RemoteFile,
-        change: Mutation,
-        request: Call<'_, ()>,
-    ) -> Res<()> {
+    async fn simple_file(&mut self, file: &RemoteFile, prepared: Prepared<'_>) -> Res<()> {
         self.settle().await?;
         self.check_file(file)?;
-        self.change(change, request).await
+        self.change(prepared).await
     }
 
     pub(crate) async fn set_file_attrs(&mut self, file: &RemoteFile, attrs: &Attrs) -> Res<()> {
-        let change = Mutation::SetFileAttrs {
-            path: file.path.clone(),
-            attrs: Box::new(attrs.clone()),
-        };
-        let request = calls::fset_stat(&file.handle, attrs);
-        self.simple_file(file, change, request).await
+        self.simple_file(file, Prepared::fset_stat(&file.path, &file.handle, attrs))
+            .await
     }
 
     pub(crate) async fn sync_file(&mut self, file: &RemoteFile) -> Res<()> {
-        let change = Mutation::SyncFile {
-            path: file.path.clone(),
-        };
-        self.simple_file(file, change, calls::fsync(&file.handle))
+        self.simple_file(file, Prepared::fsync(&file.path, &file.handle))
             .await
     }
 
@@ -1113,23 +1095,17 @@ impl<T: Transport> Client<T> {
         chunk: &[u8],
         entry: &mut Option<u64>,
     ) -> Res<()> {
-        let request = calls::write(&file.handle, offset + confirmed, chunk);
-        let submitted = confirmed + chunk.len() as u64;
         let id = if let Some(id) = *entry {
+            let request = calls::write(&file.handle, offset + confirmed, chunk);
             let ticket = self.admit(request.erase()).await?;
-            self.changes.write_on(id, submitted, ticket);
+            self.changes
+                .write_on(id, confirmed + chunk.len() as u64, ticket);
             id
         } else {
-            let change = Mutation::Write {
-                path: file.path.clone(),
-                placement: if file.options.appends() {
-                    crate::Placement::Append
-                } else {
-                    crate::Placement::At(offset)
-                },
-                progress: crate::WriteProgress::first(length as u64, submitted),
-            };
-            *entry.insert(self.ask(change, None, request).await?)
+            *entry.insert(
+                self.ask(Prepared::write(file, offset, length, chunk), None)
+                    .await?,
+            )
         };
         self.accepted(id).await
     }

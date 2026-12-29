@@ -3,9 +3,9 @@ use super::*;
 impl<T: Transport> Client<T> {
     // Requests on paths.
 
-    async fn simple(&mut self, change: Mutation, request: Call<'_, ()>) -> Res<()> {
+    async fn simple(&mut self, prepared: Prepared<'_>) -> Res<()> {
         self.settle().await?;
-        self.change(change, request).await
+        self.change(prepared).await
     }
 
     async fn attrs(&mut self, path: &RemotePath, request: Call<'_, Attrs>) -> Res<Attrs> {
@@ -57,30 +57,20 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &Attrs) -> Res<()> {
-        let change = Mutation::SetAttrs {
-            path: path.clone(),
-            attrs: Box::new(attrs.clone()),
-        };
-        self.simple(change, calls::set_stat(path, attrs)).await
+        self.simple(Prepared::set_stat(path, attrs)).await
     }
 
     pub(crate) async fn remove_file(&mut self, path: &RemotePath) -> Res<()> {
-        let change = Mutation::RemoveFile { path: path.clone() };
-        self.simple(change, calls::remove(path)).await
+        self.simple(Prepared::remove(path)).await
     }
 
     pub(crate) async fn remove_dir(&mut self, path: &RemotePath) -> Res<()> {
-        let change = Mutation::RemoveDir { path: path.clone() };
-        self.simple(change, calls::rmdir(path)).await
+        self.simple(Prepared::rmdir(path)).await
     }
 
     pub(crate) async fn create_dir(&mut self, path: &RemotePath, mode: Option<Mode>) -> Res<()> {
         let attrs = mode.map(Attrs::with_permissions).unwrap_or_default();
-        let change = Mutation::CreateDir {
-            path: path.clone(),
-            mode,
-        };
-        self.simple(change, calls::mkdir(path, &attrs)).await
+        self.simple(Prepared::mkdir(path, &attrs)).await
     }
 
     pub(crate) async fn create_dir_all(&mut self, path: &RemotePath) -> Res<()> {
@@ -122,35 +112,19 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) async fn rename(&mut self, paths: PathPair<'_>) -> Res<()> {
-        let change = Mutation::Rename {
-            from: paths.from.clone(),
-            to: paths.to.clone(),
-        };
-        self.simple(change, calls::rename(paths)).await
+        self.simple(Prepared::rename(paths)).await
     }
 
     pub(crate) async fn posix_rename(&mut self, paths: PathPair<'_>) -> Res<()> {
-        let change = Mutation::PosixRename {
-            from: paths.from.clone(),
-            to: paths.to.clone(),
-        };
-        self.simple(change, calls::posix_rename(paths)).await
+        self.simple(Prepared::posix_rename(paths)).await
     }
 
     pub(crate) async fn hard_link(&mut self, paths: PathPair<'_>) -> Res<()> {
-        let change = Mutation::HardLink {
-            from: paths.from.clone(),
-            to: paths.to.clone(),
-        };
-        self.simple(change, calls::hard_link(paths)).await
+        self.simple(Prepared::hard_link(paths)).await
     }
 
     pub(crate) async fn symlink(&mut self, target: &SymlinkTarget, link: &RemotePath) -> Res<()> {
-        let change = Mutation::Symlink {
-            target: target.clone(),
-            link: link.clone(),
-        };
-        self.simple(change, calls::symlink(target, link)).await
+        self.simple(Prepared::symlink(target, link)).await
     }
 
     pub(crate) async fn stat_vfs(&mut self, path: &RemotePath) -> Res<StatVfs> {

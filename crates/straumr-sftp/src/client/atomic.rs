@@ -12,10 +12,10 @@ enum Publish {
 }
 
 impl Publish {
-    fn call(self, paths: PathPair<'_>) -> Call<'_, ()> {
+    fn prepare(self, paths: PathPair<'_>) -> Prepared<'_> {
         match self {
-            Self::Exclusive => calls::rename(paths),
-            Self::Replace => calls::posix_rename(paths),
+            Self::Exclusive => Prepared::rename(paths),
+            Self::Replace => Prepared::posix_rename(paths),
         }
     }
 }
@@ -68,13 +68,9 @@ impl Atomic {
 
 impl<T: Transport> Client<T> {
     /// Ask for one of the requests that move an atomic upload on.
-    async fn ask_step<R>(
-        &mut self,
-        step: AtomicStep,
-        change: Mutation,
-        request: Call<'_, R>,
-    ) -> Res<u64> {
-        let ticket = self.admit(request.erase()).await?;
+    async fn ask_step(&mut self, step: AtomicStep, prepared: Prepared<'_>) -> Res<u64> {
+        let ticket = self.admit(prepared.call()).await?;
+        let change = prepared.receipt();
         let state = State::Waiting(ticket);
         Ok(self.changes.push(change, false, Some(step), None, state))
     }
@@ -140,9 +136,8 @@ impl<T: Transport> Client<T> {
             return Ok(());
         };
         let path = atomic.temporary.clone();
-        let change = Mutation::RemoveFile { path: path.clone() };
         // Queued after the close of the temporary file.
-        self.ask_step(AtomicStep::Remove, change, calls::remove(&path))
+        self.ask_step(AtomicStep::Remove, Prepared::remove(&path))
             .await?;
         self.set_phase(Phase::Removing);
         self.settle_changes().await
@@ -162,10 +157,11 @@ impl<T: Transport> Client<T> {
         };
         // The selector depends only on the publication policy.
         if let Some(extension) = publish
-            .call(PathPair {
+            .prepare(PathPair {
                 from: path,
                 to: path,
             })
+            .call()
             .extension()
         {
             self.session.require_extension(extension)?;
@@ -180,20 +176,15 @@ impl<T: Transport> Client<T> {
                 })
                 .map_err(Error::RandomUnavailable)
         })?;
-        let commit = publish.call(PathPair {
+        let commit = publish.prepare(PathPair {
             from: &temporary,
             to: path,
         });
-        commit.check_size()?;
+        commit.call().check_size()?;
         let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write().create_new();
-        let change = Mutation::Open {
-            path: temporary.clone(),
-            options: access,
-            attrs: Box::new(attrs.clone()),
-        };
-        let open = calls::open(&temporary, access, &attrs);
-        let id = self.ask_step(AtomicStep::Open, change, open).await?;
+        let open = Prepared::open(&temporary, access, &attrs);
+        let id = self.ask_step(AtomicStep::Open, open).await?;
         self.interrupted = None;
         self.atomic = Some(Atomic {
             id,
@@ -230,7 +221,7 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
-        commit: Call<'_, ()>,
+        commit: Prepared<'_>,
     ) -> Res<u64> {
         self.accepted(id).await?;
         let handle = self.transient.last().cloned().ok_or(NO_HANDLE)?;
@@ -243,13 +234,7 @@ impl<T: Transport> Client<T> {
         // extension. OpenSSH can miss one where it cannot make a hard link. The
         // hard link extension never would, but not every server has it, and there
         // it would fail for good.
-        let (from, to) = (temporary.clone(), path.clone());
-        let change = if commit.extension().is_some() {
-            Mutation::PosixRename { from, to }
-        } else {
-            Mutation::Rename { from, to }
-        };
-        let id = self.ask_step(AtomicStep::Commit, change, commit).await?;
+        let id = self.ask_step(AtomicStep::Commit, commit).await?;
         self.set_phase(Phase::Committing);
         match self.answer(id).await? {
             Ok(()) => Ok(sent),

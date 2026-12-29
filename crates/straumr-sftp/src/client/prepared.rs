@@ -1,0 +1,175 @@
+//! The request borrows what the caller holds. Only the receipt outlives admission.
+use super::*;
+
+pub(super) struct Prepared<'a> {
+    call: Call<'a, Answer>,
+    receipt: Mutation,
+}
+
+fn sent(attrs: &Attrs) -> Box<Attrs> {
+    Box::new(Attrs {
+        file_type: None,
+        ..attrs.clone()
+    })
+}
+
+impl<'a> Prepared<'a> {
+    fn new<R>(call: Call<'a, R>, receipt: Mutation) -> Self {
+        Self {
+            call: call.erase(),
+            receipt,
+        }
+    }
+
+    pub(super) fn call(&self) -> Call<'a, Answer> {
+        self.call
+    }
+    pub(super) fn receipt(self) -> Mutation {
+        self.receipt
+    }
+
+    pub(super) fn open(path: &'a RemotePath, options: OpenOptions, attrs: &'a Attrs) -> Self {
+        Self::new(
+            calls::open(path, options, attrs),
+            Mutation::Open {
+                path: path.clone(),
+                options,
+                attrs: sent(attrs),
+            },
+        )
+    }
+
+    pub(super) fn set_stat(path: &'a RemotePath, attrs: &'a Attrs) -> Self {
+        Self::new(
+            calls::set_stat(path, attrs),
+            Mutation::SetAttrs {
+                path: path.clone(),
+                attrs: sent(attrs),
+            },
+        )
+    }
+
+    pub(super) fn fset_stat(path: &RemotePath, handle: &'a Handle, attrs: &'a Attrs) -> Self {
+        Self::new(
+            calls::fset_stat(handle, attrs),
+            Mutation::SetFileAttrs {
+                path: path.clone(),
+                attrs: sent(attrs),
+            },
+        )
+    }
+
+    pub(super) fn fsync(path: &RemotePath, handle: &'a Handle) -> Self {
+        Self::new(
+            calls::fsync(handle),
+            Mutation::SyncFile { path: path.clone() },
+        )
+    }
+
+    pub(super) fn close(path: &RemotePath, handle: &'a Handle) -> Self {
+        Self::new(
+            calls::close(handle),
+            Mutation::CloseFile { path: path.clone() },
+        )
+    }
+
+    pub(super) fn remove(path: &'a RemotePath) -> Self {
+        Self::new(
+            calls::remove(path),
+            Mutation::RemoveFile { path: path.clone() },
+        )
+    }
+
+    pub(super) fn rmdir(path: &'a RemotePath) -> Self {
+        Self::new(
+            calls::rmdir(path),
+            Mutation::RemoveDir { path: path.clone() },
+        )
+    }
+
+    pub(super) fn mkdir(path: &'a RemotePath, attrs: &'a Attrs) -> Self {
+        Self::new(
+            calls::mkdir(path, attrs),
+            Mutation::CreateDir {
+                path: path.clone(),
+                mode: attrs.permissions,
+            },
+        )
+    }
+
+    pub(super) fn rename(paths: PathPair<'a>) -> Self {
+        Self::new(
+            calls::rename(paths),
+            Mutation::Rename {
+                from: paths.from.clone(),
+                to: paths.to.clone(),
+            },
+        )
+    }
+
+    pub(super) fn posix_rename(paths: PathPair<'a>) -> Self {
+        Self::new(
+            calls::posix_rename(paths),
+            Mutation::PosixRename {
+                from: paths.from.clone(),
+                to: paths.to.clone(),
+            },
+        )
+    }
+
+    pub(super) fn hard_link(paths: PathPair<'a>) -> Self {
+        Self::new(
+            calls::hard_link(paths),
+            Mutation::HardLink {
+                from: paths.from.clone(),
+                to: paths.to.clone(),
+            },
+        )
+    }
+
+    pub(super) fn symlink(target: &'a SymlinkTarget, link: &'a RemotePath) -> Self {
+        Self::new(
+            calls::symlink(target, link),
+            Mutation::Symlink {
+                target: target.clone(),
+                link: link.clone(),
+            },
+        )
+    }
+
+    pub(super) fn write(file: &'a RemoteFile, offset: u64, length: usize, chunk: &'a [u8]) -> Self {
+        let placement = if file.options.appends() {
+            crate::Placement::Append
+        } else {
+            crate::Placement::At(offset)
+        };
+        Self::new(
+            calls::write(&file.handle, offset, chunk),
+            Mutation::Write {
+                path: file.path.clone(),
+                placement,
+                progress: crate::WriteProgress::first(length as u64, chunk.len() as u64),
+            },
+        )
+    }
+}
+
+#[test]
+fn a_receipt_keeps_only_settable_attributes() {
+    let path = RemotePath::new("x").unwrap();
+    let attrs = Attrs {
+        file_type: Some(FileType::Other(0)),
+        ..Attrs::with_size(7)
+    };
+    for prepared in [
+        Prepared::open(&path, OpenOptions::write().truncate(), &attrs),
+        Prepared::set_stat(&path, &attrs),
+    ] {
+        match prepared.receipt() {
+            Mutation::Open { attrs, .. } | Mutation::SetAttrs { attrs, .. } => {
+                assert_eq!(*attrs, Attrs::with_size(7))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

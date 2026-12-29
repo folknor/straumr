@@ -49,16 +49,6 @@ On input, `Message::decode_reusing` admits a numeric range plus EXTENDED_REPLY, 
 
 Move operation identity to the protocol. Give each changing request one constructor that produces its call and change record together, deriving the operation once. Keep the operation with the recorded request after the ticket goes away. Make the common description supply the display name and extension requirement too. `Request::extension` currently has a wildcard for all ordinary requests. The encoder already consumes its answer, so there is no competing extension lookup in that encoder.
 
-## SFT-004 - A described change can differ from what was sent
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`Mutation::operation` and `Request::operation` independently name the same request. The pairing is manually constructed in the path methods in `client/paths.rs`, `open_changing`, `set_file_attrs`, `sync_file`, `begin_close` with `finish_close`, `write_part`, the two queued-close routes through `Changes::send_one/send_queued`, `transfer/upload.rs::set_handle_attrs/send_file` and `atomic.rs::remove_temporary/upload_atomic_inner`. `Client::ask`, `change` and `ask_step` accept the description and the call independently. Erasure discards the return-type distinction. A different path, operation, mode or operand order in the description still compiles. Upload data uses a checkpoint instead and hardcodes Op::Write for refusal.
-
-I found no swapped request pair. There is a real representational discrepancy. `Mutation::{Open,SetAttrs,SetFileAttrs}` can retain a supplied `Attrs.file_type` that the encoder deliberately ignores. A dropped change can describe more than went on the wire. Also `Mutation::path` and `Client::refusal` select the old name for rename, while atomic commit reconstructs Error::Status with the destination. That difference is useful to the user of upload_atomic. Make the public subject an explicit part of the operation context, independent of the two wire operands.
-
-Use a prepared mutation that borrows the actual operands and yields both the typed call and an owned receipt on admission. Retain only the evidence needed after cancellation. A write receipt needs its range and progress, never the file contents. Derive the operation from the same row, and give handle operations a subject from the owning file. Keep separate reporting policies for ordinary calls, checkpointed writes, dropped files and atomic steps. Neither a generic Call nor a free-standing Mutation should suffice to submit a tracked change.
-
 ## SFT-007 - Ids of sessions, requests, changes and positions are plain numbers
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*

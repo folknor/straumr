@@ -133,12 +133,7 @@ impl<T: Transport> Client<T> {
         handle: &Handle,
         attrs: Attrs,
     ) -> Res<()> {
-        let request = calls::fset_stat(handle, &attrs);
-        let change = Mutation::SetFileAttrs {
-            path: path.clone(),
-            attrs: Box::new(attrs.clone()),
-        };
-        self.change(change, request).await
+        self.change(Prepared::fset_stat(path, handle, &attrs)).await
     }
 
     /// Write the source to an open file and close it.
@@ -186,12 +181,10 @@ impl<T: Transport> Client<T> {
             self.set_handle_attrs(path, handle, attrs).await?;
         }
         if options.fsync {
-            let change = Mutation::SyncFile { path: path.clone() };
-            self.change(change, calls::fsync(handle)).await?;
+            self.change(Prepared::fsync(path, handle)).await?;
         }
         // Some servers report a full disk or quota only here.
-        let change = Mutation::CloseFile { path: path.clone() };
-        let id = self.ask(change, None, calls::close(handle)).await?;
+        let id = self.ask(Prepared::close(path, handle), None).await?;
         self.transient.retain(|other| other != handle);
         self.accepted(id).await
     }
