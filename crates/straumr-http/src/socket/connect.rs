@@ -389,19 +389,28 @@ pub(super) async fn connect(
     .await
 }
 
-/// The address of a Unix socket, or `None` for a path that cannot be one: empty,
-/// too long, or with a zero byte. Linux names sockets outside the file system by
-/// a zero byte in front.
+/// Prepare an absolute path or a Linux/Android abstract name once.
 #[cfg(all(unix, feature = "high-level-client"))]
-pub(crate) fn unix_address(path: &std::path::Path) -> Option<socket2::SockAddr> {
+pub(crate) fn unix_address(
+    path: &std::path::Path,
+) -> Result<socket2::SockAddr, crate::InvalidRequest> {
+    use crate::InvalidRequest::*;
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     let outside =
         cfg!(any(target_os = "linux", target_os = "android")) && bytes.first() == Some(&0);
-    if bytes.is_empty() || !outside && bytes.contains(&0) {
-        return None;
+    if bytes.is_empty() {
+        return Err(EmptySocketPath);
     }
-    socket2::SockAddr::unix(path).ok()
+    if !outside {
+        if bytes.contains(&0) {
+            return Err(SocketPathNul);
+        }
+        if !path.is_absolute() {
+            return Err(RelativeSocketPath);
+        }
+    }
+    socket2::SockAddr::unix(path).map_err(|_| SocketPathTooLong)
 }
 
 /// As for TCP. A listener whose queue is full makes Linux say `WouldBlock` at
@@ -599,12 +608,14 @@ mod tests {
     #[cfg(all(unix, feature = "high-level-client"))]
     #[test]
     fn a_path_that_names_no_socket_is_no_address() {
-        let long = "x".repeat(200);
-        for path in ["", "a\0b", long.as_str()] {
-            assert!(unix_address(path.as_ref()).is_none(), "{path:?}");
-        }
-        assert!(unix_address("a.sock".as_ref()).is_some());
         let outside = cfg!(any(target_os = "linux", target_os = "android"));
-        assert_eq!(unix_address("\0a\0b".as_ref()).is_some(), outside);
+        assert_eq!(unix_address("\0a\0b".as_ref()).is_ok(), outside);
+        for len in 1..=200 {
+            let name = format!("/{}", "x".repeat(len));
+            assert_eq!(
+                unix_address(name.as_ref()).is_ok(),
+                socket2::SockAddr::unix(&name).is_ok()
+            );
+        }
     }
 }

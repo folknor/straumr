@@ -95,14 +95,6 @@ ClientSetting now identifies refused limits and InvalidSetting retains the proto
 
 `DialOptions::default` already describes the resolver, DNS permits, stagger and keepalive. HTTP splits these across `Config` and `ClientLimits` and reconstructs the options when building a target in `client.rs`. WebSocket `Dialer` holds the options together. The values largely share constants and `DnsPool::default` already owns the shared pool. The duplicated decision is which settings belong to one dial and how to assemble them. Give Config a DialOptions field and pass it whole. Keep a fresh diagnostic connection identity for each dial. Do not move the request's overall cutoff into reusable options.
 
-## CLI-027 - A Unix path is checked at the first request and depends on the working directory
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`src/transport.rs::Unix::check` checks only TLS. `Unix::connect` converts the PathBuf every time. Empty paths, forbidden NULs and an overlong address pass Config validation. `tests/driver/unix.rs::an_unusable_unix_path_is_a_setting` constructs a client and expects the first send to fail. `socket/connect.rs::unix_address` collapses its own checks and socket2's length error to None. There is no way to distinguish the reasons. A relative name such as the accepted `a.sock` is resolved by the OS at each connect. After a working-directory change new connections may reach a different listener while pooled ones still reach the old one.
-
-Make Unix construction fallible and retain a prepared address. Require absolute filesystem names or accept an explicit base directory and validate the joined bytes. Preserve Linux and Android abstract names separately, including embedded zeros. Avoid requiring that the listener already exist. Return a path-free reason distinguishing empty, NUL, relative and too long. Enforce with constructor and client validation tests, boundary lengths from socket2 on each OS, an explicit-base test and the existing Debug marker. A well-formed missing socket must still fail during Dial as the integration test expects.
-
 ## CLI-028 - Trust is loaded at the first request, also where there can be none
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

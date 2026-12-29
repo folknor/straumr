@@ -29,7 +29,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         heads
     });
     let c = BlockingClient::new(Config {
-        connector: Arc::new(Unix::new(&path)),
+        connector: Arc::new(Unix::new(&path).unwrap()),
         clock: Some(clock),
         ..setup()
     });
@@ -60,7 +60,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
     // A path with nobody listening fails to connect.
     std::fs::remove_file(&path).unwrap();
     let c = BlockingClient::new(Config {
-        connector: Arc::new(Unix::new(&path)),
+        connector: Arc::new(Unix::new(&path).unwrap()),
         ..setup()
     });
     let error = c.send(Request::get(url).unwrap()).err().unwrap();
@@ -77,22 +77,23 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
 #[cfg(unix)]
 #[test]
 fn an_unusable_unix_path_is_a_setting() {
-    for path in ["", "hunter2\0", &"hunter2".repeat(50)] {
-        let unix = Unix::new(path);
-        assert!(!format!("{unix:?}").contains("hunter2"));
-        let error = BlockingClient::new(Config {
-            connector: Arc::new(unix),
-            ..setup()
-        })
-        .send(Request::get("http://daemon/").unwrap())
-        .err()
-        .unwrap();
+    let base = std::path::Path::new("/var/run");
+    let unix = Unix::new(base.join("hunter2")).unwrap();
+    assert!(!format!("{unix:?}").contains("hunter2"));
+    for (path, reason) in [
+        ("", InvalidRequest::EmptySocketPath),
+        ("hunter2", InvalidRequest::RelativeSocketPath),
+        ("/hunter2\0", InvalidRequest::SocketPathNul),
+        (
+            &format!("/{}", "hunter2".repeat(50)),
+            InvalidRequest::SocketPathTooLong,
+        ),
+    ] {
+        let error = Unix::new(path).unwrap_err();
+        assert!(!format!("{error:?}").contains("hunter2"));
         assert_eq!(error.kind(), ErrorKind::Invalid);
-        let reason = std::error::Error::source(&error).unwrap();
-        assert_eq!(
-            reason.downcast_ref::<InvalidRequest>(),
-            Some(&InvalidRequest::SocketPath)
-        );
+        let cause = std::error::Error::source(&error).unwrap();
+        assert_eq!(cause.downcast_ref::<InvalidRequest>(), Some(&reason));
     }
 }
 
@@ -120,7 +121,7 @@ fn a_full_unix_listener_is_not_waited_for() {
         }
     }
     let config = || Config {
-        connector: Arc::new(Unix::new(&path)),
+        connector: Arc::new(Unix::new(&path).unwrap()),
         ..setup()
     };
     let request = || Request::get("http://daemon/").unwrap();
@@ -162,7 +163,7 @@ fn unix_socket_on_tokio() {
         .unwrap();
     let body = runtime.block_on(async {
         let c = Client::tokio(Config {
-            connector: Arc::new(Unix::new(&path)),
+            connector: Arc::new(Unix::new(&path).unwrap()),
             ..setup()
         });
         let r = c.send(Request::get("http://daemon/v1").unwrap()).await?;
@@ -217,7 +218,7 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         });
         let error = straumr_test_support::watched(straumr_test_support::patience(), move || {
             let config = Config {
-                connector: Arc::new(Unix::new(&path)),
+                connector: Arc::new(Unix::new(&path).unwrap()),
                 connect_timeout: NonZeroDuration::MAX,
                 head_timeout: Duration::MAX,
                 idle_timeout: Duration::MAX,
@@ -269,7 +270,7 @@ fn a_refusal_that_comes_after_a_failed_write_is_the_answer() {
         });
         let (status, body) = straumr_test_support::watched(patience(), move || {
             let config = Config {
-                connector: Arc::new(Unix::new(&path)),
+                connector: Arc::new(Unix::new(&path).unwrap()),
                 // Its time stands still, so a slow machine changes nothing.
                 clock: Some(HandClock::new()),
                 ..Config::default()

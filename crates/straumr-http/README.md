@@ -100,7 +100,7 @@ on invalid settings.
   `TlsPolicy::with_client_policy` (for example `ClientPolicy::private()`),
   another `straumr_tls::tls::Trust`, or `TlsPolicy::custom` for further control.
 - **Transports and proxies**: `Direct` handles TCP and TLS, `Tcp` handles plain
-  HTTP only, and on Unix `Unix::new(path)` connects to a Unix domain socket.
+  HTTP only, and on Unix `Unix::new(path)?` prepares an absolute Unix socket path.
   For HTTP/SOCKS/PAC proxy support, pass `straumr-proxy`'s `HttpConnector` in
   `Config::connector`. Use separate clients for different trust or proxy
   policies.
