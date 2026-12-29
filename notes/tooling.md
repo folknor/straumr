@@ -117,12 +117,6 @@ Move host discovery to a leaf test utility without diagnostics. The bench curren
 
 # Files and scratch space
 
-## KIT-025 - Scratch trusts the folder that it is given
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Test support Scratch takes temp_dir on each creation, trusts it even when relative or under the checkout, and retries collisions forever with a line per attempt. A long root fails only at socket bind. A relative path can change meaning at cleanup. Resolve a short absolute private root once, validate it against project and build roots, cap retries, and retain the existing exclusive creation and unwind cleanup. Test relative, long, unwritable and colliding roots. The tests own each created child directory, never the parent.
-
 ## KIT-026 - SFTP benches work in the current directory
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
