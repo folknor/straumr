@@ -33,6 +33,7 @@ impl SystemClock {
     /// Also wakes on keeper failure. The caller checks the time again.
     #[doc(hidden)]
     pub fn register(at: Instant, waker: Waker) -> io::Result<Box<dyn Send>> {
+        // real-time: Register directly with the system timer service.
         let mut sleep = SystemSleep::until(at);
         // real-time: system timer admission and refusal cooldown.
         let _started = TIMERS.start(Instant::now());
@@ -224,6 +225,7 @@ impl Timers {
         std::mem::forget(claim);
         if let Some(since) = fallback {
             transition(straumr_diagnostics::Event::TimerRecovered {
+                // real-time: Measure the outage of the system timer service.
                 after: since.elapsed(),
             });
         }
@@ -303,7 +305,6 @@ impl SystemSleep {
         }
     }
     /// What [`SystemClock`] gives, but by its own type, which is `Sync`.
-    #[cfg(feature = "socket")]
     pub(crate) fn until(at: Instant) -> Self {
         Self::on(&TIMERS, at)
     }
@@ -368,7 +369,14 @@ mod tests {
 
     fn threads(service: &'static Timers, run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
         let handle = thread::Builder::new().spawn(run)?;
-        assert!(service.thread.lock().unwrap().replace(handle).is_none());
+        assert!(
+            service
+                .thread
+                .lock()
+                .map_err(|_| io::Error::other("timer thread lock poisoned"))?
+                .replace(handle)
+                .is_none()
+        );
         Ok(())
     }
 
@@ -388,17 +396,17 @@ mod tests {
         }
     }
 
-    fn register(timers: &'static Timers, waker: Waker) {
-        let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
+    fn register(timers: &'static Timers, waker: &Waker) {
+        let mut sleep = std::pin::pin!(SystemSleep::on(timers, Instant::now() + BEYOND));
         trigger(timers, sleep.as_mut(), waker);
     }
 
-    fn trigger(timers: &'static Timers, mut sleep: Pin<&mut SystemSleep>, waker: Waker) {
+    fn trigger(timers: &'static Timers, mut sleep: Pin<&mut SystemSleep>, waker: &Waker) {
         // Register far ahead, then advance just this registration to due.
         assert!(
             sleep
                 .as_mut()
-                .poll(&mut Context::from_waker(&waker))
+                .poll(&mut Context::from_waker(waker))
                 .is_pending()
         );
         let mut state = timers.state.lock();
@@ -461,7 +469,7 @@ mod tests {
         let _stop = Stop(timers);
         let (tx, rx) = mpsc::channel();
         let waker = Waker::from(Arc::new(Panics(tx)));
-        register(timers, waker);
+        register(timers, &waker);
         rx.recv_timeout(patience()).unwrap();
         watched(patience(), move || {
             block_on(SystemSleep::on(timers, Instant::now() + SHORT));
@@ -507,7 +515,11 @@ mod tests {
         let _stop = Stop(timers);
         timers.state.lock().keeper = Keeper::Running;
         let count = Arc::new(Count(AtomicUsize::new(0)));
-        assert!(timers.enter(&mut None, Instant::now() + BEYOND, count.clone().into()));
+        assert!(timers.enter(
+            &mut None,
+            Instant::now() + BEYOND,
+            std::sync::Arc::clone(&count).into()
+        ));
         timers.exited();
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
         assert!(timers.state.lock().due.is_empty());
@@ -595,7 +607,11 @@ mod tests {
             }
         }
         let (send, heard) = mpsc::channel();
-        trigger(&SERVICE, early.as_mut(), Waker::from(Arc::new(Ready(send))));
+        trigger(
+            &SERVICE,
+            early.as_mut(),
+            &Waker::from(Arc::new(Ready(send))),
+        );
         heard.recv_timeout(patience()).unwrap();
         early.at = Instant::now();
         assert!(block_on(poll_once(&mut early)).is_some());
@@ -616,7 +632,7 @@ mod tests {
         let _stop = Stop(timers);
         let (tx, rx) = mpsc::channel();
         let waker = Waker::from(Arc::new(Sleeps(timers, tx)));
-        register(timers, waker);
+        register(timers, &waker);
         rx.recv_timeout(patience()).unwrap();
     }
 

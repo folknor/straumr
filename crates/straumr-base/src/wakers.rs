@@ -185,7 +185,7 @@ mod tests {
                 assert_eq!(self.0.fetch_add(1, Relaxed), 0);
                 let n = self.1.fetch_add(1, Relaxed);
                 if n < 4096 {
-                    handoff([CallerWaker::from(Waker::from(self.clone()))]);
+                    handoff([CallerWaker::from(Waker::from(std::sync::Arc::clone(&self)))]);
                 }
                 self.0.fetch_sub(1, Relaxed);
                 assert_ne!(n, 10, "wake panic");
@@ -193,7 +193,7 @@ mod tests {
         }
         let pass = Arc::new(Pass(AtomicUsize::new(0), AtomicUsize::new(0)));
         let group = Together::begin();
-        handoff([CallerWaker::from(Waker::from(pass.clone()))]);
+        handoff([CallerWaker::from(Waker::from(std::sync::Arc::clone(&pass)))]);
         assert_eq!(pass.1.load(Relaxed), 0);
         drop(group);
         assert_eq!(pass.1.load(Relaxed), 4097);

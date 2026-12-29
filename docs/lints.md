@@ -78,9 +78,10 @@ What to do instead:
   A test never ignores the error, which would hide real faults.
 - Outside tests, a timeout belongs to `straumr_time::TimedSocket`, or to a driver with a
   clock of its own that waits with `straumr_time::sockets`. An option is set
-  before the connect if there is one. On an accepted socket the refusal is no failure:
-  the code goes on, reads what has come before that, and hears then how the connection
-  ended. `straumr_time::sockets::unless_over` tells that refusal from any other.
+  before the connect if there is one. On Apple systems `straumr_time::sockets::set_option`
+  reports `Applied::AlreadyOver` for documented refusals on a closed connection.
+  The caller can still read buffered data and learn how the connection ended.
+  A reset while setting linger and any error setting the TCP user timeout propagate.
 - Whatever is left has an `#[expect(clippy::disallowed_methods, reason = "...")]` that
   says why a peer that has gone does no harm there, in a test for instance that it holds
   the other end itself.

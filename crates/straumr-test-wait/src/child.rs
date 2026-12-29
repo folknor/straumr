@@ -53,8 +53,8 @@ pub fn select(cmd: &mut Command, test: &str, case: &str) {
 // completion. Start and completion records are tracked independently.
 fn drain(
     mut pipe: impl Read,
-    token: String,
-    step: Option<std::sync::mpsc::SyncSender<()>>,
+    token: &str,
+    step: Option<&std::sync::mpsc::SyncSender<()>>,
 ) -> (Vec<u8>, [bool; 2]) {
     let records = [format!("start {token}"), format!("done {token}")];
     let mut seen = [false; 2];
@@ -76,9 +76,9 @@ fn drain(
                 }
                 if !token.is_empty()
                     && line == b"@step"
-                    && let Some(step) = &step
+                    && let Some(step) = step
                 {
-                    let _ = step.try_send(());
+                    let _result = step.try_send(());
                 }
                 line.clear();
             } else if line.len() <= records[0].len() {
@@ -172,8 +172,8 @@ fn supervise(
     let err = child.stderr.take().unwrap();
     let token = completes.map_or_else(String::new, |_| marker(test, case));
     let (ready, requests) = std::sync::mpsc::sync_channel(1);
-    let stdout = thread::spawn(move || drain(out, token, Some(ready)));
-    let stderr = thread::spawn(move || drain(err, String::new(), None).0);
+    let stdout = thread::spawn(move || drain(out, &token, Some(&ready)));
+    let stderr = thread::spawn(move || drain(err, "", None).0);
     let mut changes = steps.iter();
     let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         look_until(until(limit), || {
@@ -187,13 +187,13 @@ fn supervise(
     let status = match waited {
         Ok(status) => status,
         Err(panic) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _result = child.kill();
+            let _result = child.wait();
             std::panic::resume_unwind(panic);
         }
     };
     if !matches!(status, Some(Ok(_))) {
-        let _ = child.kill();
+        let _result = child.kill();
         child.wait().unwrap();
     }
     let (stdout, seen) = joined("child stdout", patience(), stdout);

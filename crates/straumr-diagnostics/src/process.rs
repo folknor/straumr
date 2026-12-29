@@ -132,7 +132,7 @@ impl Stopped {
             } => before
                 .map(|e| (Reap, e))
                 .or_else(|| kill.err().map(|e| (Kill, e)))
-                .or_else(|| match disposition {
+                .or(match disposition {
                     Disposition::Gone(e) | Disposition::HandedOff(Some(e)) => Some((Reap, e)),
                     _ => None,
                 }),
@@ -282,6 +282,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             // current child in the vector and the next pass looks immediately.
             contain(|| self.serve(&mut waiting));
             // Avoid spinning on a persistent system failure.
+            // real-time: Back off after a host failure even if application time is paused.
             std::thread::sleep(self.policy.ceiling);
         }
     }
@@ -405,7 +406,7 @@ mod tests {
     fn loss_of_ownership_precludes_kill_and_ends_observation() {
         let desk = Desk::new(PRODUCTION);
         let script = Script::new(&[GONE]);
-        let kills = script.kills.clone();
+        let kills = std::sync::Arc::clone(&script.kills);
         assert!(matches!(
             desk.stop(script, None, SESSION),
             Stopped::OwnershipLost(_)
@@ -520,7 +521,7 @@ mod tests {
         let desk = Desk::new(PRODUCTION);
         let mut script = Script::new(&[INTERRUPTED, INTERRUPTED, RUNS]);
         script.kill = || Err(refused());
-        let kills = script.kills.clone();
+        let kills = std::sync::Arc::clone(&script.kills);
         assert!(matches!(desk.stop(script, None, HELPER), Stopped::Deferred));
         assert_eq!(kills.load(SeqCst), 0);
         let mut all = std::mem::take(&mut desk.arrivals.lock().new);

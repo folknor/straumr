@@ -39,7 +39,7 @@ impl ThreadRole {
             let path = task?.path();
             match std::fs::read(path.join("comm")) {
                 Ok(name) => {
-                    count += usize::from(name.strip_suffix(b"\n") == Some(self.name().as_bytes()))
+                    count += usize::from(name.strip_suffix(b"\n") == Some(self.name().as_bytes()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => (),
                 Err(e) => return Err(e),

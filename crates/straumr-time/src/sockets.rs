@@ -171,7 +171,7 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
     let mut fds = [PollFd::new(socket, flags)];
     #[cfg(test)]
     if let Some(entered) = ON_WAIT.take() {
-        entered.send(()).unwrap();
+        entered.send(()).map_err(io::Error::other)?;
     }
     // real-time: the system does the waiting.
     let start = Instant::now();
@@ -209,7 +209,7 @@ impl Look {
         self.0 = None;
         Poll::Ready(())
     }
-    #[cfg(all(test, unix, feature = "tokio"))]
+    #[cfg(all(test, unix, feature = "tokio-socket"))]
     pub(crate) fn is_set(&self) -> bool {
         self.0.is_some()
     }

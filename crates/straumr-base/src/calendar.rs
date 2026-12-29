@@ -10,13 +10,13 @@ pub const LAST_FOUR_DIGIT_SECOND: u64 = 253_402_300_799;
 /// Windows FILETIME ticks since 1601, truncating fractions of 100 ns.
 /// The caller chooses how to handle readings beyond the unsigned range.
 pub const fn filetime(unix: core::time::Duration) -> Option<u64> {
-    let ticks = (unix.as_secs() as u128 + 11_644_473_600) * 10_000_000
-        + (unix.subsec_nanos() / 100) as u128;
-    if ticks > u64::MAX as u128 {
-        None
-    } else {
-        Some(ticks as u64)
-    }
+    let Some(seconds) = unix.as_secs().checked_add(11_644_473_600) else {
+        return None;
+    };
+    let Some(ticks) = seconds.checked_mul(10_000_000) else {
+        return None;
+    };
+    ticks.checked_add((unix.subsec_nanos() / 100) as u64)
 }
 
 #[test]
@@ -116,7 +116,6 @@ impl EpochDay {
 
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
         reason = "checked day and Euclidean remainder below 86400"
     )]
     pub const fn split(seconds: i128) -> Option<(Self, TimeOfDay)> {

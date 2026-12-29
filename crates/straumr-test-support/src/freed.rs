@@ -111,6 +111,7 @@ pub fn search(markers: Vec<Vec<u8>>, work: impl FnOnce()) -> Option<usize> {
     MARKERS.store(std::ptr::from_ref(&markers).cast_mut(), SeqCst);
     work();
     registration.stop();
+    drop(markers);
     let found = FOUND.load(SeqCst);
     (found != NOTHING).then_some(found)
 }

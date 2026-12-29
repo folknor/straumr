@@ -135,6 +135,7 @@ impl Progress {
         let watch = thread::spawn(move || {
             let mut last = (0, phase);
             loop {
+                // real-time: The watchdog must outlive stalled test clocks.
                 match updates.recv_timeout(limit) {
                     Ok(next) => last = next,
                     Err(RecvTimeoutError::Disconnected) => break,

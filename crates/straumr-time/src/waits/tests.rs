@@ -482,7 +482,7 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     let clock = asked(move || start);
     let at = |n: u32| start + PACE * n;
     let never = || Bound {
-        cutoff: crate::Cutoff::after(clock.clone(), Duration::MAX),
+        cutoff: crate::Cutoff::after(std::sync::Arc::clone(&clock), Duration::MAX),
         ..bounded(start, &clock, true, true)
     };
     let set = |end: u32| waits.until(Way::Write, Deadline::at(at(end)), &clock);

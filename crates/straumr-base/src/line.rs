@@ -23,7 +23,7 @@ impl Write for Budget<'_, '_> {
                     bytes[len] = byte as u8;
                     len += 1;
                 }
-                std::str::from_utf8(&bytes[..len]).expect("ASCII escape")
+                std::str::from_utf8(&bytes[..len]).map_err(|_| fmt::Error)?
             } else {
                 c.encode_utf8(&mut bytes)
             };

@@ -168,7 +168,7 @@ impl Cutoff {
             self.end
         };
         Self {
-            clock: clock.clone(),
+            clock: std::sync::Arc::clone(clock),
             end,
         }
     }
@@ -424,6 +424,7 @@ impl TokioClock {
             let _entered = runtime.enter();
             Self::register(|| {
                 // A stopped driver can construct a sleep but fail at registration.
+                // real-time: Probe the actual runtime timer driver.
                 let mut timer = pin!(tokio::time::sleep(crate::MAX_WAIT));
                 let _probe = timer
                     .as_mut()

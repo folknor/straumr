@@ -58,7 +58,7 @@ pub fn read_past_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
 
 /// [`read_past_loss`] for a blocking read whose caller does not know of a loss yet. If the
 /// stream finds one and would keep the thread waiting, it ends the read with the
-/// [news](news_of_loss) instead. The caller begins its limit then and makes the read again, past
+/// [news](crate::news_of_loss) instead. The caller begins its limit then and makes the read again, past
 /// the loss.
 pub fn read_until_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
     listen(false, read)

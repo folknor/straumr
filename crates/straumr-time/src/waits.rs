@@ -351,7 +351,7 @@ impl Until {
     fn marked(&self, call: std::num::NonZeroU64) -> Mark {
         Mark {
             call,
-            saved: Some((self.transport.clone(), self.way, self.own)),
+            saved: Some((std::sync::Arc::clone(&self.transport), self.way, self.own)),
         }
     }
 
@@ -490,7 +490,7 @@ impl TransportWaits {
 
     fn until_by(&self, way: Way, own: Own, clock: &Arc<dyn Clock>) -> Until {
         let mut until = Until {
-            transport: self.0.clone(),
+            transport: std::sync::Arc::clone(&self.0),
             end: own.end(),
             own,
             way,

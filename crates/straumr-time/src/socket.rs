@@ -450,13 +450,13 @@ fn complete<T>(
         if turn == crate::Opportunity::AttemptOnly {
             return not_now();
         }
-        if vain.failed() {
-            if let Err(error) = steps.pause(PACE.min(end.left(steps.now()))) {
-                if error.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(crate::sockets::poll_failure(error));
+        if vain.failed()
+            && let Err(error) = steps.pause(PACE.min(end.left(steps.now())))
+        {
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
             }
+            return Err(crate::sockets::poll_failure(error));
         }
         let start = steps.now();
         let left = end.left(start);
@@ -503,6 +503,14 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
 
 #[cfg(test)]
 mod traces;
+const _: () = {
+    const fn shared<T: Send + Sync + 'static>() {}
+    const fn check<S: Send + Sync + 'static>() {
+        shared::<HandoffError<S>>();
+    }
+    check::<std::net::TcpStream>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,11 +900,3 @@ mod tests {
         }
     }
 }
-
-const _: () = {
-    const fn shared<T: Send + Sync + 'static>() {}
-    const fn check<S: Send + Sync + 'static>() {
-        shared::<HandoffError<S>>();
-    }
-    check::<std::net::TcpStream>();
-};

@@ -654,7 +654,7 @@ pub fn expire_fifo<T>(
     let clock = HandClock::new();
     std::thread::scope(|scope| {
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        let time = clock.clone();
+        let time = std::sync::Arc::clone(&clock);
         let timer = scope.spawn(move || {
             let writer =
                 straumr_test_wait::look_until(straumr_test_wait::until(patience()), || {
@@ -668,6 +668,7 @@ pub fn expire_fifo<T>(
             time.advance(duration);
             let _writer = writer.expect("the reader never opened the FIFO");
             assert!(
+                // real-time: Guard a stalled FIFO reader independently of its manual clock.
                 wait.recv_timeout(patience()).is_ok(),
                 "the empty read did not expire"
             );

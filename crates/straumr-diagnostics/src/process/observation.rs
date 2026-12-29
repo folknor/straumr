@@ -157,7 +157,11 @@ impl<P: Process + Send + 'static> Desk<P> {
                     Probe::Exited => Disposition::Reaped,
                     Probe::Gone(e) => Disposition::Gone(e),
                     other @ (Probe::Interrupted | Probe::Running | Probe::Failed(_)) => {
-                        transfer(process, false, kill.as_ref().err().map(|e| e.kind()));
+                        transfer(
+                            process,
+                            false,
+                            kill.as_ref().err().map(std::io::Error::kind),
+                        );
                         Disposition::HandedOff(other.failure())
                     }
                 };
@@ -179,7 +183,7 @@ impl<P: Process + Send + 'static> Desk<P> {
                 disposition,
             } => {
                 errors[0] = before.as_ref().map(io::Error::kind);
-                errors[1] = kill.as_ref().err().map(|e| e.kind());
+                errors[1] = kill.as_ref().err().map(std::io::Error::kind);
                 if let Disposition::Gone(e) | Disposition::HandedOff(Some(e)) = disposition {
                     errors[2] = Some(e.kind());
                 }

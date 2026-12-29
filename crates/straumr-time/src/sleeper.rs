@@ -291,6 +291,7 @@ mod tests {
             let waker = sleep.waker();
             sleep.begin();
             assert_eq!(
+                // real-time: Exercise a synchronous self-wake inside the sleeper.
                 sleep.sleep(Deadline::NEVER, None, |_| {
                     waker.wake_by_ref();
                     true
@@ -309,6 +310,7 @@ mod tests {
                 let mut asked = false;
                 assert!(
                     sleeper
+                        // real-time: The predicate returns immediately unless a stored wake bypasses it.
                         .sleep(Deadline::NEVER, None, |()| {
                             asked = true;
                             false
@@ -334,6 +336,7 @@ mod tests {
                 Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
             thread::current().unpark();
             sleeper.waker().wake();
+            // real-time: The predicate returns immediately unless a stored wake bypasses it.
             assert!(sleeper.sleep(Deadline::NEVER, None, |()| true).recheck());
             thread::park();
         });
@@ -346,6 +349,7 @@ mod tests {
         let end = Deadline::after(sleeper.now(), HOUR);
         assert!(
             sleeper
+                // real-time: Exercise an already elapsed host cap.
                 .sleep(end, Some(SystemWake::at(Instant::now())), |()| true)
                 .recheck()
         );
@@ -369,6 +373,7 @@ mod tests {
             sleeper.begin();
             assert!(
                 sleeper
+                    // real-time: The other thread advances the manual clock after registration.
                     .sleep(end, None, |()| {
                         let _told = asleep.send(());
                         true
@@ -411,6 +416,7 @@ mod tests {
                     let mut asleep = false;
                     assert!(
                         sleeper
+                            // real-time: Check that a state change wakes the blocked thread.
                             .sleep(Deadline::NEVER, None, |n| {
                                 if !std::mem::replace(&mut asleep, true) {
                                     tells.send((name, None)).unwrap();
@@ -477,6 +483,7 @@ mod tests {
                     if done.load(Ordering::Relaxed) {
                         break;
                     }
+                    // real-time: The predicate returns immediately unless a stored wake bypasses it.
                     assert!(sleeper.sleep(Deadline::NEVER, None, |()| true).recheck());
                 }
                 sets.join().unwrap();
