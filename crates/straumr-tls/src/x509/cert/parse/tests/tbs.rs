@@ -267,8 +267,12 @@ fn inspection_order_does_not_hide_readable_fields() {
     for entries in [vec![ext.clone()], vec![ext.clone(), ext]] {
         let cert = forge_cert_with_version_and_exts(2, &entries);
         let other = Certificate::from_der(cert.to_der().to_vec()).unwrap();
-        assert!(cert.inspection.get().is_none());
+        assert!(cert.document.inspection.get().is_none());
+        let early = cert.clone();
+        assert!(core::ptr::eq(cert.to_der(), early.to_der()));
+        let concurrent = std::thread::spawn(move || early.extensions());
         let result = cert.extensions();
+        assert_eq!(concurrent.join().unwrap(), result);
         assert_eq!(result.is_ok(), entries.len() == 1);
         let cloned = cert.clone();
         assert!(core::ptr::eq(

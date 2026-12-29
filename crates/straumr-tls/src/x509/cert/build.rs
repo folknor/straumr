@@ -129,7 +129,10 @@ pub(crate) fn build_tbs_raw(
     extensions: &[Extension],
 ) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
-    body.extend_from_slice(&encode_context(0, &encode_integer(&[2]))); // version v3
+    body.extend_from_slice(&encode_context(
+        0,
+        &encode_integer(&[super::Version::V3 as u8]),
+    )); // version v3
     body.extend_from_slice(&encode_integer(serial.into().magnitude()));
     body.extend_from_slice(sig_algid);
     body.extend_from_slice(issuer_der);

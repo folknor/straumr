@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
-use super::{CaStatus, Certificate};
+use super::{CaStatus, Certificate, Version};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{
     ExtendedKeyUsage, Extension, Extensions, KeyUsage, admit_policy, certificate_count,
@@ -23,6 +23,11 @@ use straumr_crypto::der::{
     pem_encode, tag,
 };
 use straumr_crypto::keys::SubjectPublicKeyInfo;
+
+#[cfg(test)]
+std::thread_local! {
+    static STRUCTURE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 mod checked;
 mod inspection;
@@ -43,7 +48,7 @@ const PEM_LABEL: PemLabel = PemLabel::Certificate;
 /// whoever needs one asks for it, so a certificate can be inspected as far as it is sound.
 struct Tbs<'a> {
     /// The number that people use: 1, 2 or 3.
-    version: u8,
+    version: Version,
     /// The body of the INTEGER.
     serial: &'a [u8],
     algorithm: AlgorithmIdentifier<'a>,
@@ -58,23 +63,29 @@ struct Tbs<'a> {
     rest: Reader<'a>,
 }
 
-impl<'a> Tbs<'a> {
-    fn read(der: &'a [u8]) -> Result<Self, Error> {
-        let mut seq = Reader::only_sequence(der)?;
-        let fields = seq.remaining();
+impl Version {
+    fn read(seq: &mut Reader<'_>) -> Result<Self, Error> {
         // `version [0] EXPLICIT Version DEFAULT v1`, so v1 (0) is never written.
-        let version = if seq.peek_tag() == Some(tag::context(0)) {
+        Ok(if seq.peek_tag() == Some(tag::context(0)) {
             let mut version = Reader::new(seq.read_tlv(tag::context(0))?);
             let number = version.read_integer_bytes()?;
             version.finish()?;
             match number {
-                [1] => 2,
-                [2] => 3,
+                [1] => Self::V2,
+                [2] => Self::V3,
                 _ => return Err(Error::Malformed(Fault::CertificateVersion)),
             }
         } else {
-            1
-        };
+            Self::V1
+        })
+    }
+}
+
+impl<'a> Tbs<'a> {
+    fn read(der: &'a [u8]) -> Result<Self, Error> {
+        let mut seq = Reader::only_sequence(der)?;
+        let fields = seq.remaining();
+        let version = Version::read(&mut seq)?;
         Ok(Self {
             version,
             serial: seq.read_integer_bytes()?,
@@ -105,7 +116,7 @@ impl<'a> Tbs<'a> {
 
     /// The bytes before the extensions, and the extensions.
     fn split_at_extensions(
-        version: u8,
+        version: Version,
         fields: &'a [u8],
         mut rest: Reader<'a>,
     ) -> Result<(&'a [u8], Extensions<'a>), Error> {
@@ -125,7 +136,7 @@ impl<'a> Tbs<'a> {
         ] {
             if rest.peek_tag() == Some(tag) {
                 let raw = rest.read_tlv(tag)?;
-                if version == 1 {
+                if !version.unique_ids() {
                     return Err(Error::Malformed(too_old));
                 }
                 if !is_canonical_bit_string(raw) {
@@ -141,7 +152,7 @@ impl<'a> Tbs<'a> {
         // lulled into reading critical extensions (basicConstraints,
         // keyUsage, ...) from a cert it then treated as pre-v3 and so
         // exempted from extension-driven policy.
-        if version < 3 && !extensions.is_empty() {
+        if !version.extensions() && !extensions.is_empty() {
             return Err(Error::Malformed(Fault::ExtensionsVersion));
         }
         Ok((before, extensions))
@@ -178,7 +189,13 @@ impl Certificate {
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
         Self::decode_checked(der)?;
-        Ok(Self::owned(der.to_vec()))
+        let cert = Self::owned(der.to_vec());
+        // The strict frame and SAN checks include every structural check.
+        cert.document
+            .well_formed
+            .set(Ok(()))
+            .expect("fresh certificate");
+        Ok(cert)
     }
 
     /// SHA-256 fingerprint over the original DER.
@@ -200,12 +217,12 @@ impl Certificate {
 
     /// The DER encoding.
     pub fn to_der(&self) -> &[u8] {
-        &self.der
+        &self.document.der
     }
 
     /// The PEM encoding.
     pub fn to_pem(&self) -> String {
-        pem_encode(PEM_LABEL, &self.der)
+        pem_encode(PEM_LABEL, &self.document.der)
     }
 
     /// The non-negative serial number, of at most 20 octets.
@@ -232,7 +249,7 @@ impl Certificate {
 
     /// The certificate issuer.
     pub fn issuer(&self) -> Result<Name, Error> {
-        self.tbs()?.issuer_name(&self.der)
+        self.tbs()?.issuer_name(&self.document.der)
     }
 
     /// The raw DER bytes of the certificate's `issuer` field - the full
@@ -240,7 +257,7 @@ impl Certificate {
     /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
     // Consumed by the path validator (`tls::pki`).
     pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
-        Ok(&self.der[self.tbs()?.issuer.clone()])
+        Ok(&self.document.der[self.tbs()?.issuer.clone()])
     }
 
     /// Uses the same exact Name comparison as chain building. A rollover
@@ -252,13 +269,13 @@ impl Certificate {
 
     /// The certificate subject.
     pub fn subject(&self) -> Result<Name, Error> {
-        self.tbs()?.subject_name(&self.der)
+        self.tbs()?.subject_name(&self.document.der)
     }
 
     /// The raw DER bytes of the certificate's `subject` field - the full
     /// `Name` TLV. Used for byte-exact chain-building matches.
     pub(crate) fn subject_der(&self) -> Result<&[u8], Error> {
-        Ok(&self.der[self.tbs()?.subject.clone()])
+        Ok(&self.document.der[self.tbs()?.subject.clone()])
     }
 
     /// The subject's public key as an algorithm-agnostic [`AnyPublicKey`]
@@ -341,8 +358,8 @@ impl Certificate {
     /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
     pub fn spki_der(&self) -> Result<&[u8], Error> {
         let tbs = self.tbs()?;
-        tbs.check_names_and_validity(&self.der)?;
-        Ok(&self.der[tbs.spki.clone()])
+        tbs.check_names_and_validity(&self.document.der)?;
+        Ok(&self.document.der[tbs.spki.clone()])
     }
 
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
@@ -399,7 +416,7 @@ impl Certificate {
     ) -> Result<(), Error> {
         self.consistent()?
             .envelope
-            .signed_within(&self.der)?
+            .signed_within(&self.document.der)?
             .verify(issuer)
     }
 
@@ -424,7 +441,10 @@ impl Certificate {
         issuer: &straumr_crypto::keys::AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
     ) -> Result<(), Error> {
-        let signature = self.consistent()?.envelope.signed_within(&self.der)?;
+        let signature = self
+            .consistent()?
+            .envelope
+            .signed_within(&self.document.der)?;
         Ok(signature.verify_with_policy(issuer, policy)?)
     }
 
@@ -448,7 +468,7 @@ impl Certificate {
 
     /// The certificate's validity period (`notBefore` / `notAfter`).
     pub fn validity(&self) -> Result<Validity, Error> {
-        self.tbs()?.validity(&self.der)
+        self.tbs()?.validity(&self.document.der)
     }
 
     /// The dNSName entries of the `subjectAltName` extension, or an empty list
@@ -560,7 +580,7 @@ impl Certificate {
         let stated = self.read_extension(oid::BASIC_CONSTRAINTS, parse_ca_status)?;
         match stated {
             Some(status) => Ok(status),
-            None => Ok(CaStatus::unstated(self.tbs()?.version)),
+            None => Ok(self.tbs()?.version.unstated()),
         }
     }
 
@@ -637,19 +657,19 @@ impl Certificate {
     /// bytes the certificate signature commits to.
     #[cfg(test)]
     pub(crate) fn tbs_der(&self) -> Result<&[u8], Error> {
-        Ok(self.inspection()?.envelope.tbs(&self.der))
+        Ok(self.inspection()?.envelope.tbs(&self.document.der))
     }
 
     /// The number that people use: 1, 2 or 3.
     #[cfg(test)]
     pub(crate) fn version(&self) -> Result<u8, Error> {
-        Ok(self.tbs()?.version)
+        Ok(self.tbs()?.version as u8 + 1)
     }
 
     /// The parts of the `TBSCertificate` that a precertificate has in common with it: the
     /// contents before the extensions, and the extensions. For [`crate::x509::sct`].
     pub(crate) fn split_at_extensions(&self) -> Result<(&[u8], IndexedExtensions<'_>), Error> {
-        self.tbs()?.extensions(&self.der)
+        self.tbs()?.extensions(&self.document.der)
     }
 
     /// Returns the certificate's declared key usages, if the extension is present.
@@ -734,11 +754,16 @@ impl Certificate {
     pub fn check_well_formed(&self) -> Result<(), Error> {
         // Structural checks have their own refusal order and also walk DNS
         // names. An inspection result never stands in for those checks.
-        *self.well_formed.get_or_init(|| self.check_structure())
+        *self
+            .document
+            .well_formed
+            .get_or_init(|| self.check_structure())
     }
 
     fn check_structure(&self) -> Result<(), Error> {
-        let (frame, _) = Frame::read(&self.der)?;
+        #[cfg(test)]
+        STRUCTURE_READS.set(STRUCTURE_READS.get() + 1);
+        let (frame, _) = Frame::read(&self.document.der)?;
         if let Some(names) = frame.extensions.get(oid::SUBJECT_ALT_NAME) {
             walk_general_names(names.value, |form, name| {
                 if form == Form::Dns {

@@ -23,24 +23,32 @@ pub(crate) use parse::{
 /// can be inspected as far as its fields are readable.
 #[derive(Clone)]
 pub struct Certificate {
+    document: alloc::sync::Arc<Document>,
+}
+
+// Offsets and the immutable allocation they address share one lifetime,
+// even when the first inspection takes place after a clone.
+struct Document {
     der: Vec<u8>,
-    inspection: std::sync::OnceLock<Result<alloc::sync::Arc<parse::Inspection>, super::Error>>,
+    inspection: std::sync::OnceLock<Result<alloc::boxed::Box<parse::Inspection>, super::Error>>,
     well_formed: std::sync::OnceLock<Result<(), super::Error>>,
 }
 
 impl Certificate {
     fn owned(der: Vec<u8>) -> Self {
         Self {
-            der,
-            inspection: Default::default(),
-            well_formed: Default::default(),
+            document: alloc::sync::Arc::new(Document {
+                der,
+                inspection: Default::default(),
+                well_formed: Default::default(),
+            }),
         }
     }
 }
 
 impl PartialEq for Certificate {
     fn eq(&self, other: &Self) -> bool {
-        self.der == other.der
+        self.to_der() == other.to_der()
     }
 }
 impl Eq for Certificate {}
@@ -48,7 +56,7 @@ impl Eq for Certificate {}
 impl core::fmt::Debug for Certificate {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Certificate")
-            .field("der_len", &self.der.len())
+            .field("der_len", &self.to_der().len())
             .finish()
     }
 }
@@ -113,16 +121,31 @@ impl CaRole {
     }
 }
 
-impl CaStatus {
-    /// What a certificate of this version says by having no basicConstraints.
-    fn unstated(version: u8) -> Self {
-        if version < 3 {
-            Self::LegacyUnstated
-        } else {
-            Self::EndEntity
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    V1 = 0,
+    V2 = 1,
+    V3 = 2,
+}
+
+impl Version {
+    fn unstated(self) -> CaStatus {
+        match self {
+            Self::V1 | Self::V2 => CaStatus::LegacyUnstated,
+            Self::V3 => CaStatus::EndEntity,
         }
     }
 
+    fn unique_ids(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
+    }
+
+    fn extensions(self) -> bool {
+        self == Self::V3
+    }
+}
+
+impl CaStatus {
     pub(crate) fn permits(self, usage: KeyUsage, role: CaRole) -> bool {
         use super::KeyUsageBit::KeyCertSign;
 

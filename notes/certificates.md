@@ -47,23 +47,7 @@ Have `walk_general_names` yield a framed entry with a single fallible conversion
 
 ## CERT-010 - A certificate that was read strictly is read again
 
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Repeated parsing despite a successful full read.** `Certificate::parse_der` discards the result of decode_checked and returns a new owned value with empty caches. A subsequent check_well_formed reads the structure again and field access starts inspection separately. The documented implication from a successful strict parse to a successful structural check allows seeding that success. Preserve distinct refusal order and partial inspection for other constructors. Enforce the implication with paired acceptance tests and a read counter. Measure retained space before keeping a full decoded view.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `Certificate::from_der`, `parse_der`, `assembled` and `CertFields::into_certificate` all yield the same `Certificate`. Strict parsing drops its decoded key and fields. `check_well_formed` returns unit.
-
-Proposed contract: Keep an owned inspection object. Expose borrowed structural and strictly decoded views with private constructors, retaining evidence and the decoded key where available. Keep verification and trust separate. Unsigned inspection, unsupported algorithms and lazy faults are useful.
-
-## CERT-011 - The version of a certificate is a number with three meanings
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `Tbs`, inspection `Fields` and strict `Frame` carry human version numbers in a byte. `Tbs::read` translates wire integers, `split_at_extensions` compares 1 and 3, `CaStatus::unstated` compares 3 and `build_tbs_raw` writes 2.
-
-Proposed contract: A certificate version enum owns wire spelling, unique-ID and extension eligibility and the unstated CA interpretation. These answers agree today. Keep the separate OCSP tolerance for explicitly written v1.
+Strict parsing seeds structural success. It still discards the decoded key and fields. Consider a borrowed strict view with a private constructor for consumers that need both. Keep partial inspection lazy, keep trust separate and measure retained space before caching decoded fields.
 
 ## CERT-012 - Issuer, subject and key are slices that can be swapped
 
@@ -97,13 +81,7 @@ The same `PolicyLimits` means presence flags at a trust anchor and numeric skip 
 
 ## CERT-015 - Ranges into a document are not tied to the document
 
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Cached ranges and their owner.** `signed::place` takes two unrelated slices, computes an offset by pointer subtraction and treats empty parts specially. KeptSignature::within and the inspection Fields methods then accept another slice. Correct pairing rests on call sites. `cert.rs` derives Clone over a Vec and a separately cached Arc of inspection data, so clones copy the bytes and may share offsets. Today equal immutable bytes make this work. The OnceLock initializers in `cert/parse/inspection.rs` go from extensions to subject to dates to issuer without an apparent reverse call, I/O or callback. Put immutable bytes and caches behind one shared owner and produce ranges through an offset-aware reader. Restrict projection to that owner. Test clones before and after inspection, cached failures and concurrent access. Tests alone cannot prove arbitrary slice provenance.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Share field interpretation across storage strategies.** Keep the cheap partial inspection index and borrowed strict path. Factor the common issuer, validity and subject progression used by `Tbs::validity`, `inspection::Fields` and `subject_and_key_bits` into operations over located elements. Today asking `Tbs` for validity also validates the issuer. Make prerequisites explicit and preserve error order. Keep subject extraction and ordering checks as extra strict work. Bind retained ranges to their backing document inside one private owner. `signed::place` assumes provenance by pointer subtraction, and `within` accepts a fresh unrelated slice. A typed range alone cannot prove the backing allocation. Share the immutable owned document and caches across clones as the CRL already shares `Listed`.
+Certificate clones share one immutable owner including both caches. The offset producer in `x509/signed.rs` still assumes a subslice by pointer subtraction and the projection methods accept independent DER. Bind projections to their owner and derive offsets from a reader. Share the issuer, validity and subject progression across TBS, inspection and OCSP field reading while preserving partial inspection and refusal order.
 
 ## CERT-016 - The widths of a serial number are written several times
 

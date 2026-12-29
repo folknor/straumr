@@ -5,7 +5,7 @@
 use super::*;
 use crate::x509::extension::ExtensionRef;
 use crate::x509::signed::{KeptEnvelope, place};
-use alloc::sync::Arc;
+use alloc::boxed::Box;
 use core::ops::Range;
 use std::sync::OnceLock;
 
@@ -17,13 +17,14 @@ pub(in crate::x509::cert) struct Inspection {
 
 impl Certificate {
     pub(super) fn inspection(&self) -> Result<&Inspection, Error> {
-        self.inspection
+        self.document
+            .inspection
             .get_or_init(|| {
-                let envelope = Envelope::from_der(&self.der)?;
+                let envelope = Envelope::from_der(&self.document.der)?;
                 let tbs = Tbs::read(envelope.tbs)
-                    .map(|tbs| Fields::keep(&self.der, &tbs, envelope.algorithm));
-                Ok(Arc::new(Inspection {
-                    envelope: KeptEnvelope::of(&self.der, envelope),
+                    .map(|tbs| Fields::keep(&self.document.der, &tbs, envelope.algorithm));
+                Ok(Box::new(Inspection {
+                    envelope: KeptEnvelope::of(&self.document.der, envelope),
                     broken_hash: crate::x509::sigalg::uses_broken_hash(&envelope.algorithm),
                     tbs,
                 }))
@@ -38,7 +39,7 @@ impl Certificate {
 }
 
 pub(super) struct Fields {
-    pub(super) version: u8,
+    pub(super) version: Version,
     pub(super) serial: Result<SerialNumber, Error>,
     pub(super) consistent: bool,
     pub(super) issuer: Range<usize>,

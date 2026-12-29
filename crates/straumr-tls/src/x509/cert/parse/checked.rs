@@ -49,7 +49,7 @@ impl core::fmt::Debug for CertFields<'_> {
 /// place for the rules about that, for [`Certificate::check_well_formed`], for
 /// strict decoding, and by its half [`Frame::read_tbs`] for what is to be signed.
 pub(super) struct Frame<'a> {
-    version: u8,
+    version: Version,
     serial: SerialNumber,
     issuer: &'a [u8],
     validity: Validity,
@@ -371,7 +371,7 @@ impl Certificate {
         for extension in frame.extensions.iter() {
             contents.extension(extension)?;
         }
-        let unstated = CaStatus::unstated(frame.version);
+        let unstated = frame.version.unstated();
         let status = contents.status.unwrap_or(unstated);
         if frame.subject == EMPTY_NAME {
             check_empty_subject(status, contents.usage)?;

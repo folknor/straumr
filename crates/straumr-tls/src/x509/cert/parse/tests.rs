@@ -166,6 +166,14 @@ fn self_signed_roundtrip_and_verify() {
 
     let cert = Certificate::self_signed(&key, &name, &validity(), 1, true).unwrap();
 
+    let strict = Certificate::parse_der(cert.to_der()).unwrap();
+    let lazy = Certificate::from_der(cert.to_der().to_vec()).unwrap();
+    STRUCTURE_READS.set(0);
+    strict.clone().check_well_formed().unwrap();
+    assert_eq!(STRUCTURE_READS.get(), 0);
+    lazy.check_well_formed().unwrap();
+    assert_eq!(STRUCTURE_READS.get(), 1);
+
     // Structure round-trips through PEM.
     let pem = cert.to_pem();
     assert_eq!(Certificate::from_pem(&pem).unwrap(), cert);
