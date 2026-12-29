@@ -189,7 +189,7 @@ pub(crate) mod web {
     /// Between two tries for that lock.
     #[cfg(unix)]
     pub(crate) const PATH_LOCK_PAUSE: Duration = Duration::from_millis(2);
-    /// Bytes of idle encoders that are kept for each core, of all kinds together. That is
+    /// Bytes of idle encoders that are kept by the default pool, of all kinds together. That is
     /// room for one of each at the default level, as a test sees to. One for zstd at a high level
     /// can be larger than all of it, and is not kept: its work costs far more than making it.
     #[cfg(feature = "compression")]

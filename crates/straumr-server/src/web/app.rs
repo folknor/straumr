@@ -347,6 +347,8 @@ impl App {
                 };
             }
             let matched = refusal.map_or_else(|| self.dispatch(&req), Err);
+            #[cfg(feature = "compression")]
+            let reporter = compression.as_ref().map(|_| req.whose());
             let next = Next::new(
                 self.routes.layers.clone(),
                 matched,
@@ -376,6 +378,10 @@ impl App {
                 Some((accepts, options)) => reply.compress_for(accepts, options),
                 None => reply,
             };
+            #[cfg(feature = "compression")]
+            if let (Some(whose), Some(reason)) = (reporter, reply.refusal()) {
+                whose.refused(reason);
+            }
             self.decorate(reply)
         }
     }

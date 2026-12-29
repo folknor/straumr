@@ -270,7 +270,7 @@ pub(super) struct Trouble {
     /// answer to a failed upload was completed, or the encoder of a small reply.
     pub(super) spoiled: Option<io::Error>,
     /// There was no room for the request, or this is what came of one within it.
-    refusal: Option<Refusal>,
+    pub(super) refusal: Option<Refusal>,
     /// The time for the request was over, and this is what came of it.
     timed_out: bool,
     /// How the upload failed of the request that this answers, as seen by

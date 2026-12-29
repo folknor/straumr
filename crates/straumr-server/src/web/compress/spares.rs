@@ -1,20 +1,21 @@
 //! Encoders that no body needs at the moment. To make a new one for each body is the
 //! costliest allocation of the web layer, and one so large goes through `mmap` under glibc.
 //!
-//! All threads have them together. Encoding takes the processor and waits for nothing, so
-//! about as many encoders are at work at once as there are cores, on however many threads
-//! that is. An encoder for each thread would lie idle on most of them.
-//!
-//! What is bounded here is only what nobody uses. A body that is under way has an encoder of
-//! its own for as long as it takes.
+//! Clones share a pool. The byte allowance applies to idle charges only.
+//! An optional concurrency limit bounds the number of live encoders separately.
 use super::deflate::Deflater;
+use crate::web::{Concurrency, NoPlace, Place};
 use crate::{
     locks::EncodersLock,
     tuning::web::{SPARE_CHARGE, SPARE_ENCODERS},
 };
-use std::{collections::VecDeque, io, sync::OnceLock, thread};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{Arc, LazyLock},
+};
 
-/// Without anything of the body it had last but what the next [start](gzip) removes.
+/// Without anything of the body it had last but what the next [start](EncoderPool::gzip) removes.
 pub(super) enum Idle {
     Gzip(Box<Deflater>),
     Zstd(mzstd::Level, Box<mzstd::Compressor>),
@@ -49,7 +50,65 @@ struct Spares {
     /// The sum of their charges.
     bytes: usize,
 }
-static SPARES: EncodersLock<Spares> = EncodersLock::new(Spares::new());
+struct Pool {
+    idle: EncodersLock<Spares>,
+    budget: usize,
+    live: Option<Concurrency>,
+}
+
+/// Clone to share encoders and their budget. The default pool is shared across
+/// the process with a fixed 2 MiB idle allowance and no live limit.
+#[derive(Clone)]
+pub struct EncoderPool(Arc<Pool>);
+impl Default for EncoderPool {
+    fn default() -> Self {
+        static DEFAULT: LazyLock<EncoderPool> =
+            LazyLock::new(|| EncoderPool::new(SPARE_ENCODERS, None));
+        DEFAULT.clone()
+    }
+}
+impl std::fmt::Debug for EncoderPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncoderPool")
+            .field("budget", &self.0.budget)
+            .field("live", &self.0.live)
+            .finish()
+    }
+}
+impl EncoderPool {
+    /// An independent pool. Zero bytes disables retention. A stream reserves
+    /// a live place from negotiation until completion or drop. This limits
+    /// encoder count, since actual buffer sizes vary with level and input.
+    pub fn new(idle_bytes: usize, max_live: Option<usize>) -> Self {
+        Self(Arc::new(Pool {
+            idle: EncodersLock::new(Spares::new()),
+            budget: idle_bytes,
+            live: max_live.map(Concurrency::new),
+        }))
+    }
+    pub fn budget(&self) -> usize {
+        self.0.budget
+    }
+    pub fn idle_bytes(&self) -> usize {
+        self.0.idle.lock().bytes
+    }
+    pub(super) fn reserve(&self) -> Result<Lease, NoPlace> {
+        let place = self
+            .0
+            .live
+            .as_ref()
+            .map(Concurrency::try_acquire)
+            .transpose()?;
+        Ok(Lease {
+            pool: self.clone(),
+            _place: place,
+        })
+    }
+}
+pub(super) struct Lease {
+    pub pool: EncoderPool,
+    _place: Option<Place>,
+}
 
 impl Spares {
     const fn new() -> Self {
@@ -85,43 +144,62 @@ impl Spares {
     }
 }
 
-/// For the next body, whichever that is.
-pub(super) fn keep(idle: Idle) {
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    let budget = *BUDGET.get_or_init(|| {
-        let cores = thread::available_parallelism().map_or(1, usize::from);
-        cores.saturating_mul(SPARE_ENCODERS)
-    });
-    let entry = Charged::from(idle);
-    let gone = SPARES.lock().keep(entry, budget);
-    drop(gone);
-}
-
-pub(super) fn gzip() -> Box<Deflater> {
-    let spare = SPARES.lock().take(|idle| matches!(idle, Idle::Gzip(_)));
-    if let Some(Idle::Gzip(mut enc)) = spare {
-        enc.reset();
-        return enc;
+impl EncoderPool {
+    pub(super) fn keep(&self, idle: Idle) {
+        let entry = Charged::from(idle);
+        let gone = self.0.idle.lock().keep(entry, self.0.budget);
+        drop(gone);
     }
-    Box::new(Deflater::new())
-}
 
-pub(super) fn zstd(level: mzstd::Level) -> io::Result<Box<mzstd::Compressor>> {
-    let spare = SPARES
-        .lock()
-        .take(|idle| matches!(idle, Idle::Zstd(of, _) if *of == level));
-    if let Some(Idle::Zstd(_, enc)) = spare {
-        return Ok(enc);
+    pub(super) fn gzip(&self) -> Box<Deflater> {
+        let spare = self
+            .0
+            .idle
+            .lock()
+            .take(|idle| matches!(idle, Idle::Gzip(_)));
+        if let Some(Idle::Gzip(mut enc)) = spare {
+            enc.reset();
+            return enc;
+        }
+        Box::new(Deflater::new())
     }
-    let cfg = mzstd::EncoderConfig::default().with_level(level);
-    // It refuses only a configuration, and this is none of those.
-    let enc = mzstd::Compressor::new(cfg).map_err(io::Error::other)?;
-    Ok(Box::new(enc))
-}
 
+    pub(super) fn zstd(&self, level: mzstd::Level) -> io::Result<Box<mzstd::Compressor>> {
+        let spare = self
+            .0
+            .idle
+            .lock()
+            .take(|idle| matches!(idle, Idle::Zstd(of, _) if *of == level));
+        if let Some(Idle::Zstd(_, enc)) = spare {
+            return Ok(enc);
+        }
+        let cfg = mzstd::EncoderConfig::default().with_level(level);
+        // It refuses only a configuration, and this is none of those.
+        let enc = mzstd::Compressor::new(cfg).map_err(io::Error::other)?;
+        Ok(Box::new(enc))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pools_share_only_by_choice() {
+        let pool = EncoderPool::new(SPARE_ENCODERS, Some(1));
+        let other = EncoderPool::new(0, Some(1));
+        let shared = pool.clone();
+        let lease = pool.reserve().unwrap();
+        assert!(shared.reserve().is_err());
+        assert!(other.reserve().is_ok());
+        drop(lease);
+        assert!(shared.reserve().is_ok());
+        pool.keep(Idle::Gzip(pool.gzip()));
+        assert!(shared.idle_bytes() > 0);
+        other.keep(Idle::Gzip(shared.gzip()));
+        assert_eq!(pool.idle_bytes(), 0);
+        assert_eq!(other.idle_bytes(), 0);
+        assert_eq!(EncoderPool::default().budget(), SPARE_ENCODERS);
+    }
 
     fn at(level: i32) -> Idle {
         let level = mzstd::Level::try_from(level).unwrap();
@@ -184,12 +262,15 @@ mod tests {
         assert_eq!(spares.bytes, 10, "the last one that came");
     }
 
-    /// A gzip encoder and one for zstd at the default level fit into the share of a core,
+    /// A gzip encoder and one for zstd at the default level fit into the default budget,
     /// after a long body as well.
     #[test]
-    fn a_core_has_room_for_one_of_each_kind() {
+    fn the_default_pool_has_room_for_one_of_each_kind() {
         let level = mzstd::Level::try_from(crate::tuning::web::DEFAULT_ZSTD_LEVEL).unwrap();
-        let mut enc = zstd(level).unwrap().into_session(Default::default());
+        let mut enc = EncoderPool::default()
+            .zstd(level)
+            .unwrap()
+            .into_session(Default::default());
         let mut x = 1_u32;
         let data: Vec<u8> = std::iter::repeat_with(|| {
             x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

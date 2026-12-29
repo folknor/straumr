@@ -507,6 +507,7 @@ fn guide_server() {
         total,
     } = web::multipart::Limits::default();
     let web::Compression {
+        pool: _,
         // It can be set and not asked for.
         zstd_level: _,
         // These two go into the header of gzip.

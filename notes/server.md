@@ -368,12 +368,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Compression and files
 
-## SRV-070 - The first encoder that comes back sets the budget of the process
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**The first returned encoder selects a process-wide budget.** `compress/spares.rs::keep` samples available parallelism in a function-local OnceLock, silently falls back to one, and multiplies by SPARE_ENCODERS. A first caller with a restricted CPU view, later changes in allocation, or detection failure leave the whole process using that initial allowance. Hosts with many CPUs retain proportionally more memory regardless of memory limits. All apps share eviction and the lock. The cap is on idle charges only, with an estimated SPARE_CHARGE. Live streams keep private encoders. Provide an explicitly shareable pool with a startup byte budget, a visible resolved default and optional admission for live encoder memory. Inject the probe and test failure, high counts and independent pools. Existing tests exercise the deque and a default pair, not the OnceLock decision. The lock already releases evictions before destruction. Keep that property.
-
 ## SRV-074 - The root of a directory is opened by other rules than what is in it
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

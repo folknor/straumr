@@ -104,7 +104,9 @@ pub mod coding;
 #[cfg(feature = "compression")]
 mod compress;
 #[cfg(feature = "compression")]
-pub use compress::{Compression, EncoderOperation, ZstdLevel, ZstdStalled, worth_compressing};
+pub use compress::{
+    Compression, EncoderOperation, EncoderPool, ZstdLevel, ZstdStalled, worth_compressing,
+};
 pub mod conditional;
 pub mod field;
 #[cfg(feature = "files")]

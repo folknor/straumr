@@ -220,6 +220,16 @@ impl Concurrency {
     pub async fn acquire(&self) -> Result<Place, NoPlace> {
         Ok(self.turn(Stake::None).await?.place)
     }
+    /// A non-queuing place for an encoder. A free place implies an empty queue.
+    #[cfg(feature = "compression")]
+    pub(super) fn try_acquire(&self) -> Result<Place, NoPlace> {
+        let mut line = self.0.line();
+        if line.taken == self.0.parallel {
+            return Err(NoPlace::Full);
+        }
+        line.taken += 1;
+        Ok(Place(self.clone()))
+    }
     /// Wait for a place with whatever there is in memory for the caller.
     pub(super) fn turn(&self, stake: Stake) -> Turn<'_> {
         Turn {

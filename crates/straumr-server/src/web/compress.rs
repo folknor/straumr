@@ -8,7 +8,8 @@ mod deflate;
 mod deflate_tests;
 mod spares;
 
-use spares::Idle;
+pub use spares::EncoderPool;
+use spares::{Idle, Lease};
 
 /// An encoder at work on one body.
 enum Codec {
@@ -93,11 +94,13 @@ impl Setup {
             Self::Zstd(_) => ContentCoding::Zstd,
         }
     }
-    fn start(self) -> io::Result<Codec> {
+    fn start(self, pool: &EncoderPool) -> io::Result<Codec> {
         match self {
-            Self::Gzip { .. } => Ok(Codec::Gzip(spares::gzip(), crc32fast::Hasher::new())),
+            Self::Gzip { .. } => Ok(Codec::Gzip(pool.gzip(), crc32fast::Hasher::new())),
             Self::Zstd(ZstdLevel(level)) => {
-                let enc = spares::zstd(level)?.into_session(mzstd::StreamConfig::default());
+                let enc = pool
+                    .zstd(level)?
+                    .into_session(mzstd::StreamConfig::default());
                 Ok(Codec::Zstd(level, Box::new(enc)))
             }
         }
@@ -115,18 +118,18 @@ impl Setup {
         }
     }
     /// All of a body at once.
-    fn whole(self, data: &[u8]) -> io::Result<Vec<u8>> {
+    fn whole(self, data: &[u8], lease: Lease) -> io::Result<Vec<u8>> {
         match self {
             Self::Gzip { .. } => {
                 let mut out = Vec::new();
-                Encoder::new(self).run(data, EncoderOperation::End, &mut out)?;
+                Encoder::new(self, lease).run(data, EncoderOperation::End, &mut out)?;
                 Ok(out)
             }
             // It goes by the size, and needs none of the buffers of a stream.
             Self::Zstd(ZstdLevel(level)) => {
-                let mut enc = spares::zstd(level)?;
+                let mut enc = lease.pool.zstd(level)?;
                 let out = enc.compress(data).map_err(io::Error::other)?;
-                spares::keep(Idle::Zstd(level, enc));
+                lease.pool.keep(Idle::Zstd(level, enc));
                 Ok(out)
             }
         }
@@ -134,6 +137,7 @@ impl Setup {
 }
 struct Encoder {
     setup: Setup,
+    lease: Option<Lease>,
     /// None before the first bytes and after the last. It is not in here while it runs, so
     /// one that has failed or panicked is freed, and nobody gets it again.
     codec: Option<Codec>,
@@ -141,17 +145,21 @@ struct Encoder {
     begun: bool,
 }
 impl Encoder {
-    fn new(setup: Setup) -> Self {
+    fn new(setup: Setup, lease: Lease) -> Self {
         Self {
+            lease: Some(lease),
             setup,
             codec: None,
             begun: false,
         }
     }
     fn run(&mut self, data: &[u8], then: EncoderOperation, out: &mut Vec<u8>) -> io::Result<()> {
+        let Some(lease) = self.lease.take() else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
         let mut codec = match self.codec.take() {
             Some(codec) => codec,
-            None => self.setup.start()?,
+            None => self.setup.start(&lease.pool)?,
         };
         // The head alone is of no use to anybody, and would be a write of its own.
         let before = out.len();
@@ -167,8 +175,9 @@ impl Encoder {
         }
         if then == EncoderOperation::End {
             // The last output may take long to send, and the reply may be kept.
-            spares::keep(codec.rest());
+            lease.pool.keep(codec.rest());
         } else {
+            self.lease = Some(lease);
             self.codec = Some(codec);
         }
         Ok(())
@@ -176,8 +185,8 @@ impl Encoder {
 }
 impl Drop for Encoder {
     fn drop(&mut self) {
-        if let Some(codec) = self.codec.take() {
-            spares::keep(codec.rest());
+        if let (Some(lease), Some(codec)) = (self.lease.take(), self.codec.take()) {
+            lease.pool.keep(codec.rest());
         }
     }
 }
@@ -242,8 +251,10 @@ impl Default for ZstdLevel {
 }
 
 /// How replies are compressed, and which are worth it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Compression {
+    /// On saturation send identity if acceptable, otherwise a 503.
+    pub pool: EncoderPool,
     /// Compression level used when the client selects zstd.
     pub zstd_level: ZstdLevel,
     /// Modification time stored in the gzip header, in Unix seconds.
@@ -277,6 +288,7 @@ pub struct Compression {
 impl Default for Compression {
     fn default() -> Self {
         Self {
+            pool: EncoderPool::default(),
             zstd_level: ZstdLevel::default(),
             gzip_mtime: 0,
             gzip_os: 255,
@@ -456,6 +468,18 @@ impl Reply {
                 return self;
             }
         };
+        let lease = match options.pool.reserve() {
+            Ok(lease) => lease,
+            Err(_) if accepts.accept(ContentCoding::Identity) => return self,
+            Err(reason) => {
+                self.replace(
+                    crate::Response::new(crate::failure::NO_CAPACITY)
+                        .header("vary", "Accept-Encoding"),
+                );
+                self.trouble().refusal = Some(reason.into());
+                return self;
+            }
+        };
         let coding = setup.coding().token();
         // An explicit empty body has a known encoded length too. A bare
         // Response::new must still tell HEAD nothing about the length of GET.
@@ -468,10 +492,10 @@ impl Reply {
             _ => {
                 return self
                     .header("content-encoding", coding)
-                    .filter_body(Encoder::new(setup));
+                    .filter_body(Encoder::new(setup, lease));
             }
         };
-        match setup.whole(small) {
+        match setup.whole(small, lease) {
             Ok(packed) => {
                 let header = "content-encoding: \r\n".len() + coding.len();
                 if packed.len() + header >= small.len() && accepts.accept(ContentCoding::Identity) {
@@ -492,6 +516,29 @@ mod tests {
     use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
     use straumr_http_core::{ServerConn, ServerEvent};
 
+    #[test]
+    fn live_encoder_admission_respects_identity_and_close() {
+        for (offer, expected) in [("gzip", 200), ("gzip, identity;q=0", 503)] {
+            let mut conn = ServerConn::new();
+            let wire = format!("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {offer}\r\n\r\n");
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            let ServerEvent::Request(head) = conn.poll().unwrap() else {
+                panic!("request")
+            };
+            let response = crate::Response::new(crate::FinalStatus::OK)
+                .body(vec![1; 512])
+                .close();
+            let options = Compression {
+                pool: EncoderPool::new(0, Some(0)),
+                ..Compression::default()
+            };
+            let reply = Reply::from(response).compress_with(&head, options);
+            assert_eq!(reply.response().status(), expected);
+            assert!(reply.response().closes());
+            assert_eq!(reply.refusal().is_some(), expected == 503);
+            assert!(reply.response().header_value("content-encoding").is_none());
+        }
+    }
     #[test]
     fn compression_refusal_keeps_the_request_to_close() {
         let mut conn = ServerConn::new();
