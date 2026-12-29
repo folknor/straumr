@@ -29,12 +29,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-037 - A new kind of key can lack tests without a failure
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-**Make coverage follow the inventories.** `keys/envelope_tests.rs` is the right home for cross-family behavior, but `samples() -> [Sample; 4]` and its test-side dispatch can stay green when a family is added. Require a fixture for every private-capable row and a public fixture for every public row. Keep independent expected encodings and refusal cases, including unsupported forms. Move PEM selection cases shared with JOSE into a matrix by selection mode, retain JOSE-specific suitability tests, and keep OpenSSL interop separate from dispatch tests. Preserve independent DRBG reference code and OID arc vectors. Deriving expected bytes from the registry being tested would defeat their purpose.
-
 # TLS and certificates
 
 ## TST-043 - The tests of the engines are not arranged by what they show

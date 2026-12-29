@@ -192,7 +192,66 @@ fn samples() -> [Sample; 4] {
     let written = mldsa[0].to_pkcs8_der().to_vec();
     let oid = algorithm_oid::ID_ML_DSA_44;
     let mldsa = Sample::new(Kind::MlDsa, oid, written, public, foreign);
-    [rsa, ec, x25519, mldsa]
+    // The arms below and the fixture list must grow together. Public-only
+    // algorithms have a separate row in the SPKI check below.
+    macro_rules! inventory {
+        ($($family:ident => $sample:ident),+) => {{
+            let private = |key:AnyPrivateKey| match key {
+                $(AnyPrivateKey::$family(_) => PrivateKeyKind::$family,)+
+            };
+            let public = |key:AnyPublicKey| match key {
+                $(AnyPublicKey::$family(_) => Some(PrivateKeyKind::$family),)+
+                AnyPublicKey::RsaPss(_,_) => None,
+            };
+            let check = |sample:&Sample, family:PrivateKeyKind| {
+                let options = PrivateKeyReadOptions::new().expected(family);
+                let key = AnyPrivateKey::from_pkcs8_der(&sample.written, options).unwrap();
+                assert_eq!(private(key),family);
+                let der = encode_sequence(&[sample.algorithm(),encode_bit_string(&sample.public)].concat());
+                let key = AnyPublicKey::from_spki_der(&der).unwrap();
+                assert_eq!(key.to_spki_der(),der);
+                assert_eq!(public(key),Some(family));
+            };
+            $(check(&$sample,PrivateKeyKind::$family);)+
+            let pss = algorithm_identifier_with(algorithm_oid::ID_RSASSA_PSS,&[]);
+            let der = encode_sequence(&[pss, encode_bit_string(&rsa.public)].concat());
+            let key = AnyPublicKey::from_spki_der(&der).unwrap();
+            assert_eq!(key.to_spki_der(),der);
+            assert_eq!(public(key),None);
+            [$($sample),+]
+        }}
+    }
+    inventory!(Rsa=>rsa, Ecdsa=>ec, X25519=>x25519, MlDsa=>mldsa)
+}
+
+#[test]
+fn pem_selection_precedes_signer_suitability() {
+    use crate::{
+        der::{PemError, pem_encode},
+        jose::Ps256Signer,
+    };
+    let samples = samples();
+    let rsa = pem_encode("PRIVATE KEY", &samples[0].written);
+    for sample in samples {
+        let pem = pem_encode("PRIVATE KEY", &sample.written);
+        let adjacent = pem_encode("CERTIFICATE", &[0x30, 0]) + &pem;
+        let read = |s: &str| AnyPrivateKey::from_pem(s, PrivateKeyReadOptions::new());
+        assert!(read(&adjacent).is_ok());
+        assert_eq!(
+            Ps256Signer::from_pem(&adjacent).is_ok(),
+            sample.kind == Kind::Rsa
+        );
+        for pair in [rsa.clone() + &pem, pem.clone() + &rsa] {
+            assert_eq!(
+                read(&pair).err(),
+                Some(PrivateKeyError::Der(PemError::Several.into()))
+            );
+            assert_eq!(
+                Ps256Signer::from_pem(&pair).err(),
+                Some(rsa::Error::Der(PemError::Several.into()))
+            );
+        }
+    }
 }
 
 /// `[1] IMPLICIT BIT STRING` with a count of unused bits in front.
