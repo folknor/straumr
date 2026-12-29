@@ -1,13 +1,12 @@
--- The instrument's result block: `key=value` lines on stderr, each key
--- once. Diagnostics never take that shape (they carry prose and a prefix),
--- so every line of it is the block's.
+-- Current instruments emit a counted, typed final frame. Revisions from
+-- before framing used bare key=value lines and remain measurable.
 --
 --   local result = require("result")
 --   local child = result.parse(r, { "window_ms", "records" }, keys)
 --   record.child = child
 --   result.per_op(child, child.records)
 --
--- A value that reads as a number becomes one; anything else stays text. A
+-- Only historical reports infer numbers from the spelling of a value. A
 -- key given twice, or a required key missing, fails the iteration.
 --
 -- `keys` is the second argument of bench(). With it, a run of the allocations
@@ -24,22 +23,43 @@ local COUNTED = {
 
 function M.parse(r, required, keys)
     local child = {}
-    -- stderr_tail is the whole of stderr when there was no more than a MiB,
-    -- and the block is the last thing an instrument prints.
-    for line in string.gmatch(r.stderr_tail, "[^\r\n]+") do
-        local key, value = string.match(line, "^([%w_]+)=(.*)$")
-        if key then
-            if child[key] ~= nil then
-                fail("the instrument printed " .. key .. " twice")
-            end
-            local number = tonumber(value)
-            if number ~= nil then
-                child[key] = number
+    local tail = r.stderr_tail
+    local framed = string.find(tail, "@straumr-", 1, true) ~= nil
+    local started, ended, count = false, false, 0
+    local function add(key, value)
+        if child[key] ~= nil then fail("the instrument printed " .. key .. " twice") end
+        child[key] = value
+        count = count + 1
+    end
+    for line in string.gmatch(tail, "[^\r\n]+") do
+        if not framed then
+            local key, value = string.match(line, "^([%w_]+)=(.*)$")
+            if key then add(key, tonumber(value) or value) end
+        elseif line == "@straumr-v1 begin" and not started then
+            started = true
+        elseif not started then
+            if string.find(line, "@straumr-", 1, true) then fail("missing report start") end
+        elseif ended then
+            fail("output after final report")
+        else
+            local total = string.match(line, "^@straumr%-v1 end (%d+)$")
+            if total then
+                if tonumber(total) ~= count then fail("incomplete report") end
+                ended = true
             else
-                child[key] = value
+                local kind, key, value = string.match(line, "^@straumr%-v1 ([ns]) ([%w_]+)=(.*)$")
+                if not key then fail("invalid instrument report") end
+                if kind == "n" then
+                    value = tonumber(value)
+                    if not value or value ~= value or value == math.huge or value == -math.huge then
+                        fail("invalid number for " .. key)
+                    end
+                end
+                add(key, value)
             end
         end
     end
+    if framed and (not ended or string.sub(tail, -1) ~= "\n") then fail("truncated report") end
     for _, key in ipairs(required or {}) do
         if child[key] == nil then
             fail("the instrument printed no " .. key)

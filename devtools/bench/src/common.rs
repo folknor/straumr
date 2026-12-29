@@ -1,7 +1,7 @@
 //! What every instrument shares: its command line, its result block, its
 //! phases and markers, and the thread count the idle workloads check.
 //!
-//! The result block is `key=value` lines on stderr, one key once, which the
+//! The result block is a bounded, typed frame on stderr, one key once, which the
 //! bench script parses into `record`. Diagnostics never take that shape:
 //! they carry prose and a `note:` or `error:` prefix.
 //!
@@ -135,29 +135,84 @@ pub struct Report {
 }
 
 impl Report {
-    /// Adds one `key=value` line.
+    /// Keep the original display precision of measured decimal quantities.
     pub fn put(&mut self, key: &str, value: impl std::fmt::Display) {
-        assert!(
-            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "report key {key:?}"
-        );
         self.lines.push((key.to_owned(), value.to_string()));
     }
 
-    /// Prints the block on stderr, refusing a key given twice.
-    pub fn emit(self) -> Outcome {
+    fn frame(&self) -> Result<String, Failure> {
+        use std::fmt::Write as _;
         let mut seen = std::collections::BTreeSet::new();
-        for (key, _) in &self.lines {
+        let mut block = String::from("@straumr-v1 begin\n");
+        for (key, value) in &self.lines {
+            if key.is_empty()
+                || key.len() > 128
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(format!("invalid report key {key:?}"));
+            }
             if !seen.insert(key.as_str()) {
                 return Err(format!("report key {key} given twice"));
             }
+            if value.contains(['\n', '\r', '\0']) {
+                return Err(format!("invalid value for {key}"));
+            }
+            let text = matches!(
+                key.as_str(),
+                "fixture" | "out" | "scheme" | "protocol" | "window_sizes"
+            ) || value
+                .strip_prefix('0')
+                .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            let tag = match value.parse::<f64>() {
+                _ if text => 's',
+                Ok(n) if n.is_finite() => 'n',
+                Ok(_) => return Err(format!("non-finite {key}")),
+                Err(_) => 's',
+            };
+            writeln!(block, "@straumr-v1 {tag} {key}={value}").map_err(|e| e.to_string())?;
+            if block.len() > 512 * 1024 {
+                return Err("instrument report exceeds 512 KiB".into());
+            }
         }
-        let mut err = std::io::stderr().lock();
-        for (key, value) in &self.lines {
-            writeln!(err, "{key}={value}").map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        writeln!(block, "@straumr-v1 end {}", seen.len()).map_err(|e| e.to_string())?;
+        Ok(block)
     }
+
+    pub fn emit(self) -> Outcome {
+        if self.lines.is_empty() {
+            return Ok(());
+        }
+        let frame = self.frame()?;
+        std::io::stderr()
+            .lock()
+            .write_all(frame.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn peer_report_rejects_invalid_fields_before_printing() {
+    for (key, value) in [
+        ("", "x"),
+        ("a=b", "x"),
+        ("a", "one\ntwo"),
+        ("a", "one\rtwo"),
+        ("a", "NaN"),
+    ] {
+        let mut r = Report::default();
+        r.put(key, value);
+        assert!(r.frame().is_err());
+    }
+    let mut r = Report::default();
+    r.put("id", "001");
+    r.put("path", "a=b");
+    r.put("n", 2);
+    assert_eq!(
+        r.frame().unwrap(),
+        "@straumr-v1 begin\n@straumr-v1 s id=001\n@straumr-v1 s path=a=b\n@straumr-v1 n n=2\n@straumr-v1 end 3\n"
+    );
+    r.put("n", 3);
+    assert!(r.frame().is_err());
 }
 
 /// The brokkr marker FIFO named in `BROKKR_MARKER_FIFO`, when there is one.

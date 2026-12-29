@@ -53,13 +53,7 @@ Time policy is distributed across HTTP idle's setup, backstop and shutdown, HTTP
 
 ## KIT-014 - The report of a bench is lines of text that lose their types
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`Report` checks keys with an assertion and only checks duplicates on emission. WS peer results feed those keys from another process. Values can contain newlines, and Lua scans every matching line in the stderr tail, coercing numeric-looking text. Peer stdout protocols are intentional, as are synthetic stderr in the SFTP tests and direct skip notices. Separate these from a framed, bounded final report and a diagnostic writer that includes command, peer and phase. Reject bad keys and multiline values fallibly. Test embedded equals, newlines, duplicate keys, tail truncation and leading-zero strings across Rust and Lua.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-**The outer report loses types again.** `common.rs::Report` accepts any Display value, checks keys and duplicate names but allows embedded line endings. `benches/lib/result.lua` scans the stderr tail and converts anything numeric-looking with `tonumber`. For ordinary required fields it tests only presence. Text identifiers can become numbers and malformed numeric readings can remain text. Use a versioned result schema with metric name, unit, value kind and required build mode, including the operation count and its unit for `per_op`. Generate a strict decoder for the script side, reject line breaks or encode values, and preserve existing duplicate and allocation-build checks. Explicitly distinguish an unsupported revision from a measured zero. Keep workload-specific assertions about observed work independent of the producer.
+The final report has a bounded counted frame and typed Lua decoding, and old revisions still have a legacy reader. Report::put still infers most field kinds from Display text. Replace this inference with declarations of names, units, kinds, build modes and per-operation denominators, and enforce them in the Lua decoder. Workload-specific checks remain independent.
 
 ## KIT-015 - Errors of the instruments lose their causes
 
