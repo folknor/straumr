@@ -326,9 +326,14 @@ pub(super) type Found = Result<Candidate, WpadFailure>;
 pub(super) fn discover(
     end: &straumr_http::Cutoff,
     helpers: &HelperEnvironment,
+    host: Option<&(dyn Fn(&straumr_http::Cutoff) -> io::Result<Option<String>> + Send + Sync)>,
 ) -> impl Iterator<Item = Found> {
-    let domain = || {
-        host_name(end).map(|name| {
+    let domain = move || {
+        match host {
+            Some(read) => read(end).map_err(WpadFailure::Hostname),
+            None => host_name(end),
+        }
+        .map(|name| {
             if name.is_none() {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadHostUnknown);
             }

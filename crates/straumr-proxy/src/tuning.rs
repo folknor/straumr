@@ -204,6 +204,7 @@ pub(crate) mod pac {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PacScriptTuning {
+    pub inputs: crate::PacInputs,
     /// For each name that the script looks up. After that the script goes on as if there
     /// were no such name, until the lookup is over.
     pub dns_timeout: Duration,
@@ -219,6 +220,7 @@ pub struct PacScriptTuning {
 impl Default for PacScriptTuning {
     fn default() -> Self {
         Self {
+            inputs: Default::default(),
             dns_timeout: Duration::from_secs(2),
             dns_ttl: Duration::from_secs(30),
             quarantine: Duration::from_secs(30),

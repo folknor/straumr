@@ -15,7 +15,7 @@ static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fe
 /// Somebody said that the script is there: the settings, the application or
 /// the lease of this network.
 pub(super) fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
-    match fetch(url, budget, tls) {
+    match fetch(url, budget, tls, runtime) {
         Ok(document) => match decode(document.bytes) {
             Ok(text) => load_text(&text, budget, runtime),
             Err(why) => Loaded::failed(Cause::Fetch(why)),
@@ -76,7 +76,7 @@ pub(super) fn search(
 /// everybody to its front page.
 fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
     use straumr_http::StatusCode;
-    let document = match fetch(url, budget, tls) {
+    let document = match fetch(url, budget, tls, runtime) {
         Ok(document) => document,
         // Every other status says no, not now or not to you, and not that
         // there is nothing.
@@ -217,7 +217,12 @@ fn read_file(path: std::path::PathBuf, budget: &Cutoff) -> Result<Vec<u8>, FileF
 /// The application cannot fetch in place of this. Whether a script is out of reach, absent or
 /// broken decides if traffic may go past it, and that is judged here from what the connections
 /// did. A script that it has got itself it can give as text.
-fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, FetchFailure> {
+fn fetch(
+    location: &str,
+    budget: &Cutoff,
+    tls: &TlsPolicy,
+    runtime: &Runtime,
+) -> Result<Document, FetchFailure> {
     use FetchFailure::Failed;
     use straumr_http::{
         BlockingClient, Config, DecodedBytes, ErrorKind, LimitKind, NonZeroDuration,
@@ -241,7 +246,8 @@ fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, F
     let connector = crate::ProxyConnector::new(crate::Resolver::direct())
         .with_timeout(Duration::MAX)
         .with_origin_tls(tls.clone());
-    let usual = Config::default();
+    let mut usual = Config::default();
+    usual.dial.resolver = runtime.tuning.inputs.fetch.clone();
     // Give send_within the original cutoff and the client the same clock Arc.
     // Restarting the time left would add any delay before the request starts.
     //

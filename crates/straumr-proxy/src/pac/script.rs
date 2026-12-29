@@ -95,6 +95,93 @@ impl Default for Runtime {
     }
 }
 
+pub use names::system::Unresolved as PacNameFailure;
+
+type Probe = dyn Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync;
+type HostName = dyn Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync;
+
+/// External inputs of portable scripts. Defaults consult the host. Fetch
+/// lookups are separate from the DNS answers visible to JavaScript.
+#[derive(Clone, Default)]
+pub struct PacInputs {
+    dates: Option<Arc<DateSources>>,
+    dns: Option<Arc<Resolve>>,
+    probe: Option<Arc<Probe>>,
+    host: Option<Arc<HostName>>,
+    fetch: Option<Arc<dyn straumr_http::Resolver>>,
+}
+impl std::fmt::Debug for PacInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacInputs")
+            .field("dates", &self.dates.is_some())
+            .field("dns", &self.dns.is_some())
+            .field("probe", &self.probe.is_some())
+            .field("host", &self.host.is_some())
+            .field("fetch", &self.fetch.is_some())
+            .finish()
+    }
+}
+impl PacInputs {
+    /// Unix milliseconds and offset east of UTC in seconds at Unix seconds.
+    pub fn dates(
+        mut self,
+        millis: impl Fn() -> i64 + Send + Sync + 'static,
+        offset: impl Fn(i64) -> i32 + Send + Sync + 'static,
+    ) -> Self {
+        self.dates = Some(Arc::new(DateSources {
+            millis: Box::new(millis),
+            offset: Box::new(offset),
+        }));
+        self
+    }
+    pub fn dns(
+        mut self,
+        lookup: impl Fn(&str) -> std::result::Result<Vec<IpAddr>, PacNameFailure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.dns = Some(Arc::new(lookup));
+        self
+    }
+    /// Choose the source for the supplied probe destination, without sending traffic.
+    pub fn probe(
+        mut self,
+        probe: impl Fn(std::net::SocketAddr) -> std::io::Result<Option<IpAddr>> + Send + Sync + 'static,
+    ) -> Self {
+        self.probe = Some(Arc::new(probe));
+        self
+    }
+    /// Qualified local name for domain discovery after the lease search.
+    pub fn hostname(
+        mut self,
+        host: impl Fn(&Cutoff) -> std::io::Result<Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.host = Some(Arc::new(host));
+        self
+    }
+    pub fn fetch_resolver(mut self, resolver: Arc<dyn straumr_http::Resolver>) -> Self {
+        self.fetch = Some(resolver);
+        self
+    }
+}
+
+impl Runtime {
+    fn configured(clock: Arc<dyn straumr_http::Clock>, tuning: crate::PacScriptTuning) -> Self {
+        Self {
+            clock,
+            dates: tuning.inputs.dates.clone(),
+            resolver: tuning
+                .inputs
+                .dns
+                .clone()
+                .unwrap_or_else(|| Arc::new(names::system::lookup)),
+            tuning,
+            capacity: Capacity::of_runtime(),
+        }
+    }
+}
+
 struct DateSources {
     millis: Box<dyn Fn() -> i64 + Send + Sync>,
     offset: Box<dyn Fn(i64) -> i32 + Send + Sync>,
@@ -282,15 +369,7 @@ impl PacScript {
         clock: Arc<dyn straumr_http::Clock>,
         tuning: crate::PacScriptTuning,
     ) -> Result<Self> {
-        Self::load_inline(
-            text,
-            timeout,
-            Runtime {
-                clock,
-                tuning,
-                ..Runtime::default()
-            },
-        )
+        Self::load_inline(text, timeout, Runtime::configured(clock, tuning))
     }
 
     /// Like [`Self::with_runtime`], with explicit sources for JavaScript
@@ -310,20 +389,9 @@ impl PacScript {
         unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
         offset_seconds: impl Fn(i64) -> i32 + Send + Sync + 'static,
     ) -> Result<Self> {
-        let dates = Arc::new(DateSources {
-            millis: Box::new(unix_millis),
-            offset: Box::new(offset_seconds),
-        });
-        Self::load_inline(
-            text,
-            timeout,
-            Runtime {
-                clock,
-                tuning,
-                dates: Some(dates),
-                ..Runtime::default()
-            },
-        )
+        let mut tuning = tuning;
+        tuning.inputs = tuning.inputs.dates(unix_millis, offset_seconds);
+        Self::with_runtime(text, timeout, clock, tuning)
     }
 
     fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
@@ -904,6 +972,17 @@ fn own_address(v6: bool) -> Option<IpAddr> {
     } else {
         limits::PROBE_V4
     };
+    let probe = RUNTIME.with_borrow(|r| r.tuning.inputs.probe.clone());
+    if let Some(probe) = probe {
+        return match probe(peer.parse().expect("fixed probe destination")) {
+            Ok(Some(ip)) if ip.is_ipv6() == v6 => Some(ip),
+            Ok(None) => None,
+            _ => {
+                fell_short(Shortage::OwnAddress);
+                None
+            }
+        };
+    }
     let ask = || {
         let socket = UdpSocket::bind(bind)?;
         socket.connect(peer)?;

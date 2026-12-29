@@ -735,3 +735,21 @@ fn a_network_change_detaches_pending_and_completed_loads() {
         assert!(!Arc::ptr_eq(&fresh, &cache.entry(&source).unwrap()));
     }
 }
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn portable_runtime_inputs_survive_cache_replacement() {
+    let mut tuning = crate::PacTuning::default();
+    tuning.script.inputs = crate::PacInputs::default()
+        .dates(|| 946684800000, |_| 0)
+        .dns(|_| Ok(vec!["192.0.2.7".parse().unwrap()]))
+        .probe(|peer| Ok(peer.is_ipv4().then_some("192.0.2.9".parse().unwrap())));
+    let resolver=crate::Resolver::builder().pac_tuning(tuning).pac_script(
+        "function FindProxyForURL(u,h){ if (new Date().getUTCFullYear()===2000 && dnsResolve(h)==='192.0.2.7' && myIpAddress()==='192.0.2.9') return 'DIRECT'; throw 1; }"
+    );
+    let target = Target::parse("http://private.test").unwrap();
+    for _ in 0..2 {
+        assert_eq!(resolver.lookup(&target).unwrap(), [crate::Route::Direct]);
+        resolver.invalidate_network();
+    }
+}

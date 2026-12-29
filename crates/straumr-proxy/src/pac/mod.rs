@@ -13,7 +13,7 @@ mod script;
 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
 mod wpad;
 #[cfg(feature = "pac")]
-pub use script::PacScript;
+pub use script::{PacInputs, PacNameFailure, PacScript};
 
 /// What came of asking a script.
 #[derive(Debug)]

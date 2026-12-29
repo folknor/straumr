@@ -6,7 +6,7 @@ pub(in crate::pac::script) type Found = Result<Vec<IpAddr>, Unresolved>;
 
 /// Why there is no address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::pac::script) enum Unresolved {
+pub enum Unresolved {
     /// There is no such name, or it has no address.
     Missing,
     /// Nobody knows: no name server answered, or one that did had a failure or refused to

@@ -145,11 +145,7 @@ impl Cache {
         } = tuning;
         Self {
             entries: crate::locks::ScriptsLock::default(),
-            runtime: Runtime {
-                clock,
-                tuning: script,
-                ..Runtime::default()
-            },
+            runtime: Runtime::configured(clock, script),
             script_ttl,
             failure_ttl,
             helpers,
@@ -295,7 +291,8 @@ fn load_source(
         Source::Location(url) => fetch::load_named(url, budget, runtime, tls),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         Source::Detect => {
-            let candidates = crate::pac::wpad::discover(budget, helpers);
+            let candidates =
+                crate::pac::wpad::discover(budget, helpers, runtime.tuning.inputs.host.as_deref());
             return fetch::search(candidates, budget, runtime, tls);
         }
         #[cfg(all(not(test), windows))]

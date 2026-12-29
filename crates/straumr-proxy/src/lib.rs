@@ -58,9 +58,9 @@ pub use crate::network::{
     Coverage, Dial, Dialling, Found, Looking, Lookup, LookupPurpose, Network, NetworkStream,
     StreamKind, SystemNetwork,
 };
-#[cfg(feature = "pac")]
-pub use crate::pac::PacScript;
 pub use crate::pac::{PacAnswer, PacRejection, decode_pac_result, parse_pac_result};
+#[cfg(feature = "pac")]
+pub use crate::pac::{PacInputs, PacNameFailure, PacScript};
 pub use crate::proxy::{ManualProxies, Proxy, ProxyAddress, ProxySlot, Route, Scheme};
 pub use crate::resolver::{
     ConfigError, ConfigIssue, DiscoveryTimes, PacFailure, ProxyConfig, ProxyVariable, Resolver,

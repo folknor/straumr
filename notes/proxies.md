@@ -75,12 +75,6 @@ Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadabl
 
 # Scripts and search
 
-## PXY-027 - A script cannot be given all that it depends on
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**A resolver cannot supply all the inputs a standalone script can.** `PacScript::with_date_sources` injects civil time and zone. `Cache::new` takes Runtime defaults for these and DNS, even with a custom monotonic clock. `pac/prelude.js` uses Date, which can use UTC when the host zone is unavailable. `own_address` binds UDP sockets and probes 192.0.2.1 and 2001:db8::1 on port 9. A multi-interface machine can choose an unrelated source. No route silently gives loopback or an omitted family, other errors report OwnAddress. The PAC fetch client sets resolver to None independently of application dialing. Provide one portable runtime input object for dates, DNS, route probes, host data and the fetch resolver, with separate defaults where isolation matters. Require it at cache and worker construction and verify it survives restart, refresh and TLS policy replacement. Keep OS integration tests separate. Native engines control their own clock and DNS.
-
 ## PXY-031 - Where a candidate of the search is from is an index
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
