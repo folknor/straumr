@@ -27,6 +27,7 @@ pub struct Extent(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modified(pub u64);
 /// Metadata of one selected representation. Times are in Unix seconds.
+#[derive(Clone, Copy)]
 pub struct Selected<'a> {
     pub tag: Option<EntityTag<'a>>,
     pub modified: Option<Modified>,
@@ -162,6 +163,7 @@ fn range(value: &str, len: u64) -> Option<Plan> {
     })
 }
 
+#[derive(Clone, Copy)]
 enum Condition {
     Match,
     NoneMatch,

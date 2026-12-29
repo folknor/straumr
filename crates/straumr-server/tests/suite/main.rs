@@ -2,6 +2,13 @@
 
 #[path = "../support/bind.rs"]
 mod bind;
+#[cfg(all(
+    feature = "web",
+    feature = "tokio",
+    feature = "json",
+    feature = "form",
+    feature = "multipart"
+))]
 #[path = "../support/dial.rs"]
 mod dial;
 #[path = "../support/mod.rs"]

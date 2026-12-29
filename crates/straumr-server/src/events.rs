@@ -543,7 +543,7 @@ pub(crate) struct Failing(Option<Instant>);
 impl Failing {
     /// Whether this is the first one.
     pub fn failed(&mut self) -> bool {
-        self.failed_at(crate::clock::HostTime::default().now())
+        self.failed_at(crate::clock::HostTime::default().host_time())
     }
     pub fn failed_at(&mut self, now: Instant) -> bool {
         let first = self.0.is_none();
@@ -552,10 +552,8 @@ impl Failing {
     }
     /// One has succeeded. What there is to tell of that, if any had failed.
     pub fn succeeded(&mut self, from: Streak) -> Option<ListenerEvent> {
-        if self.0.is_none() {
-            return None;
-        }
-        self.succeeded_at(from, crate::clock::HostTime::default().now())
+        self.0?;
+        self.succeeded_at(from, crate::clock::HostTime::default().host_time())
     }
     pub fn succeeded_at(&mut self, from: Streak, now: Instant) -> Option<ListenerEvent> {
         let first = self.0.take()?;

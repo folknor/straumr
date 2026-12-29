@@ -199,7 +199,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
             Ok(given) => given,
             Err(error) if retryable_accept(&error) => {
                 // real-time: what the system had run out of comes back by its own.
-                let now = self.host.now();
+                let now = self.host.host_time();
                 listener.retry.fail(now, self.accept_retry);
                 if listener.accepts.failed_at(now) {
                     self.sink.emit(ListenerEvent::AcceptRetry {
@@ -217,7 +217,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         listener.retry = AcceptBackoff::default();
         let recovered = listener
             .accepts
-            .succeeded_at(Streak::Accept { listener: number }, self.host.now());
+            .succeeded_at(Streak::Accept { listener: number }, self.host.host_time());
         self.fresh = Some(Fresh {
             id: next_connection_id(),
             socket,
@@ -270,7 +270,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let (victims, next) = self.hall.evict(self.queue.demand(), self.limit, now);
         self.sink.evicted(&victims);
         // real-time: as `Wait::now` says.
-        let now = self.host.now();
+        let now = self.host.host_time();
         let listeners = self.listeners.iter().flatten();
         Step::Wait(Wait {
             until: self.queue.next_deadline().min(next),
@@ -384,7 +384,7 @@ impl<L, S, D: Driver> Drop for Door<L, S, D> {
         if let Some(fresh) = self.fresh.take() {
             contain(|| {
                 self.sink
-                    .reject(fresh.id, fresh.peer, fresh.listener, Reason::DriverDropped)
+                    .reject(fresh.id, fresh.peer, fresh.listener, Reason::DriverDropped);
             });
         }
     }

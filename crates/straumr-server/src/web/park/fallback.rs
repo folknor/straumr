@@ -33,7 +33,6 @@ struct Set {
     /// open.
     waiting: bool,
 }
-#[allow(dead_code)]
 pub(super) const NAME: &str = "poll";
 pub(super) struct Sys {
     set: WatchedLock<Set>,
@@ -141,6 +140,7 @@ impl Sys {
 #[cfg(test)]
 #[test]
 fn whoever_waits_for_room_alone_is_not_told_of_the_end_of_the_input() {
+    assert_eq!(NAME, "poll");
     let both = |input, room| Interest::Duplex { input, room };
     let end = PollFlags::HUP;
     // Elsewhere that is the end of both sides.

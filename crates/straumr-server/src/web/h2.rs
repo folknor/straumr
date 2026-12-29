@@ -66,7 +66,7 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            BlockId, ConnError, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
+            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
             ResponseHead, ResponsePlan, SendError, ServerConn, Urgency,
         },
         frame::StreamId,
@@ -471,6 +471,7 @@ impl Drop for Running<'_> {
 
 /// A request, from its head until neither its stream nor its work is left.
 struct Stream<'a> {
+    id: StreamId,
     mail: Arc<Mail>,
     whose: Whose,
     waker: Waker,
@@ -716,10 +717,6 @@ impl Drop for Conn<'_> {
     }
 }
 
-fn id(stream: u32) -> StreamId {
-    StreamId::new(stream).expect("valid stream ID")
-}
-
 impl<'a> Conn<'a> {
     fn new(start: Start<'a>) -> Self {
         let Start {
@@ -835,7 +832,7 @@ impl<'a> Conn<'a> {
             // First, since the end of one request makes room for the next.
             moved |= self.hear(cx);
             if let Err(error) = self.digest(link, cx) {
-                self.finish(Err(Http2Error::Connection(error).into()));
+                self.finish(Err(error));
             }
             // Another read can follow without a call to settle.
             if moved {
@@ -940,15 +937,15 @@ impl<'a> Conn<'a> {
             let look = stream.mail.look();
             stream.until = look.until;
             if stream.open {
-                self.engine.release(id(number), look.taken);
-                self.engine.discard(id(number), look.dropped);
+                self.engine.release(stream.id, look.taken);
+                self.engine.discard(stream.id, look.dropped);
                 if let Some(on) = look.parks {
-                    self.engine.set_parked(id(number), on);
+                    self.engine.set_parked(stream.id, on);
                 }
                 if look.wanted && std::mem::take(&mut stream.expects) && stream.head.is_none() {
                     // The engine refuses it once there is a final head.
                     let status = straumr_http_core::status::CONTINUE;
-                    let _told = self.engine.send_headers(id(number), status, &[], false);
+                    let _told = self.engine.send_headers(stream.id, status, &[], false);
                 }
             }
             if look.due
@@ -987,7 +984,7 @@ impl<'a> Conn<'a> {
     }
 
     /// Hand the engine what was read, and deal with what it makes of that.
-    fn digest<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Result<(), ConnError> {
+    fn digest<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Result<(), Failed> {
         let mut input = std::mem::take(&mut self.input);
         let now = self.adaptive_window.then(|| self.now());
         loop {
@@ -997,7 +994,9 @@ impl<'a> Conn<'a> {
             while let Some(event) = match now {
                 Some(now) => self.engine.poll_at(now),
                 None => self.engine.poll(),
-            }? {
+            }
+            .map_err(Http2Error::Connection)?
+            {
                 match event {
                     Event::Request {
                         stream,
@@ -1006,7 +1005,9 @@ impl<'a> Conn<'a> {
                         end_stream,
                     } => {
                         let on = (&mut *link, &mut *cx);
-                        match request.map(|request| request.into_projection()) {
+                        match request
+                            .map(straumr_http_core::h2::conn::ReceivedRequest::into_projection)
+                        {
                             Ok(head) => self.request(on, stream, head, priority, end_stream),
                             Err(head) => self.oversized(on, stream, &head, priority, end_stream),
                         }
@@ -1056,7 +1057,9 @@ impl<'a> Conn<'a> {
                     // away has nothing more to ask.
                     Event::GoAway { .. } | Event::Writable { .. } => {}
                     Event::Response { .. } | Event::Informational { .. } => {
-                        unreachable!("server cannot receive responses")
+                        return Err(Failed::internal(io::Error::other(
+                            "server received a response event",
+                        )));
                     }
                 }
             }
@@ -1227,6 +1230,7 @@ impl<'a> Conn<'a> {
             cfg.upload_timeout,
         );
         Box::new(Stream {
+            id: stream,
             whose,
             waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),
             mail,
@@ -1381,7 +1385,7 @@ impl<'a> Conn<'a> {
         // For each urgency those above the last one that was served, and then the others.
         let mut queues = [[Queue::default(); 2]; Urgency::COUNT];
         for (&number, stream) in self.streams.iter_mut().rev() {
-            if stream.is_ready(number, &self.engine) {
+            if stream.is_ready(&self.engine) {
                 let urgency = stream.urgency.index();
                 let served = usize::from(number <= self.turns[urgency]);
                 let queue = &mut queues[urgency][served];
@@ -1401,7 +1405,7 @@ impl<'a> Conn<'a> {
                 let number = queue.first;
                 queue.first = stream.next;
                 // The others may have used up the window that they share.
-                if !stream.is_ready(number, &self.engine) {
+                if !stream.is_ready(&self.engine) {
                     continue;
                 }
                 self.turns[urgency] = number;
@@ -1409,7 +1413,7 @@ impl<'a> Conn<'a> {
                 self.owed = self.engine.output_end();
                 any = true;
                 if let Some(stream) = self.streams.get_mut(&number)
-                    && stream.is_ready(number, &self.engine)
+                    && stream.is_ready(&self.engine)
                 {
                     stream.next = 0;
                     let alone = Queue {
@@ -1441,7 +1445,7 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get_mut(&number) else {
             return;
         };
-        match stream.send(number, &mut self.engine) {
+        match stream.send(&mut self.engine) {
             Ok(false) => {
                 stream.refill();
                 return;
@@ -1449,7 +1453,7 @@ impl<'a> Conn<'a> {
             Ok(true) => {
                 if !stream.complete {
                     // It need not send the rest (RFC 9113 section 8.1).
-                    self.engine.reset(id(number), ErrorCode::NO_ERROR);
+                    self.engine.reset(stream.id, ErrorCode::NO_ERROR);
                 }
             }
             Err(refused) => {
@@ -1462,7 +1466,7 @@ impl<'a> Conn<'a> {
                         .failure(Phase::Response, failed);
                     stream.halt();
                 }
-                self.engine.reset(id(number), ErrorCode::INTERNAL_ERROR);
+                self.engine.reset(stream.id, ErrorCode::INTERNAL_ERROR);
             }
         }
         stream.shut();
@@ -1531,7 +1535,7 @@ impl<'a> Conn<'a> {
                 continue;
             }
             let pending = stream.pending() > 0 && stream.head.is_none();
-            let shut = pending && self.engine.stream_send_window(id(number)) == 0;
+            let shut = pending && self.engine.stream_send_window(stream.id) == 0;
             blocked |= pending;
             starved |= pending && !room;
             stream.stall.watch(shut && room, now);
@@ -1761,7 +1765,9 @@ impl<'a> Conn<'a> {
         self.whose
             .on_stream(number)
             .failure(Phase::Response, failed);
-        self.engine.reset(id(number), ErrorCode::CANCEL);
+        if let Some(stream) = self.streams.get(&number) {
+            self.engine.reset(stream.id, ErrorCode::CANCEL);
+        }
         self.remove(number);
     }
 
@@ -1951,12 +1957,12 @@ impl<'a> Conn<'a> {
 
 impl Stream<'_> {
     /// Whether it has something that can go out now.
-    fn is_ready(&self, number: u32, engine: &ServerConn) -> bool {
+    fn is_ready(&self, engine: &ServerConn) -> bool {
         self.open
             && if self.head.is_some() {
                 true
             } else if self.pending() > 0 {
-                engine.connection_send_window() > 0 && engine.stream_send_window(id(number)) > 0
+                engine.connection_send_window() > 0 && engine.stream_send_window(self.id) > 0
             } else {
                 self.end.is_some()
             }
@@ -1978,8 +1984,8 @@ impl Stream<'_> {
     }
     /// The next block, or whatever else is due. Whether that ends the stream. An
     /// error without a cause has been told.
-    fn send(&mut self, number: u32, engine: &mut ServerConn) -> Result<bool, Option<SendError>> {
-        let stream = id(number);
+    fn send(&mut self, engine: &mut ServerConn) -> Result<bool, Option<SendError>> {
+        let stream = self.id;
         if let Some(head) = self.head.take() {
             self.expects = false;
             if head.send(engine, stream).map_err(Some)? == ResponsePlan::Ended {

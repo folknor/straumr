@@ -18,7 +18,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
-use straumr_test_support::{Peer, SkewedClock, patience};
+use straumr_test_support::{Peer, SkewedClock};
 use straumr_time::Clock;
 use straumr_tls::{
     TlsStream,

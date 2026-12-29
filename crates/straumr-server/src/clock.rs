@@ -109,6 +109,24 @@ pub(crate) fn system() -> Arc<dyn Clock> {
     Arc::new(SystemClock)
 }
 
+/// Host recovery and worker lifetime always advance independently of the
+/// application's clock. Only internal tests can replace this sample.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostTime {
+    #[cfg(test)]
+    pub sample: Option<fn() -> Instant>,
+}
+impl HostTime {
+    pub fn host_time(self) -> Instant {
+        #[cfg(test)]
+        if let Some(sample) = self.sample {
+            return sample();
+        }
+        // real-time: the system recovers even when request time stands still.
+        Instant::now()
+    }
+}
+
 /// A clock for each thread that runs a test. What the test has made for that moves it.
 #[cfg(test)]
 pub(crate) mod hand {
@@ -136,23 +154,5 @@ pub(crate) mod hand {
             monotonic: Some(clock()),
             ..Clocks::default()
         }
-    }
-}
-
-/// Host recovery and worker lifetime always advance independently of the
-/// application's clock. Only internal tests can replace this sample.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct HostTime {
-    #[cfg(test)]
-    pub sample: Option<fn() -> Instant>,
-}
-impl HostTime {
-    pub fn now(self) -> Instant {
-        #[cfg(test)]
-        if let Some(sample) = self.sample {
-            return sample();
-        }
-        // real-time: the system recovers even when request time stands still.
-        Instant::now()
     }
 }

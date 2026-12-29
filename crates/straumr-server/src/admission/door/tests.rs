@@ -29,7 +29,9 @@ thread_local! {
 struct Nobody;
 impl Driver for Nobody {
     type Holder = ();
+    #[cfg(all(feature = "web", feature = "tokio"))]
     type Handle = ();
+    #[cfg(all(feature = "web", feature = "tokio"))]
     fn handle(_: &()) {}
     type Call = ();
     fn wake((): &mut (), _: u64, why: Why, _: bool) -> Option<()> {

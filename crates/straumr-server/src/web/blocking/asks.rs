@@ -55,11 +55,12 @@ impl ParkCell {
     /// waker already.
     pub fn wait<T>(&self, ask: Ask) -> Poll<T> {
         let mut slot = self.0.lock();
-        if slot.is_some() {
-            drop(slot);
-            panic!("two waits in one poll");
+        let duplicate = slot.is_some();
+        if !duplicate {
+            *slot = Some(ask);
         }
-        *slot = Some(ask);
+        drop(slot);
+        assert!(!duplicate, "two waits in one poll");
         Poll::Pending
     }
     /// Pending once, while the connection waits on the poller, which then hands

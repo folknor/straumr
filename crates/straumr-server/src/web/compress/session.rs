@@ -1,7 +1,7 @@
-use super::{BodyFilter, ContentCoding, EncoderPool, ZstdLevel, deflate};
-use std::io;
-const ZSTD_OUTPUT: usize = 16 * 1024;
 use super::spares::{Idle, Lease};
+use super::{BodyFilter, ContentCoding, EncoderPool, ZstdLevel, deflate};
+use crate::tuning::ZSTD_OUTPUT;
+use std::io;
 
 /// An encoder at work on one body.
 enum Codec {

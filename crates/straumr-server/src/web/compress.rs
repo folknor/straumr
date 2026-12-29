@@ -183,7 +183,7 @@ impl Reply {
     /// [`compress_with`](Self::compress_with) the default [`Compression`].
     #[must_use]
     pub fn compress(self, h: &RequestHead<'_>) -> Self {
-        self.compress_with(h, Compression::default())
+        self.compress_with(h, &Compression::default())
     }
 
     /// Compress a 200 with gzip or zstd, whichever the client prefers. Leave replies
@@ -210,8 +210,8 @@ impl Reply {
     /// synchronous reader and when an asynchronous source has nothing for now: see
     /// [`BodyFilter::flush`].
     #[must_use]
-    pub fn compress_with(self, h: &RequestHead<'_>, options: Compression) -> Self {
-        self.compress_for(Preferences::of(h), &options)
+    pub fn compress_with(self, h: &RequestHead<'_>, options: &Compression) -> Self {
+        self.compress_for(Preferences::of(h), options)
     }
 
     pub(super) fn compress_for(mut self, accepts: Preferences, options: &Compression) -> Self {
@@ -268,10 +268,7 @@ impl Reply {
             Ok(lease) => lease,
             Err(_) if accepts.accept(ContentCoding::Identity) => return self,
             Err(reason) => {
-                self.replace(
-                    crate::Response::new(crate::failure::NO_CAPACITY)
-                        .header("vary", "Accept-Encoding"),
-                );
+                self.replace(Self::capacity_response().header("vary", "Accept-Encoding"));
                 self.trouble().refusal = Some(reason.into());
                 return self;
             }
@@ -328,7 +325,7 @@ mod tests {
                 pool: EncoderPool::new(0, Some(0)),
                 ..Compression::default()
             };
-            let reply = Reply::from(response).compress_with(&head, options);
+            let reply = Reply::from(response).compress_with(&head, &options);
             assert_eq!(reply.response().status(), expected);
             assert!(reply.response().closes());
             assert_eq!(reply.refusal().is_some(), expected == 503);

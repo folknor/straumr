@@ -32,7 +32,7 @@ async fn main() -> io::Result<()> {
             }
         },
     );
-    Server::new(app).tcp(listener, pending()).await
+    Server::new(app).tcp(listener, pending()).await.map(drop)
 }
 
 async fn echo(up: Upgraded<Stream>, connection: ws::Connection) -> io::Result<()> {

@@ -1,5 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
 use crate::dial::Dial as _;
 
 /// What still goes on when the drain time ends is reported as cut off, and so

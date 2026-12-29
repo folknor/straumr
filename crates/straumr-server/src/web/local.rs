@@ -62,6 +62,7 @@ impl PathLock {
         Self::take_with(
             socket,
             patience,
+            // real-time: The filesystem lock is shared with other processes.
             || start.elapsed(),
             || {
                 #[cfg(test)]

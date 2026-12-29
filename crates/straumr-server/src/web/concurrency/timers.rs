@@ -71,7 +71,7 @@ impl Wake for Due {
         };
         let mut line = shared.line();
         let mut wakes = Vec::new();
-        line.expire(shared.now(), &mut wakes);
+        line.expire(shared.queue_time(), &mut wakes);
         // System timers also wake on keeper exit. A waiter left over
         // after expiry then has no timer and must not wait indefinitely.
         if let Some(waiter) = line.waiting.remove(&self.1) {
@@ -83,7 +83,7 @@ impl Wake for Due {
     }
 }
 impl Shared {
-    pub(super) fn now(&self) -> Instant {
+    pub(super) fn queue_time(&self) -> Instant {
         match &self.clock {
             Some(clock) => clock.0.lock().now,
             // real-time: shared queue deadlines run on the system timer service.
@@ -102,7 +102,7 @@ impl Shared {
         }
         if state.now >= at {
             drop(state);
-            wake.wake();
+            straumr_base::wakers::wake(wake);
             return Ok(Box::new(()));
         }
         state.next += 1;

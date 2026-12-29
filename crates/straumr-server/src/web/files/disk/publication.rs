@@ -35,7 +35,7 @@ impl Publication {
             Self::Release(Revision(id)) => Ok(format!("W/\"{coding}-{id:016x}\"")),
             Self::Local => {
                 let mut digest = Sha256::new();
-                let mut block = [0; 16384];
+                let mut block = [0; crate::tuning::BLOCK];
                 loop {
                     match source.read(&mut block) {
                         Ok(0) => break,

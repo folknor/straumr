@@ -1,5 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
 
 /// A request already sent can arrive after drain starts. Hold the PING
 /// acknowledgement behind it, as it would be on the wire in that race.

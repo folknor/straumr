@@ -832,6 +832,7 @@ impl Unfinished {
             match self
                 .progress
                 .as_ref()?
+                // real-time: The shutdown watchdog runs even when the server clock stops.
                 .recv_timeout(end.saturating_sub(elapsed))
             {
                 Ok(Progress::Waiting(phase)) => self.phase = phase,

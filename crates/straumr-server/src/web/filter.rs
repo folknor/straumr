@@ -643,7 +643,7 @@ fn elapsed_and_counted_yields_preserve_flushes() {
     }
     for early in [true, false] {
         let calls = std::sync::Arc::new(super::sse::Calls::default());
-        let wake = calls.clone().into();
+        let wake = std::sync::Arc::clone(&calls).into();
         let mut cx = Context::from_waker(&wake);
         let mut now = Instant::now();
         let mut reader = Filtered::new(

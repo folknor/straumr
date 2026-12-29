@@ -99,16 +99,11 @@ mod tests {
     #[test]
     fn settings_certificate_dates() {
         use crate::tuning::certificate::{BACKDATE, LIFETIME, WARNING_DIVISOR};
-        struct Clock;
         let now = 1_800_000_000;
-        impl WallClock for Clock {
-            fn unix(&self) -> Option<std::time::Duration> {
-                Some(std::time::Duration::from_secs(1_800_000_000))
-            }
-        }
+        let clock = straumr_test_support::HandClock::dated(std::time::Duration::from_secs(now));
         let id = super::super::Identity::self_signed_with_sources(
             &["localhost"],
-            &Clock,
+            clock.as_ref(),
             &mut super::super::OsRng,
         )
         .unwrap();

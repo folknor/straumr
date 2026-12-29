@@ -467,14 +467,13 @@ impl Poller {
     ) -> Option<Registration> {
         let Key { id: key, listener } = key.into();
         let mut table = self.table();
-        if table.closed {
+        let closed = table.closed;
+        if closed || table.parked.contains_key(&key) {
             drop(table);
+            // A panic hook, like the task, may call back into the poller.
+            assert!(closed, "parked twice");
             task(Reason::Finished);
             return None;
-        }
-        if table.parked.contains_key(&key) {
-            drop(table);
-            panic!("parked twice");
         }
         let later = interest.signals().deferred;
         let mut recovered = None;
@@ -524,8 +523,8 @@ impl Poller {
             && interest.room()
             && let Some(step) = socket.room_look()
         {
-            // real-time: it samples the socket.
             times.look_at(
+                // real-time: it samples the socket.
                 Deadline::after(Instant::now(), step)
                     .instant()
                     .map(SystemInstant),

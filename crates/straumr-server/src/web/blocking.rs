@@ -783,65 +783,60 @@ impl Exec {
             if matches!(ask, Some(Ask::Duplex { moved: true, .. })) {
                 self.crowd = Crowd::default();
             }
-            if let Some(Ask::Sent(times, outbox)) = ask {
-                let poller = std::sync::Arc::<_>::clone(&self.poller);
-                // It may be out by now. Going on right here would nest one
-                // call in the other.
-                if let Some(job) = outbox.wait(Box::new(move || self.run())) {
-                    // The poller may have ended, and there may be no thread. The
-                    // server has cut the connection off then, so that is all.
-                    if let Some(job) = poller.submit(times, job) {
-                        job();
-                    }
-                }
-                return;
-            }
-            // The server has cut it off, and that was the time to say so.
-            if last {
-                return;
-            }
-            if let Some(Ask::Input {
-                mut times,
-                session,
-                told,
-                room,
-            }) = ask
-            {
-                let interest = if room {
-                    Interest::Duplex { input: true, room }
-                } else {
-                    Interest::Input
-                };
-                let interest = self.pace(interest, &mut times);
-                let poller = std::sync::Arc::<_>::clone(&self.poller);
-                let (id, handle) = (self.slot.whose.id, self.slot.handle());
-                poller.park(
-                    park_key(&self.slot),
-                    self.slot.socket().clone(),
-                    interest,
-                    times,
-                    Box::new(move |reason| self.resume(reason)),
-                );
-                // Whoever came before the registration found nobody to wake.
-                // By now another thread may have the connection, and at worst
-                // it is woken once for nothing.
-                let due = session.is_some_and(|(rung, outbox)| {
-                    rung.load(Ordering::Acquire) || outbox.check().is_err()
-                });
-                if due || (!told && handle.woken(id)) {
-                    poller.notify(id);
-                }
-                return;
-            }
-            if self.call.made.load(Ordering::Acquire) {
-                continue;
-            }
             let mut times = Times {
                 wake: None,
                 end: self.end.instant(),
                 look: None,
             };
             let (interest, told) = match ask {
+                Some(Ask::Sent(times, outbox)) => {
+                    let poller = std::sync::Arc::<_>::clone(&self.poller);
+                    // It may be out by now. Going on right here would nest one
+                    // call in the other.
+                    if let Some(job) = outbox.wait(Box::new(move || self.run())) {
+                        // The poller may have ended, and there may be no thread. The
+                        // server has cut the connection off then, so that is all.
+                        if let Some(job) = poller.submit(times, job) {
+                            job();
+                        }
+                    }
+                    return;
+                }
+                // The server has cut it off, and that was the time to say so.
+                _ if last => return,
+                Some(Ask::Input {
+                    mut times,
+                    session,
+                    told,
+                    room,
+                }) => {
+                    let interest = if room {
+                        Interest::Duplex { input: true, room }
+                    } else {
+                        Interest::Input
+                    };
+                    let interest = self.pace(interest, &mut times);
+                    let poller = std::sync::Arc::<_>::clone(&self.poller);
+                    let (id, handle) = (self.slot.whose.id, self.slot.handle());
+                    poller.park(
+                        park_key(&self.slot),
+                        self.slot.socket().clone(),
+                        interest,
+                        times,
+                        Box::new(move |reason| self.resume(reason)),
+                    );
+                    // Whoever came before the registration found nobody to wake.
+                    // By now another thread may have the connection, and at worst
+                    // it is woken once for nothing.
+                    let due = session.is_some_and(|(rung, outbox)| {
+                        rung.load(Ordering::Acquire) || outbox.check().is_err()
+                    });
+                    if due || (!told && handle.woken(id)) {
+                        poller.notify(id);
+                    }
+                    return;
+                }
+                _ if self.call.made.load(Ordering::Acquire) => continue,
                 Some(Ask::Application(interest)) => (interest, true),
                 Some(Ask::Duplex {
                     input,
@@ -857,7 +852,6 @@ impl Exec {
                     times.look_at(self.poller.retry_at());
                     (Interest::Called, true)
                 }
-                Some(Ask::Input { .. } | Ask::Sent(..)) => unreachable!("already parked"),
             };
             let interest = self.pace(interest, &mut times);
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));

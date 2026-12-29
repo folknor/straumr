@@ -1,5 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
 
 /// The error of another connection, whose budget has run out.
 fn spent() -> io::Error {

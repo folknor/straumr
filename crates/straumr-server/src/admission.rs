@@ -334,7 +334,7 @@ impl<W> Places<W> {
         self.change(id, |place| {
             place.evicted = Some(Eviction {
                 through: QueueTicket(0),
-            })
+            });
         })
         .is_some()
     }

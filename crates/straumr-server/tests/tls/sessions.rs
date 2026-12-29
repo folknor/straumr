@@ -1,6 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
-use crate::dial::Dial as _;
 use straumr_test_support::read_head;
 
 /// The socket is a peer of the tests, which has timeouts of its own.

@@ -90,6 +90,7 @@ pub enum OnDisconnect {
     /// one: that goes on, and its reply is dropped.
     EndRequest,
 }
+#[derive(Clone, Copy)]
 pub(super) enum WorkPhase {
     Handler,
     Source,
@@ -1671,7 +1672,7 @@ fn http1<W: Wire>(
                     w.phase(phase);
                     true
                 },
-                |w| w.alive(),
+                Runs::alive,
                 |failed| whose.failure(Phase::Head, failed),
             )?;
             let head = match turn {

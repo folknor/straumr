@@ -41,7 +41,9 @@ pub(crate) enum Change {
 pub(crate) trait Driver {
     /// By what a connection is reached.
     type Holder;
+    #[cfg(all(feature = "web", feature = "tokio"))]
     type Handle;
+    #[cfg(all(feature = "web", feature = "tokio"))]
     fn handle(holder: &Self::Holder) -> Self::Handle;
     /// What is left to do for a connection once nothing is locked.
     type Call;
@@ -300,6 +302,7 @@ impl<D: Driver> Hall<D> {
         now: Instant,
         holder: D::Holder,
     ) -> Option<Seat<D>> {
+        #[cfg(all(feature = "web", feature = "tokio"))]
         let handle = D::handle(&holder);
         let mut state = self.lock();
         if state.stopped() {
@@ -307,6 +310,7 @@ impl<D: Driver> Hall<D> {
         }
         state.places.admit(id, listener, now, holder);
         Some(Seat {
+            #[cfg(all(feature = "web", feature = "tokio"))]
             handle,
             hall: Arc::clone(self),
             id,
@@ -417,6 +421,7 @@ impl<D: Driver> Hall<D> {
 
 /// The place of a connection, until this is dropped.
 pub(crate) struct Seat<D: Driver> {
+    #[cfg(all(feature = "web", feature = "tokio"))]
     pub handle: D::Handle,
     pub hall: Arc<Hall<D>>,
     pub id: u64,

@@ -147,6 +147,7 @@ pub trait BodyWatch: Send + 'static {
 enum Source {
     Feed(Box<dyn Feed>),
     Empty,
+    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
     Taken,
     Refused,
 }
@@ -318,6 +319,7 @@ impl Body {
         // Whoever polled last need not be the one who does now.
         self.stop_waiting();
         let Source::Feed(source) = &mut self.source else {
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             if matches!(self.source, Source::Taken) && !buf.is_empty() {
                 return Poll::Ready(Err(BodyError::Unavailable));
             }
@@ -426,8 +428,10 @@ impl Body {
     pub(super) fn refuse(&mut self) {
         self.stop_waiting();
         self.state.close();
-        if !matches!(self.source, Source::Taken) {
-            self.source = Source::Refused;
+        match self.source {
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+            Source::Taken => {}
+            _ => self.source = Source::Refused,
         }
         self.watchers = Vec::new();
     }

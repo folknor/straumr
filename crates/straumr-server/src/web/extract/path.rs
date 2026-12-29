@@ -109,7 +109,7 @@ fn read<T: DeserializeOwned>(params: &Params) -> Result<T, PathError> {
     // All of them, whichever `T` looks at, so that it does not matter in what order.
     let captures = params
         .decoded()
-        .ok_or_else(|| PathError::Content(ContentError::Path { malformed: true }))?;
+        .ok_or(PathError::Content(ContentError::Path { malformed: true }))?;
     T::deserialize(Captures(captures)).map_err(|error| match error {
         Error::Route => PathError::Route(TypeName(type_name::<T>())),
         // By now it is about what was made of the captures.

@@ -1,9 +1,8 @@
 //! What the tests of the servers share: one that runs, how it is stopped and what it tells of
 //! that, and the clients that trust it.
 use std::{
-    fmt::Debug,
     io::{ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::mpsc::Receiver,
     thread::{self, JoinHandle},
     time::Duration,
@@ -91,9 +90,10 @@ impl<S: Stop> Running<S> {
     }
 
     /// Everything the server sends for one request before it closes.
+    #[cfg(feature = "web")]
     pub fn ask(&self, request: impl AsRef<[u8]>) -> String {
         let mut peer = self.send(request);
-        peer.shutdown(Shutdown::Write).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
         let mut out = String::new();
         peer.read_to_string(&mut out).unwrap();
         out
@@ -102,6 +102,7 @@ impl<S: Stop> Running<S> {
 
 impl<S: Stop + Send + Sync + 'static> Running<S> {
     /// The same for every kind of server.
+    #[cfg(all(feature = "web", feature = "tokio"))]
     pub fn any(self) -> Running<AnyStop> {
         let Self { addr, stop, join } = self;
         let stop = Box::new(move || stop.stop());
@@ -160,6 +161,7 @@ pub fn connect(addr: SocketAddr) -> Peer {
 }
 
 /// A client and the stream for a driver that takes one connection.
+#[cfg(feature = "web")]
 pub fn connection() -> (Peer, TcpStream) {
     let (listener, addr) = loopback();
     let peer = connect(addr);
@@ -191,7 +193,9 @@ pub fn until_open(stats: &ServerStats, open: u32, idle: u32) {
 }
 
 /// A connection, with TLS or without.
+#[cfg(feature = "web")]
 pub trait Stream: Read + Write + Send {}
+#[cfg(feature = "web")]
 impl<S: Read + Write + Send> Stream for S {}
 
 /// What still comes until the connection is over, however that ends. A read that only takes too
@@ -226,7 +230,8 @@ pub fn trusting(
 
 /// Runs all of them at once, and says which it was that failed, and how.
 #[track_caller]
-pub fn everywhere<T: Copy + Debug + Send>(
+#[cfg(all(feature = "web", feature = "tokio"))]
+pub fn everywhere<T: Copy + std::fmt::Debug + Send>(
     all: impl IntoIterator<Item = T>,
     test: impl Fn(T) + Sync,
 ) {

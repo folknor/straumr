@@ -436,8 +436,9 @@ impl Channel {
         end: Deadline,
         clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
+        let signer_clock = Arc::clone(&clock);
         let wire = Wire {
-            clock: clock.clone(),
+            clock,
             socket: std::sync::Arc::<_>::clone(&socket),
             slot,
             read_end: end,
@@ -449,9 +450,10 @@ impl Channel {
             #[cfg(feature = "web")]
             outbox: None,
         };
-        let tls = TlsStream::new_awaiting_on(wire, conn, clock.as_ref(), |wire, signer, buf| {
-            wire.await_signer(signer, buf)
-        });
+        let tls =
+            TlsStream::new_awaiting_on(wire, conn, signer_clock.as_ref(), |wire, signer, buf| {
+                wire.await_signer(signer, buf)
+            });
         let tls = tls.map_err(handshake_error)?;
         // The last flight can be done just too late.
         left(end, straumr_time::now(tls.get_ref().clock.as_ref()))?;

@@ -1,6 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
-use crate::dial::Dial as _;
 
 /// An application on the blocking server that gives requests to a runtime of
 /// its own. One thread runs that, so nothing may wait for the peer on it.

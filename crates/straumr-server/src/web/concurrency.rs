@@ -229,7 +229,7 @@ impl Concurrency {
         let shared = &self.0;
         let mut wakes = Vec::new();
         let mut line = shared.line();
-        line.expire(shared.now(), &mut wakes);
+        line.expire(shared.queue_time(), &mut wakes);
         let free = shared.has_room(&line) && line.bodies < shared.capacity();
         if free {
             line.arriving += 1;
@@ -258,7 +258,7 @@ impl Drop for Place {
         let shared = &self.0.0;
         let mut wakes = Vec::new();
         let mut line = shared.line();
-        line.release(shared.now(), &mut wakes);
+        line.release(shared.queue_time(), &mut wakes);
         shared.tell(line, wakes);
     }
 }
@@ -348,7 +348,7 @@ impl Future for Turn<'_> {
         let shared = &limit.0;
         let mut wakes = Vec::new();
         let mut line = shared.line();
-        let now = shared.now();
+        let now = shared.queue_time();
         line.expire(now, &mut wakes);
         let mut arm = None;
         let done = if let Some(Ticket { id, outcome }) = &self.ticket {
@@ -394,7 +394,7 @@ impl Future for Turn<'_> {
                     end,
                     timer: None,
                     waker,
-                    outcome: outcome.clone(),
+                    outcome: std::sync::Arc::clone(&outcome),
                 },
             );
             self.ticket = Some(Ticket { id, outcome });
@@ -441,7 +441,7 @@ impl Drop for Turn<'_> {
         let mut line = shared.line();
         let waiter = line.waiting.remove(&id);
         if let Some(Outcome::Granted) = outcome.get() {
-            line.release(shared.now(), &mut wakes);
+            line.release(shared.queue_time(), &mut wakes);
         }
         shared.tell(line, wakes);
         drop(waiter);

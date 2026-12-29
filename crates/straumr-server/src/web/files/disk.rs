@@ -382,7 +382,7 @@ fn root_uses_directory_semantics_and_follows_trusted_links() {
     let rescue = fifo.clone();
     straumr_test_support::guarded(
         move || {
-            let _ = File::options().read(true).write(true).open(rescue);
+            let _result = File::options().read(true).write(true).open(rescue);
         },
         || {
             assert_eq!(

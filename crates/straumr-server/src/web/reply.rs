@@ -531,9 +531,12 @@ impl Reply {
         reply.trouble().error = Some(error);
         reply
     }
+    pub(super) fn capacity_response() -> Response {
+        Response::new(crate::failure::NO_CAPACITY)
+    }
     /// The one answer of the web layer to whoever finds no room.
     pub(super) fn refused(refusal: impl Into<Refusal>) -> Self {
-        let mut reply = Self::from(Response::new(crate::failure::NO_CAPACITY));
+        let mut reply = Self::from(Self::capacity_response());
         reply.trouble().refusal = Some(refusal.into());
         reply
     }

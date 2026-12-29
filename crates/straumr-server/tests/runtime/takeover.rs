@@ -1,6 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
-use crate::dial::Dial as _;
 
 #[tokio::test(flavor = "current_thread")]
 async fn rejects_undeliverable_handoffs_before_switching() {

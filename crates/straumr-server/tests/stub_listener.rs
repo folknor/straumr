@@ -1,3 +1,4 @@
+#![cfg(feature = "stub")]
 use straumr_server::stub::Stub;
 #[test]
 fn stub_listener_is_loopback_only_and_urls_follow_the_bound_family() {

@@ -145,10 +145,10 @@ impl<'a> Borrowed<'a> {
         })
     }
     fn drain(&mut self) -> bool {
-        if self.sound {
-            if let Err(error) = self.bell.try_drain() {
-                self.broken(Failure::Drain(error.kind()));
-            }
+        if self.sound
+            && let Err(error) = self.bell.try_drain()
+        {
+            self.broken(Failure::Drain(error.kind()));
         }
         self.sound
     }

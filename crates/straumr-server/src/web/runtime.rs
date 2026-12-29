@@ -18,7 +18,7 @@
 //! use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 //! use tokio::net::TcpListener;
 //!
-//! async fn serve(listener: TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
+//! async fn serve(listener: TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<straumr_server::DrainReport> {
 //!     let mut app = App::default();
 //!     app.request_timeout(Duration::from_secs(15));
 //!     app.route(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), |req| async move {
@@ -1495,12 +1495,11 @@ impl<F: Future<Output = ()>> Future for ConnectionTask<F> {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         self.polling = true;
-        let result = self
-            .work
-            .as_mut()
-            .expect("work is taken only on drop")
-            .as_mut()
-            .poll(cx);
+        let Some(work) = self.work.as_mut() else {
+            // Drop already took the work. There is nothing left to poll.
+            return Poll::Ready(());
+        };
+        let result = work.as_mut().poll(cx);
         self.polling = false;
         result
     }

@@ -84,13 +84,13 @@ pub struct ContextInfo {
     pub clocks: crate::Clocks,
     pub peer: Peer,
     /// The servers of this crate give each connection a number that no other has in this
-    /// process, so it is clear also in the log of an [`App`] that several of them serve. For a
+    /// process, so it is clear also in the log of an [`App`](super::App) that several of them serve. For a
     /// stream of your own take one from [`next_connection_id`](crate::next_connection_id).
     pub id: u64,
     /// Which listener the connection came in on, so that each can have its
     /// own trust, such as which forwarding header to believe. Both servers count
     /// theirs from their field `listener`, which is zero unless you set it. Do so
-    /// where servers share an [`App`] that has to tell their listeners apart.
+    /// where servers share an [`App`](super::App) that has to tell their listeners apart.
     pub listener: usize,
     /// The stop of the server. Every one of them sets it, and async code awaits
     /// [`stopped`](crate::StopToken::stopped) on each. For a connection that you drive yourself
@@ -219,7 +219,7 @@ impl Request {
     /// Run this request's offloaded synchronous work, and its reply's
     /// synchronous body, on `threads` instead of [`Threads::shared`]. It is for a request made
     /// in the process, and for a layer, from which on it counts: whatever drives a connection
-    /// sets its own before that, such as [`Resources::threads`].
+    /// sets its own before that, such as [`Resources::threads`](super::Resources::threads).
     pub fn set_threads(&mut self, threads: Threads) {
         self.threads = Some(threads);
     }
@@ -250,7 +250,7 @@ impl Request {
     /// [`json_any_type`](Self::json_any_type). Content in a coding, such as gzip, is a
     /// [`BodyError::UnsupportedCoding`](crate::BodyError::UnsupportedCoding), and the body stays
     /// as it was as well. This looks at the coding also if the body is empty, which a route
-    /// takes without [`Route::any_content_coding`].
+    /// takes without [`Route::any_content_coding`](super::Route::any_content_coding).
     ///
     /// Content that is no JSON, or none for a `T`, is a
     /// [`BodyError::Content`](crate::BodyError::Content), which says [which of the

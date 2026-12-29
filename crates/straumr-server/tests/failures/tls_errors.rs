@@ -1,5 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
 
 /// Both listeners name TLS, and the reason is there.
 #[cfg(feature = "tls")]

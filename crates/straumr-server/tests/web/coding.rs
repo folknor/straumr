@@ -189,7 +189,7 @@ fn compression_leaves_what_does_not_gain() {
         ..Compression::default()
     };
     let mut out = Vec::new();
-    let r = sized(0).compress_with(&insists.view(), picky);
+    let r = sized(0).compress_with(&insists.view(), &picky);
     r.write_to(&mut out).unwrap();
     let empty = [
         31, 139, 8, 0, 0, 0, 0, 0, 4, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,

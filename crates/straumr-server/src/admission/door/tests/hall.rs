@@ -51,7 +51,7 @@ fn abort_during_clock_sampling_wins() {
     });
     let stop = Arc::new(Hall::new(Nobody, Arc::default()));
     stop.configure(clock.handle(), crate::Admission::default());
-    HANDLE.with(|handle| handle.set(Some(stop.clone())));
+    HANDLE.with(|handle| handle.set(Some(std::sync::Arc::clone(&stop))));
     stop.shutdown();
     assert_eq!(stop.check(|| stop.now()), Err(Cancelled::Forced));
 }

@@ -110,7 +110,9 @@ pub(crate) struct Call {
 
 impl Reaches for Blocking {
     type Holder = Entry;
+    #[cfg(all(feature = "web", feature = "tokio"))]
     type Handle = ();
+    #[cfg(all(feature = "web", feature = "tokio"))]
     fn handle(_: &Entry) {}
     type Call = Call;
     fn wake(entry: &mut Entry, id: u64, why: Why, reading: bool) -> Option<Call> {
@@ -986,7 +988,7 @@ where
     /// When to try again what the system has refused, by its own time.
     fn retry_at(&self, pause: crate::NonZeroDuration) -> Instant {
         // real-time: a clock that stands still must not keep the server from it.
-        crate::admission::retry_at(self.host.now(), pause)
+        crate::admission::retry_at(self.host.host_time(), pause)
     }
 
     /// Start a connection.

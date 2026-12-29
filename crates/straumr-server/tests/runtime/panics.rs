@@ -1,6 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
-use crate::dial::Dial as _;
 
 /// The tasks of connections that ended with a panic themselves. One test here has any.
 static TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

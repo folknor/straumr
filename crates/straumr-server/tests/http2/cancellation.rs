@@ -1,5 +1,4 @@
 use super::*;
-use crate::bind::Loopback as _;
 
 /// Add a `/hold` that reads four bytes of its body on a thread of its own, and
 /// then waits for more. With the count of those that do, and what each was told

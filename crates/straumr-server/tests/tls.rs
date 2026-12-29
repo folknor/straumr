@@ -280,10 +280,10 @@ fn secured() -> std::sync::MutexGuard<'static, Vec<straumr_diagnostics::ServerId
     static OBSERVED: Once = Once::new();
     OBSERVED.call_once(|| {
         let observer = |event| {
-            if let Event::ServerTlsEstablished { connection, .. } = event {
-                if let Some(server) = connection.server {
-                    SECURED.lock().unwrap().push(server);
-                }
+            if let Event::ServerTlsEstablished { connection, .. } = event
+                && let Some(server) = connection.server
+            {
+                SECURED.lock().unwrap().push(server);
             }
         };
         set_observer(observer).unwrap();

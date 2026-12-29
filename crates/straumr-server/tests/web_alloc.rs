@@ -5,8 +5,10 @@
 //! counters are per thread.
 #![cfg(feature = "web")]
 
+#[cfg(feature = "tokio")]
 #[path = "support/bind.rs"]
 mod bind;
+#[cfg(feature = "tokio")]
 #[path = "support/dial.rs"]
 mod dial;
 use straumr_server::BLOCK;

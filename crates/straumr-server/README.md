@@ -430,6 +430,10 @@ stream is reset and the client gets no trailers. A reply that is known to have
 no body ends with its headers and drops its trailers. If a call fails before its
 first message, answer without a body and put `grpc-status` among the headers.
 
+On success, the Tokio server returns a `DrainReport`. Its `reason` tells
+why the drain ended. Its `survivors` counts the connections still present
+at that instant, before the runtime can cancel lingering work.
+
 Graceful shutdown tells HTTP/2 clients to stop sending new requests and gives
 existing requests up to the drain timeout to finish. There are no upgrades on
 HTTP/2. A WebSocket client uses HTTP/1.1 on the same listener.

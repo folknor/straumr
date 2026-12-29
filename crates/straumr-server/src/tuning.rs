@@ -286,3 +286,6 @@ fn settings_callback_docs() {
     assert!(docs.contains(&format!("{n} connections can each collect {mb} MiB")));
     assert!(docs.contains(&format!("for {} MiB of body data", n as u64 * mb)));
 }
+
+#[cfg(feature = "compression")]
+pub(crate) const ZSTD_OUTPUT: usize = 16 * 1024;

@@ -181,6 +181,7 @@ impl UploadPump {
 
 /// Only a waited read can spend a phase budget. A callback can still
 /// answer some failures of its caller-supplied stream.
+#[derive(Clone, Copy)]
 pub(crate) enum ReadOrigin {
     Callback(UploadLimit),
     #[cfg(feature = "web")]
