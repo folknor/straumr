@@ -15,6 +15,14 @@ pub enum Keepalive {
 #[derive(Clone, Copy, Debug)]
 pub struct Idle(Duration);
 
+impl Idle {
+    /// The value passed to the operating system after rounding and capping.
+    #[must_use]
+    pub const fn duration(self) -> Duration {
+        self.0
+    }
+}
+
 impl Keepalive {
     #[must_use]
     pub fn new(idle: Duration) -> Self {

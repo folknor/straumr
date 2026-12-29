@@ -445,9 +445,3 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 # The test stub
 
 # Other
-
-## SRV-117 - What TCP options took effect cannot be asked
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-I found no production environment resolution, current-directory policy, persistent filesystem write or use of another tool's ignored storage in this scope. The Unix socket path lifecycle belongs to the web drivers. The default system wall clock and entropy in `Identity::self_signed` have an explicit alternative in `self_signed_with_sources`. The TCP user-timeout floor is deliberately ignored outside Linux and Android and the cap is documented. A capability query or effective-options result could make that distinction inspectable without warning on every web server start. Platform-specific option tests can check it.

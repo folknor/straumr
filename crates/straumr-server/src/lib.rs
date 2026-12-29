@@ -340,7 +340,39 @@ impl Default for TcpOptions {
         }
     }
 }
+/// How the host handles a TCP user timeout request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserTimeout {
+    Inherit,
+    Unsupported,
+    Set(Duration),
+}
 impl TcpOptions {
+    /// Rounded keepalive idle time. None leaves the socket setting unchanged.
+    #[must_use]
+    pub fn effective_keepalive(self) -> Option<Duration> {
+        use straumr_time::tcp::Keepalive;
+        match Keepalive::new(self.keepalive) {
+            Keepalive::Inherit => None,
+            Keepalive::Set(idle) => Some(idle.duration()),
+        }
+    }
+    /// The TCP user timeout this server will request for an accepted socket.
+    /// This describes the platform policy before any socket option error.
+    #[must_use]
+    pub fn effective_user_timeout(self, write_timeout: Duration) -> UserTimeout {
+        let Some(floor) = straumr_time::limit(self.user_timeout_floor) else {
+            return UserTimeout::Inherit;
+        };
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return UserTimeout::Unsupported;
+        }
+        let longest = Duration::from_millis(i32::MAX as u64);
+        let time = floor.max(write_timeout).min(longest);
+        let millis = time.as_secs() * 1000 + u64::from(time.subsec_nanos().div_ceil(1_000_000));
+        UserTimeout::Set(Duration::from_millis(millis.max(1)))
+    }
+
     /// The defaults of `web::Config`, for both of its servers. A client that is
     /// gone without a word could else hold an upgraded session for as long as
     /// nothing is sent. `TransportConfig` alone, which the callback server
@@ -369,17 +401,14 @@ impl TcpOptions {
             straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket),
         )?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(floor) = straumr_time::limit(self.user_timeout_floor) {
-            // A signed count of milliseconds, where zero is the default.
-            const LONGEST: Duration = Duration::from_millis(i32::MAX as u64);
-            let bound = socket_timer(floor.max(write_timeout), Duration::from_millis(1));
+        if let UserTimeout::Set(bound) = self.effective_user_timeout(write_timeout) {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "Linux takes it whatever the peer has done"
             )]
             set_option(
                 OptionName::UserTimeout,
-                socket.set_tcp_user_timeout(Some(bound.min(LONGEST))),
+                socket.set_tcp_user_timeout(Some(bound)),
             )?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -388,12 +417,32 @@ impl TcpOptions {
     }
 }
 
-/// Bias the value so socket2's truncation to whole ticks rounds up.
-/// Zero gets the shortest explicit timer, never the kernel default.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn socket_timer(time: Duration, tick: Duration) -> Duration {
-    time.max(Duration::from_nanos(1))
-        .saturating_add(tick - Duration::from_nanos(1))
+#[test]
+fn tcp_options_describe_host_policy() {
+    let options = TcpOptions {
+        keepalive: Duration::ZERO,
+        user_timeout_floor: Duration::ZERO,
+    };
+    assert_eq!(
+        options.effective_keepalive(),
+        Some(if cfg!(windows) {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_secs(1)
+        })
+    );
+    assert_eq!(
+        options.effective_user_timeout(Duration::ZERO),
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            UserTimeout::Set(Duration::from_millis(1))
+        } else {
+            UserTimeout::Unsupported
+        }
+    );
+    assert_eq!(
+        TcpOptions::default().effective_user_timeout(Duration::ZERO),
+        UserTimeout::Inherit
+    );
 }
 
 mod admission;
@@ -425,6 +474,10 @@ fn tcp_timers_take_every_budget() {
             keepalive: Duration::MAX,
             user_timeout_floor: floor,
         };
+        assert_eq!(
+            options.effective_user_timeout(write),
+            set.map_or(UserTimeout::Inherit, UserTimeout::Set)
+        );
         options.apply(&socket, write).unwrap();
         assert_eq!(
             socket.tcp_user_timeout().unwrap(),
