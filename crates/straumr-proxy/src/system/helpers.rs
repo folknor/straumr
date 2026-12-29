@@ -9,7 +9,7 @@ type Variables = Vec<(OsString, OsString)>;
 #[derive(Clone, Default)]
 pub(crate) struct HelperEnvironment {
     pinned: bool,
-    vars: Option<Arc<crate::resolver::Variables>>,
+    vars: Option<Arc<crate::input::Variables>>,
 }
 #[cfg(test)]
 impl HelperEnvironment {
@@ -108,7 +108,7 @@ impl HelperEnvironment {
 /// choice without it, and a program that is not found counts as a desktop that is not
 /// in use: leaving `PATH` out would quietly mean that no proxy is configured.
 #[cfg(all(unix, any(test, not(target_os = "macos"))))]
-fn checked(vars: Variables) -> Result<crate::resolver::Variables> {
+fn checked(vars: Variables) -> Result<crate::input::Variables> {
     let mut seen = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
     let mut searches = false;
