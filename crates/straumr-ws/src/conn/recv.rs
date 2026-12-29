@@ -93,9 +93,9 @@ pub(super) struct Progress {
 #[derive(Default)]
 struct Lookahead(std::sync::atomic::AtomicU8);
 impl Lookahead {
-    const UNKNOWN: u8 = 0;
-    const WAITING: u8 = 1;
-    const BUFFERED: u8 = 2;
+    const UNKNOWN: u8 = Activity::Idle as u8;
+    const WAITING: u8 = Activity::Waiting as u8;
+    const BUFFERED: u8 = Activity::Buffered as u8;
     fn appended(&mut self) {
         if *self.0.get_mut() == Self::WAITING {
             *self.0.get_mut() = Self::UNKNOWN;

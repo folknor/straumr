@@ -14,10 +14,16 @@ use crate::{
     memory::WipedText,
 };
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) struct Span {start:usize,end:usize}
-#[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) struct Selection<'a>{pub span:Span,pub token:&'a str}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Span {
+    start: usize,
+    end: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Selection<'a> {
+    pub span: Span,
+    pub token: &'a str,
+}
 
 /// A validated opening request, ready to be accepted.
 ///
@@ -298,7 +304,10 @@ impl ServerHandshake {
             let start = buf.len();
             let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
             buf.push_str(text);
-            Ok(Span{start,end:buf.len()})
+            Ok(Span {
+                start,
+                end: buf.len(),
+            })
         };
         let target = push(target.as_bytes())?;
         let host = push(host)?;
@@ -308,7 +317,10 @@ impl ServerHandshake {
             push(token)?;
             push(b",")?;
         }
-        let offered=Span{start,end:buf.len()};
+        let offered = Span {
+            start,
+            end: buf.len(),
+        };
         Ok(Self {
             connection: number.unwrap_or_else(crate::conn::fresh_id),
             accept: accept_key(key.bytes()),
@@ -422,7 +434,7 @@ impl ServerHandshake {
     /// See [`ServerHandshake`].
     #[must_use]
     pub fn origin(&self) -> Option<&str> {
-        self.origin.map(|span|self.at(span))
+        self.origin.map(|span| self.at(span))
     }
 
     /// The subprotocols the client offered, in its order of preference.
@@ -457,16 +469,26 @@ impl ServerHandshake {
         &self,
         preference: impl IntoIterator<Item = &'p str>,
     ) -> Option<&str> {
-        self.selection(preference).map(|selection|selection.token)
+        self.selection(preference).map(|selection| selection.token)
     }
-    pub(super) fn at(&self,span:Span)->&str{ &self.buf[span.start..span.end] }
-    pub(super) fn selection<'p>(&self, preference:impl IntoIterator<Item=&'p str>)->Option<Selection<'_>>{
+    pub(super) fn at(&self, span: Span) -> &str {
+        &self.buf[span.start..span.end]
+    }
+    pub(super) fn selection<'p>(
+        &self,
+        preference: impl IntoIterator<Item = &'p str>,
+    ) -> Option<Selection<'_>> {
         for preferred in preference {
-            let mut start=self.protocols.start;
-            for token in self.protocols(){
-                let end=start+token.len();
-                if token==preferred{return Some(Selection{span:Span{start,end},token});}
-                start=end+1;
+            let mut start = self.protocols.start;
+            for token in self.protocols() {
+                let end = start + token.len();
+                if token == preferred {
+                    return Some(Selection {
+                        span: Span { start, end },
+                        token,
+                    });
+                }
+                start = end + 1;
             }
         }
         None
@@ -505,7 +527,7 @@ impl ServerHandshake {
         out: &mut Vec<u8>,
     ) -> Result<(Connection, crate::Negotiated), RequestRefusal> {
         let decision = policy.check(&self)?;
-        let selected=decision.selected_span();
+        let selected = decision.selected_span();
         decision.try_write_response(out)?;
         Ok((
             decision.into_connection(),

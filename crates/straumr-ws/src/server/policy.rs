@@ -23,7 +23,8 @@ mod origin;
 mod reply;
 use origin::Authorities;
 pub use origin::OriginPolicy;
-pub use reply::{Decision,ResponseFields};
+pub use reply::{Decision, ResponseFields};
+
 /// A server's handshake policy: who may connect, which subprotocol is
 /// spoken, and the limits of the connection that results.
 ///
@@ -52,7 +53,7 @@ pub struct AcceptPolicy {
     max_request_head: usize,
     settings: ConnectionSettings,
     /// Allowed `Host` authorities, validated; empty means any.
-    hosts:Authorities,
+    hosts: Authorities,
     /// Whether the endpoint is reached over TLS, when known.
     endpoint: Endpoint,
 }
@@ -268,7 +269,7 @@ impl AcceptPolicy {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_hosts(mut self, hosts: &[&str]) -> Result<Self, ConfigError> {
-        self.hosts=Authorities::parse(hosts)?;
+        self.hosts = Authorities::parse(hosts)?;
         Ok(self)
     }
 
@@ -384,7 +385,7 @@ impl AcceptPolicy {
 
     fn judge<'h>(&self, handshake: &'h ServerHandshake) -> Result<Decision<'h>, PolicyRefusal> {
         let authority = handshake.authority();
-        if !self.hosts.allows(authority,self.endpoint) {
+        if !self.hosts.allows(authority, self.endpoint) {
             return Err(PolicyRefusal::Host);
         }
         if !self
