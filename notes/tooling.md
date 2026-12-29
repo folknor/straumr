@@ -61,12 +61,6 @@ The final report has a bounded counted frame and typed Lua decoding, and old rev
 
 Errors lose causes through `common::Failure = String`, SFTP `open::say`, WS idle's conversion and many bare I/O conversions. Proxy settings already uses WithCauses. HTTP peer logs errors from detached workers, while HTTP client peer has a fatal give_up path. A line saying error does not reliably invalidate a sample. Preserve typed causes until a single rendering boundary with the operation and safe subject. Classify expected disconnects explicitly and return peer failures to the measured parent. Test nested errors and the exit result, and lint direct diagnostic writes outside the boundary. Whether an individual message is helpful still needs review.
 
-## KIT-020 - The WebSocket bench takes ports and addresses for granted
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-WS idle assumes 10,000 available ephemeral ports per source address and up to 255 loopback addresses, plus descriptors on both sides and host-selected Tokio worker counts. The TOML maximum of 2,550,000 follows that arithmetic. Restricted hosts can fail after substantial setup. Check actual resource limits, probe loopback availability and record worker counts. Test planning with small supplied limits.
-
 ## KIT-021 - What a WebSocket workload may be is decided in two layers
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*

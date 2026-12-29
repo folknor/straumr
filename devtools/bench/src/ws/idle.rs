@@ -45,10 +45,15 @@ fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    #[cfg(target_os = "linux")]
+    preflight(count)?;
+    let workers = runtime.metrics().num_workers();
     if name == "ws-client" {
+        println!("workers={workers}");
         let addr = args.string("address")?.parse()?;
         runtime.block_on(client(addr, count))
     } else {
+        report.put("server_workers", workers);
         runtime.block_on(server(count, report, markers))
     }
 }
@@ -151,11 +156,23 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     drop(send);
     let samples = child.lines(|_| true)?.rest()?;
     child.finish()?;
+    let [workers, timings @ ..] = samples.as_slice() else {
+        return Err("missing client worker count".into());
+    };
+    let workers = workers
+        .strip_prefix("workers=")
+        .ok_or("missing client worker count")?
+        .parse::<std::num::NonZeroUsize>()?;
+    report.put("client_workers", workers);
     let mut broadcasts = 0;
-    for sample in samples
-        .iter()
-        .filter_map(|line| line.strip_prefix("broadcast_ms="))
-    {
+    for sample in timings {
+        let sample = sample
+            .strip_prefix("broadcast_ms=")
+            .ok_or("invalid broadcast record")?
+            .parse::<f64>()?;
+        if !sample.is_finite() || sample < 0.0 {
+            return Err("invalid broadcast time".into());
+        }
         broadcasts += 1;
         report.put(&format!("broadcast_{broadcasts}_ms"), sample);
     }
@@ -212,4 +229,70 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
         }
         sleep(Duration::from_micros(200)).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+fn preflight(count: usize) -> Result<()> {
+    use rustix::process::{Resource, getrlimit};
+    let read = |name: &str| std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"));
+    let occupied = std::fs::read_dir("/proc/self/fd")?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .len();
+    let limit = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+    let sources = plan(
+        count,
+        limit.saturating_sub(occupied as u64),
+        &read("ip_local_port_range")?,
+        &read("ip_local_reserved_ports")?,
+    )?;
+    for index in 1..=sources {
+        let source = Ipv4Addr::new(127, 0, 0, index);
+        drop(
+            std::net::TcpListener::bind((source, 0))
+                .map_err(|e| format!("loopback {source}: {e}"))?,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn plan(count: usize, available: u64, range: &str, reserved: &str) -> Result<u8> {
+    // Leave space for the listening socket, control pipes and procfs reads.
+    if available < count as u64 + 8 {
+        return Err(
+            format!("only {available} descriptors available for {count} connections").into(),
+        );
+    }
+    let bounds = range
+        .split_whitespace()
+        .map(str::parse::<u16>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [first, last] = bounds.as_slice() else {
+        return Err("invalid ephemeral range".into());
+    };
+    let mut ports = vec![false; 65536];
+    for item in reserved.trim().split(',').filter(|s| !s.is_empty()) {
+        let (start, end) = item.split_once('-').unwrap_or((item, item));
+        let (start, end) = (start.parse::<u16>()?, end.parse::<u16>()?);
+        if start > end {
+            return Err("invalid reserved range".into());
+        }
+        ports[usize::from(start)..=usize::from(end)].fill(true);
+    }
+    let free = (*first..=*last).filter(|n| !ports[usize::from(*n)]).count();
+    if free <= count.min(PER_ADDRESS) {
+        return Err(
+            format!("only {free} ephemeral ports per address including the listener").into(),
+        );
+    }
+    Ok(count.div_ceil(PER_ADDRESS).try_into()?)
+}
+
+#[test]
+fn peer_idle_resources_cover_each_source() {
+    assert!(plan(2, 9, "100 200", "").is_err());
+    assert!(plan(2, 10, "100 104", "101-102,104").is_err());
+    assert_eq!(plan(2, 10, "100 104", "101-102").unwrap(), 1);
+    assert_eq!(plan(10001, 20000, "100 50000", "").unwrap(), 2);
+    assert!(plan(2550001, u64::MAX, "100 50000", "").is_err());
 }

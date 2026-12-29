@@ -55,7 +55,7 @@ straumr-diagnostics.workspace = true
 
 # The load on the web servers: CPUs for each side.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["thread"] }
+rustix = { workspace = true, features = ["thread", "process"] }
 
 [lints]
 workspace = true
