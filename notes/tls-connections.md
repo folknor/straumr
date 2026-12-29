@@ -98,16 +98,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 # Handshake messages and keys
 
-## HND-046 - The check that lengths fit is separate from the writing
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Length proofs get lost between checks and writing.** `codec/handshake.rs::ClientHello::try_encode` checks session, suite and extension lengths and then calls an equally accessible `encode` that assumes they fit. `check_extension_lengths` manually counts the headers written by `encode_extensions`. The three `codec/mod.rs::with_len_*` helpers assert after the closure writes. The comment about structurally enforced bounds overstates what an arbitrary closure and `Vec` guarantee. The incoming session ID has a separate 32-byte field bound in `read_session_id`, while the outgoing prefix check only asks whether it fits 255. Both client constructors currently send an empty ID. I found no public caller panic from this distinction. Make the production entry point fallible, keep unchecked fixture construction test-only, and use a bounded session ID and checked length-prefixed writer that owns both counting and emission. Preserve specific field errors. Enforce through visibility and types, with exact-fit and one-over tests for individual fields and aggregate blocks.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`codec/mod.rs::with_len_u8/u16/u24` assert on overflow. Outgoing ALPN names, session IDs, extension blocks, signatures and staples mostly travel as unchecked vectors after validation elsewhere. Give locally emitted fields checked sizes and make larger containers calculate their length from the same framing used to encode. Keep the tighter configured ALPN budget separate from the wire maximum. I saw no reason to remove the final assertions.
-
 ## HND-053 - A TLS 1.2 suite and a TLS 1.3 suite have one type
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

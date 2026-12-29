@@ -140,57 +140,53 @@ pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-/// Writes a block produced by `f`, prefixed by its `u8` length.
-///
-/// The produced block must fit in 255 bytes. Today every caller controls
-/// the payload (local config, our own randomness, or AEAD-bounded
-/// ciphertext) so the upper bound is structurally enforced; the runtime
-/// check below guards against future callers letting an unchecked length
-/// flow in and silently corrupting the wire image via a truncated length
-/// field. We `assert!` (not `debug_assert!`) so release builds also fail
-/// loudly rather than producing malformed output a peer would reject as
-/// a `decode_error` alert with no diagnostic.
-pub(crate) fn with_len_u8(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
-    let pos = out.len();
-    out.push(0);
-    f(out);
-    let len = out.len() - pos - 1;
-    assert!(len <= 0xFF, "with_len_u8: block of {len} bytes exceeds 255");
-    let [.., low] = len.to_be_bytes();
-    out[pos] = low;
+/// The closure appends the body. Measure it in place and discard the
+/// entire field if its body or the enclosing length fails.
+fn framed<const N: usize, E>(
+    out: &mut Vec<u8>,
+    overflow: impl FnOnce() -> E,
+    body: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+) -> Result<(), E> {
+    let start = out.len();
+    out.extend_from_slice(&[0; N]);
+    let from = out.len();
+    let result = body(out).and_then(|()| {
+        let length = out.len() - from;
+        if length >= 1usize << (8 * N) {
+            return Err(overflow());
+        }
+        let bytes = length.to_be_bytes();
+        out[start..from].copy_from_slice(&bytes[bytes.len() - N..]);
+        Ok(())
+    });
+    if result.is_err() {
+        out.truncate(start)
+    }
+    result
 }
 
-/// Writes a block produced by `f`, prefixed by its `u16` length.
-///
-/// See [`with_len_u8`] for the rationale on the runtime check: a release
-/// build that silently truncates a 16-bit length would emit a frame the
-/// peer rejects, and we would rather panic loudly at the encoder than
-/// debug a tag-mismatch / decode-error post-mortem.
-pub(crate) fn with_len_u16(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
-    let pos = out.len();
-    out.extend_from_slice(&[0, 0]);
-    f(out);
-    let inner = out.len() - pos - 2;
+fn bounded<const N: usize>(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
+    // Callers prove the bound for their particular field. Keep a release
+    // assertion here so that a missed bound cannot truncate a wire length.
     assert!(
-        inner <= 0xFFFF,
-        "with_len_u16: block of {inner} bytes exceeds 65535",
+        framed::<N, _>(
+            out,
+            || (),
+            |b| {
+                body(b);
+                Ok(())
+            }
+        )
+        .is_ok(),
+        "TLS field exceeds its {N}-byte prefix"
     );
-    let [.., high, low] = inner.to_be_bytes();
-    out[pos..pos + 2].copy_from_slice(&[high, low]);
 }
-
-/// Writes a block produced by `f`, prefixed by its `u24` length.
-///
-/// See [`with_len_u8`] for the rationale on the runtime check.
-pub(crate) fn with_len_u24(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
-    let pos = out.len();
-    out.extend_from_slice(&[0, 0, 0]);
-    f(out);
-    let inner = out.len() - pos - 3;
-    assert!(
-        inner <= 0xFF_FFFF,
-        "with_len_u24: block of {inner} bytes exceeds 16_777_215",
-    );
-    let [.., high, mid, low] = inner.to_be_bytes();
-    out[pos..pos + 3].copy_from_slice(&[high, mid, low]);
+pub(crate) fn with_len_u8(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
+    bounded::<1>(out, body)
+}
+pub(crate) fn with_len_u16(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
+    bounded::<2>(out, body)
+}
+pub(crate) fn with_len_u24(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
+    bounded::<3>(out, body)
 }

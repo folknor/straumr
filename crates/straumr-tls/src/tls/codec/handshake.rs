@@ -241,32 +241,32 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
 }
 
 pub(super) fn encode_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) {
-    with_len_u16(out, |b| {
-        for (ty, data) in extensions {
-            put_u16(b, ty.codepoint());
-            with_len_u16(b, |b| b.extend_from_slice(data));
-        }
-    });
+    assert!(
+        try_extensions(out, extensions).is_ok(),
+        "local extension block exceeds its wire bound"
+    );
 }
 
-/// Checks that `extensions` fit the `Extension extensions<0..2^16-1>` wire
-/// vector: every body must fit its own `u16` length and the whole block
-/// (4 bytes of type + length per entry, plus bodies) must fit the outer
-/// `u16`. An encoder that carries peer-influenced bytes (an HRR cookie)
-/// checks this first so an oversized input surfaces as an error instead of
-/// tripping the [`with_len_u16`] assertion.
-fn check_extension_lengths(extensions: &[RawExtension]) -> Result<(), Error> {
-    let mut total: usize = 0;
-    for (_, data) in extensions {
-        if data.len() > 0xFFFF {
-            return Err(Error::Internal(crate::tls::InternalFault::ExtensionLength));
-        }
-        total = total.saturating_add(4 + data.len());
-    }
-    if total > 0xFFFF {
-        return Err(Error::Internal(crate::tls::InternalFault::ExtensionsLength));
-    }
-    Ok(())
+fn try_extensions(out: &mut Vec<u8>, extensions: &[RawExtension]) -> Result<(), Error> {
+    use crate::tls::InternalFault as I;
+    super::framed::<2, _>(
+        out,
+        || Error::Internal(I::ExtensionsLength),
+        |b| {
+            for (ty, data) in extensions {
+                put_u16(b, ty.codepoint());
+                super::framed::<2, _>(
+                    b,
+                    || Error::Internal(I::ExtensionLength),
+                    |field| {
+                        field.extend_from_slice(data);
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The list of extensions `bytes` of a `message`.
@@ -294,6 +294,9 @@ pub(crate) fn parse_extensions(bytes: &[u8], message: Message) -> Result<Vec<Raw
 /// Empty for local hellos. A server may echo only a checked peer ID.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct SessionId(Vec<u8>);
+impl SessionId {
+    const MAX: usize = 32;
+}
 
 impl core::ops::Deref for SessionId {
     type Target = [u8];
@@ -317,7 +320,7 @@ impl From<Vec<u8>> for SessionId {
 fn read_session_id(c: &mut Cursor<'_>, message: Message) -> Result<SessionId, Error> {
     let place = message.field(Field::SessionId);
     let sid = c.vec_u8(place)?;
-    if sid.len() > 32 {
+    if sid.len() > SessionId::MAX {
         return Err(place.breaks(FormRule::TooLong));
     }
     Ok(SessionId(sid.to_vec()))
@@ -365,20 +368,36 @@ impl core::fmt::Debug for ClientHello {
 }
 
 impl ClientHello {
-    /// Encodes the full handshake message (type + length + body).
+    /// Fixtures may deliberately violate the session ID protocol limit.
+    #[cfg(test)]
     pub(crate) fn encode(&self) -> Vec<u8> {
-        encode_handshake(hs_type::CLIENT_HELLO, 0, |b| {
+        self.encode_fields().unwrap()
+    }
+
+    fn encode_fields(&self) -> Result<Vec<u8>, Error> {
+        use crate::tls::InternalFault as I;
+        // Two u16 vectors and fixed fields together always fit u24.
+        let mut result = Ok(());
+        let bytes = encode_handshake(hs_type::CLIENT_HELLO, 0, |b| {
             put_u16(b, self.legacy_version);
             b.extend_from_slice(&self.random);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
-            with_len_u16(b, |b| {
-                for cs in &self.cipher_suites {
-                    put_u16(b, cs.codepoint());
-                }
+            result = super::framed::<2, _>(
+                b,
+                || Error::Internal(I::CipherSuitesLength),
+                |b| {
+                    for cs in &self.cipher_suites {
+                        put_u16(b, cs.codepoint());
+                    }
+                    Ok(())
+                },
+            )
+            .and_then(|()| {
+                with_len_u8(b, |b| b.push(0));
+                try_extensions(b, &self.extensions)
             });
-            with_len_u8(b, |b| b.push(0)); // compression: null only
-            encode_extensions(b, &self.extensions);
-        })
+        });
+        result.map(|()| bytes)
     }
 
     /// Replace the null method in an encoded ClientHello, keeping the
@@ -397,20 +416,12 @@ impl ClientHello {
         })
     }
 
-    /// Fallible [`Self::encode`]: returns `Err(Error::Internal(_))` instead of
-    /// panicking when a field would overflow its wire length prefix. Use
-    /// whenever the hello carries bytes a peer can influence (an HRR `cookie`).
+    /// A retry cookie comes from the peer and can overflow the extension block.
     pub(crate) fn try_encode(&self) -> Result<Vec<u8>, Error> {
-        if self.session_id.len() > 0xFF {
+        if self.session_id.len() > SessionId::MAX {
             return Err(Error::Internal(crate::tls::InternalFault::SessionIdLength));
         }
-        if self.cipher_suites.len() > 0xFFFF / 2 {
-            return Err(Error::Internal(
-                crate::tls::InternalFault::CipherSuitesLength,
-            ));
-        }
-        check_extension_lengths(&self.extensions)?;
-        Ok(self.encode())
+        self.encode_fields()
     }
 
     #[cfg(test)]
@@ -659,7 +670,7 @@ mod tests {
         let mut ch = ClientHello {
             legacy_version: 0x0303,
             random: [0; 32],
-            session_id: alloc::vec![0;256].into(),
+            session_id: alloc::vec![0;33].into(),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256;32768],
             extensions: alloc::vec![
                 (ExtensionType::ALPN, alloc::vec![0;65532]),
