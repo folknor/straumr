@@ -530,7 +530,7 @@ fn encode_client_certificate_12(cert_der: &[u8]) -> Vec<u8> {
 fn awaiting_certificate(
     config: ServerConfig12,
     seed: &[u8],
-) -> ServerConnection12<straumr_crypto::rng::HmacDrbg<straumr_crypto::hash::Sha256>> {
+) -> ServerConnection12<crate::test_util::FixtureDrbg<straumr_crypto::hash::Sha256>> {
     let mut server = ServerConnection12::new(config, crate::test_util::drbg(seed, b"nonce"));
     server.handle_handshake_for_test(&rsa_hello(None)).unwrap();
     server

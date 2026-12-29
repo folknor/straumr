@@ -14,8 +14,8 @@ use crate::ec::{self, CurveId, EcdsaPrivateKey, X25519Error, X25519PrivateKey};
 use crate::hash::Sha256;
 use crate::mldsa::{self, ParameterSet};
 use crate::mlkem::{KeyValidationError, MlKem768DecapsKey, MlKem1024DecapsKey};
-use crate::rng::HmacDrbg;
 use crate::rsa::{self, RsaPrivateKey};
+use crate::test_util::FixtureDrbg;
 use crate::test_util::{drbg, rsa_test_key_a, rsa_test_key_b};
 use crate::{SecretBytes, SecretPem};
 use alloc::string::String;
@@ -630,7 +630,7 @@ fn every_type_of_key_is_written_in_every_form() {
 /// is encrypted or public is an ordinary buffer.
 #[test]
 fn a_private_key_leaves_only_in_a_guarded_buffer() {
-    type Rng = HmacDrbg<Sha256>;
+    type Rng = FixtureDrbg<Sha256>;
     type Sealed<T> = Result<T, pbes2::Error>;
     macro_rules! check {
         ($($key:ty),+) => {$(

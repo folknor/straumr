@@ -26,6 +26,7 @@
 //!
 //! The SCTs in the leaves have the right structure and signatures of nobody.
 
+use super::FixtureDrbg;
 use super::{
     Issuers, Key, LEAF_SERIAL, Manifest, REVOKED_SERIAL, VERIFY_AT, ca_key_usage, drbg, failed,
     magnitude, time, write,
@@ -39,7 +40,6 @@ use straumr_crypto::der::{
 };
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
-use straumr_crypto::rng::HmacDrbg;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     Certificate, CrlBuilder, CrlReason, DistinguishedName, Extension, GeneralName, KeyUsageBits,
@@ -71,7 +71,7 @@ const CRL_ENTRIES: usize = 5_000;
 const ROOTS: usize = 120;
 const RENEWALS: usize = 4;
 
-type Drbg = HmacDrbg<Sha256>;
+type Drbg = FixtureDrbg<Sha256>;
 
 pub fn generate(out: &Path) -> Result<u64, Failure> {
     let mut n = 0;

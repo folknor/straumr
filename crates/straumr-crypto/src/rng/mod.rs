@@ -4,7 +4,7 @@
 //! that are cryptographically secure. [`HmacDrbg`] is a deterministic
 //! SP 800-90A generator built on our HMAC, and [`OsRng`] draws directly from
 //! the operating system. [`EntropySource`] lets callers share [`OsRng`] or
-//! an application-provided source. Sharing a [`HmacDrbg`] requires an
+//! an application-provided source. [`SecureDrbg`] instantiates and reseeds from such a source. Sharing a [`SecureDrbg`] requires an
 //! adapter that synchronizes access to its mutable state.
 
 mod hmac_drbg;
@@ -14,8 +14,8 @@ pub(crate) mod nist_kat;
 
 use std::sync::Arc;
 
-pub use hmac_drbg::HmacDrbg;
 pub(crate) use hmac_drbg::rfc6979;
+pub use hmac_drbg::{DrbgInput, HmacDrbg, SecureDrbg, TrustedSeed};
 
 /// The requested random output could not be produced.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

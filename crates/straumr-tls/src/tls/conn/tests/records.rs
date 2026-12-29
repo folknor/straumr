@@ -365,7 +365,7 @@ fn certificate_past_one_record_spans_records_12() {
 fn tls12_aead_records_keep_the_tight_bound() {
     use crate::tls::limits::MAX_FRAGMENT;
 
-    fn aead_pair(seed: &[u8]) -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha256>>) {
+    fn aead_pair(seed: &[u8]) -> (ClientConnection12, ServerConnection12<FixtureDrbg<Sha256>>) {
         let (server_config, cert_der) = rsa_server12();
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
@@ -885,7 +885,7 @@ fn rsl_loopback(
     client_limit: Option<u16>,
     server_limit: Option<u16>,
     tag: &[u8],
-) -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
+) -> (ClientConnection, ServerConnection<FixtureDrbg<Sha256>>) {
     let (mut server_config, cert_der) = rsa_server();
     if let Some(l) = server_limit {
         server_config = server_config.configure(|opts| {
@@ -965,7 +965,7 @@ fn rsl_loopback_12(
     client_limit: Option<u16>,
     server_limit: Option<u16>,
     tag: &[u8],
-) -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha256>>) {
+) -> (ClientConnection12, ServerConnection12<FixtureDrbg<Sha256>>) {
     let (mut server_config, cert_der) = rsa_server12();
     if let Some(l) = server_limit {
         server_config = server_config.configure(|opts| {

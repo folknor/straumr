@@ -295,7 +295,7 @@ pub(crate) fn check_sieve_offsets(deltas: &(impl Iterator<Item = u64> + Clone)) 
 mod tests {
     use super::*;
     use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
+    use crate::test_util::FixtureDrbg;
 
     #[test]
     fn settings_final_draw() {
@@ -317,7 +317,7 @@ mod tests {
         }
     }
 
-    fn rng() -> HmacDrbg<Sha256> {
+    fn rng() -> FixtureDrbg<Sha256> {
         crate::test_util::drbg(b"bignum-prime-test-seed", b"nonce")
     }
 
@@ -420,7 +420,7 @@ mod tests {
     /// own. Next to no draw is out of range below 2^521 - 1.
     #[test]
     fn a_prime_goes_through_every_round() {
-        struct Counted(HmacDrbg<Sha256>, usize);
+        struct Counted(FixtureDrbg<Sha256>, usize);
         impl RngCore for Counted {
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.1 += 1;

@@ -1,9 +1,9 @@
 use super::*;
 use crate::hash::Sha256;
-use crate::rng::HmacDrbg;
+use crate::test_util::FixtureDrbg;
 
 /// Test RNG seeded deterministically so failures reproduce.
-fn test_rng(seed: &[u8]) -> HmacDrbg<Sha256> {
+fn test_rng(seed: &[u8]) -> FixtureDrbg<Sha256> {
     crate::test_util::drbg(seed, b"pbes2-test")
 }
 

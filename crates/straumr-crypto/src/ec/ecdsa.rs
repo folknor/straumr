@@ -214,7 +214,7 @@ mod tests {
                 let mut drbg = crate::test_util::drbg(&[scalar], &[z]);
                 let k = loop {
                     let mut buf = [0];
-                    drbg.generate(&mut buf, &[]).unwrap();
+                    crate::rng::RngCore::try_fill_bytes(&mut drbg, &mut buf).unwrap();
                     let candidate = buf[0] >> 3;
                     if (1..23).contains(&candidate) {
                         break Uint::from_u64(u64::from(candidate));

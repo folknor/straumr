@@ -146,7 +146,7 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
 /// thing drawn, and the handshake completes.
 #[test]
 fn server_drives_handshake_from_injected_entropy_source() {
-    struct DrbgSource(std::sync::Mutex<HmacDrbg<Sha256>>);
+    struct DrbgSource(std::sync::Mutex<FixtureDrbg<Sha256>>);
     impl EntropySource for DrbgSource {
         #[expect(
             clippy::unwrap_in_result,

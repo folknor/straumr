@@ -362,8 +362,14 @@ fn sign_client_certificate_verify(
             context.extend_from_slice(&version.as_u16().to_be_bytes());
             context.extend_from_slice(&scheme.codepoint().to_be_bytes());
             Some(
-                straumr_crypto::rng::HmacDrbg::<Sha256>::new(&seed[..], &[], &context)
-                    .map_err(Error::Entropy)?,
+                straumr_crypto::rng::SecureDrbg::<Sha256>::from_trusted_seed(
+                    straumr_crypto::rng::TrustedSeed {
+                        entropy: &seed,
+                        nonce: &[],
+                        personalization: &context,
+                    },
+                )
+                .map_err(Error::Entropy)?,
             )
         }
     };

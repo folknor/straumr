@@ -555,10 +555,10 @@ mod tests {
     use crate::der::pkcs8::pbes2::CipherChoice;
     use crate::ec::CurveId;
     use crate::hash::Sha256;
-    use crate::rng::HmacDrbg;
+    use crate::test_util::FixtureDrbg;
     use alloc::vec::Vec;
 
-    fn rng(seed: &[u8]) -> HmacDrbg<Sha256> {
+    fn rng(seed: &[u8]) -> FixtureDrbg<Sha256> {
         crate::test_util::drbg(seed, b"nonce")
     }
 

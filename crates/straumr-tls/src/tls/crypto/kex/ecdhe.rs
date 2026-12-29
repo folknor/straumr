@@ -106,7 +106,8 @@ impl EcdheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_crypto::{hash::Sha256, rng::HmacDrbg};
+    use crate::test_util::FixtureDrbg;
+    use straumr_crypto::hash::Sha256;
 
     /// P-521 as well, which no group has.
     const CURVES: [(Curve, usize, usize); 4] = [
@@ -118,7 +119,7 @@ mod tests {
 
     const CKE: HandshakeMessage = HandshakeMessage::ClientKeyExchange;
 
-    fn rng(tag: &[u8]) -> HmacDrbg<Sha256> {
+    fn rng(tag: &[u8]) -> FixtureDrbg<Sha256> {
         crate::test_util::drbg(tag, b"ecdhe-tests")
     }
 

@@ -1,6 +1,7 @@
 //! Engine loopbacks share deterministic identities and the flights of `pair`.
 use super::*;
 use crate::test_dates::validity;
+use crate::test_util::FixtureDrbg;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::codec::{
     CipherSuite, ClientHello, NamedGroup, ServerHello, extension as ext, handshake12::HelloRequest,
@@ -17,7 +18,7 @@ use alloc::vec::Vec;
 use fixtures::{client_config, client_config12, fixture_time};
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
-use straumr_crypto::rng::{HmacDrbg, RngCore};
+use straumr_crypto::rng::RngCore;
 
 fn rsa_identity() -> (Vec<u8>, straumr_crypto::rsa::RsaPrivateKey) {
     let key = rsa_test_key_a();
@@ -247,7 +248,7 @@ fn find_signature(flight: &[u8], msg_type: u8) -> Option<(usize, usize, usize)> 
 /// Drives a fresh loopback handshake (with the server unmodified) and
 /// returns the connected client/server pair. Panics on any handshake
 /// error.
-fn drive_ems_handshake() -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha256>>) {
+fn drive_ems_handshake() -> (ClientConnection12, ServerConnection12<FixtureDrbg<Sha256>>) {
     let (server_config, cert_der) = rsa_server12();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
@@ -270,7 +271,7 @@ fn connected_pair_with_identity(
     server_config: ServerConfig,
     cert_der: Vec<u8>,
     tag: &[u8],
-) -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
+) -> (ClientConnection, ServerConnection<FixtureDrbg<Sha256>>) {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
     let mut crng = crate::test_util::drbg(tag, b"c");

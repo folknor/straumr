@@ -20,7 +20,7 @@ what is tested and what is not.
 | `cipher` | `Aead`: AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 with a 96-bit nonce and a detached tag |
 | `hash` | SHA-1, SHA-2, SHA-3 and SHAKE, HMAC, and `with_digest!` for a digest known only at run time |
 | `kdf` | HKDF and PBKDF2 |
-| `rng` | `OsRng`, `HmacDrbg`, and `EntropySource` for a source of your own |
+| `rng` | `OsRng`, entropy-backed `SecureDrbg`, deterministic `HmacDrbg`, and `EntropySource` for a source of your own |
 | `ec` | ECDSA and ECDH over P-256, P-384 and P-521, and X25519 |
 | `rsa` | PKCS#1 v1.5 and PSS signatures, key generation, and the sizes a caller accepts |
 | `mlkem`, `mldsa` | ML-KEM-768 and ML-KEM-1024, and the three sets of ML-DSA |

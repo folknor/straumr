@@ -156,14 +156,6 @@ A one-octet tag, a context number and an ENUMERATED code all travel as `u8`. `ta
 
 # Randomness, constant time and wiping
 
-## ALG-079 - A generator counts as fit for secrets by its digest and not by its seed
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`rng/hmac_drbg.rs` makes the digest type determine `CryptoRng` eligibility. The same eligible type is obtained from any nonempty seed, is clonable, and can be reseeded from any nonempty slice. The three positional slices of `new` also do nothing to distinguish entropy, nonce and personalization. The comments require provenance and independent streams that the type does not express.
-
-Separate a deterministic, reproducible state with `RngCore` from a non-clonable generator instantiated and reseeded through `EntropySource`. Give the production wrapper the marker for eligible digests. If external seeding is needed, require an explicit assertion of provenance with named inputs. Do not infer entropy from byte count. Keep RFC 6979 on the deterministic core, and give vectors an explicit test adapter where a generic operation needs the marker. This does not solve process forking. Preserve the request preflight, including the empty request, and existing reference, KAT and boundary tests. The shared `&S` adapter in `rng/mod.rs` already makes a useful distinction between an entropy source and an arbitrary function.
-
 ## ALG-080 - A shared secret does not say which exchange it is from
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

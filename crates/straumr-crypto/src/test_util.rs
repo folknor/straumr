@@ -5,13 +5,15 @@
 
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
-use straumr_crypto::rng::HmacDrbg;
+#[path = "fixture_drbg.rs"]
+mod fixture_drbg;
+pub(crate) use fixture_drbg::FixtureDrbg;
 use straumr_crypto::rsa::RsaPrivateKey;
 
 /// A generator with a fixed seed, which must not be empty.
 #[track_caller]
-pub(crate) fn drbg(seed: &[u8], nonce: &[u8]) -> HmacDrbg<Sha256> {
-    HmacDrbg::new(seed, nonce, &[]).expect("a fixed seed is not empty")
+pub(crate) fn drbg(seed: &[u8], nonce: &[u8]) -> FixtureDrbg<Sha256> {
+    FixtureDrbg::new(seed, nonce).expect("a fixed seed is not empty")
 }
 
 /// The P-384 test key `label` names: the same key for the same label.

@@ -331,7 +331,7 @@ fn default_server_after_ch(
     groups: &[NamedGroup],
     shares: &[(NamedGroup, Vec<u8>)],
 ) -> (
-    ServerConnection<straumr_crypto::rng::HmacDrbg<Sha256>>,
+    ServerConnection<crate::test_util::FixtureDrbg<Sha256>>,
     Result<(), Error>,
 ) {
     let rng = crate::test_util::drbg(b"default-server", b"nonce");
@@ -712,7 +712,7 @@ fn encode_client_certificate_13(cert_der: &[u8]) -> Vec<u8> {
 fn awaiting_certificate(
     config: ServerConfig,
     seed: &[u8],
-) -> ServerConnection<straumr_crypto::rng::HmacDrbg<Sha256>> {
+) -> ServerConnection<crate::test_util::FixtureDrbg<Sha256>> {
     let mut server = ServerConnection::new(config, crate::test_util::drbg(seed, b"nonce"));
     let x = NamedGroup::X25519;
     let hello = forged_hello(&[x], &[valid_share(x)]).encode();

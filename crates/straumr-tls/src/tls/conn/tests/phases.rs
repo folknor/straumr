@@ -7,7 +7,7 @@ use crate::tls::{CertificateMessageLimit, ClientAuth, Due, TlsLimit};
 use alloc::sync::Arc;
 
 /// A client with a certificate and a TLS 1.2 server that requires it.
-fn mutual12(seed: &[u8]) -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha256>>) {
+fn mutual12(seed: &[u8]) -> (ClientConnection12, ServerConnection12<FixtureDrbg<Sha256>>) {
     let (server_config, server_cert) = ecdsa_server12();
     let (client_cert, client_key) = p384_client_cert(seed);
     let (mut roots, mut server_roots) = (RootCertStore::new(), RootCertStore::new());
@@ -106,7 +106,7 @@ fn pair13(
     config: ServerConfig,
     cert: Vec<u8>,
     seed: &[u8],
-) -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
+) -> (ClientConnection, ServerConnection<FixtureDrbg<Sha256>>) {
     let mut roots = RootCertStore::new();
     roots.add_der(cert).unwrap();
     let mut rng = crate::test_util::drbg(seed, b"c");

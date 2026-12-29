@@ -3,12 +3,15 @@
 //! reaches even the last
 //! hint of a 4627-byte signature and the end of an expanded private key.
 use std::sync::{Arc, LazyLock};
+#[path = "../../../crates/straumr-crypto/src/fixture_drbg.rs"]
+mod fixture_drbg;
+use fixture_drbg::FixtureDrbg;
 use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     keys::AnyPublicKey,
     mldsa::{ParameterSet, PrivateKey, PublicKey},
-    rng::{EntropySource, HmacDrbg, RngError},
+    rng::{EntropySource, RngError},
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_tls::{
@@ -118,7 +121,7 @@ fn validity() -> Validity {
 static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
     use ParameterSet::{MlDsa44, MlDsa65, MlDsa87};
     [MlDsa44, MlDsa65, MlDsa87].map(|set| {
-        let mut rng = HmacDrbg::<Sha256>::new(b"fuzz ML-DSA", b"fixture", &[]).unwrap();
+        let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz ML-DSA", b"fixture").unwrap();
         let (cert, key) =
             Certificate::loopback_mldsa_with_rng(set, &validity(), &[], &mut rng).unwrap();
         let signature = key.try_sign(&mut rng, b"m").unwrap().into_bytes();
@@ -234,7 +237,7 @@ impl EntropySource for Fixed {
 }
 
 static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
-    let mut rng = HmacDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture", &[]).unwrap();
+    let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture").unwrap();
     let (cert, key) =
         Certificate::loopback_server_with_rng(&validity(), &["localhost"], &mut rng).unwrap();
     let mut roots = RootCertStore::new();

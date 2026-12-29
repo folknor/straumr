@@ -276,7 +276,7 @@ fn key_update_run_is_reset_by_traffic() {
 
     // A run of exactly the cap: every update is the only record under the key
     // it retires.
-    fn burst(client: &mut ClientConnection, server: &mut ServerConnection<HmacDrbg<Sha256>>) {
+    fn burst(client: &mut ClientConnection, server: &mut ServerConnection<FixtureDrbg<Sha256>>) {
         for _ in 0..IN_A_ROW {
             client.emit_key_update_for_test().unwrap();
             server.read_tls(&client.write_tls());
@@ -453,7 +453,7 @@ fn write_past_the_cap_reports_instead_of_dropping() {
 }
 
 /// An RSA-server loopback pair driven to `Connected`.
-fn connected_pair(label: &[u8]) -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
+fn connected_pair(label: &[u8]) -> (ClientConnection, ServerConnection<FixtureDrbg<Sha256>>) {
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();

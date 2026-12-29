@@ -4,7 +4,7 @@
 //! can never pair with runs of the committed one.
 //!
 //! The inputs are fixed: ECDSA, ML-DSA and RSA-3072 keys come from an
-//! `HmacDrbg` with a fixed seed per fixture, the other RSA keys are committed
+//! `FixtureDrbg` with a fixed seed per fixture, the other RSA keys are committed
 //! PEM files, and serials, names and times are constants. Whether the signatures come out byte-identical
 //! on a rerun is the signers' business; it does not matter, since the
 //! committed files are the inputs and a regenerated set is a new one.
@@ -60,12 +60,14 @@ use crate::common::{Args, Failure, Outcome, Report};
 use crate::manifest::{Expect, Issuers, Manifest};
 use std::fmt::Debug;
 use std::path::Path;
+#[path = "../../../crates/straumr-crypto/src/fixture_drbg.rs"]
+mod fixture_drbg;
+use fixture_drbg::FixtureDrbg;
 use straumr_crypto::SecretBytes;
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
-use straumr_crypto::rng::HmacDrbg;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     CertSigner, Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
@@ -224,14 +226,14 @@ impl Key {
 /// The keys of one fixture, from a seeded DRBG, or for [`Kind::Rsa`] the two RSA
 /// test keys alternating, so consecutive certificates never share a key.
 struct Keys {
-    drbg: HmacDrbg<Sha256>,
+    drbg: FixtureDrbg<Sha256>,
     kind: Kind,
     drawn: usize,
 }
 
 /// The seeds are the names of the fixtures, written out in this file.
-fn drbg(seed: &str) -> HmacDrbg<Sha256> {
-    HmacDrbg::new(seed.as_bytes(), b"straumr-bench fixtures", &[]).expect("a fixture has a name")
+fn drbg(seed: &str) -> FixtureDrbg<Sha256> {
+    FixtureDrbg::new(seed.as_bytes(), b"straumr-bench fixtures").expect("a fixture has a name")
 }
 
 impl Keys {

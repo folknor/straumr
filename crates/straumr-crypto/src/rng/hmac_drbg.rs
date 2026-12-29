@@ -5,51 +5,16 @@ use super::{CryptoRng, RngCore, RngError};
 use crate::hash::{Digest, PreparedHmac};
 use crate::zeroize::Zeroizing;
 
-/// HMAC-DRBG instantiated with hash function `D`.
-///
-/// Seed it with [`new`](HmacDrbg::new) from a high-entropy source (e.g.
-/// [`OsRng`][super::OsRng]), then draw bytes via [`RngCore`]. Given the same
-/// seed it is fully deterministic, which is what makes it testable against the
-/// NIST known-answer vectors.
-///
-/// The SHA-1, SHA-2 and SHA-3 variants implement [`CryptoRng`]. Enabling
-/// `legacy-digests` also makes MD4 and MD5 available as [`Digest`]s for
-/// interoperability. Generators using those digests implement only [`RngCore`]
-/// and must never supply key material or nonces.
-///
-/// SP 800-90A §10.1.2.4 permits up to `2^48` requests per seed
-/// ([`RESEED_INTERVAL`](Self::RESEED_INTERVAL)). After the last request,
-/// [`generate`](Self::generate) and
-/// `try_fill_bytes` report [`RngError::ReseedRequired`] until
-/// [`reseed`](Self::reseed) is called.
-///
-/// # Production use - fork safety and reseeding
-///
-/// `HmacDrbg` is a *deterministic* generator: given the same seed it
-/// produces the same output forever. That is desirable for known-answer
-/// tests, for protocols that require deterministic nonces (e.g. RFC 6979
-/// ECDSA signatures), and for replay debugging, but it makes the type
-/// **unsafe for naive production use**. In particular:
-///
-/// * **Fork safety.** A `HmacDrbg` cloned across `fork(2)` (whether by an
-///   explicit `Clone` or by virtue of being captured in a parent's heap
-///   that the child inherits) generates the *same* output stream on
-///   both sides of the fork. The two processes will then produce
-///   colliding nonces, blinding factors, or session secrets. Either
-///   re-seed in the child via [`OsRng`][super::OsRng] before any draw,
-///   or use [`OsRng`][super::OsRng] directly in fork-prone code paths.
-/// * **Initial entropy.** Seeding from a low-entropy source (e.g. a
-///   constant or a millisecond timestamp) leaks the entire stream to
-///   anyone who can guess the seed. Production callers MUST seed from
-///   the operating system CSPRNG, typically [`OsRng`][super::OsRng].
-/// * **Long-running processes.** Per SP 800-90A §10.1.2.4 the DRBG must
-///   be reseeded after at most `2^48` requests. This type
-///   refuses to draw past it, but the caller is responsible for *invoking*
-///   [`reseed`](Self::reseed) with fresh entropy before that point.
-///
-/// For one-shot key generation, signatures, and other transient secrets
-/// in a single-process context, [`OsRng`][super::OsRng] is the simpler
-/// choice. Reach for `HmacDrbg` when you specifically need determinism.
+/// Inputs to a reproducible stream. No guarantee of entropy is implied.
+pub struct DrbgInput<'a> {
+    pub seed: &'a [u8],
+    pub nonce: &'a [u8],
+    pub personalization: &'a [u8],
+}
+
+/// Deterministic SP 800-90A state. A clone repeats the stream. Use
+/// [`SecureDrbg`] or [`super::OsRng`] for secrets. The request limit
+/// applies to deterministic and secure generators alike.
 #[derive(Clone)]
 pub struct HmacDrbg<D: Digest> {
     /// HMAC keyed with the current key `K`: the ipad/opad blocks absorbed
@@ -74,13 +39,19 @@ impl<D: Digest> HmacDrbg<D> {
     /// counts as one request per 64 KiB.
     pub const RESEED_INTERVAL: u64 = 1u64 << 48;
 
-    /// Instantiates the DRBG from `entropy`, a `nonce`, and an optional
+    /// Instantiates the DRBG from a seed, a `nonce`, and an optional
     /// `personalization` string (`nonce` / `personalization` may be empty;
     /// `entropy` must not be).
     ///
     /// # Errors
     /// Returns [`RngError::EmptyEntropy`] when `entropy` is empty.
-    pub fn new(entropy: &[u8], nonce: &[u8], personalization: &[u8]) -> Result<Self, RngError> {
+    pub fn new(
+        DrbgInput {
+            seed: entropy,
+            nonce,
+            personalization,
+        }: DrbgInput<'_>,
+    ) -> Result<Self, RngError> {
         if entropy.is_empty() {
             return Err(RngError::EmptyEntropy);
         }
@@ -218,7 +189,11 @@ pub(crate) fn rfc6979<D: Digest, T>(
     scratch: &mut [u8],
     mut accept: impl FnMut(&[u8]) -> Option<T>,
 ) -> Result<T, RngError> {
-    let mut drbg = HmacDrbg::<D>::new(secret, hash, &[])?;
+    let mut drbg = HmacDrbg::<D>::new(DrbgInput {
+        seed: secret,
+        nonce: hash,
+        personalization: &[],
+    })?;
     loop {
         drbg.generate(scratch, &[])?;
         if let Some(candidate) = accept(scratch) {
@@ -237,14 +212,70 @@ impl<D: Digest> RngCore for HmacDrbg<D> {
     }
 }
 
+/// Assertion by the caller that the seed came from a cryptographically
+/// secure source, is independent of other streams and has never been used.
+/// The array size alone cannot establish these properties.
+pub struct TrustedSeed<'a> {
+    pub entropy: &'a [u8; 32],
+    pub nonce: &'a [u8],
+    pub personalization: &'a [u8],
+}
+
+/// An entropy-backed generator. After a process fork, instantiate a new
+/// stream or reseed the inherited one before the first request in the child.
+pub struct SecureDrbg<D: Digest>(HmacDrbg<D>);
+impl<D: Digest> SecureDrbg<D> {
+    pub fn new(
+        source: &(impl super::EntropySource + ?Sized),
+        personalization: &[u8],
+    ) -> Result<Self, RngError> {
+        let mut entropy = Zeroizing::new([0; 32]);
+        let mut nonce = Zeroizing::new([0; 16]);
+        source.try_fill(&mut entropy[..])?;
+        source.try_fill(&mut nonce[..])?;
+        Self::from_trusted_seed(TrustedSeed {
+            entropy: &entropy,
+            nonce: &nonce[..],
+            personalization,
+        })
+    }
+    /// Use only for a seed already reserved from a trusted source.
+    pub fn from_trusted_seed(input: TrustedSeed<'_>) -> Result<Self, RngError> {
+        HmacDrbg::new(DrbgInput {
+            seed: input.entropy,
+            nonce: input.nonce,
+            personalization: input.personalization,
+        })
+        .map(Self)
+    }
+    pub fn reseed(
+        &mut self,
+        source: &(impl super::EntropySource + ?Sized),
+        additional: &[u8],
+    ) -> Result<(), RngError> {
+        let mut entropy = Zeroizing::new([0; 32]);
+        source.try_fill(&mut entropy[..])?;
+        self.0.reseed(&entropy[..], additional)
+    }
+    pub fn generate(&mut self, out: &mut [u8], additional: &[u8]) -> Result<(), RngError> {
+        self.0.generate(out, additional)
+    }
+}
+impl<D: Digest> RngCore for SecureDrbg<D> {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        self.generate(dest, &[])
+    }
+}
+impl<D: Digest> crate::zeroize::ZeroizeOnDrop for SecureDrbg<D> {}
+
 // Adding a digest for protocol interoperability must never implicitly opt
 // its generator into key generation.
-impl CryptoRng for HmacDrbg<crate::hash::Sha1> {}
-impl CryptoRng for HmacDrbg<crate::hash::Sha256> {}
-impl CryptoRng for HmacDrbg<crate::hash::Sha384> {}
-impl CryptoRng for HmacDrbg<crate::hash::Sha512> {}
-impl CryptoRng for HmacDrbg<crate::hash::Sha3_256> {}
-impl CryptoRng for HmacDrbg<crate::hash::Sha3_512> {}
+impl CryptoRng for SecureDrbg<crate::hash::Sha1> {}
+impl CryptoRng for SecureDrbg<crate::hash::Sha256> {}
+impl CryptoRng for SecureDrbg<crate::hash::Sha384> {}
+impl CryptoRng for SecureDrbg<crate::hash::Sha512> {}
+impl CryptoRng for SecureDrbg<crate::hash::Sha3_256> {}
+impl CryptoRng for SecureDrbg<crate::hash::Sha3_512> {}
 
 #[cfg(test)]
 mod tests {
@@ -260,18 +291,59 @@ mod tests {
         // overlap the blanket impl and fails compilation.
         trait Check {}
         impl<R: CryptoRng> Check for R {}
-        impl Check for HmacDrbg<Md4> {}
-        impl Check for HmacDrbg<Md5> {}
+        impl Check for SecureDrbg<Md4> {}
+        impl Check for SecureDrbg<Md5> {}
 
         fn check<R: Check + RngCore>() {}
-        check::<HmacDrbg<Md4>>();
-        check::<HmacDrbg<Md5>>();
-        check::<HmacDrbg<Sha256>>();
+        check::<SecureDrbg<Md4>>();
+        check::<SecureDrbg<Md5>>();
+        check::<SecureDrbg<Sha256>>();
     }
 
     #[test]
+    fn deterministic_streams_are_never_crypto_rngs() {
+        trait Check {}
+        impl<T: CryptoRng> Check for T {}
+        impl Check for HmacDrbg<Sha256> {}
+        fn check<T: Check + RngCore>() {}
+        check::<HmacDrbg<Sha256>>();
+        check::<SecureDrbg<Sha256>>();
+    }
+
+    #[test]
+    fn secure_generator_draws_fresh_seed_and_preserves_state_on_source_failure() {
+        let source = super::super::entropy_source(|bytes| {
+            bytes.fill(13);
+            Ok(())
+        });
+        let broken = super::super::entropy_source(|_| Err(RngError::Unavailable));
+        let mut secure = SecureDrbg::<Sha256>::new(&*source, b"context").unwrap();
+        let mut reference = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: &[13; 32],
+            nonce: &[13; 16],
+            personalization: b"context",
+        })
+        .unwrap();
+        assert_eq!(secure.reseed(&*broken, &[]), Err(RngError::Unavailable));
+        for reseed in [false, true] {
+            if reseed {
+                secure.reseed(&*source, b"more").unwrap();
+                reference.reseed(&[13; 32], b"more").unwrap();
+            }
+            let (mut a, mut b) = ([0; 48], [0; 48]);
+            secure.try_fill_bytes(&mut a).unwrap();
+            reference.try_fill_bytes(&mut b).unwrap();
+            assert_eq!(a, b);
+        }
+    }
+    #[test]
     fn request_boundary_preflights_the_whole_fill() {
-        let mut d = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]).unwrap();
+        let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
         d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL - 1;
         let mut control = d.clone();
         let mut out = alloc::vec![0x5a; 2 * MAX_BYTES_PER_REQUEST + 1];
@@ -292,7 +364,12 @@ mod tests {
 
     #[test]
     fn try_fill_reports_exhausted_reseed_interval() {
-        let mut d = HmacDrbg::<Sha256>::new(b"entropy-entropy-entropy", b"nonce", &[]).unwrap();
+        let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy-entropy-entropy",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
         d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL - 1;
         let mut out = [0u8; 16];
         assert_eq!(d.try_fill_bytes(&mut out), Ok(()));
@@ -327,7 +404,12 @@ mod tests {
              961df86803482cb37ed6d5c0bb8d50cf1f50d476aa0458bdaba806f48be9dcb8",
         );
 
-        let mut drbg = HmacDrbg::<Sha256>::new(&entropy, &nonce, &[]).unwrap();
+        let mut drbg = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: &entropy,
+            nonce: &nonce,
+            personalization: &[],
+        })
+        .unwrap();
         let mut buf = [0u8; 128];
         drbg.generate(&mut buf, &[]).unwrap(); // discarded
         drbg.generate(&mut buf, &[]).unwrap();
@@ -392,7 +474,12 @@ mod tests {
     #[test]
     fn matches_textbook_transcription() {
         fn check<D: Digest>() {
-            let mut a = HmacDrbg::<D>::new(b"entropy-input-bytes", b"nonce", b"pers").unwrap();
+            let mut a = HmacDrbg::<D>::new(DrbgInput {
+                seed: b"entropy-input-bytes",
+                nonce: b"nonce",
+                personalization: b"pers",
+            })
+            .unwrap();
             let mut r = Ref::<D>::new(b"entropy-input-bytes", b"nonce", b"pers");
             let (mut x, mut y) = ([0u8; 100], [0u8; 100]);
             for (len, add) in [
@@ -419,7 +506,12 @@ mod tests {
     #[test]
     fn deterministic_and_seed_sensitive() {
         let mk = |seed: &[u8]| {
-            let mut d = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]).unwrap();
+            let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
+                seed: seed,
+                nonce: b"nonce",
+                personalization: &[],
+            })
+            .unwrap();
             let mut o = [0u8; 48];
             d.try_fill_bytes(&mut o).unwrap();
             o
@@ -433,8 +525,18 @@ mod tests {
         // 100 bytes spans four SHA-256 output blocks, exercising block
         // stitching within a single request; two equally seeded generators
         // must agree byte-for-byte.
-        let mut a = HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[]).unwrap();
-        let mut b = HmacDrbg::<Sha256>::new(b"entropy-source", b"nonce", &[]).unwrap();
+        let mut a = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy-source",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
+        let mut b = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy-source",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
         let mut whole = [0u8; 100];
         let mut whole2 = [0u8; 100];
         a.try_fill_bytes(&mut whole).unwrap();
@@ -445,8 +547,18 @@ mod tests {
 
     #[test]
     fn reseed_changes_stream() {
-        let mut a = HmacDrbg::<Sha256>::new(b"seed", b"nonce", &[]).unwrap();
-        let mut b = HmacDrbg::<Sha256>::new(b"seed", b"nonce", &[]).unwrap();
+        let mut a = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"seed",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
+        let mut b = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"seed",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
         b.reseed(b"more-entropy", &[]).unwrap();
         let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
         a.try_fill_bytes(&mut x).unwrap();
@@ -458,7 +570,11 @@ mod tests {
     #[test]
     fn empty_entropy_rejected() {
         assert!(matches!(
-            HmacDrbg::<Sha256>::new(b"", b"nonce", b"pers"),
+            HmacDrbg::<Sha256>::new(DrbgInput {
+                seed: b"",
+                nonce: b"nonce",
+                personalization: b"pers"
+            }),
             Err(RngError::EmptyEntropy)
         ));
     }
@@ -466,7 +582,12 @@ mod tests {
     /// Additional input cannot replace the required reseed entropy.
     #[test]
     fn empty_reseed_entropy_rejected() {
-        let mut d = HmacDrbg::<Sha256>::new(b"seed", b"nonce", &[]).unwrap();
+        let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"seed",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
         d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL + 1;
         assert_eq!(
             d.reseed(b"", b"additional-input-is-not-entropy"),
@@ -481,8 +602,18 @@ mod tests {
     /// internal request.
     #[test]
     fn oversized_fill_splits_into_capped_requests() {
-        let mut a = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]).unwrap();
-        let mut b = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]).unwrap();
+        let mut a = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
+        let mut b = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
 
         const TOTAL: usize = MAX_BYTES_PER_REQUEST + 1000;
         let mut whole = [0u8; TOTAL];
@@ -502,7 +633,12 @@ mod tests {
     /// Requests at or below the cap are a single request.
     #[test]
     fn at_cap_fill_is_single_request() {
-        let mut a = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]).unwrap();
+        let mut a = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy",
+            nonce: b"nonce",
+            personalization: &[],
+        })
+        .unwrap();
         let mut buf = [0u8; MAX_BYTES_PER_REQUEST];
         a.generate(&mut buf, &[]).unwrap();
         assert_eq!(a.reseed_counter, 2);
@@ -520,9 +656,12 @@ mod tests {
         }
         for _ in 0..40 {
             let (e, n, p) = (1 + next(64), next(32), next(80));
-            let mut d =
-                HmacDrbg::<Sha256>::new(&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p])
-                    .unwrap();
+            let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
+                seed: &bytes[..e],
+                nonce: &bytes[50..50 + n],
+                personalization: &bytes[100..100 + p],
+            })
+            .unwrap();
             let mut r = Ref::<Sha256>::new(&bytes[..e], &bytes[50..50 + n], &bytes[100..100 + p]);
             for _ in 0..4 {
                 let len = next(130);
@@ -546,7 +685,12 @@ mod tests {
         // exercises that path (no use-after-free / panic) and documents that
         // an instantiated, used DRBG can be dropped. Correctness of the wipe
         // itself cannot be observed once the memory is freed.
-        let mut d = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", b"pers").unwrap();
+        let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
+            seed: b"entropy",
+            nonce: b"nonce",
+            personalization: b"pers",
+        })
+        .unwrap();
         let mut o = [0u8; 32];
         d.try_fill_bytes(&mut o).unwrap();
         drop(d);

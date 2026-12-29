@@ -8,13 +8,15 @@ mod visit;
 
 use openssl_verify::{Answer, Fault};
 use std::fs;
+#[path = "../../straumr-crypto/src/fixture_drbg.rs"]
+mod fixture_drbg;
+use fixture_drbg::FixtureDrbg;
 use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     hash::HashId,
     jose::{Ps256Signer, Ps256Verifier},
     keys::AnyPublicKey,
-    rng::HmacDrbg,
 };
 #[cfg(feature = "webpki-roots")]
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
@@ -34,8 +36,8 @@ use dates::validity;
 fn now() -> Time {
     Time::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
 }
-fn rng(label: &[u8]) -> HmacDrbg<straumr_crypto::hash::Sha256> {
-    HmacDrbg::new(label, b"pki", &[]).unwrap()
+fn rng(label: &[u8]) -> FixtureDrbg<straumr_crypto::hash::Sha256> {
+    FixtureDrbg::new(label, b"pki").unwrap()
 }
 fn key(label: &[u8]) -> EcdsaPrivateKey {
     EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng(label)).unwrap()

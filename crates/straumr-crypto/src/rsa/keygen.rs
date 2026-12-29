@@ -179,7 +179,8 @@ mod tests {
     use super::*;
     use crate::bignum::prime::is_prime;
     use crate::hash::Sha256;
-    use crate::rng::{HmacDrbg, OsRng};
+    use crate::rng::OsRng;
+    use crate::test_util::FixtureDrbg;
 
     #[test]
     fn sieve_matches_trial_division_at_window_end() {
@@ -193,7 +194,7 @@ mod tests {
 
     /// Gives `good` draws of a DRBG and then does what `then` says.
     struct Source {
-        drbg: HmacDrbg<Sha256>,
+        drbg: FixtureDrbg<Sha256>,
         good: usize,
         then: Then,
         /// The length of every draw that was asked for.

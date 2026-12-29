@@ -18,13 +18,16 @@ use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
+#[path = "../../../../crates/straumr-crypto/src/fixture_drbg.rs"]
+mod fixture_drbg;
+use fixture_drbg::FixtureDrbg;
 use straumr_crypto::ec::{
     CurveId, EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey, X25519PublicKey,
 };
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
-use straumr_crypto::rng::{EntropySource, HmacDrbg, OsRng, RngError};
+use straumr_crypto::rng::{EntropySource, OsRng, RngError};
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_diagnostics::Event;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
@@ -141,7 +144,7 @@ impl Signing {
     fn new(key: SigningKey) -> Result<Self, Failure> {
         let signer = LocalSigner::new(key).map_err(|e| e.to_string())?;
         let scheme = *signer.schemes().first().ok_or("the key has no scheme")?;
-        let mut drbg = HmacDrbg::<Sha256>::new(b"straumr-bench/signature", b"entropy", &[])
+        let mut drbg = FixtureDrbg::<Sha256>::new(b"straumr-bench/signature", b"entropy")
             .map_err(|e| format!("entropy: {e}"))?;
         let mut bank = vec![[0; DRAW]; DRAWS];
         for draw in &mut bank {
@@ -443,7 +446,7 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
         }
         Some(curve) => {
             // The same key in every run.
-            let mut drbg = HmacDrbg::<Sha256>::new(b"straumr-bench/key-agreement", b"peer", &[])
+            let mut drbg = FixtureDrbg::<Sha256>::new(b"straumr-bench/key-agreement", b"peer")
                 .map_err(|e| e.to_string())?;
             let key = EcdhPrivateKey::try_generate(curve, &mut drbg).map_err(|e| e.to_string())?;
             let share = key.public_key().to_sec1();

@@ -4,11 +4,13 @@
 mod dates;
 pub use dates::validity;
 
+#[path = "../../../straumr-crypto/src/fixture_drbg.rs"]
+mod fixture_drbg;
+use fixture_drbg::FixtureDrbg;
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
     hash::{Sha256, sha256},
     mldsa::{ParameterSet, PrivateKey},
-    rng::HmacDrbg,
 };
 use straumr_tls::{
     tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Trust},
@@ -36,7 +38,7 @@ impl Party {
 
     /// The name gives the key.
     pub fn p256(name: &str) -> Self {
-        let mut rng = HmacDrbg::<Sha256>::new(name.as_bytes(), b"party", &[]).unwrap();
+        let mut rng = FixtureDrbg::<Sha256>::new(name.as_bytes(), b"party").unwrap();
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         Self::new(name, SigningKey::Ecdsa(key))
     }

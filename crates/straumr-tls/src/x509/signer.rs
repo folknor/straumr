@@ -155,11 +155,11 @@ fn sign_pss_deterministic<D: Digest>(
 ) -> Result<Vec<u8>, Error> {
     let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
     let nonce = Sha256::digest(tbs);
-    let mut drbg = straumr_crypto::rng::HmacDrbg::<Sha256>::new(
-        seed.as_ref(),
-        nonce.as_ref(),
-        b"straumr x509 RSASSA-PSS salt",
-    )
+    let mut drbg = straumr_crypto::rng::HmacDrbg::<Sha256>::new(straumr_crypto::rng::DrbgInput {
+        seed: seed.as_ref(),
+        nonce: nonce.as_ref(),
+        personalization: b"straumr x509 RSASSA-PSS salt",
+    })
     .map_err(Error::Entropy)?;
     let mut salt = D::zeroed_output();
     drbg.try_fill_bytes(salt.as_mut()).map_err(Error::Entropy)?;
