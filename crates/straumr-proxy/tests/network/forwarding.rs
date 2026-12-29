@@ -398,3 +398,46 @@ fn a_refused_tunnel_is_an_error_whatever_the_option() {
     assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
     assert!(heard.lock().unwrap().starts_with(b"CONNECT o.test:80 "));
 }
+
+/// A Basic refusal has the same lifetime through CONNECT and forwarding.
+/// Only the exchange that actually reached the peer discloses a password.
+#[test]
+fn both_routes_remember_a_rejected_basic_login() {
+    for forward in [false, true] {
+        let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let routes = through(&["http://u:p@proxy.test"], &fake).on_failure(move |_, failure| {
+            let Error::AuthenticationRejected { remembered } = failure.error() else {
+                panic!("{failure:?}")
+            };
+            seen.lock().unwrap().push(*remembered);
+        });
+        let mut connector = HttpConnector::new(routes);
+        if forward {
+            connector = connector.forward_http();
+        }
+        let client = client(connector);
+        for expected in [false, true] {
+            let error = client.send(get("http://o.test/")).err().unwrap();
+            assert!(
+                matches!(own(&error),Error::AuthenticationRejected{remembered} if *remembered==expected),
+                "{error:?}"
+            );
+        }
+        assert_eq!(fake.dialled(), ["proxy.test:80"]);
+        assert_eq!(*log.lock().unwrap(), [false, true]);
+        let wire = String::from_utf8(heard.lock().unwrap().clone())
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            wire.starts_with(if forward {
+                "get http://o.test/ "
+            } else {
+                "connect o.test:80 "
+            }),
+            "{wire}"
+        );
+        assert_eq!(wire.matches("proxy-authorization: basic dtpw").count(), 1);
+    }
+}

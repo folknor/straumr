@@ -79,12 +79,6 @@ Split client/pool/tests.rs by path learning, scheduling, eviction, runtime isola
 
 # Proxies
 
-## TST-093 - Tests of proxies should use one set of scenarios
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-Use the same scenario data for custom, anonymous, Basic, Digest, late challenge, write failure and refusal across CONNECT and forwarding. Assert the request, remembered state, next admission time and observer outcome separately. Preserve independent wire tests and the intentional difference in replay. Add a provider that changes its answer between calls with a remembered winner, and assert one selection per candidate. Exercise route policy with resolver order different from launch and completion order, including duplicate endpoints, through the existing fake network and hand clock. Current coverage is divided among `tests/logins.rs`, `tests/http/forwarding.rs`, `tests/network/forwarding.rs`, `tests/network/failover.rs`, `tests/tunnel/socks.rs`, `down/tests.rs` and inline tests. Keep socket, TLS and cancellation cases at those boundaries. Move the policy matrices to the owners so each row specifies the external outcome independently of adapter layout.
-
 # Server
 
 ## TST-100 - Server tests to keep and to move

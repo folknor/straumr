@@ -229,14 +229,38 @@ fn a_tunnel_is_one_also_where_others_forward() {
         Route::Proxy(proxy.with_header("X-Only", "connect").unwrap())
     };
     let forwards = |url: &str| Route::Proxy(Proxy::parse(url).unwrap());
-    for (second, then) in [
-        (tunnels(HTTP[1]), "b.test:80"),
-        (forwards(HTTP[1]), "a.test:80"),
+    use straumr_proxy::{Exchange, LoginError, LoginIdentity, LoginProvider, LoginScheme};
+    #[derive(Default)]
+    struct Changing(Mutex<Vec<String>>);
+    impl LoginProvider for Changing {
+        fn select(&self, proxy: &Proxy) -> Option<LoginIdentity> {
+            let mut calls = self.0.lock().unwrap();
+            let first = !calls.contains(&proxy.host());
+            calls.push(proxy.host());
+            first.then_some(LoginIdentity::INDEPENDENT)
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            panic!("no challenge")
+        }
+    }
+    for (second, login, then) in [
+        (tunnels(HTTP[1]), false, "b.test:80"),
+        (forwards(HTTP[1]), false, "a.test:80"),
+        (forwards(HTTP[1]), true, "b.test:80"),
     ] {
         let two = Two::new(&HTTP, Does::Mute, Does::Open);
         let network = Arc::<Fake>::clone(&two.fake) as Arc<dyn Network>;
-        let routes = Resolver::routes(vec![tunnels(HTTP[0]), second]);
-        let connector = ProxyConnector::new_with_clock(routes, two.clock.handle());
+        let first = if login {
+            forwards(HTTP[0])
+        } else {
+            tunnels(HTTP[0])
+        };
+        let routes = Resolver::routes(vec![first, second]);
+        let provider = Arc::new(Changing::default());
+        let mut connector = ProxyConnector::new_with_clock(routes, two.clock.handle());
+        if login {
+            connector = connector.with_login(provider.clone());
+        }
         let connector = HttpConnector::new(connector.with_network(network)).forward_http();
         let connect = || {
             connector.connect(straumr_http::Target {
@@ -254,9 +278,18 @@ fn a_tunnel_is_one_also_where_others_forward() {
         two.clock.advance(Duration::from_secs(4));
         assert!(block_on(poll_once(&mut first)).unwrap().is_ok());
         assert_eq!(two.fake.dialled(), ["a.test:80", "b.test:80"]);
+        if login {
+            let calls = std::mem::take(&mut *provider.0.lock().unwrap());
+            assert_eq!(calls, ["a.test", "b.test"]);
+        }
         two.now(Does::Open, Does::Open);
         assert!(block_on(poll_once(connect())).unwrap().is_ok());
         assert_eq!(two.fake.dialled(), [then]);
+        if login {
+            let mut calls = provider.0.lock().unwrap().clone();
+            calls.sort();
+            assert_eq!(calls, ["a.test", "b.test"]);
+        }
     }
 }
 
