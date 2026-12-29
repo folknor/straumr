@@ -61,16 +61,6 @@ Move `Rollback`, tag verification and the pending-open result together under `ci
 
 Split the large inline ChaCha and Poly1305 architecture modules into files along their existing kernel boundaries. Put the stitched operation with the AEAD. `OneTimeKey` currently lives in the AEAD module and Poly1305 consumes it, while the AEAD imports Poly1305's backend and IFMA stitch state. Keep minting authority with the block-zero derivation. Expose only the typed operation needed to start and finish a stitched pass. Preserve the no-clone, consuming key contract.
 
-# Digests, key derivation and CPU paths
-
-## ALG-026 - CPU detection, the choice of kernels and the evidence of tests share one module
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Keep `cpu.rs` responsible for feature implications, detection, proof construction and the generated safe entry boundary. The `tokens!` rows, compiler implication comparison and missing-feature tests are a strong design to preserve. Keep length-dependent kernel choices with each algorithm. ChaCha and Poly1305 already have a shared selector for execution and individual benchmark reporting. Do not move all thresholds into a global CPU table.
-
-Move vector memory conversion and wiping into a CPU submodule. Separate the level catalogue and scoped mask from trace collection and the external probe harness. The harness deliberately deduplicates by observed answers while the probe deduplicates by effective masks. Those answer different questions.
-
 # Elliptic curves
 
 ## ALG-028 - Which curves exist, and which engine each has, is enumerated many times
