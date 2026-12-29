@@ -121,7 +121,8 @@ impl DnsPool {
                     connection
                 });
             })
-            .await;
+            .await
+            .map_err(DialError::Local)?;
         let host = host.to_owned();
         Self::ask(place, observer.clone(), move || ask_system(&host, port)).await
     }
@@ -911,7 +912,7 @@ mod tests {
         drop(request);
         assert!(pool.0.try_take().is_none());
         gate.wait();
-        let _place = block_on(pool.0.take());
+        let _place = block_on(pool.0.take()).unwrap();
         assert!(!called.load(Ordering::Relaxed));
     }
 

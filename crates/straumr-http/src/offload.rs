@@ -13,7 +13,7 @@
 //! at: the result, and the place, which is free or already the next caller's.
 use crate::locks::{LaterLock, PlacesLock};
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, Weak},
@@ -65,18 +65,21 @@ pub(crate) async fn run<T: Send + 'static>(
     started?;
     let outcome: thread::Result<T> = done
         .wait(|outcome: &mut Contained<Option<_>>| outcome.take().expect("taken only here"))
-        .await;
+        .await?;
     // panic: goes on in the task that asked.
     Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
 }
 
-/// A value that is not there yet, for any number of tasks.
+/// Per running service queue and per shared load, independent of worker capacity.
+const WAITERS: usize = 1024;
+
+/// A value that is not there yet.
 pub(crate) struct Later<T>(LaterLock<Held<T>>);
 
 struct Held<T> {
     value: Option<T>,
     /// One for each wait that was polled and is not over, with that of its last poll.
-    waiting: Vec<(u64, CallerWaker)>,
+    waiting: BTreeMap<u64, CallerWaker>,
     next: u64,
 }
 
@@ -84,7 +87,7 @@ impl<T> Default for Later<T> {
     fn default() -> Self {
         Self(LaterLock::new(Held {
             value: None,
-            waiting: Vec::new(),
+            waiting: BTreeMap::new(),
             next: 0,
         }))
     }
@@ -98,7 +101,7 @@ impl<T> Later<T> {
         held.value = Some(value);
         let waiting = mem::take(&mut held.waiting);
         drop(held);
-        handoff(waiting.into_iter().map(|(_, waker)| waker));
+        handoff(waiting.into_values());
     }
 
     /// `look` runs under the lock, here and in [`wait`](Self::wait), so it only takes or clones
@@ -107,7 +110,7 @@ impl<T> Later<T> {
         self.0.lock().value.as_ref().map(look)
     }
 
-    pub(crate) async fn wait<R>(&self, mut look: impl FnMut(&mut T) -> R) -> R {
+    pub(crate) async fn wait<R>(&self, mut look: impl FnMut(&mut T) -> R) -> io::Result<R> {
         let mut wait = Waiting {
             later: self,
             id: None,
@@ -122,23 +125,30 @@ struct Waiting<'a, T> {
 }
 
 impl<T> Waiting<'_, T> {
-    fn poll<R>(&mut self, cx: &Context<'_>, look: &mut impl FnMut(&mut T) -> R) -> Poll<R> {
+    fn poll<R>(
+        &mut self,
+        cx: &Context<'_>,
+        look: &mut impl FnMut(&mut T) -> R,
+    ) -> Poll<io::Result<R>> {
         let mut waker = Some(CallerWaker::new(cx.waker()));
         let mut held = self.later.0.lock();
         let found = held.value.as_mut().map(look);
-        if found.is_none() {
-            let id = *self.id.get_or_insert(held.next);
-            if let Some((_, last)) = held.waiting.iter_mut().find(|(of, _)| *of == id) {
-                waker = waker.map(|waker| mem::replace(last, waker));
-            } else {
+        let result = if let Some(value) = found {
+            Poll::Ready(Ok(value))
+        } else if self.id.is_none() && held.waiting.len() >= WAITERS {
+            Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()))
+        } else {
+            let id = *self.id.get_or_insert_with(|| {
                 held.next += 1;
-                held.waiting.extend(waker.take().map(|waker| (id, waker)));
-            }
-        }
+                held.next
+            });
+            waker = held.waiting.insert(id, waker.take().unwrap());
+            Poll::Pending
+        };
         drop(held);
         // That of the last poll, or this one if it is not needed.
         discard(waker);
-        found.map_or(Poll::Pending, Poll::Ready)
+        result
     }
 }
 
@@ -146,8 +156,7 @@ impl<T> Drop for Waiting<'_, T> {
     fn drop(&mut self) {
         let Some(id) = self.id else { return };
         let mut held = self.later.0.lock();
-        let at = held.waiting.iter().position(|(of, _)| *of == id);
-        let left = at.map(|at| held.waiting.swap_remove(at));
+        let left = held.waiting.remove(&id);
         drop(held);
         discard(left);
     }
@@ -159,8 +168,9 @@ pub(crate) struct Places(PlacesLock<Queue>, pub(crate) usize);
 
 struct Queue {
     free: usize,
-    /// Those that gave up can still be here, and get nothing.
-    waiting: VecDeque<Weak<Later<Option<Place>>>>,
+    limit: usize,
+    next: u64,
+    waiting: BTreeMap<u64, Weak<Later<Option<Place>>>>,
 }
 
 /// The right to run. Dropped, it is the next one's.
@@ -171,7 +181,9 @@ impl Places {
         Arc::new(Self(
             PlacesLock::new(Queue {
                 free: count,
-                waiting: VecDeque::new(),
+                waiting: BTreeMap::new(),
+                limit: WAITERS,
+                next: 0,
             }),
             count,
         ))
@@ -185,21 +197,34 @@ impl Places {
         Some(Place(Some(Arc::clone(self))))
     }
 
-    pub(crate) async fn take(self: &Arc<Self>) -> Place {
+    pub(crate) async fn take(self: &Arc<Self>) -> io::Result<Place> {
         self.take_reporting(|| {}).await
     }
 
-    pub(crate) async fn take_reporting(self: &Arc<Self>, queued: impl FnOnce()) -> Place {
-        let mine = {
+    pub(crate) async fn take_reporting(
+        self: &Arc<Self>,
+        queued: impl FnOnce(),
+    ) -> io::Result<Place> {
+        struct Registration<'a>(&'a Places, u64);
+        impl Drop for Registration<'_> {
+            fn drop(&mut self) {
+                self.0.0.lock().waiting.remove(&self.1);
+            }
+        }
+        let (mine, _registration) = {
             let mut queue = self.0.lock();
             if let Some(free) = queue.free.checked_sub(1) {
                 queue.free = free;
-                return Place(Some(Arc::clone(self)));
+                return Ok(Place(Some(Arc::clone(self))));
             }
-            queue.waiting.retain(|waiting| waiting.strong_count() > 0);
+            if queue.waiting.len() >= queue.limit {
+                return Err(io::ErrorKind::QuotaExceeded.into());
+            }
             let mine = Arc::new(Later::default());
-            queue.waiting.push_back(Arc::downgrade(&mine));
-            mine
+            queue.next += 1;
+            let id = queue.next;
+            queue.waiting.insert(id, Arc::downgrade(&mine));
+            (mine, Registration(self, id))
         };
         // Report only after admission and outside the queue lock.
         queued();
@@ -210,7 +235,7 @@ impl Places {
     /// Who gets a place that is given back. If nobody waits it is free.
     fn next(&self) -> Option<Arc<Later<Option<Place>>>> {
         let mut queue = self.0.lock();
-        while let Some(next) = queue.waiting.pop_front() {
+        while let Some((_, next)) = queue.waiting.pop_first() {
             if let Some(next) = next.upgrade() {
                 return Some(next);
             }
@@ -292,7 +317,7 @@ mod tests {
                 let settle = move |outcome: Option<&()>| settle.put(outcome.is_some());
                 let mut done = Box::pin(run(place, work, settle));
                 assert!(poll_once(&mut done).await.is_none());
-                let settled = settled.wait(|settled| *settled).await;
+                let settled = settled.wait(|settled| *settled).await.unwrap();
                 let done = AssertUnwindSafe(poll_once(done));
                 let done = futures_lite::FutureExt::catch_unwind(done).await;
                 let done = done.ok().map(|done| done.unwrap().is_ok());
@@ -312,13 +337,11 @@ mod tests {
         let places = Places::new(1);
         let held = places.try_take().unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
+        places.0.lock().limit = TASKS;
         for _ in 0..TASKS {
             let (places, ran) = (Arc::clone(&places), Arc::clone(&ran));
-            // Asked for here, so that the row is not looked through for each of them.
-            let next = Arc::new(Later::default());
-            places.0.lock().waiting.push_back(Arc::downgrade(&next));
             inside(async move {
-                drop(next.wait(|place: &mut Option<Place>| place.take()).await);
+                drop(places.take().await.unwrap());
                 ran.fetch_add(1, SeqCst);
             });
         }
@@ -328,13 +351,41 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_reclaims_both_queues_with_a_stalled_worker() {
+        let places = Places::new(1);
+        let _held = places.try_take().unwrap();
+        let load = Later::<()>::default();
+        block_on(async {
+            let mut joins = Vec::new();
+            let mut waits = Vec::new();
+            for _ in 0..WAITERS {
+                let mut join = Box::pin(load.wait(|_| ()));
+                let mut wait = Box::pin(places.take());
+                assert!(poll_once(&mut join).await.is_none());
+                assert!(poll_once(&mut wait).await.is_none());
+                joins.push(join);
+                waits.push(wait);
+            }
+            assert_eq!(
+                load.wait(|_| ()).await.unwrap_err().kind(),
+                io::ErrorKind::QuotaExceeded
+            );
+            assert!(matches!(places.take().await,Err(e) if e.kind()==io::ErrorKind::QuotaExceeded));
+        });
+        assert!(places.0.lock().waiting.is_empty());
+        assert!(load.0.lock().waiting.is_empty());
+    }
+
+    #[test]
     fn queue_observation_runs_only_after_registration() {
         let places = Places::new(1);
-        let held = futures_lite::future::block_on(places.take_reporting(|| panic!("free place")));
+        let held =
+            futures_lite::future::block_on(places.take_reporting(|| panic!("free place"))).unwrap();
         let next = futures_lite::future::block_on(places.take_reporting(|| {
             drop(held);
             assert!(places.try_take().is_none());
-        }));
+        }))
+        .unwrap();
         drop(next);
         assert!(places.try_take().is_some());
     }
@@ -346,18 +397,18 @@ mod tests {
         let (tell, told) = mpsc::channel();
         let (own, first) = (Arc::clone(&places), tell.clone());
         inside(async move {
-            let place = own.take().await;
+            let place = own.take().await.unwrap();
             run(place, move || hold.recv().unwrap(), |_| ())
                 .await
                 .unwrap();
             // Somebody was first, and is done before this has it.
-            let place = own.take().await;
+            let place = own.take().await.unwrap();
             first.send("again").unwrap();
             drop(place);
         });
         let own = Arc::clone(&places);
         inside(async move {
-            let place = own.take().await;
+            let place = own.take().await.unwrap();
             tell.send("next").unwrap();
             drop(place);
         });
@@ -381,10 +432,10 @@ mod tests {
         assert!(poll.is_pending());
         let (tell, told) = mpsc::channel();
         let own = Arc::clone(&later);
-        inside(async move { tell.send(own.wait(|n| *n).await).unwrap() });
+        inside(async move { tell.send(own.wait(|n| *n).await.unwrap()).unwrap() });
         later.put(7);
         assert_eq!(told.try_recv(), Ok(7));
-        assert_eq!(block_on(broken), 7);
+        assert_eq!(block_on(broken).unwrap(), 7);
     }
 
     /// Only the waker of the last poll is kept, and none once nobody waits.
@@ -437,7 +488,7 @@ mod tests {
                 let bomb = Bomb(Arc::clone(&dropped));
                 let (release, hold) = mpsc::channel::<()>();
                 block_on(async {
-                    let place = places.take().await;
+                    let place = places.take().await.unwrap();
                     let work = move || {
                         hold.recv().unwrap();
                         std::panic::panic_any(bomb)
@@ -448,10 +499,10 @@ mod tests {
                         drop(wait);
                         release.send(()).unwrap();
                         // The place comes after the outcome.
-                        drop(places.take().await);
+                        drop(places.take().await.unwrap());
                     } else {
                         release.send(()).unwrap();
-                        drop(places.take().await);
+                        drop(places.take().await.unwrap());
                         drop(wait);
                     }
                 });
@@ -493,7 +544,7 @@ mod tests {
             assert!(places.try_take().is_none());
             drop(given);
             drop(waits);
-            drop(last.await);
+            drop(last.await.unwrap());
             assert!(places.try_take().is_some());
             assert_eq!(places.0.lock().free, 1);
         };
@@ -509,7 +560,7 @@ mod tests {
             let over = Arc::new(AtomicBool::new(false));
             let done = Arc::clone(&over);
             block_on(async {
-                let place = places.take().await;
+                let place = places.take().await.unwrap();
                 let work = move || {
                     hold.recv().unwrap();
                     done.store(true, SeqCst);
@@ -519,7 +570,7 @@ mod tests {
                 drop(wait);
                 assert!(places.try_take().is_none());
                 release.send(()).unwrap();
-                drop(places.take().await);
+                drop(places.take().await.unwrap());
                 assert!(over.load(SeqCst));
             });
         });

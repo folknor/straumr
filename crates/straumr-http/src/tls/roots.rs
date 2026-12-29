@@ -97,12 +97,12 @@ impl Configured {
         loop {
             match self.turn() {
                 Turn::Join(attempt) => {
-                    if let Some(outcome) = attempt.wait(|outcome| outcome.clone()).await {
+                    if let Some(outcome) = attempt.wait(|outcome| outcome.clone()).await? {
                         return outcome.map_err(io::Error::from);
                     }
                 }
                 Turn::Begin(mut claim) => {
-                    let place = self.places.take().await;
+                    let place = self.places.take().await?;
                     let settle = move |outcome: Option<&_>| claim.settle(outcome.cloned());
                     let outcome = offload::run(place, load, settle).await?;
                     return outcome.map_err(io::Error::from);

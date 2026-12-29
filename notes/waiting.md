@@ -310,20 +310,6 @@ Desk::post checks the compile-time REPORTING flag after look_at_all has collecte
 
 Give dial policy explicit limits for answers, outstanding attempts and starts per poll. Bound collection at the first boundary that owns it, reject excess explicitly, deduplicate exact endpoints stably and preserve family order. An external resolver can still allocate before returning. Offer it a bounded sink if that needs controlling too. Define how a saturated race rotates stalled attempts so a viable later address gets a chance. Enforce with the existing injected connect function, a hand clock, counters for live and dropped attempts, many duplicate and distinct addresses, zero delay, immediate failures, cancellation and a later success. Check that untried addresses never count as tried.
 
-## WAIT-054 - Any number of callers can wait for a lookup or a load
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`offload::Places::take` scans all prior weak entries on every enqueue under `PlacesLock`. Cancelled entries remain until another enqueue or handoff. If all calls hang, the final cancelled batch can remain indefinitely, including weak allocation headers and queue capacity. A live burst costs quadratic scans. The long-row test explicitly inserts directly into the queue to avoid that cost. `Later::wait` also searches a vector by ID on repoll and removal. One unresolved `tls/roots.rs` attempt can have arbitrarily many joiners. DNS concurrency and the process limit of 16 root loads constrain workers only. A deadline limits waiting time when enabled and polled, never the instantaneous count.
-
-Use cancellable registrations with indexed removal and FIFO order, a ceiling on waiters per service and an explicit local overload result. Keep root sharing and permit transfer on cancellation. Test through the actual enqueue API with workers held, dropping the whole batch before any worker returns, and check retained counts and ordering. Instrument visits instead of asserting wall time. Put the root load limit beside the other offload admission defaults or list its owner in the same checked table as DNS. The two values of 16 govern independent resources.
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`src/offload.rs::Places::take` retains weak queue entries and scans them on enqueue. `Later` holds a vector of waiting wakers and searches by id. A stalled resolver or root source admits any number of live waiters from standalone calls or independent clients. A large queue also makes repeated admission or cancellation expensive under the lock. Cancellation does remove wakers and dead queue entries are pruned on further operations. This is not a claim of one leaked worker per cancellation.
-
-Budget queued work separately from running jobs, including joiners of one root load. Return a typed local capacity error on overflow. An indexed queue with cancellation handles can bound work under the lock. Test saturation across independent clients, FIFO handoff, dropped waits, a hung job and recovery. Keep the existing reentrant-waker and cancellation tests.
-
 ## WAIT-055 - Any number of callers can wait for a place on a route
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
