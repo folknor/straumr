@@ -185,6 +185,28 @@ pub struct PemCrls {
     pub skipped: Vec<(usize, StoreError)>,
 }
 
+/// A bundle without a readable CRL leaves the store unchanged.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PemCrlsError {
+    /// Rejected blocks in input order. Empty when there was no CRL block.
+    pub skipped: Vec<(usize, StoreError)>,
+}
+impl core::fmt::Display for PemCrlsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.skipped.is_empty() {
+            f.write_str("no CRL in the PEM text")
+        } else {
+            f.write_str("no readable CRL in the PEM text")
+        }
+    }
+}
+impl core::error::Error for PemCrlsError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.skipped.first()?.1)
+    }
+}
+
 /// Submitted DER limits, charged before deduplication.
 #[derive(Clone, Copy, Debug)]
 pub struct CrlLimits {
@@ -349,8 +371,8 @@ impl CrlStore {
 
     /// Adds each readable `X509 CRL` block. Other identified labels are ignored.
     /// Damaged boundaries are reported even if the label cannot be determined.
-    /// Returns the report as an error if no CRL was readable, leaving the store unchanged.
-    pub fn add_all_pem(&mut self, pem: &str) -> Result<PemCrls, PemCrls> {
+    /// Returns [`PemCrlsError`] if no CRL was readable, leaving the store unchanged.
+    pub fn add_all_pem(&mut self, pem: &str) -> Result<PemCrls, PemCrlsError> {
         use straumr_crypto::der::{self, PemLabel, pem_blocks};
         let before = self.len();
         let mut report = PemCrls {
@@ -373,7 +395,9 @@ impl CrlStore {
         }
         report.loaded = self.len() - before;
         if report.accepted == 0 {
-            Err(report)
+            Err(PemCrlsError {
+                skipped: report.skipped,
+            })
         } else {
             Ok(report)
         }
@@ -464,7 +488,13 @@ mod tests {
             report.skipped.as_slice(),
             [(2, StoreError::Crl(_))]
         ));
-        assert_eq!(bundle.add_all_pem(bad).unwrap_err().skipped.len(), 1);
+        let error = bundle.add_all_pem(bad).unwrap_err();
+        assert_eq!(error.skipped.len(), 1);
+        assert!(
+            core::error::Error::source(&error)
+                .unwrap()
+                .is::<StoreError>()
+        );
         assert!(bundle.add_all_pem(other).unwrap_err().skipped.is_empty());
         assert_eq!(bundle.len(), 1);
         let mut emptied = store.clone();

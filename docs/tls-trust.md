@@ -458,7 +458,13 @@ because an unchecked client always requests OCSP.
 
 ### CRLs and private CRL stapling
 
-CRLs are opt-in per issuer via `CrlStore` (`add_der` / `add_pem`). Unlike path
+CRLs are opt-in per issuer via `CrlStore`. Use `add_der` or `add_pem` for one
+list. For a bundle, `add_all_pem` reports readable lists, new lists and the
+zero-based block index and cause of every refusal. Check the skipped blocks
+even on success. If no list was readable, it returns `PemCrlsError` and
+leaves the store unchanged.
+
+Unlike path
 building, CRL issuer lookup normalizes names (RFC 5280 §7.1) so string-type,
 case, or spacing differences do not hide a CRL. Identical DER counts once,
 including a staple matching a configured list. Use `CrlStore::retain` to
