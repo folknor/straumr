@@ -12,11 +12,13 @@
 //! kin write whatever key it is. [`AnyPrivateKey::from_pem`] goes by the label and also reads the
 //! formats that are for one type of key, SEC 1 and PKCS#1.
 
+use super::{Codec, PrivateCodec};
 use super::{
     only_private_key,
     pbes2::{self, Pbes2Limits},
     pkcs8::PrivateKeyInfo,
 };
+#[cfg(test)]
 use crate::algorithm_oid;
 use crate::der::{Reader, tag};
 use crate::ec::{EcdsaPrivateKey, X25519PrivateKey};
@@ -371,26 +373,21 @@ impl AnyPrivateKey {
         info: &PrivateKeyInfo<'_>,
         opts: &PrivateKeyReadOptions,
     ) -> Result<Self, PrivateKeyError> {
-        let alg = info.algorithm().oid();
-        if alg == algorithm_oid::RSA_ENCRYPTION {
-            Ok(AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs8_info(
+        match Codec::of(info.algorithm().oid()).and_then(Codec::private) {
+            Some(PrivateCodec::Rsa) => Ok(AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs8_info(
                 info,
                 &opts.rsa_policy,
-            )?))
-        } else if alg == algorithm_oid::EC_PUBLIC_KEY {
-            Ok(AnyPrivateKey::Ecdsa(
+            )?)),
+            Some(PrivateCodec::Ec) => Ok(AnyPrivateKey::Ecdsa(
                 EcdsaPrivateKey::from_pkcs8_info(info).map_err(ec_error)?,
-            ))
-        } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
-            Ok(Self::MlDsa(crate::mldsa::PrivateKey::from_pkcs8_info(
-                info,
-            )?))
-        } else if alg == algorithm_oid::ID_X25519 {
-            Ok(AnyPrivateKey::X25519(X25519PrivateKey::from_pkcs8_info(
-                info,
-            )?))
-        } else {
-            Err(PrivateKeyError::UnsupportedAlgorithm)
+            )),
+            Some(PrivateCodec::MlDsa) => Ok(Self::MlDsa(
+                crate::mldsa::PrivateKey::from_pkcs8_info(info)?,
+            )),
+            Some(PrivateCodec::X25519) => Ok(AnyPrivateKey::X25519(
+                X25519PrivateKey::from_pkcs8_info(info)?,
+            )),
+            None => Err(PrivateKeyError::UnsupportedAlgorithm),
         }
     }
 

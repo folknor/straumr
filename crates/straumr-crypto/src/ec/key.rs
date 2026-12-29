@@ -6,7 +6,6 @@ use super::Error;
 use super::curves::{CurveId, PointOn, SecretOn, SignatureOn, on_curve};
 use super::ecdsa;
 use super::values::{Affine, SecretScalar, Signature};
-use crate::algorithm_oid;
 use crate::der::PemLabel;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
@@ -65,15 +64,6 @@ fn public_key_of(secret: &SecretOn) -> EcPublicKey {
     EcPublicKey(on_curve!(with SecretOn(secret) => PointOn, |c, d| d.public_point(c)))
 }
 
-/// The `AlgorithmIdentifier` of a key on `curve`, public or private.
-fn key_algorithm(curve: CurveId) -> Vec<u8> {
-    crate::der::algorithm_identifier(
-        algorithm_oid::EC_PUBLIC_KEY,
-        crate::der::Parameters::element(&curve.to_ec_parameters_der())
-            .expect("one encoded parameter"),
-    )
-}
-
 /// The compressed form of an uncompressed SEC1 point.
 fn compressed(mut point: Vec<u8>) -> Vec<u8> {
     let width = point.len() / 2;
@@ -115,7 +105,13 @@ impl EcPublicKey {
 
     fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
         use crate::der::{encode_bit_string, encode_sequence};
-        encode_sequence(&[key_algorithm(self.curve()), encode_bit_string(point)].concat())
+        encode_sequence(
+            &[
+                crate::keys::Codec::ec(self.curve()),
+                encode_bit_string(point),
+            ]
+            .concat(),
+        )
     }
 
     /// The named curve this key belongs to.
@@ -367,7 +363,8 @@ impl EcdsaPrivateKey {
         let priv_bytes = seq.read_octet_string()?;
         let curve = if seq.peek_tag() == Some(tag::context::<0>()) {
             let params = seq.read_tlv(tag::context::<0>())?;
-            let inner = CurveId::from_ec_parameters_der(params)?;
+            let inner =
+                CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, params)?;
             if outer_curve.is_some_and(|outer| outer != inner) {
                 return Err(Error::Malformed);
             }
@@ -396,7 +393,7 @@ impl EcdsaPrivateKey {
     /// `id-ecPublicKey` + the curve parameters, wrapping the SEC1
     /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
     pub fn to_pkcs8_der(&self) -> SecretBytes {
-        crate::keys::pkcs8::encode(&key_algorithm(self.curve()), &self.to_sec1_der())
+        crate::keys::pkcs8::encode(&crate::keys::Codec::ec(self.curve()), &self.to_sec1_der())
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (see
@@ -420,12 +417,13 @@ impl EcdsaPrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
-        if info.algorithm().oid() != algorithm_oid::EC_PUBLIC_KEY {
+        if crate::keys::Codec::of(info.algorithm().oid()) != Some(crate::keys::Codec::Ec) {
             return Err(Error::UnexpectedAlgorithm);
         }
         // Absent ones are cut off, as those of an RSA key are.
         let parameters = info.algorithm().raw_parameters().unwrap_or_default();
-        let curve = CurveId::from_ec_parameters_der(parameters)?;
+        let curve =
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, parameters)?;
         let key = Self::parse_sec1(info.private_key(), Some(curve))?;
         if let Some(bits) = info.public_key() {
             check_public_point(&key, bits)?;

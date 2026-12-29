@@ -13,13 +13,13 @@ impl ParameterSet {
     }
 
     pub(super) fn algorithm(self) -> Vec<u8> {
-        der::algorithm_identifier(self.oid(), crate::der::Parameters::Absent)
+        keys::Codec::MlDsa(self).fixed()
     }
 
     // Parameters are a fault only where the algorithm is one of ours: others have some.
     fn from_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, Error> {
         let set = Self::from_oid(algorithm.oid()).ok_or(Error::UnexpectedAlgorithm)?;
-        algorithm.no_parameters()?;
+        keys::Codec::MlDsa(set).check_fixed(*algorithm)?;
         Ok(set)
     }
 }

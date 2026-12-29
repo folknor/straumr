@@ -4,13 +4,13 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::Codec;
 use super::{PssParams, PssParamsError, PssRestriction, PssRule, SubjectPublicKeyInfo};
-use crate::algorithm_oid;
-use crate::der::{
-    PemLabel, algorithm_identifier, encode_bit_string, encode_sequence, pem_decode, pem_encode, tag,
-};
+use crate::der::{PemLabel, encode_bit_string, encode_sequence, pem_decode, pem_encode};
 use crate::ec::{CurveId, EcPublicKey, X25519PublicKey};
 use crate::rsa::{RsaPolicy, RsaPublicKey};
+#[cfg(test)]
+use crate::{algorithm_oid, der::algorithm_identifier};
 
 const SPKI_LABEL: PemLabel = PemLabel::PublicKey;
 
@@ -130,10 +130,7 @@ impl AnyPublicKey {
     pub fn to_spki_der(&self) -> Vec<u8> {
         match self {
             AnyPublicKey::Rsa(k) => {
-                let algid = algorithm_identifier(
-                    algorithm_oid::RSA_ENCRYPTION,
-                    crate::der::Parameters::Null,
-                );
+                let algid = Codec::Rsa.fixed();
                 encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
             }
             // RFC 4055 §1.2: `id-RSASSA-PSS` with the parameters absent
@@ -141,26 +138,14 @@ impl AnyPublicKey {
             // to - never re-encoded as `rsaEncryption`, which would drop the
             // restriction.
             AnyPublicKey::RsaPss(k, restriction) => {
-                let params = match restriction {
-                    PssRestriction::Unrestricted => None,
-                    PssRestriction::Restricted(params) => Some(params.encode()),
-                };
-                let algid = algorithm_identifier(
-                    algorithm_oid::ID_RSASSA_PSS,
-                    params
-                        .as_deref()
-                        .map_or(crate::der::Parameters::Absent, |p| {
-                            crate::der::Parameters::element(p).expect("encoded PSS parameters")
-                        }),
-                );
+                let algid = Codec::pss(*restriction);
                 encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
             }
             AnyPublicKey::Ecdsa(k) => k.to_spki_der(),
             Self::MlDsa(k) => k.to_spki_der(),
             AnyPublicKey::X25519(k) => {
                 // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
-                let algid =
-                    algorithm_identifier(algorithm_oid::ID_X25519, crate::der::Parameters::Absent);
+                let algid = Codec::X25519.fixed();
                 encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
             }
         }
@@ -208,59 +193,63 @@ impl AnyPublicKey {
         let rsa = |bits: &[u8]| RsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
         let spki = SubjectPublicKeyInfo::from_der(der)?;
         let (algorithm, key) = (spki.algorithm(), spki.key());
-        let alg = algorithm.oid();
-
-        if alg == algorithm_oid::RSA_ENCRYPTION {
-            // RFC 3279 §2.3.1: parameters MUST be NULL for rsaEncryption. A log of
-            // certificate transparency goes by the hash of this encoding, so to take
-            // absent ones as well would give one key two names.
-            algorithm.null()?;
-            Ok(AnyPublicKey::Rsa(rsa(key)?))
-        } else if alg == algorithm_oid::ID_RSASSA_PSS {
-            // RFC 4055 §1.2: a key without parameters goes with any.
-            let restriction = match algorithm.raw_parameters() {
-                None => PssRestriction::Unrestricted,
-                Some(_) => {
-                    PssRestriction::Restricted(PssParams::from_algorithm(&algorithm)?.minimum())
-                }
-            };
-            Ok(AnyPublicKey::RsaPss(rsa(key)?, restriction))
-        } else if alg == algorithm_oid::EC_PUBLIC_KEY {
-            // RFC 5480 §2.1.1: a public key names its curve. One that spells it out has
-            // parameters of a kind that is not supported, whatever the curve, and nobody
-            // looks into them.
-            let mut parameters = algorithm.parameters();
-            if parameters.peek_tag() == Some(tag::SEQUENCE) {
-                return Err(PublicKeyError::UnsupportedAlgorithm);
+        match Codec::of(algorithm.oid()) {
+            Some(Codec::Rsa) => {
+                // RFC 3279 §2.3.1: parameters MUST be NULL for rsaEncryption. A log of
+                // certificate transparency goes by the hash of this encoding, so to take
+                // absent ones as well would give one key two names.
+                Codec::Rsa.check_fixed(algorithm)?;
+                Ok(AnyPublicKey::Rsa(rsa(key)?))
             }
-            let curve = CurveId::from_named_curve_oid(parameters.read_oid()?)
-                .ok_or(PublicKeyError::UnsupportedAlgorithm)?;
-            Ok(AnyPublicKey::Ecdsa(
-                EcPublicKey::from_sec1(curve, key).map_err(PublicKeyError::Ec)?,
-            ))
-        } else if crate::mldsa::ParameterSet::from_oid(alg).is_some() {
-            use crate::mldsa::Error;
-            // Without a wildcard, so that a new reason has to be decided on here.
-            let key = crate::mldsa::PublicKey::from_spki(&spki).map_err(|error| match error {
-                Error::Der(cause) => PublicKeyError::Der(cause),
-                Error::InvalidKey { .. }
-                | Error::UnexpectedAlgorithm
-                | Error::Entropy(_)
-                | Error::Search(_)
-                | Error::MalformedSignature
-                | Error::Verification => PublicKeyError::MlDsa(error),
-            })?;
-            Ok(Self::MlDsa(key))
-        } else if alg == algorithm_oid::ID_X25519 {
-            // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
-            // parameters at all.
-            algorithm.no_parameters()?;
-            let Ok(bytes) = <[u8; 32]>::try_from(key) else {
-                return Err(PublicKeyError::X25519Length);
-            };
-            Ok(AnyPublicKey::X25519(X25519PublicKey::from_bytes(bytes)))
-        } else {
-            Err(PublicKeyError::UnsupportedAlgorithm)
+            Some(Codec::RsaPss) => {
+                // RFC 4055 §1.2: a key without parameters goes with any.
+                let restriction = match algorithm.raw_parameters() {
+                    None => PssRestriction::Unrestricted,
+                    Some(_) => {
+                        PssRestriction::Restricted(PssParams::from_algorithm(&algorithm)?.minimum())
+                    }
+                };
+                Ok(AnyPublicKey::RsaPss(rsa(key)?, restriction))
+            }
+            Some(Codec::Ec) => {
+                let curve = CurveId::from_ec_parameters_der(
+                    crate::ec::EcParameterFormat::Spki,
+                    algorithm.raw_parameters().unwrap_or_default(),
+                )
+                .map_err(|e| match e {
+                    crate::ec::Error::Der(cause) => PublicKeyError::Der(cause),
+                    crate::ec::Error::UnsupportedCurve => PublicKeyError::UnsupportedAlgorithm,
+                    other => PublicKeyError::Ec(other),
+                })?;
+                Ok(AnyPublicKey::Ecdsa(
+                    EcPublicKey::from_sec1(curve, key).map_err(PublicKeyError::Ec)?,
+                ))
+            }
+            Some(Codec::MlDsa(_)) => {
+                use crate::mldsa::Error;
+                // Without a wildcard, so that a new reason has to be decided on here.
+                let key =
+                    crate::mldsa::PublicKey::from_spki(&spki).map_err(|error| match error {
+                        Error::Der(cause) => PublicKeyError::Der(cause),
+                        Error::InvalidKey { .. }
+                        | Error::UnexpectedAlgorithm
+                        | Error::Entropy(_)
+                        | Error::Search(_)
+                        | Error::MalformedSignature
+                        | Error::Verification => PublicKeyError::MlDsa(error),
+                    })?;
+                Ok(Self::MlDsa(key))
+            }
+            Some(Codec::X25519) => {
+                // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
+                // parameters at all.
+                Codec::X25519.check_fixed(algorithm)?;
+                let Ok(bytes) = <[u8; 32]>::try_from(key) else {
+                    return Err(PublicKeyError::X25519Length);
+                };
+                Ok(AnyPublicKey::X25519(X25519PublicKey::from_bytes(bytes)))
+            }
+            None => Err(PublicKeyError::UnsupportedAlgorithm),
         }
     }
 

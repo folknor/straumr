@@ -8,7 +8,9 @@
 #[cfg(test)]
 mod envelope_tests;
 mod formats;
+mod identifier;
 pub(crate) use formats::{PrivateFormat, only_private_key};
+pub(crate) use identifier::{Codec, PrivateCodec};
 pub mod pbes2;
 pub mod pkcs8;
 mod private;

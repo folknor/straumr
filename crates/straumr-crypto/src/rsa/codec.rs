@@ -4,7 +4,6 @@ use super::{RsaPolicy, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
-use crate::algorithm_oid::RSA_ENCRYPTION;
 use crate::der::{PemLabel, pem_decode, pem_decode_secret, pem_encode, pem_encode_secret};
 use crate::{SecretBytes, SecretPem, Zeroizing};
 use alloc::string::String;
@@ -264,8 +263,7 @@ impl RsaPrivateKey {
     ///
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
     pub fn to_pkcs8_der(&self) -> SecretBytes {
-        let algorithm =
-            crate::der::algorithm_identifier(RSA_ENCRYPTION, crate::der::Parameters::Null);
+        let algorithm = crate::keys::Codec::Rsa.fixed();
         crate::keys::pkcs8::encode(&algorithm, &self.to_pkcs1_der())
     }
 
@@ -298,10 +296,10 @@ impl RsaPrivateKey {
         info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
         policy: &RsaPolicy,
     ) -> Result<Self, super::Error> {
-        if info.algorithm().oid() != RSA_ENCRYPTION {
+        if crate::keys::Codec::of(info.algorithm().oid()) != Some(crate::keys::Codec::Rsa) {
             return Err(super::Error::UnexpectedAlgorithm);
         }
-        info.algorithm().null()?;
+        crate::keys::Codec::Rsa.check_fixed(info.algorithm())?;
         let key = Self::from_pkcs1_der_with_policy(info.private_key(), policy)?;
         // DER has one encoding of a public key, so there is nothing to parse. A policy
         // would only complain of a modulus that is not that of this key.

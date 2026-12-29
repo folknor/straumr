@@ -9,6 +9,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
+#[cfg(test)]
 use crate::algorithm_oid;
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
@@ -331,10 +332,7 @@ impl X25519PrivateKey {
     pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
         let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar);
-        let algorithm = crate::der::algorithm_identifier(
-            algorithm_oid::ID_X25519,
-            crate::der::Parameters::Absent,
-        );
+        let algorithm = crate::keys::Codec::X25519.fixed();
         crate::keys::pkcs8::encode(&algorithm, &key)
     }
 
@@ -349,11 +347,11 @@ impl X25519PrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, X25519Error> {
-        if info.algorithm().oid() != algorithm_oid::ID_X25519 {
+        if crate::keys::Codec::of(info.algorithm().oid()) != Some(crate::keys::Codec::X25519) {
             return Err(X25519Error::UnexpectedAlgorithm);
         }
         // RFC 8410 §3 forbids parameters and §7 wraps the raw key once more.
-        info.algorithm().no_parameters()?;
+        crate::keys::Codec::X25519.check_fixed(info.algorithm())?;
         let mut inner = crate::der::Reader::new(info.private_key());
         let Ok(scalar) = <&[u8; 32]>::try_from(inner.read_octet_string()?) else {
             return Err(X25519Error::InvalidKey);

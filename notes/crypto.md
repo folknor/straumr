@@ -72,20 +72,3 @@ Move the trait to an engine module, implement adapters beside their engines and 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
 
 **EC container errors.** `ec/key.rs::parse_sec1` maps an unexpected version, disagreement between inner and outer curve names and absence of both names to `Malformed`. Its display names only the encoding. `ec/x25519.rs` similarly merges a wrong private field width and a mismatching companion public key into `InvalidKey`. Carry a field and rule for structural import failures, preserving DER causes. Use table tests for each container form and verify that higher-level key readers retain those reasons. Keep verification failures coarse.
-
-# Meaning of keys and DER
-
-## ALG-072 - Which key identifier means which encoding is decided by every codec
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-The sites are `keys/public.rs::{from_spki_der_with_rsa_policy,to_spki_der}` on `AnyPublicKey`, `keys/private.rs::AnyPrivateKey::load` and the following concrete codecs.
-
-| Family | Other owners | Agreement today |
-|---|---|---|
-| RSA | `rsa/codec.rs` PKCS#8 reader and writer | Both sides require and write NULL for rsaEncryption. Only SPKI handles the PSS form. |
-| X25519 | `ec/x25519.rs` PKCS#8 reader and writer | Both require and emit absence. Public size is checked directly in the generic SPKI reader. |
-| EC | `ec/key.rs::key_algorithm`, `from_pkcs8_info`, `ec/parameters.rs::CurveId::from_ec_parameters_der` | Both write named curves via the same helper. SPKI refuses explicit curves, private import can match them to a known curve. NULL is a tag error in SPKI and an unsupported curve in private import. |
-| ML-DSA | `mldsa/encoding.rs::ParameterSet::{algorithm,from_algorithm}`, public and private codecs | Parameter rules already shared. Both generic dispatchers classify the OID again before entering the typed codec. |
-
-The independent decision is the inventory and grammar across formats. A typed reader confirming that its input really is its own family is a useful recheck. Keep that check. Put the inventory in `keys` with rows for OID, family, parameter rule, public codec and private availability. Generate reverse lookup and exhaustive projections. Model public-only PSS explicitly. Require a format argument for EC parsing. Reject duplicate identifiers at compile time. Keep `algorithm_oid.rs` a vocabulary including unsupported names such as Ed25519. Presence in it must never imply support.

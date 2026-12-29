@@ -64,7 +64,7 @@ macro_rules! parameter_sets {
         pub enum ParameterSet { $(#[doc = stringify!($set)] $set,)+ }
 
         impl ParameterSet {
-            pub(super) const ALL: &'static [Self] = &[$(Self::$set,)+];
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$set,)+];
 
             pub(super) const fn params(self) -> Params {
                 match self { $(Self::$set => $params,)+ }

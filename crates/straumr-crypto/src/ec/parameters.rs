@@ -6,6 +6,14 @@ use super::weierstrass::MAX_LIMBS;
 use crate::algorithm_oid;
 use alloc::vec::Vec;
 
+/// Which ECParameters grammar the surrounding key permits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcParameterFormat {
+    /// RFC 5480 requires a named curve.
+    Spki,
+    /// SEC 1 and PKCS#8 can specify a known curve explicitly.
+    Private,
+}
 type Parameter = crate::bignum::Uint<MAX_LIMBS>;
 
 /// `ECParameters` (RFC 5480 §2.1.1 / SEC 1 v2 §C.2): the curve field of an
@@ -31,10 +39,13 @@ impl CurveId {
     /// [`Error::Malformed`] for what breaks another rule: a version or base point
     /// of another form, a missing seed, a coefficient wider than the field, or
     /// one of these curves with another cofactor.
-    pub fn from_ec_parameters_der(der: &[u8]) -> Result<Self, Error> {
+    pub fn from_ec_parameters_der(format: EcParameterFormat, der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, tag};
         let mut r = Reader::new(der);
-        if r.peek_tag() == Some(tag::OID) {
+        if format == EcParameterFormat::Spki && r.peek_tag() == Some(tag::SEQUENCE) {
+            return Err(Error::UnsupportedCurve);
+        }
+        if format == EcParameterFormat::Spki || r.peek_tag() == Some(tag::OID) {
             let oid = r.read_oid()?;
             r.finish()?;
             return CurveId::from_named_curve_oid(oid).ok_or(Error::UnsupportedCurve);
@@ -208,7 +219,9 @@ mod tests {
     /// this build.
     #[test]
     fn explicit_named_parameters_map_to_curve_id() {
-        let p256 = CurveId::from_ec_parameters_der(PRIME256V1.1).unwrap();
+        let p256 =
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, PRIME256V1.1)
+                .unwrap();
         assert_eq!(p256, CurveId::P256);
         // A key OpenSSL wrote with explicit P-256 parameters loads as a
         // P-256 key, and re-encodes with the named-curve OID.
@@ -224,14 +237,17 @@ mod tests {
         );
         for (name, der) in UNSUPPORTED {
             assert_eq!(
-                CurveId::from_ec_parameters_der(der),
+                CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, der),
                 Err(Error::UnsupportedCurve),
                 "{name}"
             );
         }
         for &curve in CurveId::ALL {
             assert_eq!(
-                CurveId::from_ec_parameters_der(&curve.to_ec_parameters_der()),
+                CurveId::from_ec_parameters_der(
+                    crate::ec::EcParameterFormat::Private,
+                    &curve.to_ec_parameters_der()
+                ),
                 Ok(curve)
             );
         }
@@ -241,9 +257,15 @@ mod tests {
         omitted.truncate(omitted.len() - 3);
         assert_eq!(omitted[1], 0x81);
         omitted[2] -= 3;
-        assert_eq!(CurveId::from_ec_parameters_der(&omitted), Ok(CurveId::P256));
+        assert_eq!(
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, &omitted),
+            Ok(CurveId::P256)
+        );
         *bad.last_mut().unwrap() = 2;
-        assert_eq!(CurveId::from_ec_parameters_der(&bad), Err(Error::Malformed));
+        assert_eq!(
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, &bad),
+            Err(Error::Malformed)
+        );
     }
 
     /// Whoever has a key on another curve is told so, whichever way the file says it and
@@ -296,7 +318,8 @@ mod tests {
         let explicit = explicit.chain([&binary[..], &cofactor]);
         for parameters in named.iter().map(Vec::as_slice).chain(explicit) {
             let unsupported = Some(Error::UnsupportedCurve);
-            let read = CurveId::from_ec_parameters_der(parameters);
+            let read =
+                CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, parameters);
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
             let read = EcdsaPrivateKey::from_sec1_der(&sec1(Some(parameters)));
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
@@ -317,7 +340,7 @@ mod tests {
         }
         let implicit = crate::der::encode_null();
         assert_eq!(
-            CurveId::from_ec_parameters_der(&implicit),
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, &implicit),
             Err(Error::UnsupportedCurve)
         );
         // In a public key even a curve that is known has to be named.
@@ -339,7 +362,7 @@ mod tests {
             (&[2, 1, 1], integer),
         ] {
             assert_eq!(
-                CurveId::from_ec_parameters_der(damaged),
+                CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, damaged),
                 Err(Error::Der(cause)),
                 "{damaged:02x?}"
             );
@@ -382,7 +405,12 @@ mod tests {
     fn explicit_coefficients_are_compared_by_value() {
         let b = straumr_test_support::from_hex_vec(CurveId::P521.params().b);
         assert_eq!(b[0], 0);
-        let parse = |b: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, b, None));
+        let parse = |b: &[u8]| {
+            CurveId::from_ec_parameters_der(
+                crate::ec::EcParameterFormat::Private,
+                &explicit_p521(1, b, None),
+            )
+        };
         assert_eq!(parse(&b), Ok(CurveId::P521));
         assert_eq!(parse(&b[1..]), Ok(CurveId::P521));
         assert_eq!(parse(&[&[0][..], &b].concat()), Ok(CurveId::P521));
@@ -400,8 +428,12 @@ mod tests {
     #[test]
     fn explicit_seed_is_a_der_bit_string() {
         let b = straumr_test_support::from_hex_vec(CurveId::P521.params().b);
-        let parse =
-            |seed: &[u8]| CurveId::from_ec_parameters_der(&explicit_p521(1, &b, Some(seed)));
+        let parse = |seed: &[u8]| {
+            CurveId::from_ec_parameters_der(
+                crate::ec::EcParameterFormat::Private,
+                &explicit_p521(1, &b, Some(seed)),
+            )
+        };
         assert_eq!(parse(&[3, 0xf8]), Ok(CurveId::P521));
         for bad in [&[][..], &[1], &[8, 0], &[3, 0xf9]] {
             let refused = Err(Error::Der(crate::der::Error::Malformed));
@@ -413,7 +445,12 @@ mod tests {
     fn explicit_versions_two_and_three_require_a_seed() {
         let b = straumr_test_support::from_hex_vec(CurveId::P521.params().b);
         for version in [2, 3] {
-            let parse = |seed| CurveId::from_ec_parameters_der(&explicit_p521(version, &b, seed));
+            let parse = |seed| {
+                CurveId::from_ec_parameters_der(
+                    crate::ec::EcParameterFormat::Private,
+                    &explicit_p521(version, &b, seed),
+                )
+            };
             assert_eq!(parse(Some(&[0, 42])), Ok(CurveId::P521));
             assert_eq!(parse(None), Err(Error::Malformed));
         }
@@ -479,14 +516,14 @@ mod tests {
         // Oversized p (the field width then makes a, b, G oversized too).
         let der = specified_curve_raw(&big, &big, None);
         assert_eq!(
-            CurveId::from_ec_parameters_der(&der).err(),
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, &der).err(),
             Some(Error::UnsupportedCurve)
         );
         // Oversized n alone, with and without a cofactor.
         for cofactor in [None, Some(&[1][..])] {
             let der = specified_curve_raw(&small, &big, cofactor);
             assert_eq!(
-                CurveId::from_ec_parameters_der(&der).err(),
+                CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, &der).err(),
                 Some(Error::UnsupportedCurve)
             );
         }
@@ -497,7 +534,7 @@ mod tests {
             .position(|w| w[..2] == [0x04, 0x20] && w[2..] == [0; 32]);
         der[at.unwrap() + 2] = 0xff;
         assert_eq!(
-            CurveId::from_ec_parameters_der(&der).err(),
+            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, &der).err(),
             Some(Error::Malformed)
         );
     }
