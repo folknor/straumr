@@ -1,5 +1,5 @@
 #[cfg(test)]
-const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
+pub(crate) const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
 
 pub(crate) mod blocking;
 #[cfg(feature = "tokio")]
