@@ -371,7 +371,7 @@ impl AnyPrivateKey {
         info: &PrivateKeyInfo<'_>,
         opts: &PrivateKeyReadOptions,
     ) -> Result<Self, PrivateKeyError> {
-        let alg = info.algorithm.oid();
+        let alg = info.algorithm().oid();
         if alg == algorithm_oid::RSA_ENCRYPTION {
             Ok(AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs8_info(
                 info,

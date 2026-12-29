@@ -143,7 +143,7 @@ fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error>
     use straumr_crypto::mldsa::ParameterSet;
     let signature = cert.signature_algorithm_oid()?;
     let spki = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(cert.spki_der()?)?;
-    let subject = spki.algorithm.oid();
+    let subject = spki.algorithm().oid();
     Ok(ParameterSet::from_oid(signature).is_none() && ParameterSet::from_oid(subject).is_none())
 }
 

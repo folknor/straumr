@@ -197,7 +197,7 @@ impl AnyPublicKey {
         let policy = rsa;
         let rsa = |bits: &[u8]| RsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
         let spki = SubjectPublicKeyInfo::from_der(der)?;
-        let SubjectPublicKeyInfo { algorithm, key } = spki;
+        let (algorithm, key) = (spki.algorithm(), spki.key());
         let alg = algorithm.oid();
 
         if alg == algorithm_oid::RSA_ENCRYPTION {

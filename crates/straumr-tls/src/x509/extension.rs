@@ -469,7 +469,7 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Result<Extension, Error> {
 pub fn subject_key_identifier(key: &AnyPublicKey) -> Result<Extension, Error> {
     let spki = key.to_spki_der();
     Ok(identifier_from_bits(
-        SubjectPublicKeyInfo::from_der(&spki)?.key,
+        SubjectPublicKeyInfo::from_der(&spki)?.key(),
     ))
 }
 

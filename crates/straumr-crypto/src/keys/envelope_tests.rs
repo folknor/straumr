@@ -110,11 +110,11 @@ impl Sample {
         foreign: Vec<u8>,
     ) -> Self {
         let info = PrivateKeyInfo::parse(&written).unwrap();
-        assert_eq!(info.algorithm.oid(), oid);
-        assert!(info.public_key.is_none());
+        assert_eq!(info.algorithm().oid(), oid);
+        assert!(info.public_key().is_none());
         assert_ne!(public, foreign);
-        let parameters = info.algorithm.raw_parameters().unwrap_or_default();
-        let (parameters, private) = (parameters.to_vec(), info.private_key.to_vec());
+        let parameters = info.algorithm().raw_parameters().unwrap_or_default();
+        let (parameters, private) = (parameters.to_vec(), info.private_key().to_vec());
         Self {
             kind,
             written,

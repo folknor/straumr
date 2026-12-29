@@ -419,14 +419,14 @@ impl EcdsaPrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
-        if info.algorithm.oid() != algorithm_oid::EC_PUBLIC_KEY {
+        if info.algorithm().oid() != algorithm_oid::EC_PUBLIC_KEY {
             return Err(Error::UnexpectedAlgorithm);
         }
         // Absent ones are cut off, as those of an RSA key are.
-        let parameters = info.algorithm.raw_parameters().unwrap_or_default();
+        let parameters = info.algorithm().raw_parameters().unwrap_or_default();
         let curve = CurveId::from_ec_parameters_der(parameters)?;
-        let key = Self::parse_sec1(info.private_key, Some(curve))?;
-        if let Some(bits) = info.public_key {
+        let key = Self::parse_sec1(info.private_key(), Some(curve))?;
+        if let Some(bits) = info.public_key() {
             check_public_point(&key, bits)?;
         }
         Ok(key)

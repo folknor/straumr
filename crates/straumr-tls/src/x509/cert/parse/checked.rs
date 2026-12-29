@@ -85,7 +85,7 @@ impl<'a> Frame<'a> {
             return Err(Error::Malformed(Fault::ValidityOrder));
         }
         let (common_names, subject_emails) = read_subject(&mut Reader::new(tbs.subject))?;
-        if SubjectPublicKeyInfo::from_der(tbs.spki)?.key.is_empty() {
+        if SubjectPublicKeyInfo::from_der(tbs.spki)?.key().is_empty() {
             return Err(Error::Malformed(Fault::EmptyPublicKey));
         }
         let extensions = tbs.extensions()?;

@@ -400,7 +400,7 @@ impl Certificate {
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
-        Ok(SubjectPublicKeyInfo::from_der(self.spki_der()?)?.key)
+        Ok(SubjectPublicKeyInfo::from_der(self.spki_der()?)?.key())
     }
 
     /// The subject and the key bits of a certificate that is only looked at, as
@@ -412,7 +412,7 @@ impl Certificate {
         let tbs = Tbs::read(Envelope::from_der(der)?.tbs)?;
         tbs.validity()?;
         Name::skip(NameField::Subject, &mut Reader::new(tbs.subject))?;
-        Ok((tbs.subject, SubjectPublicKeyInfo::from_der(tbs.spki)?.key))
+        Ok((tbs.subject, SubjectPublicKeyInfo::from_der(tbs.spki)?.key()))
     }
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.

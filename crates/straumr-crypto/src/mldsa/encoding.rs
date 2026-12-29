@@ -42,8 +42,8 @@ impl PublicKey {
     }
 
     pub(crate) fn from_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<Self, Error> {
-        let set = ParameterSet::from_algorithm(&spki.algorithm)?;
-        Self::from_bytes(set, spki.key)
+        let set = ParameterSet::from_algorithm(&spki.algorithm())?;
+        Self::from_bytes(set, spki.key())
     }
 }
 
@@ -74,7 +74,7 @@ impl PrivateKey {
     }
 
     pub(crate) fn from_pkcs8_info(info: &PrivateKeyInfo<'_>) -> Result<Self, Error> {
-        let set = ParameterSet::from_algorithm(&info.algorithm)?;
+        let set = ParameterSet::from_algorithm(&info.algorithm())?;
         let seed = |bytes: &[u8]| -> Result<Self, Error> {
             let seed = bytes.try_into().map_err(|_| Error::InvalidKey {
                 set,
@@ -83,7 +83,7 @@ impl PrivateKey {
             })?;
             Ok(Self::from_seed(set, seed))
         };
-        let mut inner = Reader::new(info.private_key);
+        let mut inner = Reader::new(info.private_key());
         let (kind, value) = inner.read_any()?;
         inner.finish()?;
         let key = match kind {
@@ -101,7 +101,7 @@ impl PrivateKey {
             _ => return Err(der::Error::Malformed.into()),
         };
         if info
-            .public_key
+            .public_key()
             .is_some_and(|public| public != key.public_key().as_bytes())
         {
             return Err(Error::InvalidKey {

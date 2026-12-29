@@ -346,19 +346,19 @@ impl X25519PrivateKey {
     pub(crate) fn from_pkcs8_info(
         info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, X25519Error> {
-        if info.algorithm.oid() != algorithm_oid::ID_X25519 {
+        if info.algorithm().oid() != algorithm_oid::ID_X25519 {
             return Err(X25519Error::UnexpectedAlgorithm);
         }
         // RFC 8410 §3 forbids parameters and §7 wraps the raw key once more.
-        info.algorithm.no_parameters()?;
-        let mut inner = crate::der::Reader::new(info.private_key);
+        info.algorithm().no_parameters()?;
+        let mut inner = crate::der::Reader::new(info.private_key());
         let Ok(scalar) = <&[u8; 32]>::try_from(inner.read_octet_string()?) else {
             return Err(X25519Error::InvalidKey);
         };
         inner.finish()?;
         let key = Self::from_bytes(scalar);
         if info
-            .public_key
+            .public_key()
             .is_some_and(|bits| bits != key.public_key().as_bytes())
         {
             return Err(X25519Error::InvalidKey);

@@ -423,7 +423,7 @@ impl<'a> Basic<'a> {
 }
 
 fn key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
-    Ok(SubjectPublicKeyInfo::from_der(spki_der)?.key)
+    Ok(SubjectPublicKeyInfo::from_der(spki_der)?.key())
 }
 
 /// The nonce in the value of its extension. RFC 9654 §2.1 wraps it in an OCTET STRING of

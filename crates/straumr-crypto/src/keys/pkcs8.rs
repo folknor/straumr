@@ -30,9 +30,9 @@ use crate::zeroize::SecretBytes;
 /// alone decides over them. A reader looks at the algorithm, then at its parameters and then
 /// at the keys.
 pub(crate) struct PrivateKeyInfo<'a> {
-    pub(crate) algorithm: AlgorithmIdentifier<'a>,
-    pub(crate) private_key: &'a [u8],
-    pub(crate) public_key: Option<&'a [u8]>,
+    algorithm: AlgorithmIdentifier<'a>,
+    private_key: &'a [u8],
+    public_key: Option<&'a [u8]>,
 }
 
 #[cfg(test)]
@@ -41,6 +41,16 @@ std::thread_local! {
 }
 
 impl<'a> PrivateKeyInfo<'a> {
+    pub(crate) const fn algorithm(&self) -> AlgorithmIdentifier<'a> {
+        self.algorithm
+    }
+    pub(crate) const fn public_key(&self) -> Option<&'a [u8]> {
+        self.public_key
+    }
+    pub(crate) const fn private_key(&self) -> &'a [u8] {
+        self.private_key
+    }
+
     pub(crate) fn parse(der: &'a [u8]) -> Result<Self, Error> {
         #[cfg(test)]
         PARSES.set(PARSES.get() + 1);

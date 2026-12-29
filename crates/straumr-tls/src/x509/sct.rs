@@ -179,7 +179,7 @@ impl CtLog {
             AnyPublicKey::Ecdsa(ec) => {
                 let spki = SubjectPublicKeyInfo::from_der(spki_der)
                     .map_err(|error| CtLogError::Key(PublicKeyError::Der(error)))?;
-                ec.curve() == CurveId::P256 && spki.key.first() == Some(&4)
+                ec.curve() == CurveId::P256 && spki.key().first() == Some(&4)
             }
             AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => false,
         };
