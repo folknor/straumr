@@ -82,13 +82,56 @@ struct Loopback {
 /// end once an `ssh` that was killed cannot stop it.
 struct Servers(Vec<(Child, TcpStream)>);
 
+fn cleanup(result: std::io::Result<()>) {
+    if let Err(error) = result {
+        if !thread::panicking() {
+            panic!("sshd cleanup: {error}");
+        }
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "sshd cleanup: {error}");
+    }
+}
+
+impl Servers {
+    fn reap(&mut self, stop: bool) -> std::io::Result<()> {
+        let mut failures = Vec::new();
+        for index in (0..self.0.len()).rev() {
+            let done = match self.0[index].0.try_wait() {
+                Ok(status) => status.is_some(),
+                Err(error) => {
+                    failures.push(format!("status: {error}"));
+                    false
+                }
+            };
+            if !done && !stop {
+                continue;
+            }
+            let (mut server, socket) = self.0.swap_remove(index);
+            if let Err(error) = socket.shutdown(Shutdown::Both)
+                && error.kind() != ErrorKind::NotConnected
+            {
+                failures.push(format!("shutdown: {error}"));
+            }
+            if !done {
+                if let Err(error) = server.kill() {
+                    failures.push(format!("kill: {error}"));
+                }
+                if let Err(error) = server.wait() {
+                    failures.push(format!("wait: {error}"));
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(failures.join(", ")))
+        }
+    }
+}
+
 impl Drop for Servers {
     fn drop(&mut self) {
-        for (server, connection) in &mut self.0 {
-            drop(connection.shutdown(Shutdown::Both));
-            drop(server.kill());
-            drop(server.wait());
-        }
+        cleanup(self.reap(true));
     }
 }
 
@@ -103,6 +146,7 @@ impl Loopback {
         let accept = thread::spawn(move || {
             let mut servers = Servers(Vec::new());
             while !stopped.load(Ordering::SeqCst) {
+                servers.reap(false).unwrap();
                 let stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -137,8 +181,20 @@ impl Drop for Loopback {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(accept) = self.accept.take() {
             accept.thread().unpark();
-            let ended = accept.join();
-            assert!(ended.is_ok() || thread::panicking(), "no server");
+            match straumr_test_support::end_of(accept, straumr_test_support::patience()) {
+                Ok(Ok(())) => (),
+                Ok(Err(payload)) if !thread::panicking() => std::panic::resume_unwind(payload),
+                Ok(Err(payload)) => {
+                    let why = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or("non-string panic");
+                    cleanup(Err(std::io::Error::other(format!("accept thread: {why}"))));
+                    straumr_base::panics::discard(payload);
+                }
+                Err(_) => cleanup(Err(ErrorKind::TimedOut.into())),
+            }
         }
     }
 }
@@ -150,12 +206,39 @@ struct World {
     user: String,
 }
 
+fn log_tail(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 4096;
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::Start(
+        file.metadata()?.len().saturating_sub(LIMIT),
+    ))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).escape_default().to_string())
+}
+
+#[test]
+fn sshd_diagnostics_are_bounded_and_escaped() {
+    let scratch = Scratch::new();
+    let log = scratch.path("log");
+    assert_eq!(log_tail(&log).unwrap_err().kind(), ErrorKind::NotFound);
+    fs::write(&log, format!("omitted{}\n\x1b", "a".repeat(4096))).unwrap();
+    let tail = log_tail(&log).unwrap();
+    assert!(!tail.contains("omitted"));
+    assert!(!tail.chars().any(char::is_control));
+    assert!(tail.ends_with(r"\n\u{1b}"));
+    assert!(std::panic::catch_unwind(|| cleanup(Err(ErrorKind::BrokenPipe.into()))).is_err());
+}
+
 impl Drop for World {
     /// A client is told little about why the server ended a connection.
     fn drop(&mut self) {
         if thread::panicking() {
-            let log = fs::read_to_string(self.dir.path("sshd_log")).unwrap_or_default();
-            eprintln!("sshd said:\n{log}");
+            use std::io::Write;
+            let log = log_tail(&self.dir.path("sshd_log"))
+                .unwrap_or_else(|error| format!("cannot read log: {error}"));
+            let _ = writeln!(std::io::stderr(), "sshd log tail: {log}");
         }
     }
 }

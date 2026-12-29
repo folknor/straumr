@@ -292,12 +292,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 **Fixture commands rely on host layout and quoting.** Blocking tests use /nonexistent and interop uses /nonexistent/ssh. The configuration tests also expect a bare qu3ry to be missing. Use an uncreated child of Scratch and an explicit empty search environment. tests/suite/openssh.rs resolves tools via test support but invokes /bin/sh scripts, embeds utility names in shell, assumes executable scratch, UTF-8 paths and an account from id -un without checking exit success. World::proxy escapes apostrophes in the program but interpolates scratch paths through RemotePath display, and the wrapper script test inserts ssh.display() inside single quotes. A valid temporary root can therefore break the fixture. Centralize shell argument passing and SSH option quoting, check command status, exercise spaces and apostrophes, and record genuine host prerequisites in docs/test-environment.md.
 
-## TST-126 - Fixtures of sshd hide failures and print whole logs
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**OpenSSH fixture cleanup and failure output.** On macOS Loopback keeps every server and stream until World drops, ignores shutdown, kill and wait failures, and reduces a failed accept thread to "no server". World::drop prints the entire sshd log on panic and treats a read failure as empty. This is a test failure channel, separate from production diagnostics. Reap completed servers as they finish, preserve thread and cleanup causes without a second panic, and print a bounded escaped tail with the read error if needed. Check repeated connections, cleanup failure and missing log cases. The scratch directory is the right owner of the log.
-
 ## TST-127 - The environment that SSH tests need is enforced in part
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
