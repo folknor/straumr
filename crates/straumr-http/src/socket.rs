@@ -13,7 +13,7 @@ pub use connect::{DialError, DialWait, DialWaitObserver};
 pub(crate) use connect::{connect_unix, unix_address};
 pub use options::{DialContext, DialOptions, Resolve, Resolver, known_addresses, known_host};
 #[cfg(feature = "blocking")]
-pub use reactor::AsyncIoStream;
+pub use reactor::{AsyncIoStream, SharedSocket};
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
 #[cfg(all(unix, feature = "blocking"))]
 pub use unix::AsyncIoUnixStream;
@@ -86,22 +86,16 @@ impl AsyncWrite for Socket {
     }
 }
 impl Socket {
-    /// Take the socket off its reactor.
+    /// Remove the socket from its reactor and return it in blocking mode.
     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
-        match self {
+        let socket = match self {
             #[cfg(feature = "blocking")]
-            Self::AsyncIo(s) => {
-                let socket = s.into_std()?;
-                socket.set_nonblocking(false)?;
-                Ok(socket)
-            }
+            Self::AsyncIo(s) => s.into_std()?,
             #[cfg(feature = "tokio")]
-            Self::Tokio(s) => {
-                let socket = s.into_inner().into_std()?;
-                socket.set_nonblocking(false)?;
-                Ok(socket)
-            }
-        }
+            Self::Tokio(s) => s.into_inner().into_std()?,
+        };
+        socket.set_nonblocking(false)?;
+        Ok(socket)
     }
 }
 

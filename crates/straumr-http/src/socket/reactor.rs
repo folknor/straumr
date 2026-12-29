@@ -9,6 +9,16 @@ use std::{
     time::Instant,
 };
 
+/// The reactor still shares the socket at the point of extraction.
+#[derive(Debug)]
+pub struct SharedSocket;
+impl std::fmt::Display for SharedSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the socket is shared")
+    }
+}
+impl std::error::Error for SharedSocket {}
+
 /// Sees to it that the reactor learns of a wait for a socket.
 ///
 /// On Windows it can miss one. `polling` 3.12.0 puts the wait in a queue if
@@ -80,7 +90,7 @@ impl AsyncIoStream {
     pub(super) fn into_std(self) -> io::Result<std::net::TcpStream> {
         let shared: Arc<async_io::Async<std::net::TcpStream>> = self.socket.into();
         Arc::try_unwrap(shared)
-            .map_err(|_| io::Error::other("the socket is shared"))?
+            .map_err(|_| io::Error::other(SharedSocket))?
             .into_inner()
     }
 }

@@ -322,12 +322,6 @@ There is a visibility difference outside the race. `Target::dial` installs a loc
 
 `socket.rs::short_of` clears errno before lookup, then substitutes a shortage for a resolver error without a raw code. Its comment correctly calls this heuristic. A libc that leaves no evidence can yield Unreachable instead of Local, affecting proxy decisions. Incidental shortage evidence can suppress failover. Substitution loses the original resolver error. Keep both in a typed cause with the selected classification, preserve the raw code accessor and exercise both outcomes with injected pairs. The glibc-only no_descriptors test is evidence for one host. No lint can establish a portable errno guarantee.
 
-## CLI-066 - Going back to a standard socket is written twice
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`Socket::into_std` duplicates setting blocking mode in both arms. The doc promises deregistration and leaves the mode implicit. Extract the standard socket in the match and set its mode once afterward. Test both drivers with an independent bounded read check. `AsyncIoStream::into_std` also collapses an unexpected outstanding Arc into a free-text error. If retained, give that invariant a typed cause. Exclusive ownership today is suggested by the private field and lack of Clone, but the async-net adapter itself uses owned readiness futures. Do not remove the check on that evidence.
-
 ## CLI-067 - A route is chosen with more than its cache key
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*

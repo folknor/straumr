@@ -75,6 +75,20 @@ async fn check(driver: Driver) {
             .unwrap()
             .into_std()
             .unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        if keepalive == IDLE {
+            use std::io::Read;
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let start = std::time::Instant::now();
+            let err = (&socket).read(&mut [0]).unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            assert!(start.elapsed() >= Duration::from_millis(10));
+        }
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
         assert_eq!(on, set.is_some());
         if let Some(time) = set {
@@ -86,11 +100,24 @@ async fn check(driver: Driver) {
 #[cfg(feature = "blocking")]
 #[test]
 fn a_dialled_socket_has_the_keepalive_asked_for() {
-    futures_lite::future::block_on(check(Driver::Blocking));
+    guarded(Driver::Blocking);
 }
 
 #[cfg(feature = "tokio")]
-#[tokio::test]
-async fn a_dialled_socket_has_the_keepalive_asked_for_on_tokio() {
-    check(Driver::Tokio).await;
+#[test]
+fn a_dialled_socket_has_the_keepalive_asked_for_on_tokio() {
+    guarded(Driver::Tokio);
+}
+
+fn guarded(driver: Driver) {
+    straumr_test_support::watched(straumr_test_support::patience(), move || match driver {
+        #[cfg(feature = "blocking")]
+        Driver::Blocking => futures_lite::future::block_on(check(driver)),
+        #[cfg(feature = "tokio")]
+        Driver::Tokio => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check(driver)),
+    });
 }
