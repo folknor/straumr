@@ -713,3 +713,29 @@ fn a_406_keeps_what_is_known_and_drops_the_body() {
     reply.write_to(&mut body).unwrap();
     assert!(body.is_empty());
 }
+
+#[test]
+fn route_registration_fails_atomically_for_every_handler_kind() {
+    let parallel = straumr_server::web::Concurrency::new(1);
+    for kind in 0..4 {
+        let mut app = App::default();
+        app.route(Method::GET, "/:old", NONE, |_| async {
+            Response::new(FinalStatus::NO_CONTENT)
+        });
+        for path in ["invalid", "/:a/:a", "/:new"] {
+            let response = || Response::new(FinalStatus::OK);
+            let result = match kind {
+                0 => app.try_route(Method::GET, path, NONE, move |_| async move { response() }),
+                1 => app.try_blocking_route(Method::GET, path, NONE, move |_| response()),
+                2 => app.try_sync_route(Method::GET, path, NONE, &parallel, move |_| response()),
+                _ => app.try_collected_route(Method::GET, path, NONE, &parallel, move |_, _| {
+                    response()
+                }),
+            };
+            let error = result.err().unwrap();
+            assert_eq!(error.pattern, path);
+            assert_eq!(ask(&app, "GET /one", "").response().status(), 204);
+            assert_eq!(ask(&app, "GET /one/two", "").response().status(), 404);
+        }
+    }
+}

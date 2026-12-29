@@ -302,7 +302,6 @@ impl Routes {
     ///
     /// # Panics
     /// Panics on an invalid pattern, repeated capture name or duplicate method and path shape.
-    #[expect(clippy::panic, reason = "documented, and no peer gets here")]
     #[track_caller]
     pub fn route<F>(
         &mut self,
@@ -314,10 +313,7 @@ impl Routes {
     where
         F: Future<Output: Into<Reply>> + Send + 'static,
     {
-        match self.try_route(method, path, limit, handler) {
-            Ok(route) => route,
-            Err(error) => panic!("{error}"),
-        }
+        registered(self.try_route(method, path, limit, handler))
     }
     /// Like [`route`](Self::route), returning the registration error on failure.
     pub fn try_route<F>(
@@ -334,6 +330,16 @@ impl Routes {
             let handler = handler(req);
             Box::pin(async move { handler.await.into() })
         });
+        self.register(method, path, limit, handler)
+    }
+
+    pub(super) fn register(
+        &mut self,
+        method: Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: Handler,
+    ) -> Result<&mut Route, RouteError> {
         self.table
             .try_insert(method, path, Route::new(limit, handler))
     }
@@ -354,5 +360,18 @@ impl Routes {
             route.layers.put_behind(&routes.layers);
         }
         self.table.try_mount(prefix, routes.table)
+    }
+}
+
+/// Only the infallible convenience methods opt in to a startup panic.
+#[track_caller]
+#[expect(
+    clippy::panic,
+    reason = "documented startup failure for static route registrations"
+)]
+pub(super) fn registered(route: Result<&mut Route, RouteError>) -> &mut Route {
+    match route {
+        Ok(route) => route,
+        Err(error) => panic!("{error}"),
     }
 }

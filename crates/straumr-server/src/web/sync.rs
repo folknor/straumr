@@ -7,7 +7,7 @@ use super::{
     concurrency::{Held, Stake},
     drive::BLOCK,
     filter::{self, BodySink, Chain},
-    routes::Layer,
+    routes::{Layer, registered},
 };
 use crate::locks::BlockLock;
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     events::Owing,
     exchange::{Reading, Writing},
     failure::shown,
+    router::RouteError,
     threads::{Reserved, Threads},
 };
 use futures_lite::{
@@ -531,6 +532,16 @@ impl Routes {
         limit: BodyLimit,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) -> &mut Route {
+        registered(self.try_blocking_route(method, path, limit, handler))
+    }
+    /// Like [Self::blocking_route], returning a registration error without changing the table.
+    pub fn try_blocking_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError> {
         let handler = Arc::new(handler);
         self.synchronous(method, path, limit, move |workers, req, leave, whose| {
             let handler = Arc::clone(&handler);
@@ -550,6 +561,17 @@ impl Routes {
         parallel: &Concurrency,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) -> &mut Route {
+        registered(self.try_sync_route(method, path, limit, parallel, handler))
+    }
+    /// Like [Self::sync_route], returning a registration error without changing the table.
+    pub fn try_sync_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError> {
         let (parallel, handler) = (parallel.clone(), Arc::new(handler));
         self.synchronous(
             method,
@@ -584,6 +606,17 @@ impl Routes {
         parallel: &Concurrency,
         handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
     ) -> &mut Route {
+        registered(self.try_collected_route(method, path, limit, parallel, handler))
+    }
+    /// Like [Self::collected_route], returning a registration error without changing the table.
+    pub fn try_collected_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError> {
         let (parallel, handler) = (parallel.clone(), Arc::new(handler));
         self.synchronous(
             method,
@@ -612,27 +645,18 @@ impl Routes {
             },
         )
     }
-    #[track_caller]
-    #[expect(
-        clippy::panic,
-        reason = "a route that is wrong is found where the app is built, before any peer"
-    )]
     fn synchronous<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
         call: impl Fn(Arc<Permits>, Request, Leave, Whose) -> F + Send + Sync + 'static,
-    ) -> &mut Route {
+    ) -> Result<&mut Route, RouteError> {
         let handler = Arc::new(move |req, leave, offload: &Offload| -> Task<Reply> {
             let workers = Arc::clone(&offload.workers.permits);
             Box::pin(call(workers, req, leave, offload.whose.clone()))
         });
-        let route = Route::new(limit, handler);
-        match self.table.try_insert(method, path, route) {
-            Ok(route) => route,
-            Err(error) => panic!("{error}"),
-        }
+        self.register(method, path, limit, handler)
     }
 }
 
@@ -669,6 +693,16 @@ impl App {
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) -> &mut Route {
         self.routes.blocking_route(method, path, limit, handler)
+    }
+    /// Like [Self::blocking_route], returning a registration error without changing the table.
+    pub fn try_blocking_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError> {
+        self.routes.try_blocking_route(method, path, limit, handler)
     }
     /// A [`blocking_route`](Self::blocking_route) under a [`Concurrency`] limit,
     /// on any driver. Routes given the same one share its places. A call that
@@ -708,6 +742,18 @@ impl App {
     ) -> &mut Route {
         self.routes
             .sync_route(method, path, limit, parallel, handler)
+    }
+    /// Like [Self::sync_route], returning a registration error without changing the table.
+    pub fn try_sync_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request) -> R + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError> {
+        self.routes
+            .try_sync_route(method, path, limit, parallel, handler)
     }
     /// A [`sync_route`](Self::sync_route) whose upload is received before the
     /// call waits for its place, so no client holds one by being slow. The
@@ -754,6 +800,18 @@ impl App {
     ) -> &mut Route {
         self.routes
             .collected_route(method, path, limit, parallel, handler)
+    }
+    /// Like [Self::collected_route], returning a registration error without changing the table.
+    pub fn try_collected_route<R: Into<Reply>>(
+        &mut self,
+        method: crate::Method,
+        path: &str,
+        limit: BodyLimit,
+        parallel: &Concurrency,
+        handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
+    ) -> Result<&mut Route, RouteError> {
+        self.routes
+            .try_collected_route(method, path, limit, parallel, handler)
     }
     /// A [`layer`](Self::layer) written as a plain function. Call [`SyncNext::run`] for
     /// the reply of the remaining chain, or return early without it.

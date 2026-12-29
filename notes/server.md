@@ -226,20 +226,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 # Routes and requests
 
-## SRV-033 - Adding a synchronous route can only panic
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Synchronous route registration has no fallible counterpart.** `Routes::synchronous` turns the table's insertion error into a panic for blocking_route, sync_route and collected_route, including the App forwarding methods. The async side has `Routes::try_route`. This is documented startup behavior, not a peer-triggered abort. A caller building routes from configuration cannot handle bad patterns and collisions the same way for both kinds. Return the insertion result through the registration API. Run one invalid-pattern and duplicate-shape table through all registration kinds and lint the shared registration path against panic.
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Registration errors depend on the kind of handler.** In `routes.rs` and `app.rs` the caller can choose `try_route` and `try_mount`. The ordinary names panic on a bad pattern, repeated capture or conflict. Across the boundary in `sync.rs`, `blocking_route`, `sync_route` and `collected_route` all go through `Routes::synchronous`, which turns the same `try_insert` error into a panic with no fallible counterpart. This is documented and happens at registration. An application loading a route table has to risk unwinding or process termination under abort semantics to use these constructors. Make insertion of a prepared handler fallible across the board. Return the router's existing typed errors through both facades. Remove the panic exemptions and test a conflict through each handler kind, including the unchanged table after failure. `tests/routes.rs` already checks mount atomicity and separately expects a panic.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-Keep the generic router responsible for patterns, mounting, specificity and method selection. Put registration of an already adapted handler in one fallible `Routes` operation. Async `try_route` and `sync.rs::Routes::synchronous` both insert a new Route today, but only the async side exposes recoverable registration failure. Blocking, concurrency-limited and collected adapters should construct handler execution plans and use the same fallible path. Keep panicking convenience at the edge. Preserve collected admission's seat-before-read and turn-after-read ordering.
-
 ## SRV-034 - Rejected routes are told in full, by text and by panic
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
