@@ -86,12 +86,18 @@ struct Timers {
     spawn: Spawn,
 }
 
+fn transition(event: straumr_diagnostics::Event) {
+    // Exit and refusal can be reported from Drop during unwind.
+    straumr_base::panics::contain(|| straumr_diagnostics::report!(event));
+}
+
 type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 
 struct State {
     due: BTreeMap<(Instant, u64), Waker>,
     ids: u64,
     keeper: Keeper,
+    fallback: Option<Instant>,
 }
 
 /// Only with a running thread may a sleep leave its wake to that alone.
@@ -115,6 +121,7 @@ impl Timers {
                 due: BTreeMap::new(),
                 ids: 0,
                 keeper: Keeper::None,
+                fallback: None,
             }),
             changed: Signal::new(),
             spawn,
@@ -157,7 +164,13 @@ impl Timers {
             fn drop(&mut self) {
                 // real-time: cooldown starts after the refusal and its report.
                 let until = Instant::now() + RETRY;
-                self.0.state.lock().keeper = Keeper::Refused(until);
+                let mut state = self.0.state.lock();
+                state.keeper = Keeper::Refused(until);
+                if state.fallback.is_none() {
+                    state.fallback = Some(until - RETRY);
+                    drop(state);
+                    transition(straumr_diagnostics::Event::TimerFallback);
+                }
             }
         }
         {
@@ -179,7 +192,14 @@ impl Timers {
             return false;
         }
         state.keeper = Keeper::Running;
+        let fallback = state.fallback.take();
+        drop(state);
         std::mem::forget(claim);
+        if let Some(since) = fallback {
+            transition(straumr_diagnostics::Event::TimerRecovered {
+                after: since.elapsed(),
+            });
+        }
         true
     }
 
@@ -194,6 +214,7 @@ impl Timers {
         let due = std::mem::take(&mut state.due);
         drop(state);
         wake_all(due.into_values());
+        transition(straumr_diagnostics::Event::TimerKeeperExited);
     }
 
     /// The thread wakes whoever is due, then sleeps until the next one or a new one.
@@ -437,10 +458,12 @@ mod tests {
         block_on(SystemSleep::on(timers, at));
         assert!(Instant::now() >= at);
         assert_eq!(ASKED.load(Ordering::Relaxed), 1, "not again at once");
+        assert!(timers.state.lock().fallback.is_some());
         assert!(matches!(timers.state.lock().keeper, Keeper::Refused(_)));
         block_on(SystemSleep::on(timers, Instant::now() + RETRY * 2));
         assert_eq!(timers.state.lock().keeper, Keeper::Running);
         assert_eq!(ASKED.load(Ordering::Relaxed), 2);
+        assert!(timers.state.lock().fallback.is_none());
     }
 
     /// It is told of the refusal before anybody else is, and may panic over it.

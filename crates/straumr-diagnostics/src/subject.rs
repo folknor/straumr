@@ -189,6 +189,10 @@ impl Event {
                 forced: true,
                 ..
             } => parts(Some(Other(Server(server))), (Warn, None)),
+            Self::TimerRecovered { .. } => parts(None, (Debug, None)),
+            Self::TimerFallback | Self::TimerKeeperExited | Self::ReportsOmitted { .. } => {
+                parts(None, (Warn, None))
+            }
             Self::WsReportsOmitted { warnings, .. } => {
                 parts(None, (if warnings == 0 { Debug } else { Warn }, None))
             }

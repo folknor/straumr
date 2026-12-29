@@ -220,14 +220,6 @@ Bundle state and signal in a waitable object with a mutation API that releases t
 
 # Threads and processes
 
-## WAIT-035 - An unexpected timer thread exit needs a diagnostic
-
-The keeper now relinquishes its claim and wakes registered tasks on exit. Report the unexpected exit through diagnostics outside the lock, without a second panic during unwind.
-
-## WAIT-037 - Timer fallback and recovery have no transition events
-
-The cooldown now starts after the refusal report. Report time spent in fallback and one recovery event through diagnostics. ThreadStartFailed already records the refusal.
-
 ## WAIT-042 - Processes that will not end pile up in the reaper
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

@@ -43,6 +43,14 @@ impl Event {
 }
 
 events! {
+    /// Reports dropped by a bounded diagnostics queue.
+    ReportsOmitted { count: usize, },
+    /// The system timer keeper ended unexpectedly.
+    TimerKeeperExited,
+    /// Polling sleeps now wait in short steps after a start failure.
+    TimerFallback,
+    /// A replacement timer keeper has started.
+    TimerRecovered { after: std::time::Duration, },
     /// A request for random bytes failed. The caller may recover or return an
     /// error.
     EntropyUnavailable,
