@@ -37,8 +37,7 @@ place is said in the hygiene accounts.
 
 Move the POSIX projection beside the shared environment snapshot. Group native conversion separately from settings interpretation.
 
-3. Invert the portable PAC dependency. Today WPAD search and HTTP transport live under the script cache. Fetch constructs an entire ProxyConnector with a direct Resolver, wraps HttpConnector in Unchecked and builds an HTTP client. Even a direct resolver constructs an Engine through Options. This is a construction dependency cycle, not recursive network discovery. Give PAC a direct document loader with file and HTTP implementations. Keep the special HTTP client, caller budget, TLS policy, redirect and response rules explicit. Have the loader return a document or typed transport evidence. Let search interpret it by provenance, and let the cache own sharing and expiry alone. Keep script byte limits before character conversion, including the Latin-1 fallback. A checked script input can serve both `PacScript::load_inline` and `Cache::evaluate`.
-4. Split pac/script.rs into worker lifecycle, Boa program and host functions. Keep Names' doubt tracking, late-result settlement and reload decision together. Move network.rs beside connector attempts. It concerns dial evidence after selection, not desktop or PAC discovery. Group Board, admission, Flight and aside under work, keeping interruptible waits distinct from threads that retain permits. Separate tuning by the subsystem enforcing each limit, retaining the compile-time cross-capacity assertions.
+Group Board, admission, Flight and aside under work. Move network beside connector attempts. Separate tuning by the subsystem enforcing each limit, retaining compile-time cross-capacity assertions.
 
 # Logins
 

@@ -771,7 +771,7 @@ fn a_failed_discovery_has_no_successor() {
                     .settings(s.clone())
                     .pac_failure(policy)
                     .build();
-                resolver.0.engine.searched(failure);
+                resolver.0.engine.as_ref().unwrap().searched(failure);
                 let routes = resolver.lookup(&target);
                 if failed {
                     assert!(matches!(
@@ -805,4 +805,9 @@ fn a_script_without_an_engine() {
     assert_eq!(show(ask(&s)), "direct");
     s.pac = Some(PacSource::Location("http://pac.x/p".into()));
     assert!(matches!(ask(&s), Err(Error::MissingEngine)));
+}
+
+#[test]
+fn direct_routes_need_no_pac_engine() {
+    assert!(Resolver::direct().0.engine.is_none());
 }

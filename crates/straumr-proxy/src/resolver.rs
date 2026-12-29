@@ -331,7 +331,7 @@ use news::News;
 struct Inner {
     selection: Arc<Selection>,
     /// With the scripts that were fetched, which hold for one TLS policy alone.
-    engine: Arc<Engine>,
+    engine: Option<Arc<Engine>>,
     /// The application has said whom to trust for them.
     #[cfg(feature = "pac")]
     pac_tls: bool,
@@ -396,7 +396,9 @@ impl Resolver {
     /// flights. Native engines and desktop settings have independent caches.
     #[cfg(all(feature = "pac", not(target_os = "macos")))]
     pub fn invalidate_network(&self) {
-        self.0.engine.invalidate();
+        if let Some(engine) = &self.0.engine {
+            engine.invalidate();
+        }
     }
 
     pub fn direct() -> Self {
@@ -483,9 +485,9 @@ impl Resolver {
         let selection = Arc::clone(&self.0.selection);
         let engine = if selection.scripts.web {
             let clock = Arc::clone(&selection.clock);
-            Arc::new(selection.options.engine(clock, policy))
+            Some(Arc::new(selection.options.engine(clock, policy)))
         } else {
-            Arc::clone(&self.0.engine)
+            self.0.engine.clone()
         };
         Self(Arc::new(Inner {
             selection,
@@ -668,7 +670,11 @@ impl Inner {
                 || (self.scripts.runs && self.may_ask_script(target)),
             "{target:?}"
         );
-        self.engine.evaluate(source, target, runner, time).await
+        self.engine
+            .as_ref()
+            .ok_or(Error::MissingEngine)?
+            .evaluate(source, target, runner, time)
+            .await
     }
     /// The routes of a script that somebody named, or why there is no way to it.
     async fn named(
@@ -824,14 +830,16 @@ impl Options {
         }
         let system = || straumr_http::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
-        let engine = self.engine(
-            #[cfg(feature = "pac")]
-            Arc::clone(&clock),
-            #[cfg(feature = "pac")]
-            crate::TlsPolicy::default(),
-        );
+        let engine = scripts.runs.then(|| {
+            Arc::new(self.engine(
+                #[cfg(feature = "pac")]
+                Arc::clone(&clock),
+                #[cfg(feature = "pac")]
+                crate::TlsPolicy::default(),
+            ))
+        });
         Resolver(Arc::new(Inner {
-            engine: Arc::new(engine),
+            engine,
             #[cfg(feature = "pac")]
             pac_tls: false,
             selection: Arc::new(Selection {

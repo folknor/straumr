@@ -1,0 +1,202 @@
+//! Worker lifetime, restart and reply delivery.
+use super::*;
+pub(super) struct Question {
+    url: String,
+    host: String,
+    reply: async_channel::Sender<Reply<String>>,
+    budget: Cutoff,
+}
+
+/// What the script's thread has to say, once.
+struct Reply<T> {
+    answer: Result<T>,
+    /// What happened on that thread, for whoever gets the reply to report. Until then that
+    /// one is waited for by others, and a logger that asks the script would be too.
+    events: straumr_diagnostics::PendingEvents,
+}
+/// If nobody takes it any more the thread reports by itself: nobody waits for it either.
+fn deliver<T>(
+    to: &async_channel::Sender<Reply<T>>,
+    answer: Result<T>,
+    events: straumr_diagnostics::PendingEvents,
+) {
+    if let Err(unsent) = to.try_send(Reply { answer, events }) {
+        unsent.into_inner().events.deliver();
+    }
+}
+/// A reply that comes when the time is up is no answer, but its events are reported.
+fn receive<T>(
+    budget: &Cutoff,
+    from: &async_channel::Receiver<Reply<T>>,
+) -> std::result::Result<Result<T>, NoAnswer> {
+    match answer(budget, from) {
+        Ok(reply) => {
+            reply.events.deliver();
+            Ok(reply.answer)
+        }
+        Err(why) => {
+            // From here on the thread keeps what it has.
+            from.close();
+            if let Ok(late) = from.try_recv() {
+                late.events.deliver();
+            }
+            Err(why)
+        }
+    }
+}
+pub(super) enum State {
+    Running(Sender<Question>),
+    /// Refused until then, so that a looping script costs one thread.
+    Stuck(Cutoff),
+    /// The thread is gone, so it costs nothing, and what ended it was one question. The next
+    /// one gets another thread. It is also this while a question is under way: who asks can
+    /// panic then, and the thread must not be given another one that it cannot get to.
+    Lost,
+}
+
+/// The thread of a script, and all it takes to start another one. A script keeps it
+/// in its [`Turn`], so whoever asks it has been admitted, and waits for nobody else
+/// from then on.
+pub(super) struct Worker {
+    text: Arc<str>,
+    runtime: Runtime,
+    pub(super) state: State,
+}
+
+impl Worker {
+    // Callers bound the input in bytes before any character decoding.
+    pub(super) fn load(text: &str, budget: &Cutoff, runtime: Runtime) -> Result<Self> {
+        let text: Arc<str> = text.into();
+        let started = start(Arc::clone(&text), budget, runtime.clone())?;
+        Ok(Self {
+            text,
+            runtime,
+            state: State::Running(started),
+        })
+    }
+
+    /// Until the answer is there or the time is up, so that a timeout sets aside
+    /// the very context that did not answer. Whoever calls this holds the turn, and gathers
+    /// what is reported until that is over.
+    pub(super) fn ask(&mut self, target: &Target, budget: &Cutoff) -> Result<String> {
+        if budget.expired() {
+            return Err(Error::Script(ScriptFailure::BudgetSpent));
+        }
+        let tx = match &self.state {
+            State::Running(tx) => tx.clone(),
+            State::Stuck(until) if !until.expired() => {
+                return Err(Error::Script(ScriptFailure::Quarantined));
+            }
+            State::Stuck(_) | State::Lost => {
+                let tx = start(Arc::clone(&self.text), budget, self.runtime.clone())?;
+                self.state = State::Running(tx.clone());
+                tx
+            }
+        };
+        // Starting it can have taken all of that. A thread that has not been asked is not
+        // set aside for keeping silent.
+        if budget.expired() {
+            return Err(Error::Script(ScriptFailure::BudgetSpent));
+        }
+        let (reply, rx) = async_channel::bounded(1);
+        let question = Question {
+            url: target.pac_url(),
+            host: target.host(),
+            reply,
+            budget: budget.clone(),
+        };
+        self.state = State::Lost;
+        // A panic there, in the engine or in a clock of the application. That is no answer
+        // of the script and no silence either, and says nothing about the next question.
+        let gone = || Err(Error::Script(ScriptFailure::Engine));
+        if tx.send(question).is_err() {
+            return gone();
+        }
+        match receive(budget, &rx) {
+            Ok(answer) => {
+                self.state = State::Running(tx);
+                answer
+            }
+            Err(NoAnswer::Gone) => gone(),
+            Err(NoAnswer::Expired) => {
+                let wait = self.runtime.tuning.quarantine;
+                self.state = State::Stuck(Cutoff::after(Arc::clone(&self.runtime.clock), wait));
+                report!(Event::ProxyPacWorkerQuarantined { wait });
+                Err(Error::Script(ScriptFailure::NoAnswer))
+            }
+        }
+    }
+}
+
+fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Question>> {
+    let failed = |why| Err(Error::Script(why));
+    if budget.expired() {
+        return failed(ScriptFailure::LoadTimeout);
+    }
+    let Some(slot) = runtime.capacity.scripts.try_acquire() else {
+        return failed(ScriptFailure::WorkerCapacity);
+    };
+    let (tx, rx) = mpsc::channel();
+    let (ready_tx, ready) = async_channel::bounded(1);
+    let worker_budget = budget.clone();
+    let started = straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Pac)
+        .with_stack_size(limits::SCRIPT_STACK)
+        .spawn(move || {
+            let _slot = slot;
+            RUNTIME.set(runtime);
+            work(&text, worker_budget, &ready_tx, &rx);
+        });
+    if let Err(error) = started {
+        return failed(ScriptFailure::WorkerStart(error));
+    }
+    let loaded = receive(budget, &ready).unwrap_or_else(|why| {
+        Err(Error::Script(match why {
+            NoAnswer::Expired => ScriptFailure::LoadTimeout,
+            NoAnswer::Gone => ScriptFailure::Engine,
+        }))
+    });
+    loaded.map(|()| tx)
+}
+
+fn work(
+    text: &str,
+    budget: Cutoff,
+    ready: &async_channel::Sender<Reply<()>>,
+    questions: &Receiver<Question>,
+) {
+    let (loaded, events) = gather(|| evaluate(budget, true, || load(text)));
+    let mut program = match loaded {
+        Ok(program) => {
+            deliver(ready, Ok(()), events);
+            Some(program)
+        }
+        Err(why) => return deliver(ready, Err(Error::Script(why)), events),
+    };
+    while let Ok(q) = questions.recv() {
+        let Question {
+            url,
+            host,
+            reply,
+            budget,
+        } = q;
+        // All that is done for the question: whoever asked holds the turn of the script.
+        let (answer, events) = gather(|| {
+            // What a script keeps from its load can rest on a name that nobody knew then. By
+            // now it is known, and the script goes on as if it were not. A script that does
+            // not load with the answer has no routes, and those without it are not given.
+            if names::contradict_the_load() {
+                program = None;
+            }
+            let ready = match program.take() {
+                Some(program) => program,
+                None => evaluate(budget.clone(), true, || load(text))?,
+            };
+            let program = program.insert(ready);
+            if budget.expired() {
+                return Err(ScriptFailure::BudgetSpent);
+            }
+            evaluate(budget, false, || program.ask(&url, &host))
+        });
+        deliver(&reply, answer.map_err(Error::Script), events);
+    }
+}
