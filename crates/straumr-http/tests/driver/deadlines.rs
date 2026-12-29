@@ -51,7 +51,10 @@ fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Conf
         idle_timeout: timeout,
         total_timeout: timeout,
         continue_timeout: timeout,
-        tcp_keepalive: Duration::MAX,
+        dial: straumr_http::DialOptions {
+            keepalive: Duration::MAX,
+            ..Default::default()
+        },
         ping_interval: positive,
         ping_timeout: positive,
         idle_pool: Some(IdlePool {
@@ -60,7 +63,7 @@ fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Conf
         }),
         ..Config::default()
     };
-    cfg.limits.attempt_delay = timeout;
+    cfg.dial.attempt_delay = timeout;
     cfg
 }
 const PATIENT: [Duration; 2] = [

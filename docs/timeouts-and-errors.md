@@ -49,8 +49,8 @@ or `Client::try_tokio`). Set a timeout to `Duration::MAX` to turn it off.
 | `continue_timeout` | 1 s | With `Request::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Duration::MAX` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most one second to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
-| `tcp_keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
-| `limits.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Duration::MAX` the next attempt waits for a failure. |
+| `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
+| `dial.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Duration::MAX` the next attempt waits for a failure. |
 
 While the body reader has buffered bytes to take, the idle limit does not
 end the exchange. The total limit still applies. On HTTP/2, bytes of an
@@ -256,7 +256,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. On the blocking driver all of these take only a `TimedSocket`, with the feature `tls` a blocking `TlsStream` over one, or the stream of `blocking::dial`. `connect_over` takes any stream and a `Deadline`, which cannot interrupt every one of them, such as a bare `TcpStream`: see below. |
 | The end of a refused opening, after any `accept` | 1 s, not adjustable | Once the refusal is out, the server ends its output and throws away what still comes until the client closes too: 1 MiB at most, as the socket has it on the blocking driver, and as the stream you gave does on Tokio. Without that a reset could take the refusal along, as it still can for a client that goes on past these limits. It counts towards the time for the opening. The call returns `Error::Request` when it is over, also if either time ran out. |
 | `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | 60 s | OS TCP keepalive idle time on dialled sockets. |
-| `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `limits.attempt_delay` of `straumr-http`. |
+| `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `dial.attempt_delay` of `straumr-http`. |
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
@@ -344,7 +344,7 @@ opening:
 | `ProxyConnector::with_login_backoff` | 64 s | Maximum wait after password attempts that received no clear verdict. |
 | `ProxyConnector::with_limits` | 16384 bytes per head, 131072 bytes total, 6 requests | `Limits` for a [tunnel handshake](proxy-discovery.md#tunnels-http-forwarding-and-failover). Total reads include reconnections. Head and request counts apply to CONNECT, including the initial request. |
 | `ProxyConnector::with_socks_addresses` | 4 | Origin addresses actually tried with local DNS and SOCKS 5. A skipped family costs no attempts. |
-| `ProxyConnector::with_keepalive` | 60 s | OS TCP keepalive idle time (overridden by `straumr-http`'s `tcp_keepalive` when used through `HttpConnector`). |
+| `ProxyConnector::with_keepalive` | 60 s | OS TCP keepalive idle time (overridden by `straumr-http`'s `dial.keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
 | `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. `Duration::MAX` keeps the first one. |
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
@@ -381,14 +381,13 @@ Pass `Duration::MAX` to remove it.
 | `idle_timeout` | 30 s |
 | `total_timeout` | 600 s |
 | `continue_timeout` | 1 s |
-| `tcp_keepalive` | 60 s |
+| `dial` | `DialOptions::default()` |
 | `ping_interval` | 30 s |
 | `ping_timeout` | 10 s |
 | `idle_pool` | 60 s, up to 8 idle connections per host |
 | `max_connections_per_host` | 64 across the 256 total connections allowed by default |
 | `addresses` | empty |
 | `connector` | direct |
-| `resolver` | system resolver |
 | `redirects` | manual |
 | `replay` | never |
 | `scheme_policy` | any HTTP or HTTPS origin |
@@ -408,10 +407,12 @@ Pass `Duration::MAX` to remove it.
 | `limits.h2_streams` | 32 |
 | `limits.h2_stream_window` | 65,535 bytes |
 | `limits.h2_connection_window` | 8 MiB |
-| `limits.attempt_delay` | 250 ms |
-| `limits.dns` | 16 shared permits |
 | `limits.buffered_body` | 32 MiB |
 | `limits.connections` | 256 total, with 64 per host by default |
+| `dial.resolver` | none |
+| `dial.dns` | the 16 that are shared |
+| `dial.attempt_delay` | 250 ms |
+| `dial.keepalive` | 60 s |
 
 ## Deadlines and clocks
 
@@ -1104,7 +1105,7 @@ Some events say what no error does:
 - `HttpReplay`: the client is about to make a request again under `Replay::StaleConnection`.
   `failure` is the kind of failure of the first attempt. The response, or the error if the
   second attempt fails too, has that failure in `lost_attempts()`.
-- `HttpLookupQueued`: a host lookup waits because as many as `limits.dns` permits are
+- `HttpLookupQueued`: a host lookup waits because as many as `dial.dns` permits are
   under way.
 - `ProxyMarkedDown`, `ProxyAnsweredAgain`, `ProxySilentForTarget` and `ProxyFailedOver`: what
   [failover](proxy-discovery.md#failover-between-routes) does. An HTTP client that got through does

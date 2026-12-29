@@ -524,7 +524,10 @@ fn resolver_failure_keeps_its_cause_and_origin() {
     }
 
     let client = BlockingClient::try_new(Config {
-        resolver: Some(Arc::new(Missing)),
+        dial: straumr_http::DialOptions {
+            resolver: Some(Arc::new(Missing)),
+            ..Default::default()
+        },
         ..setup()
     })
     .unwrap();
@@ -570,7 +573,10 @@ fn a_resolver_says_whose_failure_it_was() {
         ),
     ] {
         let client = BlockingClient::try_new(Config {
-            resolver: Some(Arc::new(Fixed(answer))),
+            dial: straumr_http::DialOptions {
+                resolver: Some(Arc::new(Fixed(answer))),
+                ..Default::default()
+            },
             ..setup()
         })
         .unwrap();

@@ -51,14 +51,13 @@ fn actual() -> Vec<Row> {
         idle_timeout,
         total_timeout,
         continue_timeout,
-        tcp_keepalive,
+        dial,
         ping_interval,
         ping_timeout,
         idle_pool,
         max_connections_per_host,
         addresses,
         connector,
-        resolver,
         redirects,
         replay,
         scheme_policy,
@@ -80,12 +79,15 @@ fn actual() -> Vec<Row> {
         h2_streams,
         h2_stream_window,
         h2_connection_window,
-        attempt_delay,
-        // The permits of a pool cannot be counted while others use it.
-        dns,
         buffered_body,
         connections,
     } = limits;
+    let crate::DialOptions {
+        resolver,
+        dns,
+        attempt_delay,
+        keepalive,
+    } = dial;
     assert_eq!(connector.concrete_type(), std::any::type_name::<Direct>());
     assert!(dns.shares_with(&crate::socket::DnsPool::default()));
     assert_eq!(dns.capacity(), crate::socket::tuning::DEFAULT_LOOKUPS);
@@ -137,7 +139,7 @@ fn actual() -> Vec<Row> {
         ("idle_timeout", time(idle_timeout)),
         ("total_timeout", time(total_timeout)),
         ("continue_timeout", time(continue_timeout)),
-        ("tcp_keepalive", time(tcp_keepalive)),
+        ("dial", "`DialOptions::default()`".to_owned()),
         ("ping_interval", time(ping_interval.get())),
         ("ping_timeout", time(ping_timeout.get())),
         ("idle_pool", idle_pool),
@@ -147,7 +149,6 @@ fn actual() -> Vec<Row> {
         ),
         ("addresses", "empty".to_owned()),
         ("connector", "direct".to_owned()),
-        ("resolver", "system resolver".to_owned()),
         ("redirects", redirects.to_owned()),
         ("replay", replay.to_owned()),
         ("scheme_policy", scheme_policy.to_owned()),
@@ -185,13 +186,18 @@ fn actual() -> Vec<Row> {
             "limits.h2_connection_window",
             bytes(h2_connection_window.into()),
         ),
-        ("limits.attempt_delay", time(attempt_delay)),
-        ("limits.dns", format!("{} shared permits", dns.capacity())),
         ("limits.buffered_body", bytes(buffered_body.0)),
         (
             "limits.connections",
             format!("{connections} total, with {per_host} per host by default"),
         ),
+        ("dial.resolver", "none".to_owned()),
+        (
+            "dial.dns",
+            format!("the {} that are shared", dns.capacity()),
+        ),
+        ("dial.attempt_delay", time(attempt_delay)),
+        ("dial.keepalive", time(keepalive)),
     ]
     .map(|(name, default)| (name.to_owned(), default))
     .into()
@@ -239,6 +245,11 @@ fn documented_defaults_are_those_of_the_code() {
     let mut fields = rustdoc(include_str!("../client.rs"), "Config", "");
     let limits = include_str!("../limits.rs");
     fields.extend(rustdoc(limits, "ClientLimits", "limits."));
+    fields.extend(rustdoc(
+        include_str!("../socket/options.rs"),
+        "DialOptions",
+        "dial.",
+    ));
     assert_eq!(fields, actual);
 }
 
@@ -247,7 +258,7 @@ fn settings_tables() {
     use crate::limits::{EXCESS_TIME, KNOWN_PATH_BYTES, KNOWN_PATHS};
     let cfg = Config::default();
     let dial = crate::socket::DialOptions::default();
-    assert!(dial.dns.shares_with(&cfg.limits.dns));
+    assert!(dial.dns.shares_with(&cfg.dial.dns));
     assert_eq!(
         rustdoc(include_str!("../socket/options.rs"), "DialOptions", ""),
         vec![
@@ -275,8 +286,8 @@ fn settings_tables() {
                 | "connect_timeout"
                 | "total_timeout"
                 | "continue_timeout"
-                | "tcp_keepalive"
-                | "limits.attempt_delay"
+                | "dial.keepalive"
+                | "dial.attempt_delay"
         ) {
             assert!(table.contains(&format!("| `{key}` | {value} |")));
         }

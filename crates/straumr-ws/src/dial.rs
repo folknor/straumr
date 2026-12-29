@@ -214,7 +214,7 @@ impl Dialer {
     /// Idle time before TCP probes the peer. Not the WebSocket
     /// [`Keepalive`](crate::Keepalive), which the handshake carries.
     /// [`Duration::MAX`] leaves the setting of the system as it is. Any other time is
-    /// rounded and capped as in [`Config::tcp_keepalive`](straumr_http::Config::tcp_keepalive).
+    /// rounded and capped as in [`DialOptions::keepalive`](straumr_http::DialOptions::keepalive).
     ///
     /// # Examples
     ///

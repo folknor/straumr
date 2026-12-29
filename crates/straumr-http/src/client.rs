@@ -165,7 +165,7 @@ pub struct IdlePool {
 /// spans queueing, DNS, redirects, headers and the last read of the body.
 ///
 /// [`Duration::MAX`] turns off any of the times here, in [`IdlePool`], in
-/// [`ClientLimits::attempt_delay`](crate::ClientLimits::attempt_delay) and in
+/// [`DialOptions::attempt_delay`] and in
 /// a [`Request`], and nothing else does. Any other value is a limit, however
 /// large. A time that cannot be zero is a [`NonZeroDuration`].
 #[derive(Clone)]
@@ -173,7 +173,7 @@ pub struct Config {
     /// Default: `ClientLimits::default()`.
     pub limits: crate::ClientLimits,
     /// Every time here runs on this clock, except what the system does by itself
-    /// for [`Self::tcp_keepalive`]. Without one it is the driver's own, which
+    /// for [`DialOptions::keepalive`]. Without one it is the driver's own, which
     /// is [`Driver::clock`]. A connector gets it with
     /// [`Target::deadline`](crate::Target::deadline).
     ///
@@ -198,12 +198,9 @@ pub struct Config {
     /// when the wait expires, the body can follow it immediately.
     /// Default: 1 s.
     pub continue_timeout: Duration,
-    /// Idle time before TCP probes the peer. [`Duration::MAX`] leaves the setting
-    /// of the system as it is. Any other time is rounded up to a positive whole
-    /// second on Unix or millisecond on Windows, and down to 32767 seconds, a
-    /// little over nine hours, since Linux takes no more.
-    /// Default: 60 s.
-    pub tcp_keepalive: Duration,
+    /// Options shared by origin and proxy dials. Pinned addresses take precedence.
+    /// Default: `DialOptions::default()`.
+    pub dial: DialOptions,
     /// How long an HTTP/2 connection is silent before it is sent a `PING`. With
     /// [`Duration::MAX`] there are none.
     /// Default: 30 s.
@@ -246,12 +243,6 @@ pub struct Config {
     /// that request.
     /// Default: direct.
     pub connector: Arc<dyn Connector>,
-    /// Looks up every name that is dialled from here, whichever connector there is: that
-    /// of the origin on a direct connection, and that of a proxy. The name of an origin
-    /// behind a proxy goes to the proxy, unless that takes addresses only. Address pins
-    /// take precedence. See [`Resolver`].
-    /// Default: system resolver.
-    pub resolver: Option<Arc<dyn Resolver>>,
     /// Default: manual.
     pub redirects: Redirect,
     /// Whether a request is made again if its pooled connection is gone.
@@ -281,7 +272,7 @@ impl std::fmt::Debug for Config {
             .field("idle_timeout", &self.idle_timeout)
             .field("total_timeout", &self.total_timeout)
             .field("continue_timeout", &self.continue_timeout)
-            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("dial", &self.dial)
             .field("ping_interval", &self.ping_interval)
             .field("ping_timeout", &self.ping_timeout)
             .field("idle_pool", &self.idle_pool)
@@ -330,8 +321,6 @@ impl Config {
             h2_streams: _,
             h2_stream_window: _,
             h2_connection_window: _,
-            attempt_delay: _,
-            dns: _,
             buffered_body: _,
             connections: _,
         } = limits;
@@ -468,7 +457,7 @@ impl Default for Config {
             idle_timeout: defaults::IDLE_TIMEOUT,
             total_timeout: defaults::TOTAL_TIMEOUT,
             continue_timeout: defaults::CONTINUE_TIMEOUT,
-            tcp_keepalive: crate::socket::DEFAULT_TCP_KEEPALIVE,
+            dial: DialOptions::default(),
             ping_interval: NonZeroDuration::new(defaults::PING_INTERVAL).unwrap(),
             ping_timeout: NonZeroDuration::new(defaults::PING_TIMEOUT).unwrap(),
             idle_pool: Some(IdlePool {
@@ -478,7 +467,6 @@ impl Default for Config {
             max_connections_per_host: defaults::PER_HOST,
             addresses: HashMap::new(),
             connector: Arc::new(Direct::default()),
-            resolver: None,
             redirects: Redirect::default(),
             replay: Replay::default(),
             scheme_policy: SchemePolicy::default(),
@@ -702,15 +690,7 @@ impl Client {
                 deadline: deadline.clone(),
                 address,
                 preferred_protocol: preferred,
-                context: DialContext::of(
-                    connection,
-                    DialOptions {
-                        resolver: cfg.resolver.clone(),
-                        dns: cfg.limits.dns.clone(),
-                        attempt_delay: cfg.limits.attempt_delay,
-                        keepalive: cfg.tcp_keepalive,
-                    },
-                ),
+                context: DialContext::of(connection, cfg.dial.clone()),
                 driver: self.driver,
                 requirement: RouteRequirement::Any,
             };

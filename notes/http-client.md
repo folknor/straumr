@@ -79,16 +79,6 @@ Keep the typed reasons in reason.rs and the redacted foreign-error behavior in s
 
 ClientSetting now identifies refused limits and InvalidSetting retains the protocol reason. Driver capacities and window sizes still share primitive integer types. OriginHost constructors still collapse URL and identity failures into None.
 
-## CLI-026 - The options of a dial are taken apart and put together again
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**The connection options are decomposed and rebuilt.** `Config` carries resolver and keepalive, `ClientLimits` carries DNS and attempt delay, and `Client::acquire` rebuilds `socket::DialOptions` field by field. Its own Default separately picks the resolver and DNS fallback. They agree. Store one DialOptions in configuration and clone it into DialContext. A required field in that type forces review, and a recording connector can test that every override reaches direct and routed targets. The PAC fetcher's exhaustive config literal in `straumr-proxy/src/pac/script/cache/fetch.rs` is a deliberate second policy, with its own budget and redirect cap. Keep its exhaustiveness and test its exceptions.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`DialOptions::default` already describes the resolver, DNS permits, stagger and keepalive. HTTP splits these across `Config` and `ClientLimits` and reconstructs the options when building a target in `client.rs`. WebSocket `Dialer` holds the options together. The values largely share constants and `DnsPool::default` already owns the shared pool. The duplicated decision is which settings belong to one dial and how to assemble them. Give Config a DialOptions field and pass it whole. Keep a fresh diagnostic connection identity for each dial. Do not move the request's overall cutoff into reusable options.
-
 ## CLI-028 - Trust is loaded at the first request, also where there can be none
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

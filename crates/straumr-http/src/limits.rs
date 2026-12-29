@@ -196,12 +196,6 @@ pub struct ClientLimits {
     pub h2_stream_window: u32,
     /// Default: 8 MiB.
     pub h2_connection_window: u32,
-    /// Delay between concurrent attempts at the addresses of an origin or a proxy.
-    /// Default: 250 ms.
-    pub attempt_delay: std::time::Duration,
-    /// Shared permits for lookups by the system, whichever connector asks.
-    /// Default: 16 shared permits.
-    pub dns: crate::socket::DnsPool,
     /// Maximum bytes collected by response buffering helpers.
     /// Default: 32 MiB.
     pub buffered_body: BufferedBytes,
@@ -233,8 +227,6 @@ impl Default for ClientLimits {
             h2_streams: 32,
             h2_stream_window: straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE,
             h2_connection_window: 1 << 23,
-            attempt_delay: crate::socket::DEFAULT_ATTEMPT_DELAY,
-            dns: crate::socket::DnsPool::default(),
             buffered_body: BufferedBytes(32 * 1024 * 1024),
             connections: 256,
         }

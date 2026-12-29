@@ -651,7 +651,10 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
         let log = Arc::default();
         let c = BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(ProxyConnector::new(routes))),
-            resolver: Some(Arc::new(Says(answer, Arc::clone(&log)))),
+            dial: straumr_http::DialOptions {
+                resolver: Some(Arc::new(Says(answer, Arc::clone(&log)))),
+                ..Default::default()
+            },
             ..Config::default()
         })
         .unwrap();

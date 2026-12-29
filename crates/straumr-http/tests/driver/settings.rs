@@ -4,7 +4,10 @@ use super::*;
 #[test]
 fn a_keepalive_of_any_length_works() {
     let cfg = Config {
-        tcp_keepalive: Duration::from_secs(40_000),
+        dial: straumr_http::DialOptions {
+            keepalive: Duration::from_secs(40_000),
+            ..Default::default()
+        },
         ..setup()
     };
     let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";

@@ -181,13 +181,16 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
             } else {
                 let mut config = Config {
                     connector,
-                    resolver: Some(Arc::<Known>::clone(&known)),
+                    dial: straumr_http::DialOptions {
+                        resolver: Some(Arc::<Known>::clone(&known)),
+                        ..Default::default()
+                    },
                     clock: Some(Arc::<Timers>::clone(&timers)),
                     total_timeout: patience(),
                     idle_pool: None,
                     ..Config::default()
                 };
-                config.limits.attempt_delay = DELAY;
+                config.dial.attempt_delay = DELAY;
                 let url = format!("http://origin.test:{}/", address.port());
                 let sent = BlockingClient::try_new(config)
                     .unwrap()
@@ -310,7 +313,7 @@ fn every_connector_waits_for_the_clients_pool() {
             total_timeout: patience(),
             ..Config::default()
         };
-        config.limits.dns = pool.clone();
+        config.dial.dns = pool.clone();
         let sent = BlockingClient::try_new(config)
             .unwrap()
             .send(Request::get("http://a.invalid/").unwrap());

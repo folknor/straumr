@@ -108,7 +108,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let known = Arc::<Known>::default();
     if lookup == "custom" {
-        config.resolver = Some(Arc::<Known>::clone(&known));
+        config.dial.resolver = Some(Arc::<Known>::clone(&known));
     }
     let caller = Caller {
         driver,

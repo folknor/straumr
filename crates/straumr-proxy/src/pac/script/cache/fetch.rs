@@ -230,7 +230,7 @@ fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, F
         // These two end no request that could go on: one lets a body begin, and the other
         // finds out that the host of the server is gone.
         continue_timeout: usual.continue_timeout,
-        tcp_keepalive: usual.tcp_keepalive,
+        dial: usual.dial,
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::fetch::REDIRECTS).unwrap()),
         decoded_limit: DecodedBytes(limits::SCRIPT_BYTES as u64),
         idle_pool: None,
@@ -240,8 +240,6 @@ fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, F
         decode: true,
         // HTTP asks for none, and whoever answers a search learns nothing from it.
         user_agent: None,
-        // The names go to the system's resolver.
-        resolver: None,
         addresses: usual.addresses,
         limits: usual.limits,
         max_connections_per_host: usual.max_connections_per_host,

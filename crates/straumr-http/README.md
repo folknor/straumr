@@ -114,10 +114,10 @@ check settings at construction. Invalid settings return an error.
   roots of a default `TlsPolicy` runs on a thread of its own, `straumr-offload`, with either
   driver and whatever features other crates enable. So neither needs a thread of Tokio's
   blocking pool, and a runtime can be dropped while the system still looks a name up. The limits are
-  `ClientLimits::dns` (by default 16 lookups for all clients together) and 16 loads for the
+  `DialOptions::dns` (by default 16 lookups for all clients together) and 16 loads for the
   process. A call that has begun counts until the system returns, also after a timeout:
   nothing can interrupt it, and if all 16 loads hang, no other policy can load. Tokio's
-  paused test clock does not stand still for these calls. Set `Config::resolver` in such a test.
+  paused test clock does not stand still for these calls. Set `Config::dial.resolver` in such a test.
 - `Body::reader`, with the `blocking` feature, reads on the thread pool of the `blocking` crate
   under either driver. A read that blocks keeps its thread. The route lookups of
   `straumr-proxy` do not use that pool. The environment variable
@@ -185,8 +185,8 @@ check settings at construction. Invalid settings return an error.
 - **Resumable transfers**: The `resume` module provides `download`,
   `download_sized`, `upload`, `probe`, `acknowledged`, and `next_expected` for
   range-based downloads and Drive/Graph-style resumable uploads.
-- **Lookups and dials**: `Config::resolver`, `ClientLimits::dns`,
-  `ClientLimits::attempt_delay` and `Config::tcp_keepalive` reach every connector
+- **Lookups and dials**: `Config::dial.resolver`, `DialOptions::dns`,
+  `DialOptions::attempt_delay` and `Config::dial.keepalive` reach every connector
   in `Target::context`, with the number that the connection has in the diagnostics. The
   built-in ones and `straumr-proxy`'s go by them.
 - **Custom connectors**: Implement `Connector` to supply a custom `Transport`.

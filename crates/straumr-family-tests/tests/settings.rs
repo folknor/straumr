@@ -130,8 +130,8 @@ fn guide_http() {
                     "`idle_pool` (`IdlePool::timeout`)",
                     time(c.idle_pool.unwrap().timeout.get()),
                 ),
-                field!(tcp_keepalive),
-                ("`limits.attempt_delay`", time(c.limits.attempt_delay)),
+                ("`dial.keepalive`", time(c.dial.keepalive)),
+                ("`dial.attempt_delay`", time(c.dial.attempt_delay)),
             ],
         )],
     );

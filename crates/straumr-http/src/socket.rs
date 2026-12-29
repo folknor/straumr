@@ -923,7 +923,7 @@ mod tests {
         let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
         let _guard = pool.0.try_take().unwrap();
         let mut config = Config::default();
-        config.limits.dns = pool;
+        config.dial.dns = pool;
         config.clock = Some(clock.handle());
         config.connector = Arc::new(Queued(clock));
         config.connect_timeout = crate::NonZeroDuration::new(LIMIT).unwrap();

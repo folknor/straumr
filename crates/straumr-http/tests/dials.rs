@@ -61,7 +61,7 @@ impl Resolver for Both {
 async fn every_address_refuses() {
     let (one, two) = (ClosedPort::new(), ClosedPort::new());
     let both = Both(vec![one.address(), two.address()]);
-    let client = client(|config| config.resolver = Some(Arc::new(both)));
+    let client = client(|config| config.dial.resolver = Some(Arc::new(both)));
     let error = client.send(get("http://a.test/")).await.err().unwrap();
     assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
     let connection = error.connection().unwrap();

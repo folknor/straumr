@@ -236,7 +236,10 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
     }
     let c = BlockingClient::try_new(Config {
         redirects: Redirect::Follow(std::num::NonZeroUsize::MIN),
-        resolver: Some(Arc::new(Missing)),
+        dial: straumr_http::DialOptions {
+            resolver: Some(Arc::new(Missing)),
+            ..Default::default()
+        },
         ..setup()
     })
     .unwrap();
