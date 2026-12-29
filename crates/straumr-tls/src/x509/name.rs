@@ -341,6 +341,40 @@ pub(crate) fn read_subject(reader: &mut Reader<'_>) -> Result<(Vec<String>, Vec<
     Ok((common_names, emails))
 }
 
+/// Visit each framed attribute, retaining the original value TLV.
+/// Strict readers require DER ordering within each SET. Comparison
+/// accepts arbitrary order because an RDN is an unordered multiset.
+pub(crate) fn walk_attributes<'a>(
+    field: NameField,
+    reader: &mut Reader<'a>,
+    read_set: impl Fn(&mut Reader<'a>) -> Result<Reader<'a>, straumr_crypto::der::Error>,
+    mut visit: impl FnMut(usize, Oid<'a>, &'a [u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut seq = reader.read_sequence()?;
+    let mut rdn = 0;
+    while !seq.is_empty() {
+        // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
+        // AttributeTypeAndValue. Every one of them counts: dropping some would
+        // make two differently named certificates look the same.
+        let mut set = read_set(&mut seq)?;
+        if set.is_empty() {
+            return Err(field.breaks(NameRule::EmptyRdn));
+        }
+        while !set.is_empty() {
+            let mut atv = set.read_sequence()?;
+            let oid = atv.read_oid()?;
+            // The value has whatever type the attribute gives it, so any tag will do. The first
+            // octet of one with a number of 31 or more is that of no type known here.
+            let value_der = atv.read_unknown()?;
+            // Strict DER: exactly `SEQUENCE { type, value }`.
+            atv.finish()?;
+            visit(rdn, oid, value_der)?;
+        }
+        rdn += 1;
+    }
+    Ok(())
+}
+
 /// Reads one `Name` and hands each attribute to `f` once it is checked, with the
 /// number of the relative distinguished name that it is in.
 ///
@@ -359,52 +393,34 @@ fn walk<'a>(
     reader: &mut Reader<'a>,
     mut f: impl FnMut(usize, NameAttribute<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut seq = reader.read_sequence()?;
-    let mut rdn = 0;
     let mut unsupported = false;
-    while !seq.is_empty() {
-        // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
-        // AttributeTypeAndValue. Every one of them counts: dropping some would
-        // make two differently named certificates look the same.
-        let mut set = seq.read_set_of()?;
-        if set.is_empty() {
-            return Err(field.breaks(NameRule::EmptyRdn));
-        }
-        while !set.is_empty() {
-            let mut atv = set.read_sequence()?;
-            let oid = atv.read_oid()?;
-            // The value has whatever type the attribute gives it, so any tag will do. The first
-            // octet of one with a number of 31 or more is that of no type known here.
-            let value_der = atv.read_unknown()?;
-            // Strict DER: exactly `SEQUENCE { type, value }`.
-            atv.finish()?;
-            let kind = match ValueKind::of(oid, value_der[0]) {
-                Err(NoValue::Unsupported) => {
-                    unsupported = true;
-                    continue;
-                }
-                Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
-                Ok(kind) => kind,
-            };
-            let (tag, contents) = Reader::new(value_der).read_any()?;
-            match kind {
-                ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
-                ValueKind::Bits if is_canonical_bit_string(contents) => {}
-                ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
+    walk_attributes(field, reader, Reader::read_set_of, |rdn, oid, value_der| {
+        let kind = match ValueKind::of(oid, value_der[0]) {
+            Err(NoValue::Unsupported) => {
+                unsupported = true;
+                return Ok(());
             }
-            f(
-                rdn,
-                NameAttribute {
-                    oid,
-                    kind,
-                    tag,
-                    contents,
-                    value_der,
-                },
-            )?;
+            Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
+            Ok(kind) => kind,
+        };
+        let (tag, contents) = Reader::new(value_der).read_any()?;
+        match kind {
+            ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
+            ValueKind::Bits if is_canonical_bit_string(contents) => {}
+            ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
         }
-        rdn += 1;
-    }
+        f(
+            rdn,
+            NameAttribute {
+                oid,
+                kind,
+                tag,
+                contents,
+                value_der,
+            },
+        )?;
+        Ok(())
+    })?;
     if unsupported {
         return Err(Error::UnsupportedName);
     }

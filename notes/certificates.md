@@ -333,16 +333,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 **Name preparation is distributed.** `src/ident.rs` encodes the ASCII alphabet negatively in `DENIED` and positively in `is_plain_host`. The exhaustive ASCII test checks the reference parser against another positive spelling. `strip_trailing_dot` preserves the bare root, while `looks_like_ip_literal` and `has_empty_dns_label` use a direct strip. The parser already strips before calling the numeric classifier. The predicates have distinct contracts, including different treatment of edge hyphens and label lengths. Name the common alphabet and root-dot operation, expose separately typed normalized references and comparable ASCII labels, and extend the exhaustive test across the shared alphabet with explicit exceptions for grammar and the root. Keep the original input checks for empty labels.
 
-## CERT-064 - A directory name is walked by two pieces of code
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Directory names are walked twice by different code.** `src/x509/name.rs::walk` and `name_constraints::dn_rdns` both traverse the sequence, sets and attribute pairs. The latter returns Option, retains raw encodings for unknown values, and feeds both directory comparison and the CRL issuer key. The two jobs need different treatment of unknowns. Share a borrowed framing iterator retaining raw attribute bytes and typed read errors. Keep strict validation, normalization, and the distinct permitted/excluded outcomes at their respective consumers. Test agreement on framing, unknown values and multi-valued RDNs. Keep the raw DER linking of path subjects separate from CRL name preparation.
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`x509/name.rs::walk` and `name_constraints::dn_rdns` both walk a sequence of sets of attributes. The former uses `read_set_of` and validates attribute values. The latter reads SET TLVs directly and can represent undecodable values. These are different strengths of decoding. Share a borrowed structural iterator behind `Name::rdns` and expose checked `NameAttribute` views where available. Retain indeterminate comparison for failed preparation and oversized RDNs. Replace the easily inverted `fail_closed` boolean with a three-way relation of definitely within, outside or indeterminate, interpreted by permitted or excluded use. Keep exact DER issuer linkage, normalized CRL lookup and directory prefix matching distinct.
-
 # Stores and roots
 
 ## CERT-067 - Hashes of certificates, keys and encodings are one type, and a root is admitted by convention

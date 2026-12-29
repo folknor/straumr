@@ -60,7 +60,7 @@ pub use extension::{
 };
 pub use fault::Fault;
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};
-pub(crate) use name::{EMPTY_NAME, check_directory_string, read_subject};
+pub(crate) use name::{EMPTY_NAME, check_directory_string, read_subject, walk_attributes};
 pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,

@@ -487,23 +487,21 @@ type Directory<'a> = Option<Vec<Vec<Attribute<'a>>>>;
 /// `AttributeTypeAndValue`s, or `None` if the bytes are not a well-formed
 /// `SEQUENCE OF SET OF SEQUENCE { OID, ANY }`.
 fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
-    let mut reader = straumr_crypto::der::Reader::new(name_der);
-    let mut seq = reader.read_sequence().ok()?;
-    reader.finish().ok()?;
+    use straumr_crypto::der::{Reader, tag};
+    let mut reader = Reader::new(name_der);
     let mut out = Vec::new();
-    while !seq.is_empty() {
-        let mut set =
-            straumr_crypto::der::Reader::new(seq.read_tlv(straumr_crypto::der::tag::SET).ok()?);
-        let mut atvs = Vec::new();
-        while !set.is_empty() {
-            let mut atv = set.read_sequence().ok()?;
-            let ty = atv.read_oid().ok()?;
-            let der = atv.read_unknown().ok()?;
-            atv.finish().ok()?;
+    crate::x509::walk_attributes(
+        crate::x509::fault::NameField::Name,
+        &mut reader,
+        |seq| Ok(Reader::new(seq.read_tlv(tag::SET)?)),
+        |rdn, ty, der| {
+            if out.len() == rdn {
+                out.push(Vec::new());
+            }
             // Framed already, so what fails here is a tag number that no known type has.
             let value = straumr_crypto::der::Reader::new(der).read_any();
             let value = value.ok().and_then(|(t, v)| NameValue::decode(ty, t, v));
-            atvs.push(Attribute {
+            out[rdn].push(Attribute {
                 oid: ty,
                 der,
                 value: match value {
@@ -512,12 +510,11 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
                     None => None,
                 },
             });
-        }
-        if atvs.is_empty() {
-            return None;
-        }
-        out.push(atvs);
-    }
+            Ok(())
+        },
+    )
+    .ok()?;
+    reader.finish().ok()?;
     Some(out)
 }
 

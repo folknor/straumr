@@ -578,3 +578,13 @@ fn dn_in_subtree_semantics() {
     let ou = (oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, "Corp");
     assert!(!super::dn_in_subtree(&bad, &raw_name(&[c, ou]), true));
 }
+
+#[test]
+fn malformed_attribute_framing_fails_in_both_readers() {
+    use straumr_crypto::der::{encode_sequence, encode_tlv, tag};
+    for set in [vec![], encode_sequence(&[]), vec![tag::SEQUENCE, 2, 6]] {
+        let name = encode_sequence(&encode_tlv(tag::SET, &set));
+        assert!(crate::x509::Name::from_der(&name).is_err());
+        assert!(dn_rdns(&name).is_none());
+    }
+}
