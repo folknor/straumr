@@ -43,14 +43,6 @@ Where: `Owner`, `Times`, `Limits`, `StatVfs`
 
 Representation and proposed invariant: Distinguish user and group IDs, epoch seconds and byte lengths. Named access and modification fields should survive conversion to checkpoint evidence. Decode optional peer ceilings to nonzero values with packet, payload and handle-count units. Separate block counts, fragment bytes and file counts in StatVfs. Keep saturating available-byte multiplication in that owner.
 
-## SFT-014 - Wire format, session and records import each other
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`proto/codec.rs` owns request identity, formatting, metadata, both directions of framing, incremental buffering, buffer recycling and extension payloads. `session.rs` contains the other half of operation declarations alongside transport accounting. Put operation definitions and response shapes in a protocol module, framing and checked readers/writers in a wire module, and metadata codecs beside the field definitions. Leave Session responsible for admission, negotiation, correlation, abandonment and delivery. Move the neutral ordered record storage below model and protocol to remove the model-to-proto-to-model dependency. Move frame sizing below the resource policy as well. Today limits imports proto for frame sizing while proto imports limits for its maxima.
-
-A single slot table keyed by RequestId can express Awaiting with disposition or Completed with evidence. Today `free_id`, ordinary admission and cleanup know about both maps, while `outstanding` intentionally counts only pending. Preserve both counts and the extra close reserve. Dropping a handle answer must still cause exactly one close whether abandonment happened before or after acceptance. Keep checked replies retrievable after terminal input failure.
-
 # Transfers
 
 ## SFT-017 - What a refusal names depends on the way through the client

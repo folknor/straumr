@@ -207,6 +207,11 @@ struct Pending {
     end: OutputPosition,
 }
 
+enum Slot {
+    Awaiting(Pending),
+    Complete(Completion),
+}
+
 struct Completion {
     end: OutputPosition,
     outcome: std::result::Result<Answer, Status>,
@@ -246,8 +251,8 @@ pub struct Session {
     /// All bytes ever handed to the driver from `output`.
     sent: u64,
     next_id: u32,
-    pending: HashMap<RequestId, Pending>,
-    replies: HashMap<RequestId, Completion>,
+    slots: HashMap<RequestId, Slot>,
+    awaiting: usize,
     reply_bytes: usize,
     extensions: Option<Extensions>,
     completed: u64,
@@ -264,8 +269,8 @@ impl fmt::Debug for Session {
             .field("output", &Hidden(self.output.len()))
             .field("written", &self.written)
             .field("sent", &self.sent)
-            .field("pending", &self.pending.len())
-            .field("replies", &self.replies.len())
+            .field("pending", &self.awaiting)
+            .field("replies", &(self.slots.len() - self.awaiting))
             .field("completed", &self.completed)
             .field("ended", &self.ended)
             .finish_non_exhaustive()
@@ -311,8 +316,8 @@ impl Session {
             written: 0,
             sent: 0,
             next_id: 0,
-            pending: HashMap::new(),
-            replies: HashMap::new(),
+            slots: HashMap::new(),
+            awaiting: 0,
             reply_bytes: 0,
             extensions: None,
             completed: 0,
@@ -382,7 +387,7 @@ impl Session {
 
     /// Requests that still await a reply.
     pub fn outstanding(&self) -> usize {
-        self.pending.len()
+        self.awaiting
     }
 
     /// Free ordinary request slots. Retained replies occupy slots until taken
@@ -392,12 +397,12 @@ impl Session {
     }
 
     fn used_slots(&self) -> usize {
-        self.pending.len() + self.replies.len()
+        self.slots.len()
     }
 
     /// Whether a reply is here that nobody has taken.
     pub(crate) fn has_replies(&self) -> bool {
-        !self.replies.is_empty()
+        self.slots.len() != self.awaiting
     }
 
     /// Messages received so far. A driver can tell progress by it.
@@ -486,7 +491,8 @@ impl Session {
             operation: request.operation(),
             end,
         };
-        self.pending.insert(id, pending);
+        self.slots.insert(id, Slot::Awaiting(pending));
+        self.awaiting += 1;
         Ok((id, end))
     }
 
@@ -495,7 +501,7 @@ impl Session {
         loop {
             let id = RequestId(self.next_id);
             self.next_id = self.next_id.wrapping_add(1);
-            if !self.pending.contains_key(&id) && !self.replies.contains_key(&id) {
+            if !self.slots.contains_key(&id) {
                 return id;
             }
         }
@@ -551,7 +557,7 @@ impl Session {
 
     fn accept(&mut self, id: u32, reply: Reply, sent: u64) -> Result<()> {
         let id = RequestId(id);
-        let Some(pending) = self.pending.get(&id) else {
+        let Some(Slot::Awaiting(pending)) = self.slots.get(&id) else {
             return Err(protocol(Violation::UnknownReply(id.0)));
         };
         let operation = pending.operation;
@@ -635,11 +641,12 @@ impl Session {
             }
             self.reply_bytes += bytes;
         }
-        self.pending.remove(&id);
+        self.awaiting -= 1;
         if abandoned {
+            self.slots.remove(&id);
             self.discard(completion)?;
         } else {
-            self.replies.insert(id, completion);
+            self.slots.insert(id, Slot::Complete(completion));
         }
         Ok(())
     }
@@ -658,10 +665,14 @@ impl Session {
     }
 
     fn remove_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<Answer, Status>> {
-        if id.session != self.id || self.replies.get(&id.number)?.end != id.end {
+        if id.session != self.id
+            || !matches!(self.slots.get(&id.number),Some(Slot::Complete(reply)) if reply.end==id.end)
+        {
             return None;
         }
-        let reply = self.replies.remove(&id.number)?;
+        let Slot::Complete(reply) = self.slots.remove(&id.number)? else {
+            unreachable!()
+        };
         self.reply_bytes -= reply.bytes();
         Some(reply.outcome)
     }
@@ -707,18 +718,15 @@ impl Session {
     pub(crate) fn awaits_reply(&self) -> bool {
         !self.is_ready() && self.opening <= self.sent
             || self
-                .pending
+                .slots
                 .values()
-                .any(|pending| pending.end.0 <= self.sent)
+                .any(|slot| matches!(slot,Slot::Awaiting(pending) if pending.end.0<=self.sent))
     }
 
     /// Whether the reply to `id` is here and is a refusal.
     pub(crate) fn was_refused<R>(&self, id: Ticket<R>) -> bool {
         id.session == self.id
-            && self
-                .replies
-                .get(&id.number)
-                .is_some_and(|reply| reply.end == id.end && reply.outcome.is_err())
+            && matches!(self.slots.get(&id.number),Some(Slot::Complete(reply)) if reply.end==id.end && reply.outcome.is_err())
     }
 
     /// Give up on every request made so far.
@@ -726,12 +734,24 @@ impl Session {
     /// The server still carries them out, and their replies are still checked.
     /// A handle that comes back is closed.
     pub fn abandon_all(&mut self) -> Result<()> {
-        for pending in self.pending.values_mut() {
-            pending.abandoned = true;
-        }
+        let mut handles = Vec::new();
+        self.slots.retain(|_, slot| match slot {
+            Slot::Awaiting(pending) => {
+                pending.abandoned = true;
+                true
+            }
+            Slot::Complete(reply) => {
+                if let Ok(Answer::Handle(handle)) =
+                    std::mem::replace(&mut reply.outcome, Ok(Answer::Done))
+                {
+                    handles.push(handle);
+                }
+                false
+            }
+        });
         self.reply_bytes = 0;
-        for (_, reply) in std::mem::take(&mut self.replies) {
-            self.discard(reply)?;
+        for handle in handles {
+            self.close_abandoned(&handle)?;
         }
         Ok(())
     }
