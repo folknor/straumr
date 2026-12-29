@@ -316,42 +316,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `codec/mod.rs::with_len_u8/u16/u24` assert on overflow. Outgoing ALPN names, session IDs, extension blocks, signatures and staples mostly travel as unchecked vectors after validation elsewhere. Give locally emitted fields checked sizes and make larger containers calculate their length from the same framing used to encode. Keep the tighter configured ALPN budget separate from the wire maximum. I saw no reason to remove the final assertions.
 
-## HND-047 - The header of a handshake message is written by hand in several places
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**The codec has several handshake writers.** `codec/handshake.rs::encode_handshake` already owns type, u24 length and capacity for Finished and other messages. Both hellos and `codec/handshake12.rs`'s server and client key exchange, certificate request and ServerHelloDone still write the type and length themselves. Even the empty ServerHelloDone repeats the four-byte capacity. `crypto/hash.rs::replace_with_message_hash` builds another header using 4, 254 and two zero bytes. The synthetic message belongs only in the transcript. Give it a dedicated codec constructor without adding it to accepted messages. Route the variable-sized writers through the common encoder. Keep the fixed array for KeyUpdate, derive its length from `HANDSHAKE_HEADER_LEN + 1` and compare it to the common encoder for both flags. Extend `tls-engine-handshake-framing` beyond `conn/` to catch hand-built headers in crypto and the codec outside the owner. Allow explicit fixture bytes and retain the independent transcript example, adding the other hash width.
-
-## HND-048 - The TLS 1.2 key exchange parameters are serialized twice
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**TLS 1.2 parameters are serialized twice.** In `codec/handshake12.rs`, `signed_message` and `ServerKeyExchange::encode` both write named curve, group and length-prefixed point. They agree today through two different sequences of primitive calls. The randoms go only in the signing input and the signature fields only in the message. Give the shared segment one writer or one encoded value used by both. Test byte equality of the segment in the two outputs across supported groups, alongside the independent `signed_message_layout` example.
-
-## HND-049 - Empty messages are checked in two places
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Empty messages have two validation owners.** `conn/client12.rs::check_hello_request` checks the empty body and constructs a field error in the engine. `codec/handshake12.rs::ServerHelloDone::decode` does the equivalent in the codec. HelloRequest itself only exists under `cfg(test)` as an encoder. Give the codec a shared empty-body decoder parameterized by message and keep the response decision in the client. Test both message names and exact error fields for an extra byte. A typed decoder makes this enforceable.
-
-## HND-050 - The levels of an alert have two number tables
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Alert levels have two number tables.** `error.rs::AlertLevel` fixes Warning and Fatal at 1 and 2. `codec/alert.rs` casts those discriminants on output and matches literal 1 and 2 on input. They agree. Generate the conversion from one declaration or compare against the named discriminants. Keep the exhaustive byte test with independent wire expectations. The version-specific classification already has a single owner in `InboundAlertPolicy`.
-
-## HND-051 - The names of handshake messages for diagnostics are a second list
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`HandshakeMessage::of` in `fault.rs` lists the codec's raw `hs_type` constants again with an unknown fallback. A new constant can lack a diagnostic name. Generate the constants and decoding from one message registry, retaining the shared ServerHello and retry type byte. The current test samples the mapping. Likewise the X.509 OID uniqueness check in `signature_registry/mod.rs::an_oid_names_one_algorithm` is runtime test coverage where TLS scheme overlap already has compile-time coverage. Keep the independent spelling and verification vectors even if uniqueness moves to compilation.
-
-## HND-052 - A received message has a kind, a body and raw bytes that are not tied together
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`codec/handshake.rs::hs_type` is a module of bytes. `conn/engine.rs::Received` has independently accessible kind, body and raw bytes. `read_handshake` returns the first body's slice, while `Received::read` keeps the entire argument as raw. Today `HandshakeReassembly::pop` supplies exactly one message. Make that guarantee local by yielding an exact framed message from reassembly, with a private constructor, a wire kind including unknown values and body and transcript views of the same extent. Keep the distinction between a wire ServerHello and its later interpretation as a retry. Synthetic message_hash belongs only in the transcript.
-
 ## HND-053 - A TLS 1.2 suite and a TLS 1.3 suite have one type
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

@@ -73,12 +73,7 @@ impl Transcript {
     /// §4.4.1).
     pub(crate) fn replace_with_message_hash(&mut self) {
         let h = self.alg.hash(&self.buf);
-        let mut synthetic = Vec::with_capacity(4 + h.as_slice().len());
-        synthetic.push(254); // message_hash
-        synthetic.extend_from_slice(&[0, 0]);
-        synthetic.push(h.len());
-        synthetic.extend_from_slice(h.as_slice());
-        self.buf = synthetic;
+        self.buf = crate::tls::codec::message_hash(h.as_slice());
     }
 }
 
@@ -119,6 +114,16 @@ mod tests {
 
     #[test]
     fn message_hash_rewrite() {
+        use straumr_crypto::hash::Sha384;
+        let mut wide = Transcript::new().with_alg(HashAlg::Sha384);
+        wide.update(b"client hello 1");
+        wide.replace_with_message_hash();
+        let mut expected = alloc::vec![254u8, 0, 0, 48];
+        expected.extend_from_slice(Sha384::digest(b"client hello 1").as_ref());
+        assert_eq!(
+            wide.current_hash().as_slice(),
+            Sha384::digest(&expected).as_ref()
+        );
         let mut t = Transcript::new().with_alg(HashAlg::Sha256);
         t.update(b"client hello 1");
         let inner = Sha256::digest(b"client hello 1");

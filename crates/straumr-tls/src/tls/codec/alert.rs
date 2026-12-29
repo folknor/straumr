@@ -22,8 +22,8 @@ pub(crate) enum AlertAction {
 impl AlertLevel {
     pub(crate) fn decode(byte: u8) -> Result<Self, Error> {
         match byte {
-            1 => Ok(Self::Warning),
-            2 => Ok(Self::Fatal),
+            level if level == Self::Warning as u8 => Ok(Self::Warning),
+            level if level == Self::Fatal as u8 => Ok(Self::Fatal),
             _ => Err(RecordRule::AlertLevel.into()),
         }
     }

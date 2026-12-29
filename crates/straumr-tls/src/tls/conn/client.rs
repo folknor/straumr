@@ -444,9 +444,9 @@ impl Side for Client13 {
     ///   the write key plus an outgoing reply (`update_not_requested`).
     /// * Anything else fails with `unexpected_message`.
     fn on_post_handshake(records: &mut ConnectionCore, message: Received<'_>) -> Result<(), Error> {
-        match message.kind {
-            hs_type::NEW_SESSION_TICKET => validate_new_session_ticket(message.body),
-            hs_type::KEY_UPDATE => records.receive_key_update(message.body),
+        match message.kind() {
+            hs_type::NEW_SESSION_TICKET => validate_new_session_ticket(message.body()),
+            hs_type::KEY_UPDATE => records.receive_key_update(message.body()),
             _ => Err(Fault::AfterFinished(message.name()).into()),
         }
     }
@@ -496,7 +496,7 @@ fn on_server_hello(
     message: Received<'_>,
 ) -> Step<Client13> {
     message.require(hs_type::SERVER_HELLO, Due::ServerHello)?;
-    let sh = ServerHello::decode(message.body)?;
+    let sh = ServerHello::decode(message.body())?;
     if is_hello_retry_request(&sh.random) {
         cx.records
             .require_handshake_boundary(Message::HelloRetryRequest)?;
@@ -594,7 +594,7 @@ fn on_server_hello(
 
     let mut schedule = KeySchedule::new(suite.id);
     schedule.enter_handshake(&shared);
-    transcript.update(message.raw);
+    transcript.update(message.raw());
     let th = transcript.current_hash();
     let client = Box::new(schedule.client_handshake_traffic_secret(&th));
     let secret = schedule.server_handshake_traffic_secret(&th);
@@ -695,7 +695,7 @@ fn on_hello_retry_request(
     // RFC 8446 §4.4.1: replace ClientHello1 with its synthetic message_hash.
     let mut transcript = transcript.with_alg(suite.hash);
     transcript.replace_with_message_hash();
-    transcript.update(message.raw);
+    transcript.update(message.raw());
 
     let Offered {
         random,
@@ -733,7 +733,7 @@ fn on_encrypted_extensions(
     const THIS: Message = Message::EncryptedExtensions;
     message.require(hs_type::ENCRYPTED_EXTENSIONS, Due::EncryptedExtensions)?;
     let common = &cx.side.config.common;
-    let EncryptedExtensions(extensions) = EncryptedExtensions::decode(message.body)?;
+    let EncryptedExtensions(extensions) = EncryptedExtensions::decode(message.body())?;
     check_responses(&keyed.extensions, &extensions, THIS)?;
     let mut alpn = None;
     for (ty, body) in &extensions {
@@ -764,7 +764,7 @@ fn on_encrypted_extensions(
     }
 
     cx.observed.alpn = alpn;
-    keyed.transcript.update(message.raw);
+    keyed.transcript.update(message.raw());
     let next = ClientState::Certificate(keyed, CertificateAnswer::NotAsked);
     Ok(Progress::Continue(next))
 }
@@ -777,7 +777,7 @@ fn on_certificate(
 ) -> Step<Client13> {
     let asked = !matches!(answer, CertificateAnswer::NotAsked);
     // mTLS: the server's `CertificateRequest` may precede `Certificate`.
-    if message.kind == hs_type::CERTIFICATE_REQUEST {
+    if message.kind() == hs_type::CERTIFICATE_REQUEST {
         // RFC 8446 §4.3.2: at most one CertificateRequest precedes the
         // server `Certificate` in the handshake flow. A second one here
         // is a protocol violation - reject it like any other unexpected
@@ -785,14 +785,16 @@ fn on_certificate(
         if asked {
             return Err(Fault::Repeated(Message::CertificateRequest).into());
         }
-        let request = super::peer::parse_certificate_request_13(message.body)?;
+        let request = super::peer::parse_certificate_request_13(message.body())?;
         let answer = cx.side.config.common.identity.as_ref().and_then(|own| {
             let scheme = own.negotiate(ProtocolVersion::TLSv1_3, &request.signature_algorithms)?;
             Some(CertificateAnswer::Under(scheme, Arc::clone(own)))
         });
         #[cfg(test)]
-        cx.side.certificate_request.extend_from_slice(message.body);
-        keyed.transcript.update(message.raw);
+        cx.side
+            .certificate_request
+            .extend_from_slice(message.body());
+        keyed.transcript.update(message.raw());
         let answer = answer.unwrap_or(CertificateAnswer::Without);
         return Ok(Progress::Continue(ClientState::Certificate(keyed, answer)));
     }
@@ -805,7 +807,7 @@ fn on_certificate(
     message.require(hs_type::CERTIFICATE, due)?;
     let role = straumr_diagnostics::TlsRole::Client;
     let format = CertificateFormat::Tls13Server;
-    let entries = super::peer::certificate_list(message.body, format, role)?;
+    let entries = super::peer::certificate_list(message.body(), format, role)?;
     // Staples are kept as they came, with the certificate they came with:
     // only the judgement knows whether and against what they are judged.
     let mut crl: Option<Vec<u8>> = None;
@@ -834,7 +836,7 @@ fn on_certificate(
         let list = Message::Certificate.field(Field::Certificates);
         return Err(list.breaks(FormRule::Empty));
     };
-    keyed.transcript.update(message.raw);
+    keyed.transcript.update(message.raw());
     let certificates = Box::new(ServerCertificates { chain, ocsp, crl });
     let next = ClientState::CertificateVerify(keyed, answer, certificates);
     Ok(Progress::Continue(next))

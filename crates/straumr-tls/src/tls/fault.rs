@@ -321,30 +321,6 @@ described! {
 }
 
 impl HandshakeMessage {
-    /// By the type byte, which a HelloRetryRequest shares with the ServerHello.
-    pub(crate) fn of(kind: u8) -> Self {
-        use super::codec::hs_type as t;
-        match kind {
-            t::HELLO_REQUEST => Self::HelloRequest,
-            t::CLIENT_HELLO => Self::ClientHello,
-            t::SERVER_HELLO => Self::ServerHello,
-            t::NEW_SESSION_TICKET => Self::NewSessionTicket,
-            t::END_OF_EARLY_DATA => Self::EndOfEarlyData,
-            t::ENCRYPTED_EXTENSIONS => Self::EncryptedExtensions,
-            t::CERTIFICATE => Self::Certificate,
-            t::SERVER_KEY_EXCHANGE => Self::ServerKeyExchange,
-            t::CERTIFICATE_REQUEST => Self::CertificateRequest,
-            t::SERVER_HELLO_DONE => Self::ServerHelloDone,
-            t::CERTIFICATE_VERIFY => Self::CertificateVerify,
-            t::CLIENT_KEY_EXCHANGE => Self::ClientKeyExchange,
-            t::FINISHED => Self::Finished,
-            t::CERTIFICATE_STATUS => Self::CertificateStatus,
-            t::KEY_UPDATE => Self::KeyUpdate,
-            t::COMPRESSED_CERTIFICATE => Self::CompressedCertificate,
-            kind => Self::Unknown(kind),
-        }
-    }
-
     pub(crate) fn field(self, field: HandshakeField) -> Place {
         Place(self, field)
     }

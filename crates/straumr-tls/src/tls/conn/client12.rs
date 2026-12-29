@@ -40,7 +40,7 @@ use crate::tls::crypto::{Transcript, lookup_tls12};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::plan::ClientPlan;
 use crate::tls::{
-    CertificateMessageLimit, Due, Error, ExtensionRule, FormRule, HandshakeField as Field,
+    CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeField as Field,
     HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion, ReferenceName,
     SigningKey, SupportedCipherSuite, VersionFault,
 };
@@ -389,16 +389,6 @@ impl Client12 {
     }
 }
 
-/// `struct { } HelloRequest`: a non-empty body is malformed.
-fn check_hello_request(message: Received<'_>) -> Result<(), Error> {
-    if message.body.is_empty() {
-        Ok(())
-    } else {
-        let place = Message::HelloRequest.field(Field::Body);
-        Err(place.breaks(FormRule::NotEmpty))
-    }
-}
-
 impl Side for Client12 {
     type Records = Records12;
     type State = ClientState12;
@@ -418,8 +408,8 @@ impl Side for Client12 {
     ) -> Step<Self> {
         // It means nothing during a handshake, and RFC 5246 §7.4.1.1 excludes it from the
         // transcript.
-        if message.kind == hs_type::HELLO_REQUEST {
-            check_hello_request(message)?;
+        if message.kind() == hs_type::HELLO_REQUEST {
+            crate::tls::codec::handshake12::empty(Message::HelloRequest, message.body())?;
             return Ok(Progress::Continue(state));
         }
         match state {
@@ -430,23 +420,24 @@ impl Side for Client12 {
                 // caller's verifier are judged together at `ServerKeyExchange`, whose
                 // signature is the first use of the leaf key.
                 let certificates = Box::new(ServerCertificates {
-                    chain: super::peer::server_chain12(message.body)?,
+                    chain: super::peer::server_chain12(message.body())?,
                     ocsp: Vec::new(),
                     crl: None,
                 });
-                running.transcript.update(message.raw);
+                running.transcript.update(message.raw());
                 Ok(Progress::Continue(if status {
                     ClientState12::CertificateStatus(running, certificates)
                 } else {
                     ClientState12::ServerKeyExchange(running, certificates)
                 }))
             }
-            ClientState12::CertificateStatus(mut running, mut certificates) => match message.kind {
+            ClientState12::CertificateStatus(mut running, mut certificates) => match message.kind()
+            {
                 hs_type::CERTIFICATE_STATUS => {
                     let whole = Message::CertificateStatus.field(Field::Body);
-                    let response = ext::parse_certificate_status(message.body, whole)?;
+                    let response = ext::parse_certificate_status(message.body(), whole)?;
                     certificates.ocsp.push(Some(response));
-                    running.transcript.update(message.raw);
+                    running.transcript.update(message.raw());
                     let next = ClientState12::ServerKeyExchange(running, certificates);
                     Ok(Progress::Continue(next))
                 }
@@ -479,10 +470,10 @@ impl Side for Client12 {
 
     /// This client never renegotiates.
     fn on_post_handshake(records: &mut Records12, message: Received<'_>) -> Result<(), Error> {
-        if message.kind != hs_type::HELLO_REQUEST {
+        if message.kind() != hs_type::HELLO_REQUEST {
             return Err(Fault::AfterFinished(message.name()).into());
         }
-        check_hello_request(message)?;
+        crate::tls::codec::handshake12::empty(Message::HelloRequest, message.body())?;
         records.decline_renegotiation()
     }
 }
@@ -502,7 +493,7 @@ fn on_server_hello(
         signing_seed,
     } = offered;
     let common = &cx.side.config.common;
-    let sh = ServerHello::decode(message.body)?;
+    let sh = ServerHello::decode(message.body())?;
 
     // What we still need to guard against is the server selecting TLS 1.3
     // via the `supported_versions` extension. If we see that, the server
@@ -594,7 +585,7 @@ fn on_server_hello(
 
     // Pin the negotiated hash on the transcript now that we know it.
     let mut transcript = transcript.with_alg(suite.hash);
-    transcript.update(message.raw);
+    transcript.update(message.raw());
     cx.records.hello_received();
     if let Some((peer, ours)) = limits {
         cx.records.peer_record_size_limit = Some(peer);
@@ -664,7 +655,7 @@ fn on_server_hello_done(
     let asked = !matches!(answer, CertificateAnswer12::NotAsked);
     // mTLS: a `CertificateRequest` (RFC 5246 §7.4.4) MAY appear between
     // ServerKeyExchange and ServerHelloDone.
-    if message.kind == hs_type::CERTIFICATE_REQUEST {
+    if message.kind() == hs_type::CERTIFICATE_REQUEST {
         // RFC 5246 §7.4.4 permits exactly one. Every copy of a repeated one would be
         // appended to the
         // transcript, which has no total cap - a
@@ -673,9 +664,9 @@ fn on_server_hello_done(
         if asked {
             return Err(Fault::Repeated(Message::CertificateRequest).into());
         }
-        let request = CertificateRequest12::decode(message.body)?;
+        let request = CertificateRequest12::decode(message.body())?;
         let answer = answer_to(cx.side.config.common.identity.as_ref(), &request)?;
-        exchanged.transcript.update(message.raw);
+        exchanged.transcript.update(message.raw());
         let next = ClientState12::ServerHelloDone(exchanged, answer);
         return Ok(Progress::Continue(next));
     }
@@ -685,8 +676,8 @@ fn on_server_hello_done(
         Due::HelloDoneOrRequest
     };
     message.require(hs_type::SERVER_HELLO_DONE, due)?;
-    let _ = ServerHelloDone::decode(message.body)?;
-    exchanged.transcript.update(message.raw);
+    let _ = ServerHelloDone::decode(message.body())?;
+    exchanged.transcript.update(message.raw());
 
     // Complete ECDHE and compute the premaster.
     let premaster = exchanged

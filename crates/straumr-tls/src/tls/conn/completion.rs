@@ -48,8 +48,8 @@ impl<P: PeerEvidence> PeerFinished<P> {
         message: Received<'_>,
     ) -> Result<Self, Error> {
         message.require(hs_type::FINISHED, Due::Finished)?;
-        secret.verify_finished(&transcript.current_hash(), message.body)?;
-        transcript.update(message.raw);
+        secret.verify_finished(&transcript.current_hash(), message.body())?;
+        transcript.update(message.raw());
         Ok(Self(peer))
     }
 
@@ -63,10 +63,10 @@ impl<P: PeerEvidence> PeerFinished<P> {
         message: Received<'_>,
     ) -> Result<Self, Error> {
         message.require(hs_type::FINISHED, Due::Finished)?;
-        let body = Finished::decode_tls12(message.body)?;
+        let body = Finished::decode_tls12(message.body())?;
         records.check_changed()?;
         keys.verify(P::FINISHED12, transcript, body)?;
-        transcript.update(message.raw);
+        transcript.update(message.raw());
         Ok(Self(peer))
     }
 }

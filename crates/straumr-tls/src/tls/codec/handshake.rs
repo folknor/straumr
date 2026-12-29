@@ -16,40 +16,58 @@ use alloc::vec::Vec;
 
 /// Handshake message type codes.
 pub(crate) mod hs_type {
-    /// `hello_request` (RFC 5246 §7.4.1.1). TLS 1.2 only; body is empty. The
-    /// server uses this to prompt a renegotiation, which the TLS 1.2 client
-    /// declines.
-    pub(crate) const HELLO_REQUEST: u8 = 0;
-    pub(crate) const CLIENT_HELLO: u8 = 1;
-    pub(crate) const SERVER_HELLO: u8 = 2;
-    pub(crate) const NEW_SESSION_TICKET: u8 = 4;
-    /// Never sent or accepted: early data is always declined. Known by name for the error.
-    pub(crate) const END_OF_EARLY_DATA: u8 = 5;
-    pub(crate) const ENCRYPTED_EXTENSIONS: u8 = 8;
-    pub(crate) const CERTIFICATE: u8 = 11;
-    /// `server_key_exchange` (RFC 5246 §7.4.3). TLS 1.2 only.
-    pub(crate) const SERVER_KEY_EXCHANGE: u8 = 12;
-    /// `certificate_status` (RFC 6066 §8). TLS 1.2 only - emitted
-    /// by the server immediately after `Certificate` when the client offered
-    /// `status_request` and the server has an OCSP staple. Body:
-    /// `CertificateStatus = { status_type u8 ‖ response<u24> }`
-    /// where `status_type = 1` (ocsp) and `response` is the DER-encoded
-    /// `OCSPResponse`. In TLS 1.3 the staple rides as a per-cert extension
-    /// rather than as its own handshake message.
-    pub(crate) const CERTIFICATE_STATUS: u8 = 22;
-    /// `certificate_request` (RFC 8446 §4.3.2 / RFC 5246 §7.4.4). Server-emitted
-    /// to demand a client certificate; client replies with `Certificate`
-    /// (possibly empty) and `CertificateVerify`.
-    pub(crate) const CERTIFICATE_REQUEST: u8 = 13;
-    /// `server_hello_done` (RFC 5246 §7.4.5). TLS 1.2 only; body is empty.
-    pub(crate) const SERVER_HELLO_DONE: u8 = 14;
-    pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
-    /// `client_key_exchange` (RFC 5246 §7.4.7). TLS 1.2 only.
-    pub(crate) const CLIENT_KEY_EXCHANGE: u8 = 16;
-    pub(crate) const FINISHED: u8 = 20;
-    pub(crate) const KEY_UPDATE: u8 = 24;
-    /// RFC 8879. Neither offered nor accepted, and known by name for the error.
-    pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
+    use super::Message;
+    macro_rules! messages {
+        ($( $(#[$doc:meta])* $constant:ident = $byte:literal => $name:ident, )+) => {
+            $( $(#[$doc])* pub(crate) const $constant: u8 = $byte; )+
+            impl Message {
+                /// A retry uses the ServerHello type byte.
+                #[deny(unreachable_patterns)]
+                pub(crate) fn of(kind: u8) -> Self {
+                    match kind {
+                        $( $constant => Self::$name, )+
+                        other => Self::Unknown(other),
+                    }
+                }
+            }
+        };
+    }
+    messages! {
+        /// `hello_request` (RFC 5246 §7.4.1.1). TLS 1.2 only; body is empty. The
+        /// server uses this to prompt a renegotiation, which the TLS 1.2 client
+        /// declines.
+        HELLO_REQUEST = 0 => HelloRequest,
+        CLIENT_HELLO = 1 => ClientHello,
+        SERVER_HELLO = 2 => ServerHello,
+        NEW_SESSION_TICKET = 4 => NewSessionTicket,
+        /// Never sent or accepted: early data is always declined. Known by name for the error.
+        END_OF_EARLY_DATA = 5 => EndOfEarlyData,
+        ENCRYPTED_EXTENSIONS = 8 => EncryptedExtensions,
+        CERTIFICATE = 11 => Certificate,
+        /// `server_key_exchange` (RFC 5246 §7.4.3). TLS 1.2 only.
+        SERVER_KEY_EXCHANGE = 12 => ServerKeyExchange,
+        /// `certificate_status` (RFC 6066 §8). TLS 1.2 only - emitted
+        /// by the server immediately after `Certificate` when the client offered
+        /// `status_request` and the server has an OCSP staple. Body:
+        /// `CertificateStatus = { status_type u8 ‖ response<u24> }`
+        /// where `status_type = 1` (ocsp) and `response` is the DER-encoded
+        /// `OCSPResponse`. In TLS 1.3 the staple rides as a per-cert extension
+        /// rather than as its own handshake message.
+        CERTIFICATE_STATUS = 22 => CertificateStatus,
+        /// `certificate_request` (RFC 8446 §4.3.2 / RFC 5246 §7.4.4). Server-emitted
+        /// to demand a client certificate; client replies with `Certificate`
+        /// (possibly empty) and `CertificateVerify`.
+        CERTIFICATE_REQUEST = 13 => CertificateRequest,
+        /// `server_hello_done` (RFC 5246 §7.4.5). TLS 1.2 only; body is empty.
+        SERVER_HELLO_DONE = 14 => ServerHelloDone,
+        CERTIFICATE_VERIFY = 15 => CertificateVerify,
+        /// `client_key_exchange` (RFC 5246 §7.4.7). TLS 1.2 only.
+        CLIENT_KEY_EXCHANGE = 16 => ClientKeyExchange,
+        FINISHED = 20 => Finished,
+        KEY_UPDATE = 24 => KeyUpdate,
+        /// RFC 8879. Neither offered nor accepted, and known by name for the error.
+        COMPRESSED_CERTIFICATE = 25 => CompressedCertificate,
+    }
 }
 
 /// RFC 8446 §4.1.3 downgrade markers in the last eight bytes of ServerHello.random.
@@ -87,6 +105,11 @@ pub(crate) fn read_handshake(bytes: &[u8]) -> Result<(u8, &[u8]), Error> {
     read_header(bytes)
         .and_then(|(kind, len, rest)| Some((kind, rest.get(..len)?)))
         .ok_or(ProtocolFault::CutMessage.into())
+}
+
+/// RFC 8446 §4.4.1. This synthetic type never occurs on the wire.
+pub(crate) fn message_hash(digest: &[u8]) -> Vec<u8> {
+    encode_handshake(254, digest.len(), |body| body.extend_from_slice(digest))
 }
 
 pub(super) fn encode_handshake(
@@ -267,9 +290,7 @@ pub(crate) struct ClientHello {
 impl ClientHello {
     /// Encodes the full handshake message (type + length + body).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::CLIENT_HELLO);
-        with_len_u24(&mut out, |b| {
+        encode_handshake(hs_type::CLIENT_HELLO, 0, |b| {
             put_u16(b, self.legacy_version);
             b.extend_from_slice(&self.random);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
@@ -280,8 +301,7 @@ impl ClientHello {
             });
             with_len_u8(b, |b| b.push(0)); // compression: null only
             encode_extensions(b, &self.extensions);
-        });
-        out
+        })
     }
 
     /// Replace the null method in an encoded ClientHello, keeping the
@@ -293,13 +313,11 @@ impl ClientHello {
         let len = u16::from_be_bytes([body[suites], body[suites + 1]]);
         let at = suites + 2 + usize::from(len);
         assert_eq!(&body[at..at + 2], &[1, 0]);
-        let mut out = alloc::vec![hs_type::CLIENT_HELLO];
-        with_len_u24(&mut out, |b| {
+        encode_handshake(hs_type::CLIENT_HELLO, body.len(), |b| {
             b.extend_from_slice(&body[..at]);
             with_len_u8(b, |v| v.extend_from_slice(methods));
             b.extend_from_slice(&body[at + 2..]);
-        });
-        out
+        })
     }
 
     /// Fallible [`Self::encode`]: returns `Err(Error::Internal(_))` instead of
@@ -367,17 +385,14 @@ impl ServerHello {
     /// Encodes the full handshake message (type + length + body) with the TLS
     /// `legacy_version` `0x0303`.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::SERVER_HELLO);
-        with_len_u24(&mut out, |b| {
+        encode_handshake(hs_type::SERVER_HELLO, 0, |b| {
             put_u16(b, crate::tls::ProtocolVersion::TLSv1_2.as_u16());
             b.extend_from_slice(&self.random);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             put_u16(b, self.cipher_suite.codepoint());
             put_u8(b, 0); // legacy_compression_method
             encode_extensions(b, &self.extensions);
-        });
-        out
+        })
     }
 
     /// Decodes a `ServerHello` from a handshake message body. RFC 8446
@@ -421,7 +436,7 @@ pub(crate) struct KeyUpdate {
 }
 
 impl KeyUpdate {
-    pub(crate) const ENCODED_LEN: usize = 5;
+    pub(crate) const ENCODED_LEN: usize = HANDSHAKE_HEADER_LEN + 1;
 
     pub(crate) fn encode(&self) -> [u8; Self::ENCODED_LEN] {
         [hs_type::KEY_UPDATE, 0, 0, 1, u8::from(self.request_update)]
@@ -479,16 +494,13 @@ pub(crate) struct NewSessionTicket {
 impl NewSessionTicket {
     /// Encodes the full handshake message (type + length + body).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::NEW_SESSION_TICKET);
-        with_len_u24(&mut out, |b| {
+        encode_handshake(hs_type::NEW_SESSION_TICKET, 0, |b| {
             b.extend_from_slice(&self.ticket_lifetime.to_be_bytes());
             b.extend_from_slice(&self.ticket_age_add.to_be_bytes());
             with_len_u8(b, |b| b.extend_from_slice(&self.ticket_nonce));
             with_len_u16(b, |b| b.extend_from_slice(&self.ticket));
             encode_extensions(b, &self.extensions);
-        });
-        out
+        })
     }
 }
 
@@ -675,6 +687,11 @@ mod tests {
     /// The byte of a `KeyUpdate` is judged before what is behind it.
     #[test]
     fn a_key_update_is_one_byte_with_a_known_request() {
+        for request_update in [true, false] {
+            let expected =
+                encode_handshake(hs_type::KEY_UPDATE, 1, |b| b.push(u8::from(request_update)));
+            assert_eq!(KeyUpdate { request_update }.encode().as_slice(), expected);
+        }
         let form = |rule| Err(Message::KeyUpdate.field(Field::Body).breaks(rule));
         for (body, expected) in [
             (

@@ -296,7 +296,7 @@ impl<R: RngCore + CryptoRng> Side for Server12<R> {
     /// This server never renegotiates.
     fn on_post_handshake(records: &mut Records12, message: Received<'_>) -> Result<(), Error> {
         refuse_hello_request(message)?;
-        match message.kind {
+        match message.kind() {
             hs_type::CLIENT_HELLO => records.decline_renegotiation(),
             _ => Err(Fault::AfterFinished(message.name()).into()),
         }
@@ -306,7 +306,7 @@ impl<R: RngCore + CryptoRng> Side for Server12<R> {
 /// RFC 5246 §7.4.1.1: `HelloRequest` is server-emitted only. A client
 /// that sends one to us is misbehaving - reject in every state.
 fn refuse_hello_request(message: Received<'_>) -> Result<(), Error> {
-    if message.kind == hs_type::HELLO_REQUEST {
+    if message.kind() == hs_type::HELLO_REQUEST {
         return Err(Fault::HelloRequestFromClient.into());
     }
     Ok(())
@@ -337,7 +337,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     // longer one with `decode_error`.
     let offer = match read {
         Some(offer) => *offer,
-        None => DecodedHello::decode(message.body)?,
+        None => DecodedHello::decode(message.body())?,
     };
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
@@ -433,7 +433,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
 
     // Pin the transcript hash now that we know the suite.
     let mut transcript = Transcript::new().with_alg(suite.hash);
-    transcript.update(message.raw);
+    transcript.update(message.raw());
     cx.records.hello_received();
 
     // Server random. RFC 8446 §4.1.3: embed the `DOWNGRD\x01` downgrade
@@ -594,7 +594,7 @@ fn on_client_key_exchange<R: RngCore + CryptoRng>(
     message: Received<'_>,
 ) -> Step<Server12<R>> {
     message.require(hs_type::CLIENT_KEY_EXCHANGE, Due::ClientKeyExchange)?;
-    let cke = ClientKeyExchange::decode(message.body)?;
+    let cke = ClientKeyExchange::decode(message.body())?;
 
     // Complete ECDHE and derive the premaster. Our key is of no use after that.
     let premaster = exchanging
@@ -607,7 +607,7 @@ fn on_client_key_exchange<R: RngCore + CryptoRng>(
     } = exchanging;
     drop(own);
 
-    transcript.update(message.raw);
+    transcript.update(message.raw());
     let key_log = cx.side.config.common.key_log.as_ref();
     let (keys, pair) = Keys12::derive(hello, premaster, &transcript, key_log);
     let keyed = Box::new(Keyed12 {

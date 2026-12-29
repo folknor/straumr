@@ -437,8 +437,8 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
     /// RFC 8446 §4.6: only `KeyUpdate` is accepted from the client. Anything else, including
     /// post-handshake `Certificate` / `CertificateVerify`, is unexpected.
     fn on_post_handshake(records: &mut ConnectionCore, message: Received<'_>) -> Result<(), Error> {
-        match message.kind {
-            hs_type::KEY_UPDATE => records.receive_key_update(message.body),
+        match message.kind() {
+            hs_type::KEY_UPDATE => records.receive_key_update(message.body()),
             _ => Err(Fault::AfterFinished(message.name()).into()),
         }
     }
@@ -477,7 +477,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
         .require_handshake_boundary(Message::ClientHello)?;
     let offer = match read {
         Some(offer) => *offer,
-        None => DecodedHello::decode(message.body)?,
+        None => DecodedHello::decode(message.body())?,
     };
     let config = Arc::clone(&cx.side.config);
     let ch = &offer.hello;
@@ -595,7 +595,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
             (group, Transcript::new().with_alg(suite.hash), false)
         }
     };
-    transcript.update(message.raw);
+    transcript.update(message.raw());
     // In answer to CH1: CH2 cannot offer early data (see above).
     // RFC 8446 §4.2.10: a client that offers early data is already sending it,
     // right behind its ClientHello, and we have no key for it. A server that

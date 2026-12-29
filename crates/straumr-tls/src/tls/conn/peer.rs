@@ -252,7 +252,7 @@ impl ServerCertificates {
             signature,
             &common.signature_policy,
         )?;
-        transcript.update(message.raw);
+        transcript.update(message.raw());
         Ok(VerifiedServer {
             certificates: self,
             scheme,
@@ -272,7 +272,7 @@ impl ServerCertificates {
     ) -> Result<(VerifiedServer, ServerKeyExchange), Error> {
         const THIS: HandshakeMessage = HandshakeMessage::ServerKeyExchange;
         message.require(hs_type::SERVER_KEY_EXCHANGE, Due::ServerKeyExchange)?;
-        let exchange = ServerKeyExchange::decode(message.body)?;
+        let exchange = ServerKeyExchange::decode(message.body())?;
         if !groups.contains(&exchange.group) {
             return Err(ProtocolFault::UnofferedGroup12.into());
         }
@@ -313,7 +313,7 @@ impl ServerCertificates {
             &exchange.signature,
             &common.signature_policy,
         )?;
-        transcript.update(message.raw);
+        transcript.update(message.raw());
         let server = VerifiedServer {
             certificates: self,
             scheme: exchange.scheme,
@@ -330,7 +330,7 @@ fn verify_message13<'a>(
     offered: &[SignatureScheme],
 ) -> Result<CertificateVerify<'a>, Error> {
     message.require(hs_type::CERTIFICATE_VERIFY, Due::CertificateVerify)?;
-    let verify = CertificateVerify::decode(message.body)?;
+    let verify = CertificateVerify::decode(message.body())?;
     if verify.scheme.is_rsa_pkcs1() {
         return Err(ProtocolFault::Pkcs1Signature.into());
     }
@@ -449,7 +449,7 @@ impl CertificateRequested {
     ) -> Result<ClientAnswer, Error> {
         // Nor a `CompressedCertificate` (RFC 8879): we never ask for one.
         message.require(hs_type::CERTIFICATE, Due::Certificate)?;
-        let list = certificate_list(message.body, format, TlsRole::Server)?;
+        let list = certificate_list(message.body(), format, TlsRole::Server)?;
         let answer = match CertChain::new(list.into_chain()) {
             None if self.auth.required => return Err(Error::CertificateRequired),
             None => ClientAnswer::Nothing(ClientIdentity(None)),
@@ -462,7 +462,7 @@ impl CertificateRequested {
                 })
             }
         };
-        transcript.update(message.raw);
+        transcript.update(message.raw());
         Ok(answer)
     }
 }
@@ -492,7 +492,7 @@ impl JudgedClient {
         let CertificateVerify { scheme, signature } = verify_message13(message, offered)?;
         let content = certificate_verify_content(false, transcript.current_hash().as_slice());
         self.verify(ProtocolVersion::TLSv1_3, scheme, &content, signature)?;
-        transcript.update(message.raw);
+        transcript.update(message.raw());
         Ok(self.proven(scheme))
     }
 
@@ -507,13 +507,13 @@ impl JudgedClient {
     ) -> Result<ClientIdentity, Error> {
         const THIS: HandshakeMessage = HandshakeMessage::CertificateVerify;
         message.require(hs_type::CERTIFICATE_VERIFY, Due::CertificateVerify)?;
-        let CertificateVerify { scheme, signature } = CertificateVerify::decode(message.body)?;
+        let CertificateVerify { scheme, signature } = CertificateVerify::decode(message.body())?;
         if !offered.contains(&scheme) {
             return Err(ProtocolFault::UnofferedScheme(THIS).into());
         }
         let content = transcript.buffered_bytes();
         self.verify(ProtocolVersion::TLSv1_2, scheme, content, signature)?;
-        transcript.update(message.raw);
+        transcript.update(message.raw());
         Ok(self.proven(scheme))
     }
 

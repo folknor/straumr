@@ -93,28 +93,54 @@ pub(crate) struct KeyUpdates {
     pub(crate) sent: u64,
 }
 
+#[test]
+fn received_covers_exactly_one_frame() {
+    let pair = &[255, 0, 0, 1, 7, 20, 0, 0, 0];
+    let first = Received::read(&pair[..5]).unwrap();
+    assert_eq!(first.name(), HandshakeMessage::Unknown(255));
+    assert_eq!(first.body(), &[7]);
+    assert_eq!(first.raw(), &pair[..5]);
+    assert!(Received::read(pair).is_err());
+    assert!(Received::read(&pair[..4]).is_err());
+}
+
 /// A handshake message of the peer.
 #[derive(Clone, Copy)]
 pub(crate) struct Received<'a> {
-    pub(super) kind: u8,
-    pub(super) body: &'a [u8],
-    /// With its header, as the transcript has it.
-    pub(super) raw: &'a [u8],
+    /// Exactly one framed message, including the bytes hashed by the transcript.
+    raw: &'a [u8],
 }
 
 impl<'a> Received<'a> {
     pub(super) fn read(raw: &'a [u8]) -> Result<Self, Error> {
         let (kind, body) = read_handshake(raw)?;
-        Ok(Self { kind, body, raw })
+        if body.len() + crate::tls::codec::HANDSHAKE_HEADER_LEN != raw.len() {
+            return Err(HandshakeMessage::of(kind)
+                .field(crate::tls::HandshakeField::Body)
+                .breaks(crate::tls::FormRule::Trailing));
+        }
+        Ok(Self { raw })
+    }
+
+    pub(super) fn kind(self) -> u8 {
+        self.raw[0]
+    }
+
+    pub(super) fn body(self) -> &'a [u8] {
+        &self.raw[crate::tls::codec::HANDSHAKE_HEADER_LEN..]
+    }
+
+    pub(super) fn raw(self) -> &'a [u8] {
+        self.raw
     }
 
     pub(super) fn name(&self) -> HandshakeMessage {
-        HandshakeMessage::of(self.kind)
+        HandshakeMessage::of(self.kind())
     }
 
     /// Refuses any other message than one of `kind`, which is what was `due`.
     pub(super) fn require(&self, kind: u8, due: Due) -> Result<(), Error> {
-        if self.kind == kind {
+        if self.kind() == kind {
             Ok(())
         } else {
             Err(self.out_of_turn(due))

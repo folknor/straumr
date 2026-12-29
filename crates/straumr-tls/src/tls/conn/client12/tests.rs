@@ -3,7 +3,7 @@ use crate::test_dates::validity;
 use crate::tls::conn::engine::Phase;
 use crate::tls::conn::{host, loopback};
 use crate::tls::refusal::expect::*;
-use crate::tls::{AlertDescription, ContentType, ProtocolFault, RecordRule};
+use crate::tls::{AlertDescription, ContentType, FormRule, ProtocolFault, RecordRule};
 
 fn extension(ty: ExtensionType, rule: ExtensionRule) -> Error {
     ProtocolFault::Extension(Message::ServerHello, ty, rule).into()

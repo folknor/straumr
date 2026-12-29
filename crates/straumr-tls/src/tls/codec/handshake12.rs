@@ -7,8 +7,9 @@
 //! cannot accidentally cross-pollinate.
 
 use super::{
-    Cursor, NamedGroup, SignatureScheme, handshake::hs_type, put_u8, put_u16, with_len_u8,
-    with_len_u16, with_len_u24,
+    Cursor, NamedGroup, SignatureScheme,
+    handshake::{encode_handshake, hs_type},
+    put_u8, put_u16, with_len_u8, with_len_u16,
 };
 use crate::tls::{
     Error, FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault,
@@ -58,16 +59,11 @@ pub(crate) struct ServerKeyExchange {
 impl ServerKeyExchange {
     /// Encodes the full handshake message (type + u24 length + body).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::SERVER_KEY_EXCHANGE);
-        with_len_u24(&mut out, |b| {
-            put_u8(b, NAMED_CURVE);
-            put_u16(b, self.group.codepoint());
-            with_len_u8(b, |p| p.extend_from_slice(&self.point));
+        encode_handshake(hs_type::SERVER_KEY_EXCHANGE, 0, |b| {
+            write_parameters(b, self.group, &self.point);
             put_u16(b, self.scheme.codepoint());
             with_len_u16(b, |s| s.extend_from_slice(&self.signature));
-        });
-        out
+        })
     }
 
     /// Decodes a `ServerKeyExchange` from a handshake-message body (the bytes
@@ -115,10 +111,14 @@ pub(crate) fn signed_message(
     let mut out = Vec::with_capacity(32 + 32 + 1 + 2 + 1 + point.len());
     out.extend_from_slice(client_random);
     out.extend_from_slice(server_random);
-    out.push(NAMED_CURVE);
-    out.extend_from_slice(&group.codepoint().to_be_bytes());
-    with_len_u8(&mut out, |p| p.extend_from_slice(point));
+    write_parameters(&mut out, group, point);
     out
+}
+
+fn write_parameters(out: &mut Vec<u8>, group: NamedGroup, point: &[u8]) {
+    put_u8(out, NAMED_CURVE);
+    put_u16(out, group.codepoint());
+    with_len_u8(out, |p| p.extend_from_slice(point));
 }
 
 /// `opaque point <1..2^8-1>` (RFC 8422 section 5.4). Whether it is any good is up to the
@@ -143,12 +143,9 @@ pub(crate) struct ClientKeyExchange {
 impl ClientKeyExchange {
     /// Encodes the full handshake message (type + u24 length + body).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::CLIENT_KEY_EXCHANGE);
-        with_len_u24(&mut out, |b| {
+        encode_handshake(hs_type::CLIENT_KEY_EXCHANGE, 0, |b| {
             with_len_u8(b, |p| p.extend_from_slice(&self.point));
-        });
-        out
+        })
     }
 
     /// Decodes a `ClientKeyExchange` from a handshake-message body.
@@ -190,9 +187,7 @@ pub(crate) struct CertificateRequest12 {
 impl CertificateRequest12 {
     /// Encodes the full handshake message (type + u24 length + body).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u8(&mut out, hs_type::CERTIFICATE_REQUEST);
-        with_len_u24(&mut out, |b| {
+        encode_handshake(hs_type::CERTIFICATE_REQUEST, 0, |b| {
             with_len_u8(b, |t| t.extend_from_slice(&self.cert_types));
             with_len_u16(b, |s| {
                 for sch in &self.sig_schemes {
@@ -204,8 +199,7 @@ impl CertificateRequest12 {
                     with_len_u16(cas, |d| d.extend_from_slice(ca));
                 }
             });
-        });
-        out
+        })
     }
 
     /// Decodes a `CertificateRequest12` from a handshake-message body.
@@ -258,20 +252,21 @@ pub(crate) struct ServerHelloDone;
 impl ServerHelloDone {
     /// Encodes the 4-byte handshake header (type = 14, length = 0).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4);
-        put_u8(&mut out, hs_type::SERVER_HELLO_DONE);
-        with_len_u24(&mut out, |_| {});
-        out
+        encode_handshake(hs_type::SERVER_HELLO_DONE, 0, |_| {})
     }
 
     /// Decodes a `ServerHelloDone` body - must be empty.
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
-        if !body.is_empty() {
-            let place = Message::ServerHelloDone.field(Field::Body);
-            return Err(place.breaks(FormRule::NotEmpty));
-        }
+        empty(Message::ServerHelloDone, body)?;
         Ok(ServerHelloDone)
     }
+}
+
+pub(crate) fn empty(message: Message, body: &[u8]) -> Result<(), Error> {
+    if !body.is_empty() {
+        return Err(message.field(Field::Body).breaks(FormRule::NotEmpty));
+    }
+    Ok(())
 }
 
 /// `HelloRequest` (RFC 5246 §7.4.1.1). Empty body. Our server never sends it.
@@ -284,10 +279,7 @@ pub(crate) struct HelloRequest;
 impl HelloRequest {
     /// Encodes the 4-byte handshake header (type = 0, length = 0).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4);
-        put_u8(&mut out, hs_type::HELLO_REQUEST);
-        with_len_u24(&mut out, |_| {});
-        out
+        encode_handshake(hs_type::HELLO_REQUEST, 0, |_| {})
     }
 }
 
@@ -484,12 +476,32 @@ mod tests {
 
     #[test]
     fn hello_request_encode() {
+        let place = Message::HelloRequest.field(Field::Body);
+        assert_eq!(
+            empty(Message::HelloRequest, &[1]),
+            Err(place.breaks(FormRule::NotEmpty))
+        );
         let bytes = HelloRequest.encode();
         assert_eq!(bytes, alloc::vec![hs_type::HELLO_REQUEST, 0, 0, 0]);
     }
 
     #[test]
     fn signed_message_layout() {
+        for (group, length) in [
+            (NamedGroup::SECP256R1, 65),
+            (NamedGroup::SECP384R1, 97),
+            (NamedGroup::X25519, 32),
+        ] {
+            let exchange = ServerKeyExchange {
+                group,
+                point: alloc::vec![4; length],
+                scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
+                signature: alloc::vec![2; 72],
+            };
+            let signed = signed_message(&[11; 32], &[22; 32], group, &exchange.point);
+            let body = parse_one(&exchange.encode(), hs_type::SERVER_KEY_EXCHANGE);
+            assert_eq!(&signed[64..], &body[..4 + length]);
+        }
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
         let point = [0x04u8, 0xaa, 0xbb, 0xcc];
