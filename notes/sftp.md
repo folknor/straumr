@@ -243,12 +243,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 # Local files
 
-## SFT-038 - Work on local files goes on after its session
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Outstanding blocking work is not bounded by session lifetime.** Tokio download steps and upload opens use `spawn_blocking`. Queued download jobs carry a Work buffer and a Weak call token. They skip mutation after cancellation but remain queued until dispatched. Upload opens have no cancellation check once submitted. Repeated cancellations behind a busy pool can leave many jobs and already-started filesystem calls can hang. The gate orders steps, not admission. Acquire a bounded permit before submission, retain it in the job and check liveness before an upload open too. Extend the single-worker fixtures in `tests/suite/on_tokio/local_files.rs` to count queued and executed jobs across cancellations. There is no portable test or type that guarantees a filesystem call will finish.
-
 ## SFT-039 - A relative path means another file after a change of directory
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
@@ -278,12 +272,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
 **Timestamp equality is limited evidence.** `Times` and download comparison use whole Unix seconds and optional size. Same-size edits within one timestamp tick can pass and a server that omits the initial size can switch the default download to EOF mode with no final comparison. The checkpoint docs already warn about the former. The README's statement about detecting changes omits these conditions. Describe the actual comparison matrix and expose which evidence was available. Test absent fields appearing and disappearing, same-second equality and changes between checkpoints. A test cannot prove file identity from these fields. Separately `local::open_tests::a_file_is_cut_only_if_it_is_too_long` relies on a writable, exactly round-trippable timestamp and truncation changing it. Test the decision through a recorded set-length action and leave timestamp behavior to a host capability test.
-
-## SFT-045 - Local file work and the policy of transfers are mixed
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`local.rs` already shares the regular-file checks, positioning and conditional truncation. Keep both metadata checks. They concern different objects in time. Separate the gate registry and Tokio work scheduler from those operations. Model TokioFile as Idle, Running or Failed instead of two options with a prose fallback. Preserve lazy open on first write or flush, cancellation before a worker starts, and gate acquisition on the worker. The gate is keyed by absolute path spelling and orders outstanding steps. It does not identify aliases of a file or serialize entire transfers.
 
 # Starting ssh
 
