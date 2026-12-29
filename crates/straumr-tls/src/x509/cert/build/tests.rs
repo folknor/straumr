@@ -806,7 +806,7 @@ fn what_a_ca_issues_has_its_exact_name() {
         let chain = [cert.to_der().to_vec()];
         policy.verify_server_path(&chain, &now).unwrap();
 
-        let mut list = CrlBuilder::new(&name, from, until).unwrap();
+        let mut list = CrlBuilder::new(&name, 1.into(), from, until).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             from,

@@ -8,6 +8,18 @@ use core::ops::Range;
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
 use straumr_crypto::keys::AnyPublicKey;
 
+/// The three common DER fields before the enclosing SEQUENCE.
+/// OCSP may append certificates after the signature.
+pub(super) fn signed_fields(
+    mut tbs: alloc::vec::Vec<u8>,
+    algorithm: &[u8],
+    signature: &[u8],
+) -> alloc::vec::Vec<u8> {
+    tbs.extend_from_slice(algorithm);
+    tbs.extend_from_slice(&straumr_crypto::der::encode_bit_string(signature));
+    tbs
+}
+
 /// The three fields, each framed as what it is.
 ///
 /// This is enough to look at what was signed. Whoever goes on to judge it asks for

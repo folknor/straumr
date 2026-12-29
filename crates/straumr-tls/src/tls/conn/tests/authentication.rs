@@ -115,6 +115,7 @@ fn stapled_crl_no_revocation() {
     let signer = CertSigner::Rsa(&signer_key);
     let crl = CrlBuilder::new(
         &ca_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -151,6 +152,7 @@ fn stapled_crl_revokes_leaf() {
     let signer = CertSigner::Rsa(&signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -211,6 +213,7 @@ fn stapled_crl_skipped_when_verification_disabled() {
     let signer = CertSigner::Rsa(&signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )

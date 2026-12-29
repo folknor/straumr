@@ -47,7 +47,7 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         unsupported
     );
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
-    let crl = CrlBuilder::new(&name, now, Time::utc(2099, 1, 1, 0, 0, 0))
+    let crl = CrlBuilder::new(&name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
         .unwrap()
         .sign(&signer)
         .unwrap();

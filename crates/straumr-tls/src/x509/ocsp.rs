@@ -80,10 +80,12 @@ use super::{
     SignatureAlgId, SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
+#[cfg(test)]
+use straumr_crypto::der::encode_bit_string;
 use straumr_crypto::der::{
-    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, algorithm_identifier, encode_bit_string,
-    encode_context, encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv,
-    pem_decode, pem_encode, tag,
+    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, algorithm_identifier, encode_context,
+    encode_integer, encode_octet_string, encode_oid, encode_sequence, encode_tlv, pem_decode,
+    pem_encode, tag,
 };
 use straumr_crypto::hash::{sha1, sha256, sha384, sha512};
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
@@ -1472,10 +1474,7 @@ impl PreparedOcsp {
 
     fn assemble(self, signature: &[u8]) -> Vec<u8> {
         // BasicOCSPResponse SEQUENCE { tbs, sigAlg, signature, [0] certs OPTIONAL }.
-        let mut bocsp = Vec::new();
-        bocsp.extend_from_slice(&self.tbs);
-        bocsp.extend_from_slice(&self.algid);
-        bocsp.extend_from_slice(&encode_bit_string(signature));
+        let mut bocsp = super::signed::signed_fields(self.tbs, &self.algid, signature);
         if !self.certs.is_empty() {
             // certs [0] EXPLICIT SEQUENCE OF Certificate.
             let certs_seq = encode_sequence(&self.certs.concat());

@@ -409,9 +409,13 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
     let good = issuing.leaf(&leaf_key, &names, LEAF_SERIAL)?;
     let revoked = issuing.leaf(&leaf_key, &names, REVOKED_SERIAL)?;
 
-    let mut list = CrlBuilder::new(&issuing.name, time(2026, 5, 31), time(2026, 6, 10))
-        .map_err(failed("CRL"))?;
-    list.crl_number(4711.into());
+    let mut list = CrlBuilder::new(
+        &issuing.name,
+        4711.into(),
+        time(2026, 5, 31),
+        time(2026, 6, 10),
+    )
+    .map_err(failed("CRL"))?;
     let mut seen = BTreeSet::new();
     for i in 0..CRL_ENTRIES {
         let reason = reasons.then(|| REASONS[i % REASONS.len()]);

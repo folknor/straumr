@@ -668,7 +668,8 @@ fn a_response_is_judged_by_whoever_it_names() {
     let der = |cert: &Certificate| cert.to_der().to_vec();
     let mut crls = crate::tls::CrlStore::new();
     let mut list =
-        crate::x509::CrlBuilder::new(&ca.name, now(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+        crate::x509::CrlBuilder::new(&ca.name, 1.into(), now(), Time::utc(2099, 1, 1, 0, 0, 0))
+            .unwrap();
     list.revoke(
         crate::x509::SerialNumber::from_magnitude(&[11]),
         now(),
@@ -866,10 +867,13 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
     // response is about both spellings, and its signature is checked once.
     // Identical lists count once, so each needs a number of its own.
     let clean = |number: u64| {
-        let mut list =
-            crate::x509::CrlBuilder::new(&root.name, now(), Time::utc(2099, 1, 1, 0, 0, 0))
-                .unwrap();
-        list.crl_number(number.into());
+        let list = crate::x509::CrlBuilder::new(
+            &root.name,
+            number.into(),
+            now(),
+            Time::utc(2099, 1, 1, 0, 0, 0),
+        )
+        .unwrap();
         list.sign(&CertSigner::Ecdsa(&root.key)).unwrap()
     };
     let chain = vec![der, short.der(), plain.der()];

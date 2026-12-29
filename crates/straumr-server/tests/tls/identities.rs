@@ -320,7 +320,7 @@ fn new_crls_count_for_clients_that_come_later() {
     let mut roots = RootCertStore::new();
     roots.add_der(ca.unwrap().to_der().to_vec()).unwrap();
     let crls = |revoked: &[u64]| {
-        let mut crl = CrlBuilder::new(&ca_name, from, until).unwrap();
+        let mut crl = CrlBuilder::new(&ca_name, 1.into(), from, until).unwrap();
         for &serial in revoked {
             crl.revoke(serial.into(), from, None);
         }

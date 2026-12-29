@@ -308,6 +308,7 @@ mod tests {
         let dn = DistinguishedName::common_name("crl-store-test");
         let mut b = CrlBuilder::new(
             &dn,
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
@@ -384,7 +385,7 @@ mod tests {
                 Time::utc(2026, 1, 1, 0, 0, 0),
                 Time::utc(year, 1, 1, 0, 0, 0),
             );
-            let list = CrlBuilder::new(issuer, from, to).unwrap();
+            let list = CrlBuilder::new(issuer, 1.into(), from, to).unwrap();
             list.sign(&CertSigner::Rsa(&key)).unwrap()
         };
         let [ours, other] = ["ours", "other"].map(DistinguishedName::common_name);
@@ -438,6 +439,7 @@ mod tests {
         let dn = DistinguishedName::common_name("crl-store-test");
         let crl = CrlBuilder::new(
             &dn,
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )

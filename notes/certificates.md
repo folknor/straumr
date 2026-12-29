@@ -103,29 +103,9 @@ Certificate clones share one immutable owner including both caches. The offset p
 
 # Issuing
 
-## CERT-022 - Every CRL begins with number 1
+## CERT-023 - Bind prepared documents to the signing algorithm
 
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**CRL numbering.** `CrlBuilder::new` starts every list at 1. Its documentation asks the caller to substitute the issuer's persisted counter. Rebuilding twice with defaults produces the same number, and `builder_emits_crl_number` pins that default. No builder can infer the previous number from the issuer's Name. Require a number at creation, or take a number allocated by an issuer-owned sequence. The signature can enforce explicit supply. Only the owner of durable issuer state can enforce monotonicity across restarts and concurrent issuers. Test that owner with a restart and concurrent allocations.
-
-**Impossible builder states.** The only writes to `CrlBuilder.crl_number` are Some at construction and Some at replacement. The raw encoder's None input is exercised in `crl/tests.rs` for an algorithm mismatch. Similarly `next_update` becomes None only in the test-only `undated`. Make both production builder fields required and isolate deliberate omissions in test fixture construction. Preserve optional fields in the reader where absence is real. Types enforce this. The algorithm mismatch test's comment also says ECDSA inside, while the actual pair is SHA256_WITH_RSA inside and SHA1_WITH_RSA outside. Name the pair in the fixture or assert it by decoding both identifiers. Prose alone has no mechanical guarantee.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `CrlBuilder` has optional next update and number, though public construction supplies both and starts every list at 1. `CrlReason` includes a value barred by `in_complete_crl`.
-
-Proposed contract: Require an explicit starting or supplied number and a complete-list reason on the production builder. Retain optional and fallible number inspection on received lists. Put intentionally incomplete fixture construction in test support. A number type cannot ensure persistence across issuances.
-
-## CERT-023 - A signed document is put together by hand in several places, and a CRL prepared twice
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Two routes into CRL preparation.** `CrlBuilder::sign` and `prepare` each construct the algorithm identifier and independently pass the same six arguments to `encode_tbs_cert_list`. They agree now. Use `self.prepare(signer.algorithm())` from sign, as `OcspResponseBuilder::sign` does. Keep the one-step versus two-phase tests in `crl/tests.rs`. Restrict production calls to the raw encoder to prepare. More generally the signed sequence of TBS, algorithm and BIT STRING is assembled by hand in `PreparedCertificate::finish`, `PreparedCrl::finish`, `csr::sign` and `PreparedOcsp::assemble`. The reader already has `signed::Envelope`. Give it the matching writer for the common fields, leaving the optional certificates and OCSP wrapper outside. Enforce with a single writer and independent encoding fixtures.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`CrlBuilder::sign` and `prepare` independently select every input to `encode_tbs_cert_list`, currently identically. The encoder owns the actual encoding rules. Route local signing through preparation as `OcspResponseBuilder::sign` and `Certificate::issue_from_csr` do. Store the typed signing algorithm on all three prepared objects. A prepared object's local signing method can compare it to the signer before using the caller's RNG. Today `CertSigner::sign_with_rng` accepts any bytes and `finish` gets unrelated signature bytes. External assembly should remain explicit about what it proves. A nonempty signature is no evidence of the signer's identity.
+Local CRL signing now uses preparation and all four writers share the signed DER fields. The prepared objects still encode the identifier without retaining a typed signing algorithm for comparison with a local signer. Bind local signing to the selected algorithm and caller RNG. Keep external assembly explicit about whether it verifies a signature.
 
 ## CERT-024 - Which randomness signs a document is chosen in many places
 

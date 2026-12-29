@@ -15,9 +15,11 @@ use super::extension::{self, Extension, Extensions, GeneralName};
 use super::fault::{ExtensionsField, NameField};
 use super::signed::{Envelope, KeptSignature, Signed, place};
 use super::{CertSigner, Error, Fault, Name, ToName, oid};
+#[cfg(test)]
+use straumr_crypto::der::encode_bit_string;
 use straumr_crypto::der::{
-    Oid, PemLabel, Reader, encode_bit_string, encode_context, encode_integer, encode_oid,
-    encode_sequence, encode_tlv, pem_decode, pem_encode, tag,
+    Oid, PemLabel, Reader, encode_context, encode_integer, encode_oid, encode_sequence, encode_tlv,
+    pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
@@ -158,7 +160,11 @@ impl PreparedRequest {
     }
 
     fn assemble(self, signature: &[u8]) -> Vec<u8> {
-        encode_sequence(&[self.info, self.algorithm, encode_bit_string(signature)].concat())
+        encode_sequence(&crate::x509::signed::signed_fields(
+            self.info,
+            &self.algorithm,
+            signature,
+        ))
     }
 
     /// Checks the returned signature against the request's public key and algorithm.

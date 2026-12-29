@@ -48,9 +48,11 @@ use super::{
     UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
+#[cfg(test)]
+use straumr_crypto::der::encode_bit_string;
 use straumr_crypto::der::{
-    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, encode_bit_string, encode_context,
-    encode_integer, encode_sequence, pem_decode, pem_encode, tag,
+    AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, encode_context, encode_integer,
+    encode_sequence, pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -216,8 +218,8 @@ pub struct CrlBuilder {
     this_update: Time,
     next_update: Option<Time>,
     entries: Vec<RevokedCertificate>,
-    /// `cRLNumber` as an unsigned big-endian magnitude, when set.
-    crl_number: Option<CrlNumber>,
+    /// The number allocated by the issuer.
+    crl_number: CrlNumber,
 }
 
 impl CrlBuilder {
@@ -229,12 +231,18 @@ impl CrlBuilder {
     ///
     /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
     /// `cRLNumber` extension, and the chain validator refuses a CRL without
-    /// one, so the builder starts at `cRLNumber` 1. Pass the issuer's
-    /// persisted counter to [`crl_number`](Self::crl_number) instead.
+    /// one. Allocate the next number from the issuer's persistent sequence
+    /// before construction. Signing and preparation refuse numbers wider
+    /// than 159 bits. The issuer coordinates allocation across processes.
     ///
     /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
     /// list, and after it this one counts for nothing any more.
-    pub fn new(issuer: &dyn ToName, this_update: Time, next_update: Time) -> Result<Self, Error> {
+    pub fn new(
+        issuer: &dyn ToName,
+        crl_number: CrlNumber,
+        this_update: Time,
+        next_update: Time,
+    ) -> Result<Self, Error> {
         let issuer = issuer.to_field(NameField::Issuer)?;
         if issuer.is_empty() {
             return Err(NameField::Issuer.breaks(NameRule::Empty));
@@ -246,7 +254,7 @@ impl CrlBuilder {
             this_update,
             next_update: Some(next_update),
             entries: Vec::new(),
-            crl_number: Some(1.into()),
+            crl_number,
         })
     }
 
@@ -254,16 +262,6 @@ impl CrlBuilder {
     #[cfg(test)]
     pub(crate) fn undated(mut self) -> Self {
         self.next_update = None;
-        self
-    }
-
-    /// Sets the `cRLNumber` extension (RFC 5280 §5.2.3): a monotonically
-    /// increasing sequence number for CRLs issued by this CA, emitted
-    /// non-critical as the RFC mandates. Call it with the issuer's persisted
-    /// counter; calling again replaces the earlier value.
-    /// Signing and preparation refuse numbers wider than 159 bits.
-    pub fn crl_number(&mut self, number: CrlNumber) -> &mut Self {
-        self.crl_number = Some(number);
         self
     }
 
@@ -287,17 +285,9 @@ impl CrlBuilder {
     /// Signs the accumulated CRL with `signer`, producing a
     /// [`CertificateRevocationList`].
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
-        let algid = signer.algorithm_identifier();
-        let tbs = encode_tbs_cert_list(
-            self.issuer.to_der(),
-            &self.this_update,
-            self.next_update.as_ref(),
-            &self.entries,
-            self.crl_number.as_ref(),
-            &algid,
-        )?;
-        let sig = signer.sign(&tbs)?;
-        PreparedCrl { tbs, algid }.finish(&sig)
+        let prepared = self.prepare(signer.algorithm())?;
+        let sig = signer.sign(prepared.tbs())?;
+        prepared.finish(&sig)
     }
 
     /// Begins two-phase signing for a CA key held outside the process
@@ -316,7 +306,7 @@ impl CrlBuilder {
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
-            self.crl_number.as_ref(),
+            Some(&self.crl_number),
             &algid,
         )?;
         Ok(PreparedCrl { tbs, algid })
@@ -347,7 +337,11 @@ impl PreparedCrl {
     /// The assembled DER goes through [`CertificateRevocationList::from_der`],
     /// so a signed CRL meets every check a received one does.
     pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
-        let der = encode_sequence(&[self.tbs, self.algid, encode_bit_string(signature)].concat());
+        let der = encode_sequence(&crate::x509::signed::signed_fields(
+            self.tbs,
+            &self.algid,
+            signature,
+        ));
         CertificateRevocationList::from_der(der)
     }
 }

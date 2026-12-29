@@ -47,6 +47,7 @@ fn crl_revokes_leaf_serial() {
     let signer = CertSigner::Rsa(&signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -265,7 +266,8 @@ fn a_crl_counts_however_it_spells_its_issuer() {
         ("CRL Test CB", &ca, 42, None),
     ] {
         let issuer_name = DistinguishedName::common_name(issuer);
-        let mut list = CrlBuilder::new(&issuer_name, now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+        let mut list =
+            CrlBuilder::new(&issuer_name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             now,
@@ -306,7 +308,8 @@ fn an_undated_crl_revokes_and_never_vouches() {
     let later = Time::utc(2027, 1, 1, 0, 0, 0);
     let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
     let build = |serial: u8, from: &Time| {
-        let mut list = CrlBuilder::new(&ca_name, *from, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+        let mut list =
+            CrlBuilder::new(&ca_name, 1.into(), *from, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             now,
@@ -380,6 +383,7 @@ fn expired_crl_fails_closed() {
     // not covering this point in time.
     let mut b = CrlBuilder::new(
         &ca_name,
+        1.into(),
         Time::utc(2024, 1, 1, 0, 0, 0),
         Time::utc(2024, 12, 31, 0, 0, 0),
     )
@@ -454,6 +458,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
     let bogus_signer = CertSigner::Rsa(&bogus_signer_key);
     let mut b = CrlBuilder::new(
         &ca_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -564,6 +569,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
     // signer, and the empty list proves nothing either way.
     let b = CrlBuilder::new(
         &int_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -669,6 +675,7 @@ fn crl_with_crlsign_issuer_revokes() {
 
     let mut b = CrlBuilder::new(
         &int_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -746,6 +753,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     let junk = |serial: usize| {
         let mut b = CrlBuilder::new(
             &root_name,
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
@@ -760,6 +768,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     // The genuine one, revoking the leaf.
     let mut real = CrlBuilder::new(
         &root_name,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -868,7 +877,8 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
             usage: issuer.fields.usage,
         };
         for revoked in [false, true] {
-            let mut list = CrlBuilder::new(&name, since, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            let mut list =
+                CrlBuilder::new(&name, 1.into(), since, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             list.revoke(
                 crate::x509::SerialNumber::from_magnitude(&[if revoked { 7 } else { 8 }]),
                 since,

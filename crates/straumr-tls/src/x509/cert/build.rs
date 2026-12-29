@@ -10,7 +10,9 @@ use crate::x509::{
     Validity, VerifiedRequest,
 };
 use crate::x509::{extension, oid};
-use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+#[cfg(test)]
+use straumr_crypto::der::encode_bit_string;
+use straumr_crypto::der::{encode_context, encode_integer, encode_sequence};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::{RsaPrivateKey, RsaPublicKey};
 
@@ -239,7 +241,11 @@ impl PreparedCertificate {
     /// An empty one is [`Error::Malformed`]. Whether it is a signature by the CA's
     /// key is not checked: [`Certificate::verify_signature_with`] does.
     pub fn finish(self, signature: &[u8]) -> Result<Certificate, Error> {
-        let der = encode_sequence(&[self.tbs, self.algid, encode_bit_string(signature)].concat());
+        let der = encode_sequence(&crate::x509::signed::signed_fields(
+            self.tbs,
+            &self.algid,
+            signature,
+        ));
         Certificate::assembled(der)
     }
 

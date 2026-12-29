@@ -38,7 +38,7 @@ fn an_unreadable_stapled_crl_is_refused() {
     let mut inverted = {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2031, 1, 1, 0, 0, 0);
-        s.signed(crate::x509::CrlBuilder::new(&s.ca.ca_name, from, until).unwrap())
+        s.signed(crate::x509::CrlBuilder::new(&s.ca.ca_name, 1.into(), from, until).unwrap())
     };
     let next = inverted.windows(13).position(|w| w == b"310101000000Z");
     inverted[next.unwrap()..][..2].copy_from_slice(b"29");

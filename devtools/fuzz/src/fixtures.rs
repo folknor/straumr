@@ -319,9 +319,10 @@ pub fn requests() -> [CertificationRequest; 3] {
 /// A list of the CA with nobody on it, and one with several.
 pub fn crls() -> [CertificateRevocationList; 2] {
     let issuer = CERTIFICATES.ca.subject().unwrap();
-    let builder = || {
+    let builder = |number| {
         CrlBuilder::new(
             &issuer,
+            number,
             Time::utc_checked(2029, 12, 1, 0, 0, 0).expect("valid fixture date"),
             Time::utc_checked(2030, 2, 1, 0, 0, 0).expect("valid fixture date"),
         )
@@ -329,25 +330,24 @@ pub fn crls() -> [CertificateRevocationList; 2] {
     };
     let then = || Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date");
     let signer = CertSigner::Ecdsa(&KEYS.ca);
-    let mut full = builder();
-    full.crl_number(300.into())
-        .revoke(
-            straumr_tls::x509::SerialNumber::from_magnitude(&[2]),
-            then(),
-            Some(CrlReason::KeyCompromise),
-        )
-        .revoke(
-            straumr_tls::x509::SerialNumber::from_magnitude(&[1; 20]),
-            then(),
-            None,
-        )
-        .revoke(
-            straumr_tls::x509::SerialNumber::from_magnitude(&[0x80]),
-            then(),
-            Some(CrlReason::CertificateHold),
-        );
+    let mut full = builder(300.into());
+    full.revoke(
+        straumr_tls::x509::SerialNumber::from_magnitude(&[2]),
+        then(),
+        Some(CrlReason::KeyCompromise),
+    )
+    .revoke(
+        straumr_tls::x509::SerialNumber::from_magnitude(&[1; 20]),
+        then(),
+        None,
+    )
+    .revoke(
+        straumr_tls::x509::SerialNumber::from_magnitude(&[0x80]),
+        then(),
+        Some(CrlReason::CertificateHold),
+    );
     [
-        builder().sign(&signer).unwrap(),
+        builder(1.into()).sign(&signer).unwrap(),
         full.sign(&signer).unwrap(),
     ]
 }

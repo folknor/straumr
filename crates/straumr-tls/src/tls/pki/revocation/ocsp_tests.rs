@@ -538,8 +538,8 @@ fn a_staple_spends_the_allowance_of_the_search() {
         .unwrap();
     // Identical lists count once, so each needs a number of its own.
     let clean = |number: u64| {
-        let mut list = CrlBuilder::new(&name, now(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-        list.crl_number(number.into());
+        let list =
+            CrlBuilder::new(&name, number.into(), now(), Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         list.sign(&root).unwrap()
     };
     let limit = Err(refused(Reason::Limit(PathLimit::Signatures)));
@@ -570,13 +570,13 @@ fn a_response_without_a_status_costs_nothing() {
     let p = pki();
     // Identical lists count once, so each needs a number of its own.
     let clean = |number: u64| {
-        let mut list = crate::x509::CrlBuilder::new(
+        let list = crate::x509::CrlBuilder::new(
             &DistinguishedName::common_name("Stapling Root"),
+            number.into(),
             now(),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
         .unwrap();
-        list.crl_number(number.into());
         list.sign(&CertSigner::Rsa(&p.root_key)).unwrap()
     };
     let try_later = [0x30, 3, 0x0a, 1, 3];
@@ -659,7 +659,8 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
         .to_vec()
     };
     let crl = |revoked: &[u8], signer: &CertSigner<'_>, next: Time| {
-        let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), next).unwrap();
+        let mut b =
+            CrlBuilder::new(&root_name, 1.into(), Time::utc(2026, 1, 1, 0, 0, 0), next).unwrap();
         if !revoked.is_empty() {
             b.revoke(
                 crate::x509::SerialNumber::from_magnitude(revoked),

@@ -291,6 +291,7 @@ impl CaFixture {
     pub(super) fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
         let mut b = crate::x509::CrlBuilder::new(
             &self.ca_name,
+            1.into(),
             Time::utc(2030, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
@@ -479,7 +480,8 @@ impl Stapling {
     fn list(&self, serial: u8) -> crate::x509::CrlBuilder {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
-        let mut list = crate::x509::CrlBuilder::new(&self.ca.ca_name, from, until).unwrap();
+        let mut list =
+            crate::x509::CrlBuilder::new(&self.ca.ca_name, 1.into(), from, until).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             from,
@@ -497,7 +499,7 @@ impl Stapling {
     /// One that was current until some months before [`now`].
     pub(super) fn expired_crl(&self) -> Vec<u8> {
         let month = |month| Time::utc(2030, month, 1, 0, 0, 0);
-        let list = crate::x509::CrlBuilder::new(&self.ca.ca_name, month(1), month(2));
+        let list = crate::x509::CrlBuilder::new(&self.ca.ca_name, 1.into(), month(1), month(2));
         self.signed(list.unwrap())
     }
     /// One without a nextUpdate.

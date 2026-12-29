@@ -272,6 +272,7 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
     for (anchor, issuer, position) in [(&mute, &mute, None), (&root, &mute_middle, Some(2))] {
         let crl = crate::x509::CrlBuilder::new(
             &issuer.name,
+            1.into(),
             Time::utc(2025, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )

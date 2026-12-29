@@ -20,6 +20,7 @@ fn from_pem_rejects_trailing_bytes() {
     let key = rsa_test_key_a();
     let crl = CrlBuilder::new(
         &issuer_dn(),
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -41,6 +42,7 @@ fn roundtrip_two_entries_and_verify() {
     let dn = issuer_dn();
     let mut b = CrlBuilder::new(
         &dn,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2026, 12, 31, 0, 0, 0),
     )
@@ -110,6 +112,7 @@ fn pss_signed_crl_verifies_under_its_parameters() {
     let build = || {
         let mut b = CrlBuilder::new(
             &dn,
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2026, 12, 31, 0, 0, 0),
         )
@@ -188,6 +191,7 @@ fn two_phase_external_signing_matches_one_shot() {
     let build = || {
         let mut b = CrlBuilder::new(
             &dn,
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2026, 12, 31, 0, 0, 0),
         )
@@ -229,6 +233,7 @@ fn verify_signature_rejects_wrong_key() {
     let dn = issuer_dn();
     let b = CrlBuilder::new(
         &dn,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -252,7 +257,7 @@ fn a_policy_refuses_before_the_signature_is_checked() {
     let (key_a, key_b) = (rsa_test_key_a(), rsa_test_key_b());
     let keys = [&key_a, &key_b].map(|key| CertSigner::Rsa(key).public_key());
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
-    let crl = CrlBuilder::new(&issuer_dn(), from, Time::utc(2099, 1, 1, 0, 0, 0))
+    let crl = CrlBuilder::new(&issuer_dn(), 1.into(), from, Time::utc(2099, 1, 1, 0, 0, 0))
         .unwrap()
         .sign(&CertSigner::Rsa(&key_a))
         .unwrap();
@@ -280,6 +285,7 @@ fn verify_signature_rejects_tampered_byte() {
     let dn = issuer_dn();
     let mut b = CrlBuilder::new(
         &dn,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -350,6 +356,7 @@ fn builder_refuses_a_serial_listed_twice() {
     for second in [&[0x05][..], &[0x00, 0x05]] {
         let mut b = CrlBuilder::new(
             &issuer_dn(),
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
@@ -365,6 +372,7 @@ fn builder_refuses_a_serial_listed_twice() {
     }
     let mut b = CrlBuilder::new(
         &issuer_dn(),
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -558,7 +566,7 @@ fn serials_alike_in_their_first_octets_are_told_apart() {
     let mut wire: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
     let at = Time::utc(2026, 1, 2, 0, 0, 0);
     let prepare = |serials: &[&[u8]]| {
-        let mut list = CrlBuilder::new(&issuer_dn(), at, at).unwrap();
+        let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), at, at).unwrap();
         for serial in serials {
             list.revoke(SerialNumber::from_magnitude(serial), at, None);
         }
@@ -620,9 +628,9 @@ fn what_is_refused_before_a_serial_listed_twice() {
     assert_eq!(read(false), Err(CrlError::Invalid(twice)));
     assert_eq!(read(true), Err(CrlError::UnsupportedExtension(id.into())));
 
-    let mut list = CrlBuilder::new(&issuer_dn(), at, at).unwrap();
-    list.crl_number(CrlNumber::from_magnitude(&[0x80; 20]))
-        .revoke(SerialNumber::from_magnitude(&[5]), at, None)
+    let mut list =
+        CrlBuilder::new(&issuer_dn(), CrlNumber::from_magnitude(&[0x80; 20]), at, at).unwrap();
+    list.revoke(SerialNumber::from_magnitude(&[5]), at, None)
         .revoke(SerialNumber::from_magnitude(&[5]), at, None);
     let algorithm = SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
     assert_eq!(list.prepare(algorithm).err(), Some(twice));
@@ -973,7 +981,7 @@ fn a_broken_field_of_a_crl_is_named() {
     let from = Time::from_unix(0);
     let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
     let write = |this_update, next_update, date| {
-        let mut list = CrlBuilder::new(&issuer_dn(), this_update, next_update).unwrap();
+        let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), this_update, next_update).unwrap();
         list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
         list.prepare(SignatureAlgId::RsaPkcs1(
             straumr_crypto::hash::HashId::Sha256,
@@ -1007,7 +1015,8 @@ fn removal_belongs_only_in_a_delta_crl() {
     assert_eq!(crl.entries()[0].reason, Some(hold));
 
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
-    let mut builder = CrlBuilder::new(&issuer_dn(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+    let mut builder =
+        CrlBuilder::new(&issuer_dn(), 1.into(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
     builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
     assert!(matches!(
         builder.prepare(SignatureAlgId::RsaPkcs1(
@@ -1115,16 +1124,22 @@ fn accepts_known_noncritical_crl_extensions() {
 fn wide_numbers_and_external_serials() {
     let key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&key);
-    let make = || CrlBuilder::new(&issuer_dn(), Time::from_unix(1), Time::from_unix(100)).unwrap();
+    let make = |number| {
+        CrlBuilder::new(
+            &issuer_dn(),
+            number,
+            Time::from_unix(1),
+            Time::from_unix(100),
+        )
+        .unwrap()
+    };
     let number = CrlNumber::from_magnitude(&[0xff; 19]);
     let next = number.successor();
     assert!(next > number);
     assert_eq!(next.magnitude(), &[&[1][..], &[0; 19]].concat());
     let serial = SerialNumber::from_magnitude(&[0xff; 21]);
-    let mut builder = make();
-    builder
-        .crl_number(next.clone())
-        .revoke(serial.clone(), Time::from_unix(1), None);
+    let mut builder = make(next.clone());
+    builder.revoke(serial.clone(), Time::from_unix(1), None);
     let list = builder.sign(&signer).unwrap();
     assert_eq!(list.crl_number(), Ok(Some(&next)));
     assert!(list.contains_serial(&serial));
@@ -1136,8 +1151,7 @@ fn wide_numbers_and_external_serials() {
         Ok(wide.clone())
     );
     for n in [CrlNumber::from_magnitude(&[0x80; 20]), wide] {
-        let mut b = make();
-        b.crl_number(n);
+        let b = make(n);
         assert!(matches!(
             b.prepare(SignatureAlgId::RsaPkcs1(
                 straumr_crypto::hash::HashId::Sha256
@@ -1147,9 +1161,9 @@ fn wide_numbers_and_external_serials() {
     }
 }
 
-/// `CrlBuilder::crl_number` emits a non-critical `cRLNumber`
+/// `CrlBuilder` emits a non-critical `cRLNumber`
 /// (RFC 5280 §5.2.3) that survives sign → parse → verify, alongside the
-/// revoked entries; a CRL built without a call carries 1.
+/// revoked entries.
 #[test]
 fn builder_emits_crl_number() {
     let key = rsa_test_key_a();
@@ -1164,11 +1178,11 @@ fn builder_emits_crl_number() {
     ] {
         let mut b = CrlBuilder::new(
             &dn,
+            number.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2026, 12, 31, 0, 0, 0),
         )
         .unwrap();
-        b.crl_number(number.into());
         b.revoke(
             SerialNumber::from_magnitude(&[0x07]),
             Time::utc(2026, 2, 1, 0, 0, 0),
@@ -1183,15 +1197,14 @@ fn builder_emits_crl_number() {
         assert_eq!(parsed.entries().len(), 1);
     }
 
-    // The two-phase path carries it too, and a later call replaces the
-    // earlier value.
-    let mut b = CrlBuilder::new(
+    // The two-phase path carries it too.
+    let b = CrlBuilder::new(
         &dn,
+        5.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
     .unwrap();
-    b.crl_number(1.into()).crl_number(5.into());
     let prepared = b
         .prepare(SignatureAlgId::RsaPkcs1(
             straumr_crypto::hash::HashId::Sha256,
@@ -1202,9 +1215,10 @@ fn builder_emits_crl_number() {
     let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
     assert_eq!(parsed.crl_number().unwrap(), Some(&CrlNumber::from(0x05)));
 
-    // No number set → the builder's conformant default of 1.
+    // An explicitly supplied first number survives local signing.
     let crl = CrlBuilder::new(
         &dn,
+        1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
         Time::utc(2099, 1, 1, 0, 0, 0),
     )
@@ -1237,7 +1251,7 @@ fn empty_crl_has_no_entries() {
     let signer = CertSigner::Rsa(&key);
     let dn = issuer_dn();
     let until = Time::utc(2099, 1, 1, 0, 0, 0);
-    let b = || CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), until).unwrap();
+    let b = || CrlBuilder::new(&dn, 1.into(), Time::utc(2026, 1, 1, 0, 0, 0), until).unwrap();
     for (b, next) in [(b(), Some(until)), (b().undated(), None)] {
         let crl = b.sign(&signer).unwrap();
         assert!(crl.entries().is_empty());
@@ -1258,7 +1272,7 @@ fn a_crl_does_not_end_before_it_begins() {
         ),
         (begins, Ok(())),
     ] {
-        let built = CrlBuilder::new(&issuer_dn(), begins, ends);
+        let built = CrlBuilder::new(&issuer_dn(), 1.into(), begins, ends);
         assert_eq!(built.map(drop), expected);
         let next = ends.to_der_choice(TimeField::Time).unwrap();
         let read = CertificateRevocationList::from_der(crl_der_with_splices(&next, &[], &[]));
@@ -1269,7 +1283,7 @@ fn a_crl_does_not_end_before_it_begins() {
 #[test]
 fn a_crl_is_signed() {
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
-    let prepared = CrlBuilder::new(&issuer_dn(), from, from)
+    let prepared = CrlBuilder::new(&issuer_dn(), 1.into(), from, from)
         .unwrap()
         .prepare(SignatureAlgId::RsaPkcs1(
             straumr_crypto::hash::HashId::Sha256,
@@ -1290,6 +1304,7 @@ fn a_crl_has_an_issuer_that_can_be_read() {
     let new = |issuer: &dyn ToName| {
         CrlBuilder::new(
             issuer,
+            1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
             Time::utc(2099, 1, 1, 0, 0, 0),
         )
