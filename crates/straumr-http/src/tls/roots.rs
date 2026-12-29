@@ -78,7 +78,7 @@ impl Configured {
     }
 
     pub(super) async fn load(&self) -> io::Result<RootCertStore> {
-        let source = self.source.clone();
+        let source = Arc::clone(&self.source);
         self.get(move || source()).await
     }
 
@@ -87,7 +87,7 @@ impl Configured {
         if let Some(attempt) = &*current {
             let seen = attempt.peek();
             if seen.is_none() || matches!(&seen,Some(Some(o)) if o.is_ok()) {
-                return Turn::Join(attempt.clone(), seen.is_none());
+                return Turn::Join(Arc::clone(attempt), seen.is_none());
             }
         }
         let (claim, attempt) = offload::shared();

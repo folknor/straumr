@@ -82,7 +82,7 @@ struct Receiver<T>(Arc<Later<T>>);
 
 fn channel<T>() -> (Sender<T>, Receiver<T>) {
     let cell = Arc::new(Later::default());
-    (Sender(Some(cell.clone())), Receiver(cell))
+    (Sender(Some(Arc::clone(&cell))), Receiver(cell))
 }
 
 impl<T> Sender<T> {
