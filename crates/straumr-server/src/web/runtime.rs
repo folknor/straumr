@@ -1549,6 +1549,11 @@ pub struct Local {
 }
 #[cfg(unix)]
 impl Local {
+    /// Diagnostic number for path locking and cleanup.
+    pub fn binding(&self) -> std::num::NonZeroU64 {
+        self._file.binding
+    }
+
     /// Requires a Tokio runtime with I/O enabled. Binding performs
     /// synchronous filesystem operations and can wait for the path lock.
     pub fn bind(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {

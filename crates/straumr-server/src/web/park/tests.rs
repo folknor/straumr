@@ -1097,12 +1097,26 @@ fn web_diagnostics_reach_the_observer() {
         let lock = scratch.path().join(".s.sock.straumr-lock");
         std::fs::create_dir(&lock).unwrap();
         let kind = io::ErrorKind::IsADirectory;
-        drop(crate::web::local::bind(scratch.path().join("s.sock")).unwrap());
-        crate::web::local::cleanup_failed(&error);
+        let bound = crate::web::local::bind(scratch.path().join("s.sock")).unwrap();
+        let binding = bound.1.binding;
+        drop(bound);
+        crate::web::local::cleanup_failed(binding, &error);
         let mut events = expected;
         // Once to bind the path and once to remove it.
-        events.extend([Event::ServerPathLockUnavailable { kind }; 2]);
-        events.push(Event::ServerSocketCleanupFailed { kind: error.kind() });
+        use straumr_diagnostics::PathOperation;
+        events.extend(
+            [PathOperation::Bind, PathOperation::Cleanup].map(|operation| {
+                Event::ServerPathLockUnavailable {
+                    binding,
+                    operation,
+                    kind,
+                }
+            }),
+        );
+        events.push(Event::ServerSocketCleanupFailed {
+            binding,
+            kind: error.kind(),
+        });
         events
     };
     #[cfg(feature = "tokio")]

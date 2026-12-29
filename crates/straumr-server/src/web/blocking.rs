@@ -190,6 +190,12 @@ impl Server {
         self
     }
 
+    /// Diagnostic numbers in the order of successful calls to `bind_unix`.
+    #[cfg(unix)]
+    pub fn unix_bindings(&self) -> impl Iterator<Item = std::num::NonZeroU64> + '_ {
+        self.files.iter().map(|file| file.binding)
+    }
+
     /// Bind a Unix socket. Relative paths resolve once at bind time. Keep
     /// all ancestors stable and operator-controlled through shutdown. The
     /// parent must be owned by the server user or root and writable only by

@@ -45,14 +45,6 @@ test that rechecks can emit details but only the outer handshake concludes the j
 Process-wide uniqueness and observer installation assume one linked instance of diagnostics.
 The reaper's name is repeated in diagnostics/src/process.rs and sftp/src/process.rs.
 
-## DIAG-010 - Identify key log sinks and socket bindings
-
-TlsKeyLogFailed still lacks an opaque sink identifier. Keep paths and key material out.
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Two diagnostic events have no subject.** `ServerPathLockUnavailable` and `ServerSocketCleanupFailed` carry only kind. One cannot distinguish bind from retirement, sockets, or multiple servers. These events can precede a server ID. Allocate an opaque binding ID at the path owner and include an operation enum, with a mapping in the application's listener inventory. Preserve path omission, which `web_contract_socket_errors_preserve_the_cause_and_omit_the_path` tests. Check two bindings through the observer and assert that neither actual path is formatted.
-
 ## DIAG-011 - Events of a helper have its query or its process, never both
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

@@ -159,3 +159,10 @@ pub enum AdmissionRejection {
     ListenersFailed,
     DriverDropped,
 }
+
+/// Which operation needed a lock on a Unix socket path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathOperation {
+    Bind,
+    Cleanup,
+}

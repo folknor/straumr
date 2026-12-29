@@ -23,12 +23,20 @@ struct PathLock {
     _file: File,
 }
 impl PathLock {
-    fn take_or_report(socket: &Path) -> Option<Self> {
+    fn take_or_report(
+        socket: &Path,
+        binding: std::num::NonZeroU64,
+        operation: straumr_diagnostics::PathOperation,
+    ) -> Option<Self> {
         Self::take(socket, PATH_LOCK_PATIENCE)
             .inspect_err(|error| {
                 // diagnostics only: this is for a path, before and after any server.
                 straumr_diagnostics::report!(
-                    straumr_diagnostics::Event::ServerPathLockUnavailable { kind: error.kind() }
+                    straumr_diagnostics::Event::ServerPathLockUnavailable {
+                        binding,
+                        operation,
+                        kind: error.kind()
+                    }
                 );
             })
             .ok()
@@ -87,16 +95,17 @@ impl FileId {
 }
 
 pub(super) struct SocketFile {
+    pub(super) binding: std::num::NonZeroU64,
     path: PathBuf,
     id: FileId,
 }
 impl SocketFile {
     /// `path` is absolute and just bound.
-    fn new(path: PathBuf) -> io::Result<Self> {
+    fn new(path: PathBuf, binding: std::num::NonZeroU64) -> io::Result<Self> {
         // If metadata lookup fails, ownership of the pathname cannot be
         // established. Unlinking here could remove a replacement.
         let id = identity(&path)?;
-        Ok(Self { path, id })
+        Ok(Self { path, id, binding })
     }
 }
 /// Nobody else may be able to put a file in the place of the socket.
@@ -121,12 +130,14 @@ fn check_parent(path: &Path) -> io::Result<()> {
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
     let path = std::path::absolute(path)?;
     check_parent(&path)?;
-    let lock = PathLock::take_or_report(&path);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let binding = straumr_diagnostics::allocate(&LAST);
+    let lock = PathLock::take_or_report(&path, binding, straumr_diagnostics::PathOperation::Bind);
     if let Some(guard) = &lock {
         prepare(&path, guard)?;
     }
     let listener = std::os::unix::net::UnixListener::bind(&path)?;
-    let file = SocketFile::new(path)?;
+    let file = SocketFile::new(path, binding)?;
     Ok((listener, file))
 }
 
@@ -151,7 +162,11 @@ impl SocketFile {
 
     fn cleanup(&self) -> io::Result<()> {
         if self.ours()?
-            && let Some(lock) = PathLock::take_or_report(&self.path)
+            && let Some(lock) = PathLock::take_or_report(
+                &self.path,
+                self.binding,
+                straumr_diagnostics::PathOperation::Cleanup,
+            )
             && self.ours()?
         {
             // Even the same inode can now belong to a live listener.
@@ -166,14 +181,15 @@ impl SocketFile {
 impl Drop for SocketFile {
     fn drop(&mut self) {
         if let Err(error) = self.cleanup() {
-            cleanup_failed(&error);
+            cleanup_failed(self.binding, &error);
         }
     }
 }
 
-pub(super) fn cleanup_failed(error: &io::Error) {
+pub(super) fn cleanup_failed(binding: std::num::NonZeroU64, error: &io::Error) {
     // diagnostics only: this is for a path, whether or not a server has served it.
     straumr_diagnostics::report!(straumr_diagnostics::Event::ServerSocketCleanupFailed {
+        binding,
         kind: error.kind()
     });
 }
