@@ -114,7 +114,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
         let n = std::task::ready!(Pin::new(&mut *self.0).poll_read(cx, buf))?;
         // Checked and the upload pump both account for exactly this many bytes.
         if n > buf.len() {
-            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ImpossibleCount,
+            )));
         }
         Poll::Ready(Ok(n))
     }
@@ -144,7 +147,7 @@ impl<R: io::Read> io::Read for Apart<R> {
                 self.ended = n == 0;
                 return Ok(n);
             }
-            Ok(Ok(_)) => Ok(io::ErrorKind::InvalidData.into()),
+            Ok(Ok(_)) => Ok(io::Error::new(io::ErrorKind::InvalidData, ImpossibleCount)),
             Ok(Err(error)) => Ok(error),
             Err(panic) => Err(panic),
         };
@@ -209,6 +212,15 @@ impl<R: io::Read + Send + 'static> AsyncRead for Blocking<R> {
         read
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct ImpossibleCount;
+impl std::fmt::Display for ImpossibleCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request body reader returned more bytes than its buffer holds")
+    }
+}
+impl std::error::Error for ImpossibleCount {}
 
 /// The source of the error of a request whose reader panicked while the connection read from it.
 #[derive(Debug)]
@@ -466,6 +478,10 @@ mod stream_tests {
             let mut body = Body::stream(TooMany, length).open();
             let error = block_on(body.read(&mut [0])).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(matches!(
+                Error::request_body(error).body_failure(),
+                Some(RequestBodyFailure::ImpossibleCount)
+            ));
         }
     }
 }

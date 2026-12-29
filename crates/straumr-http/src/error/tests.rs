@@ -306,8 +306,16 @@ fn the_reader_of_a_body_says_nothing_about_this_connection() {
     let ours = io::Error::other(crate::body::Missed(short));
     let error = Error::request_body(ours);
     assert!(error.source().unwrap().is::<crate::BodyMismatch>());
+    assert!(matches!(
+        error.body_failure(),
+        Some(RequestBodyFailure::Length(crate::BodyMismatch::Short))
+    ));
     // One that a reader took from elsewhere says nothing of this length.
     let error = Error::request_body(io::Error::other(short));
+    assert!(matches!(
+        error.body_failure(),
+        Some(RequestBodyFailure::Reader(_))
+    ));
     assert!(error.source().unwrap().is::<io::Error>());
 }
 

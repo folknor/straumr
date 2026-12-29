@@ -139,7 +139,7 @@ driver_items! {
     };
     pub use url::Url;
     pub use error::{
-        ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result,
+        ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, RequestBodyFailure, Result,
     };
     pub use reason::{
         BodyMismatch, ClientSetting, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,

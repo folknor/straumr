@@ -142,12 +142,6 @@ Have a queued claim resolve into a granted slot, with only the latter able to se
 
 A `Slot` can be queued, granted, or serving. `wait` returns a detached future with no lifetime tie to the slot. `serve` silently does nothing if the slot is absent from `held`. Split a pending claim from a granted slot, and require a grant for launch. Account for the concurrent dial owner that needs a separately pollable wait handle. A cancelled claim should have a terminal outcome for that handle. I found no production caller that deliberately serves a queued slot.
 
-## CLI-044 - A caller cannot tell why the source of a body failed
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`BodyMismatch` and `DecodeError` already give callers useful typed causes. Preserve `Missed` as a private provenance boundary so an arbitrary reader cannot manufacture a client length verdict. There is a gap beside it. A pump-caught panic becomes a private `body::Panicked` inside an I/O error. A reader over-reporting its count becomes plain `InvalidData` in `Guarded` or `Apart`. Through `Error::request_body` a caller cannot reliably distinguish these client observations from a reader's own Other or InvalidData. Expose a request source failure with panic, impossible count, length mismatch and foreign I/O variants. Keep the foreign cause and never interpret it as evidence about this HTTP exchange.
-
 ## CLI-045 - Decoding finds its cause by downcasts
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

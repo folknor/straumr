@@ -422,6 +422,10 @@ fn a_reader_that_panics_fails_its_own_request() {
     assert_eq!(error.kind(), ErrorKind::RequestBody);
     let cause = std::error::Error::source(&error).unwrap();
     assert_eq!(cause.to_string(), crate::body::Panicked.to_string());
+    assert!(matches!(
+        error.body_failure(),
+        Some(crate::RequestBodyFailure::Panicked)
+    ));
     let output = p.output();
     assert!(!output.contains(&b'~') && output.windows(3).any(|w| w == b"abc"));
     // RST_STREAM on the first one.

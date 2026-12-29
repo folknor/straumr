@@ -512,6 +512,27 @@ pub struct Error {
     /// says so, and only of the copy that is the payload there.
     read: bool,
 }
+/// What the HTTP client observed while consuming the request body.
+#[non_exhaustive]
+pub enum RequestBodyFailure<'a> {
+    Panicked,
+    ImpossibleCount,
+    Length(crate::BodyMismatch),
+    /// Inspect explicitly. The reader's error may contain private data.
+    Reader(&'a io::Error),
+}
+
+impl fmt::Debug for RequestBodyFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Panicked => f.write_str("Panicked"),
+            Self::ImpossibleCount => f.write_str("ImpossibleCount"),
+            Self::Length(mismatch) => f.debug_tuple("Length").field(mismatch).finish(),
+            Self::Reader(error) => f.debug_tuple("Reader").field(&error.kind()).finish(),
+        }
+    }
+}
+
 impl Error {
     /// An error that belongs to no request, until the client reports it as the
     /// failure of one.
@@ -858,6 +879,25 @@ impl Error {
             Known::Tls(peer, error) => Some((*peer, error)),
             Known::Told(_) | Known::Construction(_) => None,
         }
+    }
+
+    /// The immediate body failure. A nested client error belongs to the reader.
+    pub fn body_failure(&self) -> Option<RequestBodyFailure<'_>> {
+        if self.kind() != ErrorKind::RequestBody {
+            return None;
+        }
+        let source = self.source()?;
+        if let Some(mismatch) = source.downcast_ref::<crate::BodyMismatch>() {
+            return Some(RequestBodyFailure::Length(*mismatch));
+        }
+        let io = source.downcast_ref::<io::Error>()?;
+        Some(match io.get_ref() {
+            Some(e) if e.is::<crate::body::Panicked>() => RequestBodyFailure::Panicked,
+            Some(e) if e.is::<crate::body::ImpossibleCount>() => {
+                RequestBodyFailure::ImpossibleCount
+            }
+            _ => RequestBodyFailure::Reader(io),
+        })
     }
 
     /// The original URL parse or serialization error, when construction failed.
