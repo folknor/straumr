@@ -20,13 +20,16 @@ type Outcome<T> = std::thread::Result<T>;
 
 struct Slot<T>(PromisedLock<Held<T>>);
 struct Held<T> {
-    outcome: Option<Outcome<T>>,
-    /// Of the last poll.
-    waker: Option<CallerWaker>,
-    /// Nobody waits any more.
-    gone: bool,
+    state: State<T>,
     /// What the work takes up until its outcome is somebody else's.
     place: Option<Place>,
+}
+
+enum State<T> {
+    Waiting(Option<CallerWaker>),
+    Ready(Outcome<T>),
+    Lost,
+    Gone,
 }
 
 impl<T> Slot<T> {
@@ -35,9 +38,7 @@ impl<T> Slot<T> {
     }
 }
 
-/// The duty to give a task its outcome. Dropped instead, it leaves the task
-/// waiting for ever, so only the threads here have one, which stop for
-/// nobody's panic.
+/// A sender dropped before publication reports worker loss to its task.
 pub(super) struct Promise<T>(Arc<Slot<T>>);
 
 /// The task's side. Dropped, it gives up. An outcome that is there by then is its to drop.
@@ -45,9 +46,7 @@ pub(super) struct Awaited<T>(Arc<Slot<T>>);
 
 pub(super) fn promise<T>(place: Option<Place>) -> (Promise<T>, Awaited<T>) {
     let slot = Arc::new(Slot(PromisedLock::new(Held {
-        outcome: None,
-        waker: None,
-        gone: false,
+        state: State::Waiting(None),
         place,
     })));
     (Promise(Arc::clone(&slot)), Awaited(slot))
@@ -56,7 +55,7 @@ pub(super) fn promise<T>(place: Option<Place>) -> (Promise<T>, Awaited<T>) {
 impl<T> Promise<T> {
     /// With what comes of `work`, a panic too. Nothing is begun that nobody waits for.
     pub(super) fn fulfil(self, work: impl FnOnce() -> T) {
-        if self.0.lock().gone {
+        if matches!(self.0.lock().state, State::Gone) {
             return self.let_go(work);
         }
         // panic: is the outcome.
@@ -68,13 +67,14 @@ impl<T> Promise<T> {
     fn keep(self, outcome: Outcome<T>) {
         let waker = {
             let mut held = self.0.lock();
-            if held.gone {
+            let State::Waiting(waker) = &mut held.state else {
                 drop(held);
                 return self.let_go(outcome);
-            }
-            held.outcome = Some(outcome);
+            };
+            let waker = waker.take();
+            held.state = State::Ready(outcome);
             drop(held.place.take());
-            held.waker.take()
+            waker
         };
         drop(self);
         wake_all(waker);
@@ -89,39 +89,55 @@ impl<T> Promise<T> {
     }
 }
 
-impl<T> Awaited<T> {
-    /// A panic goes on here.
-    pub(super) async fn wait(self) -> T {
-        let outcome = poll_fn(|cx| {
-            let mut waker = Some(CallerWaker::new(cx.waker()));
-            let mut held = self.0.lock();
-            let outcome = held.outcome.take();
-            if outcome.is_none() {
-                core::mem::swap(&mut held.waker, &mut waker);
-            }
+impl<T> Drop for Promise<T> {
+    fn drop(&mut self) {
+        let mut held = self.0.lock();
+        if let State::Waiting(waker) = &mut held.state {
+            let waker = waker.take();
+            held.state = State::Lost;
+            drop(held.place.take());
             drop(held);
-            // The one before, or this one if it is not needed.
+            wake_all(waker);
+        }
+    }
+}
+
+impl<T> Awaited<T> {
+    /// A panic goes on here. Worker loss has no result to resume.
+    pub(super) async fn wait(self) -> std::io::Result<T> {
+        let outcome = poll_fn(|cx| {
+            let waker = CallerWaker::new(cx.waker());
+            let mut held = self.0.lock();
+            if let State::Waiting(last) = &mut held.state {
+                let before = last.replace(waker);
+                drop(held);
+                drop(before);
+                return Poll::Pending;
+            }
+            let state = core::mem::replace(&mut held.state, State::Gone);
+            drop(held);
             drop(waker);
-            outcome.map_or(Poll::Pending, Poll::Ready)
+            Poll::Ready(state)
         })
         .await;
-        // panic: goes on in the task.
-        outcome.unwrap_or_else(|panic| resume_unwind(panic))
+        match outcome {
+            // panic: goes on in the task.
+            State::Ready(result) => Ok(result.unwrap_or_else(|panic| resume_unwind(panic))),
+            State::Lost => Err(std::io::Error::other("TLS worker ended without a result")),
+            _ => unreachable!("one consumer"),
+        }
     }
 }
 
 impl<T> Drop for Awaited<T> {
     fn drop(&mut self) {
         let mut held = self.0.lock();
-        held.gone = true;
         if let Some(place) = &mut held.place {
             place.abandon();
         }
-        let left = (held.outcome.take(), held.waker.take());
+        let left = core::mem::replace(&mut held.state, State::Gone);
         drop(held);
-        let (outcome, waker) = left;
-        discard(outcome);
-        drop(waker);
+        discard(left);
     }
 }
 
@@ -212,6 +228,19 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_lost_sender_wakes_the_waiter_with_an_error() {
+        let (sender, task) = promise::<()>(None);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waker = Waker::from(Arc::new(Again(tx)));
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = pin!(task.wait());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(sender);
+        rx.try_recv().unwrap();
+        assert!(matches!(wait.poll(&mut cx), Poll::Ready(Err(_))));
+    }
+
     /// Nobody else has it, so that it goes with the wake.
     #[test]
     fn a_promise_is_kept_though_the_waker_panics_in_every_way() {
@@ -224,7 +253,7 @@ pub(super) mod tests {
         kept.fulfil(|| 1);
         assert_eq!(seen(), [1, 1]);
         let polled = wait.poll(&mut Context::from_waker(Waker::noop()));
-        assert!(matches!(polled, Poll::Ready(1)));
+        assert!(matches!(polled, Poll::Ready(Ok(1))));
     }
 
     /// Only the waker of the last poll is kept, and none once nobody waits, though the promise
@@ -232,7 +261,7 @@ pub(super) mod tests {
     #[test]
     fn a_wait_keeps_one_waker_and_lets_go_of_it() {
         let (_kept, over) = promise::<()>(None);
-        let mut wait: Pin<Box<dyn Future<Output = ()>>> = Box::pin(over.wait());
+        let mut wait: Pin<Box<dyn Future<Output = std::io::Result<()>>>> = Box::pin(over.wait());
         let tasks = [(); 2].map(|()| Arc::new(Again(mpsc::sync_channel(1).0)));
         for task in &tasks {
             let waker = Arc::clone(task).into();

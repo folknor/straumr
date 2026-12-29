@@ -10,103 +10,22 @@
 //! check that hangs keeps its thread and its session until it returns. So [`Checks`] counts
 //! the checks, and refuses one more before it could be the next to hang.
 use super::reactorless::promise;
-use crate::locks::{ChecksLock, CrewLock};
-use crate::tls::limits::{
-    ABANDONED_VERIFIER_THREADS, IDLE_THREAD, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS,
-};
+use crate::locks::ChecksLock;
+use crate::tls::limits::{ABANDONED_VERIFIER_THREADS, VERIFIER_REFUSALS_QUIET, VERIFIER_THREADS};
 use crate::tls::{Readiness, VerifierUnavailable};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+
 use core::fmt;
 use core::time::Duration;
 use std::io;
-use std::sync::mpsc;
-use std::thread::ThreadId;
+
 use std::time::Instant;
-use straumr_base::{RankedGuard, panics::contain};
+use straumr_base::RankedGuard;
 use straumr_diagnostics::{Event, TlsVerifierLimit, report};
 
-type Job = Box<dyn FnOnce() + Send>;
-
-static CREW: Crew = Crew::new(IDLE_THREAD);
-
-/// It never caps the threads. For checks there are [`Checks`], and a wait for a signer ends
-/// soon after its handshake.
-struct Crew {
-    /// Threads without work, newest last.
-    idle: CrewLock<Vec<Hand>>,
-    patience: Duration,
-}
-
-/// The one way to give a thread work. It is with the idle ones, with whoever reserved the
-/// thread, or with the thread itself beside its job. If it is dropped, the thread ends.
-struct Hand {
-    thread: ThreadId,
-    jobs: mpsc::Sender<(Job, Hand)>,
-}
-
-impl Crew {
-    const fn new(patience: Duration) -> Self {
-        Self {
-            idle: CrewLock::new(Vec::new()),
-            patience,
-        }
-    }
-
-    fn idle(&self) -> RankedGuard<'_, Vec<Hand>> {
-        self.idle.lock()
-    }
-
-    /// Takes a thread, or starts one. Only that can fail, and there is no job yet that
-    /// could be lost by it.
-    fn reserve(&'static self) -> io::Result<Hand> {
-        let idle = self.idle().pop();
-        if let Some(hand) = idle {
-            return Ok(hand);
-        }
-        let (jobs, queue) = mpsc::channel();
-        let thread =
-            straumr_diagnostics::NamedThread::new("tls-job").spawn(move || self.serve(&queue))?;
-        Ok(Hand {
-            thread: thread.thread().id(),
-            jobs,
-        })
-    }
-
-    fn serve(&self, queue: &mpsc::Receiver<(Job, Hand)>) {
-        let mut next = queue.recv().ok();
-        while let Some((job, hand)) = next {
-            // With the wake in it, which can be any code of the executor's. Only then
-            // is the thread free for others.
-            contain(job);
-            let thread = hand.thread;
-            self.idle().push(hand);
-            // real-time: the threads are those of the process, and no connection's clock is theirs.
-            next = match queue.recv_timeout(self.patience) {
-                Ok(next) => Some(next),
-                Err(_) if self.retire(thread) => None,
-                // It was reserved as its time ran out.
-                Err(_) => queue.recv().ok(),
-            };
-        }
-    }
-
-    /// Whether the thread was idle still, and is not any more.
-    fn retire(&self, thread: ThreadId) -> bool {
-        let mut idle = self.idle();
-        let at = idle.iter().position(|hand| hand.thread == thread);
-        at.map(|at| idle.remove(at)).is_some()
-    }
-}
-
-impl Hand {
-    fn give(self, job: Job) {
-        let jobs = self.jobs.clone();
-        // It ends only once its hand is gone, and this is it.
-        assert!(jobs.send((job, self)).is_ok(), "a reserved thread ended");
-    }
-}
+mod workers;
+use workers::{CREW, Hand};
 
 /// How many checks there may be in the process, whichever configurations they are for. A
 /// limit for each verifier would bound nothing for a caller that makes them as it goes.
@@ -186,16 +105,12 @@ impl Checks {
     fn take(&'static self) -> Result<Place, VerifierLimit> {
         let mut load = self.load();
         // It says more than the other one: to wait a little will not help.
-        let (limit, told_as, refusals) = if load.abandoned >= self.abandoned {
+        let (limit, refusals) = if load.abandoned >= self.abandoned {
             let refusals = &mut load.refused_abandoned;
-            (
-                VerifierLimit::Abandoned,
-                TlsVerifierLimit::Abandoned,
-                refusals,
-            )
+            (VerifierLimit::Abandoned, refusals)
         } else if load.taken >= self.at_once {
             let refusals = &mut load.refused_at_once;
-            (VerifierLimit::AtOnce, TlsVerifierLimit::AtOnce, refusals)
+            (VerifierLimit::AtOnce, refusals)
         } else {
             load.taken += 1;
             return Ok(Place {
@@ -209,7 +124,7 @@ impl Checks {
         drop(load);
         if let Some((refused, since)) = tell {
             report!(Event::TlsVerifierLimitReached {
-                limit: told_as,
+                limit: limit.into(),
                 refused,
                 since,
             });
@@ -260,6 +175,15 @@ pub enum VerifierLimit {
     AtOnce,
 }
 
+impl From<VerifierLimit> for TlsVerifierLimit {
+    fn from(limit: VerifierLimit) -> Self {
+        match limit {
+            VerifierLimit::Abandoned => Self::Abandoned,
+            VerifierLimit::AtOnce => Self::AtOnce,
+        }
+    }
+}
+
 impl fmt::Display for VerifierLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -301,7 +225,7 @@ impl Reserved {
     pub(super) async fn run<T: Send + 'static>(
         self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
+    ) -> io::Result<T> {
         let (promise, outcome) = promise(self.place);
         // The thread is anybody's. Only this job has its events where the handshake has them.
         let job = straumr_diagnostics::carry(move || promise.fulfil(work));
@@ -312,7 +236,7 @@ impl Reserved {
 
 /// Waits until `readiness` is ready, without blocking the executor, in slices of `slice`. A
 /// dropped or cancelled handshake frees the thread and its copy of the descriptor within one
-/// (scheduling aside). That is why no limit counts these.
+/// (scheduling aside). These waits share the process worker cap with verifiers.
 pub(super) async fn wait_ready(readiness: Readiness, slice: Duration) -> io::Result<()> {
     // real-time: after each slice it looks whether anybody still waits.
     in_slices(move || readiness.wait_timeout(slice)).await
@@ -334,20 +258,23 @@ async fn in_slices(mut wait: impl FnMut() -> io::Result<bool> + Send + 'static) 
     });
     let result = result.await;
     drop(alive);
-    result
+    result?
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::reactorless::tests::*;
+    use super::workers::Crew;
     use super::*;
     use alloc::sync::Weak;
+    use alloc::vec::Vec;
     use core::cell::RefCell;
     use core::pin::{Pin, pin};
     use core::task::{Context, Poll, Waker};
     use std::error::Error as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::string::ToString;
+    use std::sync::mpsc;
     use std::task::Wake;
     use std::thread;
     use straumr_test_support::{eventually, observed, patience, watched};
@@ -377,7 +304,8 @@ mod tests {
         checks: &'static Checks,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> impl Future<Output = T> {
-        Reserved::under(checks).unwrap().run(work)
+        let run = Reserved::under(checks).unwrap().run(work);
+        async move { run.await.unwrap() }
     }
 
     /// Checks that have begun, wait to be let go, and are polled no more.
@@ -711,7 +639,7 @@ mod tests {
                     place: None,
                 };
                 let job = move || report!(Event::TlsBundledRootsSkipped { count: index });
-                let ((), events) = gather(|| block_on(reserved.run(job)));
+                let ((), events) = gather(|| block_on(reserved.run(job)).unwrap());
                 assert_eq!(events, [Event::TlsBundledRootsSkipped { count: index }]);
                 eventually("an idle thread", || crew.idle().len() == 1);
                 crew.idle()[0].thread
@@ -735,7 +663,7 @@ mod tests {
                 eventually("an idle thread", || crew.idle().len() == 1);
                 crew.idle()[0].thread
             };
-            assert_eq!(block_on(on(checks.take().unwrap()).run(|| 1)), 1);
+            assert_eq!(block_on(on(checks.take().unwrap()).run(|| 1)).unwrap(), 1);
             let only = thread();
             let (called, calls) = mpsc::channel();
             let panics = Arc::new(Panics(called.clone())).into();
@@ -749,7 +677,7 @@ mod tests {
                     std::panic::panic_any(bomb)
                 }));
                 let polled = run.as_mut().poll(&mut Context::from_waker(waker));
-                assert!(matches!(polled, Poll::<()>::Pending));
+                assert!(matches!(polled, Poll::<io::Result<()>>::Pending));
                 begins.recv().unwrap();
                 if late {
                     drop(run);

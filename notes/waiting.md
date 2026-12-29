@@ -256,46 +256,6 @@ The keeper now relinquishes its claim and wakes registered tasks on exit. Report
 
 The cooldown now starts after the refusal report. Report time spent in fallback and one recovery event through diagnostics. ThreadStartFailed already records the refusal.
 
-## WAIT-038 - The crew of TLS has no limit on its threads
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`src/stream/crew.rs::Crew::reserve` starts a thread whenever the idle list is empty. `Checks` caps concurrent verifier work and limits further admission after abandoned work. It does not cap the crew. Descriptor waits in `in_slices` have no place at all. The 100 ms `straumr_time::SAMPLE` bounds a cancellation check interval, not the number of simultaneous waits. Idle hands stay for five seconds and the static vector retains its peak capacity after retirement.
-
-There is another gap even for verifier jobs. `reactorless::Promise::keep` releases the place before calling the executor's waker. `Crew::serve` gets the hand back only after that returns. The test `an_executor_that_polls_inside_wake_gets_its_outcomes` deliberately obtains two different threads with one place. A long-running wake is outside both counters. The 1,024 and 64 figures in the docs describe checks. They cannot be used to provision a process thread quota. A host that refuses more threads produces a `NamedThread` refusal event and a signer or verifier error at that point.
-
-Give the crew its own process-wide admission and idle retention limits, with a permit owned until thread exit, and multiplex descriptor readiness where available. Preserve release of the check place before a reentrant wake. Refuse excess work explicitly without waiting behind work that may itself need a worker. Test small capacities with a held wake, simultaneous descriptor waits, cancellation and retirement. Include the live worker count in those tests independently of check counts. A bounded collection also bounds retained idle storage.
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`VerifierLimit` counts admitted checks. `Crew::serve` keeps a worker busy through wake delivery after a result can release its place, and `in_slices` reserves signer workers with no check permit. Describing the limits as a cap on all live TLS worker threads would be incorrect. Keep the resource named in diagnostics and any future metrics precise.
-
-## WAIT-039 - A promise is only kept if every job comes to its end
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`reactorless.rs` documents that dropping a promise by itself leaves its waiter pending forever. The work closure's panic is delivered correctly. The guarantee outside that closure rests on `Reserved::run`, the diagnostics carrier and `Crew::serve` continuing to call it. The latter contains a panic around the entire job. A future early return before fulfilment would have no completion path. `Hand::give` similarly asserts that send cannot fail on a reserved thread. I found no normal caller input that trips this assertion.
-
-Use a one-shot result channel with an explicit sender-gone result or a completion guard that publishes worker loss and wakes outside the lock. Return dispatch failure through the same path. Test dropping an unfulfilled sender, cancellation before dispatch, and a panicking job wrapper. Keep the existing distinction between a panic from the work and failure to start it.
-
-## WAIT-040 - Which limit of the verifiers was hit is said by two enums
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`Checks::take` selects both `VerifierLimit` and `straumr_diagnostics::TlsVerifierLimit` in each branch. They agree today. Diagnostics cannot depend back on TLS, and the TLS type implements the error contract. One exhaustive conversion from the TLS type would make the correspondence explicit. The existing `the_first_refusal_for_a_limit_is_a_warning` checks both events. Extend it to compare the returned reason with the event for each refusal.
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`stream/crew.rs::Checks::take` chooses the reason, the matching `straumr_diagnostics::TlsVerifierLimit` and the refusal counter together by hand in two branches. The public `VerifierLimit` and the diagnostics enum in `straumr-diagnostics/src/tls_events.rs` describe the same axis. The tests compare examples of both. There is one admission decision here, with a manually paired representation that can disagree. Keep abandoned-first priority in Checks. Select one reason and derive the counter and diagnostic by exhaustive methods on it, or use one shared enum if its owner can supply the error and display implementations. Keep the process-wide counters distinct from the worker pool size.
-
-## WAIT-041 - The crew's threads, limits and waits are one piece
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`crew.rs` owns reusable threads, verifier limits, warning aggregation and sliced signer waits. `reactorless.rs` looks like a generic one-shot result but knows the crew's concrete Place. The crew in turn builds that promise. Split thread reservation and execution from admission and put the cancellation lifecycle with the job. A check job owns a permit. A signer job owns a cancellation watch. Make the constructors enforce this distinction instead of using `Option<Place>` in both Reserved and Held.
-
-Represent waiting with optional waker, completed with outcome, and abandoned with cleanup still due as states of the result slot. Preserve the subtle ownership rule in `Promise::let_go` that abandoned work or its result is disposed of before returning its place. Keep arbitrary drops and wake calls outside the lock. Keep a cancelled wait distinguishable from a cancelled check whose blocking work still runs. The latter still counts.
-
 ## WAIT-042 - Processes that will not end pile up in the reaper
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

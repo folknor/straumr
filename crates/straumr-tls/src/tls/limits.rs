@@ -361,6 +361,13 @@ pub(crate) const ABANDONED_VERIFIER_THREADS: usize = 64;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub(crate) const VERIFIER_REFUSALS_QUIET: Duration = Duration::from_secs(60);
 
+/// Includes signer waits, callbacks and idle threads as well as verifiers.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const CREW_THREADS: usize = 1024;
+/// Keep only a small reserve after a burst of handshakes.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const CREW_IDLE: usize = 32;
+
 /// How long a thread that has verified a peer or waited for a signer stays for more work
 /// before it ends.
 #[cfg(any(feature = "tokio", feature = "futures-io"))]

@@ -242,6 +242,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Input during a signature | 512 KiB | After so much a driver that waits for a signer reads no more until it is done. No error. |
 | Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by an eighth up to 10 ms. |
 | Skipped early data | 32 KiB | Early data that a server has declined. |
+| TLS workers | 1024 | Shared by verifier jobs, signer waits and executor wakes across the process. At most 32 idle workers stay for up to five seconds. A reservation fails immediately at capacity. |
 | Verifier threads | 1024 | Checks by verifiers that block, on async drivers, in the whole process. More are refused with `Error::VerifierUnavailable`. |
 | Abandoned checks | 64 | With so many of these for handshakes that were given up no other begins. |
 

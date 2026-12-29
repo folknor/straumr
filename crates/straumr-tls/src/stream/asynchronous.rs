@@ -584,7 +584,7 @@ impl<S> TlsStream<S> {
                             let result = conn.feed(&input);
                             (conn, input, result)
                         })
-                        .await;
+                        .await?;
                     Ok(result)
                 }
                 Err(unavailable) => Err(unavailable),
