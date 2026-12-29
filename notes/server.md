@@ -338,36 +338,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Compression and files
 
-## SRV-074 - The root of a directory is opened by other rules than what is in it
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Root opens and component opens have different assumptions.** Unix `Directory::open` uses ordinary `File::open` before checking directory metadata. A mistakenly configured FIFO can wait for a writer before startup can refuse it. Child opens already have NONBLOCK and directory flags where applicable. Root paths may be relative to the current working directory and the configured root may resolve through a link, whereas children are opened relative to handles with link restrictions. Windows `open_root` likewise uses different options from `open_child`. State the trusted root policy separately, bind relative configuration against an explicit base, and open with directory semantics before inspecting metadata. Test a non-directory, a FIFO with a hang guard and the chosen root-link policy. Restrict production root opens to that constructor.
-
-## SRV-075 - Metadata stands in for the identity of a file
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Metadata is treated as publication identity.** Unix local tags hash length, mtime and ctime, Windows length, creation and last-write times. Equal tuples for different same-size publications produce the same weak tag and can give a stale 304. The Unix test republishes until ctime changes, proving only the different-tuple case. The comment about status change distinguishing replacements is conditional on filesystem resolution. Likewise a sibling with equal mtime passes the freshness test. The source already calls for coordinated publication. Prefer a manifest or the existing immutable release mode with a supplied revision for such deployments. Inject metadata tuples to test collisions and same-tick publication, and check revision changes in the publisher. No local lint can prove publisher discipline.
-
-## SRV-076 - Missing metadata changes what is offered, without a word
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Missing metadata silently changes negotiation.** `Directory::find` uses `modified().ok()` for the original, candidates and selected file. Without that support local mode skips compressed siblings, possibly yielding 406, and omits Last-Modified. Release mode bypasses the freshness comparison but still asks for the original time. Make the selected metadata policy explicit and report degradation once per root or return a classified failure when freshness is required. Test a metadata provider returning Unsupported and an actual I/O failure separately.
-
-## SRV-077 - Whether the case of a name matters depends on the system
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Lookup semantics remain host-specific.** Windows `open_child` explicitly requests OBJ_CASE_INSENSITIVE. Unix `openat` follows the mounted filesystem's case behavior. A differently cased URL may serve a file on one deployment and give 404 on another despite the shared segment policy. Document the lookup contract and use an exact-name publication index if replicas must agree. Test mixed-case requests on both kinds of filesystem. A source rule alone cannot establish the behavior of a mount.
-
-## SRV-078 - An operating failure can look like a missing file
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Absence and operating failures share a classifier.** `missing` treats several Unix errno values including OPNOTSUPP and NXIO as unserved objects. `serve` applies it to the entire `find` result, including clone, metadata and seek, and sibling lookup also turns matching errors into a skipped variant. The special-file rationale belongs to opening a component. Classify at the open boundary and propagate unexpected failures with an operation and component ordinal. The mutable representation out-parameter could become local context at each operation. Wrap later reader failures as well, since `file.take(n)` currently leaves the planning error wrapper behind. Use injected operation failures to check 404, skipped sibling and 500 separately while preserving the OS cause.
-
 ## SRV-079 - Times and lengths of a condition can be swapped, and a range can be impossible
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
@@ -376,17 +346,10 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 `ByteRange { start, count }` is publicly constructible, including zero and overflow, despite promising a satisfiable range. `Meta::plan` also uses it for a whole zero-byte file. Use a private checked partial span with positive count and a bounded inclusive end. Return a delivery enum for no content, whole or partial in place of `(Response, Option<ByteRange>)`. A whole empty representation remains valid. Put Content-Range formatting, the checked slice and the seek/take parameters on that selection. Keep malformed/ignored, unsatisfiable and satisfiable distinct in `range`, currently `Option<Result<ByteRange, ()>>`. Keep the significant-digit comparison before saturation.
 
-## SRV-080 - How files are published is an optional number
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Directory::revision: Option<u64>` selects two publication contracts. It determines sibling freshness, validator generation and whether modification dates are exposed. Use `Publication::Local` and `Publication::Release(Revision)` with methods for these decisions. Have `segment` produce a checked component and have both platform `open_child` implementations consume it with an explicit directory or regular-file role. Sibling construction should preserve that invariant. The Windows interface currently depends on a comment about the string. Keep the checks on opened handles. Carry coding and operation with each failed attempt instead of mutating an out-parameter from `Directory::serve` through `find`. `FileError` preserves the OS cause but is crate-private, so callers cannot branch on the representation that its Display prints.
-
 ## SRV-081 - Choosing a representation, storing it and coding it share modules
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
-Keep HTTP tag grammar in core, conditional precedence and single-range selection in the server, and one response planner for both file providers. Separate the inline disk module into component validation, platform opening, publication policy and selection over opened files. The embedded provider can validate once and index directly. The disk provider must resolve the original before method refusal and try acceptable siblings lazily. Keep those different acquisition costs out of the common plan.
 
 Separate `compress.rs` into negotiation/eligibility, encoding sessions and the existing spare pool. The raw DEFLATE and Huffman code has no dependency on routing or HTTP. Keep it a private codec module with its own tests. The web I/O block size currently also sets the cutoff for eager compression and the zstd output buffer. Changing a driver buffer can therefore change whether a reply has a known length, whether the size-saving check runs and what HEAD advertises. Give the eager cutoff an explicit policy name and tests independent of driver buffer tuning. The raw DEFLATE block size is a separate format constraint already.
 

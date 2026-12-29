@@ -59,7 +59,11 @@ pub(super) fn open_root(root: &Path) -> io::Result<File> {
         .open(root)
 }
 
-pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Result<File> {
+pub(super) fn open_child(
+    parent: &File,
+    name: &super::Component,
+    role: super::Role,
+) -> io::Result<File> {
     const FILE_GENERIC_READ: u32 = 0x0012_0089;
     const SHARE_ALL: u32 = 7;
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
@@ -69,7 +73,7 @@ pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Resu
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32.cast_signed();
 
-    let wide: Vec<u16> = name.encode_utf16().collect();
+    let wide: Vec<u16> = name.name().encode_utf16().collect();
     let length =
         u16::try_from(wide.len().saturating_mul(2)).map_err(|_| io::ErrorKind::NotFound)?;
     let name = UnicodeString {
@@ -86,7 +90,7 @@ pub(super) fn open_child(parent: &File, name: &str, directory: bool) -> io::Resu
         security_descriptor: ptr::null(),
         security_quality_of_service: ptr::null(),
     };
-    let kind = if directory {
+    let kind = if matches!(role, super::Role::Directory) {
         FILE_DIRECTORY_FILE
     } else {
         FILE_NON_DIRECTORY_FILE

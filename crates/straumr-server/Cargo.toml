@@ -35,7 +35,7 @@ json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
 extract = ["web", "dep:serde"]
-files = ["web"]
+files = ["web", "dep:straumr-crypto"]
 compression = ["web", "dep:mzstd", "dep:crc32fast"]
 stub = []
 

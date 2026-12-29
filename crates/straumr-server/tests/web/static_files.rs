@@ -170,6 +170,19 @@ fn disk_variants_and_traversal() {
     std::fs::write(scratch.path().join("Cargo.toml"), b"private").unwrap();
     std::fs::write(root.join("a"), b"original").unwrap();
     std::fs::write(root.join("a.br"), b"brotli").unwrap();
+    let sibling = std::fs::File::options()
+        .write(true)
+        .open(root.join("a.br"))
+        .unwrap();
+    sibling
+        .set_modified(
+            std::fs::metadata(root.join("a"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                + std::time::Duration::from_secs(4),
+        )
+        .unwrap();
     #[cfg(unix)]
     let links = {
         std::os::unix::fs::symlink("..", root.join("link")).unwrap();
@@ -205,6 +218,13 @@ fn disk_variants_and_traversal() {
             Some(path)
         });
     let dir = Directory::open(&root).unwrap();
+    let expected = if root.join("A").exists() { 200 } else { 404 };
+    assert_eq!(
+        dir.serve(&head("").view(), RawPath::new("A"), "text/plain", NOW)
+            .response()
+            .status(),
+        expected
+    );
     for path in [
         "..",
         "../Cargo.toml",
