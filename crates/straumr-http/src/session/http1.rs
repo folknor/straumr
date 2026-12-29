@@ -509,7 +509,13 @@ mod tests {
             *source.downcast_ref::<h1::UsageError>().unwrap()
         };
         let long = refused(&mut wire, b"abcd");
-        assert_eq!(long, h1::UsageError::BodyLengthMismatch);
+        assert_eq!(
+            long,
+            h1::UsageError::BodyOverrun {
+                remaining: 3,
+                attempted: 4
+            }
+        );
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
         let now = Instant::now();
         wire.feed(answer, false, now).unwrap();
