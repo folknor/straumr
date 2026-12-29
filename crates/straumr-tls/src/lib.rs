@@ -82,7 +82,9 @@ pub use stream::{VerifierLimit, VerifierStats};
 mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
-pub use connector::{Secured, TlsConnector, UreqFailure, UreqRouting};
+pub use connector::{
+    Secured, TlsConnector, UreqFailure, UreqReport, UreqRole, UreqRouting, UreqStage,
+};
 pub use roots::{
     CertSha256, InvalidFingerprint, PemRoots, PemRootsError, RootsError, SkippedPem, SpkiSha256,
 };

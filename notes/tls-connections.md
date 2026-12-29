@@ -237,17 +237,3 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
 
 The Windows effective token pseudo-handle is a literal -6 with a header reference. The Windows symlink test repeats error 1314 also found in `straumr-server/tests/web/static_files.rs`. Use the binding's privilege error or a shared test helper. Keep a Windows impersonation test for token selection and check a named pseudo-handle against the SDK where available. The current tests depend on icacls, persistent ACLs and hard-link support. A missing symlink privilege takes the explicit skip path, so a test listed as passed can have skipped its core assertion. Require at least one capable Windows job and record the capability.
-
-# The ureq connector
-
-## HND-091 - The connector's errors do not say which handshake failed
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`connector/failure.rs::below` recursively returns the inner `Failure::view` for TLS through TLS. `UreqFailure::Peer` and `Local` carry no indication of which handshake failed. The same ambiguity applies to lookup and dial errors. The original URL cannot identify a redirect destination or distinguish a proxy. `on_handshake` reports only completed handshakes. The connector documentation acknowledges this. Also, the locked ureq implementation has an empty `impl std::error::Error for Error`. Although the internal `Failure::source` is tested, normal source traversal starting at ureq's outer error cannot reach it.
-
-Preserve known layer, nesting and stage on the marked payload, with an explicit unknown role for custom chains. Offer a public error view with access to the cause. Test identical refusals at proxy and origin, as well as a reader's unrelated error, through both the direct and body APIs. Keep ureq's special timeout handling and truncation protection. `of`, `of_body` and `below` recurse on arbitrary wrapped I/O errors. Walk iteratively or impose a depth budget with an unknown fallback. Test deep synthetic wrappers. Do not search arbitrary foreign source chains for a TLS error.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`Wire::read/write`, `reported`, `failure::below` and `UreqFailure::of/of_body` each interpret part of a nested ureq, I/O and TLS error. There are two distinct decisions. A read timeout can go back to ureq for control flow. A failed whole-block write cannot be retried. A wrapped write-side `Await100` stays a stream failure for ureq even though `below` can expose the timeout to diagnostics. Preserve that difference. Give the bridge an internal classification carrying the operation and whether the stream ended, with separate projections for ureq and the caller. Keep `TlsFailureClass` as the owner of peer/local/truncation and retain the conservative treatment of foreign errors. A foreign raw TLS-looking payload is weaker evidence than a nested connector's own failure. The tests in `connector/failure.rs` already encode this.

@@ -1,5 +1,5 @@
 //! Transport state for TLS over a ureq transport.
-use super::{Failure, Secured, TlsConnector, destination, failure};
+use super::{Failure, Secured, TlsConnector, UreqRole, UreqStage, destination, failure};
 use crate::{
     TlsStream,
     stream::transport_error,
@@ -31,20 +31,26 @@ impl<T: Transport> Connector<T> for TlsConnector {
         if t.is_tls() {
             return Ok(Some(t.boxed()));
         }
-        let Some((name, port)) = destination(d.uri)? else {
+        let role = self
+            .proxy_resolver
+            .as_ref()
+            .map_or(UreqRole::Unknown, |resolver| resolver.role(d));
+        let Some((name, port)) = destination(d.uri).map_err(|e| e.at(role, UreqStage::Name))?
+        else {
             return Ok(Some(t.boxed()));
         };
         let cfg = self.config.with_server_name(name.clone());
         // The host is the caller's to add to an error.
         let conn = Connection::client(&cfg).map_err(tls::Error::into_io);
-        let conn = conn.map_err(Failure::Stream)?;
+        let conn = conn.map_err(|error| Failure::Stream(error).at(role, UreqStage::Handshake))?;
         let wire = Wire {
             transport: t.boxed(),
             budget: Budget::connecting(d),
             write_failed: false,
         };
         wire.budget.remaining()?;
-        let mut stream = TlsStream::new(wire, conn).map_err(reported)?;
+        let mut stream =
+            TlsStream::new(wire, conn).map_err(|e| reported(e, role, UreqStage::Handshake))?;
         if let Some(observer) = &self.observer
             && let Some(handshake) = stream.connection().handshake_info()
         {
@@ -58,6 +64,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
         // of the connect budget after the final transport operation.
         stream.get_mut().budget.remaining()?;
         Ok(Some(Box::new(Secure {
+            role,
             // unranked: as above.
             stream: Lock::new(stream),
             buffers: LazyBuffers::new(d.config.input_buffer_size(), d.config.output_buffer_size()),
@@ -174,7 +181,7 @@ impl Write for Wire {
 
 /// The error for ureq, which knows its own timeouts by their type and looks into nothing else
 /// that is here.
-fn reported(error: io::Error) -> Error {
+fn reported(error: io::Error, role: UreqRole, stage: UreqStage) -> Error {
     // Of a read, which can be made again.
     if let Some(reason) = timeout(&error) {
         return Error::Timeout(reason);
@@ -182,7 +189,7 @@ fn reported(error: io::Error) -> Error {
     match transport_error(&error).and_then(timeout) {
         // An answer to the peer could not be sent in that time. For ureq this
         // limit would be the signal to send the body, on a stream that is over.
-        Some(Timeout::Await100) | None => Failure::Stream(error).into(),
+        Some(Timeout::Await100) | None => Failure::Stream(error).at(role, stage),
         Some(reason) => Error::Timeout(reason),
     }
 }
@@ -190,6 +197,7 @@ fn reported(error: io::Error) -> Error {
 // An outstanding external signing operation is Send but need not be Sync.
 // Transport requires Sync, and all access here is exclusive.
 struct Secure {
+    role: UreqRole,
     // unranked: as above.
     stream: Lock<TlsStream<Wire>>,
     buffers: LazyBuffers,
@@ -212,15 +220,18 @@ impl Transport for Secure {
                 .get(..n)
                 .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?,
         )
-        .map_err(reported)?;
+        .map_err(|e| reported(e, self.role, UreqStage::Write))?;
         // The stream has taken the last record even if the transport has not.
         // ureq starts another clock after this.
-        s.flush().map_err(reported)
+        s.flush()
+            .map_err(|e| reported(e, self.role, UreqStage::Flush))
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let s = self.stream.get_mut();
         s.get_mut().budget.begin_operation(timeout);
-        let n = s.read(self.buffers.input_append_buf()).map_err(reported)?;
+        let n = s
+            .read(self.buffers.input_append_buf())
+            .map_err(|e| reported(e, self.role, UreqStage::Read))?;
         self.buffers.input_appended(n);
         Ok(n > 0)
     }

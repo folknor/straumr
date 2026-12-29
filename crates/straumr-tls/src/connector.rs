@@ -15,7 +15,7 @@ use ureq::{
 mod bridge;
 mod failure;
 use failure::Failure;
-pub use failure::UreqFailure;
+pub use failure::{UreqFailure, UreqReport, UreqRole, UreqStage};
 
 /// Agent-wide routing. A per-request proxy can still override this.
 pub enum UreqRouting {
@@ -46,6 +46,7 @@ pub enum UreqRouting {
 pub struct TlsConnector {
     config: ClientConfig,
     observer: Option<Arc<Observer>>,
+    proxy_resolver: Option<Arc<NamedHosts>>,
 }
 
 type Observer = dyn Fn(&Secured<'_>) + Send + Sync;
@@ -111,6 +112,7 @@ impl TlsConnector {
         Ok(Self {
             config,
             observer: None,
+            proxy_resolver: None,
         })
     }
 
@@ -144,7 +146,7 @@ impl TlsConnector {
     /// failed. A proxy is used only if the chain has a connector for it: without one, ureq may
     /// go to the server directly.
     pub fn agent(
-        self,
+        mut self,
         routing: UreqRouting,
         builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
     ) -> Agent {
@@ -159,10 +161,12 @@ impl TlsConnector {
             ().chain(SocksConnector::default())
                 .chain(ConnectProxyConnector::default())
                 .chain(TcpConnector::default());
+        let proxy = Arc::new(NamedHosts(DefaultResolver::default(), UreqRole::Proxy));
+        self.proxy_resolver = Some(proxy.clone());
         Agent::with_parts(
             config,
-            Dialler(way).chain(self),
-            NamedHosts(DefaultResolver::default()),
+            Dialler(way, proxy).chain(self),
+            NamedHosts(DefaultResolver::default(), UreqRole::Origin),
         )
     }
 
@@ -209,7 +213,16 @@ fn destination(uri: &ureq::http::Uri) -> Result<Option<(ReferenceName, u16)>, Fa
 
 /// Looks up no host for TLS that could not be verified afterwards.
 #[derive(Debug)]
-struct NamedHosts(DefaultResolver);
+struct NamedHosts(DefaultResolver, UreqRole);
+impl NamedHosts {
+    fn role(&self, d: &ConnectionDetails) -> UreqRole {
+        if core::ptr::addr_eq(self as &dyn Resolver, d.resolver) {
+            UreqRole::Proxy
+        } else {
+            UreqRole::Origin
+        }
+    }
+}
 impl Resolver for NamedHosts {
     fn resolve(
         &self,
@@ -217,13 +230,15 @@ impl Resolver for NamedHosts {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
-        destination(uri)?;
-        self.0.resolve(uri, config, timeout).map_err(looked_up)
+        destination(uri).map_err(|e| e.at(self.1, UreqStage::Name))?;
+        self.0
+            .resolve(uri, config, timeout)
+            .map_err(|e| looked_up(e, self.1))
     }
 }
-fn looked_up(error: Error) -> Error {
+fn looked_up(error: Error, role: UreqRole) -> Error {
     match error {
-        Error::Io(error) => Failure::Lookup(error).into(),
+        Error::Io(error) => Failure::Lookup(error).at(role, UreqStage::Lookup),
         error => error,
     }
 }
@@ -233,7 +248,7 @@ fn looked_up(error: Error) -> Error {
 /// It asks no proxy for a host that could not be verified afterwards. Most proxies look up the
 /// host themselves, and then [`NamedHosts`] is never asked about it.
 #[derive(Debug)]
-struct Dialler<C>(C);
+struct Dialler<C>(C, Arc<NamedHosts>);
 impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
     type Out = C::Out;
     fn connect(
@@ -241,8 +256,26 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
         details: &ConnectionDetails,
         previous: Option<In>,
     ) -> Result<Option<Self::Out>, Error> {
-        destination(details.uri)?;
-        self.0.connect(details, previous).map_err(dialled)
+        let role = self.1.role(details);
+        destination(details.uri).map_err(|e| e.at(role, UreqStage::Name))?;
+        // The target has already been resolved. CONNECT asks this resolver
+        // about the proxy and passes it to the nested connector chain. The
+        // outer TLS connector still receives the original details.
+        let nested = ConnectionDetails {
+            uri: details.uri,
+            addrs: details.addrs.clone(),
+            config: details.config,
+            resolver: self.1.as_ref(),
+            request_level: details.request_level,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: details.register_shutdown.clone(),
+        };
+        self.0
+            .connect(&nested, previous)
+            .map_err(|e| dialled(e, role))
     }
 }
 /// What has no code of the system stays as it is, since ureq says things of its own here: that
@@ -252,9 +285,11 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
 /// On macOS the code can be `EINVAL` for a peer that resets at once: it is what the system
 /// says to `TCP_NODELAY` then, which ureq sets after the connect. A connect can fail with it
 /// for reasons of its own, so it is not made a reset here.
-fn dialled(error: Error) -> Error {
+fn dialled(error: Error, role: UreqRole) -> Error {
     match error {
-        Error::Io(error) if error.raw_os_error().is_some() => Failure::Dial(error).into(),
+        Error::Io(error) if error.raw_os_error().is_some() => {
+            Failure::Dial(error).at(role, UreqStage::Dial)
+        }
         error => error,
     }
 }
@@ -353,15 +388,15 @@ mod tests {
         let own = || io::Error::new(io::ErrorKind::ConnectionRefused, "ureq's own");
         let system = || io::Error::from_raw_os_error(1);
         assert!(matches!(
-            UreqFailure::of(&looked_up(own().into())),
+            UreqFailure::of(&looked_up(own().into(), UreqRole::Origin)),
             Some(UreqFailure::Lookup(Some(_)))
         ));
         assert!(matches!(
-            UreqFailure::of(&dialled(system().into())),
+            UreqFailure::of(&dialled(system().into(),UreqRole::Origin)),
             Some(UreqFailure::Connection(e)) if e.raw_os_error() == Some(1)
         ));
         assert!(matches!(
-            UreqFailure::of(&dialled(own().into())),
+            UreqFailure::of(&dialled(own().into(), UreqRole::Origin)),
             Some(UreqFailure::Io(_))
         ));
         for mark in [looked_up, dialled] {
