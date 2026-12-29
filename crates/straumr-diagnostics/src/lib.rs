@@ -43,8 +43,10 @@ mod ids;
 pub use ids::{ChainIndex, CrlIndex, JudgementId, OcspIndex, SearchId, SessionId};
 mod gather;
 mod http;
+#[cfg(any(feature = "observer", feature = "process", test))]
 mod locks;
 #[doc(hidden)]
+#[cfg(any(feature = "process", test))]
 pub mod process;
 mod proxy;
 mod server;

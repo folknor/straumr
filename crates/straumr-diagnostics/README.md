@@ -10,10 +10,13 @@ which reports a bug in the HTTP client.
 
 ## Features
 
-All networking crates depend on `straumr-diagnostics` with no features enabled.
-With neither feature enabled, event dispatch compiles away. The crate still
-uses `straumr-base` and, on Unix, `rustix` for error numbers.
+Event dispatch compiles away without `observer`. The common thread launcher stays
+beside the events reporting its failures. Only users of child supervision need
+the operating system error numbers and process queues.
 
+- `process` enables shared child supervision for SFTP and proxy discovery, including
+  the Unix `rustix` dependency for error numbers. The shared owner keeps one
+  admission limit and one reaper across both crates.
 - `observer` -- enables `set_observer`, which hands every event to one
   process-wide function or closure.
 - `log` -- forwards every event to the `log` crate with target `straumr`, using

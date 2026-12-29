@@ -14,6 +14,7 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
+process = ["dep:rustix"]
 observer = []
 log = ["observer", "dep:log"]
 
@@ -23,6 +24,9 @@ log = { workspace = true, optional = true }
 
 # Only for the number of an error.
 [target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
 rustix.workspace = true
 
 [dev-dependencies]

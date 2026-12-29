@@ -46,10 +46,6 @@ place is said in the hygiene accounts.
 
 # Threads and processes
 
-## WAIT-049 - Packaging the process and thread services
-
-Lifecycle tests now run without observer support and the disabled sink avoids collecting events. The remaining decision is whether to publish another crate for thread and process supervision or keep one diagnostics package with an optional process feature. The family currently publishes diagnostics as the owner of both.
-
 ## WAIT-051 - Every limit with a queue has a thread and a clock of its own
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
