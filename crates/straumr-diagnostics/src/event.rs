@@ -156,7 +156,7 @@ events! {
     /// system whose server is away. Told once for each, and it is still waited for.
     ///
     /// This comes from a thread for what is found out about killed processes, as some
-    /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it. One
+    /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it, including failures to start the reporter. One
     /// more, and the oldest is left out.
     ProcessOutlivesKill {
         owner: ProcessOwner,

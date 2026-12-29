@@ -1146,8 +1146,8 @@ Some events say what no error does:
   effective `timeout`, the shorter of `shutdown_timeout` and the time left under the session
   deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
-  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 such
-  reports wait to be told, and then the oldest is left out.
+  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures and failures to start
+  the reporter. When another arrives, the oldest is left out.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
   the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
   somebody has held the lock for too long, any other kind that there is none to be had in that

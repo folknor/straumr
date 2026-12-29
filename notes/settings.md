@@ -50,12 +50,6 @@ Give independent tuning choices a crate-private home with units, architecture, r
 
 **RSA work budgets.** A reader of `rsa/mod.rs` finds the accepted and generated key sizes in `RsaPolicy`. The rest of the work limits take a search through `rsa/keygen.rs` (64 rounds, a window of 32,768, eight windows and 512 pairs), `bignum/prime.rs` (sieve bound and 128 draws, also used by EC through `ec/values.rs`), and `rsa/private_op.rs` (refresh every 64 uses and an unrelated literal 64 in `find_blinder`). The last two can change independently. Give each budget a name under its operation, with one internal index of limits and their rationale. Keep the common sampler under bignum. Put its draw budget there with it. Keep algorithm requirements fixed. No application setting is needed. A scoped brokkr owner rule like the ones introduced in 75be4664 can catch new limit declarations and literal retry ranges outside the owners. Use the existing rejection callbacks to test the final permitted attempt and exhaustion separately. Keep the ML-DSA 821-attempt expectation in `mldsa/sign.rs::last_attempt` independent of `ATTEMPTS` as a check on the chosen specification revision.
 
-## SET-006 - The process service's settings share values that have nothing to do with each other
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Timing and queue knobs have no checked inventory.** D/process.rs owns 1 ms initial polling, doubling, a 1 s ceiling reused for reporter retry, 5 s to warn and 256 messages. The ceiling couples unrelated policies. `cfg!(test)` changes the warning time to 50 ms for every unit test. The queue test also hardcodes 257. Put independent settings in a process policy with a production constant, pass it to the desk and derive test expectations from the injected capacity. Keep real OS waits at the edge, pass the same time source into `stop` and `turn`, and test the actual production thresholds with synthetic instants. The existing closure in `turn` already supports most of this. A dependency on straumr-time would cycle.
-
 ## SET-014 - The rules on TLS limits miss the connector, tables and platform codes
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*

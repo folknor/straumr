@@ -27,22 +27,29 @@ use straumr_base::{
     panics::{Contained, contain},
 };
 
-const FIRST_PAUSE: Duration = Duration::from_millis(1);
-const LONGEST_PAUSE: Duration = Duration::from_secs(1);
-/// A process that is still there so long after its kill is told of.
-const OUTLIVES: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_secs(5)
+#[derive(Clone, Copy)]
+struct Policy {
+    first: Duration,
+    growth: u32,
+    ceiling: Duration,
+    reporter_retry: Duration,
+    warn: Duration,
+    capacity: usize,
+}
+const PRODUCTION: Policy = Policy {
+    first: Duration::from_millis(1),
+    growth: 2,
+    ceiling: Duration::from_secs(1),
+    reporter_retry: Duration::from_secs(1),
+    warn: Duration::from_secs(5),
+    capacity: 256,
 };
-/// With more to tell than this the oldest is dropped: a logger can be slower than what it is
-/// told of, and the last count says most.
-const MOST_UNTOLD: usize = 256;
+const _: () = assert!(PRODUCTION.capacity > 0);
 
 const REAPER: NamedThread = NamedThread::new("reaper");
 const REPORTER: NamedThread = NamedThread::new("report");
 
-static DESK: Desk<Child> = Desk::new();
+static DESK: Desk<Child> = Desk::new(PRODUCTION);
 
 /// Says that the thread is there that waits for processes that were killed. Get it before you
 /// start one.
@@ -145,6 +152,7 @@ struct Waiting<P> {
 /// Look at those whose turn it is, and let go of the ones that are over. Returns what is to be
 /// told.
 fn look_at_all<P: Process>(
+    policy: Policy,
     waiting: &mut Vec<Waiting<P>>,
     mut now: impl FnMut() -> Instant,
 ) -> Vec<Event> {
@@ -181,7 +189,7 @@ fn look_at_all<P: Process>(
         if one.mark > at {
             one.next = one.next.min(one.mark);
         }
-        one.pause = (one.pause * 2).min(LONGEST_PAUSE);
+        one.pause = (one.pause * policy.growth).min(policy.ceiling);
         true
     });
     // Whoever was looked at later can have ended, so they are counted now.
@@ -194,6 +202,8 @@ fn look_at_all<P: Process>(
 }
 
 struct Desk<P> {
+    policy: Policy,
+    now: fn() -> Instant,
     arrivals: ArrivalsLock<Arrivals<P>>,
     arrival: Signal,
     mail: MailLock<Mail>,
@@ -215,8 +225,8 @@ struct Mail {
 }
 
 impl Mail {
-    fn push(&mut self, event: Event) {
-        if self.untold.len() == MOST_UNTOLD {
+    fn push(&mut self, event: Event, capacity: usize) {
+        if self.untold.len() == capacity {
             self.untold.pop_front();
         }
         self.untold.push_back(event);
@@ -224,8 +234,11 @@ impl Mail {
 }
 
 impl<P> Desk<P> {
-    const fn new() -> Self {
+    const fn new(policy: Policy) -> Self {
         Self {
+            policy,
+            // real-time: process waits and the signal use the system clock.
+            now: Instant::now,
             arrivals: ArrivalsLock::new(Arrivals {
                 new: Vec::new(),
                 attended: false,
@@ -280,7 +293,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             Err(error) => Some(error),
         };
         // real-time: the process knows no other.
-        let asked = Instant::now();
+        let asked = (self.now)();
         let refused = process.kill().err();
         let after = match look(&mut process) {
             Ok(Some(_)) => None,
@@ -290,10 +303,10 @@ impl<P: Process + Send + 'static> Desk<P> {
                     process,
                     _kept: kept.map(Contained::new),
                     owner,
-                    mark: asked + OUTLIVES,
+                    mark: asked + self.policy.warn,
                     outlives: false,
-                    pause: FIRST_PAUSE,
-                    next: asked + FIRST_PAUSE,
+                    pause: self.policy.first,
+                    next: asked + self.policy.first,
                 });
                 self.arrival.notify_one();
                 unknown.err()
@@ -330,7 +343,7 @@ impl<P: Process + Send + 'static> Desk<P> {
                     continue;
                 };
                 // real-time: the process knows no other.
-                let left = next.saturating_duration_since(Instant::now());
+                let left = next.saturating_duration_since((self.now)());
                 if left.is_zero() {
                     break;
                 }
@@ -340,7 +353,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             waiting.append(&mut arrivals.new);
             drop(arrivals);
             // real-time: the process knows no other.
-            next = self.turn(&mut waiting, Instant::now, |run| {
+            next = self.turn(&mut waiting, self.now, |run| {
                 REPORTER.spawn_untold(run).map(drop)
             });
         }
@@ -353,7 +366,7 @@ impl<P: Process + Send + 'static> Desk<P> {
         mut now: impl FnMut() -> Instant,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> Option<Instant> {
-        let events = look_at_all(waiting, &mut now);
+        let events = look_at_all(self.policy, waiting, &mut now);
         let again = self.post(events, now(), spawn);
         waiting.iter().map(|one| one.next).chain(again).min()
     }
@@ -371,7 +384,7 @@ impl<P: Process + Send + 'static> Desk<P> {
         }
         let mut mail = self.mail.lock();
         for event in events {
-            mail.push(event);
+            mail.push(event, self.policy.capacity);
         }
         let due = mail.again.is_none_or(|again| again <= now);
         if due && !mail.telling && !mail.untold.is_empty() {
@@ -382,8 +395,8 @@ impl<P: Process + Send + 'static> Desk<P> {
                 }
                 Err(error) => {
                     // The reaper must never call the observer, even for this refusal.
-                    mail.push(REPORTER.refusal(&error));
-                    mail.again = Some(now + LONGEST_PAUSE);
+                    mail.push(REPORTER.refusal(&error), self.policy.capacity);
+                    mail.again = Some(now + self.policy.reporter_retry);
                 }
             }
         }
@@ -485,7 +498,7 @@ mod tests {
     #[cfg(unix)]
     /// How many were killed, whether it was handed over, and which operations failed.
     fn stop(script: Script) -> (usize, bool, Vec<ProcessStopOp>) {
-        let desk = Desk::new();
+        let desk = Desk::new(PRODUCTION);
         let kills = Arc::clone(&script.kills);
         let (stopped, events) = crate::gather(|| desk.stop(script, None, HELPER));
         let ops: Vec<_> = events
@@ -529,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_process_has_been_handed_over_when_its_failure_is_told() {
-        static DESK: Desk<Script> = Desk::new();
+        static DESK: Desk<Script> = Desk::new(PRODUCTION);
         static HANDED: AtomicUsize = AtomicUsize::new(0);
         let mut script = Script::new(&[RUNS]);
         script.kill = || Err(refused());
@@ -555,9 +568,9 @@ mod tests {
             process: Script::new(answers),
             _kept: None,
             owner,
-            mark: asked + OUTLIVES,
+            mark: asked + PRODUCTION.warn,
             outlives: false,
-            pause: FIRST_PAUSE,
+            pause: PRODUCTION.first,
             next: asked,
         }
     }
@@ -576,24 +589,27 @@ mod tests {
             waiting(&[RUNS, RUNS, ENDED], SESSION, start),
             waiting(&[RUNS], SESSION, start),
         ];
-        assert_eq!(look_at_all(&mut all, || start), []);
+        assert_eq!(look_at_all(PRODUCTION, &mut all, || start), []);
         // Not before the next look is due.
-        assert_eq!(look_at_all(&mut all, || start), []);
+        assert_eq!(look_at_all(PRODUCTION, &mut all, || start), []);
         assert_eq!(all[1].process.answers.len(), 2);
         for one in &all {
-            assert_eq!(one.next, start + FIRST_PAUSE);
+            assert_eq!(one.next, start + PRODUCTION.first);
         }
         // One that is looked at after the others can have ended, and does not count.
         all.push(waiting(&[ENDED], HELPER, start));
         assert_eq!(
-            look_at_all(&mut all, || start + OUTLIVES),
+            look_at_all(PRODUCTION, &mut all, || start + PRODUCTION.warn),
             [late(HELPER, 3), late(SESSION, 3), late(SESSION, 3)]
         );
-        let later = start + OUTLIVES + LONGEST_PAUSE;
-        assert_eq!(look_at_all(&mut all, || later), []);
+        let later = start + PRODUCTION.warn + PRODUCTION.ceiling;
+        assert_eq!(look_at_all(PRODUCTION, &mut all, || later), []);
         assert_eq!(all.len(), 2, "the second has ended");
         all.push(waiting(&[RUNS], HELPER, start));
-        assert_eq!(look_at_all(&mut all, || later), [late(HELPER, 3)]);
+        assert_eq!(
+            look_at_all(PRODUCTION, &mut all, || later),
+            [late(HELPER, 3)]
+        );
     }
 
     #[test]
@@ -601,10 +617,16 @@ mod tests {
         // real-time: only a place to count from.
         let start = Instant::now();
         let mut all = vec![waiting(&[INTERRUPTED, ENDED], HELPER, start)];
-        assert_eq!(look_at_all(&mut all, || start + OUTLIVES), []);
+        assert_eq!(
+            look_at_all(PRODUCTION, &mut all, || start + PRODUCTION.warn),
+            []
+        );
         // It is not asked again at once although its mark is over.
-        assert_eq!(all[0].next, start + OUTLIVES + FIRST_PAUSE);
-        assert_eq!(look_at_all(&mut all, || start + OUTLIVES * 2), []);
+        assert_eq!(all[0].next, start + PRODUCTION.warn + PRODUCTION.first);
+        assert_eq!(
+            look_at_all(PRODUCTION, &mut all, || start + PRODUCTION.warn * 2),
+            []
+        );
         assert!(all.is_empty());
 
         all.push(waiting(&[UNKNOWN], SESSION, start));
@@ -614,7 +636,7 @@ mod tests {
             op: ProcessStopOp::Reap,
             kind: io::ErrorKind::PermissionDenied,
         };
-        assert_eq!(look_at_all(&mut all, || start), [lost]);
+        assert_eq!(look_at_all(PRODUCTION, &mut all, || start), [lost]);
         assert!(all.is_empty());
     }
 
@@ -628,17 +650,17 @@ mod tests {
         while looks.len() < 20 {
             let at = all[0].next;
             looks.push(at);
-            if !look_at_all(&mut all, || at).is_empty() {
+            if !look_at_all(PRODUCTION, &mut all, || at).is_empty() {
                 told.push(at);
             }
         }
-        assert_eq!(told, [start + OUTLIVES]);
-        assert_eq!(looks[19] - looks[18], LONGEST_PAUSE);
+        assert_eq!(told, [start + PRODUCTION.warn]);
+        assert_eq!(looks[19] - looks[18], PRODUCTION.ceiling);
     }
 
     #[test]
     fn of_all_who_ask_one_starts_the_thread_and_a_refusal_is_for_now() {
-        static DESK: Desk<Stuck> = Desk::new();
+        static DESK: Desk<Stuck> = Desk::new(PRODUCTION);
         let error = DESK.start(|_| Err(refused())).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         const ALL: usize = 8;
@@ -670,7 +692,7 @@ mod tests {
 
     #[test]
     fn reporter_refusals_are_told_in_order_when_it_starts() {
-        static DESK: Desk<Script> = Desk::new();
+        static DESK: Desk<Script> = Desk::new(PRODUCTION);
         // real-time: only a place to count from.
         let start = Instant::now();
         let event = Event::ProcessOutlivesKill {
@@ -698,7 +720,11 @@ mod tests {
 
     #[test]
     fn what_finds_no_thread_is_told_later_and_the_oldest_makes_room() {
-        static DESK: Desk<Script> = Desk::new();
+        static DESK: Desk<Script> = Desk::new(Policy {
+            capacity: 4,
+            reporter_retry: Duration::from_secs(2),
+            ..PRODUCTION
+        });
         // real-time: only a place to count from.
         let start = Instant::now();
         let late = |count| Event::ProcessOutlivesKill {
@@ -709,12 +735,12 @@ mod tests {
         assert_eq!(DESK.post(Vec::new(), start, |_| unreachable!()), None);
         // Nobody is left to wait for, and the thread comes back for the report all the same.
         let mut all = vec![waiting(&[UNKNOWN], SESSION, start)];
-        let again = start + LONGEST_PAUSE;
+        let again = start + DESK.policy.reporter_retry;
         let turn = DESK.turn(&mut all, || start, |_| Err(refused()));
         assert!(all.is_empty());
         assert_eq!(turn, Some(again));
         // Whoever comes meanwhile makes no new try.
-        let early = again - FIRST_PAUSE;
+        let early = again - PRODUCTION.first;
         let post = DESK.post(vec![late(0)], early, |_| unreachable!());
         assert_eq!(post, Some(again));
         // Nothing new is needed for the next one.
@@ -729,18 +755,24 @@ mod tests {
         );
         assert_eq!(turn, None);
         // One is at it already.
-        let many = (1..=MOST_UNTOLD + 1).map(late).collect();
+        let many = (1..=DESK.policy.capacity + 1).map(late).collect();
         assert_eq!(DESK.post(many, again, |_| unreachable!()), None);
         let ((), told) = crate::gather(run.unwrap());
-        assert_eq!(told.len(), MOST_UNTOLD);
-        assert_eq!((told[0], told[MOST_UNTOLD - 1]), (late(2), late(257)));
+        assert_eq!(told.len(), DESK.policy.capacity);
+        assert_eq!(
+            (told[0], told[DESK.policy.capacity - 1]),
+            (late(2), late(DESK.policy.capacity + 1))
+        );
         assert!(!DESK.mail.lock().telling);
     }
 
     /// All of it together, with an observer that panics and then never returns.
     #[test]
     fn nobody_waits_for_the_observer_to_be_reaped() {
-        static DESK: Desk<Stuck> = Desk::new();
+        static DESK: Desk<Stuck> = Desk::new(Policy {
+            warn: Duration::from_millis(50),
+            ..PRODUCTION
+        });
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         use straumr_base::Lock;
         static GATE: Lock<()> = Lock::new(());
@@ -784,5 +816,17 @@ mod tests {
         eventually("the last place", || last.load(SeqCst));
         drop(closed);
         eventually("the reporter", || !DESK.mail.lock().telling);
+    }
+}
+
+#[test]
+fn settings_process_docs() {
+    assert_eq!(PRODUCTION.warn, Duration::from_secs(5));
+    for source in [
+        include_str!("event.rs"),
+        include_str!("../../../docs/timeouts-and-errors.md"),
+    ] {
+        assert!(source.contains("five seconds"));
+        assert!(source.contains(&format!("At most {} reports", PRODUCTION.capacity)));
     }
 }
