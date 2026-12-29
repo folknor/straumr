@@ -23,7 +23,7 @@ fn failing(reply: Reply) -> Reply {
     reply.filter_body(filter(push, done, unknown).0)
 }
 fn taken(reply: Reply) -> impl AsyncRead + Unpin + Send + 'static {
-    reply.into_reader().unwrap()
+    reply.into_forwarded_reader().unwrap()
 }
 fn stream(reply: Reply) -> Reply {
     Reply::stream(ok(), None, taken(reply))
@@ -34,7 +34,7 @@ fn stream(reply: Reply) -> Reply {
 #[test]
 fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
     type Layer = fn(Reply) -> Reply;
-    let layers: [(&str, Option<u64>, Layer); 7] = [
+    let layers: [(&str, Option<u64>, Layer); 8] = [
         ("a filter", None, |reply| failing(stream(reply))),
         ("a filter of events", None, |reply| {
             failing(Reply::sse(taken(reply)))
@@ -44,6 +44,9 @@ fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
             stream(stream(failing(Reply::sse(taken(reply)))))
         }),
         ("too much", Some(1), stream),
+        ("boxed", Some(1), |reply| {
+            Reply::stream(ok(), None, Box::new(taken(reply)))
+        }),
         ("too much for events", Some(1), |reply| {
             Reply::sse(taken(reply))
         }),
@@ -97,7 +100,7 @@ fn a_reader_that_fails_for_the_application_lets_go_of_the_writer() {
         if len.is_none() {
             reply = failing(reply);
         }
-        let mut reader = taken(reply);
+        let mut reader = reply.into_reader().unwrap();
         let error = block_on(reader.read_to_end(&mut Vec::new())).unwrap_err();
         assert!(mismatched(&error));
         let error = told.recv_timeout(patience()).unwrap();

@@ -759,7 +759,7 @@ fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
         if reply.response().status() != 200 {
             return reply;
         }
-        match reply.into_reader() {
+        match reply.into_forwarded_reader() {
             Ok(reader) => {
                 Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, reader)
             }

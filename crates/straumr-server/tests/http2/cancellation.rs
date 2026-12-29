@@ -535,7 +535,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
             let mut app = app();
             if way == Way::Layer {
                 app.layer(|req, next| async move {
-                    match next.run(req).await.into_reader() {
+                    match next.run(req).await.into_forwarded_reader() {
                         Ok(reader) => Reply::stream(ok(), None, reader),
                         Err(error) => error.into(),
                     }

@@ -459,6 +459,7 @@ impl Filtered {
     fn poll(
         &mut self,
         source: &mut Option<Reader>,
+        mut clock: impl FnMut() -> Instant,
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
@@ -508,8 +509,7 @@ impl Filtered {
                 self.absorbed = 0;
             }
             if output.is_empty() {
-                // real-time: the other tasks of this thread wait in it.
-                let now = Instant::now();
+                let now = clock();
                 let late = now.duration_since(*since.get_or_insert(now)) >= JOINING;
                 // The source may be ready for ever.
                 if full || late {
@@ -531,7 +531,8 @@ impl AsyncRead for Filtered {
         }
         // It comes back only from a good call, so nothing reads it after a panic either.
         let mut source = self.source.take();
-        let result = self.poll(&mut source, cx, out);
+        // real-time: the other tasks of this thread wait in it.
+        let result = self.poll(&mut source, Instant::now, cx, out);
         if !matches!(result, Poll::Ready(Err(_))) {
             self.source = source;
         } else if source.is_some() {
@@ -621,5 +622,65 @@ impl AsyncRead for BodyReader {
             Err(_) => {}
         }
         Poll::Ready(read)
+    }
+}
+
+#[test]
+fn elapsed_and_counted_yields_preserve_flushes() {
+    struct Count(u8);
+    impl BodyFilter for Count {
+        fn push(&mut self, _: &[u8], _: &mut Vec<u8>) -> io::Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self, _: &mut Vec<u8>) -> io::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+        fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+            out.push(self.0);
+            Ok(())
+        }
+    }
+    for early in [true, false] {
+        let calls = std::sync::Arc::new(super::sse::Calls::default());
+        let wake = calls.clone().into();
+        let mut cx = Context::from_waker(&wake);
+        let mut now = Instant::now();
+        let mut reader = Filtered::new(
+            Reader::plain(Cursor::new(vec![0; BLOCK * JOINED_READS])),
+            Box::new(Chain::new(None, Box::new(Count(0)))),
+        );
+        let mut source = reader.source.take();
+        let mut out = [0];
+        assert!(
+            reader
+                .poll(
+                    &mut source,
+                    || {
+                        if early {
+                            now += JOINING;
+                        }
+                        now
+                    },
+                    &mut cx,
+                    &mut out
+                )
+                .is_pending()
+        );
+        assert_eq!(reader.absorbed, if early { 2 } else { 0 });
+        assert_eq!(calls.count(), 1);
+        if early {
+            assert!(
+                reader
+                    .poll(&mut source, || now, &mut cx, &mut out)
+                    .is_pending()
+            );
+            assert_eq!(calls.count(), 2);
+        }
+        assert!(matches!(
+            reader.poll(&mut source, || now, &mut cx, &mut out),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(out, [1]);
     }
 }

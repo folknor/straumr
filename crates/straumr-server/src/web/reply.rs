@@ -26,12 +26,7 @@ pub(crate) enum Reader {
     Filtered(Box<Filtered>),
 }
 impl Reader {
-    /// Every reader that the application gives a reply comes by here, and may be one that it
-    /// has from [`Reply::into_reader`].
-    pub(super) fn plain(mut reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
-        if let Some(body) = (&mut reader as &mut dyn Any).downcast_mut::<BodyReader>() {
-            body.send_on();
-        }
+    pub(super) fn plain(reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
         Self::Plain(Box::new(reader))
     }
     /// The bytes of a buffered reply behind its filters.
@@ -1252,13 +1247,26 @@ impl Reply {
     ///     if reply.response().status() != 200 {
     ///         return reply;
     ///     }
-    ///     match reply.into_reader() {
+    ///     match reply.into_forwarded_reader() {
     ///         Ok(reader) => Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, reader),
     ///         Err(error) => error.into(),
     ///     }
     /// });
     /// ```
-    pub fn into_reader(mut self) -> io::Result<impl AsyncRead + Unpin + Send> {
+    pub fn into_reader(self) -> io::Result<impl AsyncRead + Unpin + Send> {
+        self.pull_body()
+    }
+    /// Take the body for a new reply, including when wrapping it in a byte adapter.
+    /// Like [local reads](Self::into_reader), this starts a synchronous worker now.
+    /// On failure this keeps the source until the adapter drops the reader so the
+    /// driver can first tell that worker why the exchange ended. Keep the reader
+    /// in the adapter even after an error. Use `into_reader` for local consumption.
+    pub fn into_forwarded_reader(self) -> io::Result<impl AsyncRead + Unpin + Send> {
+        let mut body = self.pull_body()?;
+        body.send_on();
+        Ok(body)
+    }
+    fn pull_body(mut self) -> io::Result<BodyReader> {
         let body = match self.body {
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
                 let bytes = self.response.take_body();

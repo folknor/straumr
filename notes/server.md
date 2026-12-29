@@ -310,23 +310,15 @@ Consume the builder into checked owned fields once, represent empty separately a
 
 **Bounded reads do not bound filter output.** `filter.rs::BodyFilter` explicitly grants a raw growable Vec. `Chain::pass` checks declared lengths after production, and `drain` appends the contributions of every stage. `reply.rs::settle` collects the entire transformed buffered answer to a failed upload before sending it. Yielding there limits scheduling delay only. Supply a fallible bounded output sink, allow a stage to resume with more room, and put an independent ceiling on settlement with a fixed fallback on excess. Test expansion through several stages, finish-only output and the failed-upload path. A signature can bound framework-owned buffers. It cannot bound allocations inside application code.
 
-## SRV-051 - Whether a body is forwarded depends on the type of its reader
+## SRV-051 - Body preparation is opened in several places
 
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
-**Body forwarding depends on the concrete reader type.** `Reader::plain` uses an Any downcast to mark a bare `BodyReader` as sent on. That controls whether a failed source is kept until the driver can tell its worker why the exchange ended. Wrapping the same reader in an adapter or a Box loses that marking. This is a difference in ownership and failure reporting, even if the bytes read are identical. Provide an explicit forwarding operation that transfers the worker lifecycle separately from byte adapters. Extend `tests/filter/sent_on.rs` to cover a wrapped reader and direct application consumption. Arbitrary opaque readers cannot be recognized reliably by a lint.
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
-Give the body subsystem a consuming preparation interface for local pull, local push and wire execution. `into_reader`, `write_to`, `settle` and `stage::furnish` each open the same internal structure differently. Preserve the real differences in worker admission, inline execution, pre-head empty checks and early settling of buffered errors. `Reader::plain` currently uses an Any downcast to recognize a returned BodyReader and call `send_on`. Wrapping it in another reader hides that identity. Provide an explicit transferable reply body that preserves failure lifetime and worker ownership until intentionally converted to ordinary AsyncRead. Test a direct transfer, a wrapped reader and an ordinary local read separately.
+Give the body subsystem a consuming preparation interface for local pull, local push and wire execution. `into_reader`, `write_to`, `settle` and `stage::furnish` each open the same internal structure differently. Preserve the real differences in worker admission, inline execution, pre-head empty checks and early settling of buffered errors.
 
 Keep SSE framing and its prefix scanner in `sse.rs`, timing in `quiet::Patience` and the reader's heartbeat capability with the body pipeline. Current `Reader::beats` and `beat` recurse through Filtered, whose measured-chain rule must survive composition. The blocking producer writes its own heartbeats. Avoid inferring this capability from Content-Type.
-
-## SRV-052 - A filter reads the time to decide when to yield
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Scheduling time is ambient.** `Filtered::poll` samples `Instant::now` against JOINING, alongside JOINED_READS. The real-time exception is explained and time does not decide a flush. It still makes the elapsed-time branch hard to exercise deterministically. Supply a scheduler time source or a poll budget with a production real-time implementation. Check a forced early yield and a read-count yield for identical encoded output and wake behavior. Keep scheduling distinct from request deadlines.
 
 ## SRV-053 - A failed source, its silence and the end of the connection are ordered in several loops
 
