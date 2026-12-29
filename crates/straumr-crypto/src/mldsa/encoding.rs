@@ -75,7 +75,11 @@ impl PrivateKey {
     pub(crate) fn from_pkcs8_info(info: &PrivateKeyInfo<'_>) -> Result<Self, Error> {
         let set = ParameterSet::from_algorithm(&info.algorithm)?;
         let seed = |bytes: &[u8]| -> Result<Self, Error> {
-            let seed = bytes.try_into().map_err(|_| Error::InvalidKey)?;
+            let seed = bytes.try_into().map_err(|_| Error::InvalidKey {
+                set,
+                form: KeyForm::Seed,
+                fault: ImportFault::Length,
+            })?;
             Ok(Self::from_seed(set, seed))
         };
         let mut inner = Reader::new(info.private_key);
@@ -99,7 +103,11 @@ impl PrivateKey {
             .public_key
             .is_some_and(|public| public != key.public_key().as_bytes())
         {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey {
+                set,
+                form: KeyForm::PrivateEnvelope,
+                fault: ImportFault::Inconsistent,
+            });
         }
         Ok(key)
     }

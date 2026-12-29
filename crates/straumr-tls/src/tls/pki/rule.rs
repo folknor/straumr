@@ -137,7 +137,8 @@ fn of_ec(error: &ec::Error) -> C {
 fn of_mldsa(error: &mldsa::Error) -> C {
     use mldsa::Error as MlDsa;
     C::MlDsa(
-        project!(error, MlDsa [UnexpectedAlgorithm InvalidKey MalformedSignature Verification]
+        project!(error, MlDsa [UnexpectedAlgorithm MalformedSignature Verification]
+            MlDsa::InvalidKey{..}=>model::MlDsa::InvalidKey,
             MlDsa::Der(error) => return C::Der(of_der(error)),
             _ => model::MlDsa::Other,
         ),

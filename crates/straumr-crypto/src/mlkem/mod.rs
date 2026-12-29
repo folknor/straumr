@@ -47,15 +47,37 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     const CIPHERTEXT_BYTES: usize = Self::V.end;
 }
 
-/// An encoded key failed validation: a coefficient of the encapsulation key is
-/// out of range or, in a decapsulation key, the embedded hash of it is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyForm {
+    Encapsulation,
+    Decapsulation,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportFault {
+    NoncanonicalCoefficient,
+    DigestMismatch,
+}
+
+/// Structural errors at import only. Decapsulation always returns a secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct KeyValidationError;
+pub struct KeyValidationError {
+    pub set: ParameterSet,
+    pub form: KeyForm,
+    pub fault: ImportFault,
+}
 
 impl core::fmt::Display for KeyValidationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ML-KEM key failed validation")
+        let what = match self.form {
+            KeyForm::Encapsulation => "encapsulation",
+            KeyForm::Decapsulation => "decapsulation",
+        };
+        let cause = match self.fault {
+            ImportFault::NoncanonicalCoefficient => "noncanonical coefficient",
+            ImportFault::DigestMismatch => "embedded digest mismatch",
+        };
+        write!(f, "{:?} {what} key failed validation ({cause})", self.set)
     }
 }
 
@@ -175,7 +197,11 @@ macro_rules! keys {
             pub fn from_bytes_validated(
                 bytes: &[u8; Self::BYTES],
             ) -> Result<Self, KeyValidationError> {
-                $set::check_dk(bytes)?;
+                $set::check_dk(bytes).map_err(|fault| KeyValidationError {
+                    set: ParameterSet::$set,
+                    form: KeyForm::Decapsulation,
+                    fault,
+                })?;
                 Ok(Self(Zeroizing::new(*bytes)))
             }
 
@@ -222,7 +248,11 @@ macro_rules! keys {
             pub fn from_bytes_validated(
                 bytes: [u8; Self::BYTES],
             ) -> Result<Self, KeyValidationError> {
-                $set::check_ek(&bytes)?;
+                $set::check_ek(&bytes).map_err(|fault| KeyValidationError {
+                    set: ParameterSet::$set,
+                    form: KeyForm::Encapsulation,
+                    fault,
+                })?;
                 Ok(Self(bytes, crate::hash::sha3_256(&bytes)))
             }
 
@@ -251,6 +281,8 @@ macro_rules! keys {
 
 macro_rules! families {
     ($($set:ident($k:literal, $du:literal, $dv:literal), $dk:ident, $ek:ident, $ct:ident;)+) => {
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        pub enum ParameterSet { $($set,)+ }
         const fn supported(k: usize, du: usize, dv: usize) -> bool {
             matches!((k, du, dv), $(($k, $du, $dv))|+)
         }

@@ -414,13 +414,27 @@ mod error_tests {
             short.subject_public_key().err().unwrap(),
             Certificate::decode_checked(short.to_der()).err().unwrap(),
         ] {
-            assert_eq!(error, Error::MlDsa(mldsa::Error::InvalidKey));
+            assert_eq!(
+                error,
+                Error::MlDsa(mldsa::Error::InvalidKey {
+                    set,
+                    form: mldsa::KeyForm::Public,
+                    fault: mldsa::ImportFault::Length
+                })
+            );
             assert_eq!(
                 error.to_string(),
                 "an ML-DSA key or signature cannot be used"
             );
             let source = core::error::Error::source(&error).unwrap();
-            assert_eq!(source.downcast_ref(), Some(&mldsa::Error::InvalidKey));
+            assert_eq!(
+                source.downcast_ref(),
+                Some(&mldsa::Error::InvalidKey {
+                    set,
+                    form: mldsa::KeyForm::Public,
+                    fault: mldsa::ImportFault::Length
+                })
+            );
         }
     }
 }

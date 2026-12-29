@@ -351,7 +351,19 @@ fn decaps_key_from_bytes_validated_catches_corruption() {
     // pke_dk = 384 * 3 = 1152, ek_size = 1184, H starts at 2336,
     // 32 bytes long.
     bad[2338] ^= 1;
-    assert!(MlKem768DecapsKey::from_bytes_validated(&bad).is_err());
+    let failure = MlKem768DecapsKey::from_bytes_validated(&bad).err().unwrap();
+    assert_eq!(
+        failure,
+        KeyValidationError {
+            set: ParameterSet::MlKem768,
+            form: KeyForm::Decapsulation,
+            fault: ImportFault::DigestMismatch
+        }
+    );
+    assert_eq!(
+        alloc::format!("{failure}"),
+        "MlKem768 decapsulation key failed validation (embedded digest mismatch)"
+    );
 }
 
 /// FIPS 203 §7.2 applied to the embedded encapsulation key: a
@@ -377,7 +389,11 @@ fn decaps_key_from_bytes_validated_checks_embedded_ek_modulus() {
     let h = h.finalize();
     bad[hash_start..hash_start + 32].copy_from_slice(h.as_ref());
     assert!(
-        MlKem768DecapsKey::from_bytes_validated(&bad).is_err(),
+        MlKem768DecapsKey::from_bytes_validated(&bad)
+            .err()
+            .unwrap()
+            .fault
+            == ImportFault::NoncanonicalCoefficient,
         "off-modulus embedded ek must be rejected"
     );
     // Sanity: the untouched key still validates.

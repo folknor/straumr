@@ -41,6 +41,19 @@ pub enum Search {
     Challenge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyForm {
+    Public,
+    Seed,
+    Expanded,
+    PrivateEnvelope,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportFault {
+    Length,
+    Inconsistent,
+}
+
 /// Errors from ML-DSA key import, signing and verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -55,7 +68,11 @@ pub enum Error {
     /// A seed, raw key or expanded key of the wrong length or with values out of range,
     /// or fields that do not belong together: a seed and an expanded key, or a private
     /// key and the public key beside it.
-    InvalidKey,
+    InvalidKey {
+        set: ParameterSet,
+        form: KeyForm,
+        fault: ImportFault,
+    },
     /// The length or hint encoding is invalid.
     MalformedSignature,
     /// The signature failed the norm or challenge check.
@@ -69,7 +86,9 @@ impl core::fmt::Display for Error {
             Self::Search(Search::Challenge) => "ML-DSA challenge sampling exhausted",
             Self::Der(_) => "the ML-DSA key cannot be read",
             Self::UnexpectedAlgorithm => "the algorithm of the key is not ML-DSA",
-            Self::InvalidKey => "invalid ML-DSA key",
+            Self::InvalidKey { set, form, fault } => {
+                return write!(f, "invalid {set:?} {form:?} key ({fault:?})");
+            }
             Self::MalformedSignature => "malformed ML-DSA signature",
             Self::Verification => "ML-DSA signature verification failed",
         })
@@ -85,7 +104,7 @@ where
             Self::Entropy(cause) => Some(cause),
             Self::Search(_) => None,
             Self::UnexpectedAlgorithm
-            | Self::InvalidKey
+            | Self::InvalidKey { .. }
             | Self::MalformedSignature
             | Self::Verification => None,
         }
@@ -131,7 +150,11 @@ impl PublicKey {
     /// Imports rho and packed t1. Every 10-bit t1 value is representable.
     pub fn from_bytes(set: ParameterSet, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != set.public_key_len() {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey {
+                set,
+                form: KeyForm::Public,
+                fault: ImportFault::Length,
+            });
         }
         Ok(Self {
             set,
@@ -216,7 +239,11 @@ impl PrivateKey {
     /// has no independent check without a seed. Authenticate the input.
     pub fn from_expanded_bytes(set: ParameterSet, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != set.expanded_key_len() {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey {
+                set,
+                form: KeyForm::Expanded,
+                fault: ImportFault::Length,
+            });
         }
         let p = set.params();
         let mut noise = vector(p.k + p.l, Poly::zero);
@@ -232,7 +259,11 @@ impl PrivateKey {
             }
         }
         if invalid != 0 {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey {
+                set,
+                form: KeyForm::Expanded,
+                fault: ImportFault::Inconsistent,
+            });
         }
         let key = Self::prepare(set, None, &bytes[fields.rho], &bytes[fields.key], &noise);
         key.check_expanded(bytes)?;
@@ -240,10 +271,21 @@ impl PrivateKey {
     }
 
     fn check_expanded(&self, bytes: &[u8]) -> Result<(), Error> {
+        if self.expanded_bytes().len() != bytes.len() {
+            return Err(Error::InvalidKey {
+                set: self.parameter_set(),
+                form: KeyForm::Expanded,
+                fault: ImportFault::Length,
+            });
+        }
         if self.expanded_bytes().ct_eq(bytes).declassify() {
             Ok(())
         } else {
-            Err(Error::InvalidKey)
+            Err(Error::InvalidKey {
+                set: self.parameter_set(),
+                form: KeyForm::Expanded,
+                fault: ImportFault::Inconsistent,
+            })
         }
     }
 

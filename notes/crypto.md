@@ -87,16 +87,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 `mldsa/mod.rs::PrivateKey::prepare` accepts `rho` and `key` as slices and concatenated noise whose split is implicit. `PublicKey::representative`, `sign_mu`, `verify_mu` and sampling exchange 64-byte arrays for unrelated quantities. Name the expansion inputs, message representative and mask seed. Use typed views over existing buffers. A public ML-DSA signature can carry its parameter set and exact encoding length on creation, with a separate parsing step for structural checks. Keep mathematical verification distinct from successful parsing.
 
-## ALG-058 - The import errors of ML-KEM and ML-DSA have one answer for several faults
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Post-quantum key import.** `mlkem/kem.rs::check_dk` can identify a digest mismatch separately from the canonical encoding check, yet `KeyValidationError` is a unit struct. `mldsa/mod.rs::from_expanded_bytes` loses even a wrong input length in the same `InvalidKey` as content or consistency failure. Give import errors the set, key form and public structural reason where available. Keep internal private consistency failures grouped and decapsulation behavior unchanged. Enforce through the existing import vectors and assertions on displayed errors that exclude key bytes.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mlkem/kem.rs::{check_ek,check_dk}` have distinct import checks but one unit error. If import tooling needs to distinguish bad embedded key encoding from a digest mismatch, expose those as local import errors only. Keep `decapsulate` returning the secret alone. The implicit rejection test in `mlkem/tests.rs` belongs to a different contract.
-
 # Private keys and their envelopes
 
 ## ALG-069 - Containers of keys live in the generic DER code

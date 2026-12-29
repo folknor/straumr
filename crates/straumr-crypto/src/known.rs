@@ -35,7 +35,7 @@ reviewed! {
     crate::keys::PssParamsError => crate::keys::PssParamsError::Der(crate::der::Error::Truncated),
     crate::keys::PublicKeyError => crate::keys::PublicKeyError::Der(crate::der::Error::Truncated),
     crate::mldsa::Error => crate::mldsa::Error::Der(crate::der::Error::Truncated),
-    crate::mlkem::KeyValidationError => crate::mlkem::KeyValidationError,
+    crate::mlkem::KeyValidationError => crate::mlkem::KeyValidationError{set:crate::mlkem::ParameterSet::MlKem768,form:crate::mlkem::KeyForm::Decapsulation,fault:crate::mlkem::ImportFault::DigestMismatch},
     crate::rng::RngError => crate::rng::RngError::Os(1),
     crate::rsa::Error => crate::rsa::Error::Verification,
 }

@@ -1,6 +1,6 @@
 //! FIPS 203 §§6 and 7. Re-encryption calls the same operation as encapsulation.
 
-use super::{KeyValidationError, Params, poly};
+use super::{ImportFault, Params, poly};
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
 use crate::{SharedSecret, Zeroizing};
@@ -37,7 +37,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         dk[Self::REJECTION].copy_from_slice(z);
     }
 
-    pub(super) fn check_ek(ek: &[u8]) -> Result<(), KeyValidationError> {
+    pub(super) fn check_ek(ek: &[u8]) -> Result<(), ImportFault> {
         // Only t̂ is a vector of polynomials. The trailing ρ is opaque.
         if ek[Self::PUBLIC_VECTOR]
             .as_chunks::<{ poly::POLYBYTES }>()
@@ -47,14 +47,14 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         {
             Ok(())
         } else {
-            Err(KeyValidationError)
+            Err(ImportFault::NoncanonicalCoefficient)
         }
     }
 
-    pub(super) fn check_dk(dk: &[u8]) -> Result<(), KeyValidationError> {
+    pub(super) fn check_dk(dk: &[u8]) -> Result<(), ImportFault> {
         let parts = Self::parts(dk);
         if sha3_256(parts.public.ek) != *parts.public.hash {
-            return Err(KeyValidationError);
+            return Err(ImportFault::DigestMismatch);
         }
         // A matching digest alone does not establish canonical coefficients.
         Self::check_ek(parts.public.ek)

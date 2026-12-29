@@ -231,7 +231,7 @@ impl AnyPublicKey {
             // Without a wildcard, so that a new reason has to be decided on here.
             let key = crate::mldsa::PublicKey::from_spki(&spki).map_err(|error| match error {
                 Error::Der(cause) => PublicKeyError::Der(cause),
-                Error::InvalidKey
+                Error::InvalidKey { .. }
                 | Error::UnexpectedAlgorithm
                 | Error::Entropy(_)
                 | Error::Search(_)

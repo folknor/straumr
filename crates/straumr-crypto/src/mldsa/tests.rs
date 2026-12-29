@@ -57,7 +57,14 @@ fn sizes_and_round_trips() {
             expanded
         );
         let mixed = PrivateKey::from_pkcs8_der(&both(&sk, &expanded));
-        assert_eq!(mixed.err(), Some(Error::InvalidKey));
+        assert_eq!(
+            mixed.err(),
+            Some(Error::InvalidKey {
+                set,
+                form: KeyForm::Expanded,
+                fault: ImportFault::Inconsistent
+            })
+        );
         expanded[128] = 255;
         assert!(PrivateKey::from_expanded_bytes(set, &expanded).is_err());
     }
@@ -101,14 +108,46 @@ fn strict_der() {
         (&expanded, None),
         (&pair(&[&seed, &expanded]), None),
         // A seed under the tag of the expanded key, and one of another length.
-        (&seed, Some(Error::InvalidKey)),
-        (&encode_tlv(0x80, &[42; 31]), Some(Error::InvalidKey)),
-        (&encode_tlv(0x80, &[42; 33]), Some(Error::InvalidKey)),
+        (
+            &seed,
+            Some(Error::InvalidKey {
+                set,
+                form: KeyForm::Expanded,
+                fault: ImportFault::Length,
+            }),
+        ),
+        (
+            &encode_tlv(0x80, &[42; 31]),
+            Some(Error::InvalidKey {
+                set,
+                form: KeyForm::Seed,
+                fault: ImportFault::Length,
+            }),
+        ),
+        (
+            &encode_tlv(0x80, &[42; 33]),
+            Some(Error::InvalidKey {
+                set,
+                form: KeyForm::Seed,
+                fault: ImportFault::Length,
+            }),
+        ),
         (
             &pair(&[&encode_octet_string(&[42; 31]), &expanded]),
-            Some(Error::InvalidKey),
+            Some(Error::InvalidKey {
+                set,
+                form: KeyForm::Seed,
+                fault: ImportFault::Length,
+            }),
         ),
-        (&pair(&[&seed, &seed]), Some(Error::InvalidKey)),
+        (
+            &pair(&[&seed, &seed]),
+            Some(Error::InvalidKey {
+                set,
+                form: KeyForm::Expanded,
+                fault: ImportFault::Length,
+            }),
+        ),
         (&pair(&[&seed]), Some(Error::Der(DerError::Truncated))),
         (&pair(&[&inner, &expanded]), Some(wrong_tag(4, 0x80))),
         (
@@ -140,7 +179,14 @@ fn strict_der() {
     // A seed does not say which set it is for. The public key beside it tells them apart.
     let public = encode_tlv(0x81, &[&[0][..], key.public_key().as_bytes()].concat());
     let read = PrivateKey::from_pkcs8_der(&container(SETS[1], 1, &inner, &public));
-    assert_eq!(read.err(), Some(Error::InvalidKey));
+    assert_eq!(
+        read.err(),
+        Some(Error::InvalidKey {
+            set: SETS[1],
+            form: KeyForm::PrivateEnvelope,
+            fault: ImportFault::Inconsistent
+        })
+    );
 }
 
 /// Who has another kind of key learns that, whatever parameters it has.
@@ -183,14 +229,30 @@ fn a_public_key_says_what_is_wrong_with_it() {
         (
             algorithm_identifier(oid, false),
             &key[1..],
-            Error::InvalidKey,
-            Some(PublicKeyError::MlDsa(Error::InvalidKey)),
+            Error::InvalidKey {
+                set: SETS[0],
+                form: KeyForm::Public,
+                fault: ImportFault::Length,
+            },
+            Some(PublicKeyError::MlDsa(Error::InvalidKey {
+                set: SETS[0],
+                form: KeyForm::Public,
+                fault: ImportFault::Length,
+            })),
         ),
         (
             algorithm_identifier(SETS[1].oid(), false),
             key,
-            Error::InvalidKey,
-            Some(PublicKeyError::MlDsa(Error::InvalidKey)),
+            Error::InvalidKey {
+                set: SETS[1],
+                form: KeyForm::Public,
+                fault: ImportFault::Length,
+            },
+            Some(PublicKeyError::MlDsa(Error::InvalidKey {
+                set: SETS[1],
+                form: KeyForm::Public,
+                fault: ImportFault::Length,
+            })),
         ),
     ] {
         let spki = encode_sequence(&[algorithm, encode_bit_string(key)].concat());

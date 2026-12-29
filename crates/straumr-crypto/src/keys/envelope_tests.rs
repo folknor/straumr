@@ -91,7 +91,12 @@ impl Kind {
             Self::Rsa => rsa::Error::InvalidKey.into(),
             Self::Ec => PrivateKeyError::Ec(ec::Error::InvalidKey),
             Self::X25519 => X25519Error::InvalidKey.into(),
-            Self::MlDsa => mldsa::Error::InvalidKey.into(),
+            Self::MlDsa => mldsa::Error::InvalidKey {
+                set: ParameterSet::MlDsa44,
+                form: mldsa::KeyForm::PrivateEnvelope,
+                fault: mldsa::ImportFault::Inconsistent,
+            }
+            .into(),
         }
     }
 }
