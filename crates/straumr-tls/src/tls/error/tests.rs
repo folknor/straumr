@@ -391,7 +391,7 @@ fn refused_offers_keep_retry_and_first_share_details() {
         ))
     };
     let first = refusal(vec![group], None);
-    assert!(first.to_string().len() < 150);
+    assert!(format!("{first}").len() < 150);
     assert_ne!(format!("{first:#}"), format!("{:#}", refusal(vec![], None)));
     let cookie = refusal(vec![], Some(RetryRequest::Cookie));
     let requested = refusal(vec![], Some(RetryRequest::Group(group)));
