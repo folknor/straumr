@@ -506,7 +506,11 @@ fn test_a_request_and_its_response() {
         ),
         Ok(ResponsePlan::Body)
     );
-    assert_eq!(conn.send_data(sid(1), b"hello", true), Ok(5));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"hello"))
+            .map(|progress| progress.accepted),
+        Ok(5)
+    );
     assert_eq!(
         reader.read(&mut conn),
         [
@@ -527,7 +531,8 @@ fn test_a_request_and_its_response() {
     );
     assert_eq!(conn.open_streams(), 0);
     assert_eq!(
-        conn.send_data(sid(1), b"x", false),
+        conn.send_data(sid(1), DataOffer::More(b"x"))
+            .map(|progress| progress.accepted),
         Err(SendError::UnknownStream)
     );
 }
@@ -1031,8 +1036,16 @@ fn test_send_window_and_writable() {
     );
     let body = vec![1u8; 100_000];
     // The peer's initial windows are 65,535.
-    assert_eq!(conn.send_data(sid(1), &body, true), Ok(65_535));
-    assert_eq!(conn.send_data(sid(1), &body[65_535..], true), Ok(0));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(&body))
+            .map(|progress| progress.accepted),
+        Ok(65_535)
+    );
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(&body[65_535..]))
+            .map(|progress| progress.accepted),
+        Ok(0)
+    );
     let out = reader.read(&mut conn);
     assert_eq!(
         out.iter().filter(|o| matches!(o, Out::Data { .. })).count(),
@@ -1051,7 +1064,8 @@ fn test_send_window_and_writable() {
     let evs = run(&mut conn, &c.take());
     assert_eq!(evs, [Ev::Writable(1)]);
     assert_eq!(
-        conn.send_data(sid(1), &body[65_535..], true),
+        conn.send_data(sid(1), DataOffer::End(&body[65_535..]))
+            .map(|progress| progress.accepted),
         Ok(100_000 - 65_535)
     );
     assert_eq!(conn.open_streams(), 0);
@@ -1071,7 +1085,11 @@ fn test_peer_initial_window_change_applies_to_open_streams() {
     ));
     run_ok(&mut conn, &c.take());
     // The window shrank to 10.
-    assert_eq!(conn.send_data(sid(1), &[0; 100], false), Ok(10));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::More(&[0; 100]))
+            .map(|progress| progress.accepted),
+        Ok(10)
+    );
     // An update that would take an open stream's window over 2^31 - 1.
     let mut c = Client::bare();
     let _ = c.frame(&Frame::Settings(
@@ -1148,7 +1166,8 @@ fn test_send_api_refusals() {
     let (mut conn, _) = open(Config::new());
     run_ok(&mut conn, &Client::bare().get(1, "/").take());
     assert_eq!(
-        conn.send_data(sid(1), b"x", false),
+        conn.send_data(sid(1), DataOffer::More(b"x"))
+            .map(|progress| progress.accepted),
         Err(SendError::OutOfOrder)
     );
     assert_eq!(
@@ -1202,14 +1221,20 @@ fn test_send_api_refusals() {
         Err(SendError::OutOfOrder)
     );
     assert_eq!(
-        conn.send_data(sid(1), b"abc", true),
+        conn.send_data(sid(1), DataOffer::End(b"abc"))
+            .map(|progress| progress.accepted),
         Err(SendError::LengthExceeded)
     );
     assert_eq!(
-        conn.send_data(sid(1), b"a", true),
+        conn.send_data(sid(1), DataOffer::End(b"a"))
+            .map(|progress| progress.accepted),
         Err(SendError::PrematureEnd)
     );
-    assert_eq!(conn.send_data(sid(1), b"ab", true), Ok(2));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"ab"))
+            .map(|progress| progress.accepted),
+        Ok(2)
+    );
     assert_eq!(
         conn.send_headers(sid(7), crate::status::OK, &[], false),
         Err(SendError::UnknownStream)
@@ -1407,7 +1432,18 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
                 Ok(ResponsePlan::Body)
             );
             for n in 0..4 {
-                assert_eq!(conn.send_data(s, &[b'x'; 100], n == 3), Ok(100));
+                assert_eq!(
+                    conn.send_data(
+                        s,
+                        if n == 3 {
+                            DataOffer::End(&[b'x'; 100])
+                        } else {
+                            DataOffer::More(&[b'x'; 100])
+                        }
+                    )
+                    .map(|progress| progress.accepted),
+                    Ok(100)
+                );
             }
         }
         assert_eq!(conn.open_streams(), 0);
@@ -1590,7 +1626,11 @@ fn draining_output_wakes_a_partial_write() {
         Ok(ResponsePlan::Body)
     );
     let _ = reader.read(&mut conn);
-    assert_eq!(conn.send_data(sid(1), b"abcdef", true), Ok(3));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"abcdef"))
+            .map(|progress| progress.accepted),
+        Ok(3)
+    );
     assert_eq!(conn.output().len(), 12);
     conn.consume_output(9);
     assert!(conn.poll().unwrap().is_none());
@@ -1598,7 +1638,11 @@ fn draining_output_wakes_a_partial_write() {
     assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
     assert!(conn.poll().unwrap().is_none());
     conn.consume_output(2);
-    assert_eq!(conn.send_data(sid(1), b"def", true), Ok(3));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"def"))
+            .map(|progress| progress.accepted),
+        Ok(3)
+    );
     assert_eq!(conn.open_streams(), 0);
 }
 
@@ -1641,7 +1685,11 @@ fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
             conn.send_headers(sid(id), crate::status::OK, &[], false),
             Ok(ResponsePlan::Body)
         );
-        assert_eq!(conn.send_data(sid(id), b"xy", false), Ok(0));
+        assert_eq!(
+            conn.send_data(sid(id), DataOffer::More(b"xy"))
+                .map(|progress| progress.accepted),
+            Ok(0)
+        );
     }
     let mut turns = vec![];
     for _ in 0..6 {
@@ -1649,7 +1697,11 @@ fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
         let Some(Event::Writable { stream }) = conn.poll().unwrap() else {
             panic!("no stream can write")
         };
-        assert_eq!(conn.send_data(stream, b"xy", false), Ok(1));
+        assert_eq!(
+            conn.send_data(stream, DataOffer::More(b"xy"))
+                .map(|progress| progress.accepted),
+            Ok(1)
+        );
         turns.push(stream.value());
     }
     assert_eq!(turns, [1, 3, 5, 1, 3, 5]);
@@ -2104,7 +2156,11 @@ fn the_send_windows_are_told() {
     assert_eq!(windows(&conn), (65_535, 65_535));
     let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
     assert_eq!(sent, Ok(ResponsePlan::Body));
-    assert_eq!(conn.send_data(sid(1), &[0; 100], true), Ok(100));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(&[0; 100]))
+            .map(|progress| progress.accepted),
+        Ok(100)
+    );
     assert_eq!(windows(&conn), (0, 65_435));
 }
 
@@ -2212,15 +2268,31 @@ fn writable_accounts_for_other_streams_between_polls() {
             conn.send_headers(sid(id), crate::status::OK, &[], false),
             Ok(ResponsePlan::Body)
         );
-        assert_eq!(conn.send_data(sid(id), b"x", true), Ok(0));
+        assert_eq!(
+            conn.send_data(sid(id), DataOffer::End(b"x"))
+                .map(|progress| progress.accepted),
+            Ok(0)
+        );
     }
     let _ = reader.read(&mut conn);
     assert_eq!(run(&mut conn, &[]), [Ev::Writable(1), Ev::Writable(3)]);
-    assert_eq!(conn.send_data(sid(1), b"xy", false), Ok(1));
-    assert_eq!(conn.send_data(sid(3), b"x", true), Ok(0));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::More(b"xy"))
+            .map(|progress| progress.accepted),
+        Ok(1)
+    );
+    assert_eq!(
+        conn.send_data(sid(3), DataOffer::End(b"x"))
+            .map(|progress| progress.accepted),
+        Ok(0)
+    );
     let _ = reader.read(&mut conn);
     assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
-    assert_eq!(conn.send_data(sid(1), b"y", true), Ok(1));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"y"))
+            .map(|progress| progress.accepted),
+        Ok(1)
+    );
     assert!(conn.poll().unwrap().is_none());
     let _ = reader.read(&mut conn);
     assert_eq!(run(&mut conn, &[]), [Ev::Writable(3)]);
@@ -2237,7 +2309,18 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
             Ok(ResponsePlan::Body)
         );
         conn.consume_output(conn.output().len());
-        assert_eq!(conn.send_data(sid(1), b"body", end), Ok(4));
+        assert_eq!(
+            conn.send_data(
+                sid(1),
+                if end {
+                    DataOffer::End(b"body")
+                } else {
+                    DataOffer::More(b"body")
+                }
+            )
+            .map(|progress| progress.accepted),
+            Ok(4)
+        );
         let response = conn.output().len();
         let ping = c
             .frame(&Frame::Ping {

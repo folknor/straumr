@@ -495,7 +495,11 @@ fn an_oversized_request_is_granted_nothing() {
             continue;
         }
         assert_eq!(sent, Ok(ResponsePlan::Body));
-        assert_eq!(conn.send_data(sid(1), b"no", true), Ok(2));
+        assert_eq!(
+            conn.send_data(sid(1), DataOffer::End(b"no"))
+                .map(|progress| progress.accepted),
+            Ok(2)
+        );
         assert_eq!(reader.read(&mut conn).len(), 2);
     }
 }

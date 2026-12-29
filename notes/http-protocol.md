@@ -107,12 +107,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 # Streams and connections of HTTP/2
 
-## MSG-058 - Sending data returns a number with several meanings
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Replace `send_data(..., end_stream: bool) -> Result<usize, SendError>` with a typed offer and outcome recording accepted bytes, whether the end was committed and whether to await writability. Zero today covers a blocked nonempty write, a no-op and a successfully queued empty end. For partial writes check the entire offer against the remaining length as today, then debit only the accepted prefix. Split SendError::Body into content forbidden, length exceeded, premature end and continuation expectation without a body. StreamError::BodyLength also loses whether the total exceeded or fell short. Most errors here already have typed causes. These distinctions are currently lost even by walking the source chain.
-
 ## MSG-064 - What a frame may do on a stream is worked out in different orders
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

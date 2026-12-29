@@ -233,7 +233,11 @@ fn pump_delivers_a_body_larger_than_the_input_buffer() {
         Ok(ResponsePlan::Body)
     );
     let body = vec![7; 2 * (frame::HEADER_LEN + c.config.max_frame_size as usize) + 1];
-    assert_eq!(s.send_data(stream, &body, true), Ok(body.len()));
+    assert_eq!(
+        s.send_data(stream, DataOffer::End(&body))
+            .map(|progress| progress.accepted),
+        Ok(body.len())
+    );
     let (events, _) = pump(&mut c, &mut s);
     let mut received = Vec::new();
     for event in events {
@@ -319,7 +323,9 @@ fn test_request_and_response_round_trip() {
         ),
         Ok(ResponsePlan::Body)
     );
-    s.send_data(stream, b"hi", true).unwrap();
+    s.send_data(stream, DataOffer::End(b"hi"))
+        .map(|progress| progress.accepted)
+        .unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -355,13 +361,22 @@ fn test_request_body_informational_and_trailers() {
         marks: RequestMarks::default(),
     };
     let stream = c.send_request(&head, false).unwrap();
-    assert_eq!(c.send_data(stream, b"hel", false), Ok(3));
+    assert_eq!(
+        c.send_data(stream, DataOffer::More(b"hel"))
+            .map(|progress| progress.accepted),
+        Ok(3)
+    );
     // More than the content-length is refused.
     assert_eq!(
-        c.send_data(stream, b"lo!", true),
+        c.send_data(stream, DataOffer::End(b"lo!"))
+            .map(|progress| progress.accepted),
         Err(SendError::LengthExceeded)
     );
-    assert_eq!(c.send_data(stream, b"lo", true), Ok(2));
+    assert_eq!(
+        c.send_data(stream, DataOffer::End(b"lo"))
+            .map(|progress| progress.accepted),
+        Ok(2)
+    );
     let (_, se) = pump(&mut c, &mut s);
     assert_eq!(
         se,
@@ -396,7 +411,9 @@ fn test_request_body_informational_and_trailers() {
         s.send_headers(stream, crate::status::OK, &[], false),
         Ok(ResponsePlan::Body)
     );
-    s.send_data(stream, b"ok", false).unwrap();
+    s.send_data(stream, DataOffer::More(b"ok"))
+        .map(|progress| progress.accepted)
+        .unwrap();
     let pending = s.output().len();
     for name in ["Content-Length", "HOST", "Proxy-Authorization"] {
         assert_eq!(
@@ -506,7 +523,11 @@ fn test_early_no_content_does_not_end_the_request_upload() {
             end: true
         }]
     );
-    assert_eq!(c.send_data(stream, b"x", true), Ok(1));
+    assert_eq!(
+        c.send_data(stream, DataOffer::End(b"x"))
+            .map(|progress| progress.accepted),
+        Ok(1)
+    );
     assert_eq!(
         pump(&mut c, &mut s).1,
         [S::Data {
@@ -1554,7 +1575,9 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
         ),
         Ok(ResponsePlan::Body)
     );
-    s.send_data(stream, b"half", false).unwrap();
+    s.send_data(stream, DataOffer::More(b"half"))
+        .map(|progress| progress.accepted)
+        .unwrap();
     s.reset(stream, ErrorCode::NO_ERROR);
     let (ce, _) = pump(&mut c, &mut s);
     assert!(
@@ -1603,8 +1626,18 @@ fn trace_never_sends_content_or_credentials() {
     assert_eq!(client.send_request(&request, false), Err(SendError::Body));
     assert_eq!(client.output().len(), before);
     let stream = client.send_request(&trace, false).unwrap();
-    assert_eq!(client.send_data(stream, b"x", true), Err(SendError::Body));
-    assert_eq!(client.send_data(stream, b"", true), Ok(0));
+    assert_eq!(
+        client
+            .send_data(stream, DataOffer::End(b"x"))
+            .map(|progress| progress.accepted),
+        Err(SendError::Body)
+    );
+    assert_eq!(
+        client
+            .send_data(stream, DataOffer::End(b""))
+            .map(|progress| progress.accepted),
+        Ok(0)
+    );
 }
 
 #[test]

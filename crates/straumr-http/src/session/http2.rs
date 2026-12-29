@@ -167,14 +167,26 @@ impl Engine for H2Engine {
     }
 
     fn send(&mut self, stream: StreamId, bytes: &[u8], last: bool) -> Result<usize> {
-        self.conn.send_data(stream, bytes, last).map_err(|e| {
-            let kind = match e {
-                conn::SendError::Closed | conn::SendError::UnknownStream => ErrorKind::Transport,
-                // The reader is held to the length.
-                _ => return Error::invariant_from(e),
-            };
-            Error::with_source(kind, e)
-        })
+        self.conn
+            .send_data(
+                stream,
+                if last {
+                    straumr_http_core::h2::conn::DataOffer::End(bytes)
+                } else {
+                    straumr_http_core::h2::conn::DataOffer::More(bytes)
+                },
+            )
+            .map(|progress| progress.accepted)
+            .map_err(|e| {
+                let kind = match e {
+                    conn::SendError::Closed | conn::SendError::UnknownStream => {
+                        ErrorKind::Transport
+                    }
+                    // The reader is held to the length.
+                    _ => return Error::invariant_from(e),
+                };
+                Error::with_source(kind, e)
+            })
     }
 
     fn farewell(&mut self, error: &Error) -> bool {

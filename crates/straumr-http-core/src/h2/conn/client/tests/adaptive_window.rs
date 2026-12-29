@@ -48,7 +48,12 @@ fn adaptive_window_keeps_growing_across_samples() {
         // One round trip: the server fills what window it has, the client
         // reads it and pings, and the answer comes back 100 ms later.
         now += Duration::from_secs(11);
-        while s.send_data(stream, &chunk, false).unwrap() > 0 {}
+        while s
+            .send_data(stream, DataOffer::More(&chunk))
+            .map(|progress| progress.accepted)
+            .unwrap()
+            > 0
+        {}
         per_trip.push(to_client(&mut s, &mut c, Some(now)));
         to_server(&mut c, &mut s);
         now += Duration::from_millis(100);
@@ -81,7 +86,12 @@ fn adaptive_window_keeps_growing_across_samples() {
         s.send_headers(stream, crate::status::OK, &[], false),
         Ok(ResponsePlan::Body)
     );
-    while s.send_data(stream, &chunk, false).unwrap() > 0 {}
+    while s
+        .send_data(stream, DataOffer::More(&chunk))
+        .map(|progress| progress.accepted)
+        .unwrap()
+        > 0
+    {}
     to_client(&mut s, &mut c, None);
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));
     assert_eq!(c.windows.stream_window, 65_535);
@@ -109,7 +119,11 @@ fn adaptive_window_grows_when_the_connection_limits_the_stream() {
             s.send_headers(stream, crate::status::OK, &[], false),
             Ok(ResponsePlan::Body)
         );
-        assert_eq!(s.send_data(stream, &vec![7; 100_000], false), Ok(65_535));
+        assert_eq!(
+            s.send_data(stream, DataOffer::More(&vec![7; 100_000]))
+                .map(|progress| progress.accepted),
+            Ok(65_535)
+        );
         assert_eq!(to_client(&mut s, &mut c, Some(now)), 65_535);
         to_server(&mut c, &mut s);
         to_client(&mut s, &mut c, Some(now + Duration::from_millis(100)));
@@ -153,7 +167,11 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
             98_303,
         ),
     ] {
-        assert_eq!(s.send_data(stream, &body[..sent], false), Ok(sent));
+        assert_eq!(
+            s.send_data(stream, DataOffer::More(&body[..sent]))
+                .map(|progress| progress.accepted),
+            Ok(sent)
+        );
         assert_eq!(to_client(&mut s, &mut c, pinged), sent);
         assert_eq!(pings(&c), usize::from(pinged.is_some()));
         to_server(&mut c, &mut s);
@@ -232,7 +250,12 @@ impl Link {
             while sent {
                 sent = false;
                 for &stream in streams {
-                    sent |= self.server.send_data(stream, &chunk, false).unwrap() > 0;
+                    sent |= self
+                        .server
+                        .send_data(stream, DataOffer::More(&chunk))
+                        .map(|progress| progress.accepted)
+                        .unwrap()
+                        > 0;
                 }
             }
             let out = self.server.output();
@@ -281,7 +304,12 @@ fn the_windows_grow_to_what_a_slow_link_carries() {
                 let streams: Vec<_> = (0..count).map(|_| link.open()).collect();
                 if small_first {
                     let body = [7; 1000];
-                    assert_eq!(link.server.send_data(first, &body, true), Ok(1000));
+                    assert_eq!(
+                        link.server
+                            .send_data(first, DataOffer::End(&body))
+                            .map(|progress| progress.accepted),
+                        Ok(1000)
+                    );
                     assert_eq!(link.run(150, &[]), 1000);
                 }
                 link.run(2500, &streams);

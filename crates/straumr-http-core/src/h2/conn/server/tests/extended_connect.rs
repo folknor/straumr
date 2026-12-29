@@ -79,7 +79,11 @@ fn a_tunnel_can_end_in_just_the_sending_direction() {
         reader.read(&mut conn).as_slice(),
         [Out::Headers { end: true, .. }]
     ));
-    assert_eq!(conn.send_data(sid(1), b"x", true), Err(SendError::Ended));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"x"))
+            .map(|progress| progress.accepted),
+        Err(SendError::Ended)
+    );
     assert_eq!(
         run(&mut conn, &Client::bare().data(1, b"in", true).take()),
         [Ev::Data {
@@ -154,7 +158,11 @@ fn test_extended_connect_opens_a_tunnel() {
         conn.send_headers(sid(1), crate::status::OK, &[], false),
         Ok(ResponsePlan::Tunnel)
     );
-    assert_eq!(conn.send_data(sid(1), b"from server", false), Ok(11));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::More(b"from server"))
+            .map(|progress| progress.accepted),
+        Ok(11)
+    );
     let evs = run(
         &mut conn,
         &Client::bare().data(1, b"from client", false).take(),
@@ -177,7 +185,11 @@ fn test_extended_connect_opens_a_tunnel() {
             end: true
         }]
     );
-    assert_eq!(conn.send_data(sid(1), b"bye", true), Ok(3));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(b"bye"))
+            .map(|progress| progress.accepted),
+        Ok(3)
+    );
     let out = reader.read(&mut conn);
     assert_eq!(
         out[0],

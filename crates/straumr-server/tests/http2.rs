@@ -305,7 +305,18 @@ impl Client {
     /// Send all of it, and take whatever comes meanwhile.
     fn send(&mut self, stream: StreamId, mut data: &[u8], end: bool) {
         loop {
-            let n = self.conn.send_data(stream, data, end).unwrap();
+            let n = self
+                .conn
+                .send_data(
+                    stream,
+                    if end {
+                        straumr_http_core::h2::conn::DataOffer::End(data)
+                    } else {
+                        straumr_http_core::h2::conn::DataOffer::More(data)
+                    },
+                )
+                .map(|progress| progress.accepted)
+                .unwrap();
             data = &data[n..];
             self.flush().unwrap();
             if data.is_empty() {
@@ -685,7 +696,13 @@ fn a_body_that_nobody_reads_is_not_waited_for() {
         for _ in 0..40 {
             let post = client.post("/refuse");
             // As much as a window has room for, or the answer comes first.
-            let _sent = client.conn.send_data(post, &[0; 60_000], false);
+            let _sent = client
+                .conn
+                .send_data(
+                    post,
+                    straumr_http_core::h2::conn::DataOffer::More(&[0; 60_000]),
+                )
+                .map(|progress| progress.accepted);
             client.flush().unwrap();
             let got = client.wait(post);
             assert_eq!((got.status, &got.body[..]), (403, &b"no"[..]));

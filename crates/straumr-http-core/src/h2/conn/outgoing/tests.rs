@@ -518,7 +518,11 @@ fn the_first_fault_is_the_one_reported() {
         conn.send_headers(sid(1), status::OK, &length, false),
         Ok(ResponsePlan::Body)
     );
-    assert_eq!(conn.send_data(sid(1), b"a", false), Ok(1));
+    assert_eq!(
+        conn.send_data(sid(1), crate::h2::conn::DataOffer::More(b"a"))
+            .map(|progress| progress.accepted),
+        Ok(1)
+    );
     assert_eq!(
         conn.send_trailers(sid(1), &[plain(b"vary", b"x")]),
         Err(SendError::Body)

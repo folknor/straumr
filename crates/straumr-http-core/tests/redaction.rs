@@ -216,7 +216,13 @@ fn http2_connections_and_events_show_no_text() {
         server.consume_output(server.output().len());
         while client.poll().unwrap().is_some() {}
         let id = client.send_request(&request, false).unwrap();
-        client.send_data(id, mark.as_bytes(), false).unwrap();
+        client
+            .send_data(
+                id,
+                straumr_http_core::h2::conn::DataOffer::More(mark.as_bytes()),
+            )
+            .map(|progress| progress.accepted)
+            .unwrap();
         client.send_trailers(id, &fields[..1]).unwrap();
         shown.extend(both(&client));
 
@@ -235,7 +241,13 @@ fn http2_connections_and_events_show_no_text() {
             server.send_headers(id, straumr_http_core::status::OK, &fields, false),
             Ok(conn::ResponsePlan::Body)
         );
-        server.send_data(id, mark.as_bytes(), true).unwrap();
+        server
+            .send_data(
+                id,
+                straumr_http_core::h2::conn::DataOffer::End(mark.as_bytes()),
+            )
+            .map(|progress| progress.accepted)
+            .unwrap();
         shown.extend(both(&server));
         assert_eq!(client.feed(server.output()), server.output().len());
         let mut data = 0;

@@ -195,7 +195,7 @@ fn serve(conn: &mut ServerConn, send_continue: bool) -> Result<(), Failure> {
             }) => {
                 let request =
                     request.map_err(|over| format!("an oversized request: {}", over.error()))?;
-                if request.head.view().path() == HOLD_PATH {
+                if request.projection().view().path() == HOLD_PATH {
                     Action::Nothing
                 } else if end_stream {
                     Action::Answer(stream)
@@ -247,7 +247,8 @@ fn answer_h2(conn: &mut ServerConn, stream: StreamId) -> Result<(), Failure> {
     }
     assert_eq!(plan, ResponsePlan::Body);
     let sent = conn
-        .send_data(stream, ANSWER, true)
+        .send_data(stream, straumr_http_core::h2::conn::DataOffer::End(ANSWER))
+        .map(|progress| progress.accepted)
         .map_err(|e| format!("response body: {e}"))?;
     if sent != ANSWER.len() {
         return Err("the response body did not fit the stream's window".to_owned());

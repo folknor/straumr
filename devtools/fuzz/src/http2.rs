@@ -144,7 +144,9 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             s.send_headers(stream, straumr_http_core::status::OK, &[], false);
                         assert_eq!(refused, Err(conn::SendError::Status));
                         assert!(s.send_headers(stream, status, &[], false).is_ok());
-                        let _outcome = s.send_data(stream, b"no", true);
+                        let _outcome = s
+                            .send_data(stream, straumr_http_core::h2::conn::DataOffer::End(b"no"))
+                            .map(|progress| progress.accepted);
                         marks.reached("oversized");
                     }
                     Ok(Some(Event::Request {
@@ -175,7 +177,12 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                         marks.reached("request");
                         let plan =
                             s.send_headers(stream, straumr_http_core::status::OK, &[], false);
-                        let sent = s.send_data(stream, b"hello", true);
+                        let sent = s
+                            .send_data(
+                                stream,
+                                straumr_http_core::h2::conn::DataOffer::End(b"hello"),
+                            )
+                            .map(|progress| progress.accepted);
                         if plan == Ok(conn::ResponsePlan::Ended) {
                             assert!(matches!(
                                 sent,

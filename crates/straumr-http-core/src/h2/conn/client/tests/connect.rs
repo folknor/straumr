@@ -40,8 +40,16 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
             end: false
         }]
     );
-    assert_eq!(c.send_data(stream, b"in", true), Ok(2));
-    assert_eq!(s.send_data(stream, b"out", true), Ok(3));
+    assert_eq!(
+        c.send_data(stream, DataOffer::End(b"in"))
+            .map(|progress| progress.accepted),
+        Ok(2)
+    );
+    assert_eq!(
+        s.send_data(stream, DataOffer::End(b"out"))
+            .map(|progress| progress.accepted),
+        Ok(3)
+    );
     let (ce, se) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -79,7 +87,11 @@ fn connect_payload_waits_for_success() {
         let id = c.send_request(&tunnel_request(), false).unwrap();
         pump(&mut c, &mut s);
         for status in [crate::status::EARLY_HINTS, final_status] {
-            assert_eq!(c.send_data(id, b"pending", false), Err(SendError::Body));
+            assert_eq!(
+                c.send_data(id, DataOffer::More(b"pending"))
+                    .map(|progress| progress.accepted),
+                Err(SendError::Body)
+            );
             assert!(c.output().is_empty());
             let plan = if status.is_informational() {
                 ResponsePlan::Interim
@@ -92,9 +104,17 @@ fn connect_payload_waits_for_success() {
             pump(&mut c, &mut s);
         }
         if final_status == crate::status::OK {
-            assert_eq!(c.send_data(id, b"in", true), Ok(2));
+            assert_eq!(
+                c.send_data(id, DataOffer::End(b"in"))
+                    .map(|progress| progress.accepted),
+                Ok(2)
+            );
         } else {
-            assert_eq!(c.send_data(id, b"in", true), Err(SendError::Body));
+            assert_eq!(
+                c.send_data(id, DataOffer::End(b"in"))
+                    .map(|progress| progress.accepted),
+                Err(SendError::Body)
+            );
             s.send_trailers(id, &[]).unwrap();
             assert_eq!(
                 pump(&mut c, &mut s).0,
@@ -103,7 +123,11 @@ fn connect_payload_waits_for_success() {
                     fields: 0
                 }]
             );
-            assert_eq!(c.send_data(id, b"", true), Ok(0));
+            assert_eq!(
+                c.send_data(id, DataOffer::End(b""))
+                    .map(|progress| progress.accepted),
+                Ok(0)
+            );
         }
     }
 }
@@ -118,7 +142,11 @@ fn a_pending_connect_takes_no_trailers() {
     assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
     assert!(c.output().is_empty());
     // It can still give up its side with DATA.
-    assert_eq!(c.send_data(id, b"", true), Ok(0));
+    assert_eq!(
+        c.send_data(id, DataOffer::End(b""))
+            .map(|progress| progress.accepted),
+        Ok(0)
+    );
 }
 
 #[test]
@@ -189,5 +217,27 @@ fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
             cause: ResetCause::Local(StreamError::StreamClosed),
             unprocessed: false
         }]
+    );
+}
+
+#[test]
+fn empty_offers_distinguish_a_noop_from_an_end() {
+    let (mut c, _) = pair(Config::new());
+    let id = c.send_request(&tunnel_request(), false).unwrap();
+    assert_eq!(
+        c.send_data(id, DataOffer::More(&[])),
+        Ok(SendProgress {
+            accepted: 0,
+            ended: false,
+            wait_writable: false
+        })
+    );
+    assert_eq!(
+        c.send_data(id, DataOffer::End(&[])),
+        Ok(SendProgress {
+            accepted: 0,
+            ended: true,
+            wait_writable: false
+        })
     );
 }

@@ -620,7 +620,11 @@ fn updates_for_a_body_can_all_come_after_it() {
     let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
     assert_eq!(sent, Ok(ResponsePlan::Body));
     let body = vec![0; BODY as usize];
-    assert_eq!(conn.send_data(sid(1), &body, true), Ok(body.len()));
+    assert_eq!(
+        conn.send_data(sid(1), DataOffer::End(&body))
+            .map(|progress| progress.accepted),
+        Ok(body.len())
+    );
     assert_eq!(conn.open_streams(), 0);
     conn.consume_output(usize::MAX);
     let step = [update(0, 4096), update(1, 4096)].concat();
@@ -640,7 +644,11 @@ fn updates_beyond_the_body_sent_are_control_frames() {
         run_ok(&mut conn, &c.get(5, "/").take());
         let sent = conn.send_headers(sid(5), crate::status::OK, &[], false);
         assert_eq!(sent, Ok(ResponsePlan::Body));
-        assert_eq!(conn.send_data(sid(5), &[0; 1025], true), Ok(1025));
+        assert_eq!(
+            conn.send_data(sid(5), DataOffer::End(&[0; 1025]))
+                .map(|progress| progress.accepted),
+            Ok(1025)
+        );
         conn.consume_output(usize::MAX);
         let end = (4 + 3, ConnErrorKind::ControlFlood);
         assert_eq!(passes(&mut conn, &update(stream, 1)), end);
@@ -655,7 +663,11 @@ fn updates_of_both_windows_share_their_credit() {
         run_ok(&mut conn, &Client::bare().get(1, "/").take());
         let sent = conn.send_headers(sid(1), crate::status::OK, &[], false);
         assert_eq!(sent, Ok(ResponsePlan::Body));
-        assert_eq!(conn.send_data(sid(1), &[0; 1024], true), Ok(1024));
+        assert_eq!(
+            conn.send_data(sid(1), DataOffer::End(&[0; 1024]))
+                .map(|progress| progress.accepted),
+            Ok(1024)
+        );
         let [first, second, third] = order.map(|stream| update(stream, 1));
         assert!(run(&mut conn, &[first, second].concat()).is_empty());
         let end = [Ev::Error(ConnErrorKind::ControlFlood)];

@@ -258,7 +258,11 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
         let body = vec![1; UPLOAD];
         let mut sent = BTreeMap::new();
         for stream in &waiting {
-            let n = client.conn.send_data(*stream, &body, false).unwrap();
+            let n = client
+                .conn
+                .send_data(*stream, straumr_http_core::h2::conn::DataOffer::More(&body))
+                .map(|progress| progress.accepted)
+                .unwrap();
             client.flush().unwrap();
             sent.insert(stream.value(), n);
         }
@@ -272,7 +276,11 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
                 let at = sent.get_mut(&stream.value()).unwrap();
                 if *at < UPLOAD {
                     let rest = &body[*at..];
-                    *at += client.conn.send_data(*stream, rest, true).unwrap();
+                    *at += client
+                        .conn
+                        .send_data(*stream, straumr_http_core::h2::conn::DataOffer::End(rest))
+                        .map(|progress| progress.accepted)
+                        .unwrap();
                 }
                 !client.on(*stream).over()
             });

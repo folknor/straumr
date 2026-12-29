@@ -262,7 +262,17 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let stream = client.send_request(&parts(Method::POST), false).unwrap();
-        client.send_data(stream, b"part", whole).unwrap();
+        client
+            .send_data(
+                stream,
+                if whole {
+                    straumr_http_core::h2::conn::DataOffer::End(b"part")
+                } else {
+                    straumr_http_core::h2::conn::DataOffer::More(b"part")
+                },
+            )
+            .map(|progress| progress.accepted)
+            .unwrap();
         if cancelled {
             client.reset(stream, ErrorCode::CANCEL);
         }
@@ -372,7 +382,12 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
         };
         trade(&mut conn, &mut client);
         let stream = client.send_request(&parts(Method::POST), false).unwrap();
-        let sent = client.send_data(stream, &[0; 50_000], false);
+        let sent = client
+            .send_data(
+                stream,
+                straumr_http_core::h2::conn::DataOffer::More(&[0; 50_000]),
+            )
+            .map(|progress| progress.accepted);
         assert_eq!(sent, Ok(50_000));
         trade(&mut conn, &mut client);
         hand::pass(Duration::from_millis(100));

@@ -1968,14 +1968,27 @@ impl Stream<'_> {
         let last = matches!(self.end, Some(End::Whole(None)));
         if self.pending() > 0 {
             let rest = &self.block[self.at..];
-            let n = engine.send_data(stream, rest, last).map_err(Some)?;
+            let n = engine
+                .send_data(
+                    stream,
+                    if last {
+                        straumr_http_core::h2::conn::DataOffer::End(rest)
+                    } else {
+                        straumr_http_core::h2::conn::DataOffer::More(rest)
+                    },
+                )
+                .map(|progress| progress.accepted)
+                .map_err(Some)?;
             self.at += n;
             self.stall.moved(n);
             if self.pending() > 0 {
                 return Ok(false);
             }
         } else if last {
-            engine.send_data(stream, &[], true).map_err(Some)?;
+            engine
+                .send_data(stream, straumr_http_core::h2::conn::DataOffer::End(&[]))
+                .map(|progress| progress.accepted)
+                .map_err(Some)?;
         }
         match self.end.take() {
             None => Ok(false),

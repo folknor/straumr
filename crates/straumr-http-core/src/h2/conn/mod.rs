@@ -68,7 +68,7 @@
 //!         assert_eq!(request.projection().view().path(), "/hello");
 //!         let fields = [HeaderField::new(b"content-type", b"text/plain")];
 //!         if conn.send_headers(stream, straumr_http_core::status::OK, &fields, false)? == ResponsePlan::Body {
-//!             conn.send_data(stream, b"hi", true)?;
+//!             conn.send_data(stream,straumr_http_core::h2::conn::DataOffer::End(b"hi"))?;
 //!         }
 //!         served += 1;
 //!     }
@@ -948,6 +948,28 @@ pub enum Receiving {
 
 /// The debug data of the `GOAWAY` that comes of [`Event::ResetsSpent`].
 const RESETS_SPENT: &str = "too many streams were reset for the responses completed";
+
+/// Application data offered to one HTTP/2 stream.
+#[derive(Clone, Copy)]
+pub enum DataOffer<'a> {
+    More(&'a [u8]),
+    End(&'a [u8]),
+}
+impl std::fmt::Debug for DataOffer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::More(data) => f.debug_tuple("More").field(&data.len()).finish(),
+            Self::End(data) => f.debug_tuple("End").field(&data.len()).finish(),
+        }
+    }
+}
+/// What was committed by one [`Connection::send_data`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendProgress {
+    pub accepted: usize,
+    pub ended: bool,
+    pub wait_writable: bool,
+}
 
 /// A call the connection refused. Nothing was written.
 #[non_exhaustive]
@@ -3066,7 +3088,7 @@ impl<R: Role> Connection<R> {
     /// Sends body or tunnel bytes up to the flow-control windows and
     /// [`Config::try_max_output`]. Returns how many were taken. After a partial
     /// write, [`Event::Writable`] signals when both windows and the output
-    /// buffer have room. `end_stream` takes effect once every byte is taken.
+    /// buffer have room. [`DataOffer::End`] takes effect once every byte is taken.
     ///
     /// # Errors
     ///
@@ -3074,9 +3096,12 @@ impl<R: Role> Connection<R> {
     pub fn send_data(
         &mut self,
         stream: StreamId,
-        data: &[u8],
-        end_stream: bool,
-    ) -> Result<usize, SendError> {
+        offer: DataOffer<'_>,
+    ) -> Result<SendProgress, SendError> {
+        let (data, end_stream) = match offer {
+            DataOffer::More(data) => (data, false),
+            DataOffer::End(data) => (data, true),
+        };
         if self.state == State::Closed {
             return Err(SendError::Closed);
         }
@@ -3145,7 +3170,11 @@ impl<R: Role> Connection<R> {
         if end {
             self.end_local(stream);
         }
-        Ok(n)
+        Ok(SendProgress {
+            accepted: n,
+            ended: end,
+            wait_writable: !all,
+        })
     }
 
     /// Ends this side of a stream with trailers. A tunnel can only end
