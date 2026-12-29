@@ -100,6 +100,10 @@ impl Names {
                 self.lose(host);
                 return Err(Lack::Answer(Shortage::NameTimeout));
             }
+            Completion::Finished((_, Err(Unresolved::TooMany))) => {
+                self.lose(host);
+                return Err(Lack::Means(Shortage::WorkLimit));
+            }
             Completion::Finished((_, Err(Unresolved::Local))) | Completion::Lost => {
                 self.lose(host);
                 return Err(Lack::Means(Shortage::NameLookup));
@@ -228,6 +232,10 @@ pub(super) fn contradict_the_load() -> bool {
 /// One load, or one call, is told the same of such a name each time. That its own time is up
 /// goes before all of it.
 pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
+    if host.len() > limits::DNS_NAME_BYTES {
+        fell_short(Shortage::WorkLimit);
+        return Err(Refused { late: false });
+    }
     if let Some(known) = straumr_http::socket::known_addresses(host) {
         return Ok(known);
     }
@@ -356,7 +364,13 @@ fn ask(host: &str, deadline: &Cutoff, runtime: &Runtime) -> Result<Asked, Lack> 
     let places = &runtime.capacity.lookups;
     let (name, runtime) = (host.to_string(), runtime.clone());
     let lookup = begin(&until, places, move |_slot| {
-        let answer = (runtime.resolver)(&name);
+        let answer = (runtime.resolver)(&name).and_then(|list| {
+            if list.len() > limits::DNS_ADDRESSES {
+                Err(Unresolved::TooMany)
+            } else {
+                Ok(list)
+            }
+        });
         (straumr_time::now(runtime.clock.as_ref()), answer)
     });
     match lookup {

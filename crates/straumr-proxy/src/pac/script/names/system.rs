@@ -14,6 +14,7 @@ pub(in crate::pac::script) enum Unresolved {
     ForNow,
     /// This host lacked something for the lookup.
     Local,
+    TooMany,
 }
 
 #[cfg(unix)]
@@ -23,9 +24,28 @@ pub(in crate::pac::script) use unix::lookup;
 pub(in crate::pac::script) fn lookup(name: &str) -> Found {
     use std::net::ToSocketAddrs;
     match (name, 0).to_socket_addrs() {
-        Ok(found) => Ok(found.map(|address| address.ip()).collect()),
+        Ok(found) => bounded(found.map(|address| address.ip())),
         Err(error) => Err(of_error(&error)),
     }
+}
+
+#[cfg(any(not(unix), test))]
+fn bounded(found: impl Iterator<Item = IpAddr>) -> Found {
+    let limit = crate::tuning::pac::DNS_ADDRESSES;
+    let addresses: Vec<_> = found.take(limit + 1).collect();
+    if addresses.len() > limit {
+        Err(Unresolved::TooMany)
+    } else {
+        Ok(addresses)
+    }
+}
+
+#[test]
+fn excess_addresses_never_yield_a_partial_answer() {
+    let limit = crate::tuning::pac::DNS_ADDRESSES;
+    let all = std::iter::repeat(IpAddr::from([127, 0, 0, 1]));
+    assert_eq!(bounded(all.clone().take(limit)).unwrap().len(), limit);
+    assert_eq!(bounded(all), Err(Unresolved::TooMany));
 }
 
 /// Of the standard library where it keeps the code, as on Windows. Without one nothing tells
@@ -86,6 +106,9 @@ mod unix {
         while let Some(entry) = unsafe { next.as_ref() } {
             // SAFETY: the entry is one of that list.
             found.extend(unsafe { address(entry) });
+            if found.len() > crate::tuning::pac::DNS_ADDRESSES {
+                return Err(Unresolved::TooMany);
+            }
             next = entry.ai_next;
         }
         Ok(found)

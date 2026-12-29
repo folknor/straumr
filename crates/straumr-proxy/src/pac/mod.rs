@@ -329,6 +329,11 @@ impl Engine {
     pub fn searched(&self, failure: Option<crate::PacFailureCause>) {
         self.scripts.searched(failure);
     }
+    #[cfg(all(feature = "pac", not(target_os = "macos")))]
+    pub(crate) fn invalidate(&self) {
+        self.scripts.invalidate();
+    }
+
     pub async fn evaluate(
         self: &Arc<Self>,
         source: &Source,

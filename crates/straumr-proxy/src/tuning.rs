@@ -179,6 +179,9 @@ pub(crate) mod pac {
     #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) const CACHED_SCRIPTS: usize = 8;
     pub(crate) const CACHED_NAMES: usize = 256;
+    // Per entry, including names still being resolved and negative answers.
+    pub(crate) const DNS_NAME_BYTES: usize = 1024;
+    pub(crate) const DNS_ADDRESSES: usize = 64;
     /// How long a name is not asked for again after the resolver could not say anything
     /// about it, if answers are kept for as long.
     pub(crate) const UNKNOWN_NAME_PAUSE: Duration = Duration::from_secs(5);

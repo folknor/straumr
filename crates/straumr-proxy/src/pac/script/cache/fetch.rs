@@ -16,7 +16,10 @@ static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fe
 /// the lease of this network.
 pub(super) fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
     match fetch(url, budget, tls) {
-        Ok(document) => load_text(&decode(document.bytes), budget, runtime),
+        Ok(document) => match decode(document.bytes) {
+            Ok(text) => load_text(&text, budget, runtime),
+            Err(why) => Loaded::failed(Cause::Fetch(why)),
+        },
         Err(failure) => failure.into(),
     }
 }
@@ -89,7 +92,10 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) 
         }
         Err(failure) => return failure.into(),
     };
-    let text = decode(document.bytes);
+    let text = match decode(document.bytes) {
+        Ok(text) => text,
+        Err(why) => return Loaded::failed(Cause::Fetch(why)),
+    };
     match load_text(&text, budget, runtime) {
         // `OK` runs and throws, and a typo makes a script no JavaScript, so
         // neither says which one is a script. The name of its function does.
@@ -105,11 +111,30 @@ fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) 
     }
 }
 /// UTF-8, or else Latin-1.
-fn decode(bytes: Vec<u8>) -> String {
+fn decode(bytes: Vec<u8>) -> Result<String, PacFetchFailure> {
     match String::from_utf8(bytes) {
-        Ok(text) => text.trim_start_matches('\u{feff}').into(),
-        Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
+        Ok(text) => Ok(text.trim_start_matches('\u{feff}').into()),
+        Err(e) => {
+            let bytes = e.into_bytes();
+            let expanded = bytes.len() + bytes.iter().filter(|b| !b.is_ascii()).count();
+            if expanded > limits::SCRIPT_BYTES {
+                return Err(PacFetchFailure::TooLong);
+            }
+            Ok(bytes.into_iter().map(char::from).collect())
+        }
     }
+}
+#[test]
+fn the_script_limit_also_applies_after_latin1_conversion() {
+    let half = limits::SCRIPT_BYTES / 2;
+    assert_eq!(
+        decode(vec![0xff; half]).unwrap().len(),
+        limits::SCRIPT_BYTES
+    );
+    assert!(matches!(
+        decode(vec![0xff; half + 1]),
+        Err(PacFetchFailure::TooLong)
+    ));
 }
 struct Document {
     bytes: Vec<u8>,

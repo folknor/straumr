@@ -887,3 +887,21 @@ fn each_runtime_of_a_unit_test_has_places_of_its_own() {
     let [one, other] = [(); 2].map(|()| Runtime::default().capacity);
     assert!(!std::ptr::eq(one, other) && !std::ptr::eq(one, Capacity::of_process()));
 }
+
+#[test]
+fn dns_input_and_output_limits_refuse_without_truncating() {
+    RUNTIME.set(quick(|name| {
+        assert!(name.len() <= limits::DNS_NAME_BYTES);
+        Ok(vec![
+            IpAddr::from([127, 0, 0, 1]);
+            limits::DNS_ADDRESSES + usize::from(name == "overflow")
+        ])
+    }));
+    arm_long(false);
+    assert_eq!(
+        resolve(&"a".repeat(limits::DNS_NAME_BYTES)).unwrap().len(),
+        limits::DNS_ADDRESSES
+    );
+    assert!(resolve(&"b".repeat(limits::DNS_NAME_BYTES + 1)).is_err());
+    assert!(resolve("overflow").is_err());
+}

@@ -81,18 +81,6 @@ Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadabl
 
 **A resolver cannot supply all the inputs a standalone script can.** `PacScript::with_date_sources` injects civil time and zone. `Cache::new` takes Runtime defaults for these and DNS, even with a custom monotonic clock. `pac/prelude.js` uses Date, which can use UTC when the host zone is unavailable. `own_address` binds UDP sockets and probes 192.0.2.1 and 2001:db8::1 on port 9. A multi-interface machine can choose an unrelated source. No route silently gives loopback or an omitted family, other errors report OwnAddress. The PAC fetch client sets resolver to None independently of application dialing. Provide one portable runtime input object for dates, DNS, route probes, host data and the fetch resolver, with separate defaults where isolation matters. Require it at cache and worker construction and verify it survives restart, refresh and TLS policy replacement. Keep OS integration tests separate. Native engines control their own clock and DNS.
 
-## PXY-029 - A detected script outlives the network that it is from
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Script cache lifetime is independent of network identity.** `Cache::entry` keys all portable searches by the single `Source::Detect`. A refreshed system snapshot still asking for detection reuses the previous network's script, negative answer or failure until its own TTL, potentially indefinitely. Even a change of settings origin need not invalidate it. The named URL cache likewise reuses a URL across networks. Provide an explicit network generation or invalidation API, scope DNS and detected scripts to it, and test two generations with unchanged settings, a pending old load and infinite TTL. A shorter settings refresh alone does not enforce freshness.
-
-## PXY-030 - Names, answers and sources of scripts are bounded in part only
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-Fixed budgets miss whole dimensions. DNS bounds entries and calls but keeps arbitrary script-supplied name strings and every address in a system answer, cloning vectors on hits. The source byte cap also precedes Latin-1 expansion. Bound input, output and retained DNS bytes and answer counts separately. Refuse overflow with typed causes, never truncate into a different route. Test exact boundaries and worker reclamation. A caller timeout only stops waiting.
-
 ## PXY-031 - Where a candidate of the search is from is an index
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

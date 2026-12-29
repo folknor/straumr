@@ -706,3 +706,32 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     assert_eq!(questions.iter().count(), 1);
     assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
 }
+
+#[test]
+fn a_network_change_detaches_pending_and_completed_loads() {
+    let clock = HandClock::new();
+    let mut cache = cache(clock.handle());
+    cache.failure_ttl = Duration::MAX;
+    cache.script_ttl = Duration::MAX;
+    for source in [
+        Source::Detect,
+        Source::Location("http://proxy.test/script".into()),
+    ] {
+        let old = cache.entry(&source).unwrap();
+        cache.invalidate();
+        let fresh = cache.entry(&source).unwrap();
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        for flight in [&fresh, &old] {
+            let mut time = Allowance::new(clock.handle(), Duration::MAX);
+            block_on(flight.join(&Runner::Caller, &mut time, |_| Judged {
+                candidate: None,
+                loaded: Loaded::Absent,
+                retention: Retention::Keep,
+            }))
+            .unwrap();
+        }
+        assert!(Arc::ptr_eq(&fresh, &cache.entry(&source).unwrap()));
+        cache.invalidate();
+        assert!(!Arc::ptr_eq(&fresh, &cache.entry(&source).unwrap()));
+    }
+}

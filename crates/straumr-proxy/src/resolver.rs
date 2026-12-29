@@ -325,6 +325,15 @@ impl Resolver {
     fn plain(kind: Kind) -> Self {
         Options::default().build(kind)
     }
+    /// Forget portable scripts, their DNS results, failed loads and negative
+    /// discovery answers across clones, including entries with infinite TTL.
+    /// Call on a network change. Existing callers can finish on their old
+    /// flights. Native engines and desktop settings have independent caches.
+    #[cfg(all(feature = "pac", not(target_os = "macos")))]
+    pub fn invalidate_network(&self) {
+        self.0.engine.invalidate();
+    }
+
     pub fn direct() -> Self {
         Self::routes(vec![Route::Direct])
     }

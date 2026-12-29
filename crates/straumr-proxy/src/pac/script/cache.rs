@@ -157,6 +157,13 @@ impl Cache {
         }
     }
 
+    pub(in crate::pac) fn invalidate(&self) {
+        // Joined loads only ever publish to their own flight. Dropping the
+        // map outside the lock also allows a foreign error to re-enter.
+        let expired = std::mem::take(&mut *self.entries.lock());
+        drop(expired);
+    }
+
     fn entry(&self, source: &Source) -> Result<CachedScript> {
         // The application supplies the clock and can re-enter the resolver.
         let now = straumr_time::now(self.runtime.clock.as_ref());
