@@ -643,7 +643,10 @@ impl Conn {
                 // TLS says the same once it is out of reads.
                 Ok(None) => return Ok(reads == 0 || stream.owes()),
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err(Cancelled::InputEnded.into());
+                    // Match Failed::departure for TLS without close_notify.
+                    return Err(
+                        Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted).into(),
+                    );
                 }
                 Err(e) => return Err(e),
             }

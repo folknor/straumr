@@ -394,7 +394,7 @@ fn elsewhere<F: Future<Output = ()> + Send + 'static>(
     }
 }
 
-async fn work(driver: Driver, does: Does, mut req: Request) {
+async fn work(driver: Driver, does: Does, mut req: Request, enter: std_mpsc::Sender<()>) {
     let mut byte = [0];
     match does {
         Does::Nothing | Does::Holds | Does::Spins => {}
@@ -423,6 +423,9 @@ async fn work(driver: Driver, does: Does, mut req: Request) {
         Does::SpinsAfterRead => {
             let read = req.body.read(&mut byte);
             assert!(futures_lite::future::poll_once(read).await.is_none());
+            // FIN before this poll could make the read ready and panic the
+            // handler, dropping its guard without exercising cancellation.
+            enter.send(()).unwrap();
         }
     }
     if matches!(does, Does::Spins | Does::SpinsAfterRead) {
@@ -473,10 +476,13 @@ fn a_pending_handler_is_dropped_when_the_client_leaves() {
                 let (tx, enter) = (tx.clone(), enter.clone());
                 app.route(method, "/", BodyLimit(10), move |req| {
                     let guard = Guard(tx.clone());
-                    enter.send(()).unwrap();
+                    let enter = enter.clone();
+                    if does != Does::SpinsAfterRead {
+                        enter.send(()).unwrap();
+                    }
                     async move {
                         let _guard = guard;
-                        work(driver, does, req).await;
+                        work(driver, does, req, enter).await;
                         Response::new(FinalStatus::OK)
                     }
                 });
@@ -1208,7 +1214,12 @@ fn a_client_that_leaves_tls_has_left() {
         let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("no failure");
         };
-        let left = Cancelled::InputEnded;
+        // Without close_notify TLS reports a truncated stream.
+        let left = if clean {
+            Cancelled::InputEnded
+        } else {
+            Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted)
+        };
         assert_eq!(
             (phase, cause),
             (Phase::Response, FailureCause::Cancelled(left))
