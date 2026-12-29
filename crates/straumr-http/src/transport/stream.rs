@@ -14,7 +14,7 @@ use super::*;
 ///
 /// For a declared plain stream, a read that fails with a bare `ConnectionReset` or
 /// `BrokenPipe` is taken for the end of what the peer sends, as it is from a socket: see
-/// [`Error::connection_ended_without_input`]. A stream of your own that repeats a failed write
+/// `Error::connection_ended_without_input`. A stream of your own that repeats a failed write
 /// to whoever reads gives that error a payload.
 ///
 /// After a failed write or flush the client goes on reading for a moment, since the answer can

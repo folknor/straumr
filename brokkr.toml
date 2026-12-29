@@ -642,6 +642,19 @@ features = ["high-level-client", "tokio"]
 no_default_features = true
 
 [[lint_sweep]]
+name = "http-connector"
+packages = ["straumr-http"]
+features = ["blocking", "connector"]
+no_default_features = true
+
+[[dependency_rule]]
+name = "http-connector-without-bodies"
+sweep = "http-connector"
+from = "straumr-http"
+forbid = ["async-compression", "mzstd", "serde_json", "serde_urlencoded"]
+kinds = ["normal", "build"]
+
+[[lint_sweep]]
 name = "server-web"
 packages = ["straumr-server"]
 features = ["web"]

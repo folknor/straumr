@@ -1,7 +1,7 @@
 //! Protocol offers and settled origin sessions.
 use super::*;
 /// The version of HTTP that a connection speaks. What a client asks for is a
-/// [`ProtocolPolicy`].
+/// `ProtocolPolicy`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
     Http1,
@@ -9,6 +9,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    #[cfg(feature = "high-level-client")]
     pub(crate) const fn diagnostic(self) -> straumr_diagnostics::HttpProtocol {
         match self {
             Self::Http1 => straumr_diagnostics::HttpProtocol::Http1,

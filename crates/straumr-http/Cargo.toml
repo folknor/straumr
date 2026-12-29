@@ -14,7 +14,8 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-high-level-client = ["dep:futures-util", "dep:bytes", "dep:async-compression", "dep:crc32fast", "dep:mzstd", "dep:zlib-rs", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
+connector = ["dep:http", "dep:url"]
+high-level-client = ["connector", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:crc32fast", "dep:mzstd", "dep:zlib-rs", "dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
 default = ["blocking", "high-level-client", "webpki-roots", "public-suffix"]
 public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]

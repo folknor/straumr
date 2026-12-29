@@ -15,7 +15,7 @@ mod reactor;
 pub(crate) mod tuning;
 #[cfg(all(unix, feature = "blocking"))]
 mod unix;
-#[cfg(all(unix, feature = "high-level-client"))]
+#[cfg(all(unix, feature = "connector"))]
 pub(crate) use connect::{connect_unix, unix_address};
 pub use failure::{DialError, DialWait, DialWaitObserver};
 pub use options::{DialContext, DialOptions};

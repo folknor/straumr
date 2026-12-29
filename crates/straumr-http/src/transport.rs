@@ -353,7 +353,11 @@ pub(crate) async fn held_to<T>(
 mod tests {
     use crate::*;
     use futures_lite::future;
-    use std::{sync::Arc, task::Poll};
+    use std::{
+        sync::Arc,
+        task::Poll,
+        time::{Duration, Instant},
+    };
     #[test]
     fn worker_start_after_expiration_cannot_erase_local_wait() {
         use socket::DialWait;
@@ -388,6 +392,7 @@ mod tests {
         assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
     }
 
+    #[cfg(feature = "high-level-client")]
     #[test]
     fn route_inputs_are_exactly_the_remembered_scope() {
         let host = |url: &str| OriginHost::from_url(Url::parse(url).unwrap());
@@ -626,6 +631,7 @@ mod tests {
 
     /// What the driver makes of a connector that does nothing about the deadline, of one
     /// that says where it was once the time is over, and of a stream that comes too late.
+    #[cfg(feature = "high-level-client")]
     #[test]
     fn whoever_drives_a_connector_holds_it_to_the_deadline() {
         use straumr_test_support::HandClock;
@@ -687,6 +693,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "high-level-client")]
     #[test]
     fn construction_checks_policy_without_calling_the_factory() {
         let policy = TlsPolicy::custom(|_, _| panic!("no target yet"))

@@ -37,7 +37,7 @@ straumr-tls = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }
 straumr-http-core = { workspace = true, features = ["client"] }
-straumr-http = { workspace = true, optional = true, features = ["blocking", "high-level-client"] }
+straumr-http = { workspace = true, optional = true, features = ["blocking", "connector"] }
 futures-lite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 futures-core = { workspace = true, optional = true }

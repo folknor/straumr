@@ -35,19 +35,24 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
     )
     .or_else(|| straumr_tls::known(error));
     #[cfg(feature = "high-level-client")]
+    let known = known.or_else(|| {
+        straumr_base::plain!(error;
+            crate::body::Missed,
+            crate::InvalidSetting,
+            crate::BodyMismatch,
+            crate::DecodeError,
+            crate::InvalidJson,
+            crate::ResumeError,
+            crate::error::InvariantSite,
+        )
+    });
+    #[cfg(feature = "connector")]
     let known = known
         .or_else(|| {
             straumr_base::plain!(error;
                 crate::Error,
-                crate::InvalidSetting,
                 crate::InvalidRequest,
-                crate::BodyMismatch,
                 crate::TransportFailure,
-                crate::DecodeError,
-                crate::InvalidJson,
-                crate::ResumeError,
-                crate::body::Missed,
-                crate::error::InvariantSite,
                 http::header::InvalidHeaderName,
                 http::header::InvalidHeaderValue,
             )

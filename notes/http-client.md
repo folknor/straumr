@@ -1,7 +1,15 @@
 # HTTP client
 
-## CLI-071 - Separate the connector from the high-level client
+## CLI-071 - Ownership of outbound transports
 
-`lib.rs` exposes sockets and TLS for either driver, but gates the connector contract, origin, transport and errors with the entire high-level client. The proxy crate depends on HTTP with blocking and turns on high-level-client for http-connector. WebSocket dial enables blocking and high-level-client for the connector. The latter feature also selects compression, JSON, form serialization and body dependencies. None of those is needed to carry a WebSocket upgrade stream.
+HTTP, WebSocket and proxy now share the `straumr-http/connector` feature.
+It builds without the pool, request evidence, body codecs or serialization.
+PAC fetches select the full client. HTTP schemes live in HTTP core and SOCKS
+outcomes in `straumr-time`.
 
-I would extract a shared outbound transport crate used by HTTP, proxy and WebSocket. Give it the driver clock selection, socket adapters, DNS and address race, TLS policy and roots, origin plan, connector and route contracts, and connection-stage errors. Separate optional HTTP forwarding types from the socket layer. Move the SOCKS outcome vocabulary to the shared connection errors used by both HTTP and proxy, with wire framing and retry policy remaining in proxy. Avoid making the low-level crate depend back on the HTTP client for `Error`, `Dispatch`, `SafeDebug`, lock ranks or offload. Split connection errors from request and body errors, map them once at the client boundary and carry their structured causes through. Move the common worker and synchronization support with its users, preserving lock ordering and diagnostics. Keep pool admission, route retention, replay and request dispatch in HTTP.
+Owner decision — should the family publish a separate outbound transport
+crate with its own release and dependency boundary? That would move the
+drivers, DNS, TLS policy, connector contracts and connection errors out of
+`straumr-http`. The feature currently shares the error vocabulary with HTTP.
+A separate crate would need its own connection error type and a conversion
+at the HTTP boundary, with forwarding optional.

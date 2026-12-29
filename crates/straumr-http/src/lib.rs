@@ -11,10 +11,10 @@ pub use straumr_crypto;
 pub use straumr_tls;
 
 #[cfg(all(
-    feature = "high-level-client",
+    feature = "connector",
     not(any(feature = "blocking", feature = "tokio"))
 ))]
-compile_error!("high-level-client requires the blocking or tokio feature");
+compile_error!("connector requires the blocking or tokio feature");
 
 // For re-exports only. A module stands on its own below with its whole `cfg`,
 // because rustfmt does not find the file of one that a macro declares, and
@@ -62,7 +62,7 @@ mod client;
 ))]
 mod decode;
 #[cfg(all(
-    feature = "high-level-client",
+    feature = "connector",
     any(feature = "blocking", feature = "tokio")
 ))]
 mod error;
@@ -72,7 +72,7 @@ mod error;
 ))]
 mod limits;
 #[cfg(all(
-    feature = "high-level-client",
+    feature = "connector",
     any(feature = "blocking", feature = "tokio")
 ))]
 mod reason;
@@ -98,7 +98,7 @@ mod session;
 ))]
 mod testing;
 #[cfg(all(
-    feature = "high-level-client",
+    feature = "connector",
     any(feature = "blocking", feature = "tokio")
 ))]
 mod transport;
@@ -128,6 +128,21 @@ driver_items! {
         AdmissionFailure, Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay,
         ReservedHeader, Response, SchemePolicy,
     };
+    pub use reason::{
+        BodyMismatch, DecodeError, InvalidJson, InvalidSetting, JsonFault, ResumeError,
+    };
+    pub use limits::{BufferedBytes, ClientLimits, ClientSetting, DecodedBytes, WireBytes,
+        OriginCount, ConnectionCount, PendingDialCount, ReadAheadBytes, StreamCount, StreamWindow, ConnectionWindow};
+    pub use error::RequestBodyFailure;
+    pub use request::*;
+    use serde::Serialize;
+    use std::time::{Duration, Instant};
+}
+
+#[cfg(feature = "connector")]
+driver_items! {
+    use http::header::*;
+    use std::io;
     pub use http::{self, HeaderMap, Method, StatusCode};
     #[cfg(unix)]
     pub use transport::Unix;
@@ -139,20 +154,7 @@ driver_items! {
     };
     pub use url::Url;
     pub use error::{
-        ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, RequestBodyFailure, Result, TlsFailure,
+        ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result, TlsFailure,
     };
-    pub use reason::{
-        BodyMismatch, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,
-    };
-    pub use request::*;
-    use {
-        http::header::*,
-        serde::Serialize,
-        std::{
-            io,
-            time::{Duration, Instant},
-        },
-    };
-    pub use limits::{BufferedBytes, ClientLimits, ClientSetting, DecodedBytes, WireBytes,
-        OriginCount, ConnectionCount, PendingDialCount, ReadAheadBytes, StreamCount, StreamWindow, ConnectionWindow};
+    pub use reason::InvalidRequest;
 }

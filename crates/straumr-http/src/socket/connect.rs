@@ -242,7 +242,7 @@ pub(super) async fn connect(
 }
 
 /// Prepare an absolute path or a Linux/Android abstract name once.
-#[cfg(all(unix, feature = "high-level-client"))]
+#[cfg(all(unix, feature = "connector"))]
 pub(crate) fn unix_address(
     path: &std::path::Path,
 ) -> Result<socket2::SockAddr, crate::InvalidRequest> {
@@ -270,7 +270,7 @@ pub(crate) fn unix_address(
 ///
 /// What it gives finds out if there will never be room again, which the bare sockets of both
 /// runtimes do not.
-#[cfg(all(unix, feature = "high-level-client"))]
+#[cfg(all(unix, feature = "connector"))]
 pub(crate) async fn connect_unix(
     to: &socket2::SockAddr,
     reactor: Driver,
@@ -502,7 +502,7 @@ mod tests {
         assert!(check(&(&client).into(), &own).is_ok());
     }
 
-    #[cfg(all(unix, feature = "high-level-client"))]
+    #[cfg(all(unix, feature = "connector"))]
     #[test]
     fn a_path_that_names_no_socket_is_no_address() {
         let outside = cfg!(any(target_os = "linux", target_os = "android"));

@@ -102,6 +102,7 @@ impl OriginHost {
     pub fn routing_origin(&self) -> RouteOrigin<'_> {
         RouteOrigin(self)
     }
+    #[cfg(feature = "high-level-client")]
     pub(crate) fn route_path(&self) -> RoutePath {
         let mut url = self.url().clone();
         url.set_query(None);

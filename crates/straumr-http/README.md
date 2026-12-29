@@ -74,6 +74,7 @@ async fn fetch() -> straumr_http::Result<()> {
 | Feature | Default | What it enables |
 | --- | --- | --- |
 | `blocking` | yes | Blocking driver. With `high-level-client`, adds `BlockingClient`, `BlockingResponse`, and `Body::reader` |
+| `connector` | yes | Origin plans, routing, connection errors and transport adapters. Requires `blocking` or `tokio`. Enabled by `high-level-client` |
 | `high-level-client` | yes | Pooled client, request/response builders, JSON/form/multipart, decompression, and `resume`. Requires `blocking` or `tokio` |
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |

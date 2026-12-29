@@ -1,11 +1,24 @@
 use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
-use straumr_diagnostics::{ClientConnection, HttpDialStage, HttpFailure, HttpLimit, TlsCause};
-use straumr_http_core::h2::{self, conn::PeerGoAway, frame::StreamId};
+#[cfg(feature = "high-level-client")]
+use straumr_diagnostics::{ClientConnection, HttpDialStage};
+use straumr_diagnostics::{HttpFailure, HttpLimit, TlsCause};
+use straumr_http_core::h2;
+#[cfg(feature = "high-level-client")]
+use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
 use straumr_time::SocksReply;
 use straumr_tls::tls;
+
+#[cfg(feature = "high-level-client")]
+mod client;
+#[cfg(feature = "high-level-client")]
+use client::CallRecord;
+#[cfg(feature = "high-level-client")]
+pub use client::RequestBodyFailure;
+#[cfg(feature = "high-level-client")]
+pub(crate) use client::{Evidence, InvariantSite, Phase, Unbuilt};
 
 /// The phase in which a connection attempt failed.
 #[non_exhaustive]
@@ -28,18 +41,6 @@ pub enum ConnectStage {
     Connector,
 }
 
-impl ConnectStage {
-    fn diagnostic(self) -> HttpDialStage {
-        match self {
-            Self::Pool => HttpDialStage::Pool,
-            Self::Resolve => HttpDialStage::Resolve,
-            Self::Dial => HttpDialStage::Dial,
-            Self::Tls => HttpDialStage::Tls,
-            Self::Connector => HttpDialStage::Connector,
-        }
-    }
-}
-
 /// Which places a request found none free of. Each is a setting, except that the
 /// server can lower the number of streams.
 #[non_exhaustive]
@@ -47,13 +48,13 @@ impl ConnectStage {
 pub enum PoolLimit {
     /// All shared dial registrations are in use.
     PendingDials,
-    /// [`ClientLimits::origins`](crate::ClientLimits::origins), with all of
+    /// `ClientLimits::origins`, with all of
     /// them in use.
     Origins,
-    /// [`Config::max_connections_per_host`](crate::Config::max_connections_per_host).
+    /// `Config::max_connections_per_host`.
     /// Also when more streams on a connection there would have helped.
     ConnectionsPerHost,
-    /// [`ClientLimits::connections`](crate::ClientLimits::connections).
+    /// `ClientLimits::connections`.
     Connections,
     /// The server lowered the number of streams it allows at once after this
     /// request had been given a place on the connection.
@@ -61,32 +62,32 @@ pub enum PoolLimit {
 }
 
 /// The limit of this client that something was over, named after its setting in
-/// [`Config`](crate::Config) where it has one.
+/// `Config` where it has one.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitKind {
-    /// [`ClientLimits::url_bytes`](crate::ClientLimits::url_bytes).
+    /// `ClientLimits::url_bytes`.
     UrlBytes,
-    /// [`ClientLimits::request_fields`](crate::ClientLimits::request_fields).
+    /// `ClientLimits::request_fields`.
     RequestFields,
-    /// [`ClientLimits::request_field_bytes`](crate::ClientLimits::request_field_bytes).
+    /// `ClientLimits::request_field_bytes`.
     RequestFieldBytes,
     /// More fields than a [`HeaderMap`](crate::HeaderMap) holds, or a longer
     /// name, in a request or a response. Not a setting.
     HeaderMap,
-    /// [`ClientLimits::interim`](crate::ClientLimits::interim).
+    /// `ClientLimits::interim`.
     InterimResponses,
-    /// [`ClientLimits::h1_response_head_bytes`](crate::ClientLimits::h1_response_head_bytes).
+    /// `ClientLimits::h1_response_head_bytes`.
     /// It bounds as well the trailer section, all interim heads together and the
     /// chunk extensions of an HTTP/1.1 response.
     ResponseHeadBytes,
-    /// [`ClientLimits::h1_response_fields`](crate::ClientLimits::h1_response_fields),
+    /// `ClientLimits::h1_response_fields`,
     /// in a head or in trailers.
     ResponseFields,
     /// The status line, one field line or one chunk-size line of an HTTP/1.1
     /// response, 8 KiB each. Not a setting.
     ResponseLine,
-    /// [`ClientLimits::h2_response_header_list_size`](crate::ClientLimits::h2_response_header_list_size).
+    /// `ClientLimits::h2_response_header_list_size`.
     /// It is for each list of fields in a response, and for those of its interim heads
     /// together.
     ResponseHeaderList,
@@ -97,19 +98,19 @@ pub enum LimitKind {
     H2Continuations,
     /// Too many HTTP/2 frames that carry no message, such as `PING`, for the requests
     /// and the content that went over the connection. Not a setting, but it is higher with
-    /// more than 100 [`ClientLimits::h2_streams`](crate::ClientLimits::h2_streams).
+    /// more than 100 `ClientLimits::h2_streams`.
     H2ControlFrames,
     /// The server sent HTTP/2 frames that need an answer, and too many of those wait in the
     /// output for it to take them. Not a setting, as [`Self::H2ControlFrames`].
     H2UnreadAnswers,
-    /// [`Config::wire_limit`](crate::Config::wire_limit).
+    /// `Config::wire_limit`.
     WireBody,
     /// The zstd window exceeds 16 MiB.
     DecoderWindow,
-    /// [`Config::decoded_limit`](crate::Config::decoded_limit) or
-    /// [`Request::decoded_limit`](crate::Request::decoded_limit).
+    /// `Config::decoded_limit` or
+    /// `Request::decoded_limit`.
     DecodedBody,
-    /// [`ClientLimits::buffered_body`](crate::ClientLimits::buffered_body).
+    /// `ClientLimits::buffered_body`.
     BufferedBody,
 }
 
@@ -159,15 +160,15 @@ pub enum LocalKind {
     DecoderAllocation,
 }
 
-/// What happened. No kind says whether to retry: see [`Error::unprocessed`], and
-/// [`Replay`](crate::Replay) for what the client can do about it.
+/// What happened. No kind says whether to retry: see `Error::unprocessed`, and
+/// `Replay` for what the client can do about it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ErrorKind {
     /// The request, configuration or connector-provided route cannot be used.
     /// The source says why, an [`InvalidRequest`](crate::InvalidRequest), an
-    /// [`InvalidSetting`](crate::InvalidSetting) or a
-    /// [`ReservedHeader`](crate::ReservedHeader) for most.
+    /// `InvalidSetting` or a
+    /// `ReservedHeader` for most.
     Invalid,
     /// A limit of this client was reached.
     Limit(LimitKind),
@@ -214,7 +215,7 @@ pub enum ErrorKind {
     /// An HTTP/2 ping got no answer in time.
     PingTimeout,
     /// There was no place for the request, which does not wait for one: see
-    /// [`Config::max_connections_per_host`](crate::Config::max_connections_per_host).
+    /// `Config::max_connections_per_host`.
     PoolFull(PoolLimit),
     /// The connection that the request was given stopped taking requests
     /// before this one began on it, or before any of it was sent. The source says why
@@ -232,20 +233,20 @@ pub enum ErrorKind {
     Truncated,
     /// The reader of the request's body failed, and its error is the source, or
     /// it did not have the declared length, which is a
-    /// [`BodyMismatch`](crate::BodyMismatch).
+    /// `BodyMismatch`.
     RequestBody,
     /// A successful answer was complete before this side had handed over all of
     /// the request's body. It says nothing about how much the server took. The
     /// source is the failure that stopped the upload, if one did.
     UploadCutShort,
     /// The body of the response cannot be decoded, for a
-    /// [`DecodeError`](crate::DecodeError).
+    /// `DecodeError`.
     Decode,
     /// The response does not continue the download as asked, or a resumable
-    /// upload has no usable offset, for a [`ResumeError`](crate::ResumeError).
+    /// upload has no usable offset, for a `ResumeError`.
     Resume,
     /// The JSON of the response cannot be read, for an
-    /// [`InvalidJson`](crate::InvalidJson).
+    /// `InvalidJson`.
     Json,
     /// The peer reset the HTTP/2 stream with this code. A reset of this side is
     /// [`Self::Protocol`].
@@ -253,7 +254,7 @@ pub enum ErrorKind {
     /// The peer sent a `GOAWAY` with this code that left the stream out.
     GoAway(h2::ErrorCode),
     /// An [`io::Error`] made into this type by `?`, whose payload is none that a
-    /// [`Response`](crate::Response) gave as a reader. It is the source.
+    /// `Response` gave as a reader. It is the source.
     Io,
 }
 
@@ -391,118 +392,6 @@ pub enum Dispatch {
     Sent,
 }
 
-impl Dispatch {
-    pub(crate) fn join(self, other: Self) -> Self {
-        use Dispatch::*;
-        match (self, other) {
-            (Sent, _) | (_, Sent) => Sent,
-            (MaybeSent, _) | (_, MaybeSent) => MaybeSent,
-            (NotSent, NotSent) => NotSent,
-        }
-    }
-}
-
-/// A connection is known before admission, but only a successful begin
-/// supplies reuse evidence and, for HTTP/2, a stream identifier.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Phase {
-    Unsent,
-    Dial(ClientConnection),
-    Reserved(ClientConnection),
-    Begun {
-        connection: ClientConnection,
-        reused: bool,
-        stream: Option<StreamId>,
-    },
-}
-
-/// What is known of the request that an error is about. The client makes it from
-/// what it recorded of that very exchange, and [`Unbuilt`] for a request that
-/// never got to a client.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Evidence {
-    pub phase: Phase,
-    pub dispatch: Dispatch,
-    pub unprocessed: bool,
-    pub redirected: bool,
-    pub goaway: Option<PeerGoAway>,
-    pub ended_without_input: bool,
-}
-
-impl Evidence {
-    pub(crate) fn connection(&self) -> Option<ClientConnection> {
-        match self.phase {
-            Phase::Unsent => None,
-            Phase::Dial(connection)
-            | Phase::Reserved(connection)
-            | Phase::Begun { connection, .. } => Some(connection),
-        }
-    }
-    pub(crate) fn reused(&self) -> Option<bool> {
-        if let Phase::Begun { reused, .. } = self.phase {
-            Some(reused)
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn unsent() -> Self {
-        Self {
-            phase: Phase::Unsent,
-            dispatch: Dispatch::NotSent,
-            unprocessed: true,
-            redirected: false,
-            goaway: None,
-            ended_without_input: false,
-        }
-    }
-    pub(crate) fn redirect(&mut self, dispatch: Dispatch) {
-        self.dispatch = self.dispatch.join(dispatch).join(Dispatch::MaybeSent);
-        self.unprocessed = false;
-        self.redirected = true;
-    }
-    pub(crate) fn loss(&mut self, lost: &Error) {
-        self.dispatch = self
-            .dispatch
-            .join(lost.dispatch().unwrap_or(Dispatch::MaybeSent));
-        self.unprocessed &= lost.unprocessed();
-    }
-}
-
-/// Why a request could not be made. Only what makes one gives this. It becomes an
-/// [`Error`] that says that nothing was sent, which no error that exists already
-/// can be turned into: that one could be about a request that was.
-pub(crate) enum Unbuilt {
-    Construction(crate::ConstructionError),
-    Invalid(crate::InvalidRequest),
-    /// A header map cannot hold the field.
-    HeaderMap,
-    /// There was no random boundary for a multipart form.
-    Random(straumr_crypto::rng::RngError),
-}
-impl From<Unbuilt> for Error {
-    fn from(why: Unbuilt) -> Self {
-        let error = match why {
-            Unbuilt::Construction(detail) => {
-                let detail_rule = detail.rule();
-                Self {
-                    known: Some(Contained::new(Arc::new(Known::Construction(detail)))),
-                    ..Self::invalid(detail_rule)
-                }
-            }
-            Unbuilt::Invalid(why) => Self::invalid(why),
-            Unbuilt::HeaderMap => Self::limit(LimitKind::HeaderMap),
-            Unbuilt::Random(e) => Self::with_source(ErrorKind::Local(LocalKind::Random), e),
-        };
-        // As of a call that failed before it had a connection.
-        let evidence = Evidence::unsent();
-        Self {
-            call: Some(CallRecord::new(evidence)),
-            ..error
-        }
-    }
-}
-
 /// The limit behind a connect timeout. Whoever ended the attempt says it: a look
 /// at the clock afterwards cannot tell.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -540,6 +429,7 @@ impl Failure {
             *owner = Some(limit);
         }
     }
+    #[cfg(feature = "high-level-client")]
     fn shared(self) -> bool {
         match self {
             Self::Other(_) => true,
@@ -553,22 +443,6 @@ impl Failure {
 enum Provenance {
     Ordinary,
     ResponseRead,
-}
-
-#[derive(Clone)]
-struct CallRecord {
-    origin: Option<Arc<url::Origin>>,
-    evidence: Evidence,
-    lost: Option<Arc<Vec<Error>>>,
-}
-impl CallRecord {
-    fn new(evidence: Evidence) -> Box<Self> {
-        Box::new(Self {
-            origin: None,
-            evidence,
-            lost: None,
-        })
-    }
 }
 
 /// What an error of ours holds of somebody else's. The last copy can go in the task of a
@@ -590,6 +464,7 @@ impl Cause {
 
 /// What is known of the cause beside its type.
 enum Known {
+    #[cfg(feature = "high-level-client")]
     Construction(crate::ConstructionError),
     /// See [`Error::with_tls`].
     Tls(TlsPeer, tls::Error),
@@ -613,30 +488,10 @@ pub struct Error {
     connect_stage: Option<ConnectStage>,
     // Attached only for the current call. A foreign connector's context
     // cannot supply a stream, origin or lost attempts to this one.
+    #[cfg(feature = "high-level-client")]
     call: Option<Box<CallRecord>>,
     provenance: Provenance,
 }
-/// What the HTTP client observed while consuming the request body.
-#[non_exhaustive]
-pub enum RequestBodyFailure<'a> {
-    Panicked,
-    ImpossibleCount,
-    Length(crate::BodyMismatch),
-    /// Inspect explicitly. The reader's error may contain private data.
-    Reader(&'a io::Error),
-}
-
-impl fmt::Debug for RequestBodyFailure<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Panicked => f.write_str("Panicked"),
-            Self::ImpossibleCount => f.write_str("ImpossibleCount"),
-            Self::Length(mismatch) => f.debug_tuple("Length").field(mismatch).finish(),
-            Self::Reader(error) => f.debug_tuple("Reader").field(&error.kind()).finish(),
-        }
-    }
-}
-
 impl Error {
     /// An error that belongs to no request, until the client reports it as the
     /// failure of one.
@@ -646,6 +501,7 @@ impl Error {
             source: None,
             known: None,
             connect_stage: None,
+            #[cfg(feature = "high-level-client")]
             call: None,
             provenance: Provenance::Ordinary,
         }
@@ -730,56 +586,8 @@ impl Error {
         self
     }
 
-    /// Whether it answers for the requests that waited for the same dial. What
-    /// is about the time of one request does not, and neither does what may be.
-    pub(crate) fn is_shared(&self) -> bool {
-        self.failure.shared()
-    }
-
-    /// The total timeout is over, and this is what was found with it. It is the
-    /// cause, unless it is known to be about the same `end`.
-    pub(crate) fn behind_total(self, end: Deadline) -> Self {
-        if matches!(self.failure,Failure::ConnectTimeout(Some(Spent::Deadline(deadline))) if deadline==end)
-        {
-            return Self {
-                failure: Failure::TotalTimeout,
-                ..self
-            };
-        }
-        Self {
-            known: self.known.clone(),
-            connect_stage: self.connect_stage,
-            call: self
-                .call
-                .as_ref()
-                .map(|call| CallRecord::new(call.evidence)),
-            ..Self::caused(ErrorKind::TotalTimeout, Arc::new(self), true)
-        }
-    }
-
     pub(crate) fn invalid(why: crate::InvalidRequest) -> Self {
         Self::with_source(ErrorKind::Invalid, why)
-    }
-
-    pub(crate) fn limit(limit: LimitKind) -> Self {
-        Self::new(ErrorKind::Limit(limit))
-    }
-
-    /// What broke in this crate, without a caller or a peer at fault. The place is
-    /// that of the call, so make it in a closure and do not pass the function.
-    #[track_caller]
-    pub(crate) fn invariant() -> Self {
-        let site = InvariantSite(std::panic::Location::caller());
-        site.report();
-        Self::with_plain_source(ErrorKind::Local(LocalKind::Invariant), site)
-    }
-
-    /// As [`Self::invariant`], for a refusal by the protocol engine that nothing
-    /// outside this crate can bring about. The refusal is the source.
-    #[track_caller]
-    pub(crate) fn invariant_from(refusal: impl StdError + Send + Sync + 'static) -> Self {
-        InvariantSite(std::panic::Location::caller()).report();
-        Self::with_source(ErrorKind::Local(LocalKind::Invariant), refusal)
     }
 
     /// What the stream of a [`Transport`](crate::Transport) reported while an
@@ -812,38 +620,6 @@ impl Error {
         broken
     }
 
-    /// The peer said over TLS why it goes away.
-    pub(crate) fn is_peer_alert(&self) -> bool {
-        self.tls()
-            .is_some_and(|(_, error)| error.peer_alert().is_some())
-    }
-
-    /// The upload stopped at `failure`, whose TLS is that of this connection.
-    pub(crate) fn cut_short(failure: Option<&Self>) -> Self {
-        let kind = ErrorKind::UploadCutShort;
-        match failure {
-            None => Self::new(kind),
-            Some(failure) => Self {
-                known: failure.known.clone(),
-                ..Self::caused(kind, Arc::new(failure.clone()), true)
-            },
-        }
-    }
-
-    /// The reader of a request's body failed. What its error says of TLS or of a
-    /// request is about another one.
-    pub(crate) fn request_body(error: io::Error) -> Self {
-        let mismatch = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<crate::body::Missed>());
-        match mismatch {
-            Some(&crate::body::Missed(mismatch)) => {
-                Self::with_source(ErrorKind::RequestBody, mismatch)
-            }
-            None => Self::with_source(ErrorKind::RequestBody, error),
-        }
-    }
-
     /// The deadline that a dial was given ended this phase.
     pub(crate) fn timeout(stage: ConnectStage, end: Deadline) -> Self {
         Self::new(ErrorKind::ConnectTimeout)
@@ -868,7 +644,10 @@ impl Error {
     /// routing can fail before we have a dial whose number would replace that
     /// request's connection. Only our dial or exchange can supply the evidence.
     pub(crate) fn connector_failure(mut self) -> Self {
-        self.call = None;
+        #[cfg(feature = "high-level-client")]
+        {
+            self.call = None;
+        }
         self.provenance = Provenance::Ordinary;
         self.timed_out_in(Some(ConnectStage::Connector))
     }
@@ -881,13 +660,6 @@ impl Error {
         ) {
             self.connect_stage = self.connect_stage.or(stage);
         }
-        self
-    }
-
-    /// A forward proxy speaks once the connection is there. The stage of an
-    /// error it brings from elsewhere is not one of this request.
-    pub(crate) fn connected(mut self) -> Self {
-        self.connect_stage = None;
         self
     }
 
@@ -904,7 +676,7 @@ impl Error {
 
     /// The failure in the words of the diagnostics. What this client judged by itself comes
     /// first, then what TLS or a dial is known to have said, and last the kind alone.
-    pub(crate) fn diagnostic(&self) -> HttpFailure {
+    pub fn diagnostic(&self) -> HttpFailure {
         let event = self.kind().classification().event;
         let source = self.source.as_ref().map(Cause::error);
         if !matches!(event, EventRule::Fixed(_)) {
@@ -936,26 +708,6 @@ impl Error {
         }
     }
 
-    /// The dial of this connection failed with this, whatever the connector's error says of
-    /// another one.
-    pub(crate) fn of_dial(mut self, connection: ClientConnection) -> Self {
-        let evidence = Evidence::unsent();
-        self.call = Some(CallRecord::new(Evidence {
-            phase: Phase::Dial(connection),
-            ..evidence
-        }));
-        self
-    }
-
-    /// The end of the dial of this connection.
-    pub(crate) fn dial_failed(&self, connection: ClientConnection) -> straumr_diagnostics::Event {
-        straumr_diagnostics::Event::HttpDialFailed {
-            connection,
-            stage: self.connect_stage.map(ConnectStage::diagnostic),
-            cause: self.diagnostic(),
-        }
-    }
-
     /// The connection phase, when it is known. A total timeout has one as well if
     /// it ended the request while that was getting a connection.
     pub fn connect_stage(&self) -> Option<ConnectStage> {
@@ -974,237 +726,14 @@ impl Error {
     pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
         match self.known()? {
             Known::Tls(peer, error) => Some((*peer, error)),
-            Known::Told(_) | Known::Construction(_) => None,
-        }
-    }
-
-    /// The immediate body failure. A nested client error belongs to the reader.
-    pub fn body_failure(&self) -> Option<RequestBodyFailure<'_>> {
-        if self.kind() != ErrorKind::RequestBody {
-            return None;
-        }
-        let source = self.source()?;
-        if let Some(mismatch) = source.downcast_ref::<crate::BodyMismatch>() {
-            return Some(RequestBodyFailure::Length(*mismatch));
-        }
-        let io = source.downcast_ref::<io::Error>()?;
-        Some(match io.get_ref() {
-            Some(e) if e.is::<crate::body::Panicked>() => RequestBodyFailure::Panicked,
-            Some(e) if e.is::<crate::body::ImpossibleCount>() => {
-                RequestBodyFailure::ImpossibleCount
-            }
-            _ => RequestBodyFailure::Reader(io),
-        })
-    }
-
-    /// The original URL parse or serialization error, when construction failed.
-    /// The ordinary error chain retains only the safe request rule.
-    pub fn construction(&self) -> Option<&crate::ConstructionError> {
-        if let Known::Construction(detail) = self.known()? {
-            Some(detail)
-        } else {
-            None
+            Known::Told(_) => None,
+            #[cfg(feature = "high-level-client")]
+            Known::Construction(_) => None,
         }
     }
 
     fn known(&self) -> Option<&Known> {
         self.known.as_ref().map(|known| &***known)
-    }
-
-    /// The failing hop's origin, excluding credentials, path and query. `None` for
-    /// a request that could not be made: there was no hop.
-    pub fn origin(&self) -> Option<&url::Origin> {
-        self.call.as_ref()?.origin.as_deref()
-    }
-
-    /// The same failure without [`Self::origin`], for whoever passes it on to somebody
-    /// who is not to learn where the request went. The [lost
-    /// attempts](Self::lost_attempts) lose theirs too, and so does an error of this type
-    /// that is the direct [`source`](std::error::Error::source), as a total timeout
-    /// has it. What somebody else wrapped or wrote into a cause stays as it is.
-    pub fn without_origin(mut self) -> Self {
-        if let Some(call) = &mut self.call {
-            call.origin = None;
-        }
-        if let Some(cause) = &mut self.source
-            && let Some(inner) = cause.error().downcast_ref::<Self>()
-        {
-            cause.error = Contained::new(Arc::new(inner.clone().without_origin()));
-        }
-        if let Some(lost) = self.call.as_mut().and_then(|call| call.lost.as_mut()) {
-            *lost = Arc::new(lost.iter().cloned().map(Self::without_origin).collect());
-        }
-        self
-    }
-
-    /// The HTTP/2 stream, once assigned. HTTP/1 has no stream identifier.
-    pub fn stream(&self) -> Option<StreamId> {
-        match self.call.as_ref()?.evidence.phase {
-            Phase::Begun { stream, .. } => stream,
-            _ => None,
-        }
-    }
-
-    /// What this request is known to have come to replaces whatever the error
-    /// says of another one: it can be the error of any request, handed in by a
-    /// connector or a forward proxy. Only the connection whose dial it failed with stays, if it
-    /// got no connection.
-    pub(crate) fn of(
-        mut self,
-        origin: &Arc<url::Origin>,
-        evidence: Evidence,
-        lost: Option<Arc<Vec<Self>>>,
-    ) -> Self {
-        let mut evidence = evidence;
-        if matches!(evidence.phase, Phase::Unsent)
-            && let Some(Phase::Dial(connection)) = self.call.as_ref().map(|c| c.evidence.phase)
-        {
-            evidence.phase = Phase::Dial(connection);
-        }
-        self.call = Some(Box::new(CallRecord {
-            origin: Some(Arc::clone(origin)),
-            evidence,
-            lost,
-        }));
-        self
-    }
-
-    /// How much of the request was sent that this error is about.
-    ///
-    /// Every error has it that comes from sending a request, from a
-    /// [`Response`](crate::Response), or from making a request: from the methods of
-    /// [`Request`](crate::Request) and [`Multipart`](crate::Multipart) and those
-    /// functions in [`resume`](crate::resume) that return one. Of a request that
-    /// could not be made it is [`Dispatch::NotSent`].
-    ///
-    /// `None` is an error about no request that is known. It says neither that one
-    /// was sent nor that none was, so do not take it for `NotSent`. The settings of
-    /// a client have it, what reads a server's answer in `resume`,
-    /// [`Self::new`], and an [`io::Error`] from elsewhere that `?` made into this
-    /// type, such as from the file that a response was copied to: that request was
-    /// answered.
-    ///
-    /// After a redirect this is the furthest that any request of the call came,
-    /// at least [`Dispatch::MaybeSent`], since the first one was answered. A
-    /// complete request can still have been refused: see [`Self::unprocessed`]. The
-    /// [attempts that were lost](Self::lost_attempts) count too.
-    pub fn dispatch(&self) -> Option<Dispatch> {
-        self.call.as_ref().map(|known| known.evidence.dispatch)
-    }
-
-    /// Whether it is certain that nobody acted on the HTTP request: it could not be
-    /// made, nothing of it was sent, or an HTTP/2 server gave its word that it did
-    /// nothing with it. Never after a response of any kind, an interim one included, and so
-    /// never after a redirect. False also means that it is not known.
-    ///
-    /// This speaks of the HTTP request only. A lookup, a `CONNECT` or a login
-    /// at a proxy may have gone before it, and the reader of its body may have
-    /// been read from. Whether the request would do better a second time is
-    /// another question.
-    ///
-    /// It is about one request, or one call to send with its redirects. If an
-    /// operation has several, and a later one could not be made, that says nothing
-    /// about those before it. If the client [made the request again](crate::Replay), it
-    /// is true only if it is certain of every attempt.
-    pub fn unprocessed(&self) -> bool {
-        self.call
-            .as_ref()
-            .is_some_and(|known| known.evidence.unprocessed)
-    }
-
-    /// Whether an earlier request had begun on the connection when this one did. `None`
-    /// if it never began on one, which it can also have been given from the pool, or if
-    /// that is not known. After a lost attempt this is about the last one.
-    ///
-    /// `Some(true)` does not say that the server had closed the connection before the
-    /// request came. A [`Truncated`](ErrorKind::Truncated) request can have been
-    /// answered in part, up to a piece of the response's head, which no error tells of a
-    /// connection that had been used before.
-    /// [`Replay::StaleConnection`](crate::Replay::StaleConnection) does make that
-    /// difference. For a new connection there is [`Self::connection_ended_without_input`].
-    pub fn connection_reused(&self) -> Option<bool> {
-        self.call.as_ref()?.evidence.reused()
-    }
-
-    /// Whether the connection of the request is known to have ended without having given HTTP
-    /// anything: no answer to any request on it, no part of one, no frame of HTTP/2 and nothing
-    /// that came unasked. A request that had not begun there can have this as well. It says that
-    /// an address takes connections, and not that there is an HTTP server.
-    ///
-    /// False also means that it is not known. It is what had been settled when the request was done
-    /// with the connection, so it is false for one that ran out of time, was refused while the client
-    /// still looked for an answer, or failed with a write after which nothing more could be read,
-    /// not even the end.
-    ///
-    /// It is about the stream of the [`Transport`](crate::Transport) alone. The TLS that this runs,
-    /// or a proxy on the way, has said something before. Over TLS only an end that the peer has
-    /// announced counts, and a connection that breaks does not. Of a connector that does not say in
-    /// [`Transport::tls_peer`](crate::Transport::tls_peer) that it runs TLS, or whose stream has other
-    /// errors than a socket, see [`Duplex`](crate::Duplex). After a redirect or a lost
-    /// attempt it is about the last request.
-    pub fn connection_ended_without_input(&self) -> bool {
-        self.call
-            .as_ref()
-            .is_some_and(|known| known.evidence.ended_without_input)
-    }
-
-    /// The last `GOAWAY` that is known to have come on the HTTP/2 connection of the
-    /// request before the request was over there: its code, and the highest stream
-    /// that the peer may have acted on. A request that was still waiting to begin has
-    /// it as well.
-    ///
-    /// A server that ends a connection for an error usually says so in this way and
-    /// closes, and [`Self::source`](std::error::Error::source) has only what the
-    /// close looked like from here. But it is a fact of the connection and not a
-    /// verdict: the failure need not have come of it, and one with
-    /// [`NO_ERROR`](h2::ErrorCode::NO_ERROR) announces an ordinary end. `None` also
-    /// means that it is not known. After a redirect it is about the last request.
-    pub fn peer_goaway(&self) -> Option<PeerGoAway> {
-        self.call.as_ref()?.evidence.goaway
-    }
-
-    /// The connection that the request was given a place on, whether or not it
-    /// began there, or the one whose dial it failed with, its own or another request's that it
-    /// waited for. The diagnostic events about that connection have the same, and no other
-    /// connection of the process has its number. `None` if there was none, or if that is not
-    /// known. After a redirect it is that of the last request.
-    pub fn connection(&self) -> Option<ClientConnection> {
-        self.call.as_ref()?.evidence.connection()
-    }
-
-    /// Whether an earlier hop already returned a redirect that was followed.
-    pub fn redirected(&self) -> bool {
-        self.call
-            .as_ref()
-            .is_some_and(|known| known.evidence.redirected)
-    }
-
-    /// The failures behind which this client made a request of the call again, for
-    /// [`Replay::StaleConnection`](crate::Replay::StaleConnection): one at most for the
-    /// request and for every redirect that was followed, in that order. This error is
-    /// not among them. Each speaks of its own attempt alone, so its
-    /// [`unprocessed`](Self::unprocessed) says whether the server can have acted on that
-    /// one. An attempt is here once the client has decided to make the next, also if
-    /// that then got no connection.
-    pub fn lost_attempts(&self) -> &[Self] {
-        self.call
-            .as_ref()
-            .and_then(|call| call.lost.as_deref())
-            .map_or(&[], Vec::as_slice)
-    }
-}
-
-#[test]
-fn debug_bounds_lost_attempts() {
-    let mut error = Error::new(ErrorKind::ConnectionClosed);
-    error.call = Some(Box::new(CallRecord {
-        origin: None,
-        evidence: Evidence::unsent(),
-        lost: Some(Arc::new(vec![error.clone(); 1000])),
-    }));
-    assert_eq!(error.lost_attempts().len(), 1000);
-    for text in [format!("{error:?}"), format!("{error:#?}")] {
-        assert!(text.len() < 512 && text.contains("996"));
     }
 }
 
@@ -1218,10 +747,12 @@ impl fmt::Debug for Error {
         if let Some(tls) = &self.tls() {
             out.field("tls", tls);
         }
+        #[cfg(feature = "high-level-client")]
         if let Some(call) = &self.call {
             let evidence = &call.evidence;
             out.field("evidence", evidence);
         }
+        #[cfg(feature = "high-level-client")]
         if let Some(lost) = self.call.as_ref().and_then(|call| call.lost.as_ref()) {
             let attempts = lost.iter().take(4).map(|error| error.kind());
             out.field(
@@ -1359,7 +890,12 @@ impl fmt::Display for Error {
             ) => write!(f, ", {stage}"),
             _ => Ok(()),
         }?;
+        #[cfg(not(feature = "high-level-client"))]
+        {
+            Ok(())
+        }
         // Where the kind says that the connection ended, which can have come of it.
+        #[cfg(feature = "high-level-client")]
         match (self.kind(), self.peer_goaway()) {
             (
                 ErrorKind::ConnectionClosed
@@ -1375,54 +911,6 @@ impl fmt::Display for Error {
     }
 }
 
-/// Where an invariant was found broken.
-pub(crate) struct InvariantSite(&'static std::panic::Location<'static>);
-
-fn source_name(path: &'static str) -> &'static str {
-    path.rsplit(['/', '\\']).next().unwrap_or_default()
-}
-
-#[test]
-fn invariant_site_omits_build_directories() {
-    for path in [
-        "src/file.rs",
-        "/home/person/src/file.rs",
-        r"C:\person\src\file.rs",
-        "file.rs",
-    ] {
-        assert_eq!(source_name(path), "file.rs");
-    }
-}
-
-impl fmt::Debug for InvariantSite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl InvariantSite {
-    fn report(&self) {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::HttpInvariant {
-            file: source_name(self.0.file()),
-            line: self.0.line(),
-        });
-    }
-}
-
-impl fmt::Display for InvariantSite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invariant failed at {}:{}:{}",
-            source_name(self.0.file()),
-            self.0.line(),
-            self.0.column()
-        )
-    }
-}
-
-impl StdError for InvariantSite where Self: Send + Sync + 'static {}
-
 impl StdError for Error
 where
     Self: Send + Sync + 'static,
@@ -1433,7 +921,7 @@ where
 }
 
 /// With this error as the payload. `From` in the other direction does not get it back:
-/// it does so only with a payload that a [`Response`](crate::Response) gave as a reader.
+/// it does so only with a payload that a `Response` gave as a reader.
 ///
 /// A failure of the client is final, so none is `TimedOut`, `WouldBlock` or
 /// `Interrupted`, which tell a reader to go on: a timeout is
@@ -1459,22 +947,6 @@ impl From<Error> for io::Error {
 }
 
 impl Error {
-    /// The failure of a response as a reader, which `?` gets back from this.
-    pub(crate) fn into_read(self) -> io::Error {
-        let mut error = io::Error::from(self);
-        let payload = error.get_mut().and_then(|e| e.downcast_mut::<Self>());
-        if let Some(error) = payload {
-            error.provenance = Provenance::ResponseRead;
-        }
-        error
-    }
-
-    /// What the reader below a response gave, whose errors are all of the client's
-    /// own making and about this very exchange.
-    pub(crate) fn from_body(error: io::Error) -> Self {
-        Self::recover(error, |_| true)
-    }
-
     fn recover(error: io::Error, ours: impl FnOnce(&Self) -> bool) -> Self {
         let payload = error.get_ref().and_then(|e| e.downcast_ref::<Self>());
         match payload.filter(|error| ours(error)) {
@@ -1487,20 +959,20 @@ impl Error {
     }
 }
 
-/// Gives back the error of a [`Response`](crate::Response) that failed as a reader,
+/// Gives back the error of a `Response` that failed as a reader,
 /// from the `io::Error` that it gave. Anything else says nothing about the request that
 /// was answered: it becomes [`ErrorKind::Io`], with the `io::Error` as its source.
 ///
 /// So does an `io::Error` that somebody else made of an [`Error`], perhaps the writer
 /// that a response was copied to, of the failure of a request of its own. That includes
-/// one made of what [`Response::chunk`](crate::Response::chunk) or
-/// [`Response::bytes_stream`](crate::Response::bytes_stream) gave.
+/// one made of what `Response::chunk` or
+/// `Response::bytes_stream` gave.
 ///
 /// It cannot tell two responses apart. If the writer reads another one and passes on
 /// what that gave, or puts its payload into an `io::Error` of its own, the error is
-/// about the request of that other one, which its [`origin`](Error::origin) names. To
+/// about the request of that other one, which its `origin` names. To
 /// know for certain which side failed, read with
-/// [`Response::chunk_into`](crate::Response::chunk_into), which gives an [`Error`], and
+/// `Response::chunk_into`, which gives an [`Error`], and
 /// write what it read yourself.
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
@@ -1509,5 +981,5 @@ impl From<io::Error> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "high-level-client"))]
 mod tests;
