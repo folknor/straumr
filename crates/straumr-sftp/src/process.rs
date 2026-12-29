@@ -151,8 +151,17 @@ pub(crate) fn observe(
             let failure = PipeFailure::untold(PipeOp::Wait, error);
             known.wait_error = Some(failure.clone());
             let session = known.session;
+            // The watcher can unwind in the report before it reaches its final wake.
+            #[cfg(feature = "tokio")]
+            let waker = known.waker.take();
             drop(known);
-            failure.report(session);
+            run_both(
+                || failure.report(session),
+                || {
+                    #[cfg(feature = "tokio")]
+                    wake_all(waker);
+                },
+            );
             state.lock()
         }
     }
@@ -545,6 +554,18 @@ mod tests {
 
         let (state, counts) = waited_for();
         assert!(record(&state, &[], Ok(0)));
+        assert_eq!(seen(&counts), [1, 1]);
+
+        let (state, counts) = waited_for();
+        let panic = straumr_test_support::observe(
+            |_| panic_any("wait observer"),
+            || {
+                let wait = || drop(observe(&state, || Err(io::ErrorKind::InvalidData.into())));
+                catch_unwind(AssertUnwindSafe(wait)).unwrap_err()
+            },
+        );
+        assert_eq!(panic.downcast_ref(), Some(&"wait observer"));
+        assert!(state.lock().has_ended());
         assert_eq!(seen(&counts), [1, 1]);
 
         let (state, counts) = waited_for();

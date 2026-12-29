@@ -310,12 +310,6 @@ Give discarded foreign errors a shared operation that isolates ambient state. Ex
 
 The split WebSocket in `crates/straumr-ws/src/tokio/split.rs` wakes the other half with `wake_all`, which contains panics but does not run inside `straumr_time::apart`, so a waker that polls inline does so within the ambient state of the poll that wakes it.
 
-## WAIT-062 - An observer that panics can leave a closing SFTP session waiting
-
-*Found while the wakers of callers were isolated, 2026-12-29; read, not run.*
-
-`Child::watch` in `crates/straumr-sftp/src/driver/tokio/child.rs` runs a task that calls `process::observe` until the process is settled and then `process::wake`. `observe` records a failed wait, releases the lock and reports `SftpPipeFailed`. If the observer panics there, the task ends before `process::wake`, and `self.watch` stays set, so no other task is started. The waker stays in `ProcessFailure`, though what it waits for has happened. It takes a wait for the process that fails, an observer that panics, which its contract forbids, and a session without a limit for its close or for the last words. `process::record` wakes whatever the observer does; the watch needs the same order.
-
 ## WAIT-063 - A waker whose drop looks up a proxy can wait for itself
 
 *Found while lookups got threads of their own, 2026-12-29; read, not run.*
