@@ -237,7 +237,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Extensions | 64 | Extensions in one list. |
 | Quiet bytes | 1 MiB | Bytes in a row from the peer that bring the driver no application data. |
 | Quiet messages | 1024 | Messages in a row without application data. |
-| Empty records | 32 | Application records without data. |
+| Empty records | 32 | A nonempty application record or a handshake fragment resets this count. Only nonempty application data resets the quiet-message count. |
 | Key updates | 64 | Key updates of the peer in a row. |
 | Unread plaintext | 4 MiB | Received data that nobody has taken from the `Connection`. |
 | Pending output | 4 MiB | Output that nobody has taken. `Connection::send` returns `Error::OutputBufferFull`, and can be called again. |

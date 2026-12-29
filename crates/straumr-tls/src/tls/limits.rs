@@ -396,15 +396,23 @@ const _: () = assert!(ABANDONED_VERIFIER_THREADS < VERIFIER_THREADS);
 // A whole handshake flight (several messages, each up to the cap)
 // fits inside the driver's quiet budget.
 const _: () = assert!(MAX_QUIET_BYTES.max() >= 4 * MAX_HANDSHAKE_MESSAGE.max());
+pub(crate) const fn protected_fragment(bytes: usize) -> usize {
+    bytes + 1 + super::crypto::AEAD_TAG_LEN
+}
+
+pub(crate) const fn unpadded_wire(bytes: usize) -> usize {
+    RECORD_HEADER_LEN + protected_fragment(bytes)
+}
+
+const fn wire(bytes: usize, fragment: usize) -> usize {
+    bytes + bytes.div_ceil(fragment) * unpadded_wire(0)
+}
+
 // Count full, unpadded TLS 1.3 records, with a final partial record per message.
 // At the normal fragment size the largest Certificate and two other maximum-length
 // messages fit. At the smallest record_size_limit the Certificate still leaves
 // twice the general message limit in wire bytes, including any further framing.
 const _: () = {
-    const fn wire(bytes: usize, fragment: usize) -> usize {
-        let overhead = RECORD_HEADER_LEN + 1 + super::crypto::AEAD_TAG_LEN;
-        bytes + bytes.div_ceil(fragment) * overhead
-    }
     let other = MAX_HANDSHAKE_MESSAGE.max();
     let normal = wire(MAX_CERTIFICATE_MESSAGE, MAX_PLAINTEXT_FRAGMENT);
     assert!(normal + 2 * wire(other, MAX_PLAINTEXT_FRAGMENT) < MAX_QUIET_BYTES.max());
@@ -436,16 +444,25 @@ const _: () = assert!(MAX_CERTIFICATE_MESSAGE <= VERIFY_LIMITS.chain_bytes);
 const _: () = assert!(DEFAULT_CERTIFICATE_MESSAGE <= VERIFY_LIMITS.certificate_bytes);
 // An echoed cookie fits in one ClientHello.
 const _: () = assert!(MAX_HRR_COOKIE_LEN.max() < u16::MAX as usize);
-// 16384 bytes of early data in records of 63: 261 of them, each with a header,
-// the inner content type and a tag.
-const _: () = assert!(
-    REJECTED_EARLY_DATA_BUDGET > 16384 + 16384_usize.div_ceil(63) * (RECORD_HEADER_LEN + 1 + 16)
-);
+// Representative ticket allowance, independent of the plaintext record limit.
+const _: () = {
+    const ALLOWANCE: usize = 16384;
+    assert!(REJECTED_EARLY_DATA_BUDGET > wire(ALLOWANCE, MIN_RECORD_SIZE_LIMIT as usize - 1));
+};
 
 #[test]
 fn published_limits_match_the_engines() {
     use alloc::format;
 
+    for (rule, size) in [
+        (super::RecordRule::PlaintextLength, MAX_PLAINTEXT_FRAGMENT),
+        (
+            super::RecordRule::InnerPlaintextLength,
+            MAX_PLAINTEXT_FRAGMENT + 1,
+        ),
+    ] {
+        assert!(format!("{rule}").contains(&format!("{size} bytes")));
+    }
     let readme = include_str!("../../README.md");
     assert_eq!(MAX_QUIET_BYTES.max() % (1024 * 1024), 0);
     let quiet = MAX_QUIET_BYTES.max() / (1024 * 1024);

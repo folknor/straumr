@@ -63,12 +63,13 @@ impl Opening {
             match record.content_type {
                 ContentType::Alert => {
                     let alert = Alert::decode(record.fragment)?;
-                    if InboundAlertPolicy::Unversioned.classify(alert, false)
+                    if self
+                        .budget
+                        .alert(InboundAlertPolicy::Unversioned, alert, false)?
                         != AlertAction::Continue
                     {
                         return Err(Error::AlertReceived(alert.description));
                     }
-                    self.budget.control()?;
                 }
                 // RFC 8446 §5.1: implementations MUST NOT send zero-length handshake
                 // fragments. A peer could have us parse them forever.
@@ -88,7 +89,7 @@ impl Opening {
                 }
                 ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
             }
-            self.foreign_major |= record.version >> 8 != 3;
+            self.foreign_major |= !super::records::opening_version(record.version);
             self.at += record.len;
         }
     }

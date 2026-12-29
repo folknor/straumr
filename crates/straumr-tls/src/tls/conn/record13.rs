@@ -741,9 +741,12 @@ impl ConnectionCore {
     /// What an alert of the peer means. One that changes nothing is charged. After a
     /// `close_notify` our own write side stays open, unlike in TLS 1.2.
     fn receive_alert(&mut self, body: &[u8], complete: bool) -> Result<Incoming, Error> {
-        let action = self.alerts.classify(Alert::decode(body)?, complete);
+        let action = self
+            .io
+            .budget
+            .alert(self.alerts, Alert::decode(body)?, complete)?;
         match action {
-            AlertAction::Continue => self.io.budget.control()?,
+            AlertAction::Continue => {}
             AlertAction::Close => self.received_close_notify = true,
             AlertAction::Fatal(_) => {}
         }
@@ -1058,14 +1061,14 @@ impl RecordLayer for ConnectionCore {
         let seq = self.write_seq().ok_or(Error::InappropriateState)?;
         let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
         let mut updates = traffic.updates_for_write(seq, chunks.len())?.peekable();
-        const OVERHEAD: usize = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
+        const OVERHEAD: usize = crate::tls::limits::unpadded_wire(0);
         let wire_bytes = data
             .len()
             .saturating_add(chunks.len().saturating_mul(OVERHEAD))
             .saturating_add(
                 updates
                     .len()
-                    .saturating_mul(OVERHEAD + KeyUpdate::ENCODED_LEN),
+                    .saturating_mul(crate::tls::limits::unpadded_wire(KeyUpdate::ENCODED_LEN)),
             );
         self.io.check_output(wire_bytes)?;
         for (index, fragment) in chunks.enumerate() {

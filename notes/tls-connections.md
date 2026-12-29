@@ -375,16 +375,6 @@ Separately, TLS `crypto/aead12.rs::fixed_iv_len` and `RecordCrypter12::new` inde
 
 # Records
 
-## HND-061 - How large a record gets is computed in several places
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Record expansion is computed in multiple places.** `crypto/aead.rs` sizes the encrypted fragment with one inner type and the tag. `conn/record13.rs::send_application_data` and the compile-time `wire` calculation in `limits.rs` both add the header to that expression. The early-data assertion in limits spells the tag as 16 and the small fragment as 63, while the neighboring assertion uses the named tag and minimum limit. The numbers agree. Define a const unpadded wire-size calculation, use it for queue accounting and both assertions, and keep the independent workload size of the early-data example explicit. Compare predicted and emitted byte counts at fragment boundaries with and without updates. Retain literal lengths in independent wire vectors.
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The final early-data assertion in `limits.rs` spells 63 and 16 independently of `MIN_RECORD_SIZE_LIMIT - 1` and `crypto::AEAD_TAG_LEN`. The earlier quiet-byte assertion already has a local `wire` helper using the tag constant. Share the const calculation and name the representative 16384-byte early-data allowance separately. The allowance is an assumption about tickets issued elsewhere. Its equality to a full plaintext fragment today does not establish that they must move together. Retain the compile-time inequality. Likewise check the 16384 and 16385 in `fault.rs::RecordRule` text against the protocol constants with formatting tests.
-
 ## HND-062 - A failure of output is latched by convention in both record layers
 
 *Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -401,12 +391,6 @@ The final early-data assertion in `limits.rs` spells 63 and 16 independently of 
 
 **A fatal alert request has no outcome.** `Records12::send_alert` drops the result of `emit_alert`. The 1.3 implementation can return early after close or a prior error and otherwise can retain an emission failure. `Engine::abort` and `fail` cannot distinguish queued, suppressed and failed. Their comments say the alert is queued. Keeping the original failure primary is right. Make the secondary outcome available to the connection owner, including for explicit abort, and qualify the API documentation. A small must-use outcome plus tests for successful queueing, already closed and writer failure can enforce this. Keep reporting at the existing connection or driver boundary with role and failure class. Avoid a second engine log, payloads and names.
 
-## HND-064 - The rule for empty records is described in different units
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**The empty-record reset is described at different granularities.** `conn/records.rs::ReceiveBudget::handshake_fragment` resets the empty run on a fragment, and both record layers call it. `limits.rs` says fragment, the crate's `HANDSHAKE.md` says handshake message, and the guide's Empty records row gives only the count and kind. This is distinct from the quiet counter's complete-message rule. State the reset unit consistently and distinguish the two counters. Test the counter transition directly. Number checks in `published_limits_match_the_engines` and `scripts/check_tls_evidence.py` cannot establish the meaning of the prose. A generated table can carry the unit, with prose still reviewed.
-
 ## HND-065 - The two directions of protection share their keys through options
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -418,18 +402,6 @@ The final early-data assertion in `limits.rs` spells 63 and 16 independently of 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
 `conn/record13.rs::next_message` matches the entire encoded no-request update while `traffic.asked` to exempt it from the quiet budget. `receive_key_update` decodes the body and consumes `asked` to decide whether to exempt it from the consecutive count. They agree on well-formed replies. A simultaneous request clears the outstanding request but counts against both budgets. Classify once against the pre-message state as reply, request or unsolicited update. Let the budget inspect the classification before dispatch and commit the transition only at the existing processing point. Preserve the current charge for malformed messages and the no-refund behavior at the limit. The iterator in `updates_for_write` already gives sizing and emission one schedule.
-
-## HND-067 - At the limit of quiet records the two versions prefer different alerts
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn/record12.rs::alerts` charges each complete alert before classification. `conn/record13.rs::receive_alert` and `conn/opening.rs::Opening::read` classify first and charge only continuation. **These disagree today.** `conn/tests/phases.rs::the_last_alert_at_the_quiet_limit` explicitly expects a peer fatal alert in TLS 1.3 and a local quiet-limit error in TLS 1.2. That changes both the reported reason and whether the engine attempts a fatal reply. Keep the distinction explicit in a shared inbound alert operation taking the policy and budget. Decide separately whether to change the tested precedence. TLS 1.2 split and coalesced alert framing remains local. `InboundAlertPolicy::Unversioned` already derives continuation from the two version policies.
-
-## HND-068 - What counts as an opening record is checked in three ways
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Opening::read` records a foreign major for deferred TLS 1.2 judgment. `record12::FirstFlight::takes` independently specifies major 3 for a client's first flight. They agree on the predicate. Share the predicate and keep deferred judgment for a spanning server. `Opening::read` and `record13::next_message` also check interruption and plaintext length at different points. The former asks for plaintext framing up front, the latter uses general framing then checks a complete non-application fragment. TLS 1.2 has its own alert assembly and no general interruption rule like TLS 1.3. These differences matter to incomplete input and first-error order. Do not collapse all three into one unconditional check.
 
 # Streams
 

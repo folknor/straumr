@@ -1,7 +1,7 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
-    CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
-    codec::{HANDSHAKE_HEADER_LEN, handshake_header, hs_type},
+    Alert, CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
+    codec::{AlertAction, HANDSHAKE_HEADER_LEN, InboundAlertPolicy, handshake_header, hs_type},
     limits::{
         MAX_CLIENT_HELLO, MAX_EMPTY_RECORDS, MAX_HANDSHAKE_MESSAGE, MAX_PENDING_OUTPUT,
         MAX_PENDING_PLAINTEXT, MAX_QUIET_MESSAGES,
@@ -17,7 +17,34 @@ pub(crate) struct ReceiveBudget {
     quiet: u16,
 }
 
+pub(super) fn opening_version(version: u16) -> bool {
+    version >> 8 == 3
+}
+
+#[test]
+fn handshake_fragment_resets_only_the_empty_run() {
+    let mut budget = ReceiveBudget::default();
+    budget.account(0, 0).unwrap();
+    budget.handshake_fragment();
+    assert_eq!((budget.empty, budget.quiet), (0, 1));
+}
+
 impl ReceiveBudget {
+    // TLS 1.2 charges each assembled alert before acting on it. In the
+    // opening and TLS 1.3 a terminal alert wins even at the quiet limit.
+    pub(super) fn alert(
+        &mut self,
+        policy: InboundAlertPolicy,
+        alert: Alert,
+        complete: bool,
+    ) -> Result<AlertAction, Error> {
+        let action = policy.classify(alert, complete);
+        if policy == InboundAlertPolicy::Tls12 || action == AlertAction::Continue {
+            self.control()?;
+        }
+        Ok(action)
+    }
+
     // Count messages, not fragments, so a fragmented certificate counts once.
     pub(crate) fn control(&mut self) -> Result<(), Error> {
         MAX_QUIET_MESSAGES.check_next(self.quiet)?;

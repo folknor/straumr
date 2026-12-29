@@ -141,7 +141,7 @@ impl RecordCrypter {
         if content.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(TOO_LONG);
         }
-        let fragment_len = content.len() + 1 + AEAD_TAG_LEN; // inner + type byte + tag
+        let fragment_len = crate::tls::limits::protected_fragment(content.len());
         let header = encode_header(
             ContentType::ApplicationData,
             crate::tls::ProtocolVersion::TLSv1_2,

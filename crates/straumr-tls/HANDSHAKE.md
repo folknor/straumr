@@ -397,7 +397,7 @@ or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protoc
   chain has 64 certificates at most, of 128 KiB each, whatever is set. Once the complete messages are processed, a connection keeps a buffer for
   reassembly only while part of another waits, and one for wire bytes only while part of a record does. A
   `TlsStream` holds sealed records and plaintext only until the last byte is taken. At most 4 MiB of plaintext may await collection.
-* The receiver permits 32 empty application records without data or a handshake message among them. A separate
+* The receiver permits 32 empty application records without data or a handshake fragment among them. A separate
   1,024-event budget covers empty records, alerts that end nothing, change_cipher_spec
   and every complete handshake message between nonempty application records. 64 key
   updates in a row are accepted. Neither counts a key update that may answer a request

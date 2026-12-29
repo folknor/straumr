@@ -38,7 +38,7 @@ impl FirstFlight {
     fn takes(self, content_type: ContentType, version: u16) -> bool {
         match self {
             Self::Server if content_type != ContentType::Alert => is_legal_record_version(version),
-            Self::Client | Self::Server => version >> 8 == 3,
+            Self::Client | Self::Server => super::records::opening_version(version),
         }
     }
 }
@@ -292,8 +292,11 @@ impl Records12 {
                 level,
                 description: AlertDescription::from_u8(byte),
             };
-            self.io.budget.control()?;
-            match InboundAlertPolicy::Tls12.classify(alert, complete) {
+            match self
+                .io
+                .budget
+                .alert(InboundAlertPolicy::Tls12, alert, complete)?
+            {
                 AlertAction::Continue => {}
                 action => {
                     self.received_close_notify = action == AlertAction::Close;
