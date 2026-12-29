@@ -170,7 +170,11 @@ proptest! {
         let mut server = ServerConn::new();
         let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
-        let mut response = Response::new(straumr_http_core::FinalStatus::new(status).unwrap());
+        let mut response = if status == 426 {
+            Response::upgrade_required("websocket")
+        } else {
+            Response::new(straumr_http_core::FinalStatus::new(status).unwrap())
+        };
         for (n, v) in &headers {
             response = response.header(n, v);
         }
@@ -198,6 +202,11 @@ proptest! {
             panic!("expected a response: {events:?}");
         };
         prop_assert_eq!(*s, status);
+        if status == 426 {
+            prop_assert!(h.iter().any(|(n, v)| n.eq_ignore_ascii_case("upgrade") && v == b"websocket"));
+            prop_assert!(h.iter().any(|(n, v)| n.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case(b"upgrade")));
+            prop_assert!(!server.is_upgraded());
+        }
         prop_assert_ne!(*framing, BodyFraming::UntilClose);
         prop_assert_eq!(user_headers(h), headers.clone());
         prop_assert_eq!(body_of(&events), body.clone());
