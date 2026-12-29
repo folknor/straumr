@@ -43,9 +43,7 @@ enum Lent {
 enum Reassembly {
     #[default]
     Idle,
-    Unchecked(MessageKind),
-    Incomplete(MessageKind),
-    Buffered(MessageKind),
+    Receiving(MessageKind),
     Delivered,
 }
 
@@ -53,9 +51,38 @@ impl Reassembly {
     fn kind(self) -> Option<MessageKind> {
         match self {
             Self::Idle | Self::Delivered => None,
-            Self::Unchecked(k) | Self::Incomplete(k) | Self::Buffered(k) => Some(k),
+            Self::Receiving(k) => Some(k),
         }
     }
+}
+
+/// Toggle once between observations. Even arbitrarily many completions
+/// cannot wrap back to the last sampled generation.
+#[derive(Default)]
+struct Generation {
+    value: u8,
+    changed: bool,
+}
+impl Generation {
+    fn complete(&mut self) {
+        if !self.changed {
+            self.value ^= 1;
+            self.changed = true;
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Activity {
+    Idle,
+    Buffered,
+    Waiting,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Progress {
+    pub message: Activity,
+    pub message_generation: u8,
+    pub frame: Activity,
+    pub frame_generation: u8,
 }
 
 /// Input side: buffer, frame in progress, message reassembly.
@@ -69,6 +96,9 @@ pub(super) struct Reader {
     promote: bool,
     frame: Option<Streaming>,
     message: Reassembly,
+    message_generation: Generation,
+    frame_generation: Generation,
+    end_buffered: std::sync::OnceLock<bool>,
     pub(super) msg: WipedVec,
     /// A text message being reassembled: every byte in it was validated
     /// once, as it arrived, so delivering it needs no second pass.
@@ -190,8 +220,8 @@ impl Reader {
         if n == 0 {
             return;
         }
-        if let Reassembly::Incomplete(kind) = self.message {
-            self.message = Reassembly::Unchecked(kind);
+        if self.end_buffered.get() == Some(&false) {
+            self.end_buffered.take();
         }
         self.arrived = true;
         self.bytes_in = self.bytes_in.saturating_add(n as u64);
@@ -250,23 +280,35 @@ impl Reader {
         false
     }
 
-    pub(super) fn needs_message_input(&self) -> bool {
-        match self.message {
-            Reassembly::Unchecked(_) => !self.has_message_end(),
-            Reassembly::Incomplete(_) => true,
-            Reassembly::Idle | Reassembly::Buffered(_) | Reassembly::Delivered => false,
+    /// While consuming one message, advancing the cursor across a
+    /// complete control or fragment cannot change whether its end is
+    /// buffered. Only new input or a different message requires a scan.
+    pub(super) fn progress(&self) -> Progress {
+        let message = if !self.in_message() {
+            Activity::Idle
+        } else if *self.end_buffered.get_or_init(|| self.has_message_end()) {
+            Activity::Buffered
+        } else {
+            Activity::Waiting
+        };
+        let frame = if self.in_partial() {
+            Activity::Waiting
+        } else if self.pos != self.filled {
+            Activity::Buffered
+        } else {
+            Activity::Idle
+        };
+        Progress {
+            message,
+            frame,
+            message_generation: self.message_generation.value,
+            frame_generation: self.frame_generation.value,
         }
     }
-
-    pub(super) fn observe_message(&mut self) -> bool {
-        if let Reassembly::Unchecked(kind) = self.message {
-            self.message = if self.has_message_end() {
-                Reassembly::Buffered(kind)
-            } else {
-                Reassembly::Incomplete(kind)
-            };
-        }
-        matches!(self.message, Reassembly::Incomplete(_))
+    pub(super) fn observe_progress(&mut self) -> Progress {
+        self.message_generation.changed = false;
+        self.frame_generation.changed = false;
+        self.progress()
     }
 
     /// Whether input is held that is not yet a whole frame header or control
@@ -823,6 +865,7 @@ fn poll_inner<'r>(
                     continue;
                 }
                 reader.message = Reassembly::Delivered;
+                reader.message_generation.complete();
                 reader.messages_in = reader.messages_in.saturating_add(1);
                 if delivery == Delivery::Reuse {
                     return Ok(Parsed::Loan(Lent::Reassembled(f.kind)));
@@ -863,6 +906,7 @@ fn poll_inner<'r>(
                         if let Err(e) = check_close_prefix(prefix, len) {
                             // Terminal, so this header cannot be counted again.
                             // Count the same as a malformed Close read in one go.
+                            reader.frame_generation.complete();
                             reader.frames_in = reader.frames_in.saturating_add(1);
                             reader.closes_in = reader.closes_in.saturating_add(1);
                             return Err(writer.on_error(e));
@@ -875,6 +919,7 @@ fn poll_inner<'r>(
                 }
                 // Counted once whole: the header is decoded again on every
                 // poll until the payload is here.
+                reader.frame_generation.complete();
                 reader.frames_in = reader.frames_in.saturating_add(1);
                 let start = reader.pos + header_len;
                 reader.pos = start + len;
@@ -908,6 +953,7 @@ fn poll_inner<'r>(
                 }
             }
 
+            reader.frame_generation.complete();
             reader.frames_in = reader.frames_in.saturating_add(1);
             let kind = match (header.kind, reader.message.kind()) {
                 (Kind::Continue, Some(kind)) => kind,
@@ -950,6 +996,7 @@ fn poll_inner<'r>(
                     },
                     MessageKind::Binary => Event::Binary(payload),
                 };
+                reader.message_generation.complete();
                 reader.messages_in = reader.messages_in.saturating_add(1);
                 if delivery == Delivery::Reuse {
                     return Ok(Parsed::Loan(Lent::Input(kind, start, end)));
@@ -966,7 +1013,8 @@ fn poll_inner<'r>(
                     // Reuse the empty binary buffer without revalidating it.
                     reader.text.reuse(reader.msg.take());
                 }
-                reader.message = Reassembly::Unchecked(kind);
+                reader.end_buffered.take();
+                reader.message = Reassembly::Receiving(kind);
             }
             // Nothing is reserved for the announced length: it is the
             // peer's claim, so 14 bytes of header could hold a frame budget
@@ -1159,4 +1207,22 @@ impl Connection {
             }
         }
     }
+}
+
+#[test]
+fn test_progress_generation_survives_many_unobserved_completions() {
+    let mut reader = Reader::default();
+    let first = reader.observe_progress();
+    for _ in 0..512 {
+        reader.frame_generation.complete();
+    }
+    let next = reader.progress();
+    assert_ne!(first.frame_generation, next.frame_generation);
+    assert_eq!(first.message_generation, next.message_generation);
+    assert_eq!(
+        next.frame_generation,
+        reader.observe_progress().frame_generation
+    );
+    reader.frame_generation.complete();
+    assert_ne!(next.frame_generation, reader.progress().frame_generation);
 }

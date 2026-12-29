@@ -51,14 +51,6 @@ place is said in the hygiene accounts.
 
 # Timers
 
-## WSK-033 - When the engine wakes is projected in one place and decided in another
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`conn/timers.rs::next_deadline` projects close, idle, Ping, message, partial frame and write dates. `tick` separately chooses eligible timers and orders effects. `check_progress`, `before_read`, `start_progress`, `progress_overdue`, `ProgressTimer::{deadline,observe}`, and `Reader::{needs_message_input,observe_message,in_partial}` distribute the identity and activity tests. In particular start uses in-message while observation needs missing input. Observation can cache a scan, projection on Unchecked repeats it. `has_message_end` walks the unread headers separately from parsing. Its question is whether enough bytes are buffered, so it need not perform role checks or validate text. Keep it side-effect free with respect to protocol acceptance.
-
-Have the reader publish one progress snapshot with separate message and frame generations and a buffered, waiting or idle state. Today two interchangeable saturating statistics counters double as generations. Cache lookahead by input revision and cursor, so repeated deadline queries do not rescan unchanged bytes. Have a timer plan yield deadlines and the action due at each. Preserve the first-observation rule, close before idle before message before Ping, and the driver's opportunity to parse buffered data. Keep write retry an explicit action. `write_deadline` checks flush wait or outstanding bytes, `write_overdue` checks just the stored date, and `output_stalled` ends a wait on a failed retry. A write wake and a timeout verdict are deliberately different. A projected close before the first tick also differs deliberately from an armed date. Preserve `CloseTimer::Running` across setting changes.
-
 # Drivers
 
 ## WSK-048 - What an error lets the caller do is not said

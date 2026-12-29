@@ -1,6 +1,9 @@
 //! Monotonic clock state, timer observations and deadline projection.
 
-use super::{Connection, GiveUp, State, recv::Reader};
+use super::{
+    Connection, GiveUp, State,
+    recv::{Activity, Progress},
+};
 use crate::{Keepalive, Millis, Tick, WsError};
 use core::time::Duration;
 
@@ -155,18 +158,18 @@ impl Clock {
 #[derive(Clone, Copy, Debug, Default)]
 struct ProgressTimer {
     started: Option<Point>,
-    seq: [u8; 8],
+    seq: u8,
 }
 
 impl ProgressTimer {
     /// Whether a unit that is `active`, `seq` units in, would start its time
     /// at the next observation rather than keep the one it has.
-    const fn starts_over(&self, seq: u64) -> bool {
-        self.started.is_none() || u64::from_ne_bytes(self.seq) != seq
+    const fn starts_over(&self, seq: u8) -> bool {
+        self.started.is_none() || self.seq != seq
     }
 
     /// Records what is in progress at `now` and tells whether it is overdue.
-    fn observe(&mut self, active: bool, seq: u64, now: Millis, limit: Timeout) -> bool {
+    fn observe(&mut self, active: bool, seq: u8, now: Millis, limit: Timeout) -> bool {
         if !active {
             self.started = None;
             return false;
@@ -184,16 +187,16 @@ impl ProgressTimer {
         }
     }
 
-    fn start(&mut self, seq: u64, at: Millis) {
+    fn start(&mut self, seq: u8, at: Millis) {
         if self.starts_over(seq) {
             self.started = Some(Point::store(at));
-            self.seq = seq.to_ne_bytes();
+            self.seq = seq;
         }
     }
 
     /// When the unit in progress becomes overdue, as [`observe`](Self::observe)
     /// at `now` would start it, without recording anything.
-    fn deadline(&self, active: bool, seq: u64, now: Millis, limit: Timeout) -> Option<Millis> {
+    fn deadline(&self, active: bool, seq: u8, now: Millis, limit: Timeout) -> Option<Millis> {
         if !active {
             return None;
         }
@@ -488,22 +491,21 @@ impl Connection {
             return Ok(Tick::Nothing);
         }
         self.record_input(elapsed);
+        let progress = self.reader.observe_progress();
+        let plan = self.plan(progress);
         let clock = &mut self.clock;
-        let reader = &mut self.reader;
         let writer = &mut self.writer;
-        let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
-        if is_due(clock.last_rx, clock.idle) {
+        let is_due = |at: Option<Millis>| at.is_some_and(|at| at <= now);
+        if is_due(plan.idle) {
             clock.start_ending(elapsed);
             return Err(writer.on_error(WsError::IdleTimeout));
         }
-        if progress_overdue(clock, reader, now) {
+        clock.observe_progress(progress);
+        if is_due(plan.progress) {
             clock.start_ending(elapsed);
             return Err(writer.on_error(WsError::MessageTimeout));
         }
-        if !clock.ping_attempted
-            && writer.phase.state() == State::Open
-            && is_due(clock.last_rx, clock.ping)
-        {
+        if is_due(plan.ping) {
             // Marked as attempted even when the output is full, so the deadline
             // moves on instead of firing on every tick.
             clock.ping_attempted = true;
@@ -534,12 +536,16 @@ impl Connection {
     }
 
     fn start_progress(&mut self, at: Millis) {
-        let reader = &self.reader;
-        if reader.in_message() {
-            self.clock.message_timer.start(reader.messages_in, at);
+        let progress = self.reader.observe_progress();
+        if progress.message != Activity::Idle {
+            self.clock
+                .message_timer
+                .start(progress.message_generation, at)
         }
-        if reader.in_partial() {
-            self.clock.partial_timer.start(reader.frames_in, at);
+        if progress.frame == Activity::Waiting {
+            self.clock
+                .partial_timer
+                .start(progress.frame_generation, at)
         }
     }
 
@@ -554,7 +560,13 @@ impl Connection {
         }
         let now = Millis::from_duration(elapsed).max(self.clock.now);
         self.clock.now = now;
-        if progress_overdue(&mut self.clock, &mut self.reader, now) {
+        let progress = self.reader.observe_progress();
+        self.clock.observe_progress(progress);
+        if self
+            .clock
+            .progress_date(progress)
+            .is_some_and(|at| at <= now)
+        {
             self.start_ending(elapsed);
             return Err(self.writer.on_error(WsError::MessageTimeout));
         }
@@ -590,55 +602,89 @@ impl Connection {
     /// See [`on_time`](Self::on_time).
     #[must_use]
     pub fn next_deadline(&self) -> Option<Millis> {
-        let c = &self.clock;
         if self.should_close_transport() {
             return None;
         }
+        self.plan(self.reader.progress()).next()
+    }
+
+    fn plan(&self, p: Progress) -> Plan {
+        let c = &self.clock;
         let close = if self.is_open() {
             c.close_deadline()
         } else {
             c.next_close()
         };
-        let write = self.write_deadline();
-        if self.state() == State::Closed {
-            return [close, write].into_iter().flatten().min();
-        }
-        let ping = if !c.ping_attempted && self.is_open() {
-            due(c.last_rx, c.ping)
-        } else {
-            None
+        let mut plan = Plan {
+            close,
+            retry_write: self.write_deadline(),
+            ..Plan::default()
         };
-        let idle = due(c.last_rx, c.idle);
-        let r = &self.reader;
-        let message =
-            c.message_timer
-                .deadline(r.needs_message_input(), r.messages_in, c.now, c.message);
-        let partial = c
-            .partial_timer
-            .deadline(r.in_partial(), r.frames_in, c.now, c.message);
-        [ping, idle, close, message, partial, write]
-            .into_iter()
-            .flatten()
-            .min()
+        if self.state() != State::Closed {
+            plan.idle = due(c.last_rx, c.idle);
+            if !c.ping_attempted && self.is_open() {
+                plan.ping = due(c.last_rx, c.ping);
+            }
+            plan.progress = c.progress_date(p);
+        }
+        plan
     }
 }
 
-/// Whether the message in progress, or an incomplete frame header or control
-/// frame, has been so for longer than the message timeout. The message's
-/// clock runs from its first frame to its last, whatever comes between. The
-/// other starts over with every frame completed, so it catches a peer that
-/// trickles one frame and not one that keeps sending whole ones.
-fn progress_overdue(clock: &mut Clock, reader: &mut Reader, now: Millis) -> bool {
-    let limit = clock.message;
-    // Both are observed: each records its start even when the other is due.
-    let message =
-        clock
-            .message_timer
-            .observe(reader.observe_message(), reader.messages_in, now, limit);
-    let partial = clock
-        .partial_timer
-        .observe(reader.in_partial(), reader.frames_in, now, limit);
-    message || partial
+/// Close is projected before the first tick but only the armed clock may
+/// end a connection. Retry wakes the writer and never declares a stall.
+#[derive(Default)]
+struct Plan {
+    close: Option<Millis>,
+    idle: Option<Millis>,
+    progress: Option<Millis>,
+    ping: Option<Millis>,
+    retry_write: Option<Millis>,
+}
+impl Plan {
+    fn next(&self) -> Option<Millis> {
+        [
+            self.close,
+            self.idle,
+            self.progress,
+            self.ping,
+            self.retry_write,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+impl Clock {
+    fn progress_date(&self, p: Progress) -> Option<Millis> {
+        let message = self.message_timer.deadline(
+            p.message == Activity::Waiting,
+            p.message_generation,
+            self.now,
+            self.message,
+        );
+        let frame = self.partial_timer.deadline(
+            p.frame == Activity::Waiting,
+            p.frame_generation,
+            self.now,
+            self.message,
+        );
+        [message, frame].into_iter().flatten().min()
+    }
+    fn observe_progress(&mut self, p: Progress) {
+        self.message_timer.observe(
+            p.message == Activity::Waiting,
+            p.message_generation,
+            self.now,
+            self.message,
+        );
+        self.partial_timer.observe(
+            p.frame == Activity::Waiting,
+            p.frame_generation,
+            self.now,
+            self.message,
+        );
+    }
 }
 
 #[cfg(test)]
