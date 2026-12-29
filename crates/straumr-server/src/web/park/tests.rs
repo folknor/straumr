@@ -843,7 +843,7 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
     .unwrap();
     let (tx, rx) = mpsc::channel();
     let end = Some(clock.time() + HOUR);
-    for (key, look) in [(1, Some(Instant::now())), (2, None)] {
+    for (key, look) in [(1, Some(SystemInstant(Instant::now()))), (2, None)] {
         let (peer, socket) = pair();
         let times = Times {
             wake: None,

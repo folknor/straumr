@@ -158,7 +158,7 @@ mod tests {
             };
             home.spawn(
                 #[cfg(feature = "blocking")]
-                1,
+                straumr_diagnostics::ConnectionId::next(),
                 task,
             )
             .unwrap();

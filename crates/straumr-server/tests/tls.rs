@@ -270,14 +270,16 @@ fn timed(
 
 /// The servers of this process that have run a handshake to its end, which their clients can
 /// think a little earlier. Told from the first call on.
-fn secured() -> std::sync::MutexGuard<'static, Vec<u64>> {
+fn secured() -> std::sync::MutexGuard<'static, Vec<straumr_diagnostics::ServerId>> {
     use straumr_diagnostics::{Event, set_observer};
-    static SECURED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static SECURED: Mutex<Vec<straumr_diagnostics::ServerId>> = Mutex::new(Vec::new());
     static OBSERVED: Once = Once::new();
     OBSERVED.call_once(|| {
         let observer = |event| {
             if let Event::ServerTlsEstablished { connection, .. } = event {
-                SECURED.lock().unwrap().push(connection.server);
+                if let Some(server) = connection.server {
+                    SECURED.lock().unwrap().push(server);
+                }
             }
         };
         set_observer(observer).unwrap();
@@ -762,7 +764,7 @@ fn waiting_for_a_slot_costs_nothing_of_the_handshake() {
         let (server, events, stats) = timed(Some(&clock), kind, acceptor, budget, 1);
         let holder = connect(server.addr, trust(&id)).unwrap();
         eventually("the server's end of the handshake", || {
-            secured().contains(&stats.server())
+            secured().contains(&stats.server().expect("a running server has an identity"))
         });
         let waiting = tcp(server.addr);
         until_one_waits(server.addr, &events);

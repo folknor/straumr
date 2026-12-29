@@ -436,9 +436,9 @@ mod tests {
             "ws://example.test/",
             "wss://example.test/",
         ] {
-            assert!(OriginHost::from_url(Url::parse(url).unwrap()).is_none());
+            assert!(OriginHost::from_url(Url::parse(url).unwrap()).is_err());
         }
-        assert!(OriginHost::from_url(Url::parse("https://example.test../").unwrap()).is_none());
+        assert!(OriginHost::from_url(Url::parse("https://example.test../").unwrap()).is_err());
         for (url, authority, dial, tls) in [
             (
                 "https://A.Example.:8443/",
