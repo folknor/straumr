@@ -213,8 +213,6 @@ pub(super) fn unmistaken(error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::ToString;
-    use core::error::Error as _;
 
     #[test]
     fn terminal_timeouts_keep_the_transport_cause() {
