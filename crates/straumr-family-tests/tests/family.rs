@@ -3,7 +3,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
@@ -26,7 +26,7 @@ static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .proxy(None)
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(patience()))
         .build();
     let tls = tls::ClientConfig::builder(
         tls::ClientPolicy::public(),

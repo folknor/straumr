@@ -1506,6 +1506,7 @@ name = "straumr-base"
 version = "0.0.2"
 dependencies = [
  "base64",
+ "straumr-test-wait",
 ]
 
 [[package]]
@@ -1547,6 +1548,7 @@ dependencies = [
  "log",
  "rustix",
  "straumr-base",
+ "straumr-test-wait",
 ]
 
 [[package]]
@@ -1588,6 +1590,7 @@ dependencies = [
  "straumr-http-core",
  "straumr-proxy",
  "straumr-server",
+ "straumr-test-http1",
  "straumr-test-support",
  "straumr-time",
  "straumr-tls",
@@ -1600,6 +1603,7 @@ dependencies = [
 name = "straumr-fuzz-engine"
 version = "0.0.0"
 dependencies = [
+ "straumr-base",
  "straumr-time",
 ]
 
@@ -1649,6 +1653,7 @@ dependencies = [
  "httparse",
  "proptest",
  "straumr-base",
+ "straumr-test-http1",
  "straumr-test-support",
 ]
 
@@ -1659,7 +1664,6 @@ dependencies = [
  "async-channel",
  "async-lock",
  "base64",
- "blocking",
  "boa_engine",
  "bytes",
  "errno",
@@ -1728,13 +1732,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-test-http1"
+version = "0.0.2"
+dependencies = [
+ "straumr-http-core",
+]
+
+[[package]]
 name = "straumr-test-support"
 version = "0.0.2"
 dependencies = [
+ "rustix",
  "socket2",
  "straumr-diagnostics",
+ "straumr-test-wait",
  "straumr-time",
- "tokio",
 ]
 
 [[package]]
@@ -1747,6 +1759,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-test-wait"
+version = "0.0.2"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "straumr-test-ws"
+version = "0.0.2"
+dependencies = [
+ "straumr-ws",
+]
+
+[[package]]
 name = "straumr-time"
 version = "0.0.2"
 dependencies = [
@@ -1755,6 +1781,7 @@ dependencies = [
  "socket2",
  "straumr-base",
  "straumr-diagnostics",
+ "straumr-test-wait",
  "tokio",
 ]
 
@@ -1767,6 +1794,7 @@ dependencies = [
  "icu_properties",
  "idna",
  "rustix",
+ "serde",
  "serde_json",
  "straumr-base",
  "straumr-crypto",
@@ -1798,6 +1826,7 @@ dependencies = [
  "straumr-proxy",
  "straumr-test-support",
  "straumr-test-tls",
+ "straumr-test-ws",
  "straumr-time",
  "straumr-tls",
  "sync_wrapper",
@@ -1812,6 +1841,7 @@ dependencies = [
  "straumr-fuzz-engine",
  "straumr-http",
  "straumr-http-core",
+ "straumr-test-ws",
  "straumr-time",
  "straumr-ws",
  "tokio",

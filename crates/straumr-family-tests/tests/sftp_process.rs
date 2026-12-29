@@ -36,8 +36,19 @@ fn the_heir_waits_longer_than_a_session_pauses() {
 
 fn peer(role: Role) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sftp_peer"));
-    command.arg(role.argument());
+    let life = u64::try_from(whole_test().as_millis()).unwrap();
+    command.arg(role.argument()).arg(life.to_string());
     command
+}
+
+/// The longest that one session of these tests takes with all that belongs to it: it may use up
+/// both of its time limits, and then the test waits for a descendant. The rest is for the times
+/// that are the same however patient the tests are, such as [`HEIR_PAUSE`] and the idle timeout.
+///
+/// The peer and what it starts live as long each, from a later start, so none of them ends before
+/// the test has failed.
+fn whole_test() -> Duration {
+    patience() * 6 + Duration::from_secs(10)
 }
 
 /// How a descendant of the peer and the test hear of each other. Nobody can wait for the end of
@@ -70,11 +81,15 @@ fn limit(time: Duration) -> SessionTimeout {
     SessionTimeout::new(time).unwrap()
 }
 
+/// The longest that a session takes for a limit.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Long enough for a busy machine to start a process.
 fn patient() -> SessionOptions {
+    let time = limit((patience() * 2).min(DAY));
     SessionOptions {
-        connect_timeout: limit(Duration::from_secs(15)),
-        last_words_timeout: limit(Duration::from_secs(15)),
+        connect_timeout: time,
+        last_words_timeout: time,
         ..SessionOptions::default()
     }
 }
@@ -89,10 +104,40 @@ fn run<T>(test: impl Future<Output = T>) -> T {
 
 /// Why a session with `role` did not come about, by each driver.
 fn refusals(role: Role, options: &SessionOptions) -> [Error; 2] {
+    timed_refusals(role, options).map(|(error, _)| error)
+}
+
+/// The same, and how long each took.
+fn timed_refusals(role: Role, options: &SessionOptions) -> [(Error, Duration); 2] {
+    let timed = |refusal: &dyn Fn() -> Error| {
+        let started = Instant::now();
+        (refusal(), started.elapsed())
+    };
     [
-        Sftp::from_command(peer(role), options.clone()).unwrap_err(),
-        run(driver::Sftp::from_command(peer(role), options.clone())).unwrap_err(),
+        timed(&|| Sftp::from_command(peer(role), options.clone()).unwrap_err()),
+        timed(&|| run(driver::Sftp::from_command(peer(role), options.clone())).unwrap_err()),
     ]
+}
+
+/// With so much time to connect, a session by each driver ends by that limit and soon after it. It
+/// does not wait for the last words as well, which it could for longer than is allowed here, nor
+/// for the peer to end by itself.
+fn given_up(role: Role, time: Duration) -> [Error; 2] {
+    let options = SessionOptions {
+        connect_timeout: limit(time),
+        ..patient()
+    };
+    timed_refusals(role, &options).map(|(error, took)| {
+        let Error::TimedOut {
+            limit, duration, ..
+        } = &error
+        else {
+            panic!("{error}");
+        };
+        assert_eq!((*limit, *duration), (Timeout::Connect, Some(time)));
+        assert!(took < time + patience().min(DAY / 2), "{took:?}");
+        error
+    })
 }
 
 #[test]
@@ -119,41 +164,25 @@ fn the_end_of_a_long_complaint_is_kept() {
 
 #[test]
 fn a_silent_process_is_given_up_on_time() {
-    let started = Instant::now();
-    let options = SessionOptions {
-        connect_timeout: limit(Duration::from_millis(300)),
-        ..patient()
-    };
-    for error in refusals(Role::Silent, &options) {
-        assert!(matches!(error, Error::TimedOut { .. }), "{error}");
-    }
-    assert!(started.elapsed() < Duration::from_secs(10));
+    given_up(Role::Silent, Duration::from_millis(300));
 }
 
 /// Neither driver may be so busy with what the process says that it misses the
-/// time. The peer ends by itself long after the limit here.
+/// time.
 #[test]
 fn a_process_that_never_stops_writing_is_given_up_on_time() {
-    let started = Instant::now();
-    let options = SessionOptions {
-        // The process has to have started by then.
-        connect_timeout: limit(Duration::from_secs(2)),
-        ..patient()
-    };
-    for error in refusals(Role::Babble, &options) {
-        let Error::TimedOut { limit, failure, .. } = error else {
-            panic!("{error}");
+    // The process has to have started by then.
+    for error in given_up(Role::Babble, Duration::from_secs(2)) {
+        let Error::TimedOut { failure, .. } = error else {
+            unreachable!();
         };
-        assert_eq!(limit, Timeout::Connect);
         assert!(failure.message.to_string().contains(STILL_HERE));
     }
-    assert!(started.elapsed() < Duration::from_secs(12));
 }
 
-/// Real time ends the test if a session whose clock stands still never does. That is
-/// longer than a session of these tests may take in real time.
+/// Real time ends the test if a session whose clock stands still never does.
 fn watched(test: impl FnOnce() + Send + 'static) {
-    straumr_test_support::watched(patience() * 4, test);
+    straumr_test_support::watched(whole_test(), test);
 }
 
 /// Both drivers, with the standard error of the process in the file `log`.

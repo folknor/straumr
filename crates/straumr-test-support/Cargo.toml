@@ -13,13 +13,15 @@ default = ["observer"]
 # What the diagnostics tell on one thread.
 observer = ["dep:straumr-diagnostics", "straumr-diagnostics/observer"]
 # Tests on a runtime of Tokio, with time that stands still or runs.
-tokio = ["dep:tokio"]
+tokio = ["straumr-test-wait/tokio"]
 
 [dependencies]
 straumr-diagnostics = { workspace = true, optional = true }
+# How a test waits. It is apart for the crates that this one is built on.
+straumr-test-wait.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }
+rustix = { workspace = true, features = ["event", "net"] }
 socket2.workspace = true
-tokio = { workspace = true, optional = true, features = ["macros", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true

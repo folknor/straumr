@@ -30,6 +30,7 @@ tokio = { workspace = true, optional = true, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 futures-lite.workspace = true
+straumr-test-wait = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 [lints]

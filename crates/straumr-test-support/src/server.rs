@@ -1,16 +1,16 @@
 //! A server on a loopback socket that belongs to one test.
 
-use crate::{Peer, patience};
+use crate::{Peer, patience, peer::next_client};
 use std::{
-    fmt, io,
+    fmt,
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     thread::{self, JoinHandle},
-    time::Duration,
 };
+use straumr_test_wait::{PAUSE, until};
 
 /// Ends with the test: dropping it serves whoever has connected by then and waits for every
 /// handler. A handler that panics fails the test, unless that fails already. Each socket has
@@ -64,26 +64,15 @@ impl Server {
     }
 }
 
-/// Nobody once it has been told to stop and the queue is empty after that.
+/// Nobody once it has been told to stop and the queue is empty after that. It may have nothing to
+/// do for as long as it likes.
 fn next(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
     loop {
+        // Before the look, or somebody who came between the two would be left in the queue.
         let stopping = stop.load(SeqCst);
-        match listener.accept() {
-            Ok((socket, _)) => return Some(socket),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if stopping {
-                    return None;
-                }
-                // real-time: the pause between two looks at the queue.
-                thread::sleep(Duration::from_millis(1));
-            }
-            // The second is somebody who left before he was accepted.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                ) => {}
-            Err(error) => panic!("accept failed: {error}"),
+        let client = next_client(listener, until(PAUSE)).expect("accept failed");
+        if client.is_some() || stopping {
+            return client;
         }
     }
 }

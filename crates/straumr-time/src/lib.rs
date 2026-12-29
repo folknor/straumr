@@ -284,10 +284,6 @@ fn last_instant(start: Instant, beyond: Duration) -> Instant {
 mod tests {
     use super::*;
 
-    /// A test that hangs fails.
-    // own patience: straumr-test-support is built on this crate.
-    pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
-
     #[test]
     fn pauses_grow_by_their_part_up_to_the_longest() {
         const MOST: Duration = Duration::MAX;

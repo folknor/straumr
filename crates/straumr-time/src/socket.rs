@@ -438,10 +438,10 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::PATIENCE;
     use ErrorKind::{Interrupted, TimedOut, WouldBlock};
     use rustix::net::sockopt::{set_socket_linger, socket_linger};
     use std::{cell::Cell, collections::VecDeque, net::TcpListener, thread};
+    use straumr_test_wait::{Guard, joined, patience};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -749,16 +749,10 @@ mod tests {
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
         near.set_write_timeout(None);
         far.write_all(b"x").unwrap();
-        // A wrong wait would be for ever. The guard is written out here: with
-        // straumr-test-support, which depends on this crate, the tests would be linked
-        // with a second build of it, whose types are not these.
+        // A wrong wait would be for ever.
         let clone = near.get_ref().try_clone().unwrap();
-        let (done, end) = std::sync::mpsc::channel::<()>();
-        let guard = thread::spawn(move || {
-            if end.recv_timeout(PATIENCE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                clone.shutdown(std::net::Shutdown::Both).unwrap();
-            }
-        });
+        let shut = move || clone.shutdown(std::net::Shutdown::Both).unwrap();
+        let guard = Guard::new(patience(), shut);
         crate::without_waiting(&full, || {
             let mut byte = [0];
             loop {
@@ -792,8 +786,7 @@ mod tests {
             }
         })
         .unwrap();
-        drop(done);
-        guard.join().unwrap();
+        guard.disarm();
         near.set_read_timeout(Some(MS * 20));
         let start = Instant::now();
         assert_eq!(near.read(&mut [0]).unwrap_err().kind(), WouldBlock);
@@ -890,7 +883,7 @@ mod tests {
         let waiting = thread::spawn(move || near.read(&mut [0]));
         meanwhile();
         clone.shutdown(std::net::Shutdown::Both).unwrap();
-        assert_eq!(waiting.join().unwrap().unwrap(), 0);
+        assert_eq!(joined("the read", patience(), waiting).unwrap(), 0);
     }
 
     #[test]
@@ -936,7 +929,7 @@ mod tests {
         // Or macOS has refused nothing, and this shows nothing there.
         let lingers = socket_linger(near.get_ref()).unwrap().is_some();
         assert_eq!(lingers, cfg!(target_vendor = "apple"));
-        near.set_read_timeout(Some(MS * 5000));
+        near.set_read_timeout(Some(patience()));
         assert_eq!(near.read(&mut [0]).unwrap(), 0);
     }
 
@@ -959,7 +952,7 @@ mod tests {
         let mut near = TimedSocket::new(near).unwrap();
         near.set_write_timeout(Some(MS));
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
-        near.set_read_timeout(Some(Duration::from_secs(20)));
+        near.set_read_timeout(Some(patience()));
         let peer = thread::spawn(move || {
             meanwhile();
             far.shutdown(std::net::Shutdown::Read).unwrap();
@@ -993,7 +986,7 @@ mod tests {
             let (near, far) = UnixStream::pair().unwrap();
             let clone = near.try_clone().unwrap();
             let mut near = TimedSocket::new(near).unwrap();
-            near.set_write_timeout(Some(Duration::from_secs(20)));
+            near.set_write_timeout(Some(patience()));
             let waiting = thread::spawn(move || io::copy(&mut io::repeat(0), &mut near));
             meanwhile();
             if by_the_peer {

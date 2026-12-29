@@ -25,5 +25,8 @@ log = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
+[dev-dependencies]
+straumr-test-wait.workspace = true
+
 [lints]
 workspace = true

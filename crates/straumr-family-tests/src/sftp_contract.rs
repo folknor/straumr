@@ -37,8 +37,6 @@ impl Role {
     }
 }
 
-/// Whatever goes wrong in the test, neither the peer nor what it starts lives longer.
-pub const LIFE: Duration = Duration::from_secs(20);
 /// How long the heir waits before it looks. A session that was given up is let go of
 /// by then, however long it pauses between two looks at its process.
 pub const HEIR_PAUSE: Duration = Duration::from_millis(500);

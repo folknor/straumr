@@ -3,12 +3,12 @@
 //! once the peer takes something, a read sends the rest.
 
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     thread,
     time::Duration,
 };
-use straumr_test_support::{HandClock, Peer, eventually};
+use straumr_test_support::{HandClock, Peer};
 use straumr_test_tls::ServerCertificate;
 use straumr_time::TimedSocket;
 use straumr_tls::{
@@ -54,13 +54,7 @@ fn guarded(socket: TcpStream, work: impl FnOnce()) {
 /// small segment unacknowledged its system holds the next one back, for as long as this
 /// side's puts off the acknowledgement. Nobody but the caller reads meanwhile.
 fn arrived(socket: &TcpStream) {
-    eventually("input", || match socket.peek(&mut [0]) {
-        Ok(_) => true,
-        Err(error) => {
-            assert_eq!(error.kind(), ErrorKind::WouldBlock);
-            false
-        }
-    });
+    straumr_test_support::arrived("input", socket, |_| true);
 }
 
 /// One TLS session over what is already there.

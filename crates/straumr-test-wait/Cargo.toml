@@ -1,0 +1,20 @@
+[package]
+name = "straumr-test-wait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# No crate of the workspace, of whatever kind. The crates that straumr-test-support is built on
+# use this one for their unit tests, which would otherwise be linked with a second build of
+# themselves. scripts/check_workspace.py holds it to that.
+[dependencies]
+tokio = { workspace = true, optional = true, features = ["macros", "rt", "test-util", "time"] }
+
+[features]
+# Tests on a runtime of Tokio, with time that stands still or runs.
+tokio = ["dep:tokio"]
+
+[lints]
+workspace = true

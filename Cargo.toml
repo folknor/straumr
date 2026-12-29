@@ -4,7 +4,7 @@ members = [
     "crates/*",
     "devtools/bench",
     "devtools/fuzz",
-    "devtools/fuzz/engine",
+    "devtools/fuzz-engine",
     "devtools/fuzz-ws",
 ]
 
@@ -51,7 +51,7 @@ socket2 = "0.6.7"
 straumr-base = { version = "=0.0.2", path = "crates/straumr-base" }
 straumr-crypto = { version = "=0.0.2", path = "crates/straumr-crypto" }
 straumr-diagnostics = { version = "=0.0.2", path = "crates/straumr-diagnostics" }
-straumr-fuzz-engine = { path = "devtools/fuzz/engine" }
+straumr-fuzz-engine = { path = "devtools/fuzz-engine" }
 straumr-http = { version = "=0.0.2", path = "crates/straumr-http", default-features = false }
 straumr-http-core = { version = "=0.0.2", path = "crates/straumr-http-core", default-features = false }
 straumr-proxy = { version = "=0.0.2", path = "crates/straumr-proxy", default-features = false }
@@ -62,7 +62,10 @@ straumr-test-support = { path = "crates/straumr-test-support" }
 # The same without its defaults, for straumr-bench: a member cannot turn off the
 # defaults of what it inherits.
 straumr-test-support-unobserved = { package = "straumr-test-support", path = "crates/straumr-test-support", default-features = false }
+straumr-test-http1 = { path = "crates/straumr-test-http1" }
 straumr-test-tls = { path = "crates/straumr-test-tls" }
+straumr-test-wait = { path = "crates/straumr-test-wait" }
+straumr-test-ws = { path = "crates/straumr-test-ws" }
 straumr-time = { version = "=0.0.2", path = "crates/straumr-time" }
 straumr-tls = { version = "=0.0.2", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "=0.0.2", path = "crates/straumr-ws", default-features = false }

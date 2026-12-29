@@ -6,12 +6,13 @@
 //! nothing about that. So a test may write until there is no room, but over TCP it may not claim
 //! that the next byte finds none either. For that there is [`Connection::held`].
 
-use crate::{eventually, patience};
+use crate::patience;
 use std::{
     io::{ErrorKind, Write},
     net::{TcpListener, TcpStream},
     time::Instant,
 };
+use straumr_test_wait::{look_until, until};
 
 /// The two ends of a connection, for a test of what happens without room. Both are blocking.
 #[derive(Debug)]
@@ -86,15 +87,48 @@ pub fn fill(mut socket: &TcpStream) {
 }
 
 /// Wait until what a non-blocking socket has to read is `all` that is meant to come, and leave it there.
+///
+/// However much that is, as long as the socket holds it: what does not fit into its receive buffer
+/// waits at the sender for somebody to read.
 #[track_caller]
 pub fn arrived(what: &str, socket: &TcpStream, all: impl Fn(&[u8]) -> bool) {
-    let mut data = [0; 1 << 10];
-    eventually(what, || match socket.peek(&mut data) {
-        Ok(0) => panic!("the end in place of {what}"),
-        Ok(n) => all(&data[..n]),
-        Err(error) if error.kind() == ErrorKind::WouldBlock => false,
-        Err(error) => panic!("{error} in place of {what}"),
+    let mut data = vec![0; 1 << 10];
+    let mut most = 0;
+    let found = look_until(until(patience()), || {
+        loop {
+            match socket.peek(&mut data) {
+                Ok(0) => panic!("the end in place of {what}"),
+                // There can be more.
+                Ok(n) if n == data.len() => data.resize(n * 2, 0),
+                Ok(n) => {
+                    most = most.max(n);
+                    return all(&data[..n]).then_some(());
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => return None,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return None,
+                Err(error) => panic!("{error} in place of {what}"),
+            }
+        }
     });
+    assert!(
+        found.is_some(),
+        "waited {:?} for {what}, and saw {most} bytes at most",
+        patience()
+    );
+}
+
+/// More than the first look has room for.
+#[test]
+fn whatever_has_come_is_seen_whole() {
+    for Connection { near, mut far, .. } in Connection::each() {
+        near.set_nonblocking(true).unwrap();
+        for size in [1 << 10, (1 << 12) + 1] {
+            let sent = vec![7; size];
+            far.write_all(&sent).unwrap();
+            arrived("a long message", &near, |data| data == sent);
+            std::io::Read::read_exact(&mut &near, &mut vec![0; size]).unwrap();
+        }
+    }
 }
 
 #[test]

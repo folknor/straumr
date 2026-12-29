@@ -18,13 +18,9 @@ mod machine;
 mod net;
 #[cfg(feature = "observer")]
 mod observed;
-#[cfg(feature = "tokio")]
-pub mod paused;
 mod peer;
 pub mod random;
 mod server;
-mod wait;
-mod woken;
 pub use clock::{AskedClock, HandClock, SkewedClock};
 pub use dates::{EXPIRED, VALID_FROM, VALID_UNTIL, recent_validity};
 pub use full::{Connection, arrived, fill};
@@ -36,16 +32,13 @@ pub use net::ClosedPort;
 pub use observed::{observe, observed};
 pub use peer::{Peer, accept_until};
 pub use server::Server;
-/// For [`join_woken!`] alone.
+// How a test waits, for every crate that can use this one.
+pub use straumr_test_wait::{
+    Guard, Unfinished, WhenWoken, end_of, eventually, guarded, joined, patience, watched,
+    when_woken,
+};
 #[cfg(feature = "tokio")]
-#[doc(hidden)]
-pub use tokio::join as __join;
-#[cfg(feature = "tokio")]
-pub use wait::eventually_async;
-pub use wait::{eventually, guarded, patience, watched};
-#[cfg(feature = "tokio")]
-pub use woken::woken_within;
-pub use woken::{WhenWoken, when_woken};
+pub use straumr_test_wait::{eventually_async, join_woken, paused, woken_within};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

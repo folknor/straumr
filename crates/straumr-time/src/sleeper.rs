@@ -203,12 +203,13 @@ impl Sleeper<Alone> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Sleep, SystemClock, tests::PATIENCE};
+    use crate::{Sleep, SystemClock};
     use std::{
         sync::{Mutex, mpsc},
         thread,
         time::Duration,
     };
+    use straumr_test_wait::{patience, watched};
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -247,14 +248,7 @@ mod tests {
 
     /// Fails if `test` hangs.
     fn ends(test: impl FnOnce() + Send + 'static) {
-        let (done, end) = mpsc::channel();
-        let running = thread::spawn(move || {
-            test();
-            done.send(()).unwrap();
-        });
-        let timely = end.recv_timeout(PATIENCE);
-        assert_ne!(timely, Err(mpsc::RecvTimeoutError::Timeout), "it hangs");
-        running.join().unwrap();
+        watched(patience(), test);
     }
 
     #[test]

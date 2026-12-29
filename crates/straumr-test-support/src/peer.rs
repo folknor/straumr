@@ -1,15 +1,16 @@
 //! The other end of a connection.
 
+use rustix::event::{PollFd, poll};
 use socket2::{Domain, Type};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
-    thread,
     time::{Duration, Instant},
 };
-use straumr_time::TimedSocket;
+use straumr_test_wait::{patience, until};
+use straumr_time::{TimedSocket, sockets};
 
 /// A connected socket for tests, whose timeouts can be set at any time.
 ///
@@ -18,6 +19,11 @@ use straumr_time::TimedSocket;
 /// with a reset if it is TCP. A test that sets a timeout on the socket then fails now
 /// and then. Here timeouts are kept beside the socket, and what really is an option is
 /// set before there is a peer.
+///
+/// Two times are apart: how long the connection may take to come about, and how long one read or
+/// one write may take after that. `limit` is always the second. The first is [`patience`], or what
+/// [`accept_within`](Self::accept_within) is given. A test that has to wait for a connection for as
+/// long as it takes asks the listener itself, and hands the socket to [`new`](Self::new).
 ///
 /// The socket below is non-blocking and so can only be had as a [`TimedSocket`]. For a call that goes past a
 /// timeout, [`WouldBlock`](io::ErrorKind::WouldBlock) is the error on every system.
@@ -83,30 +89,82 @@ impl<S: Family> Peer<S> {
     }
 }
 
-/// Leaves the listener nonblocking and returns a blocking stream. A queued
-/// connection gets one attempt even at an expired deadline.
-pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
-    listener.set_nonblocking(true)?;
+/// How often somebody is looked for once the time is up. Neither signals nor clients that leave
+/// the queue may go on for ever.
+const LAST_LOOKS: usize = 64;
+
+/// The loop behind [`next_client`]. `wait` returns when there may be somebody or the time is up.
+fn take<T>(
+    end: Option<Instant>,
+    mut wait: impl FnMut(Option<Duration>) -> io::Result<()>,
+    mut accept: impl FnMut() -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let mut late = 0;
     loop {
-        match listener.accept() {
-            Ok((socket, _)) => {
-                socket.set_nonblocking(false)?;
-                return Ok(socket);
-            }
+        let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left.is_zero()) {
+            late += 1;
+        }
+        match wait(left) {
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => return Err(error),
+            _ => {}
+        }
+        match accept() {
+            Ok(client) => return Ok(Some(client)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "test peer did not connect",
-                    ));
+                if late > 0 {
+                    return Ok(None);
                 }
-                // real-time: the pause between two looks at the queue.
-                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            // The last two are somebody who left before he was accepted, the last one on Windows.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                if late >= LAST_LOOKS {
+                    return Ok(None);
+                }
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The next connection of a non-blocking listener, as a blocking socket. None if nobody has come
+/// by the `end`, after a last look then. Without one it waits for ever.
+pub(crate) fn next_client(
+    listener: &TcpListener,
+    end: Option<Instant>,
+) -> io::Result<Option<TcpStream>> {
+    let client = take(
+        end,
+        |left| {
+            let limit = left.map(sockets::timespec);
+            let mut queue = [PollFd::new(listener, sockets::READABLE)];
+            // real-time: the system does the waiting.
+            poll(&mut queue, limit.as_ref())?;
+            Ok(())
+        },
+        || listener.accept(),
+    )?;
+    let Some((socket, _)) = client else {
+        return Ok(None);
+    };
+    // Some systems hand on the mode of the listener.
+    socket.set_nonblocking(false)?;
+    Ok(Some(socket))
+}
+
+/// Leaves the listener nonblocking and returns a blocking stream. A queued
+/// connection is taken even at an expired deadline.
+pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    next_client(listener, Some(deadline))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "test peer did not connect"))
 }
 
 impl Peer {
@@ -120,15 +178,36 @@ impl Peer {
         Self::new(accept_until(listener, deadline).unwrap(), limit)
     }
 
+    /// Tries every address, all of them within one [`patience`]. How long it takes to look up a
+    /// name is up to the system.
     #[track_caller]
     pub fn connect(address: impl ToSocketAddrs, limit: impl Into<Option<Duration>>) -> Self {
-        Self::new(TcpStream::connect(address).unwrap(), limit)
+        let addresses = address.to_socket_addrs().unwrap();
+        let start = Instant::now();
+        let mut failure = None;
+        for address in addresses {
+            let left = patience().saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&address, left) {
+                Ok(socket) => return Self::new(socket, limit),
+                Err(error) => failure = Some((address, error)),
+            }
+        }
+        panic!("no connection to a test server: {failure:?}");
     }
 
-    /// Waits for the next connection for as long as `listener` does.
+    /// Waits for the next connection for as long as [`patience`], and leaves the listener
+    /// blocking. Nobody else may accept from it meanwhile.
     #[track_caller]
     pub fn accept(listener: &TcpListener, limit: impl Into<Option<Duration>>) -> Self {
-        Self::new(listener.accept().unwrap().0, limit)
+        // Not a blocking accept once somebody is there: he can have left by then.
+        listener.set_nonblocking(true).unwrap();
+        let client = next_client(listener, until(patience()));
+        listener.set_nonblocking(false).unwrap();
+        let client = client.unwrap();
+        Self::new(client.expect("test peer did not connect"), limit)
     }
 
     /// Connects with a receive buffer of that size. It stays so, where the system would
@@ -164,23 +243,28 @@ impl Peer {
         let socket =
             socket2::Socket::new(Domain::for_address(address), Type::STREAM, None).unwrap();
         set(&socket).unwrap();
-        socket.connect(&address.into()).unwrap();
+        socket.connect_timeout(&address.into(), patience()).unwrap();
         Self::new(socket.into(), limit)
     }
 
     /// Waits as long as a read does, and leaves there what it finds.
     pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let limit = self.0.read_timeout().unwrap_or(Duration::MAX);
-        let start = Instant::now();
+        let socket = self.0.get_ref();
+        let end = self.0.read_timeout().and_then(until);
         loop {
-            match self.0.get_ref().peek(buf) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock && start.elapsed() < limit =>
-                {
-                    // real-time: the pause between two looks.
-                    thread::sleep(Duration::from_millis(1));
-                }
+            // Before the look, so that there is one after the end.
+            let left = match end {
+                Some(end) => end.saturating_duration_since(Instant::now()),
+                None => straumr_time::MAX_WAIT,
+            };
+            match sockets::at_once(|| socket.peek(buf)) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
                 result => return result,
+            }
+            // That nothing was seen can come early, and an interruption says nothing.
+            match sockets::wait(socket, sockets::READABLE, left) {
+                Err(error) if error.kind() != io::ErrorKind::Interrupted => return Err(error),
+                _ => {}
             }
         }
     }
@@ -212,6 +296,7 @@ impl<S: straumr_time::Socket> Write for Peer<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eventually;
     use std::io::ErrorKind;
 
     #[test]
@@ -220,8 +305,86 @@ mod tests {
         let error = accept_until(&listener, Instant::now()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let peer = Peer::accept_within(&listener, crate::patience());
-        assert_eq!(peer.peer_addr().unwrap(), client.local_addr().unwrap());
+        let past = Instant::now();
+        // The handshake is over, and yet the listener can hear of it a moment later.
+        eventually("the queued connection", || {
+            match accept_until(&listener, past) {
+                Ok(socket) => {
+                    assert_eq!(socket.peer_addr().unwrap(), client.local_addr().unwrap());
+                    true
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::TimedOut);
+                    false
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn whoever_leaves_the_queue_and_every_signal_is_passed_over() {
+        use ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, OutOfMemory, WouldBlock};
+        let run = |end: Option<Instant>, answers: &[Option<ErrorKind>]| {
+            let mut answers = answers.iter();
+            // Each wait is cut short too.
+            let taken = take(
+                end,
+                |_| Err(Interrupted.into()),
+                || {
+                    let answer = answers.next().expect("one look too many");
+                    answer.map_or(Ok(7), |kind| Err(kind.into()))
+                },
+            );
+            (taken.map_err(|error| error.kind()), answers.len())
+        };
+        let late = Some(Instant::now());
+        let gone = [Interrupted, ConnectionAborted, ConnectionReset].map(Some);
+        for end in [None, until(patience()), late] {
+            let [one, two, three] = gone;
+            assert_eq!(run(end, &[one, two, three, None]), (Ok(Some(7)), 0));
+            assert_eq!(run(end, &[one, Some(OutOfMemory)]), (Err(OutOfMemory), 0));
+        }
+        // An empty queue is asked again until the end, and once behind it.
+        assert_eq!(run(None, &[Some(WouldBlock), None]), (Ok(Some(7)), 0));
+        assert_eq!(run(late, &[Some(WouldBlock), None]), (Ok(None), 1));
+        // They cannot go on for ever.
+        for kind in gone {
+            assert_eq!(run(late, &[kind; LAST_LOOKS + 1]), (Ok(None), 1));
+        }
+    }
+
+    #[test]
+    fn a_listener_that_was_accepted_from_is_blocking_and_so_is_the_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let _first = Peer::connect(address, SHORT);
+        let _taken = Peer::accept(&listener, SHORT);
+        let raw = std::thread::spawn(move || listener.accept().unwrap().0);
+        // real-time: nothing tells that it waits. What it returns is the same if not.
+        std::thread::sleep(SHORT);
+        let mut second = Peer::connect(address, patience());
+        let mut raw = straumr_test_wait::joined("a raw accept", patience(), raw);
+        second.write_all(b"x").unwrap();
+        raw.read_exact(&mut [0]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut late = Peer::connect(listener.local_addr().unwrap(), patience());
+        let deadline = until(patience()).unwrap();
+        let mut blocking = accept_until(&listener, deadline).unwrap();
+        let reads = std::thread::spawn(move || blocking.read(&mut [0]).unwrap());
+        // real-time: as above.
+        std::thread::sleep(SHORT);
+        late.write_all(b"x").unwrap();
+        assert_eq!(straumr_test_wait::joined("a read", patience(), reads), 1);
+    }
+
+    #[test]
+    fn a_name_is_tried_at_every_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = crate::ClosedPort::new();
+        let addresses = [closed.address(), listener.local_addr().unwrap()];
+        let near = Peer::connect(&addresses[..], patience());
+        assert_eq!(near.peer_addr().unwrap(), addresses[1]);
     }
 
     const SHORT: Duration = Duration::from_millis(20);

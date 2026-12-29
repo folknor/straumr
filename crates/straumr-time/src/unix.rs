@@ -150,7 +150,7 @@ impl AsyncWrite for UnixStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sockets::SAMPLE, tests::PATIENCE};
+    use crate::sockets::SAMPLE;
     use std::{
         future::{Future, poll_fn},
         net::Shutdown,
@@ -161,6 +161,7 @@ mod tests {
         },
         task::{Wake, Waker},
     };
+    use straumr_test_wait::{patience, woken_within};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
@@ -220,10 +221,8 @@ mod tests {
                     }
                     written
                 });
-                // In a task of its own, or the timeout would poll it once more at its end.
-                let write = tokio::spawn(write);
-                let ended = timeout(PATIENCE, write).await.expect("nobody noticed");
-                let ended = ended.unwrap();
+                let ended = woken_within(patience(), write).await;
+                let ended = ended.expect("nobody noticed");
                 drop(far);
                 assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
             }
@@ -242,7 +241,7 @@ mod tests {
             let n = near.write(b"ab").await.unwrap();
             (near, n)
         });
-        let (mut near, n) = timeout(PATIENCE, write).await.unwrap().unwrap();
+        let (mut near, n) = woken_within(patience(), write).await.unwrap().unwrap();
         assert!(n > 0);
         sent += n;
         const REST: usize = 1 << 20;
@@ -252,7 +251,7 @@ mod tests {
             near.shutdown().await.unwrap();
         });
         let mut all = Vec::new();
-        let read = timeout(PATIENCE, far.read_to_end(&mut all)).await;
+        let read = woken_within(patience(), far.read_to_end(&mut all)).await;
         read.expect("nobody wakes the write").unwrap();
         write.await.unwrap();
         assert_eq!(first + all.len(), sent + REST);
@@ -319,7 +318,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
-        timeout(PATIENCE, wake)
+        woken_within(patience(), wake)
             .await
             .expect("nobody wakes the write");
         let nothing = far.try_read(&mut [0]).unwrap_err();

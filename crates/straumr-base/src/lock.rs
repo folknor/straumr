@@ -482,6 +482,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     #[cfg(debug_assertions)]
     use std::{io::Write, process::Stdio};
+    use straumr_test_wait::{patience, watched};
 
     fn poisoned() -> Lock<u8> {
         let lock = Lock::new(1);
@@ -680,48 +681,50 @@ mod tests {
 
     #[test]
     fn a_wait_ends_as_well_after_a_panic() {
-        for lock in [Lock::new(2), poisoned()].map(OuterLock::of) {
-            let signal = Signal::new();
-            let (value, over) = signal.wait_timeout(lock.lock(), Duration::ZERO);
-            assert_eq!(*value, 2);
-            assert!(over.timed_out());
-            let (value, over) =
-                signal.wait_timeout_while(value, Duration::from_secs(60), |value| *value == 0);
-            assert_eq!(*value, 2);
-            assert!(!over);
-            // A wake does not end it while the condition holds. Nobody else gets the lock but in a wait.
-            let short = Duration::from_millis(100);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let mut value = lock.lock();
-                    *value = 3;
-                    signal.notify_all();
+        watched(patience(), || {
+            for lock in [Lock::new(2), poisoned()].map(OuterLock::of) {
+                let signal = Signal::new();
+                let (value, over) = signal.wait_timeout(lock.lock(), Duration::ZERO);
+                assert_eq!(*value, 2);
+                assert!(over.timed_out());
+                let (value, over) =
+                    signal.wait_timeout_while(value, patience(), |value| *value == 0);
+                assert_eq!(*value, 2);
+                assert!(!over);
+                // A wake does not end it while the condition holds. Nobody else gets the lock but in a wait.
+                let short = Duration::from_millis(100);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let mut value = lock.lock();
+                        *value = 3;
+                        signal.notify_all();
+                    });
+                    let mut value = value;
+                    while *value != 3 {
+                        let start = Instant::now();
+                        let waited = signal.wait_timeout_while(value, short, |_| true);
+                        assert!(waited.1 && start.elapsed() >= short);
+                        value = waited.0;
+                    }
                 });
-                let mut value = value;
+                // Both are the same ones wherever they are.
+                let moved = Box::new((signal, lock));
+                let (value, _) = moved.0.wait_timeout(moved.1.lock(), Duration::ZERO);
+                assert_eq!(*value, 3);
+            }
+            let signal = Signal::new();
+            let lock = OuterLock::of(poisoned());
+            std::thread::scope(|scope| {
+                let mut value = lock.lock();
+                scope.spawn(|| {
+                    *lock.lock() = 3;
+                    signal.notify_all();
+                    signal.notify_one();
+                });
                 while *value != 3 {
-                    let start = Instant::now();
-                    let waited = signal.wait_timeout_while(value, short, |_| true);
-                    assert!(waited.1 && start.elapsed() >= short);
-                    value = waited.0;
+                    value = signal.wait(value);
                 }
             });
-            // Both are the same ones wherever they are.
-            let moved = Box::new((signal, lock));
-            let (value, _) = moved.0.wait_timeout(moved.1.lock(), Duration::ZERO);
-            assert_eq!(*value, 3);
-        }
-        let signal = Signal::new();
-        let lock = OuterLock::of(poisoned());
-        std::thread::scope(|scope| {
-            let mut value = lock.lock();
-            scope.spawn(|| {
-                *lock.lock() = 3;
-                signal.notify_all();
-                signal.notify_one();
-            });
-            while *value != 3 {
-                value = signal.wait(value);
-            }
         });
     }
 }

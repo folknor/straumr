@@ -122,7 +122,8 @@ impl<T> fmt::Debug for ThreadHandle<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, panic::panic_any, process::Command, sync::mpsc, time::Duration};
+    use std::{cell::RefCell, panic::panic_any, process::Command, sync::mpsc};
+    use straumr_test_wait::patience;
 
     #[test]
     fn a_thread_has_its_whole_name() {
@@ -135,9 +136,6 @@ mod tests {
             Some("straumr-http-1234")
         );
     }
-
-    // own patience: straumr-test-support is built on this crate.
-    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Says when it is dropped, and panics then with one that panics again.
     struct Bomb(mpsc::Sender<()>, usize);
@@ -192,7 +190,7 @@ mod tests {
                     handle = None;
                 }
                 go.send(()).unwrap();
-                let ended = end.recv_timeout(PATIENCE);
+                let ended = end.recv_timeout(patience());
                 assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
                 assert_eq!(drops.try_recv().is_ok(), handle_first);
                 drop(handle);

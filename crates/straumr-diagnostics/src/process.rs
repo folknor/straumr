@@ -411,6 +411,7 @@ mod tests {
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
+    use straumr_test_wait::eventually;
 
     const HELPER: ProcessOwner = ProcessOwner::ProxyHelper;
     const SESSION: ProcessOwner = ProcessOwner::SftpSession(3);
@@ -640,20 +641,30 @@ mod tests {
         static DESK: Desk<Stuck> = Desk::new();
         let error = DESK.start(|_| Err(refused())).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        let started = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
+        const ALL: usize = 8;
+        let [come, started] = [const { AtomicUsize::new(0) }; 2];
+        let go_on = AtomicBool::new(false);
+        let locked = std::thread::scope(|scope| {
+            for _ in 0..ALL {
                 scope.spawn(|| {
+                    come.fetch_add(1, SeqCst);
                     DESK.start(|_| {
-                        // real-time: nothing tells that the others have come to ask.
-                        std::thread::sleep(FIRST_PAUSE);
                         started.fetch_add(1, SeqCst);
+                        eventually("leave to go on", || go_on.load(SeqCst));
                         Ok(())
                     })
                     .unwrap();
                 });
             }
+            eventually("all of them, and one that starts", || {
+                come.load(SeqCst) == ALL && started.load(SeqCst) > 0
+            });
+            // So nobody else can be past the question while that one is at it.
+            let locked = DESK.arrivals.try_lock().is_none();
+            go_on.store(true, SeqCst);
+            locked
         });
+        assert!(locked);
         assert_eq!(started.load(SeqCst), 1);
     }
 
@@ -739,15 +750,6 @@ mod tests {
                 self.0.store(true, SeqCst);
             }
         }
-        let eventually = |what: &str, done: &dyn Fn() -> bool| {
-            // real-time: threads of the system are waited for.
-            let begun = Instant::now();
-            while !done() {
-                assert!(begun.elapsed() < Duration::from_secs(30), "{what}");
-                // real-time: the pause between two looks.
-                std::thread::sleep(FIRST_PAUSE);
-            }
-        };
         let kill = || {
             let (end, free) = (Arc::new(AtomicBool::new(false)), Arc::default());
             let kept: Kept = Box::new(Place(Arc::clone(&free)));
@@ -769,18 +771,18 @@ mod tests {
         DESK.start(|run| REAPER.spawn_untold(run).map(drop))
             .unwrap();
         let (first, free) = kill();
-        eventually("the first event", &|| CALLS.load(SeqCst) == 1);
+        eventually("the first event", || CALLS.load(SeqCst) == 1);
         assert!(!free.load(SeqCst), "its place is taken as long as it lives");
         let (second, _) = kill();
-        eventually("the second event", &|| CALLS.load(SeqCst) == 2);
+        eventually("the second event", || CALLS.load(SeqCst) == 2);
         // The observer hangs.
         let (third, last) = kill();
         for end in [&first, &second, &third] {
             end.store(true, SeqCst);
         }
-        eventually("the first place", &|| free.load(SeqCst));
-        eventually("the last place", &|| last.load(SeqCst));
+        eventually("the first place", || free.load(SeqCst));
+        eventually("the last place", || last.load(SeqCst));
         drop(closed);
-        eventually("the reporter", &|| !DESK.mail.lock().telling);
+        eventually("the reporter", || !DESK.mail.lock().telling);
     }
 }

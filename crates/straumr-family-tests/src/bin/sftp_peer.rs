@@ -5,19 +5,26 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 use std::{io, thread};
 
 #[path = "../sftp_contract.rs"]
 mod contract;
 use contract::*;
 
+/// The role, how many milliseconds this process may live, and for some the address of the test.
+fn argument(n: usize) -> String {
+    std::env::args().nth(n).unwrap()
+}
+
 fn main() -> ExitCode {
-    thread::spawn(|| {
-        // real-time: how long this process may live if nobody ends it.
-        thread::sleep(LIFE);
+    let life = Duration::from_millis(argument(2).parse().unwrap());
+    thread::spawn(move || {
+        // real-time: whatever goes wrong in the test, this process does not live longer.
+        thread::sleep(life);
         std::process::exit(1);
     });
-    let role = Role::parse(&std::env::args().nth(1).unwrap());
+    let role = Role::parse(&argument(1));
     match role {
         // Says why it fails.
         Role::Fail => {
@@ -87,10 +94,10 @@ fn bequeath() {
         .unwrap();
 }
 
-/// It gets the address of the test too.
+/// It gets as long to live, from its own start, and the address of the test.
 fn descendant(role: Role) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.arg(role.argument()).args(std::env::args().nth(2));
+    command.arg(role.argument()).args(std::env::args().skip(2));
     command
 }
 
@@ -128,7 +135,7 @@ struct Line(TcpStream);
 
 impl Line {
     fn connect() -> Self {
-        Self(TcpStream::connect(std::env::args().nth(2).unwrap()).unwrap())
+        Self(TcpStream::connect(argument(3)).unwrap())
     }
     /// Until the test says to go on.
     fn wait(&mut self) {
