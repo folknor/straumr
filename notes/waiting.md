@@ -302,17 +302,31 @@ Carry the option and stage through setup, apply the exception only at the eligib
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
 
-`ask.rs` runs direct wakes inside `apart`, without the explicit lock check described in `docs/lints.md`. The intermediate wake in `Alarm::poll` and fallback wake in `SystemSleep::poll` call the waker directly without `apart`. A waker can run other work inline, as the timer tests demonstrate. If that work calls `put_off` or `say_loss` while a listener is active, the surrounding poll can hear it. The synchronous waker clone and replacement drop in `SystemSleep` likewise check locks but do not isolate poll state. `loss.rs::ask_past_loss` and `over.rs::poll_again` isolate discarded foreign errors with `apart` but use plain drop, so a destructor panic can replace the result. Unwinding cleanup in `loss::Restore` uses `discard`.
+`ask.rs` runs direct wakes inside `apart`, without the explicit lock check described in `docs/lints.md`. The intermediate wake in `Alarm::poll` and fallback wake in `SystemSleep::poll` call the waker directly without `apart`. A waker can run other work inline, as the timer tests demonstrate. If that work calls `put_off` or `say_loss` while a listener is active, the surrounding poll can hear it. The synchronous waker clone and replacement drop in `SystemSleep` likewise check locks but do not isolate poll state. `loss.rs::ask_past_loss` and `over.rs::poll_again` isolate discarded foreign errors with `apart` but use plain drop, so a destructor panic can replace the result.
 
-Centralize synchronous foreign callback entry with both checks, and explicitly distinguish panics that must propagate from discarded cleanup. Lint direct waker calls and test a reentrant wake, clone or drop that announces a loss or deferral. Include a panicking discarded payload. Preserve the existing rule that no timer lock is held during these calls.
+Centralize synchronous foreign callback entry with both checks, and explicitly distinguish panics that must propagate from discarded cleanup. The text rule `waker-owner` finds `.wake()` and not `wake_by_ref`. Test a reentrant wake, clone or drop that announces a loss or deferral. Include a panicking discarded payload. Preserve the existing rule that no timer lock is held during these calls.
 
 *Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
 
-`asynchronous::Both` and `attend` use `straumr_time::apart` for waker operations. Its implementation resets the loss listener and poll mark. It does not perform the lock check described in `docs/lints.md`. `Turn::step` and the interrupted read in `await_signer_async` wake directly. `Waiter` stores a raw waker and has no isolated drop when a pending stream is discarded. `reactorless::Promise` uses an explicit lock check before waking. These paths have different guarantees even though the executor can run code inline in all of them.
+`Turn::step` and the interrupted read in `await_signer_async` of `src/stream/asynchronous.rs` wake the running task directly, outside `apart`, the lock check and any containment. The stored wakers of the other side are isolated, so what differs is the task's own wakes. The same distinction applies to discarded transport errors: `straumr_time::poll_again` drops an interrupted error inside `apart`, while `Blocking::uninterrupted`, `Polled::read` and `Polled::output` let the payload drop in the enclosing operation. A foreign destructor can participate in a loss listener that belongs to that operation.
 
-The same distinction applies to discarded transport errors. `straumr_time::poll_again` explicitly drops an interrupted error inside `apart`. `Blocking::uninterrupted`, `Polled::read` and `Polled::output` let the payload drop in the enclosing operation. A foreign destructor can participate in a loss listener that belongs to that operation.
+Give discarded foreign errors a shared operation that isolates ambient state. Extend the existing `Looking` test in `tests/sides/loss.rs` to handshake self-wakes and an interrupted error's destructor. The splitter's external lock remains outside the reach of the crate's ranked locks.
 
-Give stored wakers and discarded foreign errors shared operations that check locks and isolate ambient state. Retain the intentional panic propagation in `a_waker_that_panics_does_not_keep_the_other_side_asleep`. Extend the existing `Looking` test in `tests/sides/loss.rs` to pending stream drop, handshake self-wakes and an interrupted error's destructor. A text rule can flag raw waker operations outside the owner. The splitter's external lock remains outside the reach of the crate's ranked locks.
+*Accounting of 2026-12-29, `ws-drivers`; read, not run.*
+
+The split WebSocket in `crates/straumr-ws/src/tokio/split.rs` wakes the other half with `wake_all`, which contains panics but does not run inside `straumr_time::apart`, so a waker that polls inline does so within the ambient state of the poll that wakes it.
+
+## WAIT-062 - An observer that panics can leave a closing SFTP session waiting
+
+*Found while the wakers of callers were isolated, 2026-12-29; read, not run.*
+
+`Child::watch` in `crates/straumr-sftp/src/driver/tokio/child.rs` runs a task that calls `process::observe` until the process is settled and then `process::wake`. `observe` records a failed wait, releases the lock and reports `SftpPipeFailed`. If the observer panics there, the task ends before `process::wake`, and `self.watch` stays set, so no other task is started. The waker stays in `ProcessFailure`, though what it waits for has happened. It takes a wait for the process that fails, an observer that panics, which its contract forbids, and a session without a limit for its close or for the last words. `process::record` wakes whatever the observer does; the watch needs the same order.
+
+## WAIT-063 - A waker whose drop looks up a proxy can wait for itself
+
+*Found while lookups got threads of their own, 2026-12-29; read, not run.*
+
+`Watch::look` in `crates/straumr-proxy/src/board.rs` drops the waker of the last poll and the clone of the present one after `look` has taken the place and the turn, and before the work has a thread. An executor whose waker makes a synchronous lookup of the same script or settings when a clone of it is dropped then waits for the turn that only this thread can pass on. An ordinary `Arc<impl Wake>` runs code there only where the last reference to a former task goes. Dropping such wakers after the thread has started would end it.
 
 ## WAIT-027 - To wake a sleeper takes the lock that its caller may hold
 
@@ -572,7 +586,7 @@ Give the pool an explicit waiting budget with a typed pool refusal and index off
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
 
-`BLOCKING_READER_BUFFER` limits one pipe. The dependency's runnable queue is an uncapped `VecDeque`. A blocked read can outlive its request. Saturated workers leave subsequent work queued, including work for other clients and proxy discovery. In particular, many simultaneous zero length probes in `Client::follow` have no pool slot limit at all. The README describes sharing the workers. It gives no bound for the queue. This depends on application concurrency and readers, not just response traffic.
+`BLOCKING_READER_BUFFER` limits one pipe. The dependency's runnable queue is an uncapped `VecDeque`. A blocked read can outlive its request. Saturated workers leave subsequent work queued, including work for other clients. In particular, many simultaneous zero length probes in `Client::follow` have no pool slot limit at all. The README describes sharing the workers. It gives no bound for the queue. This depends on application concurrency and readers, not just response traffic.
 
 The executor resolves `BLOCKING_MAX_THREADS` lazily, on first growth unless already set. Missing, non-Unicode, empty, malformed and overflowing values fall back to 500. Parsed values clamp to 1 through 10,000. The programmatic setter can preempt or replace this decision and does not apply the same clamp. The README's range describes the variable only. The child test in `body.rs` needs a separate process to set one worker. Avoid a second environment parser. Hand in the reader service with explicit nonzero running and waiting limits, charge before allocating a pipe, release running capacity on actual return, and refuse excess work locally. Test saturation, queued cancellation and recovery with one held reader and a second client. Check the documented limits against the settings as in commit `75be4664`.
 
@@ -580,7 +594,13 @@ The executor resolves `BLOCKING_MAX_THREADS` lazily, on first growth unless alre
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
 
-**Admission bounds workers but leaves waiters open.** `board.rs` retains a waker per pending Watch and linearly searches it on re-poll. Global ADMISSION wakes all waiters on unrelated changes. `Allowance` excludes admission and script turns, while standalone `find_proxy` races the turn against its cutoff. A stalled reader or saturated blocking pool can leave arbitrary callers queued, even after a resolver's nominal lookup interval. Connector deadlines and Drop cleanup help but standalone lookup has no equivalent queue deadline. Add bounded admission per owner, a separate caller wait cutoff and a typed overload outcome. Test saturation, cancellation and an unpolled woken waiter using the existing board tests. Keep work allowance distinct from queue time.
+**Admission bounds workers but leaves waiters open.** `board.rs` retains a waker per pending Watch and linearly searches it on re-poll. Global ADMISSION wakes all waiters on unrelated changes. `Allowance` excludes admission and script turns, while standalone `find_proxy` races the turn against its cutoff. A stalled reader can leave arbitrary callers queued, even after a resolver's nominal lookup interval. Connector deadlines and Drop cleanup help but standalone lookup has no equivalent queue deadline. Add bounded admission per owner, a separate caller wait cutoff and a typed overload outcome. Test saturation, cancellation and an unpolled woken waiter using the existing board tests. Keep work allowance distinct from queue time.
+
+## WAIT-064 - Settings readers can take every place for lookups and wait for themselves
+
+*Found while lookups got threads of their own, 2026-12-29; read, not run.*
+
+A place for blocking work of a lookup in `crates/straumr-proxy/src/work.rs` is one of `LOOKUP_CAPACITY` per process and is held for as long as the work runs. A `SettingsSource::reader` may use an HTTP client, and if that has a `ProxyConnector`, its lookup is an asynchronous one and needs a place too. When as many resolvers as there are places run such readers at once, and each nested lookup has something to read or a script to ask and no time limit, every place belongs to a reader that waits for a place. With a limit they fail when it ends. A direct `lookup` of another resolver inside a reader needs no place. A reserve of places only moves this to deeper nesting. Possible answers are an error at once for work that is nested in admitted work, or a place that is inherited. Whichever it is, the guide in `docs/proxy-discovery.md` does not warn of this today.
 
 ## WAIT-058 - Reports of the settings queue behind a slow observer
 

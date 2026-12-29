@@ -27,11 +27,17 @@ place is said in the hygiene accounts.
 
 # Helpers with several copies
 
+## TST-130 - Peers of the family tests of interruption can fail unseen
+
+*Found while the peers of the SFTP tests got owners, 2026-12-29; read, not run.*
+
+`crates/straumr-family-tests/tests/interrupted.rs` starts its SFTP and HTTP peers and one inline task with `tokio::spawn` as a bare statement and drops the handles. An assertion or an I/O error in such a peer does not fail the test; the client only sees that the connection ended. `Peers` and `with_peers` in `crates/straumr-sftp/tests/suite/common/peer.rs` are a scope that would do here.
+
 ## TST-002 - That a child test ran is proven by the English of the test harness, in many copies
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
 
-**Subprocess tests share an implicit libtest protocol.** B/lock.rs and D/thread.rs independently re-exec current_exe with hardcoded exact names, ignored flags and captured output. One checks absence of a summary and the other an English success substring. Both wait without a parent deadline. A renamed test, changed harness wording or hung child affects these tests independently of the invariant. Share a small dependency-free child harness with an explicit start token, completion token where appropriate, timeout and cleanup. Check the expected abort separately from a generic unsuccessful exit where the platform permits it. B/lock.rs also loops on repeated 100 ms waits with no total limit and has a second untimed wait. Give the test a common outer hang guard.
+**Subprocess tests share an implicit libtest protocol.** B/lock.rs and D/thread.rs independently re-exec current_exe with hardcoded exact names, ignored flags and captured output. One checks absence of a summary and the other an English success substring. Both wait without a parent deadline. A renamed test, changed harness wording or hung child affects these tests independently of the invariant. Share a small dependency-free child harness with an explicit start token, completion token where appropriate, timeout and cleanup. Check the expected abort separately from a generic unsuccessful exit where the platform permits it.
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
 
@@ -85,7 +91,7 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
-**The same number stream appears three times.** The async model and `tests/soak.rs` implement the same xorshift64* step also embedded in `straumr-test-support/src/random.rs::fill`. Its public xorshift has different shifts. Extract the starred step there and keep each caller's seed handling and bit selection. Pin output sequences and guard the multiplier outside the owner with a test-source rule.
+**The same number stream appears three times.** The async model and `tests/support/soak.rs` implement the same xorshift64* step also embedded in `straumr-test-support/src/random.rs::fill`. Its public xorshift has different shifts. Extract the starred step there and keep each caller's seed handling and bit selection. Pin output sequences and guard the multiplier outside the owner with a test-source rule.
 
 ## TST-007 - Tests read the thread names of the system in several ways
 
@@ -117,7 +123,7 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
 
-**Fixture coupling and stale explanation.** `../../tests/pki.rs::pki_ps256_and_thumbprints` names a sibling crypto crate's PEM by a relative include_str path. It depends on workspace layout at compile time. Expose the fixture from one test-support owner and restrict sibling testdata includes to that owner. The OpenSSL differential test repeats issuer.pem and leaf.pem in writes and command arguments. Bind those names once in the fixture helper and exercise the invocation in the existing interop test. Its directory belongs to the test scratch helper. I found no production write into another tool's directory.
+**Fixture coupling and stale explanation.** `../../tests/pki.rs::pki_ps256_and_thumbprints` names a sibling crypto crate's PEM by a relative include_str path. It depends on workspace layout at compile time. Expose the fixture from one test-support owner and restrict sibling testdata includes to that owner. I found no production write into another tool's directory.
 
 ## TST-012 - Trust for system tests is set up in two ways
 
@@ -130,6 +136,24 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
 
 `tls.rs` includes the sibling TLS crate's test support by relative path for system trust. This assumes the workspace layout for that test feature combination. Move the shared fixture into straumr-test-tls if dependencies permit, or one dedicated test-support owner below both consumers. Check for cross-crate source inclusions and run the relevant workspace feature combinations. The fixed validity interval in a_root and the manual signer test serves configuration-only tests. The live verification tests already use recent_validity. Keep that distinction explicit.
+
+## TST-129 - A filtered run fails on a child test that only its parent can run
+
+*Found when the tree was brought to green, 2026-12-29.*
+
+`brokkr test -p straumr-proxy work:: --debug` reports `work::tests::the_child_gets_no_thread` as failed while the full gate passes. It is the `#[ignore]`d child half of `a_refused_thread_is_the_error_of_one_caller` and only works with the `RUST_MIN_STACK` that its parent sets. `brokkr test` runs every match with `--include-ignored`, so any name filter that matches the child runs it without that setting. Make a child do nothing when its parent did not start it, without letting the parent count that as a pass, and check the other ignored children of the tree for the same.
+
+## TST-131 - Test trees hide unused helpers behind a blanket exemption
+
+*Found after the SFTP tests had become one binary, 2026-12-29.*
+
+`crates/straumr-proxy/tests/support/mod.rs`, `crates/straumr-ws/tests/common/mod.rs`, `crates/straumr-ws/tests/support/test_env.rs`, the module `support` in `crates/straumr-tls/tests/abandoned_checks.rs` and `crates/straumr-server/tests/support/mod.rs`, the only one with a reason, allow `dead_code` for a whole module, so a helper whose last user goes away stays unnoticed. The rule `no-allow-dead-code` covers `src` and the SFTP tests only. One test binary with its modules, as `crates/straumr-sftp/tests/suite/main.rs`, lets the compiler report an unused helper. That shape works for trees whose binaries share no global allocator, observer or other state of the process.
+
+## TST-132 - Two hex decoders are left beside the shared one
+
+*Found while test fixtures moved to the shared decoder, 2026-12-29.*
+
+`challenge()` in `crates/straumr-proxy/tests/logins.rs` slices the NTLM challenge string two bytes at a time, so an odd digit count or a space added to the fixture panics at the slice or the radix conversion. `straumr_test_support::from_hex_vec` handles whitespace and reports odd lengths. `from_hex` in `crates/straumr-crypto/src/wycheproof/common.rs` only calls that function, so an odd-length field is reported against the wrapper instead of the vector reader. Use the shared function directly in both.
 
 # Cryptography
 
@@ -238,6 +262,24 @@ In `memcheck.rs`, `RELEASED` is a rolling pair of counts. `ec/memcheck.rs` inter
 
 # TLS and certificates
 
+## TST-133 - A test takes any error of the server as the refusal of a small RSA key
+
+*Found while the handshake pumps became one, 2026-12-29; read, not run.*
+
+The negative case of `min_rsa_key_bits_applies_to_client_certificates` in `crates/straumr-tls/src/tls/tests/options.rs` looks only at `out.server.is_ok()`. A server that refuses the handshake for another reason, or a client that fails first and is only heard of by its alert, still passes, and the floor for client certificates is not shown. `Outcome::refused_by(End::Server, alert)` of `tests/pair.rs` gives the error to compare.
+
+## TST-134 - The count of refused CRLs is not tied to the signature budget
+
+*Found while the PKI limits were tested at their boundaries, 2026-12-29; read, not run.*
+
+`refused_issuers_cost_the_others_nothing` in `crates/straumr-tls/src/tls/pki/issuers.rs` says in a comment that it supplies as many CRLs for the refused root as there may be signatures. The literal range supplies fewer than `VERIFY_LIMITS.signatures`, and the test only checks that the other path succeeds. A verifier that spent work on the refused issuer could still have enough left to pass, more so if the allowance rises. Derive the count from the limit and confirm that the test fails when a refused root's CRLs are checked.
+
+## TST-137 - The Limbo comparison needs a feature that nothing says
+
+*Found while the Limbo corpus was pinned, 2026-12-29; not run without the feature.*
+
+`compare_limbo` of `crates/straumr-tls/tests/limbo.rs` needs the feature `public-suffix`, which `docs/test-environment.md` does not say and nothing enforces. By the corpus's feature tags, wildcard cases should fail without it, as disagreements that look like defects of the verifier. Require the feature for the test, or refuse with a message that names it, and say so in the guide.
+
 ## TST-041 - Some literals are a contract and others are setup
 
 *Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -345,7 +387,7 @@ The most useful additions would be a handoff partway through quiet accounting, a
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
 
 - `system.rs` uses a 5 ms gap between constructing a sleep and asserting its first poll is pending in the panic and nested-wake tests. Descheduling can make that first poll ready. The refusal tests also assume a first poll before half the cooldown elapses. The startup race sleeps for four short intervals and may never exercise the intended ordering. The helper leaks a separate timer service and detached waiting thread for each successful test instance until process exit.
-- `socket.rs::meanwhile` sleeps 50 ms without proving the waiter entered poll. The shutdown and exchange tests can pass when shutdown or data came first. Several joins and unlimited waits have no local hang guard. The two Unix shutdown checks use literal 20 s limits. The takeover test compares requested 40/80 ms kernel options to readback, so a host rounding to coarser ticks can fail a correct snapshot.
+- `socket.rs::meanwhile` sleeps 50 ms without proving the waiter entered poll. The shutdown and exchange tests can pass when shutdown or data came first. Several joins and unlimited waits have no local hang guard. The takeover test compares requested 40/80 ms kernel options to readback, so a host rounding to coarser ticks can fail a correct snapshot.
 - `unix.rs::full` treats the first pending write as a full socket and asserts a look was armed, although `written` deliberately skips that when Tokio's cooperative budget is exhausted. `a_wait_looks_now_and_then` counts polls under a real timeout, whose final poll can supply the second observation even if no look woke the task. Other tests correctly place the write in a separate task. The HTTP async-io tests repeat much of the fill, shutdown and byte-accounting fixture.
 - `system.rs::the_system_clock_knows_the_date` requires the machine to be past 2020. That neither verifies the conversion near the epoch nor covers the documented unavailable result.
 
@@ -365,11 +407,9 @@ The first additional cases I would require are a deferred last read with no empt
 
 # HTTP
 
-## TST-069 - Suites for the server vanish without the client feature
+## TST-069 - The linearity test would pass with repeated rescanning
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-Cargo.toml has no default features. `tests/linearity.rs`, `tests/head_only.rs` and `tests/prop_httparse.rs` each gate the entire suite on client despite using the server surface. The workspace gate enables client, which can mask the omission. Remove those gates and follow the per-test pattern in `tests/upgrade.rs` for mixed suites. Require the three named server tests to be discovered in a default-feature test inventory. A successful build of an empty test binary cannot enforce that.
 
 The linearity test compares header results and checks there are over 200. Its assertions would also pass for repeated full rescanning. Keep it as a split-equivalence test and measure work with a test-only examined-byte counter if it is to guarantee linearity. A deterministic bound across sizes and splits is enforceable without wall time.
 
@@ -383,7 +423,7 @@ The linearity test compares header results and checks there are over 200. Its as
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
 
-`tests/common/reference.rs` deliberately duplicates the body default, field count, digit count, forbidden trailer vocabulary and grammar. The differential tests and fuzz targets share this file. Calling production parsing functions from the oracle would defeat the comparison. The current defaults agree. `tests/trailers.rs` enumerates the reference list against both writers and the reader. That direction alone cannot catch every new production-only exclusion.
+`crates/straumr-test-http1/src/reference.rs` deliberately duplicates the body default, field count, digit count, forbidden trailer vocabulary and grammar. The differential tests and fuzz targets share this file. Calling production parsing functions from the oracle would defeat the comparison. The current defaults agree. `tests/trailers.rs` enumerates the reference list against both writers and the reader. That direction alone cannot catch every new production-only exclusion.
 
 Keep the oracle independent. In a separate test compare MAX_BODY and MAX_FIELDS to the actual default getters for both heads and trailers. Exercise the digit boundary on each implementation. Check the forbidden list in both directions through a test-only inventory of the production union. Keep explicit contract examples in `limits/tests.rs` and `tests/rfc_cases.rs` where a changed default should fail. Derive ordinary near-limit fixture sizes from getters where the number is incidental, such as the near-16-KiB head in `tests/prop_roundtrip.rs`.
 
@@ -393,13 +433,13 @@ Keep the oracle independent. In a separate test compare MAX_BODY and MAX_FIELDS 
 
 `tests/prop_httparse.rs` and `tests/prop_httparse_response.rs` repeat trim_trailing_ows, the edit operation generator with the same 3-to-1 sampling choice, mutate and the 8192-case budget. The line shapes and allowed disagreements do differ. Move the common machinery into a test module parameterized by the side's corpus. Keep the two verdicts explicit. Share a named case profile across the other 8192-case suites only if their budgets are meant to change together. Test the common edits with fixed inputs. A duplicate-definition lint can enforce the module boundary.
 
-`tests/common/mod.rs` allows dead_code across the module tree because different integration binaries and fuzz targets consume subsets. That also hides a helper once its last consumer goes away. Compile one combined consumer with dead-code checking or split the harness by consumer and narrow allowances. Check fuzz imports before deleting anything. The blanket allowance alone proves no individual helper dead.
+`crates/straumr-test-http1` exports the harness to the integration tests and the fuzzers, which each consume a subset. A public item of a library is never reported as dead, so a helper stays after its last consumer goes. Check the consumers, fuzz imports included, before deleting anything.
 
 ## TST-073 - Decisions of HTTP/1.1 to test at their boundaries
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
-* Keep the independently written grammar oracle in `tests/common/reference.rs`, split-input properties, allocation checks, linearity tests and external parser comparisons independent of production registries. They test different things from completeness of a closed classification.
+* Keep the independently written grammar oracle in `crates/straumr-test-http1/src/reference.rs`, split-input properties, allocation checks, linearity tests and external parser comparisons independent of production registries. They test different things from completeness of a closed classification.
 * Move the protocol comparison examples from `parse/interpret.rs` beside the offer relation. Use one matrix with explicit send and receive expectations for bare, versioned, mixed-case, multiple and deprecated products. Run the same advertisement cases through borrowed, owned, prepared and removed-field response paths, including bare 426.
 * Add QUERY to the method policy cases and compare the exact Method semantics with the projection. Test zero-length defaults through all three producers. Keep explicit-zero and absent inputs separate. For persistence, vary direct and absolute GET as well as CONNECT across stateless, incremental and queued parsing, including HTTP/1.0 proxy keep-alive.
 * Extend the structural corruption cases in `raw/tests.rs` with valid-layout edits that change semantics. Verify imports recompute facts and immutable pooled copies remain allocation-reusable. Test the upgrade scanner's ownership boundary independently from its existing shorter-buffer, changing-budget and re-interpretation cases.
@@ -445,7 +485,7 @@ Keep the reentrant wake and long handoff tests in `offload.rs`. Add producer dis
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
 
-Several pure tests are under `cfg(all(test, feature = "blocking"))` in transport, socket and TLS. Move origin normalization, ALPN offer and selection, address ordering and policy composition tests outside that gate. Keep real socket and peer tests gated by the reactor they use. The simultaneous-failure test inside the blocking socket module additionally requires Tokio. Give the race a driver-independent scripted fixture and use the existing manual clock. Retain the Windows missed-wake test, descriptor exhaustion test, keepalive checks on both drivers, and the real TLS and protocol tests in `tests/established.rs`, `tests/tls_errors.rs` and `tests/protocols.rs`.
+Several pure tests are under `cfg(all(test, feature = "blocking"))` in transport, socket and TLS. Move origin normalization, ALPN offer and selection, address ordering and policy composition tests outside that gate. Keep real socket and peer tests gated by the reactor they use. Retain the Windows missed-wake test, descriptor exhaustion test, keepalive checks on both drivers, and the real TLS and protocol tests in `tests/established.rs`, `tests/tls_errors.rs` and `tests/protocols.rs`.
 
 The highest-value new cross-crate cases are resolver port choice on the two direct paths, zero-port admission at each boundary, and route recall for identical paths with different queries. Then exercise a plain origin over a TLS proxy, TLS inside proxy TLS and a forwarder with proxy TLS, checking both the owner of a stream failure and the presence of an origin handshake event. Verify the no-selection fallback and a factory that narrows the offer. Make invalid settings tests assert the client field and the underlying bounds. Replace the resolver test's Debug-prefix comparison in `tests/driver.rs::a_resolver_says_whose_failure_it_was` with variant matching. Those are observable contracts that should survive the module moves.
 
@@ -509,7 +549,29 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 * Move the unrelated forwarding, session, extraction, conditional, admission and shutdown cases out of the root web test file into suites by behavior. Keep the wire helper that compares in-memory exchange with a blocking peer. Share the response cases across `tests/filter.rs`, `tests/in_process.rs`, `tests/streams.rs` and wire suites where the expected outcome really is common. Explicitly vary unspecified versus zero, length-changing filters, pending trailers, HEAD, replacement after upload failure and caught producer errors.
 * Add construction tests for invalid and duplicate asset validators, coding slots independent of preference permutation, typed registration failures across execution modes, and nested decoration. Keep `conditional`'s full-precision ranges, multipart's all-cut oracle, SSE's split BOM and heartbeat tests, and DEFLATE's independent inflate, flush and reuse checks. Those test observable behavior or independent implementations. They should survive the ownership changes.
 
+## TST-138 - The registry's answer on an eviction has no test of its own
+
+*Found while the HTTP/2 head timeout stopped racing an eviction, 2026-12-29.*
+
+`head_timeout` in `crates/straumr-server/src/web/h2.rs` asks `Link::evicted` whether the place of a late connection is wanted. `h2_a_head_is_not_late_once_the_server_does_not_wait_for_it` exercises that decision through a scripted link only. The Tokio driver's `evicted` in `web/runtime.rs`, which reads the registry because the notification may not have arrived, has no test that puts an eviction between the clock and the notification.
+
+## TST-136 - A test of a stop token's wait does not show that the second wait waited
+
+*Found while the guards of tests got one owner, 2026-12-29.*
+
+`a_wait_ends_by_the_clock_it_is_given` in `crates/straumr-server/src/stop.rs` arms the hand clock once and waits twice, on a default token and on that of a live source, and asserts only that each wait returns false. `run_out` proves the first wait. If the wait on the live source alone returned false at once, the test would still pass. Assert `clock.time()` after each wait.
+
 # WebSocket
+
+## TST-135 - What the async model of WebSocket cannot see
+
+*Found while the model was made to run every case, 2026-12-29; read, not run.*
+
+In `crates/straumr-ws/tests/async_model.rs`:
+
+- A case queues too little to reach the default `Limits::send_ahead`, so `send.feed` is always admitted at once and the random scheduler never sees a feed that waits. A wake lost in that wait (`poll_admit` in `src/tokio.rs`, `reserve` in `src/tokio/split.rs`) passes every seed. Add cases with a small `with_send_ahead` and check that some of them did wait.
+- The loop in `run` ends when nothing can happen next. A driver that returns `Pending` and wakes itself each time keeps it going until the runner kills the test, without the seed being named. Bound the turns of a case from its script and pipe capacity and report the seed and the state.
+- With `server_closes` the only check of what was received is `sent_to_us.starts_with(&got)`, which an empty `got` meets. A receiver that threw away its input whenever this end closes would pass. Add cases in which a known part is received before the server may close.
 
 ## TST-107 - Tests of WebSocket know private batch sizes
 
@@ -519,7 +581,7 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
-**Tests repeat the numbers they aim to exercise.** `ending/tests.rs` LATE, `tests/blocking_driver.rs` CLOSING, the paused closing cases and diagnostics' 6000 and 60000 ms encode current defaults. `tests/async_driver/closing.rs` sweeps 56 through 72 around the private TURN of 64 and separately divides by 64. A budget change can silently move the boundary outside the sweep. `tests/async_driver/sink.rs` assumes 64 KiB and 60 through 66 feeds. The dial draw test repeats OS_BATCH as 1024 and ending tests repeat SEARCH_READ. Use the public constants for dependent expectations, move private boundary sweeps into crate tests or configure explicit local budgets, and keep independent pins for the actual public promises. The guide's 1 KiB minimum search charge is not checked by the close_search getter alone. Check it against SEARCH_READ.
+**Tests repeat the numbers they aim to exercise.** `ending/tests.rs` LATE, `tests/blocking_driver.rs` CLOSING, the paused closing cases and diagnostics' 6000 and 60000 ms encode current defaults. `tests/async_driver/closing.rs` sweeps 56 through 72 around the private TURN of 64 and separately divides by 64. A budget change can silently move the boundary outside the sweep. The dial draw test repeats OS_BATCH as 1024 and ending tests repeat SEARCH_READ. Use the public constants for dependent expectations, move private boundary sweeps into crate tests or configure explicit local budgets, and keep independent pins for the actual public promises. The guide's 1 KiB minimum search charge is not checked by the close_search getter alone. Check it against SEARCH_READ.
 
 ## TST-108 - The audit of allocations sees less than it claims
 
@@ -554,26 +616,26 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
-**Independent wire vectors are necessary, incidental numeric copies are not.** The exemptions for `tests/wire.rs` and `tests/wire/session.rs` preserve independent layout evidence. But those tests also use `tests/common/mod.rs` builders that read production kind constants, so a shared builder alone cannot pin a number. Keep literal complete vectors in the wire suite. Ordinary scripted tests use a mixture of StatusCode and raw 0, 4 and 8, extension names paired with handwritten version strings, and a literal 3 in the common version builder and INIT check. Examples include `tests/hostile/uploads.rs`, `tests/changes/transfers.rs`, `tests/upload_mode.rs` and `tests/tokio/cancellation.rs`. Change fixture signatures to accept StatusCode and Extension, with distinct raw helpers for malformed or deliberately different versions. Extend the existing kind and extension text rules to those raw helpers. The separate family process peer in `crates/straumr-family-tests/src/bin/sftp_peer.rs` also handwrites VERSION and STATUS. Check its bytes against the independent vectors at that process boundary.
+**Independent wire vectors are necessary, incidental numeric copies are not.** The exemptions for `tests/suite/wire.rs` and `tests/suite/wire/session.rs` preserve independent layout evidence. But those tests also use `tests/suite/common/mod.rs` builders that read production kind constants, so a shared builder alone cannot pin a number. Keep literal complete vectors in the wire suite. Ordinary scripted tests use a mixture of StatusCode and raw 0, 4 and 8, extension names paired with handwritten version strings, and a literal 3 in the common version builder and INIT check. Examples include `tests/suite/hostile/uploads.rs`, `tests/suite/changes/transfers.rs`, `tests/suite/upload_mode.rs` and `tests/suite/on_tokio/cancellation.rs`. Change fixture signatures to accept StatusCode and Extension, with distinct raw helpers for malformed or deliberately different versions. Extend the existing kind and extension text rules to those raw helpers. The separate family process peer in `crates/straumr-family-tests/src/bin/sftp_peer.rs` also handwrites VERSION and STATUS. Check its bytes against the independent vectors at that process boundary.
 
 ## TST-118 - Transfer tests rely on the default sizes
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
-**Several transfer tests assume the production default indirectly.** `tests/interop.rs` builds boundary sizes from 32 KiB and 64. `tests/hostile/downloads.rs` waits for exactly sixteen reads for 500,000 bytes. `tests/hostile/uploads.rs` and `tests/tokio.rs` multiply write counts by 32 KiB. A changed chunk or window can make a server wait for requests that will never come or move a test off its intended boundary. Set explicit fixture parameters where the schedule matters and derive other sizes from effective transfer limits. Retain dedicated literal default and fallback tests. Run the schedule tests with a second, non-power-of-two chunk and a small window. `tests/interop.rs::the_server_offers_what_we_use` checks extension names with get while production checks any matching version with supports. Assert the latter for required capabilities. Preserve the independent duplicate-version test.
+**Several transfer tests assume the production default indirectly.** `tests/suite/interop.rs` builds boundary sizes from 32 KiB and 64. `tests/suite/hostile/downloads.rs` waits for exactly sixteen reads for 500,000 bytes. `tests/suite/hostile/uploads.rs` and `tests/suite/on_tokio.rs` multiply write counts by 32 KiB. A changed chunk or window can make a server wait for requests that will never come or move a test off its intended boundary. Set explicit fixture parameters where the schedule matters and derive other sizes from effective transfer limits. Retain dedicated literal default and fallback tests. Run the schedule tests with a second, non-power-of-two chunk and a small window. `tests/suite/interop.rs::the_server_offers_what_we_use` checks extension names with get while production checks any matching version with supports. Assert the latter for required capabilities. Preserve the independent duplicate-version test.
 
 ## TST-120 - Timeouts and sleeps of the SFTP tests are guesses
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
-**Timeout fixtures and sleeps encode scheduling assumptions.** `common::quick` writes five seconds twice and `common::on` inherits it. Hand-clock tests in `tests/hostile.rs` and `tests/tokio/deadlines.rs` advance a literal five seconds. Derive advances from the configured phase and distinguish a hang guard from a protocol budget. `local.rs` sleeps 30 ms after observing a gate reference, `tests/hostile/uploads.rs` sleeps 50 ms per source read hoping the pipe reader has seen EOF, and `tests/tokio/cancellation.rs` samples an external process with 200 microsecond sleeps. The local exceptions have reasons under the existing Clippy policy. Replace internal timing guesses with a gate-wait or EOF observation and use the staged peer for exact cancellation points. Keep process sampling as interop evidence only. Enforce new exceptions through the existing method bans and run deterministic cases with the hand clock.
+**Timeout fixtures and sleeps encode scheduling assumptions.** `common::quick` writes five seconds twice and `common::on` inherits it. Hand-clock tests in `tests/suite/hostile.rs` and `tests/suite/on_tokio/deadlines.rs` advance a literal five seconds. Derive advances from the configured phase and distinguish a hang guard from a protocol budget. `local.rs` sleeps 30 ms after observing a gate reference, `tests/suite/hostile/uploads.rs` sleeps 50 ms per source read hoping the pipe reader has seen EOF, and `tests/suite/on_tokio/cancellation.rs` samples an external process with 200 microsecond sleeps. The local exceptions have reasons under the existing Clippy policy. Replace internal timing guesses with a gate-wait or EOF observation and use the staged peer for exact cancellation points. Keep process sampling as interop evidence only. Enforce new exceptions through the existing method bans and run deterministic cases with the hand clock.
 
 ## TST-122 - SFTP tests should follow contracts
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
 
-* Retain the independent byte constructions and property tests in `tests/wire.rs`. Use a compile-time exhaustive operation inventory to require a fixture for each row. Keep the expected bytes independent of the production registry. `every_typed_call_takes_its_wire_reply` and `check_requests` currently enumerate separate lists.
-* Group frame-position and terminal-delivery cases from session unit tests, `client/end_tests.rs`, `tests/changes/pipes.rs`, `changes/blocking.rs` and `hostile.rs` by the evidence being tested. Run shared traces against the core and each applicable driver. Keep scheduling-specific fixtures separate.
+* Retain the independent byte constructions and property tests in `tests/suite/wire.rs`. Use a compile-time exhaustive operation inventory to require a fixture for each row. Keep the expected bytes independent of the production registry. `every_typed_call_takes_its_wire_reply` and `check_requests` currently enumerate separate lists.
+* Group frame-position and terminal-delivery cases from session unit tests, `client/end_tests.rs`, `tests/suite/changes/pipes.rs`, `changes/blocking.rs` and `hostile.rs` by the evidence being tested. Run shared traces against the core and each applicable driver. Keep scheduling-specific fixtures separate.
 * Exercise the journal and publication machine directly over admission, drop, reply, shutdown and report collection. Use the existing `changes/publication.rs`, `changes/closes.rs` and `changes/transfers.rs` as integration checks for polling order. Include repeated temporary names, late creation evidence and a reply immediately followed by a terminal error.
 * Keep independent interop coverage. Add boundary tables for a negotiated packet too small for a write, a maximum handle, unknown size at the last offset, bad name content versus cardinality, and zero versus excessive sink counts. These distinguish the decisions above without requiring a particular file layout.
 
@@ -581,19 +643,19 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
-**Several process tests repeat one conversation.** tests/interop.rs and tests/tokio/process.rs repeat "went wrong", exit 7, the inherited stderr probe and timeout assertions. The family peer has FAILURE, EXIT, FINAL, VERSION and HEIR_PAUSE in its own contract. tests/diagnostics.rs and the Tokio process test embed shell VERSION bytes already in common, and driver unit tests embed the packet separately. The published crate cannot rely on an unpublished peer binary. Keep independent wire vectors as oracles, share the shell builders within the crate and run common process assertions over both drivers. Compare the shared scripted opening with the protocol encoder in one test. The family harness already exercises both platforms.
+**Several process tests repeat one conversation.** tests/suite/interop.rs and tests/suite/on_tokio/process.rs repeat "went wrong", exit 7, the inherited stderr probe and timeout assertions. The family peer has FAILURE, EXIT, FINAL, VERSION and HEIR_PAUSE in its own contract. tests/diagnostics.rs and the Tokio process test embed shell VERSION bytes already in common, and driver unit tests embed the packet separately. The published crate cannot rely on an unpublished peer binary. Keep independent wire vectors as oracles, share the shell builders within the crate and run common process assertions over both drivers. Compare the shared scripted opening with the protocol encoder in one test. The family harness already exercises both platforms.
 
 ## TST-124 - Time is the synchronization of some process tests
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
-**Timing is sometimes the synchronization.** The inherited-pipe shell waits 0.5 s before probing against a 100 ms last-words budget and a 1 s wall bound. tests/changes/process.rs assumes a collector ran within 700 ms and elsewhere infers its exit from exactly one runtime task. tests/tokio/process.rs cancels after 200 ms and tests/diagnostics.rs after 300 ms. The blocking thread tests use a 50 ms opening timeout, and drop_later sleeps 200 ms to count looks. Slow scheduling or adding a background task changes what these tests measure. Signal collection, watch registration and pipe release explicitly, advance HandClock for session limits and use test-support patience for hangs. Retain separate real process latency and no-polling observations where elapsed time is the subject. Extend the sleep review to shell fragments, which Rust Clippy cannot see.
+**Timing is sometimes the synchronization.** The inherited-pipe shell waits 0.5 s before probing against a 100 ms last-words budget and a 1 s wall bound. tests/suite/changes/process.rs assumes a collector ran within 700 ms and elsewhere infers its exit from exactly one runtime task. tests/suite/on_tokio/process.rs cancels after 200 ms and tests/diagnostics.rs after 300 ms. The blocking thread tests use a 50 ms opening timeout, and drop_later sleeps 200 ms to count looks. Slow scheduling or adding a background task changes what these tests measure. Signal collection, watch registration and pipe release explicitly, advance HandClock for session limits and use test-support patience for hangs. Retain separate real process latency and no-polling observations where elapsed time is the subject. Extend the sleep review to shell fragments, which Rust Clippy cannot see.
 
 ## TST-125 - Commands in fixtures rely on layout and quoting
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
-**Fixture commands rely on host layout and quoting.** Blocking tests use /nonexistent and interop uses /nonexistent/ssh. The configuration tests also expect a bare qu3ry to be missing. Use an uncreated child of Scratch and an explicit empty search environment. tests/openssh.rs resolves tools via test support but invokes /bin/sh scripts, embeds utility names in shell, assumes executable scratch, UTF-8 paths and an account from id -un without checking exit success. World::proxy escapes apostrophes in the program but interpolates scratch paths through RemotePath display, and the wrapper script test inserts ssh.display() inside single quotes. A valid temporary root can therefore break the fixture. Centralize shell argument passing and SSH option quoting, check command status, exercise spaces and apostrophes, and record genuine host prerequisites in docs/test-environment.md.
+**Fixture commands rely on host layout and quoting.** Blocking tests use /nonexistent and interop uses /nonexistent/ssh. The configuration tests also expect a bare qu3ry to be missing. Use an uncreated child of Scratch and an explicit empty search environment. tests/suite/openssh.rs resolves tools via test support but invokes /bin/sh scripts, embeds utility names in shell, assumes executable scratch, UTF-8 paths and an account from id -un without checking exit success. World::proxy escapes apostrophes in the program but interpolates scratch paths through RemotePath display, and the wrapper script test inserts ssh.display() inside single quotes. A valid temporary root can therefore break the fixture. Centralize shell argument passing and SSH option quoting, check command status, exercise spaces and apostrophes, and record genuine host prerequisites in docs/test-environment.md.
 
 ## TST-126 - Fixtures of sshd hide failures and print whole logs
 
@@ -612,5 +674,5 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 * Put a shared table of transport decisions next to the new owner. Cover read end with queued data, a writer failing before and after a complete request, the last reply arriving alongside failure, dirty shutdown, a simultaneous deadline and child exit, and a pending in-flight write at stop. Assert the public result, change certainty and diagnostic sequence together. Retain actual scheduling tests in `driver/blocking/thread_tests.rs`, `driver/blocking/tests.rs`, `driver/tokio/child.rs` and `driver/tokio/stderr.rs`.
-* Consolidate process contract cases scattered among `tests/interop.rs`, `tests/tokio/process.rs`, `tests/changes/process.rs`, `tests/diagnostics.rs` and `tests/clock.rs`. Run the same child fixtures through both front ends for exit status, redirected handles, inherited streams and bounded last words. Keep executor cancellation and synchronous interruption tests backend-specific. The existing `tests/changes/pipes.rs` cross-driver write-count case is a useful model.
-* Keep `tests/openssh.rs` as independent evidence for emitted arguments and recognized messages. Generate coverage of all known option and place rows, but keep independently written line fixtures, wrong PID, cut and overlong lines, post-login text and chunk boundaries. A test deriving both expected and actual spelling from the same table cannot establish agreement with the installed program.
+* Consolidate process contract cases scattered among `tests/suite/interop.rs`, `tests/suite/on_tokio/process.rs`, `tests/suite/changes/process.rs`, `tests/diagnostics.rs` and `tests/suite/clock.rs`. Run the same child fixtures through both front ends for exit status, redirected handles, inherited streams and bounded last words. Keep executor cancellation and synchronous interruption tests backend-specific. The existing `tests/suite/changes/pipes.rs` cross-driver write-count case is a useful model.
+* Keep `tests/suite/openssh.rs` as independent evidence for emitted arguments and recognized messages. Generate coverage of all known option and place rows, but keep independently written line fixtures, wrong PID, cut and overlong lines, post-login text and chunk boundaries. A test deriving both expected and actual spelling from the same table cannot establish agreement with the installed program.

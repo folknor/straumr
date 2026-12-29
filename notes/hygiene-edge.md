@@ -27,7 +27,7 @@ square brackets is a question of the hunt's brief.
 
 *From `sftp`; paths relative to `crates/straumr-sftp/src/`.*
 
-The OpenSSH suite in `tests/openssh.rs` runs only under `cfg(unix)`, as the comment in
+The OpenSSH suite in `tests/suite/openssh.rs` runs only under `cfg(unix)`, as the comment in
 `.github/workflows/windows.yml` says. On Windows the family tests run both drivers
 against `sftp_peer`. They cannot tell us whether Windows OpenSSH accepts `NUL` for
 askpass, whether `ISOLATED_ENVIRONMENT` with `SystemRoot` suffices, or whether

@@ -197,6 +197,12 @@ Split the bench binary internally into a command layer, a measurement library, w
 
 Move host discovery to a leaf test utility without diagnostics. The bench currently takes `straumr-test-support-unobserved` through a renamed workspace dependency and aliases it back in `main.rs` to avoid the default observer. Test-support's program lookup need not pull socket clocks or event observation into the dependency decision. Retain `check_observer` as a build-level confirmation even after the split. Move the machine root fixture dependency out of generic support or pass it in. `machine.rs` reaches into a sibling TLS testdata directory despite having no Cargo edge to it. The separate test-TLS crate is the right side of the boundary for constructors using finished TLS types.
 
+## KIT-067 - No rule holds the waits of the devtools to the shared patience
+
+*Found while the tests got one patience, 2026-12-29; seen by search, not read closely.*
+
+`test-patience-owner`, `tests-no-own-wait`, `tests-no-bare-timeout` and the sleep rules of `brokkr.toml` take paths under `crates/` only. `devtools/bench/src` has several constants named `PATIENCE` with times of their own, and `devtools/fuzz/src/server.rs` has one of simulated time. `STRAUMR_TEST_PATIENCE` does nothing for the bench, so on a slow machine a bench can give up too early. Decide which of these are hang guards that should follow the shared patience and which are budgets of a measurement, and extend the rules to the former.
+
 # Files and scratch space
 
 ## KIT-024 - The script tests write into the build directory
@@ -235,7 +241,7 @@ Directory-local cargo configs must be repeated for coverage and separate build d
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-`sources` approximates Cargo by dependency name, following even inactive optional or target dependencies, and includes whole crate directories. The WS wrapper imports the sibling fuzz runner outside its own package and the engine subdirectory. Runner changes there can change interpretation without invalidating a WS pass. Compare source inventories to workspace metadata, explicitly include runner and out-of-package inputs, and test renames and a changed shared runner. A before/after Git check cannot detect an edit undone during the run. Bind a result to the actual build snapshot if that assurance is needed.
+`sources` in `devtools/fuzz-runner/fuzz_runner.py` approximates Cargo by dependency name, following even inactive optional or target dependencies, and includes whole crate directories. Compare source inventories to workspace metadata and test renames. Changes of the runner are judged by the number of its rules on purpose. A before/after Git check cannot detect an edit undone during the run. Bind a result to the actual build snapshot if that assurance is needed.
 
 ## KIT-030 - The outcome of a fuzz run is read from prose
 
@@ -245,7 +251,7 @@ The CLI and wrapper communicate via prose prefixes. An expired initial queue emi
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
 
-**A timed run has more outcomes than a boolean.** In `devtools/fuzz/engine/src/lib.rs`, `run_status` knows replay exhausted the budget without mutation, including the boundary where zero initial inputs remain. The test `expiry_during_replay_or_on_its_last_input` pins that distinction. `fuzz` prints it then returns the same false as for a saved failure. Python recognizes only `passed, ` and `FAILED ` plus exit status. Expiry becomes "no result / exit status 1", indistinguishable in the log from a build failure with that status. A seed mismatch or failure to save an artifact also travels by a different route. Use a terminal record with variants for completed mutation, expired during initial work, failed input, invalid seed suite and infrastructure error. Include runs, remaining inputs, elapsed time, seed and artifact status where applicable. Require exactly one matching terminal record and compatible process status. Preserve a missing record as its own outcome for process death. The exit status is a valuable independent confirmation.
+**A timed run has more outcomes than the log keeps.** The engine has them typed: `End::{Passed,Expired,Failed}` in `devtools/fuzz-engine/src/run.rs`, rendered by `verdict` in `cli.rs`, and `expiry_during_replay_or_on_its_last_input` pins the boundary where zero initial inputs remain. `devtools/fuzz-runner/fuzz_runner.py` recognizes only `passed, ` and `FAILED ` plus exit status. Expiry becomes "no result" with exit status 1, indistinguishable in the log from a build failure with that status. A seed mismatch prints no verdict line at all, and a failure to save an artifact travels by a different route. Hand the runner a terminal record with variants for completed mutation, expired during initial work, failed input, invalid seed suite and infrastructure error. Include runs, remaining inputs, elapsed time, seed and artifact status where applicable. Require exactly one matching terminal record and compatible process status. Preserve a missing record as its own outcome for process death. The exit status is a valuable independent confirmation.
 
 ## KIT-031 - The log of runs is read and written without a lock
 
@@ -253,15 +259,11 @@ The CLI and wrapper communicate via prose prefixes. An expired initial queue emi
 
 The log is read in full and reversed per target, malformed rows silently disappear and append happens after the brokkr subprocess releases its lock. Two wrappers can decide to run the same work. Tail position, complete rows and edits by a human are conventions. Use a runner-owned lock around log updates and recheck eligibility when admitted, validate the table and index it once with refresh. Test concurrent writers and malformed tails. The durable append-only log belongs in reference as specified. Corpus and artifacts belong under their respective fuzz package directories.
 
-## KIT-032 - The time limit of an input is checked after it returns, and not alike in each mode
+## KIT-032 - The time limit of an input is checked only after it returns
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
+*Hygiene hunt, `tooling`; paths relative to `devtools/`.*
 
-The engine's five-second input limit is checked only on return. Fuzz and minimise time the target again around mark validation, unlike replay and smoke. Seed checks and loading the entire queue precede the timed loop. A stuck target never returns to the check, and the wrapper blocks reading stdout. Use one deadline policy with an injectable clock, an external watchdog that can stop and reap a wedged worker, and preserve the current input before work that might never return. Test exact expiry, hung worker, slow seeds and timeout during initial replay. Keep the existing requirement of at least one mutation.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-In the fuzz engine `marks_of` calls `check_time` around the target. `minimise` times `run_other` again, including the milestone difference, and `fuzz` adds the unwind boundary. Both repeat the strict greater-than comparison. Smoke and explicit replay use only the inner verdict. An input just inside the limit can therefore be saved as slow and replay successfully even at identical target cost. The boundary test exercises only `check_time`. Have one invocation return elapsed time, observations and typed failure for every mode. Keep coverage capture and artifact disposition outside that decision. An elapsed check after return cannot interrupt a hung call. A process watchdog, if required, is a separate outcome.
+Every mode of the engine times the target in one place, in `fuzz-engine/src/execution.rs`, and judges `INPUT_LIMIT` there, but only when the target returns. A stuck target never returns to the check, and the wrapper blocks reading stdout. Seed checks and loading the entire queue precede the timed loop. Use an injectable clock, an external watchdog that can stop and reap a wedged worker, and preserve the current input before work that might never return. Test a hung worker, slow seeds and timeout during initial replay. Keep the existing requirement of at least one mutation.
 
 ## KIT-033 - Stored inputs have no limit on their size
 
@@ -273,13 +275,13 @@ MAX_INPUT bounds generated mutations. Disk corpus, regression and replay paths u
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-`save` writes directly to a 64-bit content-derived name, overwriting anything present without comparing contents. Interrupted writes can leave a partial corpus item. Minimise assumes the directory stays idle through deletion. Use a per-package corpus guard shared by the tools, compare an existing file, publish complete files atomically and refuse to remove a changed entry. Test an injected name collision and interrupted write. Attach target, path and operation to bare filesystem errors. A panic during minimisation currently has no preceding per-file announcement.
+`save` writes directly to a 64-bit content-derived name, overwriting anything present without comparing contents. Interrupted writes can leave a partial corpus item. Minimise assumes the directory stays idle through deletion. Use a per-package corpus guard shared by the tools, compare an existing file, publish complete files atomically and refuse to remove a changed entry. Test an injected name collision and interrupted write. Attach target, path and operation to bare filesystem errors.
 
 ## KIT-035 - Coverage relies on every worker having ended
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-The engine's global MODULES mutex protects registration, while clear and snapshot rely on all instrumented workers having ended. Target's function signature cannot enforce this. Keep instrumented work within a scoped execution boundary and require a quiescence check before counter access. Ban detached spawns in targets and review transitive executors. A source lint alone cannot establish quiescence. `fuzz-ws/src/line.rs::fire` already separates extracting wakers and calling them, a useful precedent for the test clock.
+The global MODULES mutex of `devtools/fuzz-engine` protects registration, while clear and snapshot rely on all instrumented workers having ended. Target's function signature cannot enforce this. Keep instrumented work within a scoped execution boundary and require a quiescence check before counter access. Ban detached spawns in targets and review transitive executors. A source lint alone cannot establish quiescence. `fuzz-ws/src/line.rs::fire` already separates extracting wakers and calling them, a useful precedent for the test clock.
 
 ## KIT-036 - Dates and random numbers of the fuzzers are copies
 
@@ -291,7 +293,7 @@ The engine's global MODULES mutex protects registration, while clear and snapsho
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-One provably redundant branch is the empty-seed guard in `engine/src/lib.rs::fuzz`. Successful check_seeds requires a nonempty union of marks, impossible for zero seeds. Return a validated nonempty seed set and test empty and all-refused sets. I found no evidence to retire short.py, the WS wrapper, the internal peer commands or the manual cross-target sweeps. Their callers or distinct debug, directory and platform roles are visible. Check reachability against the dispatch inventory and documented manual entry points before deleting whole tools.
+One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/src/run.rs::fuzz`. Successful check_seeds requires a nonempty union of marks, impossible for zero seeds. Return a validated nonempty seed set and test empty and all-refused sets. I found no evidence to retire short.py, the WS wrapper, the internal peer commands or the manual cross-target sweeps. Their callers or distinct debug, directory and platform roles are visible. Check reachability against the dispatch inventory and documented manual entry points before deleting whole tools.
 
 ## KIT-038 - A target can have the name of a command, and a milestone can vanish
 
@@ -311,7 +313,7 @@ One provably redundant branch is the empty-seed guard in `engine/src/lib.rs::fuz
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
 
-`devtools/fuzz/src/gzip.rs` uses its own 65,535 in an output bound based on the number of blocks and cuts. `straumr-server/src/web/compress/deflate.rs` publishes the same `BLOCK` to the module already compiled by that harness. Use the encoder's block capacity for that implementation-dependent bound. Keep independent decompression with zlib-rs and independently chosen boundary cases.
+`devtools/fuzz/src/gzip.rs` uses its own 65,535 in an output bound based on the number of blocks and cuts. `straumr-server/src/web/compress/deflate/mod.rs` publishes the same `BLOCK` to the module already compiled by that harness. Use the encoder's block capacity for that implementation-dependent bound. Keep independent decompression with zlib-rs and independently chosen boundary cases.
 
 ## KIT-041 - Tests take the shared masks and drivers through what was left behind
 
@@ -319,7 +321,7 @@ One provably redundant branch is the empty-seed guard in `engine/src/lib.rs::fuz
 
 The engine, the runner and the shared test code of the fuzzers have places of their own. Two leftovers wait for files that other work had when that landed.
 
-`straumr-ws/tests/common/masks.rs` only passes on to `straumr_test_ws::client`. Its users are `async_model.rs`, `blocking.rs`, `handshake.rs` and `soak.rs`, which import it by path, and every test that says `common::masks::client`. Name the crate in all of them, and remove the file and `pub mod masks` from `tests/common/mod.rs`.
+`straumr-ws/tests/common/masks.rs` only passes on to `straumr_test_ws::client`. Its users are `async_model.rs`, `blocking.rs`, `handshake.rs` and `support/soak.rs`, which import it by path, and every test that says `common::masks::client`. Name the crate in all of them, and remove the file and `pub mod masks` from `tests/common/mod.rs`.
 
 The integration tests of `straumr-http-core` begin with `#![cfg(feature = "client")]`, and one item of `upgrade.rs` has the same condition. `straumr-test-http1` turns the feature on in every build of those tests, so the condition is never false. Remove it there. The conditions in `straumr-http-core/src` are for builds without the tests and stay.
 
@@ -339,11 +341,11 @@ The integration tests of `straumr-http-core` begin with `#![cfg(feature = "clien
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-Environment ownership is partly enforced. `test-environment-owners` and `environment_errors` match only quoted STRAUMR names made of uppercase letters and underscores and compare a set from exempt files to the guide. They miss digits, duplicate owners and non-prefixed control variables. Test root, survey inputs and patience are interpreted on first use, sometimes in a worker. Relative paths depend on cwd. Use a typed environment snapshot per selected command or test group, validating only the external inputs that group needs. Check names, multiplicity, empty and non-Unicode behavior and the guide against that schema. Keep an explicit list of private re-exec markers.
+Environment ownership is partly enforced. `test-environment-owners` and `environment_errors` match only quoted STRAUMR names and compare a set from exempt files to the guide. They miss duplicate owners and non-prefixed control variables. Test root and survey inputs are interpreted on first use, sometimes in a worker. Relative paths depend on cwd. Use a typed environment snapshot per selected command or test group, validating only the external inputs that group needs. Check names, multiplicity, empty and non-Unicode behavior and the guide against that schema. Keep an explicit list of private re-exec markers.
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
 
-Keep `brokkr.toml` as assembly and separate dependency/feature policy, platform execution, test-environment ownership and crate-specific source rules. The payoff comes from generating repeated decisions, beyond splitting files. For example `test-environment-owners` excludes five files as a group. `environment_errors` unions their string literals using another copy of the same character pattern. Moving a variable into the wrong excluded file or declaring it in two owners leaves the union unchanged. A digit in a new name falls outside both patterns. Declare variable, exact owner and value domain together, generate the ownership rules and check declarations individually. Use textlint for lexical bans and actual typed or execution evidence for semantic requirements.
+Keep `brokkr.toml` as assembly and separate dependency/feature policy, platform execution, test-environment ownership and crate-specific source rules. The payoff comes from generating repeated decisions, beyond splitting files. For example `test-environment-owners` excludes five files as a group. `environment_errors` unions their string literals using another copy of the same character pattern. Moving a variable into the wrong excluded file or declaring it in two owners leaves the union unchanged. Declare variable, exact owner and value domain together, generate the ownership rules and check declarations individually. Use textlint for lexical bans and actual typed or execution evidence for semantic requirements.
 
 ## KIT-044 - The reader of the proxy guide stops at a blank line
 
@@ -371,7 +373,7 @@ Test Server::concurrent starts one scoped thread per connection. Stop is effecti
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-HandClock::at still samples wall time, even for dated and undated construction that overwrites it. SkewedClock uses unchecked addition and a private 5 ms recheck. Paused time detection spins up to 50 million system reads and assumes the host clock advances. Supply both initial times explicitly, check arithmetic and move runtime construction and paused-time proof into one owner. Test overflow, unavailable wall time and a stationary source. Real system measurements still need real clocks.
+HandClock::at still samples wall time, even for dated and undated construction that overwrites it. SkewedClock uses unchecked addition and a private 5 ms recheck. Paused time detection, in `straumr-test-wait`, spins up to 50 million system reads and assumes the host clock advances. Supply both initial times explicitly, check arithmetic and move runtime construction and paused-time proof into one owner. Test overflow, unavailable wall time and a stationary source. Real system measurements still need real clocks.
 
 ## KIT-050 - Dates and keys of test certificates are plain values from the system
 
@@ -496,6 +498,12 @@ Move workspace configuration parsing in `workspace_cpu_masks_resolve` to workspa
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 **The baseline guard has a second feature inventory.** The generated COMPILED_IN covers the dispatch table. `build_stays_within_sandy_bridge` adds a hand list of unprobed features. The source and `CPU.md` acknowledge the limit. A newly enabled compiler feature outside both lists escapes this test. A native binary can execute unsupported instructions before any dispatch decision. Keep the unit test and have the distributable build check the compiler's full target-feature cfg under the effective build flags against an approved baseline for that target. Exercise the check with an extra feature outside the token table. A runtime mask cannot enforce build flags.
+
+## KIT-068 - The full gate runs over its runtime budget
+
+*Found when the tree was brought to green, 2026-12-29.*
+
+The full `brokkr check` passes and warns that it is over the runtime budget that brokkr takes from a baseline run. The test phase is what grew, with more expected executions than the baseline counts. The slowest newly timed tests were in straumr-server: the shutdown tests of `tests/http2` and two heartbeat tests of `tests/streams`. Find what they wait for and whether they have to, or have the owner accept a new baseline.
 
 ## KIT-066 - What a redesign of the tools should show
 
