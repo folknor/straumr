@@ -16,7 +16,7 @@ use tokio::{
 ///
 /// Linux tells nobody who waits for room that the write side was shut down, or that the peer
 /// has shut down reading and keeps the socket. A write to Tokio's own waits for ever then,
-/// unless a timeout ends it. One to this looks again at intervals of [crate::SAMPLE], and fails with
+/// unless a timeout ends it. One to this looks again every tenth of a second, and fails with
 /// [`BrokenPipe`](io::ErrorKind::BrokenPipe).
 ///
 /// Only what holds the socket itself can look. So put a Unix socket into this before anything
