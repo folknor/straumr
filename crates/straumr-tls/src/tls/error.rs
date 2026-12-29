@@ -184,8 +184,6 @@ pub enum InternalFault {
     KeyExchangeCurve,
     /// The verifier of a signature scheme does not take the key that the scheme was found to fit.
     SchemeWithoutVerifier,
-    /// The server answered an extension that we sent, and nothing here reads the answer.
-    UnreadExtension,
     /// The server answered our record_size_limit, and none is configured.
     MissingRecordSizeLimit,
     /// A record we built is longer than TLS allows.
@@ -425,7 +423,6 @@ impl core::fmt::Display for InternalFault {
             Self::SchemeWithoutVerifier => {
                 "the verifier of a signature scheme does not take a key that fits the scheme"
             }
-            Self::UnreadExtension => "nothing here reads an extension that the server answered",
             Self::MissingRecordSizeLimit => {
                 "the server answered a record_size_limit that is not configured"
             }
@@ -830,8 +827,7 @@ impl Error {
                 | InternalFault::UnsupportedGroup => A::HandshakeFailure,
                 InternalFault::MissingTrafficSecrets
                 | InternalFault::KeyExchangeCurve
-                | InternalFault::SchemeWithoutVerifier
-                | InternalFault::UnreadExtension => A::IllegalParameter,
+                | InternalFault::SchemeWithoutVerifier => A::IllegalParameter,
                 InternalFault::MissingApplicationEpoch => A::UnexpectedMessage,
                 InternalFault::MissingRecordSizeLimit => A::UnsupportedExtension,
                 InternalFault::RecordLength | InternalFault::RecordSeal(_) => A::RecordOverflow,

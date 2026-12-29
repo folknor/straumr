@@ -36,42 +36,28 @@ pub(crate) fn retry_cookie(extensions: &[RawExtension]) -> Result<Option<RawExte
 /// `CertificateStatusType` for one OCSP response (RFC 6066 §8).
 const OCSP: u8 = 1;
 
-/// Where a TLS 1.3 server may send an extension (the table of RFC 8446 §4.2,
-/// and the RFCs that added to it), or `None` for one we do not know. The TLS
-/// registry also lists `server_name` for `CertificateRequest`: that is for the
-/// exported authenticators of RFC 9261, not for a handshake.
-fn places(ty: ExtensionType) -> Option<&'static [Message]> {
-    use Message::*;
-    Some(match ty {
-        ExtensionType::KEY_SHARE | ExtensionType::SUPPORTED_VERSIONS => {
-            &[ServerHello, HelloRetryRequest]
-        }
-        ExtensionType::PRE_SHARED_KEY => &[ServerHello],
-        ExtensionType::COOKIE => &[HelloRetryRequest],
-        ExtensionType::ENCRYPTED_CLIENT_HELLO => &[HelloRetryRequest, EncryptedExtensions],
-        ExtensionType::SERVER_NAME
-        | ExtensionType::SUPPORTED_GROUPS
-        | ExtensionType::ALPN
-        | ExtensionType::RECORD_SIZE_LIMIT
-        // Raw public keys (RFC 7250), which nothing here offers or answers.
-        | ExtensionType::CLIENT_CERTIFICATE_TYPE
-        | ExtensionType::SERVER_CERTIFICATE_TYPE => &[EncryptedExtensions],
-        ExtensionType::EARLY_DATA => &[EncryptedExtensions, NewSessionTicket],
-        ExtensionType::STATUS_REQUEST => &[Certificate, CertificateRequest],
-        ExtensionType::STAPLED_CRL => &[Certificate],
-        ExtensionType::SIGNATURE_ALGORITHMS
-        | ExtensionType::SIGNATURE_ALGORITHMS_CERT
-        | ExtensionType::COMPRESS_CERTIFICATE => &[CertificateRequest],
-        ExtensionType::PSK_KEY_EXCHANGE_MODES
-        | ExtensionType::PADDING
-        | ExtensionType::EC_POINT_FORMATS
-        | ExtensionType::EXTENDED_MASTER_SECRET
-        | ExtensionType::SESSION_TICKET
-        | ExtensionType::RENEGOTIATION_INFO
-        | ExtensionType::ECH_OUTER_EXTENSIONS => &[],
-        _ => return None,
-    })
+/// Local readers are narrower than the registry. An extension such as
+/// early_data can legally appear in EncryptedExtensions, but we never offer it.
+pub(crate) enum Encrypted {
+    ServerName,
+    Groups,
+    Alpn,
+    RecordLimit,
 }
+pub(crate) enum Staple {
+    Ocsp,
+    Crl,
+}
+
+macro_rules! readers{
+ ($kind:ident,$message:ident, $($ty:ident=>$case:ident),+)=>{impl $kind{
+ pub(crate) fn of(ty:ExtensionType)->Result<Self,Error>{
+ match ty{$(ExtensionType::$ty=>Ok(Self::$case),)+ _=>Err(ProtocolFault::Extension(Message::$message,ty,ExtensionRule::Unasked).into())}
+ }
+ }};
+}
+readers!(Encrypted,EncryptedExtensions,SERVER_NAME=>ServerName,SUPPORTED_GROUPS=>Groups,ALPN=>Alpn,RECORD_SIZE_LIMIT=>RecordLimit);
+readers!(Staple,Certificate,STATUS_REQUEST=>Ocsp,STAPLED_CRL=>Crl);
 
 /// Judges an extension with which a server answers our ClientHello, whose
 /// extensions are `offered`. RFC 8446 §4.2: one we did not send is
@@ -87,7 +73,7 @@ pub(crate) fn check_response(
     if !unasked && !offered.contains(&ty) {
         return Err(ProtocolFault::Extension(message, ty, ExtensionRule::Unasked).into());
     }
-    if places(ty).is_some_and(|places| places.contains(&message)) {
+    if ty.places().is_some_and(|places| places.contains(&message)) {
         Ok(())
     } else {
         Err(ProtocolFault::Extension(message, ty, ExtensionRule::Misplaced).into())
@@ -99,12 +85,23 @@ pub(crate) fn check_response(
 /// (RFC 8446 §4.3.2, §4.6.1), and so is our stapled CRL: there the private code
 /// point can be another program's. One we know that has no place in `message`
 /// is `illegal_parameter` (§4.2).
-pub(crate) fn check_request(ty: ExtensionType, message: Message) -> Result<(), Error> {
-    match places(ty) {
+pub(crate) enum Request {
+    Signatures,
+    CertificateSignatures,
+    EarlyData,
+    Ignore,
+}
+pub(crate) fn check_request(ty: ExtensionType, message: Message) -> Result<Request, Error> {
+    match ty.places() {
         Some(places) if ty != ExtensionType::STAPLED_CRL && !places.contains(&message) => {
             Err(ProtocolFault::Extension(message, ty, ExtensionRule::Misplaced).into())
         }
-        _ => Ok(()),
+        _ => Ok(match ty {
+            ExtensionType::SIGNATURE_ALGORITHMS => Request::Signatures,
+            ExtensionType::SIGNATURE_ALGORITHMS_CERT => Request::CertificateSignatures,
+            ExtensionType::EARLY_DATA => Request::EarlyData,
+            _ => Request::Ignore,
+        }),
     }
 }
 

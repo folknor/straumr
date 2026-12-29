@@ -167,7 +167,6 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::MissingApplicationEpoch), 10),
         (Error::Internal(I::KeyExchangeCurve), 47),
         (Error::Internal(I::SchemeWithoutVerifier), 47),
-        (Error::Internal(I::UnreadExtension), 47),
         (Error::Internal(I::MissingRecordSizeLimit), 110),
         (Error::Internal(I::RecordLength), 22),
         (

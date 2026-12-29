@@ -223,11 +223,14 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
     c.end(THIS.field(Field::Body))?;
     let mut sig_algs = None;
     for (ty, body) in crate::tls::codec::parse_extensions(exts, THIS)? {
-        ext::check_request(ty, THIS)?;
-        if ty == ExtensionType::SIGNATURE_ALGORITHMS {
-            sig_algs = Some(ext::parse_signature_algorithms(&body, THIS.extension(ty))?);
-        } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {
-            ext::parse_signature_algorithms(&body, THIS.extension(ty))?;
+        match ext::check_request(ty, THIS)? {
+            ext::Request::Signatures => {
+                sig_algs = Some(ext::parse_signature_algorithms(&body, THIS.extension(ty))?);
+            }
+            ext::Request::CertificateSignatures => {
+                ext::parse_signature_algorithms(&body, THIS.extension(ty))?;
+            }
+            ext::Request::Ignore | ext::Request::EarlyData => {}
         }
     }
     let missing = ProtocolFault::Extension(
@@ -569,9 +572,9 @@ pub(crate) fn validate_new_session_ticket(body: &[u8]) -> Result<(), Error> {
     let extensions = parse_extensions(c.vec_u16(THIS.field(Field::Extensions))?, THIS)?;
     c.end(THIS.field(Field::Body))?;
     for (ty, body) in &extensions {
-        ext::check_request(*ty, THIS)?;
+        let request = ext::check_request(*ty, THIS)?;
         // `uint32 max_early_data_size` (§4.2.10).
-        if *ty == ExtensionType::EARLY_DATA && body.len() != 4 {
+        if matches!(request, ext::Request::EarlyData) && body.len() != 4 {
             return Err(THIS.extension(*ty).breaks(FormRule::Length));
         }
     }

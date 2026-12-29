@@ -2,8 +2,7 @@
 use super::*;
 use crate::tls::codec::{ExtensionType, extension as ext};
 use crate::tls::{
-    FormRule, HandshakeField as Field, HandshakeMessage as Message, InternalFault,
-    ProtocolFault as Fault,
+    FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault as Fault,
 };
 
 /// The certificates that the peer sent, at the side that is `role`. The list alone can be
@@ -77,17 +76,15 @@ impl ServerCertificates {
             }
             let mut response = None;
             for (ty, data) in extensions {
-                match *ty {
+                match ext::Staple::of(*ty)? {
                     // RFC 8446 §4.4.2.1 allows an OCSP response on every
                     // certificate.
-                    ExtensionType::STATUS_REQUEST => {
+                    ext::Staple::Ocsp => {
                         let whole = Message::Certificate.extension(*ty);
                         response = Some(ext::parse_certificate_status(data, whole)?);
                     }
-                    ExtensionType::STAPLED_CRL if index == 0 => crl = Some(data.clone()),
-                    ExtensionType::STAPLED_CRL => return Err(Fault::CrlAboveLeaf.into()),
-                    // `check_responses` lets no other through.
-                    _ => return Err(Error::Internal(InternalFault::UnreadExtension)),
+                    ext::Staple::Crl if index == 0 => crl = Some(data.clone()),
+                    ext::Staple::Crl => return Err(Fault::CrlAboveLeaf.into()),
                 }
             }
             ocsp.push(response);

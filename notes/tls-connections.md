@@ -33,16 +33,6 @@ place is said in the hygiene accounts.
 
 In `refusal.rs`, certificate position, OCSP entry and judgement are interchangeable integers within their respective widths. Use distinct certificate and entry indices, and an opaque judgement ID shared with diagnostics. The two indices can genuinely differ for a repeated certificate. Preserve equality independent of judgement. Keep the chosen alert distinct from the normalized outbound fatal alert. A chosen internal error and a closure code rewritten to internal error have different verifier outcomes.
 
-# Hello and choice of version
-
-## HND-041 - Which extensions are known, where they may be and who reads them is answered apart
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`codec/primitives.rs::extension_types!` names the extensions. `codec/extension.rs::places` repeats the known set with an unknown fallback. The current named entries appear covered. Omitting a new entry would give `check_request` unknown-extension behavior. `codec/offer.rs::OfferedHello::parse` separately indexes inputs, while `DecodedHello::decode` handles versions. `client::on_encrypted_extensions` and `on_certificate` rely on the intersection of placement and what the builder can offer, with `InternalFault::UnreadExtension` as their fallback. `peer::parse_certificate_request_13` and `codec/handshake.rs::validate_new_session_ticket` have different rules for extensions sent independently. Legal placement, local support and an obligation to decode are separate columns.
-
-Generate the known identity and exhaustive placement match from one registry. Give each accepted response context a closed set of decoded cases, including an explicit ignored case where appropriate. Keep the unasked-cookie exception, private CRL handling, unknown request extensions and the ordered raw bytes needed for retry. A universal eager decoder would change which error wins and what peeking requires.
-
 # Key logs
 
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject

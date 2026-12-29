@@ -194,8 +194,15 @@ pub struct ExtensionType(u16);
 wire_id!(pub ExtensionType);
 
 macro_rules! extension_types {
-    ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal, )*) => {
+    ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal [$($place:ident),*], )*) => {
         impl ExtensionType {
+        /// TLS 1.3 response and independent request placements (RFC 8446 §4.2).
+        /// The server_name in a CertificateRequest for exported authenticators
+        /// (RFC 9261) does not apply to this handshake.
+        pub(super) fn places(self)->Option<&'static [crate::tls::HandshakeMessage]>{
+         match self{$(Self::$name=>Some(&[$(crate::tls::HandshakeMessage::$place),*]),)*_=>None}
+        }
+
             $(
                 $(#[$doc])*
                 pub const $name: Self = Self($code);
@@ -225,7 +232,7 @@ macro_rules! extension_types {
 
 extension_types! {
     /// server_name (SNI).
-    SERVER_NAME = 0x0000 => "server_name",
+    SERVER_NAME = 0x0000 => "server_name" [EncryptedExtensions],
     /// status_request (OCSP stapling - RFC 6066 §8). In ClientHello, an
     /// empty-ish body (`status_type=1, responder_id_list=[], request_extensions=[]`)
     /// opts the client into stapling. In TLS 1.2 ServerHello, an empty
@@ -234,20 +241,20 @@ extension_types! {
     /// staple is carried as a per-certificate extension on the leaf
     /// CertificateEntry with body equal to the RFC 6066
     /// `CertificateStatus` struct (RFC 8446 §4.4.2.1).
-    STATUS_REQUEST = 0x0005 => "status_request",
+    STATUS_REQUEST = 0x0005 => "status_request" [Certificate, CertificateRequest],
     /// supported_groups.
-    SUPPORTED_GROUPS = 0x000a => "supported_groups",
+    SUPPORTED_GROUPS = 0x000a => "supported_groups" [EncryptedExtensions],
     /// ec_point_formats (RFC 4492 §5.1.2). TLS 1.2 ECDHE peers require
     /// this extension; we always offer/answer `uncompressed` (0).
-    EC_POINT_FORMATS = 0x000b => "ec_point_formats",
+    EC_POINT_FORMATS = 0x000b => "ec_point_formats" [],
     /// signature_algorithms.
-    SIGNATURE_ALGORITHMS = 0x000d => "signature_algorithms",
+    SIGNATURE_ALGORITHMS = 0x000d => "signature_algorithms" [CertificateRequest],
     /// signature_algorithms_cert (RFC 8446 §4.2.3).
-    SIGNATURE_ALGORITHMS_CERT = 0x0032 => "signature_algorithms_cert",
+    SIGNATURE_ALGORITHMS_CERT = 0x0032 => "signature_algorithms_cert" [CertificateRequest],
     /// application_layer_protocol_negotiation (ALPN).
-    ALPN = 0x0010 => "application_layer_protocol_negotiation",
+    ALPN = 0x0010 => "application_layer_protocol_negotiation" [EncryptedExtensions],
     /// record_size_limit (RFC 8449).
-    RECORD_SIZE_LIMIT = 0x001c => "record_size_limit",
+    RECORD_SIZE_LIMIT = 0x001c => "record_size_limit" [EncryptedExtensions],
     /// compress_certificate (RFC 8879 §3, IANA 27 = 0x001b). TLS 1.3 only.
     /// Body: a `u8`-length list of `u16` algorithm IDs the sender can
     /// DECOMPRESS. Direction is unidirectional: in `ClientHello` it covers
@@ -255,43 +262,43 @@ extension_types! {
     /// covers the CLIENT's mTLS `Certificate`. When a peer chooses one of
     /// the offered algorithms, it sends a `CompressedCertificate`
     /// handshake message (type 25) in place of `Certificate`.
-    COMPRESS_CERTIFICATE = 0x001b => "compress_certificate",
+    COMPRESS_CERTIFICATE = 0x001b => "compress_certificate" [CertificateRequest],
     /// ClientHello padding (RFC 7685).
-    PADDING = 0x0015 => "padding",
+    PADDING = 0x0015 => "padding" [],
     /// extended_master_secret (RFC 7627). Empty-body extension that, when
     /// echoed by both peers in CH/SH, switches the TLS 1.2 master-secret
     /// derivation to `PRF(premaster, "extended master secret",
     /// session_hash)` (RFC 7627 §4) - closing the Triple Handshake
     /// attack class.
-    EXTENDED_MASTER_SECRET = 0x0017 => "extended_master_secret",
+    EXTENDED_MASTER_SECRET = 0x0017 => "extended_master_secret" [],
     /// session_ticket (RFC 5077). A TLS 1.2 client asks for a ticket with
     /// it or resumes one. Known so that it is recognized out of place.
-    SESSION_TICKET = 0x0023 => "session_ticket",
+    SESSION_TICKET = 0x0023 => "session_ticket" [],
     /// pre_shared_key (RFC 8446 §4.2.11). Checked where a client offers
     /// one, and never selected.
-    PRE_SHARED_KEY = 0x0029 => "pre_shared_key",
+    PRE_SHARED_KEY = 0x0029 => "pre_shared_key" [ServerHello],
     /// early_data (RFC 8446 §4.2.10). Empty body in CH/EE; carries a
     /// `uint32 max_early_data_size` in NewSessionTicket.
-    EARLY_DATA = 0x002a => "early_data",
+    EARLY_DATA = 0x002a => "early_data" [EncryptedExtensions, NewSessionTicket],
     /// supported_versions.
-    SUPPORTED_VERSIONS = 0x002b => "supported_versions",
+    SUPPORTED_VERSIONS = 0x002b => "supported_versions" [ServerHello, HelloRetryRequest],
     /// cookie (RFC 8446 §4.2.2): sent in a HelloRetryRequest and echoed
     /// verbatim in the retried ClientHello.
-    COOKIE = 0x002c => "cookie",
+    COOKIE = 0x002c => "cookie" [HelloRetryRequest],
     /// psk_key_exchange_modes (RFC 8446 §4.2.9). Body: a `u8`-length list
     /// of mode bytes (0 = psk_ke, 1 = psk_dhe_ke).
-    PSK_KEY_EXCHANGE_MODES = 0x002d => "psk_key_exchange_modes",
+    PSK_KEY_EXCHANGE_MODES = 0x002d => "psk_key_exchange_modes" [],
     /// client_certificate_type (RFC 7250 §3). Known so that it is
     /// recognized out of place: every certificate here is X.509.
-    CLIENT_CERTIFICATE_TYPE = 0x0013 => "client_certificate_type",
+    CLIENT_CERTIFICATE_TYPE = 0x0013 => "client_certificate_type" [EncryptedExtensions],
     /// server_certificate_type (RFC 7250 §3), as `CLIENT_CERTIFICATE_TYPE`.
-    SERVER_CERTIFICATE_TYPE = 0x0014 => "server_certificate_type",
+    SERVER_CERTIFICATE_TYPE = 0x0014 => "server_certificate_type" [EncryptedExtensions],
     /// key_share.
-    KEY_SHARE = 0x0033 => "key_share",
+    KEY_SHARE = 0x0033 => "key_share" [ServerHello, HelloRetryRequest],
     /// renegotiation_info (RFC 5746). In an initial TLS 1.2 ClientHello or
     /// ServerHello, the body is one zero byte encoding the length of the
     /// empty `renegotiated_connection` vector.
-    RENEGOTIATION_INFO = 0xff01 => "renegotiation_info",
+    RENEGOTIATION_INFO = 0xff01 => "renegotiation_info" [],
     /// CRL stapling, an extension of this crate alone, under a code point
     /// from IANA's private-use range (0xff00 to 0xffff): nothing keeps
     /// another program from using it for something else. In a ClientHello
@@ -299,19 +306,19 @@ extension_types! {
     /// `Certificate` message (RFC 8446 §4.4.2), on the entry of an X.509
     /// leaf and nowhere else, with a DER-encoded RFC 5280
     /// `CertificateList` (CRL).
-    STAPLED_CRL = 0xffc7 => "stapled_crl",
+    STAPLED_CRL = 0xffc7 => "stapled_crl" [Certificate],
     /// encrypted_client_hello (draft-ietf-tls-esni-22 §5).
     /// Carries the HPKE-sealed inner ClientHello (in the outer CH) or
     /// the empty marker that signals "this is the inner CH"
     /// (in the inner CH). On the server side, EncryptedExtensions
     /// carries the `retry_configs` form when the server rejects ECH.
-    ENCRYPTED_CLIENT_HELLO = 0xfe0d => "encrypted_client_hello",
+    ENCRYPTED_CLIENT_HELLO = 0xfe0d => "encrypted_client_hello" [HelloRetryRequest, EncryptedExtensions],
     /// ech_outer_extensions (draft-ietf-tls-esni-22 §5.1). In the
     /// inner CH only, lists outer-CH extension types that the inner
     /// CH wants to inherit verbatim; the server's decompression step
     /// substitutes the named outer extensions for this entry to
     /// reconstruct the canonical inner CH.
-    ECH_OUTER_EXTENSIONS = 0xfd00 => "ech_outer_extensions",
+    ECH_OUTER_EXTENSIONS = 0xfd00 => "ech_outer_extensions" [],
 }
 
 #[test]

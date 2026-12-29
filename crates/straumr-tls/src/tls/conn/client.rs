@@ -631,29 +631,27 @@ fn on_encrypted_extensions(
     check_responses(&keyed.extensions, &extensions, THIS)?;
     let mut alpn = None;
     for (ty, body) in &extensions {
-        match *ty {
+        match ext::Encrypted::of(*ty)? {
             // RFC 6066 §3: the acknowledgement is empty.
-            ExtensionType::SERVER_NAME => {
+            ext::Encrypted::ServerName => {
                 ext::check_empty(body, THIS, *ty)?;
             }
             // The server's own groups are for a later connection (RFC 8446
             // §4.2.7), which we do not use them for.
-            ExtensionType::SUPPORTED_GROUPS => {
+            ext::Encrypted::Groups => {
                 ext::parse_supported_groups(body, THIS)?;
             }
-            ExtensionType::ALPN => {
+            ext::Encrypted::Alpn => {
                 let chosen = super::common::check_alpn(body, common.alpn_protocols.names(), THIS)?;
                 alpn = Some(chosen);
             }
-            ExtensionType::RECORD_SIZE_LIMIT => {
+            ext::Encrypted::RecordLimit => {
                 let limit = ext::parse_record_size_limit(body, THIS)?;
                 cx.records.set_peer_record_size_limit(limit);
                 let ours = common.record_size_limit;
                 let ours = ours.ok_or(Error::Internal(InternalFault::MissingRecordSizeLimit))?;
                 cx.records.confirm_record_limit(ours)?;
             }
-            // `check_responses` lets no other through.
-            _ => return Err(Error::Internal(InternalFault::UnreadExtension)),
         }
     }
 
