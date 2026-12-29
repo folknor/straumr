@@ -581,7 +581,7 @@ mod tests {
             assert!(!self.0.load(Ordering::Relaxed), "clock retired");
             ::tokio::time::Instant::now().into_std()
         }
-        fn sleep_until(&self, _: Instant) -> Sleep {
+        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             unreachable!()
         }
     }

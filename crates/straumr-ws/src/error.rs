@@ -1073,10 +1073,9 @@ mod tests {
             "close reason over 123 bytes"
         );
         assert!(
-            Error::Refused(crate::Refusal::new(
-                straumr_http_core::status::NOT_FOUND,
-                [].into_iter()
-            ))
+            Error::Refused(
+                crate::Refusal::new(straumr_http_core::status::NOT_FOUND, [].into_iter()).unwrap()
+            )
             .to_string()
             .contains("404")
         );
