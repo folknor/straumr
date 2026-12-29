@@ -7,11 +7,11 @@ use straumr_http_core::{
 use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, InvalidLimit, RequestRefusal,
     accept_key,
-    conn::memory::WipedText,
     grammar::{self, HostPort, Listed, Singleton},
     head::{self, is_visible},
     keys::EncodedNonce,
     limits::HeadBudget,
+    memory::WipedText,
 };
 
 /// A validated opening request, ready to be accepted.

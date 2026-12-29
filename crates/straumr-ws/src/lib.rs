@@ -119,6 +119,7 @@ mod keys;
 mod limits;
 #[cfg(any(feature = "dial", feature = "tokio"))]
 mod locks;
+mod memory;
 mod message;
 mod opening;
 mod prepared;

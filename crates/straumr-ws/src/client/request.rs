@@ -6,9 +6,10 @@ use straumr_crypto::rng::{EntropySource, OsRng};
 
 use crate::{
     AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, WsError, accept_key,
-    conn::{memory::WipedVec, settings::ConnectionSettings},
+    conn::settings::ConnectionSettings,
     grammar::{self, Subprotocol, check_extra},
     keys::{EncodedNonce, Nonce, opening_nonce},
+    memory::WipedVec,
 };
 
 /// Reusable settings. A template cannot emit or verify an opening.

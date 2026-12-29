@@ -217,7 +217,7 @@ pub(crate) async fn accept(
     connection: crate::conn::Id,
 ) -> Result<Accepted<'static>, Unopened> {
     let mut acceptor = Acceptor::numbered(policy.clone(), connection);
-    let mut bytes = crate::conn::memory::WipedVec::default();
+    let mut bytes = crate::memory::WipedVec::default();
     let answer = receive(io, Listen::No, |chunk| {
         // budget: max_head: at most one read beyond the head.
         if bytes

@@ -2,7 +2,7 @@
 
 use super::{
     Connection, Event, Polled, Sender, State,
-    memory::{Claim, WipedText, WipedVec},
+    growth::Claim,
     owned_close,
     send::{CONTROL_MAX, Writer},
 };
@@ -12,6 +12,7 @@ use crate::{
         CheckedHeader, Control, ControlPayload, ControlRef, FrameHeader, Kind, MAX_HEADER_LEN,
         apply_mask,
     },
+    memory::{WipedText, WipedVec},
     tuning::{INPUT_MIN, MOVE_MIN},
 };
 use straumr_crypto::Zeroize;
@@ -134,7 +135,7 @@ impl Reader {
             }
             // budget: input_buffer
             let minimum = unread.saturating_add(1).min(target);
-            let Ok(mut fresh) = super::memory::replacement(minimum, target) else {
+            let Ok(mut fresh) = crate::memory::replacement(minimum, target) else {
                 self.allocation_failed = true;
                 return &mut [];
             };
@@ -166,7 +167,7 @@ impl Reader {
             } else if len < cap {
                 let grown = len.saturating_mul(2).clamp(INPUT_MIN.min(cap), cap);
                 // budget: input_buffer
-                let Ok(fresh) = super::memory::replacement(len + 1, grown) else {
+                let Ok(fresh) = crate::memory::replacement(len + 1, grown) else {
                     self.allocation_failed = true;
                     return &mut [];
                 };
@@ -202,7 +203,7 @@ impl Reader {
             return;
         }
         // budget: caller: amortize consecutive feed_all calls, with an exact retry
-        let Ok(mut fresh) = super::memory::replacement(size, size.max(cap.saturating_mul(2)))
+        let Ok(mut fresh) = crate::memory::replacement(size, size.max(cap.saturating_mul(2)))
         else {
             self.allocation_failed = true;
             return;

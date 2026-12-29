@@ -3,7 +3,6 @@
 use super::{
     Connection, Endpoint, Role,
     lifecycle::{ClosedBy, InputEnd, Phase},
-    memory::WipedVec,
 };
 use crate::{
     CallRefusal, CloseCode, Limits, Message, MessageKind, PreparedMessage, WsError,
@@ -11,6 +10,7 @@ use crate::{
         Control, ControlRef, Fragments, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Piece, apply_mask,
         header_len, masks,
     },
+    memory::WipedVec,
     tuning::OUT_COMPACT,
 };
 use core::{fmt, num::NonZeroUsize};
@@ -242,7 +242,7 @@ impl OutputQueue {
             // budget: max_output: every caller checked what it adds against
             // it, plus `CONTROL_HEADROOM` for the automatic Pong and Close.
             self.out
-                .move_to(super::memory::replacement(wanted, target)?);
+                .move_to(crate::memory::replacement(wanted, target)?);
         }
         Ok(())
     }

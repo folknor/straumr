@@ -1,6 +1,6 @@
 use crate::{
     ClientHandshake, Connection, Error, HeadReadError, HeadReader, OpeningResponse,
-    ResponseRejected, WsError, conn::memory::WipedVec, head,
+    ResponseRejected, WsError, head, memory::WipedVec,
 };
 use std::sync::Arc;
 use straumr_crypto::{Zeroizing, rng::EntropySource};

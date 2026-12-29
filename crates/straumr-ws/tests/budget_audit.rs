@@ -148,7 +148,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
             }
         }
     }
-    assert!(files.contains(&src.join("conn/memory.rs")));
+    assert!(files.contains(&src.join("memory.rs")));
     assert!(files.contains(&src.join("dial/blocking.rs")));
     assert!(files.contains(&src.join("dial/tokio.rs")));
     assert!(files.contains(&src.join("blocking/handshake.rs")));

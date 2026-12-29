@@ -1,7 +1,7 @@
 //! WebSocket handshake budgets, reader lifecycle and HTTP refusal storage.
 //! HTTP core owns scanning, field spans and framing.
 
-use crate::{HeadReadError, RequestRefusal, ResponseRejected, conn::memory::WipedVec};
+use crate::{HeadReadError, RequestRefusal, ResponseRejected, memory::WipedVec};
 use straumr_http_core::{LimitKind, PeerError, UpgradeHeadScan as Scan};
 
 /// A resumable reader for the raw handshake head, for a server or a client
@@ -195,7 +195,7 @@ impl Refusal {
             .try_reserve_exact(headers.clone().map(|(name, _)| name.len()).sum())
             .map_err(failed)?;
         let mut values = WipedVec::from(
-            crate::conn::memory::replacement(size, size)
+            crate::memory::replacement(size, size)
                 .map_err(|_| ResponseRejected::AllocationFailed)?,
         );
         let mut stored = Vec::new();

@@ -1,8 +1,8 @@
 //! The connection: frame parsing, reassembly, control frames, the closing
 //! handshake, and the output queue.
 
+mod growth;
 mod lifecycle;
-pub(crate) mod memory;
 mod recv;
 mod send;
 pub(crate) mod settings;
