@@ -289,18 +289,6 @@ Error::Io and DialError::Io still omit the transport operation (read, write, flu
 
 **The dial ID disappears on failure.** `Dialer::prepare` obtains a DialContext number and gives it to ClientOpening. HTTP can emit HttpTlsEstablished under that number. `establish` returns plain Response, Refused or a source-less Upgrade timeout and drops the context. The caller cannot correlate these with concurrent attempts. Carry an optional attempt ID beside the error reason from context creation onwards, including route rejection. Keep pre-parse errors unnumbered. Test two interleaved attempts against the observer, without including URLs, credentials or response bodies.
 
-## WSK-057 - Trust and routing look independent and are not
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Dialer::with_tls installs Direct and removes any connector. with_connector replaces that trust choice. This is documented in code, but the builder presents routing and trust as independently composable. Make choosing Direct(policy) or an external connector one operation, with trust configured on its owner. Keep connector.check and per-target work separate.
-
-## WSK-058 - The stage of a timeout is spelled again
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-DialError::Timeout permits Upgrade with a connector source and Resolve without one. The actual constructors always pair Upgrade with None and a connector timeout with Some. Use UpgradeTimeout and ConnectorTimeout carrying the HTTP error and derive the stage from that error. Stage re-spells ConnectStage::Dial as Connect and maps Pool, absent and future stages to Connector. Preserve an unknown stage explicitly. The HTTP enum is non-exhaustive. The current mapping loses information, though a normal direct WebSocket dial does not go through the pool.
-
 ## WSK-059 - Errors are passed as the whole enum where a few can occur
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*

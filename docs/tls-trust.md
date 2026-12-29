@@ -238,7 +238,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 - **`straumr-ws` (dialling `wss://`):** `dial` enables no roots of its own.
   Enable a root feature alongside it, for example
   `features = ["dial", "webpki-roots"]`, or pass a policy with
-  explicit trust to `Dialer::with_tls`.
+  explicit trust via `Dialer::with_connector(Arc::new(Direct(policy)))`.
 - **`straumr-server`:** `tls` needs no root features unless you verify client
   certificates against public or OS roots.
 
@@ -279,8 +279,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   [whom scripts are fetched from](proxy-discovery.md#whom-scripts-are-fetched-from).
 - **`straumr-ws`:** without configured roots, the default dialler fails before
   dialling `wss://` with `DialError::TlsSetup`. `Dialer::with_connector` gives the
-  connector control of TLS and trust. `Dialer::with_tls` replaces that connector
-  with a direct connection, so set trust on the connector to keep using a proxy.
+  connector control of TLS and trust. Set proxy trust on the proxy connector.
 - **`straumr-server`:** servers load no roots automatically. For client
   authentication you supply the store to `ClientAuth::new`.
 

@@ -889,11 +889,10 @@ fn guide_websocket() {
         Dialer::with_clock,
         Dialer::with_entropy,
         Dialer::with_connector,
-        Dialer::with_tls,
     );
     contains_once(
         GUIDE,
-        "`Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`, `with_entropy`, `with_connector` and `with_tls`.",
+        "`Dialer` also accepts `with_address`, `with_resolver`, `with_dns_pool`, `with_clock`, `with_entropy` and `with_connector`.",
     );
     contains_once(
         SECURITY,

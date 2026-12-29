@@ -181,7 +181,10 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
                 (End::Refused, Some(DialError::Refused(_)))
                     | (End::Malformed, Some(DialError::Response(_)))
                     | (End::Misled, Some(DialError::Connector(_)))
-                    | (End::TimeIsUp, Some(DialError::Timeout { .. }))
+                    | (
+                        End::TimeIsUp,
+                        Some(DialError::UpgradeTimeout | DialError::ConnectorTimeout(_))
+                    )
                     | (End::Dropped, None)
             );
             assert!(expected, "{case}: {failure:?}");
@@ -530,7 +533,10 @@ fn whoever_waits_in_vain_tries_once_to_close_and_wakes_nobody() {
                 let Poll::Ready(done) = dial.as_mut().poll(&mut cx) else {
                     panic!("{case}: it waits");
                 };
-                let late = matches!(done, Err(DialError::Timeout { .. }));
+                let late = matches!(
+                    done,
+                    Err(DialError::UpgradeTimeout | DialError::ConnectorTimeout(_))
+                );
                 assert!(late, "{case}");
             } else {
                 drop(dial);
@@ -547,7 +553,12 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
     type Expected = fn(&DialError) -> bool;
     let refused: Expected = |e| matches!(e, DialError::Refused(_));
     let broken: Expected = |e| matches!(e, DialError::Io(_));
-    let late: Expected = |e| matches!(e, DialError::Timeout { .. });
+    let late: Expected = |e| {
+        matches!(
+            e,
+            DialError::UpgradeTimeout | DialError::ConnectorTimeout(_)
+        )
+    };
     for (then, closing, expected, events) in [
         (
             Then::Refuses,

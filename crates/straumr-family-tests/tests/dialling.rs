@@ -296,9 +296,9 @@ fn every_connector_waits_for_the_clients_pool() {
             .with_timeout(short);
         let request = ws::ClientHandshake::template();
         let error = ws::blocking::dial("ws://a.invalid/", &request, &dialer).unwrap_err();
-        let stage = ws::Stage::Resolve;
+        let stage = ws::Stage::Transport(Some(straumr_http::ConnectStage::Resolve));
         assert!(
-            matches!(&error, ws::DialError::Timeout { stage: s, .. } if *s == stage),
+            error.timeout_stage() == Some(stage),
             "{}: {error:?}",
             way.name
         );

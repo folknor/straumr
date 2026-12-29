@@ -240,12 +240,15 @@ fn test_ws_and_wss_direct() {
     works(&format!("ws://{plain}/ws?v=1"), &Dialer::new());
     let (secure, policy) = secure_echo();
     let url = format!("wss://localhost:{}/ws?v=1", secure.address().port());
-    works(&url, &Dialer::new().with_tls(policy.clone()));
+    works(
+        &url,
+        &Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy.clone()))),
+    );
     // The address is pinned and the certificate is still checked by name.
     works(
         &format!("wss://localhost:{}/ws?v=1", 1),
         &Dialer::new()
-            .with_tls(policy)
+            .with_connector(Arc::new(straumr_ws::Direct(policy)))
             .with_address(secure.address()),
     );
 }
@@ -405,7 +408,7 @@ fn test_untrusted_certificates_are_refused() {
         // The right root, for another name.
         (&format!("wss://{server}/"), trusted),
     ] {
-        let dialer = Dialer::new().with_tls(policy);
+        let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy)));
         fails(url, &request(), &dialer, |e| {
             let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
             assert!(untrusted, "{url} {e:?}");
@@ -421,7 +424,7 @@ fn test_untrusted_certificates_are_refused() {
         assert!(matches!(e.tls(), Some((TlsPeer::Origin, _))), "{e:?}");
     });
     let anyone = TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
-    let dialer = Dialer::new().with_tls(anyone);
+    let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(anyone)));
     let (mut ws, _) = blocking::dial(&named, &request(), &dialer).unwrap();
     ws.shutdown().unwrap();
 }
@@ -447,7 +450,7 @@ fn test_a_missing_client_certificate_is_a_failure_of_tls() {
     let (proxy, _) = proxy();
     let url = format!("wss://localhost:{}/", server.address().port());
     for dialer in [
-        Dialer::new().with_tls(anyone()),
+        Dialer::new().with_connector(Arc::new(straumr_ws::Direct(anyone()))),
         through(proxy.address(), anyone()),
     ] {
         fails(&url, &request(), &dialer, |e| {
@@ -464,7 +467,7 @@ fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
     let unusable = || TlsPolicy::custom(|_, _| Err(io::Error::other("hunter2")));
     let (proxy, log) = proxy();
     for dialer in [
-        Dialer::new().with_tls(unusable()),
+        Dialer::new().with_connector(Arc::new(straumr_ws::Direct(unusable()))),
         through(proxy.address(), unusable()),
     ] {
         // A factory is not run before there is a name to run it for.
@@ -477,7 +480,7 @@ fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
     // What is wrong with the settings themselves is said without a target.
     let at_odds = || unusable().with_client_policy(ClientPolicy::public());
     for dialer in [
-        Dialer::new().with_tls(at_odds()),
+        Dialer::new().with_connector(Arc::new(straumr_ws::Direct(at_odds()))),
         through(proxy.address(), at_odds()),
     ] {
         assert!(matches!(dialer.check(), Err(DialError::TlsSetup(_))));
@@ -495,10 +498,15 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
         read_head(&mut s);
     });
     let url = format!("wss://localhost:{}/", server.address().port());
-    fails(&url, &request(), &Dialer::new().with_tls(policy), |e| {
-        assert!(matches!(e, DialError::Io(_)), "{e:?}");
-        assert_eq!(e.tls(), Some((TlsPeer::Origin, &TlsError::Truncated)));
-    });
+    fails(
+        &url,
+        &request(),
+        &Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy))),
+        |e| {
+            assert!(matches!(e, DialError::Io(_)), "{e:?}");
+            assert_eq!(e.tls(), Some((TlsPeer::Origin, &TlsError::Truncated)));
+        },
+    );
 }
 
 /// The WebSocket is still there when the server hears of the end, so it is no drop.
@@ -528,7 +536,7 @@ fn test_a_dialled_shutdown_ends_the_stream() {
         let scheme = if secure { "wss" } else { "ws" };
         let url = format!("{scheme}://localhost:{}/", server.address().port());
         let dialer = Dialer::new()
-            .with_tls(policy.clone())
+            .with_connector(Arc::new(straumr_ws::Direct(policy.clone())))
             .with_address(server.address());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         ws.shutdown().unwrap();
@@ -547,7 +555,7 @@ fn test_finish_accepts_an_end_without_close_notify() {
         drop(echo_on(s));
     });
     let url = format!("wss://localhost:{}/", server.address().port());
-    let dialer = Dialer::new().with_tls(policy);
+    let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy)));
     runtime().block_on(async {
         let (mut ws, _) = ws::dial(&url, &request(), &dialer).await.unwrap();
         let first = ws.recv().await.transpose().unwrap();
@@ -568,7 +576,7 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
             Some(TlsPeer::Origin),
         ),
     ] {
-        let dialer = Dialer::new().with_tls(policy.clone());
+        let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy.clone())));
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         assert_eq!(ws.get_mut().tls_peer(), peer);
         assert_eq!(ws.get_mut().handshake().is_some(), peer.is_some());
@@ -585,7 +593,9 @@ fn test_system_trust_refuses_a_private_server() {
     straumr_test_support::on_test_machine("test_system_trust_refuses_a_private_server", || {
         let (server, _) = secure_echo();
         let trust = straumr_test_support::test_trust!([]);
-        let dialer = Dialer::new().with_tls(TlsPolicy::with_trust(Trust::system(&trust)));
+        let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(
+            TlsPolicy::with_trust(Trust::system(&trust)),
+        )));
         let url = format!("wss://localhost:{}/", server.address().port());
         fails(&url, &request(), &dialer, |e| {
             let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
@@ -620,7 +630,7 @@ fn test_a_dial_error_does_not_repeat_its_source() {
     let down = format!("ws://{}/", gone.address());
     for url in ["http://a.test/", &down, "wss://localhost:9/"] {
         let unusable = TlsPolicy::custom(|_, _| Err(io::Error::other("no roots")));
-        let dialer = Dialer::new().with_tls(unusable);
+        let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(unusable)));
         fails(url, &request(), &dialer, |e| {
             let source = e.source().unwrap().to_string();
             assert!(!e.to_string().contains(&source), "{e} / {source}");

@@ -84,7 +84,7 @@ fn dialled<T>(result: Result<T, DialError>) -> Result<T, Out> {
     result.map_err(|error| match &error {
         DialError::Refused(refusal) => Out::Refused(refusal.status().as_u16()),
         DialError::Response(_) => Out::Response,
-        DialError::Timeout { .. } => Out::Timeout,
+        DialError::UpgradeTimeout | DialError::ConnectorTimeout(_) => Out::Timeout,
         DialError::Io(error) => broken(error),
         error => panic!("{error:?}"),
     })

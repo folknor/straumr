@@ -57,47 +57,43 @@ fn test_deadline_at_each_stage() {
         (&local, Dialer::new(), Stage::Upgrade),
         // Roots of the test's own, so that no host without a root bundle fails
         // the dial before the handshake waits.
-        (&secure, Dialer::new().with_tls(policy.clone()), Stage::Tls),
+        (
+            &secure,
+            Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy.clone()))),
+            Stage::Transport(Some(straumr_http::ConnectStage::Tls)),
+        ),
         (
             &local,
             Dialer::new().with_connector(Arc::new(Stuck(Arc::clone(&clock)))),
-            Stage::Connector,
+            Stage::Transport(Some(straumr_http::ConnectStage::Connector)),
         ),
         // The proxy never answers the CONNECT.
         (
             &local,
             through(silent.address(), policy.clone()),
-            Stage::Connector,
+            Stage::Transport(Some(straumr_http::ConnectStage::Connector)),
         ),
         // The tunnel is there and the server behind it says nothing.
         (
             &secure,
             through(proxy.address(), policy.clone()),
-            Stage::Tls,
+            Stage::Transport(Some(straumr_http::ConnectStage::Tls)),
         ),
         (&local, through(proxy.address(), policy), Stage::Upgrade),
     ] {
         fails(url, &request(), &short(dialer), |e| {
-            let DialError::Timeout { stage: s, source } = e else {
-                panic!("{e:?}")
-            };
-            // The upgrade is no connector's.
-            assert_eq!(source.is_none(), stage == Stage::Upgrade);
-            let timeout = *s == stage;
-            assert!(timeout, "{url} {stage:?} {e:?}");
+            assert_eq!(
+                std::error::Error::source(e).is_none(),
+                stage == Stage::Upgrade
+            );
+            assert_eq!(e.timeout_stage(), Some(stage), "{url} {stage:?} {e:?}");
         });
     }
     // No time at all: the first thing that has to wait is what ran out.
     let none = Dialer::new().with_timeout(Duration::ZERO);
     fails("ws://localhost:9/", &request(), &none, |e| {
         assert!(
-            matches!(
-                e,
-                DialError::Timeout {
-                    stage: Stage::Resolve,
-                    ..
-                }
-            ),
+            e.timeout_stage() == Some(Stage::Transport(Some(straumr_http::ConnectStage::Resolve))),
             "{e:?}"
         );
     });
@@ -299,16 +295,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         ));
     });
     fails(&format!("ws://{server}/"), &request(), &dialer, |e| {
-        assert!(
-            matches!(
-                e,
-                DialError::Timeout {
-                    stage: Stage::Upgrade,
-                    ..
-                }
-            ),
-            "{e:?}"
-        );
+        assert!(e.timeout_stage() == Some(Stage::Upgrade), "{e:?}");
     });
 }
 
@@ -352,13 +339,7 @@ fn test_deadline_while_connecting() {
         .with_clock(clock.handle());
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
         assert!(
-            matches!(
-                e,
-                DialError::Timeout {
-                    stage: Stage::Connect,
-                    ..
-                }
-            ),
+            e.timeout_stage() == Some(Stage::Transport(Some(straumr_http::ConnectStage::Dial))),
             "{e:?}"
         );
     });

@@ -19,8 +19,8 @@ use straumr_base::panics::{contain, discard};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
     ConnectStage, Connector, DialContext, DialOptions, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TlsPolicy,
-    Transport, TransportRoute,
+    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, Transport,
+    TransportRoute,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -42,7 +42,7 @@ use crate::{
 /// server and trusts the root sets compiled into straumr-tls across the
 /// dependency graph. With neither `webpki-roots` nor `native-roots`, `wss`
 /// fails with [`DialError::TlsSetup`] before dialling unless
-/// [`with_tls`](Self::with_tls) supplies another policy.
+/// [`with_connector`](Self::with_connector) selects a connector with its own TLS policy.
 ///
 /// # Examples
 ///
@@ -161,28 +161,6 @@ impl Dialer {
         self
     }
 
-    /// Goes straight to the server and authenticates it by `policy`: other
-    /// roots, another verifier, a client identity. Replaces a connector.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_tls::tls::{RootCertStore, Trust};
-    /// use straumr_ws::{Dialer, TlsPolicy};
-    ///
-    /// fn dialer(private_ca: &str) -> Result<Dialer, Box<dyn std::error::Error>> {
-    ///     let mut roots = RootCertStore::new();
-    ///     roots.add_pem(private_ca)?;
-    ///     Ok(Dialer::new().with_tls(TlsPolicy::with_trust(Trust::roots(roots)?)))
-    /// }
-    /// ```
-    #[must_use]
-    pub fn with_tls(mut self, policy: TlsPolicy) -> Self {
-        self.connector = Arc::new(Direct(policy));
-        self.custom_connector = false;
-        self
-    }
-
     /// Validate the configured connector before dialing any target. A dialer
     /// used only for cleartext can skip this even with unusable TLS settings.
     /// A TLS factory is not run: there is no server name to run it for yet.
@@ -196,8 +174,8 @@ impl Dialer {
 
     /// Opens streams through `connector`, such as the `HttpConnector` of
     /// `straumr-proxy`, which finds the proxy and tunnels through it. TLS is
-    /// the connector's then, and so is the trust. Replaces
-    /// [`with_tls`](Self::with_tls).
+    /// the connector's then, and so is the trust. For a direct route with
+    /// custom trust, pass `Arc::new(Direct(policy))`.
     ///
     /// The connector is asked for an `http` or `https` URL in place of `ws`
     /// or `wss`, and for a tunnel
@@ -403,10 +381,7 @@ impl Dialer {
                 .await
                 .map_err(|error| upgrade_error(tls_peer, error))
         };
-        let late = DialError::Timeout {
-            stage: Stage::Upgrade,
-            source: None,
-        };
+        let late = DialError::UpgradeTimeout;
         let (connection, protocol) = deadline.race(upgrade, late).await?;
         Ok(Opened {
             io: io.into_inner(),
@@ -424,15 +399,7 @@ impl Dialer {
 impl From<HttpError> for DialError {
     fn from(error: HttpError) -> Self {
         match error.kind() {
-            ErrorKind::ConnectTimeout => Self::Timeout {
-                stage: match error.connect_stage() {
-                    Some(ConnectStage::Resolve) => Stage::Resolve,
-                    Some(ConnectStage::Dial) => Stage::Connect,
-                    Some(ConnectStage::Tls) => Stage::Tls,
-                    _ => Stage::Connector,
-                },
-                source: Some(error),
-            },
+            ErrorKind::ConnectTimeout => Self::ConnectorTimeout(error),
             ErrorKind::OriginCertificate => Self::Certificate(error),
             ErrorKind::OriginTls => Self::Tls(error),
             ErrorKind::TlsSetup => Self::TlsSetup(error),
@@ -630,23 +597,11 @@ struct Opened {
     protocol: Option<String>,
 }
 
-/// What was going on when the time ran out.
-///
-/// # Examples
-///
-/// See [`DialError`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The operation that timed out. A connector may omit its stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// The name lookup, of the server or of a proxy on the way to it.
-    Resolve,
-    /// The connection to an address of either, or to a Unix socket.
-    Connect,
-    /// Building the TLS session or the handshake with the server.
-    Tls,
-    /// What a connector does besides, such as choosing a proxy and getting through
-    /// it. Also a connector that does not say closer what it was doing.
-    Connector,
+    /// The original stage, including pool waits and future HTTP stages.
+    Transport(Option<ConnectStage>),
     /// The WebSocket request and its response.
     Upgrade,
 }
@@ -662,7 +617,7 @@ pub enum Stage {
 ///     Err(DialError::Url(e)) => assert_eq!(e, UrlError::InvalidScheme),
 ///     Err(DialError::Refused(r)) if r.status() == 401 => println!("log in again"),
 ///     Err(DialError::Certificate(_)) => println!("not trusted"),
-///     Err(DialError::Timeout { stage, .. }) => println!("too slow: {stage:?}"),
+///     Err(e) if e.timeout_stage().is_some() => println!("too slow"),
 ///     other => println!("{other:?}"),
 /// }
 /// ```
@@ -698,17 +653,23 @@ pub enum DialError {
     Response(ResponseRejected),
     /// The stream broke during the upgrade, or ended.
     Io(HttpError),
-    /// [`Dialer::with_timeout`] passed, or a shorter limit of the connector.
-    Timeout {
-        /// What was going on.
-        stage: Stage,
-        /// What the connector says of it. `None` during the upgrade, which no longer
-        /// is its business.
-        source: Option<HttpError>,
-    },
+    /// The deadline passed during the HTTP upgrade.
+    UpgradeTimeout,
+    /// The connector timed out before handing over the stream.
+    ConnectorTimeout(HttpError),
 }
 
 impl DialError {
+    /// The stage supplied by the connector or the subsequent WebSocket upgrade.
+    #[must_use]
+    pub fn timeout_stage(&self) -> Option<Stage> {
+        match self {
+            Self::UpgradeTimeout => Some(Stage::Upgrade),
+            Self::ConnectorTimeout(error) => Some(Stage::Transport(error.connect_stage())),
+            _ => None,
+        }
+    }
+
     /// The TLS error behind this one, and whether it is of the TLS with the
     /// server or with a proxy, if that is known.
     #[must_use]
@@ -724,7 +685,7 @@ impl DialError {
             | Self::TlsSetup(e)
             | Self::Connector(e)
             | Self::Io(e) => Some(e),
-            Self::Timeout { source, .. } => source.as_ref(),
+            Self::ConnectorTimeout(error) => Some(error),
             _ => None,
         }
     }
@@ -744,11 +705,8 @@ impl fmt::Debug for DialError {
             Self::Refused(e) => ("Refused", e),
             Self::Response(e) => ("Response", e),
             Self::Io(e) => ("Io", e),
-            Self::Timeout { stage, source } => {
-                let mut out = f.debug_struct("Timeout");
-                out.field("stage", stage).field("source", source);
-                return out.finish();
-            }
+            Self::UpgradeTimeout => return f.write_str("UpgradeTimeout"),
+            Self::ConnectorTimeout(error) => ("ConnectorTimeout", error),
         };
         f.debug_tuple(name).field(field).finish()
     }
@@ -768,12 +726,13 @@ impl fmt::Display for DialError {
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Response(e) => f.write_str(crate::error::unverified(e)),
             Self::Io(_) => f.write_str("the stream broke during the upgrade"),
-            Self::Timeout { stage, .. } => f.write_str(match stage {
-                Stage::Resolve => "timed out looking up the host",
-                Stage::Connect => "timed out connecting",
-                Stage::Tls => "timed out setting up TLS",
-                Stage::Connector => "timed out in the connector",
-                Stage::Upgrade => "timed out waiting for the upgrade",
+            Self::UpgradeTimeout => f.write_str("timed out waiting for the upgrade"),
+            Self::ConnectorTimeout(error) => f.write_str(match error.connect_stage() {
+                Some(ConnectStage::Resolve) => "timed out looking up the host",
+                Some(ConnectStage::Dial) => "timed out connecting",
+                Some(ConnectStage::Tls) => "timed out setting up TLS",
+                Some(ConnectStage::Pool) => "timed out waiting for the pool",
+                _ => "timed out in the connector",
             }),
         }
     }
@@ -795,7 +754,8 @@ where
             | Self::Certificate(e)
             | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
-            Self::Timeout { source, .. } => source.as_ref().map(|e| e as _),
+            Self::UpgradeTimeout => None,
+            Self::ConnectorTimeout(error) => Some(error),
             Self::Refused(_) => None,
         }
     }
