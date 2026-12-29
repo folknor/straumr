@@ -840,7 +840,7 @@ decide about that makes one connector with `new` and hands out clones.
 ### Name lookups
 
 Under an HTTP client or a WebSocket dialer, `HttpConnector` goes by what that has
-set: `Config::resolver`, `limits.dns`, `limits.attempt_delay` and `tcp_keepalive`
+set: `dial.resolver`, `dial.dns`, `dial.attempt_delay` and `dial.keepalive`
 of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
 `with_tcp_keepalive` of `straumr-ws`.
 
