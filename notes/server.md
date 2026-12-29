@@ -448,12 +448,6 @@ Put parser progress into `../exchange::UploadPump`, updated where it already see
 
 **Outbox capacity is a caller convention.** `blocking::Stream::write` asks for room and slices application data. `outbox::push` extends the queue with the remaining wire bytes without checking the limit. That operation is also used below the transport and TLS adapters. The documented floor is BLOCK and one TLS write may exceed the setting. The current callers and single caller-thread tracking matter. This is not evidence of unrestricted queued output through the public Stream. Give an admitted write a reservation consumed at enqueue, with explicit bounded TLS overhead. Test repeated writes with no progress, transition between caller and pump, close, and a TLS record crossing the limit. Keep effective_session_output in the public settings tests.
 
-## SRV-098 - The in-memory exchange collects any amount
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**App::exchange accumulates all output.** In `drive.rs`, both Memory write entry points extend the same unbounded Vec. The public method warns that replies must be finite. Even a finite response or series of responses may be arbitrarily large. The in-memory HTTP/1 source can keep producing without socket backpressure. Offer a bounded collector and a streaming sink, with both protocol adapters using one fallible append. Test exact fit, overflow across replies and a producer that keeps yielding. `memory_link` also leaks a boxed Memory per test fixture, including its output. Have tests own the fixture and lend it or implement the link on an owned value. A test-source rule can prevent reintroduction of Box::leak here.
-
 ## SRV-099 - The drivers, parking and output are not split where ownership passes
 
 *Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
@@ -462,7 +456,7 @@ Put parser progress into `../exchange::UploadPump`, updated where it already see
 
 Model protocol provenance explicitly. `drive::drive` reduces TLS metadata to encrypted and chosen booleans. `runtime::Ready::from` intentionally gives a custom accept hook no TLS metadata, even if it returns a TLS stream. `Http2::prior_knowledge` expressly includes this case. Distinguish a known handshake result, a clear listener and an opaque caller or hook. Permit an explicit handoff of negotiated metadata through the hook. Keep prior knowledge opt-in and preserve the distinct Http2Off and Http2Unsupported errors. Do not infer anything about a hook's transport from its Rust stream type.
 
-Move the blocking socket adapter beside Direct, the memory adapter beside exchange, and the response plan beside stage and blocks. Put `Chunks` with reader adapters. Its use of `sync::terminal` for a purely asynchronous stream shows that terminal error normalization belongs with source errors. Import BLOCK from its actual owner. Tokio currently reaches through `crate::blocking::endpoint::first` to a re-export from `straumr_time::sockets`. Use that shared owner directly. Keep `../goodbye::close`, `../exchange::Exchange`, `UploadPump`, `Pace` and core `BodyLength` as the owners of the rules they already implement.
+Move the blocking socket adapter beside Direct and the response plan beside stage and blocks. Put `Chunks` with reader adapters. Its use of `sync::terminal` for a purely asynchronous stream shows that terminal error normalization belongs with source errors. Import BLOCK from its actual owner. Tokio currently reaches through `crate::blocking::endpoint::first` to a re-export from `straumr_time::sockets`. Use that shared owner directly. Keep `../goodbye::close`, `../exchange::Exchange`, `UploadPump`, `Pace` and core `BodyLength` as the owners of the rules they already implement.
 
 **Split the blocking driver at ownership transfers**
 

@@ -1,4 +1,4 @@
-use super::*;
+use super::{memory::Memory, *};
 use crate::clock::hand;
 use crate::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 
@@ -13,14 +13,13 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
         let state = Arc::new(state);
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let (mut upload, mut body) = Upload::new(&Config::default(), true, Arc::clone(&state));
-        let mut wire = Memory(&[], Vec::new(), Phase::Setup);
+        let mut wire = Memory(&[], Vec::new(), None);
         let mut conn = ServerConn::new();
         let failed = if phase == Phase::Continue {
             // No head has been parsed, so the parser refuses 100 Continue.
-            block_on(upload.interim(&mut &mut wire, &mut conn, Deadline::NEVER)).unwrap_err()
+            block_on(upload.interim(&mut wire, &mut conn, Deadline::NEVER)).unwrap_err()
         } else {
-            let full =
-                block_on(receive(&mut &mut wire, &mut conn, Deadline::NEVER, 0)).unwrap_err();
+            let full = block_on(receive(&mut wire, &mut conn, Deadline::NEVER, 0)).unwrap_err();
             upload.astray(full.at(phase))
         };
         drop(upload);
@@ -62,10 +61,11 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
     });
     let get = |nth| format!("GET /{nth} HTTP/1.1\r\nHost: a\r\n\r\n");
     let gets = [1, 1, 2, 1].map(get).concat();
-    let mut wire = Memory(gets.as_bytes(), Vec::new(), Phase::Setup);
+    let mut bytes = Vec::new();
+    let wire = Memory(gets.as_bytes(), &mut bytes, None);
     let mut info = ContextInfo::default();
     block_on(drive(
-        &mut wire,
+        wire,
         &app,
         &Config::default(),
         &mut info,
@@ -76,7 +76,7 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
         &threads,
     ))
     .unwrap();
-    let out = String::from_utf8(wire.1).unwrap();
+    let out = String::from_utf8(bytes).unwrap();
     let statuses: Vec<_> = out.split("HTTP/1.1 ").skip(1).map(|r| &r[..3]).collect();
     assert_eq!(statuses, ["503", "503", "200", "503"], "{out}");
     assert_eq!(out.matches("\r\n\r\nok").count(), 1, "{out}");
@@ -123,13 +123,14 @@ fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
             ..Config::default()
         };
         let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabcd";
-        let mut wire = Memory(post, Vec::new(), Phase::Setup);
+        let mut observed = Phase::Setup;
+        let wire = Memory(post, Vec::new(), Some(&mut observed));
         let mut info = ContextInfo::default();
         let threads = Threads::shared();
         let whose = Whose::default();
-        let served = Box::pin(drive(&mut wire, &app, &cfg, &mut info, whose, &threads));
+        let served = Box::pin(drive(wire, &app, &cfg, &mut info, whose, &threads));
         assert!(block_on(futures_lite::future::poll_once(served)).is_none());
-        assert_eq!(wire.2, phase);
+        assert_eq!(observed, phase);
     }
 }
 
