@@ -171,11 +171,10 @@ async fn receive<T>(
             }
             let failed = match read {
                 Asked::Ready(Ok(n)) if n > 0 => {
-                    let chunk = chunk.get(..n);
-                    let Some(chunk) = chunk else {
+                    if straumr_base::Transfer::Read.check(chunk.len(), n).is_err() {
                         return Poll::Ready(Err(Cut::Failed(io::ErrorKind::InvalidData.into())));
                     };
-                    if let Some(result) = parse(chunk) {
+                    if let Some(result) = parse(&chunk[..n]) {
                         return Poll::Ready(Ok((result, loss)));
                     }
                     None
@@ -427,7 +426,12 @@ pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Resul
             }
             match ready!(io.poll_write(cx, bytes)) {
                 Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
-                Ok(n) => bytes = bytes.get(n..).ok_or(ErrorKind::InvalidData)?,
+                Ok(n) => {
+                    straumr_base::Transfer::Write
+                        .check(bytes.len(), n)
+                        .map_err(|_| ErrorKind::InvalidData)?;
+                    bytes = &bytes[n..];
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }

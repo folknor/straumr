@@ -96,7 +96,13 @@ impl OpeningIo for DialIo {
         Some(&mut self.remaining)
     }
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.call(|io| checked_count(io.poll_read(cx, chunk), chunk.len()))
+        self.call(|io| {
+            checked_count(
+                straumr_base::Transfer::Read,
+                io.poll_read(cx, chunk),
+                chunk.len(),
+            )
+        })
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
@@ -104,7 +110,13 @@ impl OpeningIo for DialIo {
             State::Clean(io) => State::Outstanding(io),
             other => other,
         };
-        self.call(|io| checked_count(io.poll_write(cx, bytes), bytes.len()))
+        self.call(|io| {
+            checked_count(
+                straumr_base::Transfer::Write,
+                io.poll_write(cx, bytes),
+                bytes.len(),
+            )
+        })
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -100,7 +100,7 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
     assert!(matches!(server.poll(), Ok(Event::Close(None))));
     server.start_ending(Duration::ZERO);
     assert!(!server.should_close_transport());
-    server.advance_output(usize::MAX).unwrap();
+    server.advance_output(server.output().len()).unwrap();
     assert!(server.should_close_transport());
     assert_eq!(server.next_deadline(), None);
     assert_eq!(server.close_deadline(), Some(Millis(5000)));
@@ -110,7 +110,7 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
     let mut client = Connection::try_client().unwrap();
     assert_eq!(client.feed(&[0x88, 0]), 2);
     assert!(matches!(client.poll(), Ok(Event::Close(None))));
-    client.advance_output(usize::MAX).unwrap();
+    client.advance_output(client.output().len()).unwrap();
     assert!(!client.transport_end(Drain::Drained));
     assert!(client.transport_end(Drain::Abandoned));
     assert_eq!(client.on_time(Millis(7)), Ok(Tick::Nothing));
@@ -316,7 +316,7 @@ fn test_output_advance_compacts_written_prefix() {
         conn.memory_in_use()
             <= 2 * (budget + usize::try_from(Limits::CONTROL_HEADROOM).unwrap()) + OUT_COMPACT
     );
-    conn.advance_output(usize::MAX).unwrap();
+    conn.advance_output(conn.output().len()).unwrap();
     assert!(conn.output().is_empty());
 }
 
@@ -483,7 +483,7 @@ fn protocol_contract_release_abandoned_input() {
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     conn.feed_all(&[masked(8, true, b""), masked(1, true, b"ignored")].concat());
     assert!(matches!(conn.poll(), Ok(Event::Close(None))));
-    conn.advance_output(usize::MAX).unwrap();
+    conn.advance_output(conn.output().len()).unwrap();
     conn.release_memory();
     assert_eq!(conn.memory_in_use(), 0);
     assert_eq!(conn.feed(b"ignored"), 0);
@@ -538,7 +538,7 @@ fn an_unwritten_pong_ends_with_the_peers_close() {
     for (written, left) in [(0, &b""[..]), (1, b"\x01p")] {
         let mut conn = Connection::server();
         conn.close(CloseCode::NORMAL, "").unwrap();
-        conn.advance_output(usize::MAX).unwrap();
+        conn.advance_output(conn.output().len()).unwrap();
         conn.feed_all(&wire);
         assert!(matches!(conn.poll(), Ok(Event::Ping(b"p"))));
         assert_eq!(conn.output(), b"\x8a\x01p");
@@ -546,7 +546,7 @@ fn an_unwritten_pong_ends_with_the_peers_close() {
         assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
         // A frame that has begun to leave is never cut.
         assert_eq!(conn.output(), left);
-        conn.advance_output(usize::MAX).unwrap();
+        conn.advance_output(conn.output().len()).unwrap();
         assert!(conn.should_close_transport());
     }
 }
@@ -576,7 +576,7 @@ fn a_deferred_pong_never_follows_the_last_close() {
             Ok(Event::Close(_)) | Err(WsError::UnmaskedFrame)
         ));
         assert_eq!(conn.output(), [&before[..], &close].concat());
-        conn.advance_output(usize::MAX).unwrap();
+        conn.advance_output(conn.output().len()).unwrap();
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());
     }
@@ -704,7 +704,7 @@ fn receive_promotes_full_reads_only_and_keeps_partial_control() {
     wire.push(ping[0]);
     assert_eq!(wire.len(), window);
     conn.read_buf().copy_from_slice(&wire);
-    conn.commit(window);
+    conn.commit(window).unwrap();
     assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.read_buf().len(), 2 * window - 1);
@@ -793,7 +793,7 @@ fn an_uncommitted_input_window_is_never_freed() {
             } else {
                 assert_eq!(conn.read_buf().len(), 4096);
             }
-            conn.commit(ping.len());
+            conn.commit(ping.len()).unwrap();
             assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
         }
     }
@@ -806,12 +806,12 @@ fn an_input_window_grows_within_a_message_whatever_retain_is() {
     // It ends with the window, between two fragments.
     let first = masked(2, false, &[1; 4096 - 8]);
     conn.read_buf().copy_from_slice(&first);
-    conn.commit(first.len());
+    conn.commit(first.len()).unwrap();
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.read_buf().len(), 8192);
     assert_eq!(conn.feed(&masked(9, true, b"hi")), 8);
     assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
-    conn.advance_output(usize::MAX).unwrap();
+    conn.advance_output(conn.output().len()).unwrap();
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.read_buf().len(), 8192);
     assert_eq!(conn.feed(&masked(0, true, b"")), 6);
@@ -832,7 +832,7 @@ fn receive_large_frames_use_bounded_intermediate_storage() {
             let n = rest.len().min(buf.len());
             assert_ne!(n, 0);
             buf[..n].copy_from_slice(&rest[..n]);
-            conn.commit(n);
+            conn.commit(n).unwrap();
             reads += 1;
             rest = &rest[n..];
             if rest.is_empty() {

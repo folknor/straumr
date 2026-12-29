@@ -12,6 +12,13 @@ use crate::{PolicyRefusal, close::CloseCode, message::MessageKind};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CallRefusal {
+    /// More output claimed than was available.
+    OutputCount {
+        /// Bytes available in the queue.
+        offered: usize,
+        /// Bytes the caller claimed.
+        reported: usize,
+    },
     /// A raw header has more than three reserved bits.
     ReservedBits,
     /// A payload length exceeds the wire range.
@@ -48,6 +55,10 @@ pub enum CallRefusal {
 impl fmt::Display for CallRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::OutputCount { offered, reported } => write!(
+                f,
+                "reported {reported} output bytes for {offered} available"
+            ),
             Self::ControlTooLong => {
                 f.write_str("cannot send a control frame payload over 125 bytes")
             }
@@ -765,7 +776,8 @@ impl Error {
         match e {
             WsError::Refused(reason) => match reason {
                 CallRefusal::CloseAlreadySent | CallRefusal::ConnectionFailed => Self::Closed,
-                CallRefusal::ControlTooLong
+                CallRefusal::OutputCount { .. }
+                | CallRefusal::ControlTooLong
                 | CallRefusal::CloseCodeNotSendable
                 | CallRefusal::FragmentedControl
                 | CallRefusal::InvalidLength

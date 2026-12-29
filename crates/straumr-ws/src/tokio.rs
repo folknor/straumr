@@ -502,7 +502,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let (result, again, loss) = turn.watch_read(true, |cx| stream.poll_read(cx, &mut buf));
             let n = buf.filled().len();
             if matches!(result, Poll::Ready(Ok(()))) {
-                conn.commit(n);
+                conn.commit(n).expect("ReadBuf bounds the read");
             }
             (result, again, loss, n)
         } else {

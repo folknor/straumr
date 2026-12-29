@@ -65,7 +65,7 @@ fn next(conn: &mut Connection, stream: &mut Peer) -> Got {
                 if n == 0 {
                     conn.feed_eof();
                 } else {
-                    conn.commit(n);
+                    conn.commit(n).unwrap();
                 }
             }
         }

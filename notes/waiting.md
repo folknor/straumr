@@ -74,22 +74,6 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 # Sockets
 
-## WAIT-023 - A count beyond the buffer is trusted, clamped or refused, by crate
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Byte count contracts differ after upgrade.** Dial's `checked_count` rejects impossible counts with InvalidData on both adapters. Shared opening send and receive also check bounds. Generic blocking `take_in` passes the reported count to `commit`, which clamps to the remaining allocation, potentially larger than the limited slice offered. Both generic pumps pass write counts to `Driver::wrote`, where queue advancement silently clamps them. This concerns a misbehaving stream implementation. Centralize checked progress at the offered slice boundary, including `both_ways`, before updating counters or buffers. Extend `tests/dial_goodbye.rs::a_dialled_stream_rejects_impossible_byte_counts` to generic adapters and a limited read.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-dial::checked_count protects DialIo, dial/blocking::Stream and dial/tokio::Stream. opening::receive uses get(..n) and opening::send uses get(n..) to reject impossible counts even on supplied streams. Those opening checks defend the same invariant at separate boundaries. After upgrade, blocking::take_in commits n directly and Driver::wrote advances n directly for blocking and Tokio writes. Connection::commit and Queue::advance clamp to available storage. The read feedback can thus report more bytes than were offered, especially when the search slice is shorter than the spare buffer. An overreported write can look like successful progress. Tokio ReadBuf already bounds initialized reads.
-
-This concerns a misbehaving local I/O implementation. Make the adapter produce a count checked against the actual offered slice before changing engine state, with a separate EOF or WriteZero result. Reuse that contract in opening and dial. tests/dial_goodbye.rs covers the dialled case. Include supplied streams and a shortened late read in the same contract tests.
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Separate calls maintain transport accounting.** read_buf and commit, and output and advance_output, communicate by convention. Both counts clamp to available space. advance_output clears the stall clock on a positive argument before determining how many bytes actually moved. `tests/backpressure.rs` pins saturation of huge counts. Use borrowed read/write windows with checked completion and update the clock from the actual delta. Keep a separate successful flush signal. Test overcounts, empty output and zero progress. This is an invariant across calls on one mutable connection. I saw no shared protocol mutex held across a suspension. The lock classes in locks.rs belong to dial and split drivers.
-
 ## WAIT-024 - A prepared socket relies on options that nobody looks at
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*

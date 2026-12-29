@@ -403,8 +403,13 @@ impl io::Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let until = self.until(Way::Read, self.read_timeout);
         let io = &mut self.connected.io;
-        let poll =
-            |cx: &mut Context<'_>| checked_count(Pin::new(&mut *io).poll_read(cx, buf), buf.len());
+        let poll = |cx: &mut Context<'_>| {
+            checked_count(
+                straumr_base::Transfer::Read,
+                Pin::new(&mut *io).poll_read(cx, buf),
+                buf.len(),
+            )
+        };
         let suspended = self.waits.suspended();
         // TLS below stays pending when it finds that its output is lost, and says so beside that.
         let news = || self.waits.news_of_loss(&until);
@@ -437,7 +442,13 @@ impl io::Read for Stream {
 
 impl io::Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output(|io, cx| checked_count(io.poll_write(cx, buf), buf.len()))
+        self.output(|io, cx| {
+            checked_count(
+                straumr_base::Transfer::Write,
+                io.poll_write(cx, buf),
+                buf.len(),
+            )
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {

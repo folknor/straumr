@@ -584,7 +584,7 @@ impl Connection {
     /// let mut conn = straumr_ws::Connection::server();
     /// let frame = [0x89, 0x80, 0, 0, 0, 0]; // masked empty Ping
     /// conn.read_buf()[..6].copy_from_slice(&frame);
-    /// conn.commit(6);
+    /// conn.commit(6).unwrap();
     /// assert!(matches!(conn.poll().unwrap(), straumr_ws::Event::Ping(b"")));
     /// ```
     pub fn read_buf(&mut self) -> &mut [u8] {
@@ -596,21 +596,22 @@ impl Connection {
         self.reader.spare(limits.input_buffer())
     }
 
-    /// Records that `n` bytes were written into [`read_buf`](Self::read_buf).
+    /// Records input from [`read_buf`](Self::read_buf). Excess counts leave the buffer unchanged.
     ///
     /// # Examples
     ///
     /// See [`read_buf`](Self::read_buf).
-    pub fn commit(&mut self, n: usize) {
+    pub fn commit(&mut self, n: usize) -> Result<(), straumr_base::BadCount> {
         if !self.writer.phase.accepts_input() {
-            return;
+            return straumr_base::Transfer::Read.check(0, n).map(drop);
         }
-        let before = self.reader.filled;
-        self.reader.filled = before.saturating_add(n).min(self.reader.input.len());
-        let written = self.reader.filled - before;
+        let written =
+            straumr_base::Transfer::Read.check(self.reader.input.len() - self.reader.filled, n)?;
+        self.reader.filled += written;
         // Filling a short tail over several reads is not a full read.
         self.reader.promote = written != 0 && written == self.reader.input.len();
         self.reader.appended(written);
+        Ok(())
     }
 
     /// Records that the transport closed. Before the closing handshake

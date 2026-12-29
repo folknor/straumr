@@ -659,3 +659,31 @@ fn the_end_of_an_open_connection_is_its_users_business() {
     let events = given.seen.events.lock().unwrap();
     assert_eq!(*events, [Event::StreamGone; 2]);
 }
+
+#[test]
+fn a_supplied_stream_rejects_impossible_byte_counts() {
+    struct Excess;
+    impl Read for Excess {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Ok(buf.len() + 1)
+        }
+    }
+    impl Write for Excess {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len() + 1)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let socket =
+        || blocking::WebSocket::from_upgraded(Excess, &[], straumr_ws::Connection::server());
+    for error in [
+        socket().read().unwrap_err(),
+        socket().send_text("x").unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, straumr_ws::Error::Io(ref cause) if cause.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+}

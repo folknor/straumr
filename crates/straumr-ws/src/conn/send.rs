@@ -306,7 +306,7 @@ impl OutputQueue {
 
     fn advance(&mut self, n: usize) -> Result<(), WsError> {
         let before = self.out_pos;
-        self.out_pos = self.out_pos.saturating_add(n).min(self.out.len());
+        self.out_pos += n;
         self.bytes_out = self
             .bytes_out
             .saturating_add((self.out_pos - before) as u64);
@@ -733,6 +733,7 @@ impl Connection {
     ///
     /// # Errors
     ///
+    /// Excess counts leave the queue and stall clock unchanged.
     /// The bytes remain written if appending an owed Pong fails. The
     /// connection ends and reports that failure here exactly once.
     ///
@@ -745,6 +746,13 @@ impl Connection {
     /// assert_eq!(conn.output(), b"bc");
     /// ```
     pub fn advance_output(&mut self, n: usize) -> Result<(), WsError> {
+        let offered = self.output().len();
+        if n > offered {
+            return Err(WsError::Refused(CallRefusal::OutputCount {
+                offered,
+                reported: n,
+            }));
+        }
         if n > 0 {
             self.output_moved();
         }

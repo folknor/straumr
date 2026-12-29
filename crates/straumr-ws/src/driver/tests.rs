@@ -153,7 +153,7 @@ fn search_charges_attempts_and_parses_the_last_byte() {
     ));
     for byte in CLOSE {
         d.conn.read_buf()[0] = *byte;
-        d.conn.commit(1);
+        d.conn.commit(1).unwrap();
     }
     d.read(
         LATE,

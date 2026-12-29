@@ -4,7 +4,7 @@ impl Driver {
     /// the engine queue. Only a subsequent successful flush clears it.
     pub(crate) fn wrote(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<usize>) {
         turn.wrote = true;
-        match result {
+        match straumr_base::Transfer::Write.count(self.conn.output().len(), result) {
             Ok(0) => self.write_error(now, turn, io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 if let Err(error) = self.conn.advance_output(n) {

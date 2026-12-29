@@ -627,7 +627,7 @@ proptest! {
                 Op::Close => conn.close(straumr_ws::CloseCode::NORMAL, "bye"),
                 Op::Drain(n) => {
                     written.extend_from_slice(&before[..n.min(before.len())]);
-                    conn.advance_output(n).unwrap();
+                    conn.advance_output(n.min(before.len())).unwrap();
                     Ok(())
                 }
                 Op::PeerPing => {

@@ -98,7 +98,10 @@ impl ::tokio::io::AsyncRead for Stream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let read = Pin::new(&mut self.connected.io).poll_read(cx, buf.initialize_unfilled());
-        let n = ready!(poll_stream(checked_count(read, buf.remaining()), cx))?;
+        let n = ready!(poll_stream(
+            checked_count(straumr_base::Transfer::Read, read, buf.remaining()),
+            cx
+        ))?;
         buf.advance(n);
         Poll::Ready(Ok(()))
     }
@@ -111,7 +114,10 @@ impl ::tokio::io::AsyncWrite for Stream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let written = Pin::new(&mut self.connected.io).poll_write(cx, buf);
-        poll_stream(checked_count(written, buf.len()), cx)
+        poll_stream(
+            checked_count(straumr_base::Transfer::Write, written, buf.len()),
+            cx,
+        )
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

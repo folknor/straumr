@@ -396,7 +396,10 @@ impl<S: Read + Write> WebSocket<S> {
                 Step::Need(Request::Read(ReadPlan::Discard)) => {
                     let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
                     let mut chunk = [0; crate::tuning::STACK_READ];
-                    let read = calls.read.within_io(bound, || self.stream.read(&mut chunk));
+                    let read = calls.read.within_io(bound, || {
+                        straumr_base::Transfer::Read
+                            .count(chunk.len(), self.stream.read(&mut chunk))
+                    });
                     let result = self.unless_due(&mut calls, ReadFeedback::of(read));
                     self.heard(turn, ReadPlan::Discard, result)?;
                 }
@@ -522,7 +525,8 @@ impl<S: Read + Write> WebSocket<S> {
             return ReadFeedback::NoRoom;
         }
         let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
-        let mut read = || self.stream.read(&mut buf[..size]);
+        let mut read =
+            || straumr_base::Transfer::Read.count(size, self.stream.read(&mut buf[..size]));
         let (read, loss) = match (bounded, known) {
             (false, _) => (read(), None),
             (true, false) => read_until_loss(read),
@@ -530,7 +534,7 @@ impl<S: Read + Write> WebSocket<S> {
         };
         let read = ReadFeedback::of(read);
         match read {
-            ReadFeedback::Bytes(n) => self.driver.conn.commit(n),
+            ReadFeedback::Bytes(n) => self.driver.conn.commit(n).expect("checked read window"),
             // Each read that finds nothing gives the buffer back, and the next one makes another.
             // That is bounded by the calls of the stream, and costs little beside one that goes to
             // the system. To read onto the stack first, as the Tokio driver does, would save the

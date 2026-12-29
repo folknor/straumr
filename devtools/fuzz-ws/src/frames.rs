@@ -71,7 +71,7 @@ fn run(conn: &mut Connection, pieces: &[&[u8]], all: bool) -> (Vec<Seen>, Vec<u8
                 };
                 seen.push(event);
                 out.extend_from_slice(conn.output());
-                conn.advance_output(usize::MAX).unwrap();
+                conn.advance_output(conn.output().len()).unwrap();
             }
             if rest.is_empty() || n == 0 {
                 break;
@@ -79,7 +79,7 @@ fn run(conn: &mut Connection, pieces: &[&[u8]], all: bool) -> (Vec<Seen>, Vec<u8
         }
     }
     out.extend_from_slice(conn.output());
-    conn.advance_output(usize::MAX).unwrap();
+    conn.advance_output(conn.output().len()).unwrap();
     (seen, out)
 }
 
@@ -200,7 +200,8 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
                 conn.on_time(Millis(now)).map(drop)
             }
             10 => {
-                conn.advance_output(n).unwrap();
+                let excess = n > conn.output().len();
+                assert_eq!(conn.advance_output(n).is_err(), excess);
                 Ok(())
             }
             11 => {

@@ -465,9 +465,15 @@ use tokio::Relay;
 
 /// Reject impossible counts before recording a successful poll or advancing
 /// a caller's buffer. The connector supplies the stream in all three adapters.
-fn checked_count(result: Poll<io::Result<usize>>, offered: usize) -> Poll<io::Result<usize>> {
+fn checked_count(
+    transfer: straumr_base::Transfer,
+    result: Poll<io::Result<usize>>,
+    offered: usize,
+) -> Poll<io::Result<usize>> {
     match result {
-        Poll::Ready(Ok(n)) if n > offered => Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
+        Poll::Ready(Ok(n)) if transfer.check(offered, n).is_err() => {
+            Poll::Ready(Err(io::ErrorKind::InvalidData.into()))
+        }
         other => other,
     }
 }

@@ -494,18 +494,22 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
 }
 
 #[test]
-fn test_commit_and_advance_huge_counts_saturate() {
+fn test_commit_and_advance_reject_excess_without_progress() {
     let mut conn = Connection::server();
     let _ = conn.read_buf();
-    conn.commit(1);
-    conn.commit(usize::MAX);
-    assert!(conn.read_buf().is_empty() || conn.state() == State::Open);
+    conn.commit(1).unwrap();
+    let room = conn.read_buf().len();
+    assert!(conn.commit(usize::MAX).is_err());
+    assert_eq!(conn.read_buf().len(), room);
 
     let mut conn = Connection::server();
     conn.send_text("abc").unwrap();
     conn.advance_output(1).unwrap();
-    conn.advance_output(usize::MAX).unwrap();
-    assert!(conn.output().is_empty());
+    assert!(conn.advance_output(conn.output().len()).is_err());
+    assert_eq!(conn.output(), b"\x03abc");
+    conn.advance_output(4).unwrap();
+    assert!(conn.advance_output(1).is_err());
+    conn.advance_output(0).unwrap();
 }
 
 #[test]

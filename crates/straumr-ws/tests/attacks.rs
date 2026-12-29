@@ -543,8 +543,8 @@ fn test_attack_extreme_arguments_never_panic() {
             .unwrap()
             .with_retain(usize::MAX),
     );
-    conn.commit(usize::MAX);
-    conn.advance_output(usize::MAX).unwrap();
+    assert!(conn.commit(usize::MAX).is_err());
+    assert!(conn.advance_output(usize::MAX).is_err());
     let _on_time_result = conn.on_time(Millis(u64::MAX));
     let _send_binary_result = conn.send_binary(&[]);
     let _close_result = conn.close(CloseCode::new(u16::MAX), "");
