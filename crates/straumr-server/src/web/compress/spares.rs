@@ -30,9 +30,22 @@ impl Idle {
     }
 }
 
+struct Charged {
+    bytes: usize,
+    idle: Idle,
+}
+impl From<Idle> for Charged {
+    fn from(idle: Idle) -> Self {
+        Self {
+            bytes: idle.charge(),
+            idle,
+        }
+    }
+}
+
 struct Spares {
     /// The one that was used last is at the end.
-    idle: VecDeque<(usize, Idle)>,
+    idle: VecDeque<Charged>,
     /// The sum of their charges.
     bytes: usize,
 }
@@ -47,26 +60,27 @@ impl Spares {
     }
     /// The last one used that `fits`, which is the likeliest to be in a cache.
     fn take(&mut self, fits: impl Fn(&Idle) -> bool) -> Option<Idle> {
-        let at = self.idle.iter().rposition(|(_, idle)| fits(idle))?;
-        let (charge, idle) = self.idle.remove(at)?;
-        self.bytes -= charge;
-        Some(idle)
+        let at = self.idle.iter().rposition(|entry| fits(&entry.idle))?;
+        let entry = self.idle.remove(at)?;
+        self.bytes -= entry.bytes;
+        Some(entry.idle)
     }
     /// Give those back that it takes the place of. They are freed without the lock.
-    fn keep(&mut self, idle: Idle, charge: usize, budget: usize) -> Vec<(usize, Idle)> {
+    fn keep(&mut self, entry: Charged, budget: usize) -> Vec<Charged> {
+        let charge = entry.bytes;
         let mut gone = Vec::new();
         if charge > budget {
-            gone.push((charge, idle));
+            gone.push(entry);
             return gone;
         }
         while self.bytes > budget - charge
             && let Some(oldest) = self.idle.pop_front()
         {
-            self.bytes -= oldest.0;
+            self.bytes -= oldest.bytes;
             gone.push(oldest);
         }
         self.bytes += charge;
-        self.idle.push_back((charge, idle));
+        self.idle.push_back(entry);
         gone
     }
 }
@@ -78,8 +92,8 @@ pub(super) fn keep(idle: Idle) {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         cores.saturating_mul(SPARE_ENCODERS)
     });
-    let charge = idle.charge();
-    let gone = SPARES.lock().keep(idle, charge, budget);
+    let entry = Charged::from(idle);
+    let gone = SPARES.lock().keep(entry, budget);
     drop(gone);
 }
 
@@ -114,8 +128,29 @@ mod tests {
         let cfg = mzstd::EncoderConfig::default().with_level(level);
         Idle::Zstd(level, Box::new(mzstd::Compressor::new(cfg).unwrap()))
     }
+    fn sized(idle: Idle, bytes: usize) -> Charged {
+        Charged { idle, bytes }
+    }
+
+    #[test]
+    fn charged_bytes_follow_every_return_and_checkout() {
+        let mut spares = Spares::new();
+        for n in 0..80 {
+            if n % 3 == 0 {
+                drop(spares.take(|_| true));
+            } else {
+                drop(spares.keep(sized(at(1), (n * 13) % 47), 35));
+            }
+            assert_eq!(
+                spares.bytes,
+                spares.idle.iter().map(|e| e.bytes).sum::<usize>()
+            );
+            assert!(spares.bytes <= 35);
+        }
+    }
+
     fn levels(spares: &Spares) -> Vec<Option<i32>> {
-        let of = |(_, idle): &(usize, Idle)| match idle {
+        let of = |entry: &Charged| match &entry.idle {
             Idle::Gzip(_) => None,
             Idle::Zstd(level, _) => (1..=22).find(|n| mzstd::Level::try_from(*n) == Ok(*level)),
         };
@@ -126,25 +161,25 @@ mod tests {
     fn the_oldest_make_room_and_the_newest_is_taken() {
         let mut spares = Spares::new();
         for level in [1, 2, 3] {
-            assert!(spares.keep(at(level), 10, 35).is_empty());
+            assert!(spares.keep(sized(at(level), 10), 35).is_empty());
         }
         assert_eq!(levels(&spares), [Some(1), Some(2), Some(3)]);
         // Two have to go for it.
         assert_eq!(
             spares
-                .keep(Idle::Gzip(Box::new(Deflater::new())), 20, 35)
+                .keep(sized(Idle::Gzip(Box::new(Deflater::new())), 20), 35)
                 .len(),
             2
         );
         assert_eq!((levels(&spares), spares.bytes), (vec![Some(3), None], 30));
         // It is larger than everything may be together.
-        assert_eq!(spares.keep(at(19), 36, 35).len(), 1);
+        assert_eq!(spares.keep(sized(at(19), 36), 35).len(), 1);
         assert_eq!(spares.bytes, 30);
 
         assert!(spares.take(|idle| matches!(idle, Idle::Gzip(_))).is_some());
         assert!(spares.take(|idle| matches!(idle, Idle::Gzip(_))).is_none());
         assert_eq!((levels(&spares), spares.bytes), (vec![Some(3)], 10));
-        assert!(spares.keep(at(3), 11, 35).is_empty());
+        assert!(spares.keep(sized(at(3), 11), 35).is_empty());
         assert!(spares.take(|_| true).is_some());
         assert_eq!(spares.bytes, 10, "the last one that came");
     }

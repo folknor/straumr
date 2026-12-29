@@ -59,6 +59,23 @@ enum Setup {
     Gzip { mtime: u32, os: u8 },
     Zstd(ZstdLevel),
 }
+enum Offer {
+    Identity,
+    Encode(Setup),
+}
+impl Compression {
+    fn offer(&self, coding: ContentCoding) -> Option<Offer> {
+        match coding {
+            ContentCoding::Br => None,
+            ContentCoding::Identity => Some(Offer::Identity),
+            ContentCoding::Zstd => Some(Offer::Encode(Setup::Zstd(self.zstd_level))),
+            ContentCoding::Gzip => Some(Offer::Encode(Setup::Gzip {
+                mtime: self.gzip_mtime,
+                os: self.gzip_os,
+            })),
+        }
+    }
+}
 impl Setup {
     fn coding(self) -> ContentCoding {
         match self {
@@ -77,11 +94,14 @@ impl Setup {
     }
     /// What goes out ahead of all that the encoder gives.
     fn head(self, out: &mut Vec<u8>) {
-        if let Self::Gzip { mtime, os } = self {
-            out.extend_from_slice(&[31, 139, 8, 0]);
-            out.extend_from_slice(&mtime.to_le_bytes());
-            // XFL=4 stands for the fastest algorithm.
-            out.extend_from_slice(&[4, os]);
+        match self {
+            Self::Zstd(_) => {}
+            Self::Gzip { mtime, os } => {
+                out.extend_from_slice(&[31, 139, 8, 0]);
+                out.extend_from_slice(&mtime.to_le_bytes());
+                // XFL=4 stands for the fastest algorithm.
+                out.extend_from_slice(&[4, os]);
+            }
         }
     }
     /// All of a body at once.
@@ -418,22 +438,11 @@ impl Reply {
         if !gains && accepts.accept(ContentCoding::Identity) {
             return self;
         }
-        let setup = match accepts.ranked().find(|c| *c != ContentCoding::Br) {
-            Some(ContentCoding::Zstd) => Setup::Zstd(options.zstd_level),
-            Some(ContentCoding::Gzip) => Setup::Gzip {
-                mtime: options.gzip_mtime,
-                os: options.gzip_os,
-            },
-            Some(ContentCoding::Identity) => return self,
-            // It stands in for this reply, and varies by all that this one does.
-            Some(ContentCoding::Br) | None => {
-                let refusal = crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE);
-                let refusal = self
-                    .response
-                    .header_fields()
-                    .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
-                    .fold(refusal, |refusal, (_, value)| refusal.header("vary", value));
-                self.replace(refusal);
+        let setup = match accepts.ranked().find_map(|coding| options.offer(coding)) {
+            Some(Offer::Encode(setup)) => setup,
+            Some(Offer::Identity) => return self,
+            None => {
+                self.replace(super::coding::refusal(Some(&self.response)));
                 return self;
             }
         };

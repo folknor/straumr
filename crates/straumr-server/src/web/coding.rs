@@ -84,11 +84,21 @@ pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<
     Preferences::of(h).ranked()
 }
 
+#[cfg(any(feature = "files", feature = "compression"))]
+pub(super) fn refusal(varies: Option<&crate::Response>) -> crate::Response {
+    let refusal = crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE);
+    match varies {
+        None => refusal.header("vary", "Accept-Encoding"),
+        Some(response) => response
+            .header_fields()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
+            .fold(refusal, |r, (_, value)| r.header("vary", value)),
+    }
+}
+
 #[cfg(feature = "files")]
 pub(super) fn unavailable() -> super::Reply {
-    crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE)
-        .header("vary", "Accept-Encoding")
-        .into()
+    refusal(None).into()
 }
 
 fn weights(h: &RequestHead<'_>) -> [u16; ContentCoding::ALL.len()] {

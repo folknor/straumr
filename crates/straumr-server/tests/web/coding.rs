@@ -2,6 +2,38 @@ use super::*;
 
 #[cfg(feature = "compression")]
 #[test]
+fn compression_skips_brotli_without_losing_later_offers() {
+    let get = |offers: &str| {
+        let h = head(&format!("Accept-Encoding: {offers}, identity;q=0\r\n"));
+        Reply::from(
+            Response::text(straumr_server::FinalStatus::OK, "original").header("vary", "Origin"),
+        )
+        .compress(&h.view())
+    };
+    let refusal = get("br");
+    assert_eq!(refusal.response().status(), 406);
+    assert!(
+        refusal
+            .response()
+            .header_list("vary")
+            .any(|v| v == b"Origin")
+    );
+    assert!(
+        refusal
+            .response()
+            .header_list("vary")
+            .any(|v| v == b"Accept-Encoding")
+    );
+    assert_eq!(
+        get("br, gzip;q=0.5")
+            .response()
+            .header_value("content-encoding"),
+        Some(&b"gzip"[..])
+    );
+}
+
+#[cfg(feature = "compression")]
+#[test]
 fn compression_preserves_policy_and_existing_vary() {
     let denied = head("Accept-Encoding: gzip, identity;q=0\r\n");
     let response = Response::text(straumr_server::FinalStatus::OK, "original")

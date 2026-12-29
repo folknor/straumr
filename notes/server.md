@@ -568,29 +568,11 @@ Separate singleton field access from cookie and authorization helpers in `header
 
 # Compression and files
 
-## SRV-069 - What the dynamic encoder can supply is matched twice, once without effect
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**A dead match alternative.** In `compress_for`, `find(|c| *c != ContentCoding::Br)` makes the following `Some(ContentCoding::Br)` alternative unreachable. The shared None arm is live, and Brotli is live for static files. Select directly into an enum of available dynamic choices with `find_map` and exhaustively match it. Test Brotli alone and Brotli followed by a supported option. I found no basis to delete an entire feature, public API or compatibility module.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Reply::compress_for` skips Br in a predicate and then matches Br together with no choice as a refusal. It maps Gzip and Zstd to `Setup` and `Setup::coding` maps them back for the header. These agree today. Changing only the predicate could turn an unavailable first choice into 406 even when a later usable choice exists. Have an exhaustive offer function return unavailable, identity or a configured encoder whose coding is intrinsic. Rank available offers. Keep the extension map in the disk provider, which really can supply Br. `Setup::head` uses a gzip-only conditional, so a new codec silently gets no wrapper. Make the wrapper decision exhaustive too.
-
-`coding::unavailable` and the no-choice arm in `compress_for` both choose 406 and Vary on Accept-Encoding. They agree on the outcome. Dynamic replacement also copies prior Vary fields and preserves close via `Reply::replace`. Give negotiation one refusal constructor that can retain existing variation metadata. Leave the deliberate no-transform bypass ahead of negotiation. The test `compression_preserves_policy_and_existing_vary` expects that bypass even with identity excluded.
-
 ## SRV-070 - The first encoder that comes back sets the budget of the process
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
 **The first returned encoder selects a process-wide budget.** `compress/spares.rs::keep` samples available parallelism in a function-local OnceLock, silently falls back to one, and multiplies by SPARE_ENCODERS. A first caller with a restricted CPU view, later changes in allocation, or detection failure leave the whole process using that initial allowance. Hosts with many CPUs retain proportionally more memory regardless of memory limits. All apps share eviction and the lock. The cap is on idle charges only, with an estimated SPARE_CHARGE. Live streams keep private encoders. Provide an explicitly shareable pool with a startup byte budget, a visible resolved default and optional admission for live encoder memory. Inject the probe and test failure, high counts and independent pools. Existing tests exercise the deque and a default pair, not the OnceLock decision. The lock already releases evictions before destruction. Keep that property.
-
-## SRV-071 - An encoder and its charge can be given separately
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Charge and encoder can be supplied separately.** `Spares::keep` takes an Idle and an unrelated usize. Production computes the charge first, tests supply artificial numbers. Package the two in a privately constructed charged entry and use a test cost model for synthetic sizes. Assert after each generated take, eviction and rejection that bytes equals the sum and stays within budget. This is a structural opportunity, with no observed accounting mismatch.
 
 ## SRV-072 - The distance slots of DEFLATE are computed twice
 
