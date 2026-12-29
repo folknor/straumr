@@ -132,7 +132,7 @@ impl<'a> Decision<'a> {
         Ok(())
     }
 
-    pub(super) fn try_write_response(&self, out: &mut Vec<u8>) -> Result<(), RequestRefusal> {
+    pub(in crate::server) fn try_write_response(&self, out: &mut Vec<u8>) -> Result<(), RequestRefusal> {
         let mut size = fields::Size(0);
         self.write_fields(&mut size, &[]);
         // budget: max_head: fixed fields plus the selected protocol
