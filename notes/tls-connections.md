@@ -43,14 +43,6 @@ In `refusal.rs`, certificate position, OCSP entry and judgement are interchangea
 
 Generate the known identity and exhaustive placement match from one registry. Give each accepted response context a closed set of decoded cases, including an explicit ignored case where appropriate. Keep the unasked-cookie exception, private CRL handling, unknown request extensions and the ordered raw bytes needed for retry. A universal eager decoder would change which error wins and what peeking requires.
 
-# Handshake messages and keys
-
-## HND-053 - A TLS 1.2 suite and a TLS 1.3 suite have one type
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`crypto/suite.rs` already has a good single row per supported suite. Its result loses information again. `SuiteParams` is a bundle of independently constructible fields, `sig_kind: Option<SigKind>` doubles as the version, `lookup_tls12` and `lookup` return the same type, and `KeySchedule::new` takes any supported ID. Generate `Suite12` with a required authentication family and `Suite13` with its schedule parameters from those rows. Let the common public ID project to one of them. Carry them into `Hello12`, `Asked`, `Round::Retried`, server plans and the schedule. Generate uniqueness checks for wire codes at compile time. `implemented_suites_round_trip_and_partition_by_version` currently exercises the reverse lookup.
-
 # Key logs
 
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject

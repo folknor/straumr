@@ -133,8 +133,8 @@ impl ServerCertificates {
         }
         let key = judge_server(common, name, &self, |key| {
             // The leaf's key family must match the suite's signature half.
-            let kind = hello.suite.sig_kind;
-            if kind.is_none() || SigKind::of(key) != kind {
+            let kind = hello.suite.authentication();
+            if SigKind::of(key) != Some(kind) {
                 return Err(ProtocolFault::CertificateSuite.into());
             }
             match key {

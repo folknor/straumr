@@ -34,7 +34,7 @@ use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 #[cfg(test)]
 use crate::tls::crypto::sign::LeafRsaForm;
-use crate::tls::crypto::{SuiteParams, Transcript};
+use crate::tls::crypto::{Suite12, Transcript};
 use crate::tls::plan::{Request12, ServerPlan};
 use crate::tls::{
     Error, HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, ProtocolVersion,
@@ -64,7 +64,7 @@ pub(crate) struct ServerConfig12 {
     /// or 1.3-capable clients abort with `illegal_parameter`.
     pub(crate) supports_tls13: bool,
     /// Supported suites in server preference order, resolved once at configuration.
-    pub(crate) cipher_suites: Vec<SuiteParams>,
+    pub(crate) cipher_suites: Vec<Suite12>,
     /// The groups accepted, best first, as its plan has them.
     pub(crate) groups: Vec<NamedGroup>,
     /// What is asked of a client that has to authenticate.
@@ -80,7 +80,7 @@ impl ServerConfig12 {
         );
         let mut plan = ServerPlan::of_defaults(crate::tls::Versions::Tls12);
         let kind = identity.signing.tls12.as_ref().map(|cap| cap.source);
-        plan.suites.retain(|suite| suite.sig_kind == kind);
+        plan.suites.retain(|suite| suite.authentication() == kind);
         Self::new(Arc::default(), Arc::new(identity), &plan)
     }
 
@@ -98,7 +98,7 @@ impl ServerConfig12 {
             // The sentinel is about what the server could have done.
             supports_tls13: plan.versions != crate::tls::Versions::Tls12,
 
-            cipher_suites: plan.suites(ProtocolVersion::TLSv1_2),
+            cipher_suites: plan.suites12(),
             groups: crate::tls::groups::wire12(&plan.groups),
         }
     }

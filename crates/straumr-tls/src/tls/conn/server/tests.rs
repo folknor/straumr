@@ -87,7 +87,12 @@ fn rfc8448_server_hello_byte_exact() {
     // The trace negotiates AES-128-GCM, whatever this CPU would prefer, and
     // X25519, though its client supports P-384 as well.
     let mut config = test_server_config().with_groups(alloc::vec![NamedGroup::X25519]);
-    config.cipher_suites = alloc::vec![crate::tls::SupportedCipherSuite::Aes128GcmSha256.params()];
+    config.cipher_suites = alloc::vec![
+        crate::tls::SupportedCipherSuite::Aes128GcmSha256
+            .params()
+            .tls13()
+            .unwrap()
+    ];
     let mut server = ServerConnection::new(config, rng);
 
     // Frame the ClientHello as a plaintext handshake record and feed it.

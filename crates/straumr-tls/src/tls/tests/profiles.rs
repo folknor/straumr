@@ -992,8 +992,11 @@ fn the_exact_terms_of_each_server_profile() {
             ServerEngine::Both { tls13, tls12 } => (tls13, Some(tls12)),
             ServerEngine::Tls12(_) => panic!("no TLS 1.3"),
         };
-        let ids =
-            |suites: &[crate::tls::crypto::SuiteParams]| suites.iter().map(|s| s.id).collect();
+        fn ids<T>(
+            suites: &[crate::tls::crypto::SuiteParams<T>],
+        ) -> Vec<crate::tls::SupportedCipherSuite> {
+            suites.iter().map(|s| s.id).collect()
+        }
         let old = old.map(|old| {
             // As it is on the wire. There is one list, for both.
             let hello = Connection::client(&peer(TLSv1_2, &roots).build().unwrap());

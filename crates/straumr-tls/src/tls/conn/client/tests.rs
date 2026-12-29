@@ -62,7 +62,7 @@ impl ClientConnection {
             extensions: offered.offer.extensions(),
             server: Box::new(ServerKeys {
                 schedule: KeySchedule::handshake(
-                    suite.id,
+                    suite,
                     crate::tls::crypto::kex::tls13::Shared::fixture(&[0; 32]),
                     &Secret::from([0; 32]),
                 )

@@ -170,8 +170,9 @@ impl Offer {
         } else {
             handshake_schemes(wanted.signatures, v13)
         };
-        let has =
-            |kind| negotiable != Versions::Tls13 && suites.iter().any(|s| s.sig_kind == Some(kind));
+        let has = |kind| {
+            negotiable != Versions::Tls13 && suites.iter().any(|s| s.authentication() == Some(kind))
+        };
 
         let old_rsa: Vec<_> = SCHEMES
             .into_iter()
@@ -219,7 +220,7 @@ impl Offer {
             },
             cipher_suites: suites
                 .iter()
-                .filter(|s| signs(s.sig_kind))
+                .filter(|s| signs(s.authentication()))
                 .map(|s| s.id)
                 .collect(),
             signature_schemes: SCHEMES.into_iter().filter(listed).collect(),
@@ -259,7 +260,7 @@ impl ServerPlan {
     /// one that a client could make, if the server asks for certificates.
     pub(crate) fn new(wanted: &Wanted<'_>, kind: Option<SigKind>) -> Result<Self, ConfigError> {
         let mut suites = wanted.suites();
-        suites.retain(|s| s.sig_kind.is_none_or(|needed| Some(needed) == kind));
+        suites.retain(|s| s.authentication().is_none_or(|needed| Some(needed) == kind));
         let versions = wanted.negotiable(&suites)?;
         // The groups can rule out TLS 1.2 even when the key and suites allow it.
         suites.retain(|s| versions.each().contains(&s.version()));
@@ -274,9 +275,19 @@ impl ServerPlan {
         })
     }
 
-    pub(crate) fn suites(&self, version: ProtocolVersion) -> Vec<SuiteParams> {
-        let of = |s: &&SuiteParams| s.version() == version;
-        self.suites.iter().filter(of).copied().collect()
+    pub(crate) fn suites12(&self) -> Vec<super::crypto::Suite12> {
+        self.suites
+            .iter()
+            .copied()
+            .filter_map(SuiteParams::tls12)
+            .collect()
+    }
+    pub(crate) fn suites13(&self) -> Vec<super::crypto::Suite13> {
+        self.suites
+            .iter()
+            .copied()
+            .filter_map(SuiteParams::tls13)
+            .collect()
     }
 }
 
@@ -424,7 +435,7 @@ mod tests {
     fn offer(plan: &Offer) -> (Versions, bool, bool, Vec<u16>) {
         let kind = |kind| {
             let mut suites = plan.cipher_suites.iter();
-            suites.any(|s| s.params().sig_kind == Some(kind))
+            suites.any(|s| s.params().authentication() == Some(kind))
         };
         let schemes = plan
             .signature_schemes

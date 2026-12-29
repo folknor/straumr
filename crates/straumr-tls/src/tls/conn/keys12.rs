@@ -8,7 +8,7 @@ use crate::tls::crypto::prf::{
     ExporterInput, Randoms, extended_master_secret, finished_verify_data, master_secret,
     tls12_exporter, verify_finished,
 };
-use crate::tls::crypto::{Sender, SuiteParams, Transcript};
+use crate::tls::crypto::{Sender, Suite12, Transcript};
 use crate::tls::keylog::KeyLog;
 use crate::tls::secret::MasterSecret;
 use alloc::boxed::Box;
@@ -20,7 +20,7 @@ use straumr_crypto::Zeroizing;
 /// both randoms.
 #[derive(Clone, Copy)]
 pub(crate) struct Hello12 {
-    pub(super) suite: SuiteParams,
+    pub(super) suite: Suite12,
     pub(super) client_random: Random,
     pub(super) server_random: Random,
     /// RFC 7627 §5.1: the client offered `extended_master_secret` and the server echoed it.

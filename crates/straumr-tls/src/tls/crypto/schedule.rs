@@ -33,7 +33,7 @@
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::aead::RecordCrypter;
-use super::suite::SupportedCipherSuite;
+use super::suite::Suite13;
 use crate::tls::{Error, ExporterFault};
 use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
@@ -397,7 +397,7 @@ pub(crate) struct ApplicationSecrets {
 
 impl KeySchedule {
     pub(crate) fn handshake(
-        suite: SupportedCipherSuite,
+        suite: Suite13,
         shared: super::kex::tls13::Shared,
         transcript: &Secret,
     ) -> (Self, HandshakeSecrets) {
@@ -427,8 +427,7 @@ struct Chain {
 
 impl Chain {
     /// Starts the schedule of a suite at the Early Secret.
-    fn new(suite: SupportedCipherSuite) -> Self {
-        let suite = suite.params();
+    fn new(suite: Suite13) -> Self {
         Self {
             aead: suite.aead,
             secret: suite.hash.early_secret(),
@@ -558,7 +557,12 @@ mod tests {
             "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
         ));
 
-        let mut ks = Chain::new(SupportedCipherSuite::Aes128GcmSha256);
+        let mut ks = Chain::new(
+            crate::tls::SupportedCipherSuite::Aes128GcmSha256
+                .params()
+                .tls13()
+                .unwrap(),
+        );
 
         // Early Secret.
         assert_eq!(

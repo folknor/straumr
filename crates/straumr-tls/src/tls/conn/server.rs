@@ -22,7 +22,7 @@ use crate::tls::codec::{
 };
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::{
-    KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content, kex,
+    KeySchedule, Secret, Suite13, TrafficSecret, Transcript, certificate_verify_content, kex,
 };
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 use crate::tls::plan::{Request13, ServerPlan};
@@ -65,7 +65,7 @@ pub(crate) struct ServerConfig {
     /// group. With none in common the handshake fails.
     pub(crate) groups: Vec<NamedGroup>,
     /// Supported suites in server preference order, resolved once at configuration.
-    pub(crate) cipher_suites: Vec<SuiteParams>,
+    pub(crate) cipher_suites: Vec<Suite13>,
     /// What is asked of a client that has to authenticate.
     pub(crate) request: Request13,
 }
@@ -105,7 +105,7 @@ impl ServerConfig {
             chain_ocsp_responses,
 
             groups: crate::tls::groups::wire(&plan.groups),
-            cipher_suites: plan.suites(ProtocolVersion::TLSv1_3),
+            cipher_suites: plan.suites13(),
         }
     }
 
@@ -184,7 +184,7 @@ pub(crate) enum ServerState {
 pub(crate) struct Asked {
     /// `message_hash(Hash(CH1)) || HRR` (RFC 8446 §4.4.1).
     transcript: Transcript,
-    suite: SuiteParams,
+    suite: Suite13,
     pub(super) group: NamedGroup,
     first: Ch1Immutable,
     /// The second hello is answered from the same protocols.
@@ -617,7 +617,7 @@ fn ask_again<R: RngCore + CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
     mut transcript: Transcript,
     first: Ch1Immutable,
-    suite: SuiteParams,
+    suite: Suite13,
     group: NamedGroup,
     alpn: AlpnList,
 ) -> Step<Server13<R>> {
@@ -664,7 +664,7 @@ fn start_flight<R: RngCore + CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
     ch: &ClientHello,
     mut transcript: Transcript,
-    suite: SuiteParams,
+    suite: Suite13,
     share: ClientShare<'_>,
     retried: bool,
     wants: &Wanted,
@@ -695,7 +695,7 @@ fn start_flight<R: RngCore + CryptoRng>(
     cx.observed.suite = Some(suite.id);
 
     let th = transcript.current_hash();
-    let (schedule, secrets) = KeySchedule::handshake(suite.id, answer.shared, &th);
+    let (schedule, secrets) = KeySchedule::handshake(suite, answer.shared, &th);
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
         log.log_handshake_secrets(&ch.random, &secrets);
     }

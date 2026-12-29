@@ -42,7 +42,26 @@ impl SigKind {
 
 /// The parameters of a supported TLS cipher suite.
 #[derive(Copy, Clone)]
-pub(crate) struct SuiteParams {
+pub(crate) struct SuiteParams<V = Family> {
+    fields: Parameters,
+    family: V,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Family {
+    Tls12(SigKind),
+    Tls13,
+}
+pub(crate) type Suite12 = SuiteParams<SigKind>;
+pub(crate) type Suite13 = SuiteParams<()>;
+impl<V> core::ops::Deref for SuiteParams<V> {
+    type Target = Parameters;
+    fn deref(&self) -> &Parameters {
+        &self.fields
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Parameters {
     pub(crate) id: SupportedCipherSuite,
     /// The wire identifier.
     pub(crate) suite: CipherSuite,
@@ -50,8 +69,6 @@ pub(crate) struct SuiteParams {
     pub(crate) hash: HashAlg,
     /// The record-protection AEAD.
     pub(crate) aead: AeadAlgorithm,
-    /// The TLS 1.2 authentication family, when fixed by the suite.
-    pub(crate) sig_kind: Option<SigKind>,
     /// The IANA suite name.
     pub(crate) name: &'static str,
 }
@@ -98,43 +115,78 @@ macro_rules! implemented_suites {
         }
 
         const SUITES: [SuiteParams; SupportedCipherSuite::ALL.len()] = [
-            $(SuiteParams {
+            $(SuiteParams {family:$sig,fields:Parameters{
                 id: SupportedCipherSuite::$variant,
                 suite: CipherSuite::$wire,
                 hash: HashAlg::$hash,
                 aead: AeadAlgorithm::$aead,
-                sig_kind: $sig,
                 name: $name,
-            },)+
+            }},)+
         ];
     };
 }
 
 implemented_suites! {
-    Aes128GcmSha256 => (AES_128_GCM_SHA256, Sha256, Aes128Gcm, None, "TLS_AES_128_GCM_SHA256"),
-    Aes256GcmSha384 => (AES_256_GCM_SHA384, Sha384, Aes256Gcm, None, "TLS_AES_256_GCM_SHA384"),
-    ChaCha20Poly1305Sha256 => (CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, None, "TLS_CHACHA20_POLY1305_SHA256"),
-    EcdheEcdsaAes128GcmSha256 => (TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, Sha256, Aes128Gcm, Some(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
-    EcdheRsaAes128GcmSha256 => (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, Sha256, Aes128Gcm, Some(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
-    EcdheEcdsaChaCha20Poly1305Sha256 => (TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Some(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
-    EcdheRsaChaCha20Poly1305Sha256 => (TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Some(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
-    EcdheEcdsaAes256GcmSha384 => (TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, Sha384, Aes256Gcm, Some(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"),
-    EcdheRsaAes256GcmSha384 => (TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, Sha384, Aes256Gcm, Some(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
+    Aes128GcmSha256 => (AES_128_GCM_SHA256, Sha256, Aes128Gcm, Family::Tls13, "TLS_AES_128_GCM_SHA256"),
+    Aes256GcmSha384 => (AES_256_GCM_SHA384, Sha384, Aes256Gcm, Family::Tls13, "TLS_AES_256_GCM_SHA384"),
+    ChaCha20Poly1305Sha256 => (CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Family::Tls13, "TLS_CHACHA20_POLY1305_SHA256"),
+    EcdheEcdsaAes128GcmSha256 => (TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, Sha256, Aes128Gcm, Family::Tls12(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+    EcdheRsaAes128GcmSha256 => (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, Sha256, Aes128Gcm, Family::Tls12(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+    EcdheEcdsaChaCha20Poly1305Sha256 => (TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Family::Tls12(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+    EcdheRsaChaCha20Poly1305Sha256 => (TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20Poly1305, Family::Tls12(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
+    EcdheEcdsaAes256GcmSha384 => (TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, Sha384, Aes256Gcm, Family::Tls12(SigKind::Ecdsa), "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"),
+    EcdheRsaAes256GcmSha384 => (TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, Sha384, Aes256Gcm, Family::Tls12(SigKind::Rsa), "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
 }
 
-impl core::fmt::Debug for SuiteParams {
+const _: () = {
+    let mut i = 0;
+    while i < SUITES.len() {
+        let mut j = 0;
+        while j < i {
+            assert!(SUITES[i].fields.suite.codepoint() != SUITES[j].fields.suite.codepoint());
+            j += 1;
+        }
+        i += 1;
+    }
+};
+impl<V> core::fmt::Debug for SuiteParams<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.name)
     }
 }
 
+impl Suite12 {
+    pub(crate) fn authentication(self) -> SigKind {
+        self.family
+    }
+}
 impl SuiteParams {
     pub(crate) const fn version(self) -> ProtocolVersion {
-        if self.sig_kind.is_some() {
-            ProtocolVersion::TLSv1_2
-        } else {
-            ProtocolVersion::TLSv1_3
+        match self.family {
+            Family::Tls12(_) => ProtocolVersion::TLSv1_2,
+            Family::Tls13 => ProtocolVersion::TLSv1_3,
         }
+    }
+    pub(crate) fn tls12(self) -> Option<Suite12> {
+        match self.family {
+            Family::Tls12(family) => Some(SuiteParams {
+                fields: self.fields,
+                family,
+            }),
+            Family::Tls13 => None,
+        }
+    }
+    pub(crate) fn tls13(self) -> Option<Suite13> {
+        match self.family {
+            Family::Tls13 => Some(SuiteParams {
+                fields: self.fields,
+                family: (),
+            }),
+            Family::Tls12(_) => None,
+        }
+    }
+    pub(crate) fn authentication(self) -> Option<SigKind> {
+        self.tls12().map(Suite12::authentication)
     }
 }
 
@@ -146,8 +198,8 @@ impl SupportedCipherSuite {
     }
 }
 
-pub(crate) fn lookup_tls12(suite: CipherSuite) -> Option<SuiteParams> {
-    lookup_any(suite).filter(|params| params.version() == ProtocolVersion::TLSv1_2)
+pub(crate) fn lookup_tls12(suite: CipherSuite) -> Option<Suite12> {
+    lookup_any(suite).and_then(SuiteParams::tls12)
 }
 
 /// Registry lookup for any implemented suite.
@@ -156,8 +208,8 @@ pub(crate) fn lookup_any(suite: CipherSuite) -> Option<SuiteParams> {
 }
 
 /// Looks up the parameters for a TLS 1.3 wire suite.
-pub(crate) fn lookup(suite: CipherSuite) -> Option<SuiteParams> {
-    lookup_any(suite).filter(|params| params.version() == ProtocolVersion::TLSv1_3)
+pub(crate) fn lookup(suite: CipherSuite) -> Option<Suite13> {
+    lookup_any(suite).and_then(SuiteParams::tls13)
 }
 
 /// Every suite of a version, in the order an endpoint prefers them when no
@@ -217,6 +269,11 @@ mod tests {
             );
             let params = suite.params();
             assert_eq!(lookup_any(params.suite).unwrap().id, suite);
+            assert_eq!(
+                lookup_tls12(params.suite).is_some(),
+                suite.version() == ProtocolVersion::TLSv1_2
+            );
+            assert_ne!(params.tls12().is_some(), params.tls13().is_some());
             assert_eq!(params.name, suite.name());
             assert!(
                 default_suites(suite.version())

@@ -56,7 +56,7 @@ fn auto_server_p384_serves_tls13_and_tls12() {
         // order, signed under the key's own scheme.
         let suite = c12.negotiated_cipher_suite().unwrap();
         assert_eq!(
-            suite.params().sig_kind,
+            suite.params().authentication(),
             Some(crate::tls::crypto::SigKind::Ecdsa)
         );
         assert_eq!(

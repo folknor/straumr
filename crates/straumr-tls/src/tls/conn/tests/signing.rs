@@ -51,7 +51,7 @@ fn tls12_p384_identities_both_ends() {
         crate::tls::crypto::default_suites(ProtocolVersion::TLSv1_2)[0].id
     );
     assert_eq!(
-        suite.params().sig_kind,
+        suite.params().authentication(),
         Some(crate::tls::crypto::SigKind::Ecdsa)
     );
     let scheme = Some(SignatureScheme::ECDSA_SECP384R1_SHA384);

@@ -25,7 +25,7 @@ use crate::tls::codec::{
 use crate::tls::crypto::kex::tls13::{ClientExchange, Shares};
 use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{
-    KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content,
+    KeySchedule, Secret, Suite13, TrafficSecret, Transcript, certificate_verify_content,
     lookup_suite,
 };
 use crate::tls::opts::{ClientCommon, EngineIdentity};
@@ -159,7 +159,7 @@ pub(crate) struct Offered {
 pub(super) enum Round {
     First(Transcript<()>, ClientExchange),
     /// RFC 8446 section 4.1.4 pins the suite even on a cookie-only retry.
-    Retried(Transcript, SuiteParams, Shares),
+    Retried(Transcript, Suite13, Shares),
 }
 
 /// The ServerHello fixed the keys of the handshake.
@@ -517,7 +517,7 @@ fn on_server_hello(
 
     transcript.update(message.raw());
     let th = transcript.current_hash();
-    let (schedule, secrets) = KeySchedule::handshake(suite.id, shared, &th);
+    let (schedule, secrets) = KeySchedule::handshake(suite, shared, &th);
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
         log.log_handshake_secrets(&offered.offer.random(), &secrets);
     }
