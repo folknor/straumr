@@ -29,7 +29,7 @@
 //! ```
 //! use straumr_http_core::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 //!
-//! let mut encoder = Encoder::new(4096);
+//! let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 //! let mut block = Vec::new();
 //! encoder.encode(
 //!     [
@@ -38,9 +38,9 @@
 //!         HeaderField::sensitive(b"x-token", b"s3cret"),
 //!     ],
 //!     &mut block,
-//! );
+//! ).unwrap();
 //!
-//! let mut decoder = Decoder::new(4096);
+//! let mut decoder = Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 //! let mut list = HeaderList::new(8 * 1024);
 //! decoder.decode(&block, &mut list)?;
 //! assert_eq!(list.get(":status"), Some(&b"200"[..]));
@@ -63,6 +63,22 @@ use std::fmt;
 pub use decoder::Decoder;
 pub use encoder::Encoder;
 pub(crate) use int::MAX_TABLE_SIZE;
+
+/// Local table capacity representable in an HPACK size update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSize(usize);
+impl TableSize {
+    pub const INITIAL: Self = Self(crate::h2::frame::INITIAL_HEADER_TABLE_SIZE as usize);
+    pub const ZERO: Self = Self(0);
+    #[must_use]
+    pub const fn new(bytes: usize) -> Option<Self> {
+        if bytes <= MAX_TABLE_SIZE as usize {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+}
 
 use crate::h2::error::ErrorCode;
 use crate::redact::{Hidden, Name};
@@ -271,7 +287,7 @@ impl Stored {
 ///
 /// // ":method: GET" twice is 2 * (7 + 3 + 32) = 84 bytes.
 /// let mut list = HeaderList::new(83);
-/// Decoder::new(4096).decode(b"\x82\x82", &mut list)?;
+/// Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL).decode(b"\x82\x82", &mut list)?;
 /// assert!(list.is_oversized());
 /// assert_eq!(list.size(), 84);
 /// assert_eq!(list.len(), 1);

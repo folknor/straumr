@@ -37,7 +37,7 @@
 //! let mut wire = straumr_http_core::H2_PREFACE.to_vec();
 //! frame::settings_frame(&[], 16_384, &mut wire)?;
 //! let mut block = Vec::new();
-//! Encoder::new(4096).encode(
+//! Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL).encode(
 //!     [
 //!         HeaderField::new(b":method", b"GET"),
 //!         HeaderField::new(b":scheme", b"https"),
@@ -45,7 +45,7 @@
 //!         HeaderField::new(b":path", b"/hello"),
 //!     ],
 //!     &mut block,
-//! );
+//! ).unwrap();
 //! let stream = StreamId::new(1).unwrap();
 //! frame::encode(
 //!     &Frame::Headers { stream, end_stream: true, end_headers: true, priority: None, fragment: &block, padding: None },
@@ -1334,8 +1334,14 @@ impl<R: Role> Connection<R> {
             unread_answers: BTreeSet::new(),
             // Both directions start at 4096. Even an increased limit
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
-            decoder: Decoder::new(frame::INITIAL_HEADER_TABLE_SIZE as usize),
-            encoder: Encoder::new(config.encoder_table_size as usize),
+            decoder: Decoder::new(
+                crate::h2::hpack::TableSize::new(frame::INITIAL_HEADER_TABLE_SIZE as usize)
+                    .expect("valid HPACK table size"),
+            ),
+            encoder: Encoder::new(
+                crate::h2::hpack::TableSize::new(config.encoder_table_size as usize)
+                    .expect("valid HPACK table size"),
+            ),
             list: HeaderList::new(config.get_max_header_list_size() as usize),
             block: Vec::new(),
             outbound: Vec::new(),
@@ -2442,8 +2448,10 @@ impl<R: Role> Connection<R> {
                         return Err(ConnErrorKind::Protocol(Violation::UnsolicitedSettingsAck));
                     }
                     self.settings_unacked -= 1;
-                    self.decoder
-                        .set_max_size(self.config.header_table_size as usize);
+                    self.decoder.set_max_size(
+                        crate::h2::hpack::TableSize::new(self.config.header_table_size as usize)
+                            .expect("valid HPACK table size"),
+                    );
                     return Ok((Step::Nothing, Paid::by(Bound::Once)));
                 }
                 let paid = if first {

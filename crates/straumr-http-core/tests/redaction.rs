@@ -253,8 +253,12 @@ fn http2_connections_and_events_show_no_text() {
 #[test]
 fn hpack_shows_no_text() {
     hidden("hpack", |mark| {
-        let mut encoder = Encoder::new(256);
-        let mut decoder = Decoder::new(256);
+        let mut encoder = Encoder::new(
+            straumr_http_core::h2::hpack::TableSize::new(256).expect("valid HPACK table size"),
+        );
+        let mut decoder = Decoder::new(
+            straumr_http_core::h2::hpack::TableSize::new(256).expect("valid HPACK table size"),
+        );
         let mut list = HeaderList::new(4096);
         let mut shown = Vec::new();
         // More than the tables hold, so that some of it is evicted and still
@@ -263,7 +267,7 @@ fn hpack_shows_no_text() {
             let mut block = Vec::new();
             let name = format!("x-{i}");
             let field = HeaderField::new(name.as_bytes(), mark.as_bytes());
-            encoder.encode([field], &mut block);
+            encoder.encode([field], &mut block).unwrap();
             decoder.decode(&block, &mut list).unwrap();
             assert_eq!(list.get(&name), Some(mark.as_bytes()));
             shown.extend(both(&encoder));

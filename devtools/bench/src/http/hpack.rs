@@ -92,7 +92,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         values.push(value);
     }
 
-    let mut decoder = Decoder::new(TABLE);
+    let mut decoder = Decoder::new(
+        straumr_http_core::h2::hpack::TableSize::new(TABLE).expect("valid HPACK table size"),
+    );
     let mut list = HeaderList::new(BUDGET);
     for block in [&seed, &block] {
         decoder

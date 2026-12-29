@@ -590,10 +590,12 @@ mod tests {
 
     fn list(fields: &[(&[u8], &[u8])]) -> HeaderList {
         let mut block = vec![];
-        Encoder::new(0).encode(
-            fields.iter().map(|(n, v)| HeaderField::new(n, v)),
-            &mut block,
-        );
+        Encoder::new(crate::h2::hpack::TableSize::ZERO)
+            .encode(
+                fields.iter().map(|(n, v)| HeaderField::new(n, v)),
+                &mut block,
+            )
+            .unwrap();
         let mut l = HeaderList::new(64 * 1024);
         initial_decoder().decode(&block, &mut l).unwrap();
         l
@@ -1059,7 +1061,9 @@ mod tests {
             HeaderField::new(b"set-cookie", b"a=1"),
         ];
         let mut block = vec![];
-        Encoder::new(0).encode(sent, &mut block);
+        Encoder::new(crate::h2::hpack::TableSize::ZERO)
+            .encode(sent, &mut block)
+            .unwrap();
         let mut l = HeaderList::new(64 * 1024);
         initial_decoder().decode(&block, &mut l).unwrap();
         let size = l.size();

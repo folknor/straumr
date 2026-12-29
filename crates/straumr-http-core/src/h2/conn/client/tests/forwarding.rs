@@ -151,7 +151,7 @@ fn a_mark_on_host_goes_on_with_the_authority() {
             .chain(authority.map(|mark| field(b":authority", mark)))
             .chain(host.map(|mark| field(b"host", mark))),
             &mut block,
-        );
+        ).unwrap();
         let mut wire = vec![];
         frame::encode(
             &Frame::Headers {

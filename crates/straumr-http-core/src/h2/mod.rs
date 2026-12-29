@@ -38,11 +38,17 @@ mod tests {
     }
 
     pub(super) fn initial_encoder() -> hpack::Encoder {
-        hpack::Encoder::new(frame::INITIAL_HEADER_TABLE_SIZE as usize)
+        hpack::Encoder::new(
+            crate::h2::hpack::TableSize::new(frame::INITIAL_HEADER_TABLE_SIZE as usize)
+                .expect("valid HPACK table size"),
+        )
     }
 
     pub(super) fn initial_decoder() -> hpack::Decoder {
-        hpack::Decoder::new(frame::INITIAL_HEADER_TABLE_SIZE as usize)
+        hpack::Decoder::new(
+            crate::h2::hpack::TableSize::new(frame::INITIAL_HEADER_TABLE_SIZE as usize)
+                .expect("valid HPACK table size"),
+        )
     }
 
     /// For tests that need to poll the next event themselves.

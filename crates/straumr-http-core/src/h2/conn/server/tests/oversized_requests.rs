@@ -109,7 +109,9 @@ fn an_answered_431_keeps_the_tables_in_step() {
         assert!(run(&mut conn, &wire).is_empty());
         let _ = reader.read(&mut conn);
         // From here the first block must begin with an update.
-        reader.dec.set_max_size(100);
+        reader
+            .dec
+            .set_max_size(crate::h2::hpack::TableSize::new(100).expect("valid HPACK table size"));
         // Both updates and the status added, then its entry by index.
         let blocks: [&[u8]; 2] = [b"\x20\x3f\x45\x48\x03431", b"\xbe"];
         for (stream, block) in [1, 3].into_iter().zip(blocks) {

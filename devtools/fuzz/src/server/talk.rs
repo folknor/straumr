@@ -363,7 +363,7 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
     let mut wire = H2_PREFACE.to_vec();
     let settings = [&[0, 4][..], &window.to_be_bytes()].concat();
     wire.extend(h2::built(4, 0, 0, &settings));
-    let mut encoder = Encoder::new(4096);
+    let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut client = Client2 {
         server: h2::Server::new(),
         dealt: (0, 0, 0),
@@ -393,7 +393,7 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
             fields.push(HeaderField::new(b"expect", b"100-continue"));
         }
         let mut block = Vec::new();
-        encoder.encode(fields, &mut block);
+        encoder.encode(fields, &mut block).unwrap();
         let end = u8::from(!upload);
         if ask.shape & 16 != 0 {
             let (first, rest) = block.split_at(block.len() / 2);

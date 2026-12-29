@@ -16,7 +16,7 @@ use straumr_http_core::h2::{
 /// cut and is in neither block.
 fn hpack(data: &[u8], marks: &mut Marks) {
     const BUDGET: usize = 16 * 1024;
-    let mut decoder = Decoder::new(4096);
+    let mut decoder = Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut list = HeaderList::new(BUDGET);
     let Some((&split, data)) = data.split_first() else {
         return;

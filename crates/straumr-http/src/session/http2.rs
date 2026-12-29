@@ -487,9 +487,12 @@ mod tests {
             panic!("expected HEADERS");
         };
         let mut list = HeaderList::new(REQUEST_LIST_BUDGET);
-        Decoder::new(INITIAL_HEADER_TABLE_SIZE as usize)
-            .decode(fragment, &mut list)
-            .unwrap();
+        Decoder::new(
+            straumr_http_core::h2::hpack::TableSize::new(INITIAL_HEADER_TABLE_SIZE as usize)
+                .expect("valid HPACK table size"),
+        )
+        .decode(fragment, &mut list)
+        .unwrap();
         let fields: Vec<_> = list.iter().filter(|f| !f.name.starts_with(b":")).collect();
         assert_eq!(
             fields,
@@ -561,13 +564,18 @@ mod tests {
             }
             let mut wire = Vec::new();
             frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
-            let mut encoder = Encoder::new(INITIAL_HEADER_TABLE_SIZE as usize);
+            let mut encoder = Encoder::new(
+                straumr_http_core::h2::hpack::TableSize::new(INITIAL_HEADER_TABLE_SIZE as usize)
+                    .expect("valid HPACK table size"),
+            );
             let kept = HeaderField::new(b"a", b"kept");
             let status = HeaderField::new(b":status", b"200");
             let mut sizes = Vec::new();
             for (stream, last) in [(1, Some(HeaderField::sensitive(name, value))), (3, None)] {
                 let mut block = Vec::new();
-                encoder.encode([status, kept].into_iter().chain(last), &mut block);
+                encoder
+                    .encode([status, kept].into_iter().chain(last), &mut block)
+                    .unwrap();
                 sizes.push(block.len());
                 let parts: Vec<_> = block.chunks(DEFAULT_MAX_FRAME_SIZE as usize).collect();
                 for (at, fragment) in parts.iter().enumerate() {
@@ -629,10 +637,15 @@ mod tests {
         let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut wire = Vec::new();
         frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
-        let mut encoder = Encoder::new(INITIAL_HEADER_TABLE_SIZE as usize);
+        let mut encoder = Encoder::new(
+            straumr_http_core::h2::hpack::TableSize::new(INITIAL_HEADER_TABLE_SIZE as usize)
+                .expect("valid HPACK table size"),
+        );
         let mut respond = |stream: StreamId, status: &[u8], wire: &mut Vec<u8>| {
             let mut fragment = Vec::new();
-            encoder.encode([HeaderField::new(b":status", status)], &mut fragment);
+            encoder
+                .encode([HeaderField::new(b":status", status)], &mut fragment)
+                .unwrap();
             let frame = Frame::Headers {
                 stream,
                 end_stream: true,
@@ -718,13 +731,18 @@ mod tests {
         // Huffman coding would make this longer, so it goes out as it is.
         let value = vec![b'~'; 900_000];
         let mut block = Vec::new();
-        Encoder::new(INITIAL_HEADER_TABLE_SIZE as usize).encode(
+        Encoder::new(
+            straumr_http_core::h2::hpack::TableSize::new(INITIAL_HEADER_TABLE_SIZE as usize)
+                .expect("valid HPACK table size"),
+        )
+        .encode(
             [
                 HeaderField::new(b":status", b"200"),
                 HeaderField::new(b"a", &value),
             ],
             &mut block,
-        );
+        )
+        .unwrap();
         let mut wire = Vec::new();
         frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
         let stream = StreamId::new(1).unwrap();
@@ -791,9 +809,12 @@ mod tests {
                 panic!("expected HEADERS");
             };
             let mut list = HeaderList::new(REQUEST_LIST_BUDGET);
-            Decoder::new(INITIAL_HEADER_TABLE_SIZE as usize)
-                .decode(fragment, &mut list)
-                .unwrap();
+            Decoder::new(
+                straumr_http_core::h2::hpack::TableSize::new(INITIAL_HEADER_TABLE_SIZE as usize)
+                    .expect("valid HPACK table size"),
+            )
+            .decode(fragment, &mut list)
+            .unwrap();
             let target = |name, value| HeaderField {
                 name,
                 value,

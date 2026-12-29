@@ -45,7 +45,7 @@ proptest! {
         hpack::huffman::encode(&payload,&mut coded);
         hpack::huffman::decode(&coded,&mut decoded).unwrap();
         prop_assert_eq!(&payload,&decoded);
-        let mut decoder = hpack::Decoder::new(256);
+        let mut decoder = hpack::Decoder::new(straumr_http_core::h2::hpack::TableSize::new(256).expect("valid HPACK table size"));
         let mut fields = hpack::HeaderList::new(512);
         let _decode_result = decoder.decode(&payload,&mut fields);
         prop_assert!(decoder.table_size() <= 256);

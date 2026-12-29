@@ -870,7 +870,7 @@ fn headers(
     enc.encode(
         fields.iter().map(|(n, v)| HeaderField::new(n, v)),
         &mut block,
-    );
+    ).unwrap();
     let mut wire = vec![];
     frame::encode(
         &Frame::Headers {

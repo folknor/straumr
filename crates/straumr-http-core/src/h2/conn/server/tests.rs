@@ -36,10 +36,12 @@ impl Client {
 
     fn block(&mut self, fields: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut block = vec![];
-        self.enc.encode(
-            fields.iter().map(|(n, v)| HeaderField::new(n, v)),
-            &mut block,
-        );
+        self.enc
+            .encode(
+                fields.iter().map(|(n, v)| HeaderField::new(n, v)),
+                &mut block,
+            )
+            .unwrap();
         block
     }
 
@@ -860,7 +862,7 @@ fn test_stream_cap_refuses_and_keeps_hpack_in_step() {
     // Only now does the client know that the slot is free.
     assert_eq!(reader.read(&mut conn).len(), 1);
     let mut c2 = Client::bare();
-    c2.enc = std::mem::replace(&mut c.enc, Encoder::new(0));
+    c2.enc = std::mem::replace(&mut c.enc, Encoder::new(crate::h2::hpack::TableSize::ZERO));
     c2.headers(
         5,
         &[
@@ -1404,7 +1406,7 @@ fn test_request_event_lends_the_received_section() {
     ];
     let mut client = Client::new();
     let mut block = vec![];
-    client.enc.encode(sent, &mut block);
+    client.enc.encode(sent, &mut block).unwrap();
     let _ = client.frame(&Frame::Headers {
         stream: sid(1),
         end_stream: false,
@@ -1563,7 +1565,8 @@ fn an_increased_header_table_limit_takes_effect_on_ack() {
         if ack {
             let _ = c.frame(&Frame::Settings(Settings::ack()));
         }
-        c.enc = Encoder::new(8192);
+        c.enc =
+            Encoder::new(crate::h2::hpack::TableSize::new(8192).expect("valid HPACK table size"));
         c.enc.set_peer_max_size(8192);
         let events = run(&mut conn, &c.get(1, "/").take());
         if ack {

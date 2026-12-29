@@ -92,7 +92,7 @@ struct Sections {
 impl Sections {
     fn new() -> Self {
         Self {
-            decoder: Decoder::new(4096),
+            decoder: Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL),
             list: HeaderList::new(1 << 24),
             open: None,
         }

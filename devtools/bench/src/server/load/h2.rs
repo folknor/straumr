@@ -117,7 +117,7 @@ impl H2 {
             out: H2_PREFACE.to_vec(),
             written: 0,
             flushed: true,
-            decoder: Decoder::new(4096),
+            decoder: Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL),
             fields: HeaderList::new(16 * 1024),
             streams: Vec::new(),
             marks: VecDeque::new(),

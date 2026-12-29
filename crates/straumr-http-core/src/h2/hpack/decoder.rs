@@ -57,7 +57,7 @@ impl DecodedString<'_, '_> {
 /// ```
 /// use straumr_http_core::h2::hpack::{Decoder, HeaderList};
 ///
-/// let mut decoder = Decoder::new(256);
+/// let mut decoder = Decoder::new(straumr_http_core::h2::hpack::TableSize::new(256).expect("valid HPACK table size"));
 /// let mut list = HeaderList::new(4096);
 /// // RFC 7541 C.2.1: a literal field with incremental indexing.
 /// decoder.decode(b"\x40\x0acustom-key\x0dcustom-header", &mut list)?;
@@ -93,7 +93,7 @@ impl Decoder {
     /// A decoder whose peer starts with a dynamic table of `max_size` bytes,
     /// and may use no larger one.
     #[must_use]
-    pub fn new(max_size: usize) -> Self {
+    pub fn new(super::TableSize(max_size): super::TableSize) -> Self {
         Self {
             table: Table::new(max_size),
             max_size,
@@ -129,7 +129,7 @@ impl Decoder {
     /// acknowledged the `SETTINGS` that carried the new value. When the
     /// value is lower than the table's current maximum, the next block must
     /// start with a size update at or under it (RFC 9113 section 4.3.1).
-    pub fn set_max_size(&mut self, max_size: usize) {
+    pub fn set_max_size(&mut self, super::TableSize(max_size): super::TableSize) {
         if max_size < self.table.max() {
             self.must_shrink_to = Some(self.must_shrink_to.map_or(max_size, |m| m.min(max_size)));
         }
@@ -307,7 +307,8 @@ mod tests {
 
     #[test]
     fn oversized_huffman_literals_bound_scratch_and_keep_table_in_step() {
-        let mut decoder = Decoder::new(128);
+        let mut decoder =
+            Decoder::new(crate::h2::hpack::TableSize::new(128).expect("valid HPACK table size"));
         let mut list = HeaderList::new(0);
         decoder.decode(b"\x40\x01x\x01y", &mut list).unwrap();
         let mut block = vec![0x7e]; // reuse x, evict it with a too-large value
@@ -327,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_quiet_decoder_lets_go_of_its_scratch_and_keeps_the_table() {
-        let mut decoder = Decoder::new(4096);
+        let mut decoder = Decoder::new(crate::h2::hpack::TableSize::INITIAL);
         let mut list = HeaderList::new(4096);
         // a: a, both Huffman-coded and indexed.
         decoder.decode(b"\x40\x81\x1f\x81\x1f", &mut list).unwrap();
@@ -342,7 +343,7 @@ mod tests {
 
     #[test]
     fn discarded_huffman_name_still_counts_and_validates_the_value() {
-        let mut decoder = Decoder::new(4096);
+        let mut decoder = Decoder::new(crate::h2::hpack::TableSize::INITIAL);
         let mut list = HeaderList::new(32);
         // Never indexed. Each zero byte sequence of 40 bits decodes to eight '0's.
         let mut block = [&[0x10, 0x8f][..], &[0; 15], &[0x81, 0x1f]].concat();
@@ -413,7 +414,10 @@ mod tests {
                             protocol(1),
                         ]
                         .concat();
-                        let mut decoder = Decoder::new(table);
+                        let mut decoder = Decoder::new(
+                            crate::h2::hpack::TableSize::new(table)
+                                .expect("valid HPACK table size"),
+                        );
                         let mut list = HeaderList::new(0);
                         decoder.decode(&block, &mut list).unwrap();
                         assert!(list.is_oversized() && list.is_empty());
@@ -445,7 +449,9 @@ mod tests {
         let mut list = HeaderList::new(10 + 5 + FIELD_OVERHEAD);
         let host = |n| literal(None, b":authority", &vec![b'h'; n], false);
         let block = [host(5), host(54)].concat();
-        Decoder::new(0).decode(&block, &mut list).unwrap();
+        Decoder::new(crate::h2::hpack::TableSize::ZERO)
+            .decode(&block, &mut list)
+            .unwrap();
         assert_eq!((list.len(), list.is_oversized()), (1, true));
         assert_eq!(lengths(&list), [None, Some(5), None]);
     }
@@ -458,7 +464,9 @@ mod tests {
             for coded in [true, false] {
                 let mut list = HeaderList::new(0);
                 let block = literal(None, name, &[b'a'; 54], coded);
-                Decoder::new(0).decode(&block, &mut list).unwrap();
+                Decoder::new(crate::h2::hpack::TableSize::ZERO)
+                    .decode(&block, &mut list)
+                    .unwrap();
                 assert_eq!(list.size(), name.len() + 54 + FIELD_OVERHEAD);
                 assert!(list.method().is_none());
                 assert_eq!(lengths(&list), [None; 3]);
@@ -475,7 +483,8 @@ mod tests {
             (literal(Some(62), b"", b"websocket", true), 9, 50),
             (literal(Some(62), b"", &[b'p'; 24], true), 24, 0),
         ] {
-            let mut decoder = Decoder::new(64);
+            let mut decoder =
+                Decoder::new(crate::h2::hpack::TableSize::new(64).expect("valid HPACK table size"));
             let mut list = HeaderList::new(0);
             let seed = literal(None, b":protocol", b"x", false);
             decoder.decode(&seed, &mut list).unwrap();

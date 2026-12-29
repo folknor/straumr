@@ -252,16 +252,18 @@ mod tests {
 
         let stream = crate::h2::tests::sid(1);
         let mut block = Vec::new();
-        Encoder::new(0).encode(
-            [
-                HeaderField::new(b":method", b"CONNECT"),
-                HeaderField::new(b":protocol", b"websocket"),
-                HeaderField::new(b":scheme", b"https"),
-                HeaderField::new(b":authority", b"a.example"),
-                HeaderField::new(b":path", b"/"),
-            ],
-            &mut block,
-        );
+        Encoder::new(crate::h2::hpack::TableSize::ZERO)
+            .encode(
+                [
+                    HeaderField::new(b":method", b"CONNECT"),
+                    HeaderField::new(b":protocol", b"websocket"),
+                    HeaderField::new(b":scheme", b"https"),
+                    HeaderField::new(b":authority", b"a.example"),
+                    HeaderField::new(b":path", b"/"),
+                ],
+                &mut block,
+            )
+            .unwrap();
         let mut wire = crate::H2_PREFACE.to_vec();
         frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
         let request = Frame::Headers {

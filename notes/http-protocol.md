@@ -249,19 +249,3 @@ Retain a small conductor that runs one transition and lends its result. Today St
 `h2/mod.rs::codepoints!` owns names and constants only. In `frame/mod.rs`, Frame::kind and parse independently map variants to numbers in opposite directions. Frame::stream, check's on_stream set and parse's need_stream/need_connection calls know the target rules. parse and check separately decide self-dependency, zero increments and priority-update target zero. check_push is already shared. Frame::payload_len, flow_len, parse/unpad and encode separately know the fixed widths and padding overhead. Flag extraction and flag emission are separate matches with fallbacks on emission. Existing round trips and `test_encode_refuses_what_decode_refuses` cover examples. I saw no present mismatch in the shared shapes.
 
 Apply the pattern from 80782dea here. Keep open wire numbers, convert once to KnownFrame or an opaque unknown value that cannot name a known frame. Generate the forward and reverse association from the same rows with duplicate patterns denied. Give each known payload a typed target, flag codec and measured writer. Require exhaustive dispatch for known frames. Keep error scope explicit, including the deliberate difference between self-dependency inside HEADERS and standalone PRIORITY. A wildcard should be confined to classifying a genuinely unknown wire number.
-
-## MSG-083 - Three entry points of HPACK treat a table that is too large differently
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**The public HPACK entry points disagree about excessive sizes.** `Encoder::new` silently caps a local limit at `int::MAX_TABLE_SIZE`. `Decoder::new` and `set_max_size` take any `usize`. The connection rejects an excessive encoder or decoder setting with `InvalidLimit`. The encoder cap is documented, but callers moving between layers get three contracts. Use a checked local table-size type across them. Keep the peer's advertised allowance separate, since taking the lesser of it and local capacity is intentional. Test the last representable size and the next without allocating either table in full.
-
-## MSG-084 - The encoder can write lengths that the decoder refuses
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**The integer limit is one-sided for strings.** `hpack/int.rs::decode` allows four continuation octets. `encode` writes as many as its argument requires. The table cap accounts for the five-bit prefix, but `hpack/encoder.rs::string` has no corresponding check on the chosen literal length. A seven-bit prefix can represent at most 127 + 2^28 - 1 under this decoder policy. The standalone encoder can produce strings its sibling refuses. The connection's incoming list limit does not validate outgoing fields. Either give both sides a common supported integer domain or explicitly document and type the directional difference. Check lengths before `Encoder::begin` consumes pending updates. Integer boundary tests need no large strings.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`hpack/int.rs::decode` bounds continuation bytes, while encode accepts arbitrary usize. Encoder::new caps table updates but string lengths have no corresponding check. At sufficiently large raw string lengths the standalone encoder can produce an integer outside its own decoder's domain. This concerns the standalone API and unusually large local fields. The normal connection list limits are much lower. Make the supported integer domain explicit at preparation time, before changing the encoder table.

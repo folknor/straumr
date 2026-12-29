@@ -47,8 +47,8 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 /// `limit` is the largest dynamic table this side is willing to keep; the
 /// table used is the smaller of that and the peer's
 /// `SETTINGS_HEADER_TABLE_SIZE` (4096 until the peer says otherwise). A
-/// limit of 0 sends every field without the dynamic table. The limit is
-/// capped at 268,435,486 bytes, the largest size update that fits this
+/// limit of 0 sends every field without the dynamic table. The largest accepted limit is
+/// 268,435,486 bytes, the largest size update that fits this
 /// codec's four continuation bytes.
 ///
 /// A field that is marked sensitive, or whose name says it carries a
@@ -62,9 +62,9 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 /// ```
 /// use straumr_http_core::h2::hpack::{Encoder, HeaderField};
 ///
-/// let mut encoder = Encoder::new(4096);
+/// let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 /// let mut block = Vec::new();
-/// encoder.encode([HeaderField::new(b":method", b"GET")], &mut block);
+/// encoder.encode([HeaderField::new(b":method", b"GET")], &mut block).unwrap();
 /// assert_eq!(block, [0x82]); // static index 2
 /// ```
 #[derive(Clone, Debug)]
@@ -79,8 +79,7 @@ pub struct Encoder {
 impl Encoder {
     /// An encoder that keeps a dynamic table of at most `limit` bytes.
     #[must_use]
-    pub fn new(limit: usize) -> Self {
-        let limit = limit.min(int::MAX_TABLE_SIZE as usize);
+    pub fn new(super::TableSize(limit): super::TableSize) -> Self {
         let peer_max = crate::h2::frame::INITIAL_HEADER_TABLE_SIZE as usize;
         let size = limit.min(peer_max);
         Self {
@@ -119,15 +118,28 @@ impl Encoder {
     }
 
     /// Appends the field block for `fields` to `out`.
+    ///
+    /// # Errors
+    ///
+    /// A raw name or value beyond the seven-bit prefix integer domain
+    /// returns [`super::HpackError::IntegerOverflow`] before any update.
     pub fn encode<'f>(
         &mut self,
         fields: impl IntoIterator<Item = HeaderField<'f>>,
         out: &mut Vec<u8>,
-    ) {
-        let mut block = self.begin(out);
+    ) -> Result<(), super::HpackError> {
+        let mut checked = Vec::new();
         for field in fields {
+            if field.name.len().max(field.value.len()) > int::MAX_STRING {
+                return Err(super::HpackError::IntegerOverflow);
+            }
+            checked.push(field);
+        }
+        let mut block = self.begin(out);
+        for field in checked {
             block.field(field);
         }
+        Ok(())
     }
 
     /// Starts a field block at the end of `out`: writes the size updates
