@@ -569,7 +569,7 @@ fn a_failure_names_its_route_and_those_before_it() {
         }
     ));
     let [other] = e.others() else { panic!("{e:?}") };
-    let address = Proxy::parse(&first).unwrap().address();
+    let address = Proxy::parse(&first).unwrap().address().clone();
     assert_eq!(other.route, RouteTaken::Proxy(address));
     assert!(matches!(
         other.error,
