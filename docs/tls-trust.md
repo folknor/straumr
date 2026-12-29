@@ -372,8 +372,8 @@ certificates in it that the peer did not send. Encrypted private keys have limit
 
 | PBES2 profile | PBKDF2 iterations | Salt bytes | Ciphers |
 |---|---|---|---|
-| Default reader | 1,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |
-| Writer | 10,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |
+| Default reader | 1,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |
+| Writer | 10,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |
 
 The writer defaults to HMAC-SHA-256, 600,000 iterations, a 16-byte salt and
 AES-256-GCM. Both profiles also support HMAC-SHA-512. CBC provides no

@@ -108,11 +108,11 @@ fn checked_envelope_profiles() {
     let docs = include_str!("../../../../../docs/tls-trust.md");
     assert!(
         docs.contains(
-            "| Default reader | 1,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |"
+            "| Default reader | 1,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |"
         )
     );
     assert!(
-        docs.contains("| Writer | 10,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |")
+        docs.contains("| Writer | 10,000-10,000,000 | 8-1,024 | AES-256-GCM and AES-256-CBC |")
     );
     let write = Pbes2Limits::WRITE;
     let read = Pbes2Limits::DEFAULT;

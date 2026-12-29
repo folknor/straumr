@@ -86,7 +86,7 @@
 //! | [`OwnedRequestHead`], [`ContextInfo`], [`Peer`] | a copy of that of the request | |
 //! | `Json<T>` (`json`) | the body, last | [`BodyError::status`](crate::BodyError::status) |
 //! | `Form<T>` (`form`) | the body, last | [`BodyError::status`](crate::BodyError::status) |
-//! | `Multipart` (`multipart`) | the body as a form with the route’s multipart limits, last | 415 or 400 |
+//! | `Multipart` (`multipart`) | the body as a form with the route's multipart limits, last | 415 or 400 |
 //! | [`Body`] | the body, still to be read, last | |
 //! | [`Request`] | all of it, last | |
 //!
@@ -509,7 +509,7 @@ impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Form<T> {
             .map(Self)
     }
 }
-/// With the route’s [`CollectionLimits`](super::CollectionLimits). For others take the
+/// With the route's [`CollectionLimits`](super::CollectionLimits). For others take the
 /// [`Request`] and call [`Request::multipart`].
 #[cfg(feature = "multipart")]
 impl<S: Sync> FromRequest<S> for super::multipart::Multipart {

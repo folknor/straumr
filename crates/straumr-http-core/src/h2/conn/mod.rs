@@ -1941,7 +1941,7 @@ impl<R: Role> Connection<R> {
     /// [`ping`](Self::ping) and that of the `PING` of a
     /// [`shutdown`](Self::shutdown). It never goes back.
     /// Only ACKs received after the driver consumes the entire probe count.
-    /// This is the peer’s report, assuming an honest peer and a driver that
+    /// This is the peer's report, assuming an honest peer and a driver that
     /// consumes only output handed to the transport.
     #[must_use]
     pub const fn acknowledged(&self) -> u64 {

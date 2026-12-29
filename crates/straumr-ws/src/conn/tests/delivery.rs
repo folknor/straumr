@@ -68,7 +68,7 @@ fn test_fragments_empty_pieces_delivered() {
 #[test]
 fn all_deliveries_preserve_a_scalar_interrupted_by_control() {
     use crate::Received;
-    let text = "a🙂z";
+    let text = "a\u{1f642}z";
     for cut in 1..text.len() {
         let wire = [
             masked(1, false, &text.as_bytes()[..cut]),

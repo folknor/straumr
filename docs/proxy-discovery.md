@@ -888,7 +888,7 @@ lookup permits and the default delay.
 ### Pooled connections
 
 Each runtime has its own path keys. The same path used on two runtimes takes two
-places in the origin’s shared budget.
+places in the origin's shared budget.
 
 Unless a script could tell the paths of an origin apart, `straumr-http` looks up a route when it opens
 a connection, not when it reuses one. A new connection uses the settings and scripts the resolver has cached,

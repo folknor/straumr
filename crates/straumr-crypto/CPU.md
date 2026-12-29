@@ -27,7 +27,7 @@ Build distributable binaries with the baseline CPU. A global native target
 can generate unsupported instructions outside any guarded function and can
 make a standard feature probe a compile-time constant. The unit test
 `build_stays_within_sandy_bridge` fails a test build compiled with any of the
-later features it lists. It also compares Cargo’s complete set of enabled target
+later features it lists. It also compares Cargo's complete set of enabled target
 features for the test build to the output of its own compiler for the target
 with the Sandy Bridge CPU. These checks apply unless `STRAUMR_NATIVE_BUILD` declares it native
 (see [test environment](https://github.com/folknor/straumr/blob/main/docs/test-environment.md)).
