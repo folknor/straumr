@@ -68,6 +68,7 @@ use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
+use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     CertSigner, Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
@@ -645,7 +646,7 @@ fn json_fixture(dir: &Path) -> Result<u64, Failure> {
     let mut drbg = drbg("straumr-bench/json");
     let mut draw = |below: u64| -> Result<u64, Failure> {
         let mut bytes = [0; 8];
-        drbg.generate(&mut bytes, &[])
+        drbg.try_fill_bytes(&mut bytes)
             .map_err(failed("fixture randomness"))?;
         Ok(u64::from_le_bytes(bytes) % below)
     };

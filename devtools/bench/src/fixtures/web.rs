@@ -40,6 +40,7 @@ use straumr_crypto::der::{
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::pbes2::{self, CipherChoice, Pbes2Params, Prf};
+use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     Certificate, CrlBuilder, CrlReason, DistinguishedName, Extension, GeneralName, KeyUsageBits,
@@ -279,7 +280,7 @@ fn sct_list(serial: u64) -> Result<Extension, Failure> {
     let mut rng = drbg(&format!("straumr-bench/pki/web/sct/{serial}"));
     let mut random = || {
         let mut bytes = [0; 32];
-        rng.generate(&mut bytes, &[])
+        rng.try_fill_bytes(&mut bytes)
             .map(|()| bytes)
             .map_err(failed("fixture randomness"))
     };
@@ -429,7 +430,7 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
             break;
         }
         let mut serial = [0; 16];
-        rng.generate(&mut serial, &[])
+        rng.try_fill_bytes(&mut serial)
             .map_err(failed("fixture randomness"))?;
         // Positive, and all of one length.
         serial[0] = 0x40 | serial[0] >> 2;

@@ -202,7 +202,7 @@ impl Work {
 struct Running {
     address: SocketAddr,
     stop: Box<dyn FnOnce()>,
-    thread: JoinHandle<io::Result<()>>,
+    thread: JoinHandle<io::Result<straumr_server::DrainReport>>,
 }
 
 impl Running {
@@ -235,7 +235,7 @@ impl Running {
             let handle = server.shutdown_handle();
             (
                 Box::new(move || handle.shutdown()),
-                name.spawn(move || server.serve().map(drop))?,
+                name.spawn(move || server.serve())?,
             )
         };
         Ok(Self {
@@ -251,6 +251,10 @@ impl Running {
             .join()
             .map_err(|_| "the server panicked".to_owned())?
             .map_err(|e| format!("the server: {e}"))
+            .and_then(|report| match report.survivors {
+                0 => Ok(()),
+                n => Err(format!("{n} server connections survived shutdown")),
+            })
     }
 }
 

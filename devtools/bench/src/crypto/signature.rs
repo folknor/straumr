@@ -27,6 +27,7 @@ use straumr_crypto::ec::{
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
+use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rng::{EntropySource, OsRng, RngError};
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_diagnostics::Event;
@@ -148,7 +149,7 @@ impl Signing {
             .map_err(|e| format!("entropy: {e}"))?;
         let mut bank = vec![[0; DRAW]; DRAWS];
         for draw in &mut bank {
-            drbg.generate(draw, &[])
+            drbg.try_fill_bytes(draw)
                 .map_err(|e| format!("entropy: {e}"))?;
         }
         Ok(Self {
