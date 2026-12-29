@@ -380,7 +380,7 @@ fn messages() -> Vec<(Vec<u8>, Message, Vec<usize>)> {
             reply(
                 1,
                 Reply::Status(straumr_sftp::proto::Status {
-                    code: straumr_sftp::proto::StatusCode::Other(u32::MAX),
+                    code: straumr_sftp::proto::StatusCode::from_raw(u32::MAX),
                     message: b"text".to_vec(),
                 }),
             ),
@@ -740,8 +740,9 @@ fn server_message() -> impl Strategy<Value = (Vec<u8>, Message)> {
             6 => S::NoConnection,
             7 => S::ConnectionLost,
             8 => S::OpUnsupported,
-            other => S::Other(other),
+            other => S::from_raw(other),
         };
+        assert_eq!(code.as_raw(), raw);
         let mut body = fields().u32(raw);
         if strings > 0 {
             body = body.bytes(&text);

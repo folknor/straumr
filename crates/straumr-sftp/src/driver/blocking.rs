@@ -159,7 +159,7 @@ impl Shared {
         if count != 0 && !state.write_failed && !state.read_ended {
             // Copied, so the session's output keeps its allocation.
             state.outgoing.extend_from_slice(&session.output()[..count]);
-            session.consume_output(count);
+            session.advance_output(count);
             self.changed.notify_all();
         }
     }

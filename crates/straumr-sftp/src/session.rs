@@ -385,8 +385,18 @@ impl Session {
     }
 
     /// Say that the first `count` bytes of [`Session::output`] were sent.
-    pub fn consume_output(&mut self, count: usize) {
-        let count = count.min(self.output().len());
+    /// An excessive count is a driver error and leaves the output unchanged.
+    pub fn consume_output(&mut self, count: usize) -> Result<()> {
+        if count > self.output().len() {
+            return Err(Error::Internal(crate::InternalFault::OutputCount));
+        }
+        self.advance_output(count);
+        Ok(())
+    }
+
+    // Drivers already bound the count to the slice copied or successfully written.
+    pub(crate) fn advance_output(&mut self, count: usize) {
+        assert!(count <= self.output().len());
         self.written += count;
         self.sent += count as u64;
         if self.written == self.output.len() {
@@ -406,6 +416,16 @@ impl Session {
     /// Requests that still await a reply.
     pub fn outstanding(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Free ordinary request slots. Retained replies occupy slots until taken
+    /// or abandoned. The cleanup reserve is unavailable to ordinary requests.
+    pub fn remaining_capacity(&self) -> usize {
+        MAX_OUTSTANDING.saturating_sub(self.used_slots())
+    }
+
+    fn used_slots(&self) -> usize {
+        self.pending.len() + self.replies.len()
     }
 
     /// Whether a reply is here that nobody has taken.
@@ -437,7 +457,7 @@ impl Session {
         if let Some(extension) = call.extension() {
             self.require_extension(extension)?;
         }
-        if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING {
+        if self.remaining_capacity() == 0 {
             return Err(Error::LimitExceeded(Limit::Outstanding));
         }
         let (number, end) = self.queue(&call.request, call.expect, false)?;
@@ -460,7 +480,7 @@ impl Session {
         }
         // An uncollected reply can itself be a handle. Keep its slot until
         // it is taken or converted to a close by abandon_all.
-        if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
+        if self.used_slots() >= MAX_OUTSTANDING + CLOSE_RESERVE {
             return Err(Error::LimitExceeded(Limit::Cleanup));
         }
         self.queue(&Request::Close { handle }, Expect::Status, true)
@@ -564,10 +584,7 @@ impl Session {
         // The draft forbids servers to send these two. One that lost what is
         // behind it has not said what became of the request.
         if let Reply::Status(status) = &reply
-            && matches!(
-                status.code,
-                StatusCode::NoConnection | StatusCode::ConnectionLost
-            )
+            && status.code.client_only()
         {
             return Err(protocol(Violation::ClientStatus(operation, status.code)));
         }
@@ -649,7 +666,7 @@ impl Session {
         self.remove_reply(id)
     }
 
-    /// Take the reply once. A foreign, outstanding or already collected ticket
+    /// Take the reply once. A foreign, outstanding, abandoned or already collected ticket
     /// gives `Ok(None)`. The inner result distinguishes success from a server
     /// refusal. Only a disagreement inside the client fails the outer result.
     pub fn take_reply<R>(
@@ -723,7 +740,7 @@ mod tests {
             session.receive(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
             let path = crate::RemotePath::new("p").unwrap();
             let ticket = session.request(calls::remove(&path)).unwrap();
-            session.consume_output(session.output().len() - 1);
+            session.consume_output(session.output().len() - 1).unwrap();
             session.receive(&reply[..cut]).unwrap();
             session.take_output();
             session.receive(&[]).unwrap();

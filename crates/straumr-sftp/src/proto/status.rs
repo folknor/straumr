@@ -1,59 +1,75 @@
-/// The outcome code in an SFTP status reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum StatusCode {
+/// The outcome code in an SFTP status reply. Unknown codes retain their number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StatusCode(u32);
+
+macro_rules! codes {
+    ($(#[$doc:meta] $name:ident = $number:literal,)*) => {
+        #[allow(non_upper_case_globals)]
+        impl StatusCode {
+            $(#[$doc] pub const $name: Self = Self($number);)*
+        }
+
+        impl std::fmt::Debug for StatusCode {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match *self {
+                    $(Self::$name => f.write_str(stringify!($name)),)*
+                    Self(raw) => f.debug_tuple("Other").field(&raw).finish(),
+                }
+            }
+        }
+    };
+}
+
+codes! {
     /// Success.
-    Ok,
+    Ok = 0,
     /// The end of a file or of a listing.
-    Eof,
+    Eof = 1,
     /// The path does not exist.
-    NoSuchFile,
+    NoSuchFile = 2,
     /// Access was denied.
-    PermissionDenied,
+    PermissionDenied = 3,
     /// Any failure without a code of its own.
-    Failure,
+    Failure = 4,
     /// The server could not parse the request.
-    BadMessage,
+    BadMessage = 5,
     /// A client-side code; a server should not send it.
-    NoConnection,
+    NoConnection = 6,
     /// A client-side code; a server should not send it.
-    ConnectionLost,
+    ConnectionLost = 7,
     /// The server does not implement the request.
-    OpUnsupported,
-    /// An unrecognized code, preserved as sent.
-    Other(u32),
+    OpUnsupported = 8,
 }
 
 impl StatusCode {
     /// Decode a status code from its wire number.
     pub const fn from_raw(code: u32) -> Self {
-        match code {
-            0 => Self::Ok,
-            1 => Self::Eof,
-            2 => Self::NoSuchFile,
-            3 => Self::PermissionDenied,
-            4 => Self::Failure,
-            5 => Self::BadMessage,
-            6 => Self::NoConnection,
-            7 => Self::ConnectionLost,
-            8 => Self::OpUnsupported,
-            other => Self::Other(other),
-        }
+        Self(code)
     }
 
     /// Return the wire number for this status code.
     pub const fn as_raw(self) -> u32 {
-        match self {
-            Self::Ok => 0,
-            Self::Eof => 1,
-            Self::NoSuchFile => 2,
-            Self::PermissionDenied => 3,
-            Self::Failure => 4,
-            Self::BadMessage => 5,
-            Self::NoConnection => 6,
-            Self::ConnectionLost => 7,
-            Self::OpUnsupported => 8,
-            Self::Other(other) => other,
+        self.0
+    }
+
+    pub(crate) const fn client_only(self) -> bool {
+        matches!(self, Self::NoConnection | Self::ConnectionLost)
+    }
+
+    pub(crate) const fn denied(self) -> bool {
+        matches!(self, Self::PermissionDenied)
+    }
+
+    pub(crate) const fn io_kind(self) -> std::io::ErrorKind {
+        use std::io::ErrorKind;
+        if self.means_absent() {
+            ErrorKind::NotFound
+        } else if self.denied() {
+            ErrorKind::PermissionDenied
+        } else if self.means_unsupported() {
+            ErrorKind::Unsupported
+        } else {
+            ErrorKind::Other
         }
     }
 

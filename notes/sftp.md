@@ -49,26 +49,6 @@ On input, `Message::decode_reusing` admits a numeric range plus EXTENDED_REPLY, 
 
 Move operation identity to the protocol. Give each changing request one constructor that produces its call and change record together, deriving the operation once. Keep the operation with the recorded request after the ticket goes away. Make the common description supply the display name and extension requirement too. `Request::extension` currently has a wildcard for all ordinary requests. The encoder already consumes its answer, so there is no competing extension lookup in that encoder.
 
-## SFT-002 - The numbers of a status are written in both directions
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Two directions of the status table can drift.** `proto/status.rs` enumerates 0 through 8 twice. The mappings agree today, but public `Other(0)` has the same wire value as Ok and different equality and predicates. Generate both directions from one table or use a raw-code type with named constants and one classification. Check all named values against independent vectors and round-trip arbitrary raw codes. Restrict construction of noncanonical unknowns.
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`proto/status.rs` spells the number table twice in `from_raw/as_raw`. The mappings agree for decoded values, but public `Other(0)` encodes as success and compares unequal to Ok. The same applies to all known numbers. Use one number declaration with a private unknown-number representation. Derive the client-only classification used in `Session::accept`, absence and unsupported predicates, and the ordinary I/O category from it. `error.rs::is_permission_denied` and `From<Error> for io::Error` currently name PermissionDenied separately. The conversion also repeats NoSuchFile and OpUnsupported from the predicates. Keep the outer decision that PartialWrite maps to Other even when its source has a recognizable status.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`proto/status.rs` has independent numeric matches in `from_raw` and `as_raw`. Public `Other(2)` and `NoSuchFile` encode alike but compare differently. The decoder chooses the named case. `means_absent` and `means_unsupported` assign meanings used by path, atomic cleanup and client code. `Error::is_permission_denied` compares the code directly. `From<Error> for io::Error` reselects all three named codes. These agree for decoded direct statuses.
-
-Give the known wire numbers one declaration and make unknown numbers canonical by construction, for example with a private numeric representation and named constants. Put the semantic category there, and map it to an I/O kind only at the error boundary. Preserve the explicit retry policy for wrappers. `PartialWrite` can expose a nested status through `status()` while the outer I/O kind stays Other. Likewise an SSH authentication failure and a file permission refusal are different questions even where the I/O kind agrees.
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Error classification has several owners.** StatusCode owns means_absent and means_unsupported while From<Error> for io::Error matches the individual variants again. Error::status descends through PartialWrite, Error::session through several more wrappers, and invalidates_checkpoint only looks at the outer error. These are different questions. In particular a partial write may report a permission status while converting to Other to avoid implying a safe retry. Keep those differences explicit in a table of wrapper semantics, put direct status mapping on StatusCode, and test every wrapper and unknown code. No present disagreement between means_absent and the direct NotFound mapping was found.
-
 ## SFT-003 - Success, refusal and end of input are told apart again by each caller
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
@@ -92,12 +72,6 @@ Use a prepared mutation that borrows the actual operands and yields both the typ
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
 **The extension result loses its provenance.** `Client::handshake` treats any error of `require_extension` as absence and every STATUS refusal of an advertised LIMITS request as success with all fields unknown. No advertisement, a different version, explicit refusal, generic failure and four stated zeroes have the same effective limits. The advertisement remains inspectable but the refusal disappears. Use a negotiation result distinguishing absent, declined with status, and reported. Decide explicitly which refusals permit fallback. Keep a typed reason available to callers and report fallback without peer text. Script each outcome, including a malformed extended reply, which currently does fail.
-
-## SFT-006 - The public counts do not say whether a request fits
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The public progress measures do not describe admission.** `outstanding()` counts pending requests, while `request` and `close_abandoned` independently add pending and retained replies. A caller can see zero outstanding and still get `Limit::Outstanding`. `take_reply` returns None for waiting, foreign, consumed and abandoned tickets, and the README describes only waiting. `consume_output` silently clamps excess counts. Expose remaining request capacity from one slot calculation, document all ticket states or distinguish them in the return type, and make an impossible consume count a driver error. Test a full set of answered but uncollected requests, stale tickets and an over-count. Keep the cleanup reserve distinct.
 
 ## SFT-007 - Ids of sessions, requests, changes and positions are plain numbers
 

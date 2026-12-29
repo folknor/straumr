@@ -240,15 +240,17 @@ fn output_is_kept_until_it_is_consumed() {
         .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
     let whole = session.output().to_vec();
+    assert!(session.consume_output(whole.len() + 1).is_err());
+    assert_eq!(session.output(), whole);
     for at in 0..whole.len() {
         assert_eq!(session.output(), &whole[at..]);
-        session.consume_output(1);
+        session.consume_output(1).unwrap();
     }
     assert!(session.output().is_empty());
     session
         .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
-    session.consume_output(3);
+    session.consume_output(3).unwrap();
     assert_eq!(session.take_output()[..1], whole[3..4]);
 }
 
@@ -313,10 +315,10 @@ fn a_request_cannot_be_answered_before_it_is_sent() {
     };
     let length = start().output().len() / 2;
     let mut session = start();
-    session.consume_output(length - 1);
+    session.consume_output(length - 1).unwrap();
     assert!(session.receive(&attrs(0, 1, 1)).is_err());
     let mut session = start();
-    session.consume_output(length);
+    session.consume_output(length).unwrap();
     session.receive(&attrs(0, 1, 1)).unwrap();
     assert!(session.receive(&attrs(1, 1, 1)).is_err());
 }
@@ -394,6 +396,7 @@ fn uncollected_replies_count_as_outstanding() {
         session.receive(&attrs(id, 1, 1)).unwrap();
     }
     assert_eq!(session.outstanding(), 0);
+    assert_eq!(session.remaining_capacity(), 0);
     assert!(
         session
             .request(calls::stat(&RemotePath::new(b"p").unwrap()))

@@ -761,6 +761,8 @@ impl fmt::Display for PathFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InternalFault {
+    /// The driver claimed more bytes than were available.
+    OutputCount,
     /// A checked reply did not match the ticket that requested it.
     ReplyType,
     /// A blocking operation did not finish.
@@ -778,6 +780,7 @@ pub enum InternalFault {
 impl fmt::Display for InternalFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::OutputCount => "the driver consumed more than the available output",
             Self::ReplyType => "a checked reply disagreed with its ticket",
             Self::BlockingPending => "a blocking operation did not finish",
             Self::MissingEntry => "a change has no entry",
@@ -1042,7 +1045,7 @@ impl Error {
 
     /// Whether the server denied permission.
     pub fn is_permission_denied(&self) -> bool {
-        self.status() == Some(StatusCode::PermissionDenied)
+        self.status().is_some_and(StatusCode::denied)
     }
 
     /// The number of the session that this error ended or kept from opening, as the diagnostic
@@ -1260,12 +1263,7 @@ impl From<Error> for io::Error {
             | Error::UnsafeName(_)
             | Error::Changed(_)
             | Error::SizeMismatch { .. } => io::ErrorKind::InvalidData,
-            Error::Status { code, .. } => match *code {
-                StatusCode::NoSuchFile => io::ErrorKind::NotFound,
-                StatusCode::PermissionDenied => io::ErrorKind::PermissionDenied,
-                StatusCode::OpUnsupported => io::ErrorKind::Unsupported,
-                _ => io::ErrorKind::Other,
-            },
+            Error::Status { code, .. } => code.io_kind(),
             Error::NotADirectory { .. } => io::ErrorKind::NotADirectory,
             Error::Unsupported(_) => io::ErrorKind::Unsupported,
             Error::Connect(_)

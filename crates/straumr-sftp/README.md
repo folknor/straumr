@@ -41,8 +41,11 @@ fn exchange() -> Result<()> {
   operations as async functions.
 - **Sans-I/O (`session::Session`):** build typed requests with `session::calls`,
   queue them with `Session::request`, and collect responses with
-  `Session::take_reply(ticket)?`. This yields `None` while waiting and
-  `Some(Ok(value))` or `Some(Err(status))` once answered. Return read buffers with `Session::recycle` to avoid
+  `Session::take_reply(ticket)?`. This yields `None` while waiting or for foreign,
+  abandoned or already collected tickets. An answered ticket yields
+  `Some(Ok(value))` or `Some(Err(status))`. Use
+  `Session::remaining_capacity()` for free slots including the cost of
+  uncollected replies. Return read buffers with `Session::recycle` to avoid
   per-reply allocation.
 
 ## Connecting and authentication

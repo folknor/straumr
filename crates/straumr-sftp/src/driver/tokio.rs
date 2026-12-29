@@ -145,7 +145,7 @@ impl Pipes {
             let result = ready!(poll_again(write.as_mut().poll_write(cx, chunk), cx));
             match result.and_then(|n| crate::transport::checked_write(n, chunk.len())) {
                 Ok(count) => {
-                    session.consume_output(count);
+                    session.advance_output(count);
                     self.written += count as u64;
                     self.unflushed = true;
                     if !session.output().is_empty() {
