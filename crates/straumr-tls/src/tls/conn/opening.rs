@@ -100,12 +100,12 @@ impl Opening {
     }
 
     /// Drops from `wire` what was read, while the hello is incomplete.
-    pub(crate) fn compact(&mut self, wire: &mut Vec<u8>) {
+    fn compact(&mut self, wire: &mut Vec<u8>) {
         drop_read(wire, &mut self.at);
     }
 
     /// Whether TLS 1.2 takes the records of the hello.
-    pub(crate) fn check_tls12_records(&self) -> Result<(), Error> {
+    fn check_tls12_records(&self) -> Result<(), Error> {
         if self.foreign_major {
             return Err(VersionFault::OpeningRecord.into());
         }
@@ -114,7 +114,7 @@ impl Opening {
 
     /// The buffers of an engine that has read the records of the hello and not looked at the
     /// message yet. What its last record has behind it is for that engine to judge. `wire` is what [`read`](Self::read) found it in, unchanged.
-    pub(crate) fn into_buffers(self, wire: Vec<u8>, offer: DecodedHello) -> Opened {
+    fn into_buffers(self, wire: Vec<u8>, offer: DecodedHello) -> Opened {
         let mut hs_pending = self.hello;
         hs_pending.push(&wire[self.at - self.behind..self.at]);
         Opened {
@@ -127,5 +127,35 @@ impl Opening {
                 ..RecordBuffers::default()
             },
         }
+    }
+}
+
+/// Own the unread suffix until the engine takes it together with the
+/// decoded hello. A chunk can contain records beyond that hello.
+#[derive(Default)]
+pub(crate) struct ServerOpening {
+    wire: Vec<u8>,
+    reader: Opening,
+}
+
+impl ServerOpening {
+    pub(crate) fn feed(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<Option<(crate::tls::version::Version, Opened)>, Error> {
+        use crate::tls::version::Version;
+        self.wire.extend_from_slice(chunk);
+        let Some(hello) = self.reader.read(&self.wire)? else {
+            self.reader.compact(&mut self.wire);
+            return Ok(None);
+        };
+        let version = if hello.offers_tls13()? {
+            Version::Tls13
+        } else {
+            self.reader.check_tls12_records()?;
+            Version::Tls12
+        };
+        let Self { reader, wire } = core::mem::take(self);
+        Ok(Some((version, reader.into_buffers(wire, hello))))
     }
 }

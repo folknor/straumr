@@ -906,11 +906,8 @@ fn feed_engine(
     let mut rest = wire_in;
     loop {
         let (chunk, tail) = rest.split_at(rest.len().min(super::limits::FEED_CHUNK));
-        let r = engine.feed(chunk);
-        // A selector that decided hands over its engine whether or not the chunk
-        // processed: that engine owns the alert it queued and any data it already
-        // authenticated.
-        engine = engine.resolve();
+        let (successor, r) = engine.feed(chunk);
+        engine = successor;
         if let Err(e) = r {
             // An alert that ends the connection is not answered, nor
             // followed by what was meant for a peer that goes on, such as

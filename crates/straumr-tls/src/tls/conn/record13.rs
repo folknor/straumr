@@ -324,6 +324,11 @@ impl ConnectionCore {
         self.alerts = InboundAlertPolicy::Tls13;
     }
 
+    /// Replay is possible precisely while both alert policies apply.
+    pub(crate) fn committed_to_tls13(&self) -> bool {
+        self.alerts == InboundAlertPolicy::Tls13
+    }
+
     fn with_read(role: Role, read: ReadEpoch) -> Self {
         ConnectionCore {
             io: RecordBuffers::default(),

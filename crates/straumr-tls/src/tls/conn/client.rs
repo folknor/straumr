@@ -9,7 +9,7 @@
 
 use super::completion::{Established, PeerFinished};
 use super::engine::{
-    Cx, Engine, Observations, Progress, Received, RecordLayer, Retry, Side, Step, Unsigned, send,
+    Cx, Engine, Progress, Received, RecordLayer, Retry, Side, Step, Unsigned, send,
 };
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record13::ConnectionCore;
@@ -946,14 +946,6 @@ impl Tail {
             self.server,
         )
         .map(Progress::Complete)
-    }
-}
-
-impl Observations {
-    /// Whether a server has committed itself to TLS 1.3. A HelloRetryRequest does that as a
-    /// ServerHello does.
-    pub(crate) fn committed_to_tls13(&self) -> bool {
-        self.suite.is_some() || self.retry.is_some()
     }
 }
 

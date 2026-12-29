@@ -71,7 +71,9 @@ pub(super) trait Observed: Send {
 /// only some versions or roles have; the default is what the others answer.
 pub(super) trait SessionEngine: Observed {
     /// Takes wire bytes from the peer and processes every complete record.
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error>;
+    /// Return the successor even on failure. Only it owns the authenticated
+    /// input and the output queued while processing this chunk.
+    fn feed(self: Box<Self>, wire: &[u8]) -> (Box<dyn SessionEngine>, Result<(), Error>);
     fn send(&mut self, app: &[u8]) -> Result<(), Error>;
     /// Only a client past version selection can go back into a client pool.
     #[cfg(feature = "ureq")]
@@ -112,11 +114,6 @@ pub(super) trait SessionEngine: Observed {
     fn holds_key_schedule(&self) -> bool {
         false
     }
-    /// A version selector that has decided hands over the engine it built;
-    /// the facade swaps it in, so nothing dispatches twice afterwards.
-    /// Asked after every feed, failed ones included: the engine owns the
-    /// connection from the moment it exists.
-    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine>;
 }
 
 impl<S: Side> Observed for Engine<S>
@@ -181,13 +178,10 @@ impl<S: Side> SessionEngine for Engine<S>
 where
     Self: Send + 'static,
 {
-    fn resolve(self: Box<Self>) -> Box<dyn SessionEngine> {
-        self
-    }
-
-    fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
+    fn feed(mut self: Box<Self>, wire: &[u8]) -> (Box<dyn SessionEngine>, Result<(), Error>) {
         self.read_tls(wire);
-        self.process_new_packets()
+        let result = self.process_new_packets();
+        (self, result)
     }
     fn send(&mut self, app: &[u8]) -> Result<(), Error> {
         self.send_application_data(app)

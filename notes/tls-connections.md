@@ -146,31 +146,13 @@ I would keep `Error::diagnostic`, `Error::alert` and `Error::alert_tls12` separa
 
 Within TLS 1.3, `on_server_hello` and `on_hello_retry_request` each decide that the session ID must be empty, test suite membership and resolve a first selection as TLS 1.3. They agree. Move those decisions to the offer's server-selection operation. Keep the different error ordering for version selection, repeated retry, record boundary and a changed pinned suite. The existing `selects_tls13` is already one answer.
 
-## HND-033 - Whether the client has committed to TLS 1.3 is inferred from fields for reports
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn/client.rs::on_server_hello` and `on_hello_retry_request` settle the record alert policy and separately publish suite or retry. `Round` controls whether a handoff is possible. `Observations::committed_to_tls13` infers commitment from either field. `connection/select.rs::ClientSelector::feed` consults that inference on success and failure, then keeps a separate boolean for feeding and resolving. `connection/engine.rs::EngineReport::version` reconstructs the version from the suite or retry again. These agree for the current provisional client. The comment on `Observations` that it is for reporting alone is misleading in this path. A change to reporting can change replay and buffering.
-
-Make selection a transition carrying an undecided opening, a committed TLS 1.3 state or a TLS 1.2 handoff. Derive alert policy, report and retention of replay state from the transition. Preserve the commitment even if a later message in the same feed fails. The suite pinned at retry and the suite reported to a caller are distinct facts today. The server publishes a suite at retry, the client records the retry and holds the suite privately until ServerHello. Decide that reporting contract explicitly.
-
 ## HND-034 - The choice of a version is kept in flags and options, and so is a signature under way
 
 *Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
 
 `Connection` holds `active_sign` outside `Session`. `abort`, `forget`, `feed`, `close`, `provide_signature` and `drive_signer` each implement part of the take, restore or drop protocol. In particular a failed or unwinding transition must leave no resumable operation, even if dropping the engine or the operation panics. The existing `connection/signer_tests.rs` panic and goodbye cases are valuable evidence of the intended ordering. I found no failing case in those paths.
 
-Move the operation into the live session state and take that state as a unit for transitions. Return an operation only in a live pending state. Keep terminal observations in `Remains`. Make cancellation and restoration consequences of the transition type and retain the panic tests in both roles. Similarly `ClientSelector` has an engine enum, a commit flag and an optional downgrade, and `ServerSelector` has independent pending and resolved options. Encode selecting and selected states in variants and preserve the opening tests for same-read resolution and failure. No lock is required for this exclusively borrowed state.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`ServerSelector` stores pending and resolved options and relies on `feed_engine` calling `resolve` even on error. Until then its observation methods still report an unopened server. `ClientSelector` combines a boxed engine enum, a committed flag, optional downgrade and replay buffer. It forwards much of the engine trait only while waiting for a choice. A new default trait method can silently do nothing in a selector.
-
-Represent opening, choosing on the client, running and ended as owned states. Make a feed step return the successor together with success or failure, including a chosen engine that failed on the rest of the same read. Store replay bytes and downgrade only in the undecided client state. Keep `Session::advance`'s take-before-callback behavior and install remains before dropping user-owned objects. Make the active signing operation part of the live state so `feed`, `close`, `abort`, `forget` and manual completion do not each have to manage its removal and drop order. Preserve draining queued alerts after failure and suppression of output on a peer alert.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Give the opening its own lifecycle.** Move the protocol part of `connection/select.rs` beside `conn/opening.rs`. Let the public connection own factories and session lifetime. Replace the client replay buffer with a first-flight reader retaining the exact handshake, unread tail, budget and deferred record facts. A handoff must retain enough information for TLS 1.2 record versions, pre-selection alerts, bytes behind ServerHello and the distinction between a partial and deciding read. Passing only a parsed ServerHello would lose those facts. This removes the second full feed and decode on adoption. Preserve the cases in `connection/opening_tests.rs` for a large deciding read, an error in the same read, close before selection and deferred version checks.
+Move the operation into the live session state and take that state as a unit for transitions. Return an operation only in a live pending state. Keep terminal observations in `Remains`. Make cancellation and restoration consequences of the transition type and retain the panic tests in both roles.
 
 ## HND-035 - What a connection was observed to do is kept in two shapes
 
@@ -179,12 +161,6 @@ Represent opening, choosing on the client, running and ended as owned states. Ma
 `HandshakeInfo` has independently writable version and suite even though `EngineReport::version` derives the former from the latter once chosen. Make it an immutable established result with version derived from suite. Represent a pending retry separately from a chosen suite. `Connection::handshake_info` currently can answer none after the complete flag if any of several optional fields or the group conversion is missing. Convert once when establishing, preserving the partial observations available before completion and after failure.
 
 Separate copyable observations from owned or borrowed variable-size evidence. `Remains::of` currently fills an `EngineReport<'static>` with empty placeholders and `Remains::negotiated` patches the borrowed fields back in. Share one observation structure between live and ended views and own only the evidence allowed to survive. Keep the engine and traffic secrets out of that snapshot.
-
-## HND-037 - The client's opening is read into parts that the caller must keep together
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-In `conn/opening.rs`, `Opening::read` returns a free-standing `DecodedHello`. Later `into_buffers(self, wire, offer)` takes both the bytes and the decoded result back from the caller. Its index arithmetic relies on that exact buffer and its offer being returned. `Opened` pairs them only afterwards. Have the server reader own the unread tail and yield an indivisible ready opening containing the pending raw handshake, parsed view, record facts and budget. Only that value should be able to start an already-opened engine. Keep the trailing bytes for the chosen engine to judge.
 
 ## HND-038 - The peeker depends on a prefix that nobody may change
 
