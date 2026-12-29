@@ -683,7 +683,7 @@ impl UpgradeHeadScan {
         &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
-        method: crate::Method,
+        method: impl Into<crate::ResponseContext>,
     ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, PeerError> {
         self.follow(bytes)?;
         // Said of this reading only: the scan is that of either message, and

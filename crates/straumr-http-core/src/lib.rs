@@ -99,7 +99,9 @@ pub use method::{Method, MethodSet, announce_empty, fallback_method};
 pub use out::request::Request;
 pub use out::response::Response;
 #[cfg(feature = "client")]
-pub use parse::response::{OwnedResponseHead, ParsedResponse, ResponseHead, parse_response_head};
+pub use parse::response::{
+    OwnedResponseHead, ParsedResponse, ResponseContext, ResponseHead, parse_response_head,
+};
 pub use parse::{
     BodyFraming, CloseReason, Persistence, TargetForm, Version,
     request::RequestHead,

@@ -27,6 +27,8 @@ place is said in the hygiene accounts.
 
 # Rules with several owners
 
+# Heads of HTTP/1.1
+
 ## MSG-005 - Which codings exist, and in what order, is listed by hand
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
@@ -47,14 +49,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 
 # Heads of HTTP/1.1
 
-## MSG-014 - A response is parsed without knowing its request
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`parse/interpret.rs::interpret_response` takes a method classification and a separate `proxy_connection: bool`. `client.rs::RequestPlan` carries that bit, the method, a list of offers, an upload and mutable persistence. The public one-shot and upgrade scanners take just a Method. There is no value a caller can pass to say that this GET used absolute form. Nor can a caller tell from the type of a parsed 101 whether anyone checked the offer.
-
-Make a small copyable `ResponseContext` from the checked request, with method semantics and a named route (direct, absolute-form proxy, CONNECT). Allow explicit construction for parsers without the original request. Give owned construction, stateless scanning, upgrade scanning and the queue the same input. Keep the current request's write progress and negotiated offers in the live exchange. Distinguish an indicated hand-off on a parsed head from an authorized transition of the engine. The stateless parser can legitimately report an indication without knowing anything about the upload. Preserve the distinction between the head's persistence and the connection's cumulative restrictions.
-
 ## MSG-016 - The scanner of upgrades relies on the length of a buffer that it does not own
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
@@ -62,16 +56,6 @@ Make a small copyable `ResponseContext` from the checked request, with method se
 `parse/scanner.rs::UpgradeHeadScan::follow` uses length as its only observation of buffer continuity. The append-only contract is on the caller. Equal or longer replacement storage can reuse completed spans and the cached length. A scanner owning its prefix, or an append interface over caller-supplied storage with exclusive access, would express the invariant. Keep the ability to interpret a completed scan for several methods, which the scanner tests explicitly exercise.
 
 # Writing and state of HTTP/1.1
-
-## MSG-025 - Two writers of CONNECT each decide what is allowed
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`ClientConn::send_connect` validates the authority again, loops over Host and fields, recognizes a continue expectation, checks admission, refuses a pipeline and constructs a sent proxy plan. `Request::connect`, `Request::header` and `write_request` separately establish those facts. The borrowed path needs an arbitrary Output and avoids constructing a field block. That storage distinction need not decide admission or expectations. Keep a single request planner taking the method, checked target, accumulated field facts and body description. Have both emitters consume it. Compare the common subset for admission, errors, bytes, outstanding count and subsequent response handling. Preserve the borrowed path's allocation tests.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-**Agreement protected by a comparison test.** `Request::connect/new/header` then `ClientConn::send_request/write_request` and the direct `ClientConn::send_connect` share the low-level checks. They separately arrange Host, aggregate Expect, account for field size, reject a continue wait without content, reject pipelining and construct the plan. `client/tests.rs::a_connect_without_a_request_is_the_same_connect` compares bytes, first errors and subsequent state across six starting conditions. Keep the test. Introduce a request planner over a borrowed field source and the existing indexed builder. Give it a single ordered validation and admission procedure followed by infallible emission to Output. The direct path can still borrow all fields and compute a reservation without allocating a Request.
 
 ## MSG-033 - A response head can say things that do not go together
 

@@ -453,8 +453,7 @@ pub(crate) fn interpret_response(
     start_line: usize,
     fields: &[Field],
     limits: &Limits,
-    method: Kind,
-    proxy_connection: bool,
+    context: crate::ResponseContext,
 ) -> Result<ResponseInfo, PeerError> {
     let whole = Span::new(0, start_line);
     let line = whole.get(head);
@@ -480,12 +479,12 @@ pub(crate) fn interpret_response(
         return Err(PeerError::InvalidStartLine);
     }
 
-    let kind = response_kind(method, status);
+    let kind = response_kind(context.method, status);
     // RFC 9110 section 9.3.6 ignores both framing fields on a successful CONNECT.
     // RFC 9110 section 5.6.1.2 permits a bounded number of empty list elements.
     let message = Message::Response {
         kind,
-        proxy: proxy_connection,
+        proxy: context.via_proxy(),
     };
     let facts = scan_fields(head, fields, message)?;
     // A length on a 1xx, a 101 included, is a server's mistake (RFC 9110

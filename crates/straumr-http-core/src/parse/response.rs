@@ -13,6 +13,46 @@ use crate::{
 };
 use std::fmt;
 
+/// Which HTTP/1 request a response answers. Stateless parsing reports
+/// a protocol switch indicated on the wire. Only a live exchange can
+/// authorize it against the offers and upload progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseContext {
+    pub(crate) method: crate::method::Kind,
+    route: Route,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Direct,
+    AbsoluteProxy,
+    Connect,
+}
+impl ResponseContext {
+    /// Context for an absolute-form request through a proxy.
+    #[must_use]
+    pub fn proxy(method: Method) -> Self {
+        Self::new(method.into(), true)
+    }
+    pub(crate) fn new(method: crate::method::Kind, proxy: bool) -> Self {
+        let route = if method == crate::method::Kind::Connect {
+            Route::Connect
+        } else if proxy {
+            Route::AbsoluteProxy
+        } else {
+            Route::Direct
+        };
+        Self { method, route }
+    }
+    pub(crate) fn via_proxy(self) -> bool {
+        self.route != Route::Direct
+    }
+}
+impl From<Method> for ResponseContext {
+    fn from(method: Method) -> Self {
+        Self::new(method.into(), false)
+    }
+}
+
 /// A parsed response head, borrowed from the client connection's buffer.
 ///
 /// # Examples
@@ -413,7 +453,7 @@ impl OwnedResponseHead {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn build<'f>(
-        request_method: Method,
+        request_method: impl Into<ResponseContext>,
         status: crate::Status,
         fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
         limits: &Limits,
@@ -481,7 +521,7 @@ impl fmt::Debug for OwnedResponseHead {
 pub fn parse_response_head<'a>(
     input: &'a [u8],
     limits: &Limits,
-    request_method: Method,
+    request_method: impl Into<ResponseContext>,
     fields: &'a mut [FieldSpan],
 ) -> Result<Parsed<ParsedResponse<'a>>, ParseError> {
     let mut lines = LineScan::new();
@@ -505,11 +545,9 @@ impl<'a> ParsedResponse<'a> {
         start_line: usize,
         fields: &'a [FieldSpan],
         limits: &Limits,
-        request_method: Method,
+        request_method: impl Into<ResponseContext>,
     ) -> Result<Self, PeerError> {
-        let connect = request_method == Method::CONNECT;
-        let method = request_method.into();
-        let info = interpret_response(bytes, start_line, fields, limits, method, connect)?;
+        let info = interpret_response(bytes, start_line, fields, limits, request_method.into())?;
         Ok(Self {
             bytes,
             fields,
@@ -522,6 +560,23 @@ impl<'a> ParsedResponse<'a> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn absolute_form_context_observes_proxy_close() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nProxy-Connection: close\r\n\r\n";
+        for (context, persistent) in [
+            (Method::GET.into(), true),
+            (ResponseContext::proxy(Method::GET), false),
+        ] {
+            let mut slots = [FieldSpan::default(); 2];
+            let Parsed::Complete { head, .. } =
+                parse_response_head(wire, &Limits::new(), context, &mut slots).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(head.view().persistence().is_keep_alive(), persistent);
+        }
+    }
 
     fn response(line: &[u8]) -> Result<ResponseInfo, PeerError> {
         let mut msg = line.to_vec();
@@ -537,8 +592,7 @@ mod tests {
             lines.start_line(),
             &fields,
             &Limits::new(),
-            crate::method::Kind::Get,
-            false,
+            Method::GET.into(),
         )
     }
 

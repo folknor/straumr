@@ -465,8 +465,7 @@ pub struct ClientConn {
 
 /// Request facts kept until the corresponding response completes.
 struct RequestPlan {
-    method: Kind,
-    proxy: bool,
+    context: crate::ResponseContext,
     persistence: Persistence,
     offer: UpgradeOffer,
     upload: ReqWrite,
@@ -481,10 +480,78 @@ impl RequestPlan {
     // A close request can be the last in a pipeline. Admission checks
     // persistence separately before allowing another request behind it.
     fn pipelinable(&self) -> bool {
-        self.method != Kind::Connect
-            && self.method.is_idempotent()
+        self.context.method != Kind::Connect
+            && self.context.method.is_idempotent()
             && self.offer.is_empty()
             && self.upload == ReqWrite::Sent
+    }
+}
+
+struct RequestSetup {
+    context: crate::ResponseContext,
+    has_host: bool,
+    expect: Continue,
+    complete: bool,
+    body: OutgoingBody,
+    close: bool,
+    offer: UpgradeOffer,
+}
+impl RequestSetup {
+    fn prepare(self, admission: Admission) -> Result<(RequestPlan, Encoder), UsageError> {
+        if !self.has_host {
+            return Err(UsageError::MissingHost);
+        }
+        if self.expect == Continue::Wait && self.complete {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::ExpectNeedsStream,
+            ));
+        }
+        let method = self.context.method;
+        let expects_body = method.announce_empty();
+        let encoder = match self.body {
+            OutgoingBody::Empty | OutgoingBody::Full(0) if !expects_body => Encoder::Discard,
+            OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
+            OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
+            OutgoingBody::Chunked => Encoder::Chunked,
+        };
+        // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
+        // would read it as a body, another as the start of the tunnel or, once it
+        // has refused the tunnel, as the next request.
+        // TRACE also forbids content (RFC 9110 section 9.3.8).
+        if (method == Kind::Connect && encoder != Encoder::Discard)
+            || (method == Kind::Trace && !encoder.is_empty())
+        {
+            return Err(UsageError::BodyNotAllowed);
+        }
+        // RFC 9110 section 10.1.1 also applies to a manually supplied Expect.
+        if self.expect != Continue::Absent && encoder.is_empty() {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::ContinueNeedsBody,
+            ));
+        }
+        let upload = if self.complete {
+            ReqWrite::Sent
+        } else if self.expect == Continue::Wait {
+            ReqWrite::WaitingContinue(BodyToken::issue(), encoder)
+        } else {
+            ReqWrite::Streaming(BodyToken::issue(), encoder)
+        };
+        let plan = RequestPlan {
+            context: self.context,
+            persistence: if self.close {
+                Persistence::CloseAfter(CloseReason::Connection)
+            } else {
+                Persistence::KeepAlive
+            },
+            offer: self.offer,
+            upload,
+        };
+        if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::NotPipelinable,
+            ));
+        }
+        Ok((plan, encoder))
     }
 }
 
@@ -493,61 +560,17 @@ fn write_request(
     admission: Admission,
     out: &mut Vec<u8>,
 ) -> Result<RequestPlan, UsageError> {
-    if !request.has_host {
-        return Err(UsageError::MissingHost);
-    }
-    if request.expect_continue == Continue::Wait && request.body.bytes().is_some() {
-        return Err(UsageError::InvalidState(
-            crate::InvalidState::ExpectNeedsStream,
-        ));
-    }
-    let method = Kind::from(request.method());
-    let expects_body = method.announce_empty();
-    let mut encoder = match request.body.outgoing() {
-        OutgoingBody::Empty | OutgoingBody::Full(0) if !expects_body => Encoder::Discard,
-        OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
-        OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
-        OutgoingBody::Chunked => Encoder::Chunked,
-    };
-    // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
-    // would read it as a body, another as the start of the tunnel or, once it
-    // has refused the tunnel, as the next request.
-    // TRACE also forbids content (RFC 9110 section 9.3.8).
-    if (method == Kind::Connect && encoder != Encoder::Discard)
-        || (method == Kind::Trace && !encoder.is_empty())
-    {
-        return Err(UsageError::BodyNotAllowed);
-    }
-    // RFC 9110 section 10.1.1 also applies to a manually supplied Expect.
-    if request.expect_continue != Continue::Absent && encoder.is_empty() {
-        return Err(UsageError::InvalidState(
-            crate::InvalidState::ContinueNeedsBody,
-        ));
-    }
-    let upload = if request.body.bytes().is_some() {
-        ReqWrite::Sent
-    } else if request.expect_continue == Continue::Wait {
-        ReqWrite::WaitingContinue(BodyToken::issue(), encoder)
-    } else {
-        ReqWrite::Streaming(BodyToken::issue(), encoder)
-    };
     let form = request.form.ok_or(UsageError::InvalidTarget)?;
-    let plan = RequestPlan {
-        method,
-        proxy: matches!(form, TargetForm::Absolute | TargetForm::Authority),
-        persistence: if request.close {
-            Persistence::CloseAfter(CloseReason::Connection)
-        } else {
-            Persistence::KeepAlive
-        },
+    let (plan, mut encoder) = RequestSetup {
+        context: crate::ResponseContext::new(request.method().into(), form == TargetForm::Absolute),
+        has_host: request.has_host,
+        expect: request.expect_continue,
+        complete: request.body.bytes().is_some(),
+        body: request.body.outgoing(),
+        close: request.close,
         offer: UpgradeOffer::from_request(request),
-        upload,
-    };
-    if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
-        return Err(UsageError::InvalidState(
-            crate::InvalidState::NotPipelinable,
-        ));
     }
+    .prepare(admission)?;
     write_request_line(
         out,
         request.method().as_str().as_bytes(),
@@ -847,16 +870,20 @@ impl ClientConn {
             expects |= name.eq_ignore_ascii_case("expect") && list_elements(value).any(is_continue);
         }
         let admission = self.admission()?;
-        if expects {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::ContinueNeedsBody,
-            ));
+        let (plan, _) = RequestSetup {
+            context: crate::Method::CONNECT.into(),
+            has_host,
+            expect: if expects {
+                Continue::Header
+            } else {
+                Continue::Absent
+            },
+            complete: true,
+            body: OutgoingBody::Empty,
+            close: false,
+            offer: UpgradeOffer::default(),
         }
-        if matches!(admission, Admission::Pipeline) {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::NotPipelinable,
-            ));
-        }
+        .prepare(admission)?;
         let total = request_line_len(METHOD.len(), target.len())
             .checked_add(len)
             .and_then(|n| n.checked_add(b"\r\n".len()))
@@ -868,14 +895,7 @@ impl ClientConn {
             write_field(out, name, value);
         }
         out.put(b"\r\n");
-        self.start_response(RequestPlan {
-            method: Kind::Connect,
-            proxy: true,
-            persistence: Persistence::KeepAlive,
-            offer: UpgradeOffer::default(),
-            // An empty body: there is nothing to stream.
-            upload: ReqWrite::Sent,
-        });
+        self.start_response(plan);
         Ok(())
     }
 
@@ -1259,8 +1279,7 @@ impl ClientConn {
                 self.scanner.start_line(),
                 &self.scanner.fields,
                 &self.limits,
-                current.method,
-                current.proxy,
+                current.context,
             ) {
                 Ok(info) => info,
                 Err(e) => return Err(self.fail(e)),
