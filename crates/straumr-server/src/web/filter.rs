@@ -102,6 +102,7 @@ impl Stage {
 /// announced at each step is checked there: a later filter may make up for a
 /// wrong one.
 pub(super) struct Chain {
+    first: Stage,
     stages: Vec<Stage>,
     source: Option<u64>,
     /// What the last filter announced. The head may say less, see
@@ -114,31 +115,21 @@ pub(super) struct Chain {
     scratch: Vec<u8>,
 }
 impl Chain {
-    pub fn new(source: Option<u64>) -> Self {
+    pub fn new(source: Option<u64>, filter: Box<dyn BodyFilter>) -> Self {
+        let output = filter.length(source);
         Self {
+            first: Stage {
+                filter,
+                owed: Owed::new(source),
+                dirty: false,
+            },
             stages: Vec::new(),
             source,
-            output: source,
-            owed: Owed::new(source),
+            output,
+            owed: Owed::new(output),
             failed: None,
             scratch: Vec::new(),
         }
-    }
-    /// For a source without filters, to have it held to its length.
-    pub fn plain(source: Option<u64>) -> Self {
-        struct Same;
-        impl BodyFilter for Same {
-            fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-                out.extend_from_slice(data);
-                Ok(())
-            }
-            fn length(&self, source: Option<u64>) -> Option<u64> {
-                source
-            }
-        }
-        let mut chain = Self::new(source);
-        chain.add(Box::new(Same));
-        chain
     }
     pub fn add(&mut self, filter: Box<dyn BodyFilter>) {
         let owed = Owed::new(self.output);
@@ -160,11 +151,13 @@ impl Chain {
     /// Whether anybody has announced a length on the way, also one that a
     /// later filter has hidden again.
     fn measured(&self) -> bool {
-        self.owed.is_known() || self.stages.iter().any(|stage| stage.owed.is_known())
+        self.owed.is_known()
+            || self.first.owed.is_known()
+            || self.stages.iter().any(|stage| stage.owed.is_known())
     }
     /// Whether the source may give `more` after what is `pending`.
     fn check(&self, pending: usize, more: usize) -> io::Result<()> {
-        let mut owed = self.stages[0].owed;
+        let mut owed = self.first.owed;
         owed.take(pending)?;
         owed.check(more)
     }
@@ -204,8 +197,8 @@ impl Chain {
     /// Replace `out` with what comes of `data`.
     pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         self.guard(out, |chain, out| {
-            chain.stages[0].push(data, out)?;
-            chain.pass(1, out)
+            chain.first.push(data, out)?;
+            chain.pass(0, out)
         })
     }
     /// Have each stage give what it held, and pass that on. Each has all that is before
@@ -215,6 +208,8 @@ impl Chain {
         out: &mut Vec<u8>,
         mut call: impl FnMut(&mut Stage, &mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<()> {
+        call(&mut self.first, out)?;
+        self.pass(0, out)?;
         let mut last = Vec::new();
         for at in 0..self.stages.len() {
             call(&mut self.stages[at], &mut last)?;
@@ -300,8 +295,20 @@ impl Work {
         let Some(chain) = chain else {
             return self.feed(sink);
         };
+        self.checked(Some(chain), None, sink)
+    }
+    /// Local writes have no wire framing to enforce the length.
+    pub fn checked(
+        self,
+        chain: Option<Box<Chain>>,
+        declared: Option<u64>,
+        sink: &mut dyn BodySink,
+    ) -> io::Result<()> {
         let mut out = FilterWriter {
-            chain,
+            check: match chain {
+                Some(chain) => Check::Filtered(chain),
+                None => Check::Plain(Owed::new(declared)),
+            },
             sink,
             input: Vec::new(),
             output: Vec::new(),
@@ -324,9 +331,14 @@ impl Work {
     }
 }
 
+enum Check {
+    Plain(Owed),
+    Filtered(Box<Chain>),
+}
+
 /// Takes what a source writes, and passes it on through the filters.
 struct FilterWriter<'a> {
-    chain: Box<Chain>,
+    check: Check,
     sink: &'a mut dyn BodySink,
     /// A filter should not have to deal with every byte by itself.
     input: Vec<u8>,
@@ -356,14 +368,28 @@ impl FilterWriter<'_> {
         if self.input.is_empty() {
             return Ok(());
         }
-        self.chain.push(&self.input, &mut self.output)?;
+        match &mut self.check {
+            Check::Plain(owed) => {
+                owed.take(self.input.len())?;
+                self.sink.write_all(&self.input)?;
+            }
+            Check::Filtered(chain) => {
+                chain.push(&self.input, &mut self.output)?;
+                self.sink.write_all(&self.output)?;
+            }
+        }
         self.input.clear();
-        self.sink.write_all(&self.output)
+        Ok(())
     }
     fn finish(mut self) -> io::Result<()> {
         self.pass()?;
-        self.chain.finish(&mut self.output)?;
-        self.sink.write_all(&self.output)
+        match &mut self.check {
+            Check::Plain(owed) => owed.finish(),
+            Check::Filtered(chain) => {
+                chain.finish(&mut self.output)?;
+                self.sink.write_all(&self.output)
+            }
+        }
     }
 }
 impl Write for FilterWriter<'_> {
@@ -371,7 +397,14 @@ impl Write for FilterWriter<'_> {
         self.guard(|out| {
             // All of it, before anything that waits is passed on: once a
             // source has said too much, nothing more of it goes out.
-            out.chain.check(out.input.len(), data.len())?;
+            match &out.check {
+                Check::Plain(owed) => {
+                    let mut left = *owed;
+                    left.take(out.input.len())?;
+                    left.check(data.len())?;
+                }
+                Check::Filtered(chain) => chain.check(out.input.len(), data.len())?,
+            }
             if data.is_empty() {
                 return Ok(0);
             }
@@ -386,8 +419,10 @@ impl Write for FilterWriter<'_> {
     fn flush(&mut self) -> io::Result<()> {
         self.guard(|out| {
             out.pass()?;
-            out.chain.flush(&mut out.output)?;
-            out.sink.write_all(&out.output)?;
+            if let Check::Filtered(chain) = &mut out.check {
+                chain.flush(&mut out.output)?;
+                out.sink.write_all(&out.output)?;
+            }
             out.sink.flush()
         })
     }

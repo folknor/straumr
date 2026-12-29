@@ -304,16 +304,6 @@ Give the answer an origin such as application, handler failure, capacity refusal
 
 Consume the builder into checked owned fields once, represent empty separately and pass only checked fields to the sender. Preserve the HTTP core's validation at encoding. Split the producer interface into first publication and continuation, with an explicit finish or reported failure. Retain the ability to send head, bytes and end together. Give `Stream::send` named outcomes for more, complete, already reported and engine error in place of `Result<bool, Option<SendError>>`. Distinguish mailbox capacity from passage through both windows. `Mail::collect` frees the slot before `flushed` can acknowledge a nonempty block. The latter still says nothing about socket flush or peer receipt.
 
-## SRV-049 - A chain of filters can be empty
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**A nonempty chain is a convention.** `Chain::new` builds zero stages, `check` and `push` index the first, and callers in `Reply::filter_body` and `Chain::plain` add one before use. No current empty execution found. Require the first stage at construction and store it separately or use a nonempty collection. The compiler can enforce this where the web panic lints cannot.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Chain::new` makes an empty chain. `Chain::push` and `check` index stage zero unconditionally. Current callers add a stage first. Require the first filter at construction, use a separate plain case and let only the nonempty case implement stage traversal. `Chain::plain` currently manufactures an identity filter so that `write_to` gets length checks. A plain checked sink can use the existing `blocks::Owed` directly.
-
 ## SRV-050 - Filters can produce any amount
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

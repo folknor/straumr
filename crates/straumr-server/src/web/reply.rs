@@ -1154,7 +1154,7 @@ impl Reply {
         if !self.response.status().as_status().allows_content() {
             return self;
         }
-        let mut body = match self.body {
+        let (mut body, declared) = match self.body {
             ReplyBody::Upgrade(_) => return self,
             ReplyBody::Buffered => {
                 if self.response.outgoing_body() == OutgoingBody::Empty {
@@ -1163,16 +1163,23 @@ impl Reply {
                 let bytes = self.response.take_body();
                 debug_assert!(bytes.is_some(), "it is buffered");
                 let bytes = bytes.unwrap_or_default();
-                let chain = Some(Box::new(Chain::new(Some(bytes.len() as u64))));
-                Streamed::new(Source::Held(bytes), chain)
+                let len = bytes.len() as u64;
+                (Streamed::new(Source::Held(bytes), None), Some(len))
             }
-            ReplyBody::Stream(body) => body,
+            ReplyBody::Stream(body) => {
+                let declared = body.declared(&self.response);
+                (body, declared)
+            }
         };
-        let declared = body.declared(&self.response);
-        let chain = body
-            .chain
-            .get_or_insert_with(|| Box::new(Chain::new(declared)));
-        chain.add(Box::new(filter));
+        let chain = match &mut body.chain {
+            Some(chain) => {
+                chain.add(Box::new(filter));
+                chain
+            }
+            None => body
+                .chain
+                .insert(Box::new(Chain::new(declared, Box::new(filter)))),
+        };
         self.response = match chain.output() {
             Some(0) if chain.source() != Some(0) => self.response.chunked(),
             Some(n) => self.response.content_length(n),
@@ -1350,12 +1357,7 @@ impl Reply {
             ReplyBody::Stream(body) => {
                 let declared = body.declared(&self.response);
                 match std::mem::take(&mut body.source) {
-                    // There is no connection to count the bytes, so the chain does, and
-                    // there always is one.
-                    Source::Work(work, home) => {
-                        let plain = || Box::new(Chain::plain(declared));
-                        Some((work, home, body.chain.take().unwrap_or_else(plain)))
-                    }
+                    Source::Work(work, home) => Some((work, home, body.chain.take(), declared)),
                     source => {
                         body.source = source;
                         None
@@ -1364,13 +1366,13 @@ impl Reply {
             }
             ReplyBody::Buffered | ReplyBody::Upgrade(_) => None,
         };
-        let done = if let Some((work, home, chain)) = work {
+        let done = if let Some((work, home, chain, declared)) = work {
             // Without an app there is no other runtime than the one here.
             let ambient = match home {
                 Home::App(offload) => offload.ambient,
                 Home::Unclaimed(_) => sync::Ambient::default(),
             };
-            ambient.run(|| work.run(Some(chain), &mut out))
+            ambient.run(|| work.checked(chain, declared, &mut out))
         } else {
             self.into_blocking_reader()
                 .and_then(|reader| pour(reader, &mut out))
