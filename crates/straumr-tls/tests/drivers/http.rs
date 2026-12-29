@@ -11,8 +11,22 @@ use ureq::{
 };
 /// Like bz's idle transport, require the ureq deadline to survive every
 /// call into the underlying socket, including the first ClientHello.
-#[derive(Debug)]
-struct Observe;
+#[derive(Clone, Copy, Debug)]
+struct Observe {
+    global: Duration,
+    per_read: Duration,
+    per_write: Duration,
+}
+
+impl Observe {
+    fn check_timeout(&self, t: NextTimeout) {
+        assert!(!t.after.is_not_happening());
+        assert!(*t.after <= self.global);
+        assert_eq!(*t.per_read.unwrap(), self.per_read);
+        assert_eq!(*t.per_write.unwrap(), self.per_write);
+    }
+}
+
 impl<T: Transport> Connector<T> for Observe {
     type Out = Watched<T>;
 
@@ -21,46 +35,51 @@ impl<T: Transport> Connector<T> for Observe {
         _: &ConnectionDetails,
         previous: Option<T>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(previous.map(Watched))
+        Ok(previous.map(|inner| Watched {
+            inner,
+            settings: *self,
+        }))
     }
 }
 
 #[derive(Debug)]
-struct Watched<T>(T);
+struct Watched<T> {
+    inner: T,
+    settings: Observe,
+}
 impl<T: Transport> Transport for Watched<T> {
     fn buffers(&mut self) -> &mut dyn Buffers {
-        self.0.buffers()
+        self.inner.buffers()
     }
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        check_timeout(timeout);
-        self.0.transmit_output(n, timeout)
+        self.settings.check_timeout(timeout);
+        self.inner.transmit_output(n, timeout)
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        check_timeout(timeout);
-        self.0.await_input(timeout)
+        self.settings.check_timeout(timeout);
+        self.inner.await_input(timeout)
     }
     fn is_open(&mut self) -> bool {
-        self.0.is_open()
+        self.inner.is_open()
     }
-}
-fn check_timeout(t: NextTimeout) {
-    assert!(!t.after.is_not_happening());
-    assert!(*t.after <= Duration::from_secs(8));
-    assert_eq!(*t.per_read.unwrap(), Duration::from_millis(500));
-    assert_eq!(*t.per_write.unwrap(), Duration::from_secs(2));
 }
 
 fn agent(connector: TlsConnector) -> Agent {
+    let settings = Observe {
+        global: Duration::from_secs(8),
+        per_read: Duration::from_millis(500),
+        per_write: Duration::from_secs(2),
+    };
     let cfg = Agent::config_builder()
         .proxy(None)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .timeout_per_read(Some(Duration::from_millis(500)))
-        .timeout_per_write(Some(Duration::from_secs(2)))
+        .timeout_global(Some(settings.global))
+        .timeout_per_read(Some(settings.per_read))
+        .timeout_per_write(Some(settings.per_write))
         .build();
     Agent::with_parts(
         cfg,
         ().chain(TcpConnector::default())
-            .chain(Observe)
+            .chain(settings)
             .chain(connector),
         DefaultResolver::default(),
     )
@@ -68,7 +87,8 @@ fn agent(connector: TlsConnector) -> Agent {
 #[test]
 fn drivers_ureq() {
     for mode in ["ok", "handshake", "body", "explicitly insecure"] {
-        let (listener, cfg, roots) = local();
+        let (cfg, roots) = local();
+        let listener = listen();
         let url = format!(
             "https://localhost:{}/",
             listener.local_addr().unwrap().port()
@@ -129,7 +149,8 @@ fn public_https() {
         Trust::roots(RootCertStore::mozilla()).unwrap(),
     );
     let a = agent(TlsConnector::new(&config.build().unwrap()).unwrap());
-    for url in ["https://example.com/", "https://www.rust-lang.org/"] {
-        assert!(a.get(url).call().unwrap().status().is_success());
+    for host in [PUBLIC_HOST, "www.rust-lang.org"] {
+        let url = format!("https://{host}/");
+        assert!(a.get(&url).call().unwrap().status().is_success());
     }
 }

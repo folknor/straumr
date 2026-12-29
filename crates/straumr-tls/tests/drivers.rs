@@ -4,7 +4,7 @@ use std::{
     net::TcpListener,
     thread,
 };
-use straumr_test_support::{Peer, patience};
+use straumr_test_support::{EXPIRED, Peer, VALID_FROM, VALID_UNTIL, patience};
 use straumr_tls::{
     TlsStream,
     tls::{
@@ -13,28 +13,29 @@ use straumr_tls::{
     },
 };
 
-fn local() -> (TcpListener, ServerConfig, RootCertStore) {
+fn listen() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+fn local() -> (ServerConfig, RootCertStore) {
+    serving(ServerPolicy::public())
+}
+
+fn serving(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
     let (key, cert, _, roots) = support::identity("p256");
-    let cfg = ServerConfig::builder(
-        ServerPolicy::public(),
-        Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
-    )
-    .build()
-    .unwrap();
-    (TcpListener::bind("127.0.0.1:0").unwrap(), cfg, roots)
-}
-/// The same with a certificate of its own and these versions alone.
-fn serving(versions: &[straumr_tls::tls::ProtocolVersion]) -> ServerConfig {
-    let (key, cert, _, _) = support::identity("p256");
     let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
-    let policy = ServerPolicy::public().versions(versions);
-    ServerConfig::builder(policy, identity).build().unwrap()
+    (
+        ServerConfig::builder(policy, identity).build().unwrap(),
+        roots,
+    )
 }
+
 #[test]
 fn drivers_close_and_truncation() {
     for version in [TLSv1_2, TLSv1_3] {
         for clean in [true, false] {
-            let (listener, cfg, roots) = local();
+            let (cfg, roots) = local();
+            let listener = listen();
             let addr = listener.local_addr().unwrap();
             let peer = thread::spawn(move || {
                 let mut s = TlsStream::new(
@@ -81,7 +82,8 @@ fn drivers_close_and_truncation() {
 /// connection open, so the failure cannot be an ordinary transport EOF.
 #[test]
 fn drivers_close_notify_mid_handshake_fails_the_constructor() {
-    let (listener, _, roots) = local();
+    let (_, _, _, roots) = support::identity("p256");
+    let listener = listen();
     let addr = listener.local_addr().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let attacker = thread::spawn(move || {
@@ -108,32 +110,43 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
 }
 #[test]
 fn drivers_reject_bad_name_and_dates() {
-    use straumr_tls::x509::Time;
-    for (name, year) in [
-        ("other.example", 2030),
-        ("localhost", 2023),
-        ("localhost", 2050),
+    use straumr_tls::{tls::CertificateReason, x509::Time};
+    // Both endpoints are valid. Either side of the interval reports Expired.
+    for (name, seconds, reason) in [
+        ("other.example", VALID_FROM, CertificateReason::NameMismatch),
+        (
+            "other.example",
+            VALID_UNTIL,
+            CertificateReason::NameMismatch,
+        ),
+        ("localhost", VALID_FROM - 1, CertificateReason::Expired),
+        ("localhost", EXPIRED, CertificateReason::Expired),
     ] {
-        let (_, cfg, roots) = local();
+        let (cfg, roots) = local();
         let mut server = Connection::server(&cfg);
         let mut client = Connection::client(
             &ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
                 .server_name(name)
-                .verification_time(Time::utc(year, 1, 1, 0, 0, 0))
+                .verification_time(Time::from_unix(seconds))
                 .build()
                 .unwrap(),
         )
         .unwrap();
         server.feed(&client.pop()).unwrap();
         let e = client.feed(&server.pop()).unwrap_err();
-        assert!(e.certificate().is_some(), "{e:?}");
+        assert_eq!(
+            e.certificate().unwrap().reason(),
+            &reason,
+            "{name} at {seconds}"
+        );
     }
 }
 #[test]
 fn drivers_untrusted_peer_gets_fatal_alert() {
     use straumr_tls::tls::Error;
     for version in [TLSv1_2, TLSv1_3] {
-        let (listener, cfg, _) = local();
+        let (cfg, _) = local();
+        let listener = listen();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
             let io = Peer::accept(&listener, patience());
@@ -147,7 +160,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
                 "{err:?}"
             );
         });
-        let (_, _, others) = local();
+        let (_, _, _, others) = support::identity("p256");
         let policy = ClientPolicy::public().versions(&[version]);
         let client = ClientConfig::builder(policy, Trust::roots(others).unwrap())
             .server_name("localhost")
@@ -222,12 +235,12 @@ fn drivers_tell_certificate_failures_apart() {
     elsewhere.add_der(stranger.to_der().to_vec()).unwrap();
     let unknown = AlertDescription::UnknownCa;
     for version in [TLSv1_2, TLSv1_3] {
-        for (cert, roots, name, year, reason, alert) in [
+        for (cert, roots, name, seconds, reason, alert) in [
             (
                 &issued,
                 ca_roots.clone(),
                 "other.example",
-                2030,
+                VALID_FROM,
                 CertificateReason::NameMismatch,
                 AlertDescription::BadCertificate,
             ),
@@ -235,7 +248,7 @@ fn drivers_tell_certificate_failures_apart() {
                 &issued,
                 ca_roots.clone(),
                 "localhost",
-                2050,
+                EXPIRED,
                 CertificateReason::Expired,
                 AlertDescription::CertificateExpired,
             ),
@@ -243,7 +256,7 @@ fn drivers_tell_certificate_failures_apart() {
                 &issued,
                 elsewhere.clone(),
                 "localhost",
-                2030,
+                VALID_FROM,
                 CertificateReason::UnknownIssuer,
                 unknown,
             ),
@@ -251,7 +264,7 @@ fn drivers_tell_certificate_failures_apart() {
                 &own,
                 elsewhere.clone(),
                 "localhost",
-                2030,
+                VALID_FROM,
                 CertificateReason::SelfSigned,
                 unknown,
             ),
@@ -259,7 +272,7 @@ fn drivers_tell_certificate_failures_apart() {
                 &own,
                 namesake.clone(),
                 "localhost",
-                2030,
+                VALID_FROM,
                 CertificateReason::SelfSigned,
                 unknown,
             ),
@@ -271,7 +284,7 @@ fn drivers_tell_certificate_failures_apart() {
             )
             .build()
             .unwrap();
-            let time = Time::utc(year, 1, 1, 0, 0, 0);
+            let time = Time::from_unix(seconds);
             let alone = CertificatePolicy::new(roots.clone())
                 .verify_server_chain(
                     &[cert.to_der().to_vec()],
@@ -324,7 +337,7 @@ fn drivers_tell_platform_failures_apart() {
             ("other.example", CertificateReason::NameMismatch),
             ("localhost", CertificateReason::SelfSigned),
         ] {
-            let (_, cfg, _) = local();
+            let (cfg, _) = local();
             let client = ClientConfig::builder(
                 ClientPolicy::public().versions(&[version]),
                 Trust::platform_verifier(Arc::new(Unknown)),
@@ -346,12 +359,11 @@ fn drivers_tell_platform_failures_apart() {
 #[test]
 fn drivers_refuse_plain_text() {
     use straumr_tls::tls::{AlertDescription, Error, peek_client_hello};
-    let (_, _, roots) = local();
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
-        let server = serving(versions);
+        let (server, roots) = serving(ServerPolicy::public().versions(versions));
         let client = ClientConfig::builder(
             ClientPolicy::public().versions(versions),
-            Trust::roots(roots.clone()).unwrap(),
+            Trust::roots(roots).unwrap(),
         )
         .server_name("localhost")
         .build()
@@ -378,7 +390,8 @@ fn drivers_refuse_plain_text() {
     }
 
     // The server still waits for the peer, so only the first bytes can tell.
-    let (listener, cfg, _) = local();
+    let (cfg, _) = local();
+    let listener = listen();
     let mut plain = Peer::connect(listener.local_addr().unwrap(), patience());
     plain.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
     let error = TlsStream::new(
@@ -395,7 +408,7 @@ fn drivers_refuse_plain_text() {
 #[test]
 fn drivers_tamper() {
     for v in [TLSv1_2, TLSv1_3] {
-        let (_, cfg, roots) = local();
+        let (cfg, roots) = local();
         let mut server = Connection::server(&cfg);
         let mut client = Connection::client(
             &ClientConfig::builder(
@@ -451,34 +464,33 @@ fn drivers_excluded_configuration() {
 }
 
 #[cfg(feature = "webpki-roots")]
+const PUBLIC_HOST: &str = "example.com";
+
+#[cfg(feature = "webpki-roots")]
 #[test]
 #[ignore = "requires public internet"]
 fn public_versions() {
     for version in [TLSv1_2, TLSv1_3] {
         let cfg = ClientConfig::builder(
             ClientPolicy::public().versions(&[version]),
-            Trust::roots(RootCertStore::configured().unwrap()).unwrap(),
+            Trust::roots(RootCertStore::mozilla()).unwrap(),
         )
-        .server_name("example.com")
+        .server_name(PUBLIC_HOST)
         .alpn(vec![b"http/1.1".to_vec()])
         .build()
         .unwrap();
         let mut stream = TlsStream::new(
-            Peer::connect("example.com:443", patience()),
+            Peer::connect((PUBLIC_HOST, 443), patience()),
             Connection::client(&cfg).unwrap(),
         )
         .unwrap();
         assert_eq!(stream.connection().negotiated_version(), Some(version));
-        stream
-            .write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-            .unwrap();
+        let request =
+            format!("HEAD / HTTP/1.1\r\nHost: {PUBLIC_HOST}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
         let mut status = [0; 12];
         stream.read_exact(&mut status).unwrap();
         assert_eq!(&status, b"HTTP/1.1 200");
-        eprintln!(
-            "example.com {version:?} {:?} HTTP 200",
-            stream.connection().negotiated_cipher_suite_name()
-        );
         stream.close().unwrap();
     }
 }
@@ -847,7 +859,8 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         }
     }
     for version in [TLSv1_2, TLSv1_3] {
-        let (listener, cfg, roots) = local();
+        let (cfg, roots) = local();
+        let listener = listen();
         let addr = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
             let mut s = TlsStream::new(
@@ -989,7 +1002,8 @@ impl<S: Write> Write for FailingFlush<S> {
 /// comes back on the next write and on an explicit flush.
 #[test]
 fn drivers_count_accepted_bytes_when_the_flush_fails() {
-    let (listener, cfg, roots) = local();
+    let (cfg, roots) = local();
+    let listener = listen();
     let addr = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
         let mut s = TlsStream::new(
