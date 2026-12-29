@@ -238,6 +238,16 @@ impl fmt::Debug for Target {
 mod tests {
     use super::*;
     #[test]
+    fn isolated_tests_clear_every_route_variable() {
+        let mut names: Vec<_> = super::RouteSlot::ALL
+            .iter()
+            .filter_map(|slot| slot.variable())
+            .collect();
+        names.extend(["NO_PROXY", "REQUEST_METHOD"]);
+        assert_eq!(names, straumr_test_support::PROXY_VARIABLES);
+    }
+
+    #[test]
     fn discovery_schemes_follow_url_syntax() {
         let target = Target::parse("git+ssh://repo.test:22/path").unwrap();
         assert_eq!(target.pac_url(), "git+ssh://repo.test:22/");

@@ -769,38 +769,13 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
 
 /// Runs the test again in a process of its own with these variables. True in that one.
 fn alone(test: &str, variables: &[(&str, &str)]) -> bool {
-    use std::process::{Command, Stdio};
-    const ALONE: &str = "ALONE_IN_PROCESS";
-    if std::env::var_os(ALONE).is_some() {
+    use straumr_test_support::child;
+    if child::enter(test, "alone") {
         return true;
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(ALONE, "1")
-        .envs(variables.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let limit = straumr_test_support::patience();
-    let begun = std::time::Instant::now();
-    let mut hangs = false;
-    while child.try_wait().unwrap().is_none() {
-        if begun.elapsed() > limit {
-            hangs = true;
-            child.kill().unwrap();
-            break;
-        }
-        // real-time: the pause between two looks at a process that is killed in the end.
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let run = child.wait_with_output().unwrap();
-    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
-    assert!(
-        run.status.success() && ran && !hangs,
-        "hangs: {hangs}\n{out}{err}"
-    );
+    let mut cmd = child::command(test, "alone");
+    cmd.envs(variables.iter().copied());
+    child::run(&mut cmd, test, "alone");
     false
 }
 
@@ -856,6 +831,7 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     assert_eq!((told.len(), refusals(&told)), (4, 2), "{told:?}");
     // The logger has its question in the middle of the report on the first.
     assert_eq!(told[2..], [short; 2]);
+    straumr_test_support::child::complete(TEST, "alone");
 }
 
 /// `SystemSettings::read` tells its events itself, but not in the middle of a read that
@@ -897,6 +873,7 @@ fn a_reader_of_the_application_can_read_the_system() {
         read,
     ];
     assert_eq!(*EVENTS.lock().unwrap(), expected);
+    straumr_test_support::child::complete(TEST, "alone");
 }
 
 /// The environment has an entry that cannot be read, and the logger that is told of it goes by the
@@ -924,6 +901,7 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
         index: 1,
     };
     assert_eq!(told.try_iter().collect::<Vec<_>>(), [(skipped, routes)]);
+    straumr_test_support::child::complete(TEST, "alone");
 }
 
 /// The system reaps the children of such an application by itself. A helper has said all
@@ -975,6 +953,7 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
         }
     ));
     assert!(inner.to_string().contains("SIGCHLD"), "{inner}");
+    straumr_test_support::child::complete(TEST, "alone");
 }
 
 /// All scripts of a program share the places for their threads, however each was made. In a
@@ -1004,4 +983,5 @@ fn the_scripts_of_a_process_share_their_places() {
         ));
     }
     drop(scripts);
+    straumr_test_support::child::complete(TEST, "alone");
 }

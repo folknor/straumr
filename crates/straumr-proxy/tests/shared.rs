@@ -5,81 +5,29 @@
 #[path = "shared/files.rs"]
 mod files;
 mod support;
-use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Command, Stdio},
-    sync::Arc,
-};
+use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{ConnectError, Error, HttpConnector, ProxyConnector, Resolver, Target};
+use straumr_test_support::{child, proxy_child};
 use support::*;
 
-/// Set in the process that plays the application, to the name of its test.
-const APPLICATION: &str = "SHARED_CONNECTOR_APPLICATION";
-
 fn is_application(test: &str) -> bool {
-    std::env::var_os(APPLICATION).is_some_and(|running| running == test)
+    child::enter(test, "application")
 }
-/// Runs this test alone in another process, with these variables and no other proxy settings.
+
 fn run_application(test: &str, environment: &[(&str, &str)], changes: &[&dyn Fn()]) {
-    let mut run = Command::new(std::env::current_exe().unwrap());
-    run.args([test, "--exact", "--nocapture", "--test-threads=1"]);
-    for name in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "REQUEST_METHOD",
-    ] {
-        run.env_remove(name);
-    }
+    let mut run = proxy_child(test, "application", environment);
     if let Some((_, file)) = environment
         .iter()
         .find(|(name, _)| *name == "SSL_CERT_FILE")
     {
         straumr_test_support::bundle(&mut run, std::path::Path::new(file));
     }
-    run.env(APPLICATION, test).envs(environment.iter().copied());
-    let mut child = run
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut changes = changes.iter();
-    let mut ran = false;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let line = line.unwrap();
-        if line == READY {
-            changes.next().expect("unexpected request to change roots")();
-            child.stdin.as_mut().unwrap().write_all(b"done\n").unwrap();
-        }
-        // A name that no test has is a success too.
-        ran |= line.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
-    }
-    let status = child.wait().unwrap();
-    assert!(status.success() && ran, "{test}: {status}");
-    assert!(
-        changes.as_slice().is_empty(),
-        "{test} skipped a roots change"
-    );
+    child::run_steps(&mut run, test, "application", changes);
 }
-
-const READY: &str = "shared connector ready for roots change";
 
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
-fn change_roots() {
-    // Start a fresh line even if libtest has just printed the test name.
-    let mut output = std::io::stdout();
-    writeln!(output, "\n{READY}").unwrap();
-    output.flush().unwrap();
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer).unwrap();
-    assert_eq!(answer, "done\n");
-}
+use child::step as change_roots;
 
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
 #[test]
@@ -88,6 +36,7 @@ fn inherited_paths_are_untouched_by_root_changes() {
     if is_application(TEST) {
         change_roots();
         change_roots();
+        child::complete(TEST, "application");
         return;
     }
     let home = straumr_test_support::Scratch::new("shared-changes");
@@ -180,6 +129,7 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
     HttpConnector::shared().proxies().clear_refusals();
     assert!(!known(HttpConnector::shared_without_roots()));
     all_know();
+    child::complete(TEST, "application");
 }
 
 /// The desktop names a script on a server that only this machine trusts. Each connector fetches
@@ -191,6 +141,7 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
 ))]
 #[test]
 fn the_trust_of_the_machine_is_for_its_script_too() {
+    use std::io::Write;
     const TEST: &str = "the_trust_of_the_machine_is_for_its_script_too";
     if !is_application(TEST) {
         let scratch = straumr_test_support::Scratch::new("shared-script");
@@ -245,6 +196,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
             "{routes:?}"
         );
     }
+    child::complete(TEST, "application");
 }
 
 /// The roots are missing at first. What works without them, and what with them, once for the
@@ -322,4 +274,5 @@ fn the_trust_of_the_machine_or_none() {
     refused(HttpConnector::shared_without_roots);
     change_roots();
     trusted();
+    child::complete(TEST, "application");
 }

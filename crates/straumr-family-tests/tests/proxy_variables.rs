@@ -2,9 +2,9 @@
 //! under the connector of straumr-tls. Each environment gets a process of its own, since
 //! ureq takes no other than that of the process.
 
-use std::{io::Write, net::TcpListener, process::Command, thread};
+use std::{io::Write, net::TcpListener, thread};
 use straumr_proxy::{Resolver, Route, SettingsSource, Target};
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_support::{Peer, child, patience, proxy_child, read_head};
 use straumr_tls::{
     TlsConnector,
     tls::{ClientConfig, ClientPolicy, RootCertStore, Trust},
@@ -14,32 +14,8 @@ use ureq::http::Uri;
 const GUIDE: &str = include_str!("../../../docs/proxy-discovery.md");
 const HEADER: &str = "| Variables | Target | `straumr-proxy` | `ureq` |";
 
-/// Set in the process that has the environment, to what it is there for.
-const CASE: &str = "PROXY_VARIABLES_CASE";
-
-/// Runs this test alone in another process, with these variables and no other proxy settings.
 fn run_again(test: &str, case: &str, variables: &[(&str, &str)]) {
-    let mut run = Command::new(std::env::current_exe().unwrap());
-    run.args([test, "--exact", "--nocapture", "--test-threads=1"]);
-    for name in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "REQUEST_METHOD",
-    ] {
-        run.env_remove(name);
-    }
-    run.env(CASE, case).envs(variables.iter().copied());
-    let run = run.output().unwrap();
-    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-    // A name that no test has is a success too.
-    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
-    assert!(run.status.success() && ran, "{variables:?}: {out}{err}");
+    child::run(&mut proxy_child(test, case, variables), test, case);
 }
 
 struct Row {
@@ -119,19 +95,18 @@ fn by_ureq(target: &str) -> String {
 #[test]
 fn the_guide_says_what_each_reader_makes_of_the_variables() {
     let rows = rows();
-    if let Ok(row) = std::env::var(CASE) {
-        let row = &rows[row.parse::<usize>().unwrap()];
+    const TEST: &str = "the_guide_says_what_each_reader_makes_of_the_variables";
+    if let Some(id) = child::case(TEST) {
+        assert!(child::enter(TEST, &id));
+        let row = &rows[id.parse::<usize>().unwrap()];
         assert_eq!(ours(row.target), row.ours, "straumr-proxy");
         assert_eq!(by_ureq(row.target), row.ureq, "ureq");
+        child::complete(TEST, &id);
         return;
     }
     assert!(!rows.is_empty());
     for (n, row) in rows.iter().enumerate() {
-        run_again(
-            "the_guide_says_what_each_reader_makes_of_the_variables",
-            &n.to_string(),
-            &row.variables,
-        );
+        run_again(TEST, &n.to_string(), &row.variables);
     }
 }
 
@@ -139,7 +114,7 @@ fn the_guide_says_what_each_reader_makes_of_the_variables() {
 /// everything. ureq forwards a plain request, whose refusal is the answer to it, and asks for a
 /// tunnel to a server that speaks TLS.
 fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &str)]) {
-    if std::env::var_os(CASE).is_some() {
+    if child::enter(test, "agent") {
         let trust = Trust::roots(RootCertStore::mozilla()).unwrap();
         let tls = ClientConfig::builder(ClientPolicy::public(), trust)
             .build()
@@ -155,6 +130,7 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
             matches!(error, ureq::Error::ConnectProxyFailed(_)),
             "{error:?}"
         );
+        child::complete(test, "agent");
         return;
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

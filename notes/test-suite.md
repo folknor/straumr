@@ -29,25 +29,7 @@ place is said in the hygiene accounts.
 
 ## TST-002 - That a child test ran is proven by the English of the test harness, in many copies
 
-The base, diagnostics, HTTP body and proxy worker tests now use the supervised child helper in straumr-test-wait. Migrate the remaining process tests below, apart from machine trust and native roots, which already use it.
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The shared-connector subprocess duplicates environment ownership.** `tests/shared.rs::run_application` enumerates proxy variable names and both cases plus the CGI switch, independently of `resolver.rs`. It also recognizes execution by an English libtest summary substring. The subprocess is justified by the process singleton. Share the variable inventory or check it against the resolver's recognized names, and use a dedicated child completion marker checked alongside process status. Keep an independent test of precedence and empty values. Document the private child variables separately from user knobs.
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Tests duplicate process isolation and can hang differently.** `tests/shared.rs::run_application` and family `proxy_variables.rs::run_again` copy nine environment removals, libtest arguments and a literal success sentence. Both wait with unbounded output(). `tests/diagnostics.rs::alone` has a patience deadline but polls before draining piped output, so a verbose child can block on its pipe. Its marker accepts any preexisting ALONE_IN_PROCESS. Move this into test support with an exact case marker, concurrent bounded capture, timeout, reap and positive evidence the intended test ran. Share the removal inventory and check against the resolver variable set. A lint can restrict new self-launches. Keep the guide cases independent of the implementation.
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Family `proxy_variables.rs` uses UTF-8 CASE for row selection but mere presence for agent mode. An inherited CASE can select just one row or skip construction of the test proxy. Use an explicit child case and acknowledgement.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`straumr-family-tests/tests/proxy_variables.rs` and `straumr-proxy/tests/{diagnostics,shared}.rs` look for a libtest success summary with one pass, zero failures and zero ignored. `straumr-crypto/src/memcheck.rs` uses a shorter one-pass prefix. The predicates differ even if the usual exact runs agree. A successful zero-test process is a real concern already covered by the nested closure test in `machine.rs`.
-
-Put exact-test selection and completion evidence in a small dependency-light child-test helper. Make the child acknowledge the selected case on completion and require success as well. Allow wrapping the process for a memory checker. Keep environment edits, machine setup and checker-specific evidence local. Avoid deriving an executable test ID from a closure's diagnostic type name. The signals test's interactive child has its own synchronization needs.
+The other child tests now use the shared supervisor. Migrate Memcheck with its own command wrapper, keeping the diagnostic checks below.
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
 

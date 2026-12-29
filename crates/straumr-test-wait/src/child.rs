@@ -51,7 +51,11 @@ pub fn select(cmd: &mut Command, test: &str, case: &str) {
 
 // Drain even after the diagnostic buffer fills. Keep the tail, including
 // completion. Start and completion records are tracked independently.
-fn drain(mut pipe: impl Read, token: String) -> (Vec<u8>, [bool; 2]) {
+fn drain(
+    mut pipe: impl Read,
+    token: String,
+    step: Option<std::sync::mpsc::SyncSender<()>>,
+) -> (Vec<u8>, [bool; 2]) {
     let records = [format!("start {token}"), format!("done {token}")];
     let mut seen = [false; 2];
     let mut line = Vec::new();
@@ -69,6 +73,11 @@ fn drain(mut pipe: impl Read, token: String) -> (Vec<u8>, [bool; 2]) {
             if b == b'\n' {
                 for (record, found) in records.iter().zip(&mut seen) {
                     *found |= line == record.as_bytes();
+                }
+                if line == b"@step"
+                    && let Some(step) = &step
+                {
+                    let _ = step.try_send(());
                 }
                 line.clear();
             } else if line.len() <= records[0].len() {
@@ -106,8 +115,39 @@ pub fn observe(
     limit: Duration,
     completes: bool,
 ) -> Output {
+    supervise(cmd, test, case, limit, completes, &[])
+}
+
+/// Synchronize one change of a fixture with a child blocked on stdin.
+pub fn step() {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "\n@step").unwrap();
+    out.flush().unwrap();
+    drop(out);
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line, "done\n");
+}
+
+pub fn run_steps(cmd: &mut Command, test: &str, case: &str, steps: &[&dyn Fn()]) {
+    let result = supervise(cmd, test, case, patience(), true, steps);
+    assert!(result.status.success(), "{test}: {result:?}");
+}
+
+fn supervise(
+    cmd: &mut Command,
+    test: &str,
+    case: &str,
+    limit: Duration,
+    completes: bool,
+    steps: &[&dyn Fn()],
+) -> Output {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if steps.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -115,9 +155,27 @@ pub fn observe(
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let token = marker(test, case);
-    let stdout = thread::spawn(move || drain(out, token));
-    let stderr = thread::spawn(move || drain(err, String::new()).0);
-    let status = look_until(until(limit), || child.try_wait().transpose());
+    let (ready, requests) = std::sync::mpsc::sync_channel(1);
+    let stdout = thread::spawn(move || drain(out, token, Some(ready)));
+    let stderr = thread::spawn(move || drain(err, String::new(), None).0);
+    let mut changes = steps.iter();
+    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        look_until(until(limit), || {
+            if requests.try_recv().is_ok() {
+                changes.next().expect("unexpected fixture change")();
+                child.stdin.as_mut().unwrap().write_all(b"done\n").unwrap();
+            }
+            child.try_wait().transpose()
+        })
+    }));
+    let status = match waited {
+        Ok(status) => status,
+        Err(panic) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            std::panic::resume_unwind(panic);
+        }
+    };
     if !matches!(status, Some(Ok(_))) {
         let _ = child.kill();
         child.wait().unwrap();
@@ -132,6 +190,10 @@ pub fn observe(
         stdout,
         stderr,
     };
+    assert!(
+        changes.as_slice().is_empty(),
+        "{test}: missed fixture change"
+    );
     assert_eq!(seen, [true, completes], "{test}: {result:?}");
     result
 }
@@ -147,6 +209,13 @@ mod tests {
             assert!(enter(NAME, &id));
             match id.as_str() {
                 "early" => return,
+                "steps" => {
+                    step();
+                    step();
+                }
+                "stall" => loop {
+                    std::thread::park();
+                },
                 "loud" => {
                     let data = vec![b'x'; CAP * 3];
                     std::io::stdout().write_all(&data).unwrap();
@@ -164,6 +233,31 @@ mod tests {
         for (test, id) in [("absent", "missing"), (NAME, "early"), (NAME, "failure")] {
             assert!(std::panic::catch_unwind(|| run(&mut command(test, id), test, id)).is_err());
         }
+        let calls = std::cell::Cell::new(0);
+        let count = || calls.set(calls.get() + 1);
+        run_steps(
+            &mut command(NAME, "steps"),
+            NAME,
+            "steps",
+            &[&count, &count],
+        );
+        assert_eq!(calls.get(), 2);
+        let timeout = std::panic::catch_unwind(|| {
+            observe(
+                &mut command(NAME, "stall"),
+                NAME,
+                "stall",
+                Duration::from_millis(50),
+                true,
+            );
+        })
+        .unwrap_err();
+        assert!(
+            timeout
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("timed out")
+        );
         let result = observe(&mut command(NAME, "loud"), NAME, "loud", patience(), true);
         assert!(result.status.success());
         assert_eq!(result.stdout.len(), CAP);
