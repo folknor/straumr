@@ -74,8 +74,8 @@ fn who_said_it_decides_whose_it_was() {
     }
     #[cfg(feature = "web")]
     {
-        let body = BodyError::Malformed(PeerError::UnexpectedEof);
-        let cause = FailureCause::Malformed(PeerError::UnexpectedEof);
+        let body = BodyError::Peer(PeerError::UnexpectedEof);
+        let cause = FailureCause::Peer(PeerError::UnexpectedEof);
         assert_eq!(Failed::handler(body.clone().into()).cause, cause);
         // A reply's source that fails with it had it from somewhere else.
         let source = Failed::application(body.into());
@@ -490,4 +490,17 @@ fn reply_faults_keep_their_reason_in_listener_diagnostics() {
             .ended(Phase::Response);
         assert!(format!("{ended:?}").contains("Flush"));
     }
+}
+
+#[test]
+fn head_and_body_report_the_same_wire_limit() {
+    let peer = PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS);
+    let body = BodyError::Peer(peer);
+    assert_eq!(body.status(), FinalStatus::from(peer.status()));
+    assert_eq!(body.cause(), FailureCause::from(peer));
+    assert_eq!(
+        body.cause().diagnostic(),
+        straumr_diagnostics::ServerCause::Limit
+    );
+    assert_ne!(body.cause(), BodyError::TooLarge.cause());
 }

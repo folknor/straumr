@@ -992,7 +992,9 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
         if partial {
             assert_eq!(cause, FailureCause::Timeout);
         } else {
-            assert!(matches!(cause, FailureCause::Malformed(_)));
+            assert!(
+                matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+            );
         }
     }
     stop.shutdown();

@@ -913,7 +913,9 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         let out = block_on(outer.exchange(post, config)).unwrap();
         let out = String::from_utf8(out).unwrap();
         let (failure, error) = rx.recv().unwrap();
-        assert!(matches!(failure, Some(BodyError::Malformed(_))));
+        assert!(
+            matches!(failure, Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+        );
         assert!(out.contains("connection: close\r\n"), "{out}");
         if fails {
             assert!(out.starts_with("HTTP/1.1 400 "), "{out}");

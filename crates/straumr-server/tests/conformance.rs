@@ -1547,17 +1547,21 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
 fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
     match (phase, kind) {
         (Phase::Response, _) => cause == FailureCause::Application,
-        (Phase::Handler, ErrorKind::InvalidData) => matches!(cause, FailureCause::Malformed(_)),
+        (Phase::Handler, ErrorKind::InvalidData) => {
+            matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+        }
         (Phase::Handler, _) => cause == FailureCause::Application,
         (_, ErrorKind::TimedOut) => cause == FailureCause::Timeout,
         (Phase::Body, ErrorKind::ConnectionReset) => cause == FailureCause::Transport,
         (_, ErrorKind::InvalidData) if row.over => cause == FailureCause::Limit,
         (_, ErrorKind::InvalidData) if row.max_body < u64::MAX => matches!(
             cause,
-            FailureCause::OverLimit(over)
+            FailureCause::Peer(straumr_server::PeerError::OverLimit(over))
                 if (over.limit(), over.max()) == (straumr_server::LimitKind::Body, row.max_body)
         ),
-        (_, ErrorKind::InvalidData) => matches!(cause, FailureCause::Malformed(_)),
+        (_, ErrorKind::InvalidData) => {
+            matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+        }
         _ => false,
     }
 }

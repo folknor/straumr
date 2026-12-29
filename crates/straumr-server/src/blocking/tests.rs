@@ -599,7 +599,7 @@ fn an_incomplete_request_never_reads_past_eof() {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(
                         body,
-                        Err(BodyError::Malformed(crate::PeerError::UnexpectedEof))
+                        Err(BodyError::Peer(crate::PeerError::UnexpectedEof))
                     ));
                     Ok(Response::new(crate::FinalStatus::BAD_REQUEST))
                 })

@@ -1345,7 +1345,7 @@ impl<'a> Conn<'a> {
         // so the reply must finish it with the usual NO_ERROR reset.
         for stream in self.streams.values() {
             if stream.open && !stream.complete {
-                let cut = BodyError::Malformed(PeerError::UnexpectedEof);
+                let cut = BodyError::Peer(PeerError::UnexpectedEof);
                 let _told = stream.mail.state.fail(cut);
                 stream.mail.stir();
             }

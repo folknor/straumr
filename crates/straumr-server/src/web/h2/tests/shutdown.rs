@@ -352,7 +352,7 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
     conn.end_of_input();
     assert!(matches!(
         mail.state.failure(),
-        Some(BodyError::Malformed(PeerError::UnexpectedEof))
+        Some(BodyError::Peer(PeerError::UnexpectedEof))
     ));
     answer(&mut conn, &mut link, &[]);
     assert!(conn.owed > 0 && !conn.reply_pending());

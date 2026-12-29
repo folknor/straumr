@@ -128,7 +128,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     mail.stir();
     assert!(matches!(
         body.poll_feed(&mut cx, &mut [0], ReadMode::Async),
-        Poll::Ready(Err(BodyError::OverLimit(over))) if over.limit() == crate::LimitKind::Body
+        Poll::Ready(Err(BodyError::Peer(crate::PeerError::OverLimit(over)))) if over.limit() == crate::LimitKind::Body
     ));
     assert!(!mail.look().wanted);
 }

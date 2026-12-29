@@ -138,7 +138,7 @@ impl End {
         match error {
             BodyError::TooLarge | BodyError::MultipartLimit { .. } => Self::TooLarge,
             BodyError::Content(error) if own(error) && error.is_malformed() => Self::Malformed,
-            BodyError::Malformed(_) => Self::Upload,
+            BodyError::Peer(_) => Self::Upload,
             other => panic!("{other:?}"),
         }
     }

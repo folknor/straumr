@@ -627,9 +627,9 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
                 listener: 4,
                 peer: straumr_server::Peer::Unix,
                 phase: Phase::Head,
-                cause: FailureCause::Malformed(_),
+                cause: FailureCause::Peer(peer),
                 ..
-            }
+            } if !matches!(peer, straumr_server::PeerError::OverLimit(_))
         ),
         "{event:?}"
     );
@@ -841,7 +841,10 @@ fn a_broken_listener_leaves_the_others_serving() {
                         tokio::net::TcpListener::from_std(listener).unwrap()
                     });
                     let server = runtime::Server::new(app).with_events(tx);
-                    server.tcp(listeners, std::future::pending()).await.map(drop)
+                    server
+                        .tcp(listeners, std::future::pending())
+                        .await
+                        .map(drop)
                 })
             } else {
                 let [first, second] = listeners;

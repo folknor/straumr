@@ -216,7 +216,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
             Decision::ReadBody(|body, ctx| {
                 assert!(matches!(
                     body,
-                    Err(BodyError::Malformed(PeerError::UnexpectedEof))
+                    Err(BodyError::Peer(PeerError::UnexpectedEof))
                 ));
                 ctx.check()?;
                 Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST))

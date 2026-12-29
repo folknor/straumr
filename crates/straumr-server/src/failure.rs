@@ -2,7 +2,7 @@
 //! answer travels beside the error to whoever reports it: neither the kind of
 //! an error nor what is behind it tells the client's connection from a database
 //! of the application's.
-use crate::{FinalStatus, OverLimit, PeerError};
+use crate::{FinalStatus, PeerError};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
 pub use straumr_diagnostics::ServerPhase as Phase;
@@ -27,11 +27,8 @@ pub enum BodyError {
     TooLarge,
     /// The one-based part being read, or zero before the first delimiter.
     MultipartLimit { part: usize, limit: MultipartLimit },
-    /// The client broke HTTP, or left before the end.
-    Malformed(PeerError),
-    /// The client sent more than the [`Limits`](crate::Limits) of the server allow, such as
-    /// [`max_body`](crate::Limits::max_body). It broke no rule of HTTP.
-    OverLimit(OverLimit),
+    /// A wire limit, a violation of HTTP, or a premature end of input.
+    Peer(PeerError),
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
@@ -236,10 +233,7 @@ impl From<ContentError> for BodyError {
 
 impl From<PeerError> for BodyError {
     fn from(error: PeerError) -> Self {
-        match error {
-            PeerError::OverLimit(over) => Self::OverLimit(over),
-            error => Self::Malformed(error),
-        }
+        Self::Peer(error)
     }
 }
 
@@ -256,14 +250,13 @@ impl BodyError {
     }
 
     /// The status that says whose fault it was: 400, 408, 413, 415 or what the
-    /// [`PeerError`] or the [`OverLimit`] has for the client, 503 if there was no thread, and 500
+    /// [`PeerError`] has for the client, 503 if there was no thread, and 500
     /// for the rest.
     pub fn status(&self) -> FinalStatus {
         match self {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
             Self::TooLarge | Self::MultipartLimit { .. } => FinalStatus::CONTENT_TOO_LARGE,
-            Self::Malformed(error) => error.status().into(),
-            Self::OverLimit(over) => over.status().into(),
+            Self::Peer(error) => error.status().into(),
             Self::UnsupportedType(_) | Self::UnsupportedCoding => {
                 FinalStatus::UNSUPPORTED_MEDIA_TYPE
             }
@@ -280,8 +273,7 @@ impl BodyError {
             Self::Timeout(_) => io::ErrorKind::TimedOut,
             Self::TooLarge
             | Self::MultipartLimit { .. }
-            | Self::Malformed(_)
-            | Self::OverLimit(_)
+            | Self::Peer(_)
             | Self::UnsupportedType(_)
             | Self::UnsupportedCoding
             | Self::Content(_) => io::ErrorKind::InvalidData,
@@ -295,8 +287,7 @@ impl BodyError {
         match self {
             Self::Timeout(_) => FailureCause::Timeout,
             Self::TooLarge | Self::MultipartLimit { .. } => FailureCause::Limit,
-            Self::Malformed(error) => FailureCause::Malformed(*error),
-            Self::OverLimit(over) => FailureCause::OverLimit(*over),
+            Self::Peer(error) => FailureCause::Peer(*error),
             Self::UnsupportedType(_) | Self::UnsupportedCoding | Self::Content(_) => {
                 FailureCause::Content
             }
@@ -326,8 +317,7 @@ impl fmt::Debug for BodyError {
                 .field("limit", limit)
                 .finish(),
             Self::TooLarge => f.write_str("TooLarge"),
-            Self::Malformed(error) => f.debug_tuple("Malformed").field(error).finish(),
-            Self::OverLimit(over) => f.debug_tuple("OverLimit").field(over).finish(),
+            Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
             Self::UnsupportedType(format) => {
                 f.debug_tuple("UnsupportedType").field(format).finish()
             }
@@ -349,8 +339,11 @@ impl fmt::Display for BodyError {
                 return write!(f, "multipart limit {limit:?} exceeded at part {part}");
             }
             Self::TooLarge => "the request body is larger than the application takes",
-            Self::Malformed(_) => "the request body breaks HTTP",
-            Self::OverLimit(_) => "the request body is over a limit of this server",
+            Self::Peer(PeerError::OverLimit(_)) => {
+                "the request body is over a limit of this server"
+            }
+            Self::Peer(_) => "the request body breaks HTTP",
+
             Self::UnsupportedType(_) => {
                 "the request does not declare its body as the type that the application takes"
             }
@@ -371,8 +364,7 @@ where
 {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Malformed(error) => Some(error),
-            Self::OverLimit(over) => Some(over),
+            Self::Peer(error) => Some(error),
             Self::Content(error) => Some(error),
             Self::Io(error) | Self::NoThread(error) => Some(&**error),
             Self::Timeout(_)
@@ -493,11 +485,8 @@ pub enum FailureCause {
     /// The client took longer than a budget of the server or of the system
     /// allows.
     Timeout,
-    /// The client broke HTTP.
-    Malformed(PeerError),
-    /// The client sent more than the [`Limits`](crate::Limits) of the server allow.
-    /// On HTTP/2 that is an `Http2Error::Request` or an `Http2Error::Stream`, except for a body.
-    OverLimit(OverLimit),
+    /// A wire limit, a violation of HTTP, or a premature end of input.
+    Peer(PeerError),
     /// The client broke HTTP/2, or a limit of it.
     #[cfg(feature = "web")]
     Http2(Http2Error),
@@ -524,10 +513,7 @@ pub enum FailureCause {
 }
 impl From<PeerError> for FailureCause {
     fn from(error: PeerError) -> Self {
-        match error {
-            PeerError::OverLimit(over) => Self::OverLimit(over),
-            error => Self::Malformed(error),
-        }
+        Self::Peer(error)
     }
 }
 impl FailureCause {
@@ -535,11 +521,11 @@ impl FailureCause {
         use straumr_diagnostics::ServerCause;
         match self {
             Self::Timeout => ServerCause::Timeout,
-            Self::Malformed(_) => ServerCause::Malformed,
+            Self::Peer(PeerError::OverLimit(_)) | Self::Limit => ServerCause::Limit,
+            Self::Peer(_) => ServerCause::Malformed,
             #[cfg(feature = "web")]
             Self::Http2(_) => ServerCause::Http2,
             Self::Content => ServerCause::Content,
-            Self::Limit | Self::OverLimit(_) => ServerCause::Limit,
             Self::Cancelled(_) => ServerCause::Cancelled,
             Self::Transport => ServerCause::Transport,
             Self::Tls(failure) => ServerCause::Tls(*failure),

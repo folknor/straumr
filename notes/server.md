@@ -48,14 +48,6 @@ Compare `blocking.rs` (`Driver::drive`, `waits`, `head_error`) with `web/drive.r
 
 Make the outcome of a head read a shared input to the exchange. Give the exchange a synchronous operation that claims the turn and orders the budget checks and reporting through a small driver interface. Return an exhaustive action such as Dispatch, RefuseAndClose, Close or TransferPreface, with terminal failure in the result. Preserve borrowed heads for callbacks. Split the head policy from the parser borrow if necessary. Let the driver perform the read, decorate a reply, or move the extra bytes. Retain tests for malformed input winning over a late clock, a recalled head, and a silent timeout. Run the same decision cases through both adapters.
 
-## SRV-016 - One error of the peer can be reported under two causes
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-**Limits versus malformed input.** `failure.rs` implements `From<PeerError>` independently for `BodyError` and `FailureCause`. Both single out OverLimit and use a catch-all for Malformed. `HeadFailure::failed` uses one path, `UploadPump::poll` the other, then `BodyError::cause` repeats the categories. Normal conversions agree. The public variants also admit `BodyError::Malformed(PeerError::OverLimit(over))`. Its status comes from the limit, while its cause becomes Malformed and the diagnostic says Malformed. The normal conversion of the very same peer error reports Limit. This discrepancy follows directly from the constructors.
-
-Keep one peer error payload in the body and connection failures and derive the category once from it. Alternatively split the HTTP core error into a disjoint grammar error and limit error. Keep the independent collection cap distinct from a wire limit. A closed classification in HTTP core can handle a new peer error explicitly even if downstream consumers must allow future variants.
-
 ## SRV-017 - EOF and a real transport error can become the same reason
 
 *Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

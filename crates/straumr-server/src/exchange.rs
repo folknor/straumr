@@ -607,7 +607,7 @@ impl UploadState {
         let UploadFailure::Body(error) = self.first_failure()? else {
             return None;
         };
-        let short = matches!(error, BodyError::Malformed(PeerError::UnexpectedEof));
+        let short = matches!(error, BodyError::Peer(PeerError::UnexpectedEof));
         let left = self.loss.get().is_some_and(Kept::is_departure);
         if short && left {
             return None;
