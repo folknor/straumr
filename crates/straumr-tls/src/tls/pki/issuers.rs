@@ -456,8 +456,7 @@ mod tests {
             ChainPurpose::Server,
             super::super::Judgement::begin(),
         )
-        .with_staples(&staples)
-        .verify(&sent)
+        .presented(&crate::tls::pki::Presentation::new(&sent, &staples).unwrap())
         .map(|_| ());
         assert_eq!(said, Err(stapled(Reason::Revoked, 0, 0)));
     }

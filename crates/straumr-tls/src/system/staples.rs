@@ -6,10 +6,10 @@
 //! here. It can only turn an accept into a refusal. One that cannot be verified
 //! is left to the platform, and told.
 use super::machine::Server;
-use super::path::Parts;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::CertificateError;
 use crate::tls::pki::{Fault, Pair, StapleChecks};
+use crate::x509::partial::Parts;
 use alloc::vec::Vec;
 
 /// The refusal, if a response `server` stapled says that a certificate of `path`
@@ -20,24 +20,32 @@ pub(super) fn refusal(
     path: &[Vec<Vec<u8>>],
     policy: &SignaturePolicy,
 ) -> Option<CertificateError> {
-    let mut checks = StapleChecks::of(server, policy)?;
-    let judged = judge(&mut checks, server.chain().as_slice(), path, policy);
+    let mut checks = StapleChecks::of(
+        &server.sent,
+        server.time().instant(),
+        server.judgement(),
+        policy,
+    )?;
+    let judged = judge(&mut checks, &server.sent, path, policy);
     judged.err().map(CertificateError::from)
 }
 
 pub(super) fn judge(
     checks: &mut StapleChecks<'_>,
-    sent: &[Vec<u8>],
+    sent: &crate::tls::pki::Presentation<'_>,
     path: &[Vec<Vec<u8>>],
     policy: &SignaturePolicy,
 ) -> Result<(), Fault> {
     for pair in path.iter().flat_map(|chain| chain.windows(2)) {
-        let Some(first) = position(sent, &pair[0]) else {
+        let Some(row) = sent
+            .occurrences(&pair[0])
+            .filter(|row| !row.responses.is_empty())
+        else {
             continue;
         };
         let read = paired(&pair[0], &pair[1], policy);
-        for entry in (first..sent.len()).filter(|&entry| sent[entry] == pair[0]) {
-            checks.check(entry, first, read.as_ref())?;
+        for &entry in &row.responses {
+            checks.check(entry, row.first, read.as_ref())?;
         }
     }
     Ok(())
@@ -55,9 +63,4 @@ fn paired<'a>(cert: &'a [u8], issuer: &'a [u8], policy: &SignaturePolicy) -> Opt
         policy,
         || issuer.usage(),
     )
-}
-
-/// Where the peer sent `cert` first.
-pub(super) fn position(sent: &[Vec<u8>], cert: &[u8]) -> Option<usize> {
-    sent.iter().position(|der| der == cert)
 }

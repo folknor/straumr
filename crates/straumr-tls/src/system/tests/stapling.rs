@@ -45,7 +45,11 @@ fn system_staples_veto_a_revoked_path() {
         der(&pki.middle),
         der(&pki.middle),
     ];
-    let sent_at = |cert: &Certificate| super::super::staples::position(&shuffled, cert.to_der());
+    let sent_at = |cert: &Certificate| {
+        crate::tls::pki::Presentation::new(&shuffled, &[])
+            .unwrap()
+            .first_sent(cert.to_der())
+    };
     assert_eq!((sent_at(&pki.middle), sent_at(&pki.root)), (Some(2), None));
     // Sent twice, or behind something else.
     let twice = [der(&leaf), der(&pki.middle), der(&pki.middle)];
@@ -110,8 +114,15 @@ fn vet_under(
     let now = wall();
     let ((verdict, spent), events) = observed(|| {
         let peer = peer(&chain, &name, false, ocsp, Some(&now));
-        let mut checks = crate::tls::pki::StapleChecks::of(&server(&peer), policy).unwrap();
-        let verdict = super::super::staples::judge(&mut checks, sent, &path, policy);
+        let server = server(&peer);
+        let mut checks = crate::tls::pki::StapleChecks::of(
+            &server.sent,
+            server.time().instant(),
+            server.judgement(),
+            policy,
+        )
+        .unwrap();
+        let verdict = super::super::staples::judge(&mut checks, &server.sent, &path, policy);
         (verdict, checks.spent())
     });
     let skipped = events.into_iter().map(|event| match event {

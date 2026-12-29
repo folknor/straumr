@@ -7,7 +7,6 @@
 use crate::system::{
     Extra, PlatformError, PlatformOperation,
     machine::{AcceptedPath, PathVerifier, Server},
-    staples,
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
 use crate::tls::{CertificateError, CertificateReason, VerifierError};
@@ -134,7 +133,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<AcceptedPath<'a
                 status: report.status.0,
             });
             let refusal = decide::refusal(answer.code.get());
-            return Err(match path.position(answer, chain) {
+            return Err(match path.position(answer, &server.sent) {
                 Some(position) => refusal.at(position),
                 None => refusal,
             }
@@ -383,7 +382,11 @@ impl Path {
     /// Where the server sent the certificate `answer` is about. `None` if that is
     /// the path as a whole or a certificate Windows had from elsewhere, or if it
     /// cannot be told: the refusal stands without it.
-    fn position(&self, answer: decide::Refusal, sent: &[Vec<u8>]) -> Option<usize> {
+    fn position(
+        &self,
+        answer: decide::Refusal,
+        sent: &crate::tls::pki::Presentation<'_>,
+    ) -> Option<usize> {
         let (chain, element) = answer.place?;
         // SAFETY: as in `certificates`. Both indices are checked against the
         // counts beside the arrays.
@@ -392,7 +395,7 @@ impl Path {
             let simple = nth(context.rgpChain, context.cChain, chain.0).ok()?;
             encoded(nth(simple.rgpElement, simple.cElement, element.0).ok()?).ok()?
         };
-        staples::position(sent, &cert)
+        sent.first_sent(&cert)
     }
 
     fn report(&self, policy: Answer) -> Result<Report, VerifierError> {

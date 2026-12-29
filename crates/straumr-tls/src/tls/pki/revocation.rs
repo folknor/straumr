@@ -29,7 +29,9 @@ use crate::x509::{
 
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, Time};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+#[cfg(test)]
+use alloc::vec::Vec;
 
 pub(crate) use crate::x509::ocsp::verify::Pair;
 use crate::x509::ocsp::verify::{Failure, SignerFailure, authenticate};
@@ -53,21 +55,11 @@ pub(super) struct Staple {
 }
 
 impl Staple {
-    pub(super) fn decode(
-        entries: &[Option<Vec<u8>>],
-        include: impl Fn(usize) -> bool,
-    ) -> Vec<Self> {
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(entry, _)| include(*entry))
-            .filter_map(|(entry, data)| {
-                Some(Self {
-                    entry,
-                    response: OcspResponse::from_der(data.clone()?),
-                })
-            })
-            .collect()
+    pub(super) fn read(entry: usize, data: &[u8]) -> Self {
+        Self {
+            entry,
+            response: OcspResponse::from_der(data.to_vec()),
+        }
     }
 }
 

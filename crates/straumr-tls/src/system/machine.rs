@@ -4,7 +4,7 @@
 //! can leave out a check or do it in another order.
 use super::{Extra, PlatformError, PlatformOperation};
 use crate::tls::pki::Stapled;
-use crate::tls::pki::{Judgement, TrustAnchor, check_chain_size};
+use crate::tls::pki::{Judgement, Presentation, TrustAnchor};
 use crate::tls::{
     CertChain, CertificateError, Error, PeerCertificates, ReferenceName, VerifierError,
 };
@@ -13,8 +13,8 @@ use alloc::{boxed::Box, vec::Vec};
 
 /// A server that the machine can be asked about, with everything that takes. Whoever has one
 /// need not check that the peer is a server, that there is a name and a time, nor how much it sent.
-#[derive(Clone, Copy)]
 pub(crate) struct Server<'a> {
+    pub(super) sent: Presentation<'a>,
     chain: &'a CertChain,
     name: &'a ReferenceName,
     check: crate::tls::trust::NameCheck,
@@ -29,8 +29,10 @@ impl<'a> Server<'a> {
         let server = peer.server().ok_or(Error::InappropriateState)?;
         let name = server.name.ok_or(Error::MissingServerName)?;
         let time = CheckedTime::new(server.time.ok_or(Error::NoVerificationTime)?)?;
-        check_chain_size(peer.chain.as_slice()).map_err(CertificateError::from)?;
+        let sent = Presentation::new(peer.chain.as_slice(), server.stapled.ocsp)
+            .map_err(CertificateError::from)?;
         Ok(Self {
+            sent,
             chain: peer.chain,
             name,
             check: server.check,
@@ -55,11 +57,6 @@ impl<'a> Server<'a> {
 
     pub(crate) fn time(&self) -> CheckedTime<'a> {
         self.time
-    }
-
-    /// By position in the chain.
-    pub(crate) fn staples(&self) -> &'a [Option<Vec<u8>>] {
-        self.stapled.ocsp
     }
 
     #[cfg_attr(

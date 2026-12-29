@@ -42,6 +42,8 @@ mod name;
 mod name_constraints;
 pub mod ocsp;
 pub mod oid;
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+pub(crate) mod partial;
 pub mod sct;
 mod serial;
 mod sigalg;

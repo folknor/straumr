@@ -3,16 +3,17 @@
 //! that all of it is tested on any host.
 use super::machine::{AcceptedPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
-use crate::signature_registry::{SignaturePolicy, SignatureRefusal, Use};
+use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
 use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
 use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, PathLimit, VerifierError};
-use crate::x509::extension::Extensions;
-use crate::x509::extension::parse_key_usage;
-use crate::x509::fault::ExtensionsField;
+use crate::x509::SignatureAlgorithmIdentifier;
 use crate::x509::limits::VERIFY_LIMITS;
-use crate::x509::{KeyUsage, SerialNumber, SignatureAlgorithmIdentifier, oid};
+#[cfg(test)]
+use crate::x509::oid;
+use crate::x509::partial::Parts;
 use alloc::vec::Vec;
-use straumr_crypto::der::{Reader, tag};
+#[cfg(test)]
+use straumr_crypto::der::Reader;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::TlsSystemVerdict;
 
@@ -89,7 +90,15 @@ fn judge_supplied(
     if !leads_to(path, server.chain().leaf(), anchor) {
         return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
     }
-    Ok(supplied_path(server, path, anchor, issuers, policy)?)
+    Ok(supplied_path(
+        &server.sent,
+        server.time().instant(),
+        server.judgement(),
+        path,
+        anchor,
+        issuers,
+        policy,
+    )?)
 }
 
 /// Whether `path` is one from `leaf` to `anchor` at all, with no certificate on it twice.
@@ -187,91 +196,9 @@ fn refused_signature(
 
 fn about(server: &Server<'_>, reason: CertificateReason, cert: &[u8]) -> CertificateError {
     let refusal = CertificateError::new(reason);
-    match staples::position(server.chain().as_slice(), cert) {
+    match server.sent.first_sent(cert) {
         Some(position) => refusal.at(position),
         None => refusal,
-    }
-}
-
-/// What decides about algorithms in a certificate below an anchor of the machine. The rest
-/// is not read: whether this crate would take it is no question here, since the platform
-/// did. These parts are read as strictly as everywhere in this crate, so an RSA key without
-/// its NULL parameters or a curve spelled out in full is refused.
-///
-/// The elements are only found here. Whoever needs one reads it, and a fault in it is nobody
-/// else's: with a serial number that is odd an issuer still has its key.
-pub(super) struct Parts<'a> {
-    serial: &'a [u8],
-    /// As the signed part names it, and as the signature does.
-    algorithms: [&'a [u8]; 2],
-    /// This and the next two as encoded.
-    pub(super) issuer: &'a [u8],
-    pub(super) subject: &'a [u8],
-    pub(super) spki: &'a [u8],
-    /// What comes after the key.
-    rest: Reader<'a>,
-}
-
-impl<'a> Parts<'a> {
-    pub(super) fn of(cert: &'a [u8]) -> Option<Self> {
-        let read = || -> Result<Self, straumr_crypto::der::Error> {
-            let mut outer = Reader::new(cert).read_sequence()?;
-            let found = crate::x509::cert::Located::locate(
-                outer.read_sequence()?,
-                |seq| {
-                    if seq.peek_tag() == Some(tag::context(0)) {
-                        seq.read_element()?;
-                    }
-                    Ok(())
-                },
-                Reader::read_element,
-                Reader::read_element,
-            )?;
-            Ok(Self {
-                serial: found.serial,
-                algorithms: [found.algorithm, outer.read_element()?],
-                issuer: found.issuer,
-                subject: found.subject,
-                spki: found.spki,
-                rest: found.rest,
-            })
-        };
-        read().ok()
-    }
-
-    /// Of any length, as in an OCSP response, but not negative.
-    pub(super) fn serial(&self) -> Option<SerialNumber> {
-        SerialNumber::read(&mut Reader::new(self.serial)).ok()
-    }
-
-    /// The key usage, as far as it matters whether `key`, its own, may sign a response or a
-    /// certificate for a responder. That is for ML-DSA, whose standard for certificates has rules
-    /// for it, and for the rest the platform has seen to it. `None` if it cannot be told.
-    pub(super) fn usage(&self) -> Option<KeyUsage> {
-        let mut rest = self.rest.clone();
-        for unique_id in [tag::context_primitive(1), tag::context_primitive(2)] {
-            if rest.peek_tag() == Some(unique_id) {
-                rest.read_element().ok()?;
-            }
-        }
-        let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3).ok()?;
-        match extensions.get(oid::KEY_USAGE) {
-            Some(usage) => parse_key_usage(usage.value).ok(),
-            None => Some(KeyUsage::Absent),
-        }
-    }
-
-    /// The key, if it may sign certificates by `policy`.
-    pub(super) fn key(&self, policy: &SignaturePolicy) -> Option<AnyPublicKey> {
-        policy.key_from_spki(Use::Chain, self.spki).ok()
-    }
-
-    fn algorithm(&self) -> Option<SignatureAlgorithmIdentifier<'a>> {
-        let [inner, outer] = self.algorithms;
-        if inner != outer {
-            return None;
-        }
-        SignatureAlgorithmIdentifier::from_der(outer).ok()
     }
 }
 

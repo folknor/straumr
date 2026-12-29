@@ -2,10 +2,10 @@
 use super::error::{CertificateReason, Fault, PathLimit};
 use super::revocation::{Pair, Staple};
 use super::search::SignatureWork;
+use super::{Judgement, Presentation};
 use crate::signature_registry::SignaturePolicy;
-use crate::system::Server;
 use crate::x509::{Error, OcspCertStatus, OcspCheckOptions, OcspError, ocsp::OcspCheckError};
-use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
 use straumr_diagnostics::StapleRejection;
 
 /// The checks of one judgement. All of them debit one allowance of signatures, and what they
@@ -17,16 +17,21 @@ use straumr_diagnostics::StapleRejection;
 pub(crate) struct StapleChecks<'a> {
     work: SignatureWork,
     options: OcspCheckOptions<'a>,
-    staples: Vec<Staple>,
+    staples: BTreeMap<usize, Staple>,
 }
 
 impl<'a> StapleChecks<'a> {
     /// Reads what the server stapled. `None` if that is nothing.
-    pub(crate) fn of(server: &Server<'a>, policy: &'a SignaturePolicy) -> Option<Self> {
-        let staples = Staple::decode(server.staples(), |_| true);
+    pub(crate) fn of(
+        sent: &Presentation<'_>,
+        time: &'a crate::x509::Time,
+        judgement: Judgement,
+        policy: &'a SignaturePolicy,
+    ) -> Option<Self> {
+        let staples = sent.all_staples();
         (!staples.is_empty()).then(|| Self {
-            work: SignatureWork::new(server.judgement()),
-            options: OcspCheckOptions::new(policy, server.time().instant()),
+            work: SignatureWork::new(judgement),
+            options: OcspCheckOptions::new(policy, time),
             staples,
         })
     }
@@ -43,7 +48,7 @@ impl<'a> StapleChecks<'a> {
         position: usize,
         pair: Option<&Pair<'_>>,
     ) -> Result<(), Fault> {
-        let Some(staple) = self.staples.iter().find(|staple| staple.entry == entry) else {
+        let Some(staple) = self.staples.get(&entry) else {
             return Ok(());
         };
         let cause = match (&staple.response, pair) {

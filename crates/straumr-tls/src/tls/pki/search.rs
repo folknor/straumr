@@ -46,6 +46,7 @@ use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::{CrlRejection, TlsCrl};
 
+use super::Presentation;
 struct Candidate<'a> {
     /// Position in the peer's chain. On a path that a platform chose there can be some that
     /// the peer did not send, with numbers past the end of the chain.
@@ -62,8 +63,6 @@ pub(in crate::tls) struct Verifier<'a> {
     issuers: &'a IssuerPolicy,
     purpose: ChainPurpose,
     judgement: Judgement,
-    /// The OCSP responses the peer stapled, by position in its chain.
-    staples: &'a [Option<Vec<u8>>],
 }
 
 impl<'a> Verifier<'a> {
@@ -85,15 +84,7 @@ impl<'a> Verifier<'a> {
             issuers,
             purpose,
             judgement,
-            staples: &[],
         }
-    }
-
-    /// The same, for a peer that stapled `staples`: one place for each
-    /// certificate it sent, none after the last that carried a response.
-    pub(in crate::tls) fn with_staples(mut self, staples: &'a [Option<Vec<u8>>]) -> Self {
-        self.staples = staples;
-        self
     }
 
     /// The same, with the CRL that the peer stapled beside the configured ones.
@@ -694,19 +685,23 @@ impl Verifier<'_> {
     }
 
     pub fn verify<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Error> {
-        self.build_path(chain).map_err(Error::from)
+        self.presented(&Presentation::new(chain, &[])?)
     }
 
-    /// The responses that came with `der`. A certificate sent twice has those of
-    /// both entries, although only the first becomes a candidate.
-    fn stapled_on(&self, chain: &[Vec<u8>], der: &[u8]) -> Vec<Staple> {
-        Staple::decode(self.staples, |entry| {
-            chain.get(entry).is_some_and(|item| item == der)
-        })
-    }
-
+    #[cfg(test)]
     fn build_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Fault> {
-        super::check_chain_size(chain)?;
+        self.search(&Presentation::new(chain, &[])?)
+    }
+
+    pub(super) fn presented<'d>(
+        &self,
+        sent: &Presentation<'d>,
+    ) -> Result<VerifiedChain<'d>, Error> {
+        self.search(sent).map_err(Error::from)
+    }
+
+    fn search<'d>(&self, sent: &Presentation<'d>) -> Result<VerifiedChain<'d>, Fault> {
+        let chain = sent.chain;
         let mut work = Work::new(self.judgement);
         // What is wrong with this one is the verdict, and not told as a detail.
         let (target, kind) = self
@@ -716,11 +711,10 @@ impl Verifier<'_> {
                 Ok((target, kind))
             })
             .map_err(|reason| Fault::at(reason, 0))?;
-        debug_assert!(self.staples.len() <= chain.len());
         let mut candidates = alloc::vec![target];
         let mut rejected = Vec::new();
         for (index, der) in chain.iter().enumerate().skip(1) {
-            if candidates.iter().any(|c| c.cert.der == der) {
+            if sent.first_sent(der) != Some(index) {
                 continue;
             }
             match self.candidate(der, index) {
@@ -744,10 +738,8 @@ impl Verifier<'_> {
                 }
             }
         }
-        if !self.staples.is_empty() {
-            for candidate in &mut candidates {
-                candidate.staples = self.stapled_on(chain, candidate.cert.der);
-            }
+        for candidate in &mut candidates {
+            candidate.staples = sent.staples(candidate.cert.der);
         }
         self.search_anchors(&candidates, &rejected, kind, &mut work)?;
         let target = candidates.swap_remove(0);
@@ -1008,13 +1000,13 @@ impl Verifier<'_> {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(super) fn verify_chosen(
         &self,
-        sent: &[Vec<u8>],
+        sent: &Presentation<'_>,
         path: &[Vec<u8>],
         anchor: &TrustAnchor,
     ) -> Result<(), Fault> {
-        debug_assert!(!path.is_empty() && path.first() == sent.first());
+        debug_assert!(!path.is_empty() && path.first() == sent.chain.first());
         self.check_chosen(sent, path, anchor).map_err(|mut fault| {
-            fault.position = fault.position.filter(|&index| index < sent.len());
+            fault.position = fault.position.filter(|&index| index < sent.chain.len());
             fault
         })
     }
@@ -1022,7 +1014,7 @@ impl Verifier<'_> {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     fn check_chosen(
         &self,
-        sent: &[Vec<u8>],
+        sent: &Presentation<'_>,
         path: &[Vec<u8>],
         anchor: &TrustAnchor,
     ) -> Result<(), Fault> {
@@ -1031,8 +1023,8 @@ impl Verifier<'_> {
         // Each has a number of its own, and the leaf alone has 0. Those from the peer have
         // their place in its chain, and the others come after it.
         let number = |height: usize| {
-            let from_peer = sent.iter().position(|der| *der == below[height]);
-            from_peer.unwrap_or(sent.len() + height)
+            let from_peer = sent.first_sent(&below[height]);
+            from_peer.unwrap_or(sent.chain.len() + height)
         };
         super::check_chain_size(below).map_err(|fault| Fault {
             position: fault.position.map(number),
@@ -1050,7 +1042,7 @@ impl Verifier<'_> {
                 let mut candidate = self
                     .candidate(der, index)
                     .map_err(|reason| Fault::at(reason, index))?;
-                candidate.staples = self.stapled_on(sent, der);
+                candidate.staples = sent.staples(der);
                 Ok(candidate)
             })
             .collect::<Result<Vec<_>, Fault>>()?;

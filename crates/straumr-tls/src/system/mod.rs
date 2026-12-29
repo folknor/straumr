@@ -36,7 +36,7 @@ mod windows {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-pub(crate) use machine::{Machine, Server};
+pub(crate) use machine::Machine;
 #[cfg(any(windows, target_os = "macos", test))]
 use path::judge;
 

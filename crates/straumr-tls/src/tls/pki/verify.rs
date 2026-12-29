@@ -151,9 +151,8 @@ pub(crate) fn verify_server(
         Some(Err(refusal)) => (None, Some(refusal)),
     };
     let path = Verifier::of(trust, time, ChainPurpose::Server, judgement)
-        .with_staples(stapled.ocsp)
         .with_stapled_crl(crl.as_ref())
-        .verify(chain)?;
+        .presented(&super::Presentation::new(chain, stapled.ocsp)?)?;
     match identity {
         ServerIdentityCheck::Named(name, NameCheck::Required) => path.verify_hostname(name)?,
         ServerIdentityCheck::Named(_, NameCheck::Exempt) | ServerIdentityCheck::PathOnly => {}
@@ -307,7 +306,9 @@ pub(crate) fn platform_leaf(
 /// with none on it twice.
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) fn supplied_path(
-    server: &crate::system::Server<'_>,
+    sent: &super::Presentation<'_>,
+    time: &Time,
+    judgement: Judgement,
     path: &[Vec<u8>],
     anchor: &super::TrustAnchor,
     issuers: &IssuerPolicy,
@@ -317,15 +318,9 @@ pub(crate) fn supplied_path(
     let roots = RootCertStore::new();
     let crls = CrlStore::new();
     let trust = Trust::resolved(&roots, &crls, policy, Some(issuers));
-    Verifier::of(
-        &trust,
-        server.time().instant(),
-        ChainPurpose::Server,
-        server.judgement(),
-    )
-    .with_staples(server.staples())
-    .verify_chosen(server.chain().as_slice(), path, anchor)
-    .map_err(CertificateError::from)
+    Verifier::of(&trust, time, ChainPurpose::Server, judgement)
+        .verify_chosen(sent, path, anchor)
+        .map_err(CertificateError::from)
 }
 
 /// Decodes a certificate the peer sent, and says whether its fields or its key

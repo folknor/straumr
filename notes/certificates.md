@@ -144,19 +144,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 The cache keys should state the evidence each verdict depends on. A certificate signature uses child identity and issuer key identity. A rejected staple edge uses child and issuer certificate identity. An authenticated responder uses the staple entry, direct or embedded signer and issuer key within a fixed verification context. Preserve these different equivalence relations. Give the caches methods taking an edge or a signer candidate instead of independent IDs and objects. In particular `check_crl` currently takes the key and its digest separately, although `IssuerKey` already binds them.
 
-## CERT-044 - Which presented entries count as evidence is worked out in several places
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`build_path` deduplicates admitted certificates, `stapled_on` rescans the presentation for every candidate, `check_chosen` searches for the first occurrence, and `system/staples.rs::position` and `judge` independently find the first and all equal entries. `StapleChecks::of` parses by entry while `stapled_on` parses by matching DER. They agree on first position and retaining later staples. The presentation index proposed above should own both queries. Make it impossible to attach an unrelated slice via `Verifier::with_staples`. Today length is only debug-asserted in the search path and zip silently takes the shorter side. Preserve sparse evidence and lazy parsing where possible.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-* `src/system/staples.rs::position` finds the first identical DER for `path::about`, Windows `Path::position` and `staples::judge`. The latter then finds every occurrence for its OCSP responses.
-* `src/tls/pki/search.rs::check_chosen` independently finds the first occurrence and manufactures a local number for certificates the peer omitted. `build_path` retains the first copy when building candidates. `stapled_on` zips the original entries with their staples and selects every equal DER. `src/tls/pki/platform_staples.rs::StapleChecks::of/check` instead builds a sparse list and looks up each entry again.
-
-The first-occurrence and all-responses rules agree. One shared view of the presented chain should provide `first_sent` and `occurrences` with each entry's optional staple. Keep the first certificate position distinct from the particular response position all the way to `Fault::stapled`. Leave response evaluation separate. Machine trust has a revocation veto and reports inconclusive evidence, while supplied trust requires the built-in checks. The tests in `system/tests/stapling.rs` and `supplied_roots.rs` exercise that distinction. A view would also avoid preparing a pair and decoding its issuer key for every sent child when the only response belongs to another child.
-
 ## CERT-045 - Which keys are prohibited as issuers on a path is reconstructed three times
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
@@ -252,11 +239,5 @@ Use a raw platform result and private constructors for a bounded, nonempty set o
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
 
 `macos::faults` reduces the exception list to counts, optional bytes, an optional boolean and two flags. `only_the_name` knows the entry count implied by keys read elsewhere. Decode recognized entries and account explicitly for unknown or wrongly typed ones in one place. Produce a checked name-only exception tied to the original blob and leaf for the retry. Keep evidence of an untrusted anchor available independently for diagnosis. The existing malformed-shape tests in `macos_decide.rs` should exercise the conversion as well as the verdict.
-
-## CERT-096 - The system's verifier and the path validation depend on each other
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-Break the dependency in both directions between system and PKI. `system/staples.rs` builds PKI pairs while `tls/pki/platform_staples.rs` imports `system::Server`, as does `pki/verify.rs::supplied_path`. Put the presented-chain view and verification inputs in PKI. Pass time, staples, judgement and policies through those inputs. Keep platform path extraction and provenance in system. Move `path::Parts` beside X.509 field reading as a deliberately partial view with fallible accessors. Preserve the ability to read only what an OS-accepted pair needs. Requiring full built-in decoding here would change the behavior tested by `a_revocation_counts_below_an_issuer_that_only_the_platform_reads`.
 
 # The public suffix list

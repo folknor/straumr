@@ -44,8 +44,7 @@ fn check_with_crls(
     now: &Time,
 ) -> Result<(), Error> {
     Verifier::new(store, crls, now, policy, ChainPurpose::Server)
-        .with_staples(&[Some(ocsp_der.to_vec())])
-        .verify(chain)
+        .presented(&crate::tls::pki::Presentation::new(chain, &[Some(ocsp_der.to_vec())]).unwrap())
         .map(|_| ())
 }
 

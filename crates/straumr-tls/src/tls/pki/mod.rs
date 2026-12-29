@@ -46,6 +46,8 @@ mod name_constraints;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 mod platform_staples;
 mod policy;
+mod presentation;
+pub(crate) use presentation::Presentation;
 mod revocation;
 mod rule;
 pub(super) mod search;
