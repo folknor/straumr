@@ -14,7 +14,10 @@ fn why_limit() -> Error {
 
 #[test]
 fn chain_limit_matches_path_builder() {
-    for count in [17, 64, 65] {
+    let limit = crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
+    assert_eq!(limit, 64);
+    assert_eq!(limit, crate::x509::limits::VERIFY_LIMITS.certificates);
+    for count in [17, limit - 1, limit, limit + 1] {
         let mut results = vec![];
         for tls13 in [false, true] {
             let mut msg = if tls13 { vec![0] } else { vec![] };
@@ -41,7 +44,7 @@ fn chain_limit_matches_path_builder() {
         for actual in results {
             assert_eq!(
                 actual,
-                if count <= 64 {
+                if count <= limit {
                     Ok(count)
                 } else {
                     Err(why_limit())
@@ -54,23 +57,27 @@ fn chain_limit_matches_path_builder() {
 #[test]
 fn receive_limits_and_progress() {
     use crate::tls::TlsLimit as L;
+    use crate::tls::limits::{MAX_EMPTY_RECORDS, MAX_QUIET_MESSAGES};
+    let empty = u16::from(MAX_EMPTY_RECORDS.max());
+    let quiet = MAX_QUIET_MESSAGES.max();
+    assert_eq!((empty, quiet), (32, 1024));
     let mut budget = records::ReceiveBudget::default();
-    for _ in 0..32 {
+    for _ in 0..empty {
         budget.account(0, 0).unwrap();
     }
     let over = |limit| Err(Error::Limit(limit));
     assert_eq!(budget.account(0, 0), over(L::EmptyApplicationRecords));
     budget.account(0, 1).unwrap();
-    for _ in 0..1024 {
+    for _ in 0..quiet {
         budget.control().unwrap();
     }
     assert_eq!(budget.control(), over(L::QuietMessages));
     // An empty record that is one too many for both is charged as a message first.
     budget.account(0, 1).unwrap();
-    for _ in 0..1024 - 32 {
+    for _ in 0..quiet - empty {
         budget.control().unwrap();
     }
-    for _ in 0..32 {
+    for _ in 0..empty {
         budget.account(0, 0).unwrap();
     }
     assert_eq!(budget.account(0, 0), over(L::QuietMessages));

@@ -60,12 +60,6 @@ For EC, move backend comparisons from `key/tests.rs` to engine tests, retain RFC
 
 # TLS and certificates
 
-## TST-041 - Some literals are a contract and others are setup
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Some test literals are useful independent contracts, others are setup.** `conn/tests/conformance.rs` pins 64/65 certificates, 32 empty records and 1024 quiet events, including the expression 1024 minus 32. The test named `chain_limit_matches_path_builder` compares to a literal, never to the path builder's value. `crypto/aead.rs` pins 23,726,566 and also uses it to position a test writer. `conn/tests/key_update.rs` instead derives its run size from the owner. Keep explicit contract assertions and independent wire fixtures. Derive setup and neighboring cases from the relevant bound, including `pki::MAX_CERTIFICATE_ENTRIES`, and check the relationship to the path budget directly. Tests can enforce equality. A blanket ban on test literals would lose independent evidence.
-
 ## TST-043 - The tests of the engines are not arranged by what they show
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

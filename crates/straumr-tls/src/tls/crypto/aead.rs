@@ -494,7 +494,9 @@ mod tests {
     fn chacha_write_runs_to_the_sequence_wrap() {
         let secret = TrafficSecret::of(AeadAlgorithm::ChaCha20Poly1305, [0x42; 32]);
         let mut w = secret.crypter();
-        w.set_seq_for_test(23_726_566);
+        w.set_seq_for_test(
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
+        );
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
         w.set_seq_for_test(u64::MAX - 1);
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
