@@ -8,15 +8,37 @@ use crate::{
 };
 use std::{fmt, slice};
 
-/// The bytes may include a start line and final CRLF on parsed heads.
-/// Only builders append or compact fields, always in canonical wire form.
+/// A complete head with a start line and final CRLF. Its offsets are
+/// relative to the beginning of the start line.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct FieldBlock {
+pub(crate) struct IndexedHead {
     pub(crate) bytes: Vec<u8>,
     pub(crate) fields: Vec<Field>,
 }
 
-impl FieldBlock {
+impl fmt::Debug for IndexedHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexedHead")
+            .field("bytes", &self.bytes.len())
+            .field("fields", &self.fields.len())
+            .finish()
+    }
+}
+
+impl IndexedHead {
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.fields.clear();
+    }
+}
+/// Canonical field lines only. Appending and compaction rely on this layout.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct FieldLines {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) fields: Vec<Field>,
+}
+
+impl FieldLines {
     pub(crate) fn clear(&mut self) {
         self.bytes.clear();
         self.fields.clear();
@@ -115,27 +137,27 @@ impl FieldBlock {
     }
 }
 
-impl fmt::Debug for FieldBlock {
+impl fmt::Debug for FieldLines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.iter().fmt(f)
     }
 }
 
 /// Fields whose names are in lowercase, as HTTP/2 sends them. Only this makes sure of that: a
-/// [`FieldBlock`] has them as they were written.
+/// [`FieldLines`] has them as they were written.
 #[derive(Clone, Debug)]
-pub(crate) struct LowercaseFields(FieldBlock);
+pub(crate) struct LowercaseFields(FieldLines);
 
 impl LowercaseFields {
     /// Room for so many `bytes` of lines, and `fields`. More than that is no error.
     pub(crate) fn with_capacity(bytes: usize, fields: usize) -> Self {
-        Self(FieldBlock {
+        Self(FieldLines {
             bytes: Vec::with_capacity(bytes),
             fields: Vec::with_capacity(fields),
         })
     }
 
-    /// As [`FieldBlock::push`], with whatever case the name has.
+    /// As [`FieldLines::push`], with whatever case the name has.
     pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), UsageError> {
         let start = self.0.bytes.len();
         self.0.push(name, value)?;
@@ -352,7 +374,7 @@ mod tests {
 
     #[test]
     fn compact_fields_in_place_without_changing_the_remaining_lines() {
-        let mut block = FieldBlock::default();
+        let mut block = FieldLines::default();
         for (name, value) in [("a", "1"), ("B", ""), ("A", "2"), ("b", "a:b"), ("a", "3")] {
             block.push(name, value.as_bytes()).unwrap();
         }
@@ -372,7 +394,7 @@ mod tests {
 
     #[test]
     fn field_limit_covers_the_whole_line_before_writing() {
-        let mut block = FieldBlock::default();
+        let mut block = FieldLines::default();
         block.push_with_limit("x", b"1", 6).unwrap();
         assert_eq!(
             block.push_with_limit("y", b"", 10),
@@ -385,7 +407,7 @@ mod tests {
     #[test]
     fn an_upgrade_is_both_fields_or_neither() {
         const PAIR: &[u8] = b"connection: upgrade\r\nupgrade: a\r\n";
-        let mut block = FieldBlock::default();
+        let mut block = FieldLines::default();
         block.push("x", b"1").unwrap();
         let before = block.clone();
         for limit in 0..before.bytes.len() + PAIR.len() {

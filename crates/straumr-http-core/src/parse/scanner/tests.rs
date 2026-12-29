@@ -1,4 +1,5 @@
 use super::*;
+use crate::UpgradeHeadScan;
 
 /// A field line read the slow way, rule by rule: the line up to its LF,
 /// then the name, then the value.
@@ -209,10 +210,10 @@ fn test_shared_upgrade_scanner_advances_once_per_byte() {
     wire.extend_from_slice(b"\r\n");
     let mut state = UpgradeHeadScan::default();
     for end in 1..=wire.len() {
-        assert_eq!(state.lines.scan, end - 1);
+        assert_eq!(state.scanned(), end - 1);
         let head = state.scan(&wire[..end], 16 * 1024).unwrap();
         assert_eq!(head.map(|(len, _)| len), (end == wire.len()).then_some(end));
-        assert_eq!(state.lines.scan, end);
+        assert_eq!(state.scanned(), end);
     }
 }
 

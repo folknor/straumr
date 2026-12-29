@@ -104,17 +104,18 @@ pub use method::{Method, MethodSet, announce_empty, fallback_method};
 pub use out::request::Request;
 pub use out::response::Response;
 #[cfg(feature = "client")]
-pub use parse::response::{
-    OwnedResponseHead, ParsedResponse, ResponseContext, ResponseHead, parse_response_head,
-};
+pub use parse::response::{ParsedResponse, ResponseContext, ResponseHead, parse_response_head};
 pub use parse::{
     BodyFraming, CloseReason, Persistence, TargetForm, Version,
     request::RequestHead,
-    scanner::{FieldSpan, Span, UpgradeHeadScan},
+    scanner::{FieldSpan, Span},
 };
 pub use preface::{H2_PREFACE, is_h2_preface};
+#[cfg(feature = "client")]
+pub use raw::OwnedResponseHead;
 pub use raw::{
-    HeadStorage, OwnedRequestHead, Parsed, ParsedRequest, RawHead, StartLine, parse_request_head,
+    HeadStorage, OwnedRequestHead, Parsed, ParsedRequest, RawHead, StartLine, UpgradeHeadScan,
+    parse_request_head,
 };
 pub use scheme::{Transport, WebScheme};
 pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};

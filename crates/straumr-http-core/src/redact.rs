@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn test_field_block_debug_keeps_order_and_hides_values() {
-        let mut block = crate::headers::FieldBlock::default();
+        let mut block = crate::headers::FieldLines::default();
         for (name, value) in [("set-cookie", "a=1"), ("x-id", "7"), ("location", "/a?b")] {
             block.push(name, value.as_bytes()).unwrap();
         }

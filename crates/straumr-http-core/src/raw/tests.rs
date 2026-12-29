@@ -121,7 +121,7 @@ fn a_head_is_rebuilt_from_reused_vectors() {
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
         panic!()
     };
-    let rebuilt = req.copy_into(HeadStorage(crate::headers::FieldBlock { bytes, fields }));
+    let rebuilt = req.copy_into(HeadStorage(crate::headers::IndexedHead { bytes, fields }));
     assert_eq!(rebuilt, req.to_owned());
     assert_eq!(rebuilt.view().raw().bytes(), short);
     assert_eq!(rebuilt.view().headers().count(), 1);

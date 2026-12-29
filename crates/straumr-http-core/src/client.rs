@@ -1,11 +1,15 @@
 //! The client side of an HTTP/1.1 connection, without I/O.
 
+mod prepare;
+mod scan;
+use prepare::{RequestSetup, UpgradeOffer, write_request};
+use scan::ResponseScanner;
 use std::collections::VecDeque;
 
 use crate::{
     CloseReason, HandOff, Headers, Limits, OutgoingBody, PeerError, Persistence, Progress, Request,
     ResponseHead, TargetForm, UsageError,
-    body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
+    body::{BodyLength, BodyToken, Decoder, Encoder, Received, TrailerMode},
     buffer::Buffer,
     fields::{check_request_field, is_continue},
     grammar::{Protocol, Selection, list_elements},
@@ -18,55 +22,6 @@ use crate::{
     },
     wire::{field_layout, push_framing, request_line_len, write_field, write_request_line},
 };
-
-/// The validated protocols offered by the outstanding request.
-#[derive(Debug, Default)]
-struct UpgradeOffer(Vec<Box<[u8]>>);
-
-impl UpgradeOffer {
-    fn from_request(request: &Request) -> Self {
-        // Only Request::upgrade can add these fields, and it validates each token.
-        Self(request.header_list("upgrade").map(Box::from).collect())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Whether a `101` switches only to protocols the request offered: the
-    /// response's `Upgrade` fields name at least one protocol, and every one of
-    /// them matches a protocol in the request offer.
-    /// Names compare ASCII case-insensitively; a bare name matches a versioned
-    /// one either way (`websocket` and `websocket/13`).
-    fn switches_to_offered(&self, response: ResponseHead<'_>) -> Result<(), crate::UpgradeRefusal> {
-        if !response
-            .header_list("connection")
-            .any(|option| option.eq_ignore_ascii_case(b"upgrade"))
-        {
-            return Err(crate::UpgradeRefusal::MissingConnection);
-        }
-        let mut named = false;
-        for chosen in response.header_list("upgrade") {
-            let Ok(chosen) = Protocol::parse(chosen) else {
-                return Err(crate::UpgradeRefusal::InvalidSelection);
-            };
-            named = true;
-            let offered = self
-                .0
-                .iter()
-                .filter_map(|o| Protocol::parse(o).ok())
-                .any(|offer| chosen.answers(offer, Selection::Receive));
-            if !offered {
-                return Err(crate::UpgradeRefusal::NotOffered);
-            }
-        }
-        if named {
-            Ok(())
-        } else {
-            Err(crate::UpgradeRefusal::MissingSelection)
-        }
-    }
-}
 
 /// The error for sending a body the server declined (a final status in
 /// answer to `Expect: 100-continue`).
@@ -234,97 +189,6 @@ impl ClientLeniency {
     }
 }
 
-/// The in-place obs-fold rewrite of one response head. It walks the head's
-/// line ends once, overall linear however the input is split, and tells the
-/// head scanner how much it may see: a line end whose next byte has not
-/// arrived is held back, because only that byte says whether the line is
-/// folded. The scanner therefore never completes a field line that is about
-/// to be continued.
-#[derive(Clone, Copy, Debug)]
-struct Unfold {
-    /// Where the search for the next LF resumes.
-    scan: usize,
-    /// Start of the line being examined.
-    line_start: usize,
-    /// The status line has ended (it is never folded).
-    past_status: bool,
-    /// The blank line that ends the head was seen.
-    done: bool,
-}
-
-impl Unfold {
-    const fn new() -> Self {
-        Self {
-            scan: 0,
-            line_start: 0,
-            past_status: false,
-            done: false,
-        }
-    }
-
-    /// Rewrites the folds found in `msg` (the head so far) and returns how
-    /// many of its bytes the head scanner may examine.
-    fn run(&mut self, msg: &mut [u8], eof: bool) -> usize {
-        if self.done {
-            return msg.len();
-        }
-        loop {
-            let Some(off) = msg.get(self.scan..).and_then(|rest| find_byte(b'\n', rest)) else {
-                self.scan = msg.len();
-                return msg.len();
-            };
-            let lf = self.scan + off;
-            if !self.past_status {
-                self.past_status = true;
-                self.line_start = lf + 1;
-                self.scan = lf + 1;
-                continue;
-            }
-            // line_start <= lf: it only ever moves to just past an LF.
-            let line = msg.get(self.line_start..lf).unwrap_or(&[]);
-            if line.is_empty() || line == b"\r" {
-                self.done = true;
-                return msg.len();
-            }
-            let crlf = lf > 0 && msg.get(lf - 1) == Some(&b'\r');
-            match msg.get(lf + 1) {
-                None if eof => {
-                    self.scan = msg.len();
-                    return msg.len();
-                }
-                None => {
-                    // Revisit this LF once its next byte arrives.
-                    self.scan = lf;
-                    return lf;
-                }
-                Some(&b) if crlf && (b == b' ' || b == b'\t') => {
-                    // RFC 9112 section 5.2: replace the fold with SP. The
-                    // line goes on, so its start stays where it was.
-                    msg[lf - 1] = b' ';
-                    msg[lf] = b' ';
-                    self.scan = lf + 1;
-                }
-                Some(_) => {
-                    self.line_start = lf + 1;
-                    self.scan = lf + 1;
-                }
-            }
-        }
-    }
-}
-
-/// How folds in the current response head are read, decided once per head so
-/// that no head is read half one way and half the other.
-#[derive(Clone, Copy, Debug)]
-enum Folds {
-    /// No byte of the head has been examined yet.
-    Undecided,
-    /// Left for the head scanner to refuse.
-    Refused,
-    /// Rewritten to spaces before the head scanner sees them.
-    Joined(Unfold),
-}
-
 enum State {
     Idle,
     Active(RequestPlan, ResponsePhase),
@@ -481,7 +345,7 @@ impl ReqWrite {
 pub struct ClientConn {
     buf: Buffer,
     limits: Limits,
-    scanner: HeadScanner,
+    head: ResponseScanner,
     trailers: HeadScanner,
     /// Preallocate the ring only when pipelining is enabled. After ResponseEnd
     /// the current slot can still hold the previous response while all depth
@@ -491,7 +355,6 @@ pub struct ClientConn {
     report_interim: bool,
     trailer_mode: TrailerMode,
     leniency: ClientLeniency,
-    folds: Folds,
 }
 
 /// Request facts kept until the corresponding response completes.
@@ -516,109 +379,6 @@ impl RequestPlan {
             && self.offer.is_empty()
             && self.upload == ReqWrite::Sent
     }
-}
-
-struct RequestSetup {
-    context: crate::ResponseContext,
-    has_host: bool,
-    expect: Continue,
-    complete: bool,
-    body: OutgoingBody,
-    close: bool,
-    offer: UpgradeOffer,
-}
-impl RequestSetup {
-    fn prepare(self, admission: Admission) -> Result<(RequestPlan, Encoder), UsageError> {
-        if !self.has_host {
-            return Err(UsageError::MissingHost);
-        }
-        if self.expect == Continue::Wait && self.complete {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::ExpectNeedsStream,
-            ));
-        }
-        let method = self.context.method;
-        let expects_body = method.announce_empty();
-        let encoder = match self.body {
-            OutgoingBody::Empty | OutgoingBody::Full(0) if !expects_body => Encoder::Discard,
-            OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
-            OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
-            OutgoingBody::Chunked => Encoder::Chunked,
-        };
-        // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
-        // would read it as a body, another as the start of the tunnel or, once it
-        // has refused the tunnel, as the next request.
-        // TRACE also forbids content (RFC 9110 section 9.3.8).
-        if (method == Kind::Connect && encoder != Encoder::Discard)
-            || (method == Kind::Trace && !encoder.is_empty())
-        {
-            return Err(UsageError::BodyNotAllowed);
-        }
-        // RFC 9110 section 10.1.1 also applies to a manually supplied Expect.
-        if self.expect != Continue::Absent && encoder.is_empty() {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::ContinueNeedsBody,
-            ));
-        }
-        let upload = if self.complete {
-            ReqWrite::Sent
-        } else {
-            ReqWrite::Streaming(
-                BodyToken::issue(),
-                encoder,
-                ContinueState::new(self.expect == Continue::Wait),
-            )
-        };
-        let plan = RequestPlan {
-            context: self.context,
-            persistence: if self.close {
-                Persistence::CloseAfter(CloseReason::Connection)
-            } else {
-                Persistence::KeepAlive
-            },
-            offer: self.offer,
-            upload,
-        };
-        if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::NotPipelinable,
-            ));
-        }
-        Ok((plan, encoder))
-    }
-}
-
-fn write_request(
-    request: &Request,
-    admission: Admission,
-    out: &mut Vec<u8>,
-) -> Result<RequestPlan, UsageError> {
-    let form = request.form.ok_or(UsageError::InvalidTarget)?;
-    let (plan, mut encoder) = RequestSetup {
-        context: crate::ResponseContext::new(request.method().into(), form == TargetForm::Absolute),
-        has_host: request.has_host,
-        expect: request.expect_continue,
-        complete: request.body.bytes().is_some(),
-        body: request.body.outgoing(),
-        close: request.close,
-        offer: UpgradeOffer::from_request(request),
-    }
-    .prepare(admission)?;
-    write_request_line(
-        out,
-        request.method().as_str().as_bytes(),
-        request.target().as_bytes(),
-    );
-    out.extend_from_slice(request.fields());
-    push_framing(out, encoder);
-    if request.close {
-        out.extend_from_slice(crate::wire::CLOSE);
-    }
-    out.extend_from_slice(b"\r\n");
-    if let OutBody::Full(b) = &request.body {
-        encoder.write(b, out)?;
-    }
-    Ok(plan)
 }
 
 impl Default for ClientConn {
@@ -687,7 +447,7 @@ impl ClientConn {
         Self {
             buf,
             limits,
-            scanner: HeadScanner::new(),
+            head: ResponseScanner::new(),
             trailers: HeadScanner::new(),
             queue: VecDeque::with_capacity(match limits.pipeline_depth() {
                 1 => 0,
@@ -697,7 +457,6 @@ impl ClientConn {
             report_interim: false,
             trailer_mode: TrailerMode::Discard,
             leniency: ClientLeniency::new(),
-            folds: Folds::Undecided,
         }
     }
 
@@ -1057,7 +816,7 @@ impl ClientConn {
     /// ```
     pub fn reset(&mut self) {
         self.buf.reset();
-        self.scanner.reset();
+        self.head.reset();
         self.trailers.reset();
         self.state = State::Idle;
         self.queue.clear();
@@ -1100,7 +859,7 @@ impl ClientConn {
         self.buf.unpin();
         let freed = self.buf.shrink();
         if freed {
-            self.scanner.fields = Vec::new();
+            self.head.scanner.fields = Vec::new();
             self.trailers.fields = Vec::new();
         }
         freed
@@ -1186,7 +945,8 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::TrailerNotAllowed`] for a forbidden field or a body
+    /// [`UsageError::ForbiddenTrailer`] as the cause for a forbidden field,
+    /// [`UsageError::TrailerNotAllowed`] for a body
     /// that is not chunked; the field errors of
     /// [`Request::header`]; otherwise as [`end_body`](Self::end_body).
     ///
@@ -1278,28 +1038,9 @@ impl ClientConn {
     fn poll_head(&mut self) -> Result<ClientEvent<'_>, PeerError> {
         loop {
             let start = self.buf.pin();
-            if matches!(self.folds, Folds::Undecided) && !self.buf.from(start).is_empty() {
-                self.folds = if self.leniency.obs_fold_in_responses {
-                    Folds::Joined(Unfold::new())
-                } else {
-                    Folds::Refused
-                };
-            }
-            let visible = if let Folds::Joined(unfold) = &mut self.folds {
-                let eof = self.buf.is_eof();
-                unfold.run(self.buf.tail_mut(start), eof)
-            } else {
-                self.buf.from(start).len()
-            };
-            let msg = self.buf.from(start);
             let progress = self
-                .scanner
-                .advance(
-                    msg.get(..visible).unwrap_or(msg),
-                    &self.limits,
-                    HeadKind::Head,
-                    true,
-                )
+                .head
+                .advance(&mut self.buf, &self.limits, self.leniency)
                 .map_err(|e| self.fail(e))?;
             let len = match progress {
                 Scan::Partial if self.buf.is_eof() => {
@@ -1316,8 +1057,8 @@ impl ClientConn {
             };
             let info = match interpret_response(
                 &self.buf.from(start)[..len],
-                self.scanner.start_line(),
-                &self.scanner.fields,
+                self.head.scanner.start_line(),
+                &self.head.scanner.fields,
                 &self.limits,
                 current.context,
             ) {
@@ -1334,7 +1075,8 @@ impl ClientConn {
             if let Persistence::HandOff(kind) = info.persistence {
                 // RFC 9110 section 7.8 requires every selected protocol to
                 // have been offered. A handoff retires the HTTP upload.
-                let head = ResponseHead::new(self.buf.from(start), &self.scanner.fields, &info);
+                let head =
+                    ResponseHead::new(self.buf.from(start), &self.head.scanner.fields, &info);
                 if kind == HandOff::Upgrade {
                     let switch = if current.upload.wire_complete() {
                         current.offer.switches_to_offered(head)
@@ -1389,8 +1131,7 @@ impl ClientConn {
     fn next_head(&mut self) {
         self.buf.unpin();
         self.buf.pin_at_pos();
-        self.scanner.reset();
-        self.folds = Folds::Undecided;
+        self.head.reset();
     }
 
     /// The next poll will enter the idle state, where unsolicited input
@@ -1408,33 +1149,26 @@ impl ClientConn {
         let ResponsePhase::Body(info, decoder) = phase else {
             unreachable!()
         };
-        let crate::body::Progress { consumed, step } = decoder.step(
-            self.buf.unread(),
-            self.buf.is_eof(),
+        let step = match decoder.receive(
+            &mut self.buf,
             &self.limits,
             &mut self.trailers,
             self.trailer_mode,
-        );
-        self.buf.consume(consumed);
-        let step = match step {
+        ) {
             Ok(step) => step,
             Err(e) => return Err(self.fail(e)),
         };
         match step {
-            Step::Data(n) => {
-                let start = self.buf.pos();
-                self.buf.consume(n);
-                Ok(ClientEvent::Body(self.buf.range(start, start + n)))
-            }
-            Step::Trailers => Ok(ClientEvent::Trailers(Headers::new(
+            Received::Data(range) => Ok(ClientEvent::Body(self.buf.range(range.start, range.end))),
+            Received::Trailers => Ok(ClientEvent::Trailers(Headers::new(
                 self.buf.unread(),
                 &self.trailers.fields,
             ))),
-            Step::Done => {
+            Received::Done => {
                 *phase = ResponsePhase::Complete(*info);
                 Ok(ClientEvent::ResponseEnd)
             }
-            Step::NeedMore => Ok(self.need_input()),
+            Received::NeedMore => Ok(self.need_input()),
         }
     }
 
@@ -1454,7 +1188,11 @@ impl ClientConn {
             | State::Upgraded(info) => info,
             _ => unreachable!("a head is pinned in this phase"),
         };
-        ResponseHead::new(self.buf.from(self.buf.pin()), &self.scanner.fields, info)
+        ResponseHead::new(
+            self.buf.from(self.buf.pin()),
+            &self.head.scanner.fields,
+            info,
+        )
     }
 
     /// The current response's head, from its arrival until the connection

@@ -437,7 +437,7 @@ fn map(
     }
     bytes.extend_from_slice(b"\r\n");
     let head = OwnedRequestHead::indexed(
-        crate::headers::FieldBlock { bytes, fields },
+        crate::headers::IndexedHead { bytes, fields },
         start - 2,
         limits,
     )

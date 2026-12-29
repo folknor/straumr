@@ -1,14 +1,13 @@
 //! Borrowed response views and stateless parsing.
 use super::{
     interpret::{ResponseInfo, interpret_response},
-    parts,
     scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
 };
 use crate::{
     BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, ParseError,
     PeerError, Persistence, Span, Version,
     forward::{HopByHop, end_to_end},
-    headers::{FieldBlock, find_header, header_values},
+    headers::{find_header, header_values},
     raw::{Parsed, RawHead, StartLine},
 };
 use std::fmt;
@@ -410,84 +409,6 @@ impl fmt::Debug for ParsedResponse<'_> {
     }
 }
 
-/// A response head that owns its bytes, made from a status and fields with
-/// [`build`](Self::build). `Debug` shows it as it does [`ResponseHead`], without
-/// its values.
-///
-/// # Examples
-///
-/// See [`build`](Self::build).
-#[derive(Clone)]
-pub struct OwnedResponseHead {
-    block: FieldBlock,
-    info: ResponseInfo,
-}
-
-impl OwnedResponseHead {
-    /// The head of an HTTP/1.1 response that did not come over a connection, or
-    /// that another HTTP layer has read, from its parts: what
-    /// [`OwnedRequestHead::build`](crate::OwnedRequestHead::build) is for a
-    /// request. The rules and `limits` are those of [`parse_response_head`], with
-    /// `request_method` for how the body is framed. A name or value that would end
-    /// its line early is refused, and so is whitespace around a value.
-    ///
-    /// Nothing is added, and the reason phrase is empty. `fields` is asked for no
-    /// more once the head is over [`Limits::max_head_bytes`].
-    ///
-    /// # Errors
-    ///
-    /// As for [`OwnedRequestHead::build`](crate::OwnedRequestHead::build), with those
-    /// of [`parse_response_head`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{BodyFraming, Limits, Method, OwnedResponseHead, PeerError, status};
-    ///
-    /// let build = |value: &[u8]| {
-    ///     let fields = [("content-length", value)];
-    ///     OwnedResponseHead::build(Method::GET, status::OK, fields, &Limits::new())
-    /// };
-    /// assert_eq!(build(b"2")?.view().framing(), BodyFraming::Length(2));
-    /// assert_eq!(build(b" 2").unwrap_err(), PeerError::InvalidHeaderValue);
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn build<'f>(
-        request_method: impl Into<ResponseContext>,
-        status: crate::Status,
-        fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
-        limits: &Limits,
-    ) -> Result<Self, PeerError> {
-        let line = format!("HTTP/1.1 {status} ");
-        let (block, start_line) = parts::build(&[line.as_bytes()], fields, limits)?;
-        let info = ParsedResponse::interpret(
-            &block.bytes,
-            start_line,
-            &block.fields,
-            limits,
-            request_method,
-        )?
-        .info;
-        Ok(Self { block, info })
-    }
-
-    /// A view of the owned head, with every accessor of a borrowed one.
-    ///
-    /// # Examples
-    ///
-    /// See [`build`](Self::build).
-    #[must_use]
-    pub fn view(&self) -> ResponseHead<'_> {
-        ResponseHead::new(&self.block.bytes, &self.block.fields, &self.info)
-    }
-}
-
-impl fmt::Debug for OwnedResponseHead {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.view(), f)
-    }
-}
-
 /// Parses one response head from the start of `input` with the rules of
 /// [`ClientConn`](crate::ClientConn), framed by the method of the request
 /// it answers (a response to `HEAD` has no body; a 2xx to `CONNECT` is a
@@ -558,6 +479,7 @@ impl<'a> ParsedResponse<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::OwnedResponseHead;
 
     use super::*;
 

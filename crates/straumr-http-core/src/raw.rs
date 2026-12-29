@@ -7,7 +7,11 @@
 //! caller's slice, with the field records written into a caller's array:
 //! they allocate nothing.
 
+#[cfg(feature = "client")]
+use crate::{ResponseContext, ResponseHead, parse::interpret::ResponseInfo};
 use std::fmt;
+mod upgrade;
+pub use upgrade::UpgradeHeadScan;
 
 use crate::{
     FieldSpan, InvalidHead, Limits, ParseError, PeerError, RequestHead, Span, UsageError,
@@ -158,7 +162,7 @@ impl fmt::Debug for RawHead<'_> {
 /// }
 /// ```
 #[derive(Default, Debug)]
-pub struct HeadStorage(crate::headers::FieldBlock);
+pub struct HeadStorage(crate::headers::IndexedHead);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeadFacts {
@@ -241,7 +245,7 @@ impl<'a> RequestHead<'a> {
 /// See [`RequestHead::to_owned`] and [`HeadStorage`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedRequestHead {
-    block: crate::headers::FieldBlock,
+    block: crate::headers::IndexedHead,
     facts: HeadFacts,
 }
 
@@ -294,7 +298,7 @@ impl OwnedRequestHead {
     }
 
     pub(crate) fn indexed(
-        block: crate::headers::FieldBlock,
+        block: crate::headers::IndexedHead,
         start_line: usize,
         limits: &Limits,
     ) -> Result<Self, PeerError> {
@@ -491,7 +495,7 @@ impl OwnedRequestHead {
                 Ok((fields, info))
             })
             .map_err(UsageError::InvalidRequest)?;
-        self.block = crate::headers::FieldBlock { bytes, fields };
+        self.block = crate::headers::IndexedHead { bytes, fields };
         self.facts = HeadFacts { info };
         Ok(())
     }
@@ -512,6 +516,86 @@ impl OwnedRequestHead {
     /// The first discrepancy in a start line, field or terminator.
     pub fn check_layout(&self, bytes: &[u8], fields: &[FieldSpan]) -> Result<(), InvalidHead> {
         validate(bytes, fields, &self.facts.info)
+    }
+}
+
+#[cfg(feature = "client")]
+/// A response head that owns its bytes, made from a status and fields with
+/// [`build`](Self::build). `Debug` shows it as it does [`ResponseHead`], without
+/// its values.
+///
+/// # Examples
+///
+/// See [`build`](Self::build).
+#[derive(Clone)]
+pub struct OwnedResponseHead {
+    block: crate::headers::IndexedHead,
+    info: ResponseInfo,
+}
+
+#[cfg(feature = "client")]
+impl OwnedResponseHead {
+    /// The head of an HTTP/1.1 response that did not come over a connection, or
+    /// that another HTTP layer has read, from its parts: what
+    /// [`OwnedRequestHead::build`](crate::OwnedRequestHead::build) is for a
+    /// request. The rules and `limits` are those of [`crate::parse_response_head`], with
+    /// `request_method` for how the body is framed. A name or value that would end
+    /// its line early is refused, and so is whitespace around a value.
+    ///
+    /// Nothing is added, and the reason phrase is empty. `fields` is asked for no
+    /// more once the head is over [`Limits::max_head_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`OwnedRequestHead::build`](crate::OwnedRequestHead::build), with those
+    /// of [`crate::parse_response_head`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_http_core::{BodyFraming, Limits, Method, OwnedResponseHead, PeerError, status};
+    ///
+    /// let build = |value: &[u8]| {
+    ///     let fields = [("content-length", value)];
+    ///     OwnedResponseHead::build(Method::GET, status::OK, fields, &Limits::new())
+    /// };
+    /// assert_eq!(build(b"2")?.view().framing(), BodyFraming::Length(2));
+    /// assert_eq!(build(b" 2").unwrap_err(), PeerError::InvalidHeaderValue);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn build<'f>(
+        request_method: impl Into<ResponseContext>,
+        status: crate::Status,
+        fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
+        limits: &Limits,
+    ) -> Result<Self, PeerError> {
+        let line = format!("HTTP/1.1 {status} ");
+        let (block, start_line) = parts::build(&[line.as_bytes()], fields, limits)?;
+        let info = crate::parse::interpret::interpret_response(
+            &block.bytes,
+            start_line,
+            &block.fields,
+            limits,
+            request_method.into(),
+        )?;
+        Ok(Self { block, info })
+    }
+
+    /// A view of the owned head, with every accessor of a borrowed one.
+    ///
+    /// # Examples
+    ///
+    /// See [`build`](Self::build).
+    #[must_use]
+    pub fn view(&self) -> ResponseHead<'_> {
+        ResponseHead::new(&self.block.bytes, &self.block.fields, &self.info)
+    }
+}
+
+#[cfg(feature = "client")]
+impl fmt::Debug for OwnedResponseHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.view(), f)
     }
 }
 

@@ -82,6 +82,13 @@ enum State {
 /// leaves them unconsumed.
 pub(crate) enum Step {
     Data(usize),
+    Trailers(usize),
+    Done,
+    NeedMore,
+}
+
+pub(crate) enum Received {
+    Data(std::ops::Range<usize>),
     Trailers,
     Done,
     NeedMore,
@@ -170,9 +177,41 @@ impl Decoder {
         }
     }
 
+    /// Both engines advance framing and pin exactly the same body range.
+    /// The range is lent only after the connection handles any error.
+    pub(crate) fn receive(
+        &mut self,
+        buf: &mut crate::buffer::Buffer,
+        limits: &Limits,
+        trailers: &mut HeadScanner,
+        mode: TrailerMode,
+    ) -> Result<Received, PeerError> {
+        let Progress { consumed, step } =
+            self.step(buf.unread(), buf.is_eof(), limits, trailers, mode);
+        buf.consume(consumed);
+        Ok(match step? {
+            Step::Data(n) => {
+                let start = buf.pos();
+                buf.consume(n);
+                Received::Data(start..start + n)
+            }
+            Step::Trailers(_) => Received::Trailers,
+            Step::Done => Received::Done,
+            Step::NeedMore => Received::NeedMore,
+        })
+    }
+
+    pub(crate) fn behind<'a>(&self, buf: &'a crate::buffer::Buffer) -> &'a [u8] {
+        &buf.unread()[self.trailer_len()..]
+    }
+
+    pub(crate) fn release(&self, buf: &mut crate::buffer::Buffer) {
+        buf.consume(self.trailer_len());
+    }
+
     /// The length of the trailer section reported by the last
     /// [`Step::Trailers`] (zero otherwise).
-    pub(crate) fn trailer_len(&self) -> usize {
+    fn trailer_len(&self) -> usize {
         match self.state {
             State::TrailersReady { len } => len,
             _ => 0,
@@ -202,7 +241,7 @@ impl Decoder {
     /// Advances over `unread`, reporting the consumed framing prefix and
     /// stopping at the first data run or when more input is needed.
     /// [`TrailerMode::Locate`] reports a non-empty trailer section as
-    /// [`Step::Trailers`] (its length in [`trailer_len`](Self::trailer_len))
+    /// [`Step::Trailers`] with its length
     /// without storing its fields, so nothing is allocated.
     #[inline]
     pub(crate) fn step(
@@ -357,7 +396,7 @@ impl Decoder {
                                         continue;
                                     }
                                 }
-                                return Ok(Step::Trailers);
+                                return Ok(Step::Trailers(n));
                             }
                             Scan::Done(n) => {
                                 consumed += n;
@@ -622,7 +661,7 @@ mod tests {
                     pos += n;
                 }
                 // Reported trailers are consumed on the next step.
-                Step::Trailers => assert!(!trailers.fields.is_empty()),
+                Step::Trailers(_) => assert!(!trailers.fields.is_empty()),
                 Step::Done => return Ok(body),
                 Step::NeedMore => return Err(PeerError::UnexpectedEof),
             }

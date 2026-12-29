@@ -10,7 +10,7 @@ use super::{Framing, OutBody};
 use crate::{
     HeaderValues, ListElements, OutgoingBody, PeerError, UsageError,
     fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
-    headers::FieldBlock,
+    headers::FieldLines,
 };
 use bytes::Bytes;
 use std::fmt;
@@ -40,7 +40,7 @@ use std::fmt;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Response<S = crate::FinalStatus> {
     status: S,
-    fields: FieldBlock,
+    fields: FieldLines,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     /// Boxed, since few have one and responses are moved around.
@@ -104,7 +104,7 @@ impl<S: Copy> Response<S> {
     fn empty(status: S) -> Self {
         Self {
             status,
-            fields: FieldBlock::default(),
+            fields: FieldLines::default(),
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
             error: None,
@@ -255,9 +255,15 @@ impl<S: Copy> Response<S> {
             let added =
                 check_response_field(name, value).and_then(|_| self.fields.push(name, value));
             if let Err(error) = added {
-                self.error = Some(Box::new(
-                    error.at(crate::FieldSection::Response, self.fields.count() as usize),
-                ));
+                self.error = Some(Box::new(error.at(
+                    crate::FieldSection::Response,
+                    self.fields.count() as usize
+                        - if self.upgrade_protocol().is_some() {
+                            2
+                        } else {
+                            0
+                        },
+                )));
             }
         }
         self
@@ -268,8 +274,19 @@ impl<S: Copy> Response<S> {
     ///
     /// # Errors
     /// Returns the first failed operation, including its original field position.
-    pub fn validate(&self) -> Result<(), UsageError> {
-        self.error().map_or(Ok(()), Err)
+    pub fn validate(&self) -> Result<(), UsageError>
+    where
+        S: Into<crate::Status>,
+    {
+        if let Some(e) = self.error() {
+            return Err(e);
+        }
+        if matches!(self.status.into().as_u16(), 101 | 426) && self.upgrade_protocol().is_none() {
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::MissingUpgrade,
+            ));
+        }
+        Ok(())
     }
 }
 impl Response {
@@ -724,7 +741,7 @@ mod tests {
         }
     }
 
-    /// The place is that at the time, with the two fields that are gone since.
+    /// Only application fields count, even after removing the generated upgrade.
     #[test]
     fn a_rejected_field_keeps_its_place_without_the_upgrade() {
         let r = Response::upgrade_required("a")
@@ -733,7 +750,7 @@ mod tests {
             .without_header("upgrade");
         assert_eq!(
             r.validate(),
-            Err(UsageError::ReservedHeader.at(crate::FieldSection::Response, 3))
+            Err(UsageError::ReservedHeader.at(crate::FieldSection::Response, 1))
         );
         assert_eq!(r.fields(), b"x: 1\r\n");
     }

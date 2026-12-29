@@ -94,6 +94,7 @@ impl ResponseHead {
         if matches!(kind, ResponseKind::HandOff(_)) {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
+        response.validate()?;
         let announced = response.outgoing_body().announce(kind, status)?;
         // The longest lines that come beside those of the response, whichever do.
         let added = "content-length: 18446744073709551615\r\n".len()

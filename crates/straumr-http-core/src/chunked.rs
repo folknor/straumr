@@ -197,11 +197,11 @@ impl ChunkedDecoder {
                     len,
                 }
             }
-            Step::Trailers => {
+            Step::Trailers(len) => {
                 self.trailers_handed = true;
                 ChunkStep::Trailers {
                     skip: consumed,
-                    len: self.decoder.trailer_len(),
+                    len,
                 }
             }
             Step::Done => ChunkStep::Done { consumed },

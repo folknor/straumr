@@ -330,15 +330,14 @@ impl Engine for H1Engine {
         // requests of 15 and 17 us. Part of that is checks any writer needs.
         // Saving the rest takes a second, borrowed input to the core's writer
         // that can undo a partly written head; it was not judged worth that.
-        let mut head =
-            h1::Request::new(r.method.clone(), target).header("host", host.authority().as_str());
+        let mut head = h1::Request::new(r.method.clone(), target)
+            .generated_header("host", host.authority().as_str());
         if let Some(value) = prepared.as_ref().and_then(|p| p.header.as_ref()) {
-            head = head.header(
+            head = head.generated_header(
                 straumr_http_core::fields::PROXY_AUTHORIZATION,
                 value.as_bytes(),
             );
         }
-        let generated = 1 + usize::from(prepared.as_ref().is_some_and(|p| p.header.is_some()));
         for (k, v) in &r.headers {
             head = head.header(k.as_str(), v.as_bytes());
         }
@@ -355,16 +354,7 @@ impl Engine for H1Engine {
         let token = self
             .conn
             .send_request(&head, &mut self.out.bytes)
-            .map_err(|mut error| {
-                if let h1::UsageError::Field(field) = &mut error {
-                    if field.index < generated {
-                        field.section = h1::FieldSection::Generated;
-                    } else {
-                        field.index -= generated;
-                    }
-                }
-                not_begun(error)
-            })?;
+            .map_err(not_begun)?;
         if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
             through.exchange = Some(prepared.exchange);
         }

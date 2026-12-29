@@ -13,7 +13,7 @@ use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
     grammar::list_elements,
-    headers::FieldBlock,
+    headers::FieldLines,
     parse::interpret::check_target,
     redact::Hidden,
 };
@@ -49,7 +49,8 @@ pub struct Request {
     method: Method,
     target: String,
     pub(crate) form: Option<crate::TargetForm>,
-    fields: FieldBlock,
+    fields: FieldLines,
+    generated: u32,
 
     pub(crate) body: OutBody,
     pub(crate) close: bool,
@@ -79,7 +80,8 @@ impl Request {
             method,
             target: target.into(),
             form,
-            fields: FieldBlock::default(),
+            fields: FieldLines::default(),
+            generated: 0,
 
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
@@ -92,7 +94,7 @@ impl Request {
     /// A CONNECT request with matching authority-form target and Host.
     /// A missing port fails the target check at send time.
     pub fn connect(authority: crate::Authority<'_>) -> Self {
-        Self::new(Method::CONNECT, authority.as_str()).header("Host", authority.as_str())
+        Self::new(Method::CONNECT, authority.as_str()).generated_header("Host", authority.as_str())
     }
 
     /// A `GET` request.
@@ -261,7 +263,7 @@ impl Request {
             return request;
         }
         if let Some(host) = head.host() {
-            request = request.header("host", host);
+            request = request.generated_header("host", host);
         }
         let hop = head.hop_by_hop();
         for (name, value) in head.headers() {
@@ -318,9 +320,23 @@ impl Request {
     /// assert_eq!(r.header_value("accept"), Some(&b"*/*"[..]));
     /// ```
     #[must_use]
-    pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+    pub fn header(self, name: &str, value: impl AsRef<[u8]>) -> Self {
+        let section = if self.method == Method::CONNECT {
+            crate::FieldSection::Connect
+        } else {
+            crate::FieldSection::Request
+        };
+        self.add_field(section, name, value.as_ref())
+    }
+    /// Add a driver-generated field. These fields are numbered separately
+    /// from application fields and undergo the same validation.
+    #[must_use]
+    pub fn generated_header(self, name: &str, value: impl AsRef<[u8]>) -> Self {
+        self.add_field(crate::FieldSection::Generated, name, value.as_ref())
+    }
+
+    fn add_field(mut self, section: crate::FieldSection, name: &str, value: &[u8]) -> Self {
         if self.error.is_none() {
-            let value = value.as_ref();
             match check_request_field(name, value, self.has_host) {
                 Err(e) => self.error = Some(e),
                 Ok(_)
@@ -340,9 +356,17 @@ impl Request {
                     }
                 }
             }
-            self.error = self
-                .error
-                .map(|e| e.at(crate::FieldSection::Request, self.fields.count() as usize));
+            let generated = section == crate::FieldSection::Generated;
+            if let Some(error) = self.error {
+                let index = if generated {
+                    self.generated
+                } else {
+                    self.fields.count() - self.generated
+                };
+                self.error = Some(error.at(section, index as usize));
+            } else if generated {
+                self.generated += 1;
+            }
         }
         self
     }
@@ -479,7 +503,9 @@ impl Request {
             if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
                 self.error = Some(e);
             } else {
+                let before = self.fields.count();
                 self.error = self.fields.push_upgrade(protocol).err();
+                self.generated += self.fields.count() - before;
             }
         }
         self

@@ -3,7 +3,7 @@
 //! and limits hold for them too.
 
 use super::scanner::{Field, HeadKind, LineScan, Scan};
-use crate::{Limits, Output, PeerError, fields::check_field_parts, headers::FieldBlock};
+use crate::{Limits, Output, PeerError, fields::check_field_parts, headers::IndexedHead};
 
 struct Bounded {
     bytes: Vec<u8>,
@@ -28,7 +28,7 @@ pub(crate) fn build<'f>(
     start_line: &[&[u8]],
     fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
     limits: &Limits,
-) -> Result<(FieldBlock, usize), PeerError> {
+) -> Result<(IndexedHead, usize), PeerError> {
     let mut out = Bounded {
         bytes: Vec::new(),
         // One byte over the budget is enough for the scanner to refuse it, by
@@ -50,7 +50,7 @@ pub(crate) fn build<'f>(
 
     let bytes = out.bytes;
     let (fields, start_line) = scan(&bytes, limits)?;
-    Ok((FieldBlock { bytes, fields }, start_line))
+    Ok((IndexedHead { bytes, fields }, start_line))
 }
 
 /// The fields of a head that was put together here, and the length of its start line.
