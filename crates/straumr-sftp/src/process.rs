@@ -66,6 +66,8 @@ pub(crate) enum Disposition {
 /// No Debug, which would show the output.
 #[derive(Default)]
 pub(crate) struct ProcessFailure {
+    #[cfg(all(test, unix, feature = "tokio"))]
+    collected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The number of the session.
     session: u64,
     observation: Observation,
@@ -134,6 +136,10 @@ pub(crate) fn record(
     }
     let session = state.session;
     let ended = state.record_read(buf, result);
+    #[cfg(all(test, unix, feature = "tokio"))]
+    if ended && let Some(flag) = state.collected.take() {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
     let (new_host_key, weak_key_exchange) = state.login.as_mut().map_or((false, false), |login| {
         (login.take_new_host_key(), login.take_weak_key_exchange())
     });
@@ -230,6 +236,8 @@ impl ProcessFailure {
     pub(crate) fn new(session: u64, collects_stderr: bool, login: Option<Login>) -> Self {
         Self {
             session,
+            #[cfg(all(test, unix, feature = "tokio"))]
+            collected: collection::NEXT.take(),
             stream: if collects_stderr {
                 Stream::Reading
             } else {
@@ -451,6 +459,9 @@ pub(crate) fn failed_ops(
     }
     ops
 }
+
+#[cfg(all(test, unix, feature = "tokio"))]
+mod collection;
 
 #[cfg(test)]
 mod tests {

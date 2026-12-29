@@ -256,12 +256,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 * Exercise the journal and publication machine directly over admission, drop, reply, shutdown and report collection. Use the existing `changes/publication.rs`, `changes/closes.rs` and `changes/transfers.rs` as integration checks for polling order. Include repeated temporary names, late creation evidence and a reply immediately followed by a terminal error.
 * Keep independent interop coverage. Add boundary tables for a negotiated packet too small for a write, a maximum handle, unknown size at the last offset, bad name content versus cardinality, and zero versus excessive sink counts. These distinguish the decisions above without requiring a particular file layout.
 
-## TST-124 - Time is the synchronization of some process tests
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Timing is sometimes the synchronization.** The inherited-pipe shell waits 0.5 s before probing against a 100 ms last-words budget and a 1 s wall bound. tests/suite/changes/process.rs assumes a collector ran within 700 ms and elsewhere infers its exit from exactly one runtime task. tests/suite/on_tokio/process.rs cancels after 200 ms and tests/diagnostics.rs after 300 ms. The blocking thread tests use a 50 ms opening timeout, and drop_later sleeps 200 ms to count looks. Slow scheduling or adding a background task changes what these tests measure. Signal collection, watch registration and pipe release explicitly, advance HandClock for session limits and use test-support patience for hangs. Retain separate real process latency and no-polling observations where elapsed time is the subject. Extend the sleep review to shell fragments, which Rust Clippy cannot see.
-
 ## TST-128 - Tests of the SFTP drivers by contract
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

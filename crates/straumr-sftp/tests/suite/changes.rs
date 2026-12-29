@@ -33,7 +33,7 @@ use straumr_sftp::tokio::Sftp;
 use straumr_sftp::{
     AttrPatch, DownloadCheckpoint, DownloadOptions, DroppedChange, DroppedChanges, Error, Leftover,
     LocalOp, Mode, Mutation, Op, OpenOptions, Outcome, PathPair, Publication, RemoteFile, Result,
-    SessionOptions, SymlinkTarget, Timeout, UploadCheckpoint, UploadMode, UploadOptions, Violation,
+    SessionOptions, SymlinkTarget, UploadCheckpoint, UploadMode, UploadOptions, Violation,
 };
 use straumr_test_support::{eventually, paused};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
