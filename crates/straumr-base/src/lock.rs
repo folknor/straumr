@@ -125,7 +125,7 @@ macro_rules! lock_classes {
 ///
 /// With debug assertions, a lock that is taken out of order ends the process, and so does code of
 /// others that is run with one held: see [`nothing_locked`]. It is no panic, since many places
-/// stop one: a test would go on and pass. Without them this is a [`Lock`] and nothing else.
+/// stop one: a test would go on and pass. Every build checks the identity on a [`Signal`] wait.
 pub struct Ranked<T, R: Rank> {
     lock: Lock<T>,
     identity: Identity,
@@ -245,6 +245,7 @@ impl Identity {
         static LAST: AtomicU64 = AtomicU64::new(0);
         match self.0.load(Ordering::Relaxed) {
             0 => {
+                #[allow(deprecated)] // try_update is newer than the minimum Rust version.
                 let before = LAST
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .unwrap_or_else(|_| std::process::abort());
@@ -363,7 +364,11 @@ mod order {
             "straumr: {next} with a lock held: {names} of {of}\nat {}\n",
             Location::caller()
         );
-        let _told = std::io::stderr().write(message.as_bytes());
+        end(std::io::stderr(), message.as_bytes())
+    }
+
+    pub(super) fn end(mut output: impl Write, message: &[u8]) -> ! {
+        let _told = output.write(message);
         abort()
     }
 }
@@ -647,18 +652,10 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_violation_ends_the_process_even_without_output() {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "lock::tests::the_child_violates_the_order",
-                "--ignored",
-            ])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        write!(child.stdin.take().unwrap(), "0").unwrap();
-        assert!(!child.wait().unwrap().success());
+        let command = &mut child::command(VIOLATION, "closed");
+        command.arg("--ignored");
+        let run = child::observe(command, VIOLATION, "closed", patience(), false);
+        assert!(!run.status.success());
     }
 
     #[cfg(debug_assertions)]
@@ -697,6 +694,18 @@ mod tests {
             return;
         };
         assert!(child::enter(VIOLATION, &case));
+        if case == "closed" {
+            struct Closed;
+            impl std::io::Write for Closed {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            order::end(Closed, b"test");
+        }
         let at: usize = case.parse().unwrap();
         let (.., violate) = VIOLATIONS[at];
         crate::panics::contain(violate);

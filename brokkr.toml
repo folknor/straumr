@@ -1793,3 +1793,23 @@ exclude = ["crates/straumr-http/src/limits.rs","crates/straumr-http/src/socket/t
 region = "code"
 test_code = "skip"
 message = "name client defaults in limits.rs and driver budgets in socket/tuning.rs"
+
+[[textlint]]
+name = "lock-emergency-output"
+pattern = '\b(?:stderr\s*\(|eprint(?:ln)?!)'
+require_live_paths = true
+paths = ["crates/straumr-base/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/lock.rs"]
+region = "code"
+test_code = "skip"
+message = "Only the emergency lock diagnostic writes to standard error"
+
+[[textlint]]
+name = "panic-payload-owner"
+pattern = '\bmem\s*::\s*forget\b'
+require_live_paths = true
+paths = ["crates/straumr-base/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/panics.rs"]
+region = "code"
+test_code = "skip"
+message = "Leave panic payload disposal to panics::contain"

@@ -10,7 +10,7 @@
 //! [`nothing_locked`], and [`waker_of`] and [`let_go`] for what keeps its panics. To put something into one of these types, or to clone an `Arc` in one, runs
 //! no code of others.
 //!
-//! If a panic hook tells of a panic, it has by the time it is stopped here.
+//! Panic hooks run before containment and can print application data.
 use crate::nothing_locked;
 use std::{
     mem,
@@ -22,11 +22,21 @@ use std::{
     thread,
 };
 
+static RETAINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Count of panic payloads deliberately retained after a destructor panicked.
+/// Dropping the next payload could repeat that indefinitely. Wraps at usize::MAX.
+#[must_use]
+pub fn retained_payloads() -> usize {
+    RETAINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Run what may panic where nobody waits for the panic, as in a destructor.
 pub fn contain(work: impl FnOnce()) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(work))
         && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(panic)))
     {
+        RETAINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         mem::forget(again);
     }
 }
@@ -154,7 +164,7 @@ impl<T> Contained<T> {
     }
 }
 
-impl<T: Clone> Clone for Contained<T> {
+impl<T: ?Sized> Clone for Contained<Arc<T>> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -263,7 +273,11 @@ mod tests {
     #[test]
     fn a_payload_that_panics_when_dropped_stays_here() {
         for left in 0..4 {
+            let before = retained_payloads();
             contain(|| panic_any(Bomb(left)));
+            if left > 0 {
+                assert_ne!(before, retained_payloads());
+            }
             discard(Bomb(left));
             let dropped = Cell::new(0);
             discard(Again {

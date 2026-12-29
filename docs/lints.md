@@ -227,7 +227,12 @@ In every crate a lock is a `Ranked`, of a class that the crate's `src/locks.rs` 
 builds with debug assertions, which the tests are, a lock that is taken out of order ends the
 process with a message on standard error that names the locks. So does a lock that is taken with one
 of another crate held, for which there is no permission, and a wait on a `Signal` with any lock held
-but its own. A `Signal` belongs to the first lock that anybody waits with.
+but its own. A `Signal` belongs to the first lock that anybody waits with. Every build aborts
+if another lock is used for that signal. The debug diagnostic makes one best-effort write
+to standard error, which can block. `lock-emergency-output` confines this use of standard
+error in the base crate to the lock checker. `panic-payload-owner` confines `mem::forget`
+there to the panic handler, where a second panic payload can have a destructor that panics
+again. `panics::retained_payloads` counts those cases without invoking another callback.
 
 The same happens to code of others where a check stands before it. A new place that calls such code
 asks `straumr_base::nothing_locked()` first, unless one of these does so already:

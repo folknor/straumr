@@ -304,18 +304,6 @@ Move deferred wake draining to the shared waker owner, preserving the offload ba
 
 **Put callback discipline beside the callback.** base/src/panics.rs contains general panic disposal, multi-action cleanup, task wakers and a future adapter. Separate wakers from panic disposition. CallerWaker::wake and Quiet::wake_by_ref independently choose a checked, contained wake_by_ref with separate contained disposal. They agree. Have Quiet own CallerWaker and delegate to a borrowed wake method. Keep clone panics distinct from wake and drop panics. The tests exercising both wake and drop panics are important here. Keep run_both and to_each distinct where the latter suppresses propagation during an existing unwind. In base/src/lock.rs isolate the debug order tracker from the monitor API. Preserve the subprocess tests for fatal violations.
 
-## WAIT-030 - Foreign code can run under an unranked lock and in a clone
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**The no-foreign-code rule has generic holes.** B/lock.rs `Lock<T>::fmt` calls arbitrary Debug and the formatter while the unranked mutex is held. Try-lock only avoids waiting on entry. B/panics.rs `Contained<T>::clone` calls arbitrary Clone without the lock check used on drop, although the module explains the safe case of cloning an Arc. Show only lock state or format a safe snapshot after release. Restrict cloning to known inert handles or call `nothing_locked` before a generic clone. Test with callbacks that check lock availability. These are API permissions, not observed deadlocks.
-
-## WAIT-031 - The payload of a second panic is kept for ever
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Containment deliberately retains a second panic payload.** B/panics.rs `contain` forgets the second payload if destroying the first panics. Each recurrence can retain an arbitrary allocation. The tests exercise this path. There is no general safe guarantee that dropping successive payloads terminates. Keep this exception in one owner and count occurrences without invoking another callback on the unwind path. Test the count and enforce the sole forget site for panic payloads. Document that panic hooks run before containment and can independently print application data.
-
 ## WAIT-032 - A panic of an observer has another effect by the way it was called
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
@@ -323,22 +311,6 @@ Move deferred wake draining to the shared waker owner, preserving the offload ba
 **Callback panic policy changes with delivery route.** Direct `emit` calls the observer before the logger. A panic skips the logger and escapes. D/process.rs `tell` contains the combined call and moves on, while synchronous `Desk::stop` can lose subsequent failures and its return value. The handover test deliberately exercises a panicking observer. The documented callback contract forbids this, but the two delivery paths still have different effects on cleanup. Choose one containment policy per sink, including logger probes, and test a throwing first sink, a recording second sink and multiple stop failures. Avoid recursively logging a sink failure to itself.
 
 # Locks
-
-## WAIT-033 - A signal is tied to its lock in debug builds only
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Signal ownership disappears in release.** B/lock.rs accepts any `RankedGuard<T>` and binds a Signal to a lock identity only in debug builds. The guard has erased the rank. The same-class different-instance abort test shows why a rank parameter alone cannot enforce ownership. Group a mutex and its signals in one monitor and make waits operate on its own guard, or keep the identity check in every build. Check same-rank instances and moved monitors. Retain timed waits as an explicitly real-time primitive. `wait_timeout_while` reads Instant directly and callers such as time/sleeper.rs must convert their injected clock to an OS wait before entering it.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-base/src/lock.rs creates rank types, then erases R from RankedGuard. Signal::wait accepts any ranked guard, even one from a different crate. Only a debug build remembers the identity of the first lock used, so even that check cannot reject a wrong first pairing. Desk.arrivals and arrival, server/src/web/park.rs Rung and time/src/system.rs are natural owners of a combined monitor. Put the mutex and condition variable together, have the guard borrow the monitor and expose wait on the guard. For multiple conditions, select a condition belonging to that monitor. A rank parameter alone still permits two instances to be confused. Keep the debug check that this is the only held lock. Return a named predicate outcome from wait_timeout_while instead of the bool beside the guard. Preserve its final predicate check, which has different semantics from a single timed wait.
-
-## WAIT-034 - A violated lock order writes to stderr with locks held
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**The lock checker has an exceptional output channel.** B/lock.rs `order::violated` allocates, writes stderr three times and forces a backtrace before aborting with locks held. A blocked stderr can delay the promised abort and concurrent reports can interleave. Base cannot call diagnostics because diagnostics depends on base and callbacks require no locks. Keep a single minimal emergency writer, bound its work where the host permits, and make backtraces optional. Explicitly allow only this production stderr site in a text rule. Retain the child-process checks and add an unavailable-output case. Portable synchronous stderr cannot guarantee a deadline.
 
 # Threads and processes
 
