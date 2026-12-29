@@ -52,8 +52,8 @@ impl PrivateKey {
     /// RFC 9881 seed form when possible, expanded form otherwise.
     pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         let inner = match self.seed() {
-            Some(seed) => Zeroizing::der_tlv(tag::context_primitive(0), seed),
-            None => Zeroizing::der_tlv(tag::OCTET_STRING, self.expanded_bytes()),
+            Some(seed) => crate::der::SecretWriter::tlv(tag::context_primitive(0), seed),
+            None => crate::der::SecretWriter::tlv(tag::OCTET_STRING, self.expanded_bytes()),
         };
         der::pkcs8::encode(&self.parameter_set().algorithm(), &inner)
     }

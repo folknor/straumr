@@ -9,6 +9,7 @@ mod oid;
 mod pem;
 pub mod pkcs8;
 mod writer;
+pub(crate) use writer::SecretWriter;
 pub use writer::encode_unsigned;
 
 pub use algorithm::{AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with};

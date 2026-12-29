@@ -22,7 +22,7 @@
 pub mod pbes2;
 
 use super::{AlgorithmIdentifier, Error, Reader, encode_integer, tag};
-use crate::zeroize::{SecretBytes, Zeroizing};
+use crate::zeroize::SecretBytes;
 
 /// What is in the envelope. The octets of the private key stay in the caller's buffer until
 /// the reader for the algorithm imports them.
@@ -89,9 +89,9 @@ impl<'a> PrivateKeyInfo<'a> {
 ///
 /// Every buffer with the key in it is allocated once, at its size, and wiped.
 pub(crate) fn encode(algorithm: &[u8], private_key: &[u8]) -> SecretBytes {
-    let key = Zeroizing::der_tlv(tag::OCTET_STRING, private_key);
-    let body = Zeroizing::der_concat(&[&encode_integer(&[0]), algorithm, &key]);
-    SecretBytes::new(Zeroizing::der_tlv(tag::SEQUENCE, &body))
+    let key = crate::der::SecretWriter::tlv(tag::OCTET_STRING, private_key);
+    let body = crate::der::SecretWriter::concat(&[&encode_integer(&[0]), algorithm, &key]);
+    crate::der::SecretWriter::tlv(tag::SEQUENCE, &body)
 }
 
 /// Gives a type with a `to_pkcs8_der` the other forms of the same export.

@@ -330,7 +330,7 @@ impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
-        let key = Zeroizing::der_tlv(crate::der::tag::OCTET_STRING, &self.scalar);
+        let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar);
         let algorithm = crate::der::algorithm_identifier(algorithm_oid::ID_X25519, false);
         crate::der::pkcs8::encode(&algorithm, &key)
     }

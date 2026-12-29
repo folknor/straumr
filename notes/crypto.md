@@ -497,16 +497,6 @@ A one-octet tag, a context number and an ENUMERATED code all travel as `u8`. `ta
 
 `der/mod.rs::read_enumerated` reads any single octet as a `u8`. `der/writer.rs::encode_enumerated` asserts a value below 128. Thus a successful read need not be a writable code. The reader explicitly delegates status validation. TLS `x509/crl.rs` checks the reason and `x509/ocsp.rs` checks the response status. This is a mismatch in the reusable API, not evidence of successful acceptance by either protocol. The test `enumerated_status_range` covers 0 and 127 and wrong sizes. Separate raw-octet reading from a checked small-code codec and test the boundary in both directions.
 
-## ALG-077 - The ordinary and the guarded DER writer repeat the rules of an integer
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`der/writer.rs` shares `integer_magnitude`, `MAX_HEADER` and `encode_length`, but ordinary and guarded TLV writers each emit a header and body. `encode_unsigned` and `der_integer` independently decide when to add a sign octet. The different buffer lifetimes are necessary. Share a sized emission routine into an already reserved destination, with the guarded owner in place before writing. Do not route the guarded case through an ordinary temporary vector. Check byte equality for empty, zero, leading zeros, high bits and header length boundaries, plus existing allocation and freed-buffer checks.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`der/writer.rs::encode_unsigned` and `Zeroizing::der_integer` both decide when a positive sign octet is required after shared magnitude normalization. They agree. A single integer layout should choose prefix and length, with separate allocation strategies for ordinary and secret destinations.
-
 ## ALG-078 - The public half of a signing key is worked out in two crates
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

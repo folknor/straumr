@@ -1,7 +1,6 @@
 use crate::hash::Sha256;
 use crate::test_util::rsa_test_key_a;
 
-use crate::Zeroizing;
 use crate::algorithm_oid::RSA_ENCRYPTION;
 use crate::bignum::{BoxedUint, Uint};
 use crate::der::{
@@ -39,19 +38,21 @@ fn secret_der_helpers_match_generic_encoders() {
         &[0, 0x12, 0x34],
     ] {
         assert_eq!(
-            Zeroizing::der_integer(v).as_slice(),
+            crate::der::SecretWriter::integer(v).as_ref(),
             encode_integer(v).as_slice()
         );
     }
     for len in [0usize, 1, 127, 128, 255, 256, 65535, 65536, 70000] {
         let content = alloc::vec![0xa5u8; len];
+        let integer = crate::der::SecretWriter::integer(&content);
+        assert_eq!(integer.as_ref(), encode_integer(&content).as_slice());
         assert_eq!(
-            Zeroizing::der_tlv(crate::der::tag::OCTET_STRING, &content).as_slice(),
+            crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &content).as_ref(),
             encode_octet_string(&content).as_slice()
         );
     }
     assert_eq!(
-        Zeroizing::der_concat(&[&[1, 2], &[], &[3]]).as_slice(),
+        crate::der::SecretWriter::concat(&[&[1, 2], &[], &[3]]).as_ref(),
         &[1, 2, 3][..]
     );
 }

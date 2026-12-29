@@ -3,33 +3,77 @@
 use super::{Oid, tag};
 use alloc::vec::Vec;
 
-/// Encodes a definite-form DER length.
-fn encode_length(len: usize, out: &mut Vec<u8>) {
-    if len < 0x80 {
-        out.push(u8::try_from(len).expect("short DER length is below 128"));
-        return;
+use crate::{SecretBytes, Zeroizing};
+
+/// A single sized emission into the final destination. The sign octet is
+/// part of the encoded length, including when it changes the header width.
+struct Element<'a> {
+    tag: u8,
+    zero_prefix: bool,
+    body: &'a [u8],
+}
+
+impl<'a> Element<'a> {
+    fn raw(tag: u8, body: &'a [u8]) -> Self {
+        Self {
+            tag,
+            zero_prefix: false,
+            body,
+        }
     }
-    let mut bytes = [0u8; core::mem::size_of::<usize>()];
-    let mut n = 0;
-    let mut l = len;
-    while l > 0 {
-        bytes[n] = l.to_le_bytes()[0];
-        l >>= 8;
-        n += 1;
+
+    fn unsigned(tag: u8, bytes: &'a [u8]) -> Self {
+        let body = super::integer_magnitude(bytes);
+        Self {
+            tag,
+            zero_prefix: body[0] & 0x80 != 0,
+            body,
+        }
     }
-    out.push(0x80 | u8::try_from(n).expect("length octets fit a usize"));
-    for i in (0..n).rev() {
-        out.push(bytes[i]);
+
+    fn size(&self) -> usize {
+        let prefix = usize::from(self.zero_prefix);
+        let len = self.body.len() + prefix;
+        let width = if len < 128 {
+            0
+        } else {
+            (usize::BITS - len.leading_zeros()).div_ceil(8) as usize
+        };
+        2 + width + len
+    }
+
+    fn emit(self, out: &mut [u8]) {
+        let prefix = usize::from(self.zero_prefix);
+        let len = self.body.len() + prefix;
+        let width = out.len() - len - 2;
+        out[0] = self.tag;
+        if width == 0 {
+            out[1] = len.to_le_bytes()[0];
+        } else {
+            out[1] = 0x80 | u8::try_from(width).expect("length fits usize");
+            let bytes = len.to_be_bytes();
+            out[2..2 + width].copy_from_slice(&bytes[bytes.len() - width..]);
+        }
+        out[2 + width..2 + width + prefix].fill(0);
+        out[2 + width + prefix..].copy_from_slice(self.body);
+    }
+
+    fn public(self) -> Vec<u8> {
+        let mut out = alloc::vec![0; self.size()];
+        self.emit(&mut out);
+        out
+    }
+
+    fn secret(self) -> SecretBytes {
+        let mut out = Zeroizing::new(alloc::vec![0; self.size()]);
+        self.emit(&mut out);
+        SecretBytes::new(out)
     }
 }
 
 /// Encodes a tag-length-value with the given `tag` wrapping `content`.
 pub fn encode_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len() + MAX_HEADER);
-    out.push(tag);
-    encode_length(content.len(), &mut out);
-    out.extend_from_slice(content);
-    out
+    Element::raw(tag, content).public()
 }
 
 /// Wraps `content` (the already-encoded elements) in a `SEQUENCE`.
@@ -46,14 +90,7 @@ pub fn encode_integer(unsigned_be: &[u8]) -> Vec<u8> {
 
 /// [`encode_integer`] under another `tag`, for an `INTEGER` with an IMPLICIT one.
 pub fn encode_unsigned(tag: u8, unsigned_be: &[u8]) -> Vec<u8> {
-    let trimmed = super::integer_magnitude(unsigned_be);
-
-    let mut content = Vec::with_capacity(trimmed.len() + 1);
-    if trimmed[0] & 0x80 != 0 {
-        content.push(0x00);
-    }
-    content.extend_from_slice(trimmed);
-    encode_tlv(tag, &content)
+    Element::unsigned(tag, unsigned_be).public()
 }
 
 /// Encodes an `OCTET STRING`.
@@ -63,10 +100,12 @@ pub fn encode_octet_string(content: &[u8]) -> Vec<u8> {
 
 /// Encodes a `BIT STRING` with zero unused bits.
 pub fn encode_bit_string(bits: &[u8]) -> Vec<u8> {
-    let mut content = Vec::with_capacity(bits.len() + 1);
-    content.push(0x00); // unused-bits count
-    content.extend_from_slice(bits);
-    encode_tlv(tag::BIT_STRING, &content)
+    Element {
+        tag: tag::BIT_STRING,
+        zero_prefix: true,
+        body: bits,
+    }
+    .public()
 }
 
 /// Encodes an `OBJECT IDENTIFIER`.
@@ -95,58 +134,32 @@ pub fn encode_context(n: u8, content: &[u8]) -> Vec<u8> {
     encode_tlv(tag::context(n), content)
 }
 
-/// Upper bound on a DER tag + definite-form length header.
-const MAX_HEADER: usize = 2 + core::mem::size_of::<usize>();
+/// Every destination is guarded before its first write. Only exact-sized
+/// slices are written, so a growing allocation cannot leave a copy behind.
+pub(crate) struct SecretWriter;
 
-/// Wipe-on-drop DER encoders for secret content (private-key export).
-///
-/// The generic encoders above build their result through intermediate
-/// buffers that go back to the allocator intact (`encode_integer`'s
-/// `content`, a caller's `[..].concat()`), and a `Vec` that grows leaves its
-/// old buffer behind unwiped. These allocate every buffer once, at a
-/// capacity that covers its final size, inside
-/// [`Zeroizing`](crate::zeroize::Zeroizing), and emit exactly the same
-/// bytes.
-///
-/// They are associated functions of `Zeroizing<Vec<u8>>` (rather than free
-/// functions) so that every key module can reach them without this private
-/// module being re-exported.
-impl crate::zeroize::Zeroizing<Vec<u8>> {
-    /// [`encode_tlv`] for secret content.
-    pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Self {
-        let mut out = Self::new(Vec::with_capacity(content.len() + MAX_HEADER));
-        out.push(tag);
-        encode_length(content.len(), &mut out);
-        out.extend_from_slice(content);
-        out
+impl SecretWriter {
+    pub(crate) fn tlv(tag: u8, content: &[u8]) -> SecretBytes {
+        Element::raw(tag, content).secret()
     }
 
-    /// [`encode_integer`] for a secret value: the same canonical DER
-    /// `INTEGER` (leading zeros trimmed, `0x00` prepended for a set high
-    /// bit, the empty slice encoded as zero), without the intermediate
-    /// content buffer.
-    pub(crate) fn der_integer(unsigned_be: &[u8]) -> Self {
-        let trimmed = super::integer_magnitude(unsigned_be);
-        let pad = usize::from(trimmed[0] & 0x80 != 0);
-        let len = trimmed.len() + pad;
-        let mut out = Self::new(Vec::with_capacity(len + MAX_HEADER));
-        out.push(tag::INTEGER);
-        encode_length(len, &mut out);
-        if pad == 1 {
-            out.push(0);
-        }
-        out.extend_from_slice(trimmed);
-        out
+    pub(crate) fn integer(bytes: &[u8]) -> SecretBytes {
+        Element::unsigned(tag::INTEGER, bytes).secret()
     }
 
-    /// Concatenates already-encoded elements into one buffer allocated at
-    /// its final size.
-    pub(crate) fn der_concat(parts: &[&[u8]]) -> Self {
-        let mut out = Self::new(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
-        for p in parts {
-            out.extend_from_slice(p);
+    pub(crate) fn concat(parts: &[&[u8]]) -> SecretBytes {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+            .expect("encoded key fits memory");
+        let mut out = Zeroizing::new(alloc::vec![0; len]);
+        let mut rest = &mut out[..];
+        for part in parts {
+            let (dst, tail) = rest.split_at_mut(part.len());
+            dst.copy_from_slice(part);
+            rest = tail;
         }
-        out
+        SecretBytes::new(out)
     }
 }
 

@@ -179,7 +179,7 @@ impl RsaPrivateKey {
     /// `version = 1` with `otherPrimeInfos` (`prime`, `exponent`,
     /// `coefficient` per extra prime) for a multi-prime one.
     pub fn to_pkcs1_der(&self) -> SecretBytes {
-        use crate::der::{encode_integer, tag};
+        use crate::der::tag;
         let crt = &self.crt;
         // Every intermediate holding secret bytes (the big-endian limbs, the
         // encoded INTEGERs, the concatenated body) is allocated at its final
@@ -188,11 +188,11 @@ impl RsaPrivateKey {
         let int = |v: &BoxedUint| {
             let mut octets = Zeroizing::new(alloc::vec![0; v.bit_len().div_ceil(8).max(1)]);
             v.write_be_bytes(&mut octets);
-            Zeroizing::der_integer(&octets)
+            crate::der::SecretWriter::integer(&octets)
         };
         let multi = !self.other_primes.is_empty();
-        let mut parts: Vec<Zeroizing<Vec<u8>>> = alloc::vec![
-            encode_integer(&[u8::from(multi)]).into(),
+        let mut parts: Vec<SecretBytes> = alloc::vec![
+            crate::der::SecretWriter::integer(&[u8::from(multi)]),
             int(&self.public.n),
             int(&self.public.e),
             int(&self.d),
@@ -203,23 +203,20 @@ impl RsaPrivateKey {
             int(&crt.qinv),
         ];
         if multi {
-            let mut infos: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(self.other_primes.len());
+            let mut infos: Vec<SecretBytes> = Vec::with_capacity(self.other_primes.len());
             for (r, other) in self.other_primes.iter().zip(&crt.others) {
                 let fields = [int(r), int(&other.d), int(&other.t)];
-                let body = Zeroizing::der_concat(&[&fields[0], &fields[1], &fields[2]]);
-                infos.push(Zeroizing::der_tlv(tag::SEQUENCE, &body));
+                let body = crate::der::SecretWriter::concat(&[&fields[0], &fields[1], &fields[2]]);
+                infos.push(crate::der::SecretWriter::tlv(tag::SEQUENCE, &body));
             }
-            let refs: Vec<&[u8]> = infos.iter().map(|v| v.as_slice()).collect();
-            parts.push(Zeroizing::der_tlv(
+            let refs: Vec<&[u8]> = infos.iter().map(AsRef::as_ref).collect();
+            parts.push(crate::der::SecretWriter::tlv(
                 tag::SEQUENCE,
-                &Zeroizing::der_concat(&refs),
+                &crate::der::SecretWriter::concat(&refs),
             ));
         }
-        let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
-        SecretBytes::new(Zeroizing::der_tlv(
-            tag::SEQUENCE,
-            &Zeroizing::der_concat(&refs),
-        ))
+        let refs: Vec<&[u8]> = parts.iter().map(AsRef::as_ref).collect();
+        crate::der::SecretWriter::tlv(tag::SEQUENCE, &crate::der::SecretWriter::concat(&refs))
     }
 
     /// Encodes the key as a PKCS#1 PEM document.

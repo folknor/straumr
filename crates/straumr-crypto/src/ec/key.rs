@@ -10,7 +10,7 @@ use crate::algorithm_oid;
 use crate::der::PemLabel;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngCore, RngError};
-use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
+use crate::zeroize::{SecretBytes, SecretPem};
 use alloc::vec::Vec;
 
 /// A validated affine point for ECDSA verification or ECDH.
@@ -324,13 +324,14 @@ impl EcdsaPrivateKey {
     /// Encodes a SEC1 `ECPrivateKey` with the named-curve OID and public key.
     pub fn to_sec1_der(&self) -> SecretBytes {
         use crate::der::{encode_bit_string, encode_context, encode_integer, tag};
-        let scalar = Zeroizing::der_tlv(tag::OCTET_STRING, &self.to_bytes());
+        let scalar = crate::der::SecretWriter::tlv(tag::OCTET_STRING, &self.to_bytes());
         // parameters [0] EXPLICIT ECParameters.
         let params = encode_context(0, &self.curve().to_ec_parameters_der());
         // publicKey [1] EXPLICIT BIT STRING (uncompressed SEC1 point).
         let pubkey = encode_context(1, &encode_bit_string(&self.public_key().to_sec1()));
-        let body = Zeroizing::der_concat(&[&encode_integer(&[1]), &scalar, &params, &pubkey]);
-        SecretBytes::new(Zeroizing::der_tlv(tag::SEQUENCE, &body))
+        let body =
+            crate::der::SecretWriter::concat(&[&encode_integer(&[1]), &scalar, &params, &pubkey]);
+        crate::der::SecretWriter::tlv(tag::SEQUENCE, &body)
     }
 
     /// Encodes the key as a SEC1 PEM document (`-----BEGIN EC PRIVATE KEY-----`).
