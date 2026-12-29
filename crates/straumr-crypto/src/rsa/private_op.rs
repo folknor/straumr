@@ -43,7 +43,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bignum::safegcd::invert_odd;
-use crate::bignum::{BoxedMontModulus, BoxedUint, PowerTable};
+use crate::bignum::{BoxedMontModulus, BoxedUint, Digit, PowerTable};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 
 /// Domain label of the blinding-seed derivation.
@@ -63,6 +63,10 @@ pub(super) fn blinding_seed(d: &BoxedUint) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(h.finalize())
 }
 
+const _: () = assert!(Digit::BITS == 4);
+const SALT_BYTES: usize = 16;
+pub(super) type BlindingSalt = Zeroizing<[u8; SALT_BYTES]>;
+
 /// The salt mixed into one private operation's blinder, drawn from the
 /// caller's entropy source. Every private operation (key generation and
 /// `sign_encoded`, which all signatures go through) takes its salt here. The
@@ -71,8 +75,8 @@ pub(super) fn blinding_seed(d: &BoxedUint) -> Zeroizing<[u8; 32]> {
 /// is an error and no reason to go on without it.
 pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
     rng: &mut R,
-) -> Result<Zeroizing<[u8; 16]>, crate::rng::RngError> {
-    let mut salt = Zeroizing::new([0; 16]);
+) -> Result<BlindingSalt, crate::rng::RngError> {
+    let mut salt = BlindingSalt::new([0; SALT_BYTES]);
     rng.try_fill_bytes(&mut salt[..])?;
     Ok(salt)
 }
@@ -95,7 +99,7 @@ impl Blinder {
     pub(super) fn draw(
         key: &RsaPrivateKey,
         mut nonce: u32,
-        salt: &[u8; 16],
+        salt: &BlindingSalt,
         c: &BoxedUint,
     ) -> Result<Self, super::Error> {
         let public = &key.public;
@@ -152,7 +156,7 @@ impl Walk {
 
     /// `A ← A²·Xₜ`, `B ← B²·Yₜ`: still a valid pair, since
     /// `(r²·xᵗ)ᵉ = (rᵉ)²·x^(e·t)` and `(r²·xᵗ)⁻¹ = (r⁻¹)²·x^(−t)`.
-    fn advance(self, mont: &BoxedMontModulus, t: usize) -> Self {
+    fn advance(self, mont: &BoxedMontModulus, t: Digit) -> Self {
         let Blinder { a, b } = &self.pair;
         let pair = Blinder {
             a: mont.mont_mul(&mont.mont_sqr(a), &self.x.gather(t)),
@@ -177,7 +181,7 @@ impl BlindingCache {
     fn take(
         &self,
         mont: &BoxedMontModulus,
-        t: usize,
+        t: Digit,
         refresh: impl FnOnce() -> Result<Blinder, super::Error>,
     ) -> Result<Option<Blinder>, super::Error> {
         let Some(mut slot) = self.walk.try_lock() else {
@@ -214,7 +218,7 @@ impl BlindingCache {
 /// draws a pair for itself.
 pub(super) fn blinding_pair(
     key: &RsaPrivateKey,
-    t: usize,
+    t: Digit,
     refresh: impl FnOnce() -> Result<Blinder, super::Error>,
 ) -> Result<Option<Blinder>, super::Error> {
     key.blind_cache.take(&key.public.mont, t, refresh)
@@ -389,7 +393,7 @@ pub(super) fn derive_blinder(
     blinding_seed: &[u8; 32],
     k_bytes: usize,
     nonce: u32,
-    salt: &[u8; 16],
+    salt: &BlindingSalt,
     c: &BoxedUint,
 ) -> BoxedUint {
     let c_bytes = Zeroizing::new(c.to_be_bytes(k_bytes));
@@ -417,7 +421,7 @@ pub(super) fn derive_blinder(
         // Random salt (see `salt_from`): the counter is predictable and
         // copied by `Clone` / inherited across `fork(2)`, so on its own it
         // does not make the blinder sequence unpredictable.
-        m.update(salt);
+        m.update(&salt[..]);
         m.update(&c_bytes);
         let tag = m.finalize().into_secret();
         blinder_bytes.extend_from_slice(&tag[..]);
@@ -538,13 +542,13 @@ fn garner(key: &RsaPrivateKey, m_p: &BoxedUint, m_q: &BoxedUint) -> BoxedUint {
 /// walk (see [`super::private_op`]): four bits of
 /// `HMAC-SHA256(seed, "t" ‖ nonce ‖ salt)`, so fresh whenever the salt is
 /// and unpredictable without the key otherwise.
-fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &[u8; 16]) -> usize {
+fn blind_walk_index(blinding_seed: &[u8; 32], nonce: u32, salt: &BlindingSalt) -> Digit {
     let mut m = HmacSha256::new(crate::hash::HmacKey::new(blinding_seed));
     m.update(b"t");
     m.update(&nonce.to_be_bytes());
-    m.update(salt);
+    m.update(&salt[..]);
     let tag = m.finalize().into_secret();
-    (tag[0] & 0x0f) as usize
+    Digit::low(usize::from(tag[0]))
 }
 
 /// The full-width (non-CRT) private operation `c^d mod n`, blinded with `pair`.
@@ -572,7 +576,7 @@ pub(super) fn raw_private_full_width(
 pub(super) fn raw_private_checked(
     key: &RsaPrivateKey,
     c: &BoxedUint,
-    salt: &[u8; 16],
+    salt: &BlindingSalt,
 ) -> Result<BoxedUint, super::Error> {
     let mont = &key.public.mont;
     let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
@@ -627,7 +631,7 @@ fn the_full_width_path_is_the_plain_power() {
         for value in [0, 1, 2, u64::MAX] {
             let c = BoxedUint::from_u64(value);
             let plain = key.public.mont.pow(&c, SecretExponent(&key.d));
-            for salt in [[0; 16], [7; 16]] {
+            for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
                 let pair = Blinder::draw(key, 3, &salt, &c).unwrap();
                 let m = raw_private_full_width(key, &c, &pair);
                 assert!(m == plain, "{value}");

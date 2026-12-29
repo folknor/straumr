@@ -31,7 +31,7 @@ mod uint;
 
 pub use boxed::BoxedUint;
 pub(crate) use boxed_montgomery::selected_kernel as montgomery_selected_kernel;
-pub(crate) use boxed_montgomery::{BoxedMontModulus, PowerTable};
+pub(crate) use boxed_montgomery::{BoxedMontModulus, Digit, PowerTable};
 pub(crate) use montgomery::{MontModulus, inv_mod_2_64};
 pub(crate) use mul::mac;
 pub(crate) use uint::{LIMB_BITS, Limb, Uint, adc, sbb};

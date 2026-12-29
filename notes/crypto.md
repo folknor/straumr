@@ -122,18 +122,6 @@ Make the choice an input of private assembly, with separate modes for generated 
 
 `rsa/private_op.rs` returns the same integer from `raw_private_crt`, `raw_private_full_width` and `raw_private_checked`. Only the last has passed the release check. Keep candidates private to the checking module and return an opaque checked result with the signature serialization operation. Preserve the fresh retry, cache discard and `Event::RsaFault { recovered }`. Both attempts use the same verification closure today, a good example of one answer checked twice.
 
-## ALG-042 - The portable power table has several owners for its shape
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**The portable power table has several owners for its shape.** In `bignum/boxed_montgomery.rs`, `PowerTable::LEN`, nibble counting, digit extraction, `pow_bits_portable` and the squaring loop express the relationship with 16, 4 and a mask. `rsa/private_op.rs::blind_walk_index` independently supplies a masked index to that table through a plain usize. `rsa/tests/blinding.rs` enumerates 16 choices. Give the table a digit type with a constructor for a nibble, derive length and digits per limb, and require that type for secret gathers. Statically assert the RSA walk's required width separately so changing a power implementation cannot silently change the walk. Keep the exhaustive independent gather test. The IFMA window in `bignum/ifma.rs` has its own width by design.
-
-## ALG-043 - The width of the RSA blinding salt is known in many places
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**RSA blinding salt width.** `salt_from`, the draw, derivation, walk index and checked operation signatures in `rsa/private_op.rs` all know the 16-byte width. The array types catch mismatched changes today. Give this input a single named fixed-size type with wiping storage at construction. Require it throughout the private operation. Keep an independent RNG request-length check in `rsa/pss.rs`, which also distinguishes the signature salt from this one.
-
 ## ALG-044 - How much room PSS needs is computed in several places
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

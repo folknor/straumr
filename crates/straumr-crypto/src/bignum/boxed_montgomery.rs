@@ -23,15 +23,26 @@ use crate::zeroize::Zeroizing;
 #[cfg(target_arch = "x86_64")]
 use super::ifma::{self, IfmaModulus, Job};
 
-// A limb holds 16 nibbles. Even when a bit count overflows usize, twice
-// the byte count of an allocated slice still fits.
-fn nibble_count(limbs: usize) -> usize {
-    16 * limbs
+/// A secret digit is used only by a constant-time gather.
+#[derive(Clone, Copy)]
+pub(crate) struct Digit(usize);
+
+impl Digit {
+    pub(crate) const BITS: usize = 4;
+    const PER_LIMB: usize = Limb::BITS as usize / Self::BITS;
+    pub(crate) fn low(value: usize) -> Self {
+        Self(value & (PowerTable::LEN - 1))
+    }
 }
 
-fn nibble(exp: &[Limb], w: usize) -> usize {
-    let limb = exp.get(w / 16).copied().unwrap_or(0);
-    ((limb >> (4 * (w % 16))) & 0xf) as usize
+// Twice the byte count of an allocated slice fits even when its bit count does not.
+fn nibble_count(limbs: usize) -> usize {
+    Digit::PER_LIMB * limbs
+}
+
+fn nibble(exp: &[Limb], w: usize) -> Digit {
+    let limb = exp.get(w / Digit::PER_LIMB).copied().unwrap_or(0);
+    Digit::low((limb >> (Digit::BITS * (w % Digit::PER_LIMB))) as usize)
 }
 
 /// `width` bits of `e` from bit `pos`, with bits at or above `bound` read
@@ -126,7 +137,7 @@ pub(crate) struct PowerTable {
 }
 
 impl PowerTable {
-    const LEN: usize = 16;
+    const LEN: usize = 1 << Digit::BITS;
 
     fn zeroed(width: usize) -> Self {
         PowerTable {
@@ -144,10 +155,10 @@ impl PowerTable {
     /// by a mask. The index comparison goes through `ct_eq` (branch-free by
     /// construction) rather than a `==` the compiler may lower to a branch on the
     /// secret, with one opaque mask per entry OR-accumulated across its limbs.
-    fn gather_into(&self, i: usize, out: &mut [Limb]) {
+    fn gather_into(&self, i: Digit, out: &mut [Limb]) {
         out.fill(0);
         for (j, entry) in self.entries.chunks_exact(self.width).enumerate() {
-            let mask = crate::ct::limb_mask(j.ct_eq(&i));
+            let mask = crate::ct::limb_mask(j.ct_eq(&i.0));
             for (o, e) in out.iter_mut().zip(entry) {
                 *o |= e & mask;
             }
@@ -155,7 +166,7 @@ impl PowerTable {
     }
 
     /// Entry `i`, a secret, found by reading them all.
-    pub(crate) fn gather(&self, i: usize) -> BoxedUint {
+    pub(crate) fn gather(&self, i: Digit) -> BoxedUint {
         let mut limbs = Limbs::zeroed(self.width);
         self.gather_into(i, &mut limbs);
         BoxedUint { limbs }
@@ -544,15 +555,17 @@ impl BoxedMontModulus {
     /// [`PowerTable::gather_into`], and every multiply is unconditional, so the
     /// operation sequence depends only on `bits`.
     fn pow_bits_portable(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
-        let top = bits.saturating_sub(1) / 4;
-        self.pow_windows(base, top, |w| window(exp.as_limbs(), 4 * w, 4, bits))
+        let top = bits.saturating_sub(1) / Digit::BITS;
+        self.pow_windows(base, top, |w| {
+            Digit::low(window(exp.as_limbs(), Digit::BITS * w, Digit::BITS, bits))
+        })
     }
 
     fn pow_windows(
         &self,
         base: &BoxedUint,
         mut w: usize,
-        digit: impl Fn(usize) -> usize,
+        digit: impl Fn(usize) -> Digit,
     ) -> BoxedUint {
         let l = self.limbs;
         let table = self.powers(&self.power_base_to_mont(base));
@@ -566,7 +579,7 @@ impl BoxedMontModulus {
         table.gather_into(digit(w), &mut acc);
         while w > 0 {
             w -= 1;
-            for _ in 0..4 {
+            for _ in 0..Digit::BITS {
                 self.mont_sqr_to(&acc, &mut t, &mut nxt);
                 core::mem::swap(&mut acc, &mut nxt);
             }
@@ -642,15 +655,15 @@ impl BoxedMontModulus {
             }
         } else {
             let table = self.powers(&base_m);
-            let mut w = nibble_count(lower) + (bits - 1) / 4;
-            acc = Limbs::copied(table.entry(nibble(exp, w))); // the top window is nonzero
+            let mut w = nibble_count(lower) + (bits - 1) / Digit::BITS;
+            acc = Limbs::copied(table.entry(nibble(exp, w).0)); // the top window is nonzero
             while w > 0 {
                 w -= 1;
-                for _ in 0..4 {
+                for _ in 0..Digit::BITS {
                     self.mont_sqr_to(&acc, &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);
                 }
-                let d = nibble(exp, w);
+                let d = nibble(exp, w).0;
                 if d != 0 {
                     self.mont_mul_to(&acc, table.entry(d), &mut t, &mut nxt);
                     core::mem::swap(&mut acc, &mut nxt);

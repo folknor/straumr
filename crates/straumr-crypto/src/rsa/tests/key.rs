@@ -160,7 +160,7 @@ fn unverifiable_private_op_fails_closed() {
     let key = wrong_on_both_paths();
     let c = BoxedUint::from_u64(0x1234_5678);
     assert_eq!(
-        raw_private_checked(&key, &c, &[0; 16]),
+        raw_private_checked(&key, &c, &crate::Zeroizing::new([0; 16])),
         Err(Error::SelfCheck)
     );
     let mut rng = crate::test_util::drbg(b"broken key", b"nonce");
