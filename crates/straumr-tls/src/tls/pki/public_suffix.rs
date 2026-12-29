@@ -58,7 +58,7 @@ mod tests {
     use crate::ident::ReferenceName;
 
     fn dns(input: &str) -> DnsName {
-        let Some(ReferenceName::Dns(name)) = ReferenceName::parse(input) else {
+        let Ok(ReferenceName::Dns(name)) = ReferenceName::parse(input) else {
             panic!("invalid test name {input}");
         };
         name

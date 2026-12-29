@@ -32,7 +32,7 @@ mod signer;
 pub(crate) mod trust;
 mod version;
 
-pub use crate::ident::{DnsName, ReferenceName};
+pub use crate::ident::{DnsName, ReferenceName, ReferenceNameError};
 pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{

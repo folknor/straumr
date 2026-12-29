@@ -47,7 +47,7 @@ fn domains(fqdn: &str) -> Vec<String> {
     let boundary = if cfg!(feature = "public-suffix") {
         use straumr_tls::tls::{ReferenceName, registry_suffix};
         let asked = format!("wpad.{nearest}");
-        let Some(ReferenceName::Dns(name)) = ReferenceName::parse(&asked) else {
+        let Ok(ReferenceName::Dns(name)) = ReferenceName::parse(&asked) else {
             return Vec::new();
         };
         registry_suffix(&name).len()

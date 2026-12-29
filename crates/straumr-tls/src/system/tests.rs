@@ -502,7 +502,7 @@ fn ask_under(
     extras: &[&Certificate],
     issuers: &IssuerPolicy,
 ) -> Result<(), Option<CertificateError>> {
-    let name = crate::tls::ReferenceName::parse(name).ok_or(None)?;
+    let name = crate::tls::ReferenceName::parse(name).map_err(|_| None)?;
     #[cfg(any(windows, target_os = "macos"))]
     {
         let sent = crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?;

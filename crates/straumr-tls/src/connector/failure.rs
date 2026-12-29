@@ -1,8 +1,5 @@
 //! What failed under ureq, said by whoever saw it and carried past ureq to the caller.
-use crate::{
-    stream::transport_error,
-    tls::{ConfigError, Error},
-};
+use crate::{stream::transport_error, tls::Error};
 use alloc::boxed::Box;
 use core::fmt;
 use std::io;
@@ -91,7 +88,7 @@ fn below(said: &io::Error) -> UreqFailure<'_> {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ServerName => ConfigError::InvalidServerName.fmt(f),
+            Self::ServerName => f.write_str("invalid TLS server name"),
             Self::Lookup(_) => f.write_str("the lookup of the host failed"),
             Self::Dial(_) => f.write_str("the connection could not be set up"),
             Self::Stream(_) => match self.tls() {
@@ -249,7 +246,8 @@ impl fmt::Debug for UreqFailure<'_> {
 mod tests {
     use super::*;
     use crate::tls::{
-        AlertDescription, CertificateReason, ProtocolFault, RecordRule, TlsLimit, VersionFault,
+        AlertDescription, CertificateReason, ConfigError, ProtocolFault, RecordRule, TlsLimit,
+        VersionFault,
     };
     use alloc::{format, string::ToString};
     use core::error::Error as _;
@@ -364,7 +362,10 @@ mod tests {
     fn what_is_not_ours_is_not_judged() {
         for error in [
             Error::BadRecordMac.into_io(),
-            io::Error::new(ErrorKind::InvalidInput, ConfigError::InvalidServerName),
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                ConfigError::InvalidServerName(crate::tls::ReferenceNameError::InvalidDns),
+            ),
             ErrorKind::ConnectionReset.into(),
         ] {
             told(error.into(), |failure| {

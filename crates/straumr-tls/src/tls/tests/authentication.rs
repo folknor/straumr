@@ -142,7 +142,7 @@ fn platform_verifier_requires_a_name() {
         ));
         assert!(matches!(
             cfg(true).server_name("").build(),
-            Err(crate::tls::ConfigError::InvalidServerName)
+            Err(crate::tls::ConfigError::InvalidServerName(_))
         ));
         for (name, ok) in [
             ("tls.example", true),
@@ -206,7 +206,9 @@ fn platform_verifier_hostname_exemption() {
             );
             assert_eq!(
                 peer.server_name,
-                crate::tls::ReferenceName::parse("mail_internal.example").as_ref()
+                crate::tls::ReferenceName::parse("mail_internal.example")
+                    .ok()
+                    .as_ref()
             );
             Ok(self.0?)
         }

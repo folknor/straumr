@@ -443,11 +443,11 @@ fn email_in_subtree_semantics() {
         &"a@victim.example".into()
     ));
     assert!(super::uri_in_subtree(
-        &[true, false].map(|mode| super::uri_host("https://victim.example./x", mode)),
+        &super::uri_names_host("https://victim.example./x").unwrap(),
         &"victim.example".into()
     ));
     assert!(super::uri_in_subtree(
-        &[true, false].map(|mode| super::uri_host("https://a.victim.example.:443/", mode)),
+        &super::uri_names_host("https://a.victim.example.:443/").unwrap(),
         &".victim.example".into()
     ));
 }

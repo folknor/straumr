@@ -34,7 +34,7 @@ pub(in crate::x509) fn names_from_strings(
         let host = host.as_ref();
         let wildcard = allow_wildcards && host.starts_with("*.");
         let value = if wildcard { &host[2..] } else { host };
-        let name = ReferenceName::parse(value).ok_or(Error::Malformed(Fault::HostName))?;
+        let name = ReferenceName::parse(value).map_err(|_| Error::Malformed(Fault::HostName))?;
         if !seen.insert((wildcard, name.clone())) {
             continue;
         }

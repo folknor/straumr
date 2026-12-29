@@ -52,6 +52,29 @@ impl core::fmt::Display for ReferenceName {
     }
 }
 
+/// Why a reference identity could not be prepared. No input is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceNameError {
+    /// Empty input or the DNS root alone.
+    Empty,
+    /// UTS 46 conversion or DNS validation failed.
+    InvalidDns,
+    /// An address-like spelling that is not a strict IP literal.
+    AmbiguousAddress,
+}
+
+impl core::fmt::Display for ReferenceNameError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "empty TLS server name",
+            Self::InvalidDns => "invalid TLS DNS name",
+            Self::AmbiguousAddress => "ambiguous TLS address spelling",
+        })
+    }
+}
+
+impl core::error::Error for ReferenceNameError {}
+
 impl ReferenceName {
     /// Parse a DNS name or unbracketed IP address. Ambiguous numeric
     /// spellings cannot fall back to DNS.
@@ -60,12 +83,18 @@ impl ReferenceName {
     /// `_`. The underscore is in no valid host name (RFC 1123), but
     /// internal networks have such servers. It is compared like any other character, and
     /// a wildcard covers it.
-    pub fn parse(host: &str) -> Option<Self> {
+    pub fn parse(host: &str) -> Result<Self, ReferenceNameError> {
         use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
         /// `AsciiDenyList::STD3` without the underscore.
         const DENIED: AsciiDenyList = AsciiDenyList::new(true, "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~");
+        if matches!(host, "" | ".") {
+            return Err(ReferenceNameError::Empty);
+        }
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Some(Self::Ip(ip));
+            return Ok(Self::Ip(ip));
+        }
+        if host.contains(':') {
+            return Err(ReferenceNameError::AmbiguousAddress);
         }
         let ascii = Uts46::new()
             .to_ascii(
@@ -74,12 +103,15 @@ impl ReferenceName {
                 Hyphens::CheckFirstLast,
                 DnsLength::VerifyAllowRootDot,
             )
-            .ok()?;
+            .map_err(|_| ReferenceNameError::InvalidDns)?;
         let name = strip_trailing_dot(&ascii);
-        if name.is_empty() || looks_like_ip_literal(name) {
-            return None;
+        if name.is_empty() {
+            return Err(ReferenceNameError::Empty);
         }
-        Some(Self::Dns(DnsName(name.into())))
+        if looks_like_ip_literal(name) {
+            return Err(ReferenceNameError::AmbiguousAddress);
+        }
+        Ok(Self::Dns(DnsName(name.into())))
     }
 }
 
@@ -117,7 +149,7 @@ pub(crate) fn looks_like_ip_literal(s: &str) -> bool {
     if s.bytes().any(|b| b == b':') {
         return true;
     }
-    let s = s.strip_suffix('.').unwrap_or(s);
+    let s = strip_trailing_dot(s);
     let last = s.rsplit('.').next().unwrap_or(s);
     if last.is_empty() {
         return false;
@@ -137,7 +169,7 @@ pub(crate) fn looks_like_ip_literal(s: &str) -> bool {
 /// stripping only one trailing dot left `victim.com..` distinct from (and so
 /// outside an excluded subtree for) `victim.com`.
 pub(crate) fn has_empty_dns_label(s: &str) -> bool {
-    let s = s.strip_suffix('.').unwrap_or(s);
+    let s = strip_trailing_dot(s);
     s.split('.').any(str::is_empty)
 }
 
@@ -146,12 +178,24 @@ pub(crate) fn has_empty_dns_label(s: &str) -> bool {
 /// wildcard, a URL, a letter outside ASCII) may denote a host that a comparison
 /// of the text does not find. A trailing dot is for the caller to strip.
 pub(crate) fn is_plain_host(s: &str) -> bool {
-    s.split('.').all(|label| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    })
+    ComparableHost::parse(s).is_some()
+}
+
+/// ASCII labels ready for literal comparison. This makes no claim about
+/// DNS lengths or hyphens at label boundaries, unlike a reference name.
+#[derive(Clone, Copy)]
+pub(crate) struct ComparableHost<'a>(pub(crate) &'a str);
+
+impl<'a> ComparableHost<'a> {
+    pub(crate) fn parse(s: &'a str) -> Option<Self> {
+        s.split('.')
+            .all(|label| !label.is_empty() && label.bytes().all(label_byte))
+            .then_some(Self(s))
+    }
+}
+
+fn label_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
 }
 
 #[cfg(test)]
@@ -160,13 +204,35 @@ mod tests {
     use alloc::string::ToString;
 
     #[test]
+    fn distinct_refusals_retain_no_name() {
+        use ReferenceNameError::*;
+        for (input, reason) in [
+            ("", Empty),
+            (".", Empty),
+            ("a..b", InvalidDns),
+            ("010.0.0.1", AmbiguousAddress),
+            ("[::1]", AmbiguousAddress),
+        ] {
+            assert_eq!(ReferenceName::parse(input), Err(reason));
+        }
+        assert!(!is_plain_host("."));
+        assert!(has_empty_dns_label("."));
+        assert!(is_plain_host("-a.example"));
+        assert_eq!(ReferenceName::parse("-a.example"), Err(InvalidDns));
+    }
+
+    #[test]
     fn a_label_has_letters_digits_hyphens_and_underscores() {
         for byte in 0..=0x7f_u8 {
             let c = char::from(byte);
             let parsed = ReferenceName::parse(&alloc::format!("a{c}b.example"));
-            let expected = (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            assert_eq!(
+                is_plain_host(&alloc::format!("a{c}b.example")),
+                label_byte(byte) || c == '.'
+            );
+            let expected = (label_byte(byte) || c == '.')
                 .then(|| alloc::format!("a{}b.example", c.to_ascii_lowercase()));
-            assert_eq!(parsed.map(|name| name.to_string()), expected, "{c:?}");
+            assert_eq!(parsed.ok().map(|name| name.to_string()), expected, "{c:?}");
         }
         for (host, expected) in [
             ("_a.example", Some("_a.example")),
@@ -182,7 +248,7 @@ mod tests {
             ("a_b.127.1", None),
             ("a_b.0x7f", None),
         ] {
-            let parsed = ReferenceName::parse(host).map(|name| name.to_string());
+            let parsed = ReferenceName::parse(host).ok().map(|name| name.to_string());
             assert_eq!(parsed.as_deref(), expected, "{host}");
         }
     }

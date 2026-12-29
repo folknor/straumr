@@ -72,7 +72,7 @@ fn pki_names_and_loopback() {
         "localhost\0",
         "*.test",
     ] {
-        assert!(ReferenceName::parse(host).is_none(), "{host}");
+        assert!(ReferenceName::parse(host).is_err(), "{host}");
     }
     let attacker = ReferenceName::parse("saehrimnir.test.attacker").unwrap();
     assert!(

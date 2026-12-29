@@ -19,7 +19,7 @@ pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Erro
     let malformed = || Error::from(Fault::from(CertificateReason::Malformed(None)));
     cert.sans()
         .map_err(|_| malformed())?
-        .verify_hostname(&ReferenceName::parse(host).ok_or_else(malformed)?)
+        .verify_hostname(&ReferenceName::parse(host).map_err(|_| malformed())?)
         .map_err(Error::from)
 }
 
@@ -91,7 +91,7 @@ fn dns_names_match(patterns: &[&str], host: &DnsName) -> bool {
 /// One pattern against a host as somebody wrote it. A text that is no host matches nothing.
 #[cfg(test)]
 pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
-    matches!(ReferenceName::parse(host), Some(ReferenceName::Dns(host))
+    matches!(ReferenceName::parse(host), Ok(ReferenceName::Dns(host))
         if dns_names_match(&[pattern], &host))
 }
 
@@ -208,7 +208,7 @@ mod tests {
         };
 
         let parse_ipv4 = |host: &str| match crate::ident::ReferenceName::parse(host) {
-            Some(crate::ident::ReferenceName::Ip(core::net::IpAddr::V4(ip))) => Some(ip.octets()),
+            Ok(crate::ident::ReferenceName::Ip(core::net::IpAddr::V4(ip))) => Some(ip.octets()),
             _ => None,
         };
         assert_eq!(parse_ipv4("10.0.0.1"), Some([10, 0, 0, 1]));
@@ -323,7 +323,7 @@ mod tests {
     /// A wildcard that is refused hides no other name, wherever that is in the list.
     #[test]
     fn a_refused_wildcard_costs_the_other_names_nothing() {
-        let Some(ReferenceName::Dns(host)) = ReferenceName::parse("example.com") else {
+        let Ok(ReferenceName::Dns(host)) = ReferenceName::parse("example.com") else {
             panic!("a DNS name");
         };
         for (patterns, expected) in [

@@ -32,7 +32,9 @@ impl crate::tls::CertificateVerifier for TestPlatform {
         );
         assert_eq!(
             peer.server_name,
-            crate::tls::ReferenceName::parse("tls.example").as_ref()
+            crate::tls::ReferenceName::parse("tls.example")
+                .ok()
+                .as_ref()
         );
         if self.0 {
             Ok(())

@@ -217,7 +217,7 @@ fn hostname_exemption_forgives_the_name_alone() {
                 assert_eq!(peer.verification, CertificateVerification::Chain);
                 assert_eq!(
                     peer.server_name,
-                    crate::tls::ReferenceName::parse(HOST).as_ref()
+                    crate::tls::ReferenceName::parse(HOST).ok().as_ref()
                 );
                 assert!(peer.name_exempt);
                 Err(AlertDescription::AccessDenied.into())
@@ -385,7 +385,7 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
         for name in ["", "[::1]", "010.0.0.1", "bad.example.."] {
             assert!(matches!(
                 base.to_builder().server_name(name).build(),
-                Err(crate::tls::ConfigError::InvalidServerName)
+                Err(crate::tls::ConfigError::InvalidServerName(_))
             ));
         }
     }
@@ -429,7 +429,7 @@ fn client_certificate_verifier_chooses_the_alert() {
             seen[0],
             (
                 vec![leaf.clone()],
-                crate::tls::ReferenceName::parse(HOST),
+                crate::tls::ReferenceName::parse(HOST).ok(),
                 CertificateVerification::Unchecked,
                 true
             )

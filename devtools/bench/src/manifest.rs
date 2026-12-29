@@ -122,7 +122,7 @@ impl Manifest {
 }
 
 pub fn reference(host: &str) -> Result<ReferenceName, Failure> {
-    ReferenceName::parse(host).ok_or_else(|| format!("invalid hostname {host:?}"))
+    ReferenceName::parse(host).map_err(|reason| reason.to_string())
 }
 pub fn instant(text: &str) -> Result<Time, Failure> {
     let bad = || format!("invalid verification time {text:?}");

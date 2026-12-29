@@ -321,18 +321,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 # Names
 
-## CERT-060 - A server name that cannot be used is refused without a reason
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`ReferenceName::parse` returns `Option` and `tls/config.rs` reports `InvalidServerName`. Give parsing a small error enum distinguishing conversion or DNS validation failure, empty name where detectable and ambiguous address spelling. Preserve opaque `DnsName` and the strict IP branch. Do not echo identity strings in errors.
-
-## CERT-061 - The alphabet and the root dot of a host are written in several ways
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Name preparation is distributed.** `src/ident.rs` encodes the ASCII alphabet negatively in `DENIED` and positively in `is_plain_host`. The exhaustive ASCII test checks the reference parser against another positive spelling. `strip_trailing_dot` preserves the bare root, while `looks_like_ip_literal` and `has_empty_dns_label` use a direct strip. The parser already strips before calling the numeric classifier. The predicates have distinct contracts, including different treatment of edge hyphens and label lengths. Name the common alphabet and root-dot operation, expose separately typed normalized references and comparable ASCII labels, and extend the exhaustive test across the shared alphabet with explicit exceptions for grammar and the root. Keep the original input checks for empty labels.
-
 # Stores and roots
 
 ## CERT-067 - Hashes of certificates, keys and encodings are one type, and a root is admitted by convention

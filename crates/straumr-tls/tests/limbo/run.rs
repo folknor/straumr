@@ -117,7 +117,7 @@ fn prepare(case: &Case, roots: RootCertStore) -> Result<Request<'_>, Vec<Failure
     let question = match &case.question {
         Question::Server(None) => Asked::Server(None),
         Question::Server(Some(name)) => {
-            let name = ReferenceName::parse(name);
+            let name = ReferenceName::parse(name).ok();
             if name.is_none() {
                 fail(Input::Name, Cause::Name);
             }

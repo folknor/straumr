@@ -56,7 +56,7 @@ pub(crate) fn choose_suite<T: Copy>(
 
 #[cfg(test)]
 fn host(name: &str) -> Option<crate::tls::ReferenceName> {
-    let parsed = crate::tls::ReferenceName::parse(name);
+    let parsed = crate::tls::ReferenceName::parse(name).ok();
     assert!(parsed.is_some(), "invalid fixture name {name:?}");
     parsed
 }

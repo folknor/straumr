@@ -865,7 +865,7 @@ pub enum ConfigError {
     /// trusted by it. The file with the roots may have been empty, or they were never added.
     NoTrust,
     /// The reference identity is neither a DNS name nor an IP address.
-    InvalidServerName,
+    InvalidServerName(super::ReferenceNameError),
     /// The policy leaves no usable group for the enabled versions.
     NoUsableGroups,
     /// The versions that a policy was narrowed to have none in common.
@@ -1036,7 +1036,7 @@ impl core::fmt::Display for ConfigError {
                     "TLS 1.2 CertificateStatus has {size} bytes, maximum {maximum}"
                 );
             }
-            ConfigError::InvalidServerName => "invalid TLS server name",
+            ConfigError::InvalidServerName(reason) => return reason.fmt(f),
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::NoUsableVersions => "no TLS version is left",
             ConfigError::NotInProfile(setting) => {
@@ -1118,6 +1118,7 @@ where
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::InvalidServerName(reason) => Some(reason),
             Self::StapledCrl(cause) => Some(cause),
             Self::StapledOcsp(cause) => Some(cause),
             Self::IdentityCertificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
@@ -1301,7 +1302,7 @@ impl<T> ClientConfigBuilder<T> {
         let Some(name) = &self.pending_name else {
             return Ok(self.server_name.clone());
         };
-        let name = super::ReferenceName::parse(name).ok_or(ConfigError::InvalidServerName)?;
+        let name = super::ReferenceName::parse(name).map_err(ConfigError::InvalidServerName)?;
         Ok(Some(name))
     }
 }

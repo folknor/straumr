@@ -1,6 +1,6 @@
 //! RFC 5280 name constraint evaluation on the selected path.
 use super::error::{CertificateReason, NameForm};
-use crate::ident::{ReferenceName, is_plain_host, looks_like_ip_literal, strip_trailing_dot};
+use crate::ident::{ComparableHost, ReferenceName, looks_like_ip_literal, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
 use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, NameValue, cert::CertFields};
@@ -214,7 +214,7 @@ fn enforce_constraints_on_cert(
                         if local.is_empty() || local.contains('@') || !host.is_ascii() {
                             return None;
                         }
-                        ReferenceName::parse(host)?;
+                        ReferenceName::parse(host).ok()?;
                         Some((local, host))
                     })
                     .collect::<Option<Vec<_>>>()
@@ -229,10 +229,7 @@ fn enforce_constraints_on_cert(
                 .get_or_init(|| {
                     san.uris
                         .iter()
-                        .map(|uri| {
-                            let pair = [uri_host(uri, true), uri_host(uri, false)];
-                            uri_names_host(&pair).then_some(pair)
-                        })
+                        .map(|uri| uri_names_host(uri))
                         .collect::<Option<Vec<_>>>()
                 })
                 .as_deref()
@@ -440,17 +437,13 @@ fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
     Some(host)
 }
 
-type UriHosts<'a> = [Option<&'a str>; 2];
+type UriHosts<'a> = [ComparableHost<'a>; 2];
 
-/// Whether `uri` has a host name that a URI subtree can be compared with, in
-/// both readings of [`uri_host`]. RFC 5280 §4.2.1.10: under a URI constraint a
-/// URI without an authority, or with an IP address in it, MUST be refused. A
-/// host in another spelling (`victim%2eexample`) would escape an excluded
-/// subtree just the same. A single label counts as a name, as in the trust
-/// domains of SPIFFE.
-fn uri_names_host(uri: &UriHosts<'_>) -> bool {
-    uri.iter()
-        .all(|reading| reading.is_some_and(|host| is_plain_host(strip_trailing_dot(host))))
+/// Both interpretations must name comparable hosts. Escaped separators
+/// could otherwise hide a name from excluded subtrees.
+fn uri_names_host(uri: &str) -> Option<UriHosts<'_>> {
+    let read = |mode| ComparableHost::parse(strip_trailing_dot(uri_host(uri, mode)?));
+    Some([read(true)?, read(false)?])
 }
 
 /// True if the host component of `uri` falls within the URI subtree `base`
@@ -459,8 +452,7 @@ fn uri_names_host(uri: &UriHosts<'_>) -> bool {
 /// subtrees, so it fails closed: when a `\` makes the host ambiguous, both
 /// readings must fall within `base`.
 fn uri_in_subtree(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
-    uri.iter()
-        .all(|reading| reading.is_some_and(|host| host_in_subtree(host, base)))
+    uri.iter().all(|host| host_in_subtree(host.0, base))
 }
 
 /// Whether `uri` falls within the `excluded` URI subtree `base`. Fails
@@ -469,8 +461,7 @@ fn uri_in_subtree(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
 /// two readings coincide and this is [`uri_in_subtree`]. A `base` that cannot
 /// be read excludes every URI.
 fn uri_excluded_hit(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
-    matches!(base, HostSubtree::Invalid)
-        || uri.iter().flatten().any(|host| host_in_subtree(host, base))
+    matches!(base, HostSubtree::Invalid) || uri.iter().any(|host| host_in_subtree(host.0, base))
 }
 
 /// A prepared attribute. An undefined comparison still requires equal OIDs.

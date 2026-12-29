@@ -210,8 +210,9 @@ impl TlsPolicy {
         // A factory can fail with an error about the certificate of somebody else.
         let config = self.config(name, offer).await?;
         if matches!(self.source, Source::Factory(_)) {
-            let expected = straumr_tls::tls::ReferenceName::parse(name)
-                .ok_or_else(|| unusable(straumr_tls::tls::ConfigError::InvalidServerName))?;
+            let expected = straumr_tls::tls::ReferenceName::parse(name).map_err(|reason| {
+                unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason))
+            })?;
             if config.server_name() != Some(&expected) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, WrongServerName));
             }

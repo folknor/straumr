@@ -190,7 +190,7 @@ fn reference_name(uri: &ureq::http::Uri) -> Result<ReferenceName, Failure> {
             .parse::<core::net::Ipv6Addr>()
             .ok()
             .map(|ip| ReferenceName::Ip(ip.into())),
-        None => ReferenceName::parse(host),
+        None => ReferenceName::parse(host).ok(),
     }
     .ok_or(Failure::ServerName)
 }
