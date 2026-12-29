@@ -1122,6 +1122,8 @@ Some events say what no error does:
   listener of it as well, as `NoThread`, once until a thread has started again.
 - `RsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
+- `TlsBundledRootsSkipped` reports how many Mozilla roots were refused when the
+  shared bundle was initialized. `RootCertStore::mozilla_report()` retains the details.
 - `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could
   not be used. See [TLS trust](tls-trust.md#native-roots).
 - `TlsVerifierLimitReached`, at `Warn`: a handshake was refused a thread for a verifier that blocks,
@@ -1130,6 +1132,8 @@ Some events say what no error does:
   refusal, and after that for the first that is a minute or more after the last event. `refused` counts
   all since then, this one included, and `since` says how long ago that was. The refusals after the last
   event of a bad time are only counted in the next one, which can be days later.
+- `TlsKeyLogFailed` gives the first write or flush error kind for a key log writer.
+  A successful line enables reporting again.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
 - `SftpKeyExchangeWarned`, at `Warn`: `ssh` has warned that the connection has no post-quantum key exchange, so
   that what is recorded of it now may be read one day. It comes at most once for a session, for its first key
