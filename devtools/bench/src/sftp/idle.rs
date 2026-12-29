@@ -36,7 +36,8 @@ use ::tokio::runtime::Handle;
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
 
 use super::open::{Driver, Holders, WORKER, runtime, say, sftp_server};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, threads_named};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use straumr_bench::procfs::threads_named;
 
 /// Runs `sftp-idle`.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {

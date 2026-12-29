@@ -36,11 +36,12 @@
 
 use super::clock::{CountingClock, Timers};
 use super::{HOLD_PATH, Peer, Wire, config, finish};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis, threads_with_prefix};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
+use straumr_bench::procfs::threads_with_prefix;
 use straumr_http::{BlockingClient, ClientLimits, ErrorKind, IdlePool, NonZeroDuration, Request};
 
 /// The session pump's thread name, which counts live connections.

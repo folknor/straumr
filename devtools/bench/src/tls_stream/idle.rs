@@ -10,9 +10,7 @@
 use super::transport::{Adapter, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
 use crate::alloc;
-use crate::common::{
-    Args, Failure, Markers, Outcome, Phases, Report, cpu_ticks, threads_with_prefix,
-};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::cell::RefCell;
 use std::io::{self, Read as _, Write as _};
@@ -25,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
+use straumr_bench::procfs::{cpu_ticks, threads_with_prefix};
 use straumr_tls::TlsStream;
 use straumr_tls::tls::{ClientConfig, Connection, ProtocolVersion, ServerConfig};
 
@@ -349,7 +348,7 @@ struct Resident {
 impl Resident {
     fn now() -> Result<Self, Failure> {
         let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
-        let field = |name| crate::common::kib(&status, name);
+        let field = |name| straumr_bench::procfs::kib(&status, name);
         Ok(Self {
             all: field("VmRSS:")?,
             anonymous: field("RssAnon:")?,

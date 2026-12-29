@@ -24,10 +24,11 @@
 //! `evaluate`.
 
 use super::isolate;
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture, resident_kib};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use straumr_bench::procfs::resident_kib;
 use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Target, WithCauses};
 
 /// For a load, for an answer and for a thread to end.
@@ -114,7 +115,7 @@ fn questions(text: &str) -> Result<Vec<Question>, Failure> {
     Ok(found)
 }
 
-use crate::common::{peak_kib, reset_peak};
+use straumr_bench::procfs::{peak_kib, reset_peak};
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     isolate::enter(args, None)?;

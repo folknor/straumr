@@ -169,12 +169,12 @@ impl Drop for Inside<'_> {
     }
 }
 
-pub use crate::common::{peak_kib, reset_peak};
-use crate::common::{stat_ticks, task_file, tick_rate};
+pub use straumr_bench::procfs::{peak_kib, reset_peak};
+use straumr_bench::procfs::{stat_ticks, task_file, tick_rate};
 
 /// CPU seconds this process has had, those of threads that have ended included.
 pub fn cpu_seconds() -> Result<f64, Failure> {
-    Ok(crate::common::cpu_ticks()? as f64 / tick_rate()?)
+    Ok(straumr_bench::procfs::cpu_ticks()? as f64 / tick_rate()?)
 }
 
 /// CPU seconds of each live thread of this process, by its number.
@@ -194,5 +194,5 @@ pub fn thread_seconds() -> Result<std::collections::HashMap<String, f64>, Failur
 }
 
 pub fn resident_kib() -> Result<u64, Failure> {
-    crate::common::status_kib("VmRSS:")
+    straumr_bench::procfs::status_kib("VmRSS:")
 }

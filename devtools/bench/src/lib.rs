@@ -6,3 +6,4 @@ pub mod alloc;
 pub mod command;
 pub mod common;
 pub mod manifest;
+pub mod procfs;

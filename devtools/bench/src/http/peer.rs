@@ -16,19 +16,19 @@
 
 use super::{ANSWER, HOLD_PATH, Wire};
 use crate::common::{Args, Failure, Outcome};
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
+use straumr_http_core::HeaderField;
 use straumr_http_core::h2::conn::{self, Event, ResponsePlan, ServerConn};
 use straumr_http_core::h2::frame::StreamId;
-use straumr_http_core::HeaderField;
 use straumr_server::BodyError;
 use straumr_server::blocking::{Config, Decision, Server};
 use straumr_server::{ExchangeConfig, FinalStatus, HeadTimeouts, RequestHead, Response};
 
 /// Longer than any observation window, so no server budget ends a pooled
 /// connection or answers a held request while a workload runs.
-const LONG: Duration = Duration::from_secs(24 * 3600);
+const LONG: Duration = crate::common::DISTANT;
 
 /// Connections the HTTP/1.1 server admits at once; above every workload's.
 const MAX_CONNECTIONS: usize = 8192;
@@ -68,7 +68,7 @@ fn h1() -> Result<SocketAddr, Failure> {
         .name("peer-h1".into())
         .spawn(move || {
             if let Err(e) = server.serve(answer_h1) {
-                eprintln!("error: the HTTP/1.1 peer stopped: {e}");
+                fatal("the HTTP/1.1 peer stopped", &e);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -116,21 +116,19 @@ fn h2(send_continue: bool) -> Result<SocketAddr, Failure> {
             for stream in listener.incoming() {
                 let mut stream = match stream {
                     Ok(stream) => stream,
-                    Err(e) => {
-                        eprintln!("error: the HTTP/2 peer could not accept: {e}");
-                        std::process::exit(1);
-                    }
+                    Err(e) => fatal("the HTTP/2 peer could not accept", &e),
                 };
                 let spawned = std::thread::Builder::new()
                     .name("peer-h2-conn".into())
                     .spawn(move || {
                         if let Err(e) = h2_connection(&mut stream, send_continue) {
-                            eprintln!("error: an HTTP/2 peer connection failed: {e}");
+                            if !disconnected(&e) {
+                                fatal("an HTTP/2 peer connection failed", &e);
+                            }
                         }
                     });
                 if let Err(e) = spawned {
-                    eprintln!("error: the HTTP/2 peer cannot start a connection thread: {e}");
-                    std::process::exit(1);
+                    fatal("the HTTP/2 peer cannot start a connection thread", &e);
                 }
             }
         })
@@ -147,9 +145,34 @@ enum Action {
     Release(StreamId, usize, bool),
 }
 
-fn h2_connection(stream: &mut TcpStream, send_continue: bool) -> Result<(), Failure> {
+// The parent checks this process's exit status. A detached worker cannot
+// report a failed exchange by returning an error to its caller.
+fn fatal(operation: &str, cause: &impl std::error::Error) -> ! {
+    eprintln!("error: {operation}: {}", straumr_proxy::WithCauses(cause));
+    std::process::exit(1);
+}
+
+// The client closes pooled and held connections at the end of the run.
+// Its own response assertions distinguish a premature close.
+fn disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+#[test]
+fn peer_disconnects_do_not_hide_protocol_errors() {
+    assert!(disconnected(&io::ErrorKind::ConnectionReset.into()));
+    assert!(!disconnected(&io::Error::other("connection reset")));
+    assert!(!disconnected(&io::ErrorKind::TimedOut.into()));
+}
+
+fn h2_connection(stream: &mut TcpStream, send_continue: bool) -> io::Result<()> {
     #[expect(clippy::disallowed_methods, reason = "the run is over if it fails")]
-    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true)?;
     let mut conn = ServerConn::new(conn::Config::new());
     let mut buf = vec![0; 64 * 1024];
     loop {
@@ -157,7 +180,7 @@ fn h2_connection(stream: &mut TcpStream, send_continue: bool) -> Result<(), Fail
         if conn.is_done() {
             return Ok(());
         }
-        let n = stream.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        let n = stream.read(&mut buf)?;
         let Some(mut rest) = buf.get(..n).filter(|read| !read.is_empty()) else {
             return Ok(());
         };
@@ -168,11 +191,11 @@ fn h2_connection(stream: &mut TcpStream, send_continue: bool) -> Result<(), Fail
         while !rest.is_empty() {
             let used = conn.feed(rest);
             rest = rest.get(used..).unwrap_or_default();
-            serve(&mut conn, send_continue)?;
+            serve(&mut conn, send_continue).map_err(io::Error::other)?;
             flush(stream, &mut conn)?;
             if used == 0 {
                 if stalled {
-                    return Err("the connection stopped taking input".to_owned());
+                    return Err(io::Error::other("the connection stopped taking input"));
                 }
                 stalled = true;
             } else {
@@ -257,13 +280,11 @@ fn answer_h2(conn: &mut ServerConn, stream: StreamId) -> Result<(), Failure> {
 }
 
 /// Writes everything the connection has queued.
-fn flush(stream: &mut TcpStream, conn: &mut ServerConn) -> Result<(), Failure> {
+fn flush(stream: &mut TcpStream, conn: &mut ServerConn) -> io::Result<()> {
     while !conn.output().is_empty() {
-        let n = stream
-            .write(conn.output())
-            .map_err(|e| format!("write: {e}"))?;
+        let n = stream.write(conn.output())?;
         if n == 0 {
-            return Err("the socket took no bytes".to_owned());
+            return Err(io::ErrorKind::WriteZero.into());
         }
         conn.consume_output(n);
     }

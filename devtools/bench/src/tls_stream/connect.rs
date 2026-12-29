@@ -10,7 +10,7 @@
 
 use super::transport::{Adapter, Counted, Counts, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis, threads_with_prefix};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -20,6 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+use straumr_bench::procfs::threads_with_prefix;
 use straumr_crypto::rng::EntropySource;
 use straumr_tls::TlsStream;
 use straumr_tls::signature_registry::SignatureScheme;

@@ -12,11 +12,12 @@
 use super::peer::{self, Peer};
 use super::shape::{self, Content, Flow, Plan, Side};
 use super::wire::{Counted, Counts};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, cpu_ticks, resident_kib};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use straumr_bench::procfs::{cpu_ticks, resident_kib};
 use straumr_ws::blocking::{TimedSocket, WebSocket};
 use straumr_ws::{ClientHandshake, Connection, Keepalive, Message, NonZeroDuration};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

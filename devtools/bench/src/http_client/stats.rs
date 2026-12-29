@@ -189,7 +189,7 @@ impl Span {
     /// The peer shares the measuring process's kernel tick rate.
     pub fn put_cpu(&self, report: &mut Report) -> crate::common::Outcome {
         let seconds = (self.to.at - self.from.at).as_secs_f64();
-        let busy = self.get("cpu_ticks") as f64 / crate::common::tick_rate()?;
+        let busy = self.get("cpu_ticks") as f64 / straumr_bench::procfs::tick_rate()?;
         report.put("peer_cores", format!("{:.2}", busy / seconds.max(1e-9)));
         Ok(())
     }

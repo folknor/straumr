@@ -3,9 +3,7 @@
 //! its CPU time while nothing happens, and a broadcast to all of them. The
 //! clients run in a process of their own, started by this one.
 
-use crate::common::{
-    Args, Markers, Outcome, Phases, Report, cpu_ticks as cpu, millis, resident_kib as resident,
-};
+use crate::common::{Args, Markers, Outcome, Phases, Report, millis};
 use crate::process::SpawnPeer as _;
 use std::{
     error::Error,
@@ -17,6 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use straumr_bench::procfs::{cpu_ticks as cpu, resident_kib as resident};
 
 use straumr_ws::{AcceptPolicy, Keepalive, PreparedMessage, tokio as ws};
 use tokio::{

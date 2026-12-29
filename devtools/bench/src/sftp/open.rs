@@ -19,7 +19,8 @@ use tokio::net::unix::pipe;
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use super::server::{Plan, Server};
-use crate::common::{Args, Failure, Report, threads_named};
+use crate::common::{Args, Failure, Report};
+use straumr_bench::procfs::threads_named;
 
 /// The blocking driver's name for the thread that reads the replies.
 /// Keep these independent observations of the visible names. Both this
@@ -29,8 +30,8 @@ const READER: &str = "straumr-read";
 pub(super) const WORKER: &str = "straumr-stderr";
 
 /// Any error, as the instruments report it.
-pub(super) fn say(error: impl std::fmt::Display) -> Failure {
-    error.to_string()
+pub(super) fn say(error: impl std::error::Error) -> Failure {
+    straumr_sftp::WithCauses(error).to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
