@@ -15,7 +15,7 @@ use std::{
 };
 use straumr_time::TimedSocket;
 
-pub(super) enum Inner {
+pub(crate) enum Inner {
     Plain(NetworkStream),
     Tls(Box<TlsStream<Heard>>),
 }

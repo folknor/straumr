@@ -104,12 +104,6 @@ Give `Auth` transitions ownership of the state they consume. `Plan::Start` requi
 
 # Connecting through a proxy
 
-## PXY-056 - Three outcomes of reaching a proxy are pairs and flags
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Reached` and `Opened` pair a stream with optional forwarding. A forwarded proxy connection is already called a Tunnel, and standalone `tunnel` silently discards the second tuple member. Make forward and connected-to-target outcomes distinct, with the proxy login attached only to the former. Express a socket requirement through the requested handoff type instead of `Means.needs_socket`. Preserve `Unclaimed` until the recipient actually takes responsibility, especially during the origin TLS race.
-
 ## PXY-063 - The connector decides, schedules and dials in one place
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

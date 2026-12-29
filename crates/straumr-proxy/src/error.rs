@@ -598,6 +598,7 @@ reasons! {
 reasons! {
     /// Internal states that should be impossible.
     Invariant {
+        UnexpectedForward => "forwarding on a tunnel-only route",
         EmptyPlan => "no route or address to try",
         HttpEvent => "unexpected HTTP client event",
         HttpInput => "HTTP client did not accept the requested input",

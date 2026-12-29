@@ -1,7 +1,7 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
     ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TimeLimit, TlsPolicy,
-    connector::Plan,
+    connector::{Opened, Plan},
     forward::Forward,
     forward::{Admitted, Forwarded, Mode, Watched},
     locks::WaysLock,
@@ -253,27 +253,30 @@ impl HttpConnector {
         let opened = self
             .routes
             .open(target, routes, request.address, means, plan);
-        let (tunnel, forward) = opened.await?;
+        let tunnel = match opened.await? {
+            Opened::Target(tunnel) => tunnel,
+            Opened::Forward(mut inner, way, login) => {
+                let tls_peer = inner.get_mut().is_tls().then_some(TlsPeer::Proxy);
+                let (io, taken) = Watched::new(inner.into_inner());
+                return Ok(Transport {
+                    io: Box::new(io),
+                    tls_peer,
+                    origin_handshake: None,
+                    route: TransportRoute::Forward(Box::new(Forwarding {
+                        login,
+                        taken,
+                        call: Call {
+                            routes: self.routes.clone(),
+                            target: target.clone(),
+                            way,
+                            refusals: self.refusals,
+                        },
+                    })),
+                });
+            }
+        };
         let way = tunnel.way().clone();
         let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
-        if let Some(login) = forward {
-            let (io, taken) = Watched::new(tunnel);
-            return Ok(Transport {
-                io: Box::new(io),
-                tls_peer,
-                origin_handshake: None,
-                route: TransportRoute::Forward(Box::new(Forwarding {
-                    login,
-                    taken,
-                    call: Call {
-                        routes: self.routes.clone(),
-                        target: target.clone(),
-                        way,
-                        refusals: self.refusals,
-                    },
-                })),
-            });
-        }
         let transport = if secure {
             // Outside of the race, which can end before it has begun, and which can turn a
             // finished handshake down.

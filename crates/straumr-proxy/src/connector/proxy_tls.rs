@@ -64,7 +64,7 @@ pub(super) fn fault(e: &io::Error) -> crate::ProxyTlsFault {
 /// guessed from its kind. The driver does work of its own that can fail
 /// before any byte arrives (a worker thread, the engine), and only the
 /// transport's failures may fall through to the next route.
-pub(super) struct Heard {
+pub(crate) struct Heard {
     pub socket: NetworkStream,
     pub first_byte: Option<Arc<ProgressMark>>,
     /// Set until the handshake ends.

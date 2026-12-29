@@ -137,10 +137,16 @@ impl fmt::Debug for ProxyConnector {
     }
 }
 
-type Opened = (Tunnel, Option<Forward>);
+pub(crate) enum Opened {
+    Target(Tunnel),
+    Forward(Unclaimed<Inner>, crate::route::Way, Forward),
+}
 /// The stream comes first, so that it is dropped before the login is let go of: another
 /// connection can try the password from then on.
-type Reached = (Unclaimed<Inner>, Option<Forward>);
+enum Reached {
+    Target(Unclaimed<Inner>),
+    Forward(Unclaimed<Inner>, Forward),
+}
 
 /// Effective connection budgets, including any builder overrides.
 #[derive(Clone, Copy, Debug)]
@@ -540,7 +546,15 @@ impl ProxyConnector {
                 .await?;
             self.open(target, &routes, None, means, plan).await
         };
-        self.report(target, opened.await.map(|(t, _)| t))
+        self.report(
+            target,
+            opened.await.and_then(|opened| match opened {
+                Opened::Target(t) => Ok(t),
+                Opened::Forward(_, way, _) => {
+                    Err(way.failed(Error::Internal(crate::Invariant::UnexpectedForward)))
+                }
+            }),
+        )
     }
     /// The same for blocking code. The socket has no timeouts set. Fails with
     /// [`UnsupportedFeature::BlockingStream`](crate::UnsupportedFeature::BlockingStream) if a
@@ -687,7 +701,7 @@ impl ProxyConnector {
         let peer = (&*target.host(), target.port());
         let network = self.network.as_ref();
         let stream = attempt.dial(network, DialTarget::Origin, peer, means);
-        Ok((Unclaimed::new(Inner::Plain(stream.await?)), None))
+        Ok(Reached::Target(Unclaimed::new(Inner::Plain(stream.await?))))
     }
 
     /// `attempt` is what asks, if others can poll it while it has the turn.
@@ -722,7 +736,7 @@ impl ProxyConnector {
         let provider = choice.select(self, proxy);
         if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {
             let io = self.reach(means, seen).await?;
-            return Ok((io, Some(forward)));
+            return Ok(Reached::Forward(io, forward));
         }
         seen.tunnel.store(true, Relaxed);
         // As the handshake sends it: a mapped address goes out as the IPv4 one it stands for.
@@ -811,7 +825,7 @@ impl ProxyConnector {
             };
             // Version 4 has one refusal for everything, which says too little.
             let Err(Error::Socks(reply @ SocksReply::V5(code))) = result else {
-                return result.map(|io| (io, None));
+                return result.map(Reached::Target);
             };
             match code {
                 Socks5Reply::NETWORK_UNREACHABLE

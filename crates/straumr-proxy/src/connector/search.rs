@@ -341,7 +341,7 @@ impl<'a> Search<'a> {
     }
 
     /// The origin can be reached that way.
-    fn opened(&mut self, i: usize, (inner, forward): Reached) -> Opened {
+    fn opened(&mut self, i: usize, reached: Reached) -> Opened {
         let now = self.now();
         let winner = self.running.remove(i);
         let index = winner.index;
@@ -354,7 +354,7 @@ impl<'a> Search<'a> {
         }
         let route = &self.routes[index.0];
         // So it is worth to go this way first.
-        if let (None, Route::Proxy(proxy)) = (&forward, route) {
+        if let (Reached::Target(_), Route::Proxy(proxy)) = (&reached, route) {
             let took = now.saturating_duration_since(winner.begun);
             let slower = self.unanswered.iter();
             let slower = slower.filter(|(.., waited)| *waited > took);
@@ -379,8 +379,13 @@ impl<'a> Search<'a> {
             place,
             others: Arc::new(self.failures()),
         };
-        let inner = inner.into_inner();
-        (Tunnel { inner, way }, forward)
+        match reached {
+            Reached::Target(inner) => Opened::Target(Tunnel {
+                inner: inner.into_inner(),
+                way,
+            }),
+            Reached::Forward(inner, login) => Opened::Forward(inner, way, login),
+        }
     }
 
     fn failed(&mut self, i: usize, Judged(error, phase, waited): Judged) {
