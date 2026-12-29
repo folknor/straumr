@@ -39,7 +39,7 @@ use crate::{
     x509::{
         CaStatus, Certificate, KeyUsageBit, NameConstraints, OcspResponse, Time,
         cert::{CaRole, anchor_allows_path},
-        limits::{VERIFY_LIMITS, VerifyLimits},
+        limits::VERIFY_LIMITS,
     },
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -160,7 +160,6 @@ impl IssuerKey {
 }
 
 pub(super) struct Work {
-    pub limits: &'static VerifyLimits,
     edges: Vec<(usize, Fingerprint, Result<(), SignatureFault>)>,
     signatures: SignatureWork,
     /// The certificates whose staples failed, each below one issuer. That
@@ -169,7 +168,7 @@ pub(super) struct Work {
     refused: Vec<(usize, IssuerId, Fault)>,
     expansions: usize,
     closures: usize,
-    pub comparisons: usize,
+    comparisons: usize,
     /// The gravest fault so far.
     failure: Fault,
 }
@@ -178,7 +177,6 @@ impl Work {
     /// For one search, from its beginning.
     fn new(judgement: Judgement) -> Self {
         Self {
-            limits: &VERIFY_LIMITS,
             edges: Vec::new(),
             signatures: SignatureWork::new(judgement),
             refused: Vec::new(),
@@ -187,6 +185,20 @@ impl Work {
             comparisons: 0,
             failure: CertificateReason::UnknownIssuer.into(),
         }
+    }
+
+    pub(super) fn compare_names(
+        &mut self,
+        names: usize,
+        subtrees: usize,
+    ) -> Result<(), CertificateReason> {
+        self.comparisons = self
+            .comparisons
+            .saturating_add(names.saturating_mul(subtrees));
+        if self.comparisons > VERIFY_LIMITS.comparisons {
+            return Err(CertificateReason::Limit(PathLimit::Comparisons));
+        }
+        Ok(())
     }
 
     /// Tells that `child` does not hold below `anchor`, or below another certificate.
@@ -209,11 +221,7 @@ impl Work {
         // Once explaining a refusal, only a revocation settles it. Another
         // path can still show one after we have found a P-256 issuer.
         let over = limit || (explains && fault.reason == CertificateReason::Revoked);
-        // That no work is left to look for a better reason takes nothing from one
-        // that was found.
-        if !(explains && limit && self.failure.reason.is_path_fault()) {
-            self.failure.remember(fault);
-        }
+        self.failure.remember_search(fault, explains);
         if over {
             Outcome::Over
         } else {
@@ -223,7 +231,7 @@ impl Work {
 
     fn expand(&mut self) -> Result<(), CertificateReason> {
         self.expansions += 1;
-        if self.expansions > self.limits.expansions {
+        if self.expansions > VERIFY_LIMITS.expansions {
             return Err(CertificateReason::Limit(PathLimit::Expansions));
         }
         Ok(())
@@ -259,12 +267,40 @@ impl Work {
     }
 }
 
+pub(super) struct SignatureBudget(usize);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Exhausted;
+
+impl From<Exhausted> for CertificateReason {
+    fn from(_: Exhausted) -> Self {
+        Self::Limit(PathLimit::Signatures)
+    }
+}
+
+impl From<Exhausted> for crate::x509::ocsp::OcspCheckError {
+    fn from(_: Exhausted) -> Self {
+        Self::SignatureLimit
+    }
+}
+
+impl SignatureBudget {
+    pub(super) fn new() -> Self {
+        Self(VERIFY_LIMITS.signatures)
+    }
+
+    pub(super) fn charge(&mut self) -> Result<(), Exhausted> {
+        self.0 = self.0.checked_sub(1).ok_or(Exhausted)?;
+        Ok(())
+    }
+}
+
 /// Certificate edges, CRLs and OCSP responses debit one allowance. A delegated
 /// OCSP responder is often checked against the CRLs its issuer's other
 /// certificates were. All of them tell what they find on one trail.
 pub(super) struct SignatureWork {
     trail: Trail,
-    remaining: usize,
+    budget: SignatureBudget,
     crls: Vec<(TlsCrl, Fingerprint, bool)>,
     /// Whether one of those the response of a chain entry may be signed by did sign
     /// it: the issuer (`None`) or a certificate in the response, by its position
@@ -286,7 +322,7 @@ impl SignatureWork {
     pub fn new(judgement: Judgement) -> Self {
         Self {
             trail: Trail::new(judgement),
-            remaining: VERIFY_LIMITS.signatures,
+            budget: SignatureBudget::new(),
             crls: Vec::new(),
             staples: Vec::new(),
         }
@@ -315,12 +351,8 @@ impl SignatureWork {
     }
 
     /// To be asked before each signature check.
-    pub fn charge(&mut self) -> Result<(), CertificateReason> {
-        self.remaining = self
-            .remaining
-            .checked_sub(1)
-            .ok_or(CertificateReason::Limit(PathLimit::Signatures))?;
-        Ok(())
+    pub fn charge(&mut self) -> Result<(), Exhausted> {
+        self.budget.charge()
     }
 
     pub fn check_crl(
@@ -358,7 +390,7 @@ impl SignatureWork {
         {
             return known.verdict.clone();
         }
-        let verdict = authenticate(&mut || self.charge());
+        let verdict = authenticate(&mut || self.charge().map_err(Into::into));
         if !matches!(verdict, Err(CertificateReason::Limit(_))) {
             self.staples.push(StapleVerdict {
                 entry,
@@ -375,7 +407,7 @@ impl SignatureWork {
 impl SignatureWork {
     /// How many signatures were checked.
     pub fn spent(&self) -> usize {
-        VERIFY_LIMITS.signatures - self.remaining
+        VERIFY_LIMITS.signatures - self.budget.0
     }
 }
 
@@ -451,7 +483,7 @@ impl<'a> PathState<'a> {
 
     fn finish(&self, leaf: &'a Candidate<'a>, work: &mut Work) -> Result<(), CertificateReason> {
         work.closures += 1;
-        if work.closures > work.limits.closures {
+        if work.closures > VERIFY_LIMITS.closures {
             return Err(CertificateReason::Limit(PathLimit::Closures));
         }
         check_names(
@@ -880,13 +912,7 @@ impl Verifier<'_> {
         // warrants testing an untrusted self signature. It cannot mask
         // distrust, policy, expiry or revocation.
         if leaf.cert.self_issued
-            && matches!(
-                failure.reason,
-                CertificateReason::UnknownIssuer
-                    | CertificateReason::RejectedIssuerCandidate(_)
-                    | CertificateReason::InvalidSignature(_)
-                    | CertificateReason::ExactAnchorRequired
-            )
+            && failure.reason.can_explain_as_self_signed()
             && !self
                 .rules
                 .roots
@@ -1045,7 +1071,7 @@ impl Verifier<'_> {
             ..fault
         })?;
         let mut work = Work::new(self.judgement);
-        if below.len() > work.limits.depth {
+        if below.len() > VERIFY_LIMITS.depth {
             return Err(CertificateReason::PathDepth.into());
         }
         let candidates = below
@@ -1267,7 +1293,7 @@ impl Verifier<'_> {
             }
             // Reserve one position for the leaf. A shorter path can
             // still succeed under the same global work allowance.
-            if !leaf && state.path.len() + 1 >= work.limits.depth {
+            if !leaf && state.path.len() + 1 >= VERIFY_LIMITS.depth {
                 work.failure.remember(CertificateReason::PathDepth.into());
                 work.rejected(
                     child.index,

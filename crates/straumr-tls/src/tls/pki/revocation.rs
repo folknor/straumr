@@ -19,10 +19,11 @@ use super::CrlStore;
 use super::crls::{Coverage, Lists};
 use super::error::{CertificateReason, Fault, OcspRefusal, SignatureFault};
 use super::store::RootCertStore;
+#[cfg(test)]
+use crate::x509::limits::VERIFY_LIMITS;
 use crate::x509::{
     KeyPurpose, KeyUsage, SerialNumber, VerifiedStaple,
     cert::{CaRole, CertFields, ParsedCert},
-    limits::VERIFY_LIMITS,
     ocsp::{Embedded, OcspCheckError},
 };
 use straumr_crypto::keys::AnyPublicKey;
@@ -122,11 +123,8 @@ impl OcspResponse {
         pair: &Pair<'_>,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let mut left = VERIFY_LIMITS.signatures;
-        self.check_pair(pair, opts, || {
-            left = left.checked_sub(1).ok_or(OcspCheckError::SignatureLimit)?;
-            Ok(())
-        })
+        let mut budget = super::search::SignatureBudget::new();
+        self.check_pair(pair, opts, || budget.charge().map_err(Into::into))
     }
 
     /// The check of a response about the lower one of `pair`. `charge` is asked before each

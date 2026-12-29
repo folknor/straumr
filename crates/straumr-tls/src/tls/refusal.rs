@@ -140,7 +140,32 @@ impl From<Fault> for CertificateError {
             CertificateReason::Expired => A::CertificateExpired,
             CertificateReason::Revoked => A::CertificateRevoked,
             CertificateReason::OcspResponse(_) => A::BadCertificateStatusResponse,
-            _ => A::BadCertificate,
+            CertificateReason::Malformed(_)
+            | CertificateReason::InvalidSerial
+            | CertificateReason::DisallowedKey
+            | CertificateReason::P256Issuer
+            | CertificateReason::UnsupportedCritical(_)
+            | CertificateReason::RejectedIssuerCandidate(_)
+            | CertificateReason::NotCa
+            | CertificateReason::MissingKeyUsage(_)
+            | CertificateReason::ForbiddenKeyUsage(_)
+            | CertificateReason::Purpose
+            | CertificateReason::CaExtensionOnLeaf
+            | CertificateReason::ExactAnchorRequired
+            | CertificateReason::PathLen
+            | CertificateReason::NameConstraint(_)
+            | CertificateReason::Policy
+            | CertificateReason::PathDepth
+            | CertificateReason::Distrusted
+            | CertificateReason::RevocationUndetermined
+            | CertificateReason::UnsupportedAlgorithm
+            | CertificateReason::DisallowedAlgorithm
+            | CertificateReason::InvalidSignature(_)
+            | CertificateReason::Limit(_)
+            | CertificateReason::NameMismatch
+            | CertificateReason::Missing
+            | CertificateReason::StapledCrl(_)
+            | CertificateReason::Verifier { .. } => A::BadCertificate,
         };
         Self {
             detail: Arc::new(Detail {
@@ -350,7 +375,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::pki::{OcspRefusal, StoreError};
+    use crate::tls::pki::OcspRefusal;
     use crate::x509::{CrlError, ocsp::OcspCheckError};
     use alloc::{format, vec::Vec};
     use core::error::Error as _;
@@ -477,8 +502,8 @@ mod tests {
                 3,
             ),
             (
-                CertificateReason::StapledCrl(StoreError::Crl(CrlError::Invalid(malformed()))),
-                5,
+                CertificateReason::StapledCrl(CrlError::Invalid(malformed())),
+                4,
             ),
         ] {
             let said = chain(&Error::Certificate(reason.into()));

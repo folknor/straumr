@@ -311,18 +311,6 @@ Put the check and precedence in a PKI limits function over an exact count and an
 
 Use a shared checked path collector that charges counts and lengths before reserving or copying, across all simple chains. Compare borrowed encodings where only identity or position is needed. Share the numerical checks with `tls/pki/mod.rs::check_chain_size`, keeping separate allowances, position mapping and error precedence. The peer count is checked up front while the platform loop can return a size error before reaching the count limit. Feed a mock collector oversized lengths and multiple chains and assert which copies were attempted. The existing `system_counts_all_simple_chains_together` checks the finished path.
 
-## CERT-048 - Severity, probing and the choice of the final error restate one ranking
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`CertificateReason::severity`, `is_path_fault` and the explicit list before the self-signature probe in `search_anchors` encode the same ranking boundary. The list currently equals the reasons ranked below SelfSigned. `Work::refuse`, the explanatory-pass guard and `check_staples` apply additional rules about limits and revocation. `Fault::remember` keeps the first tie. Give a search failure accumulator an exhaustive rank and operations for ordinary, explanatory and final diagnostic evidence. Derive probe eligibility from rank. Keep stopping separate from ranking. In particular an explanatory limit can end work without replacing an existing path fault. Replace wildcard defaults in severity, certificate attribution and the built-in alert map in `tls/refusal.rs` with exhaustive projections so new reasons demand an answer. Platform alert overrides remain independent.
-
-## CERT-049 - How a policy row advances is decided twice
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`policy::Row::advance` and `Row::survives` independently decide the effect of an effective anyPolicy and otherwise use `matched`. They agree. Return one transition view, unchanged or matching iterator, which an intermediate materializes and a leaf probes for nonemptiness. Keep the independent tree implementation in tests as an oracle.
-
 ## CERT-050 - Verification for an offline caller goes through the handshake
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
@@ -336,18 +324,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 **Separate preparation, traversal and evaluation.** Put the presentation index and prepared candidates together. Give discovery and traversal ownership of ordering, cycles and explanation. Give the evaluator the anchor-use decision, prefix state, edge checks and closure. It should consume the same transitions for search and supplied-path replay. A replay needs no dummy empty root store for discovery. Return a verified leaf with its key and SAN view, which is what `VerifiedChain` actually contains. Keep the key tied to that leaf. Require a completed name check before returning a named-server result.
 
 **Separate resources from search.** Currently the CRL store imports a name key from constraint evaluation, the root store imports a key from search, revocation depends on search's signature work, and name constraints mutate the whole search's comparison counter. Put prepared keys and name comparison in small shared modules. Put the per-judgement budget, caches and diagnostic trail behind narrow methods. Keep one budget across branches. Move the public OCSP checking implementation beside the X.509 OCSP types, taking shared evidence and policy primitives. Keep TLS-specific responder distrust, CRL coverage and error projection in PKI. Move platform path extraction to the system adapter so PKI need not accept `system::Server` directly.
-
-## CERT-052 - The search has settings that can have only one value
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**The search carries a partial settings object with only one possible value.** In `search.rs`, the only initialization of `Work::limits` is `&VERIFY_LIMITS` in `Work::new`. There is no other assignment, including in tests. Expansion, closure, comparison and depth checks go through that field. `SignatureWork::new`, `mod.rs` and the standalone OCSP allowance go straight to the constant. They agree today. Changing the reference would tune only part of a verification. Remove the field and read the one fixed policy consistently. Put the operations that spend work on the budget type, including the comparison arithmetic now in `name_constraints::check_names`. Keep the counters private and have the build reject a second settings field. Use real boundary tests for the shipped policy. There is no need for an application override to test these counters.
-
-## CERT-053 - Signature allowances are counted twice
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Two signature counters.** `revocation::check_with_allowance` and `search::SignatureWork::charge` each implement initial allowance, checked subtraction and exhaustion. `platform_staples::StapleChecks::check` maps every charge error to SignatureLimit on the assumption that it is the only one possible. Standalone and path checks need different lifetimes for the allowance. They can own the same small counter type with a single exhaustion error. Require it at the charge boundary and test the last allowed and first refused charges in all three modes. Keep the path's shared allowance across kinds of signature.
 
 ## CERT-054 - The offline and the live policy treat contradictory settings differently
 
@@ -366,12 +342,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
 
 `RevocationUndetermined` loses the reasons each list was skipped unless a diagnostics observer was enabled. Retain a bounded typed summary of the reasons when no list vouches. `From<SignatureRefusal> for CrlRejection` also merges a disallowed key into a disallowed algorithm. Make the loss explicit or retain both. Preserve the separate result for no coverage requested.
-
-## CERT-059 - A stapled CRL carries the errors of a root store
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`CertificateReason::StapledCrl(StoreError)` can contain an anchor error although `StapledCrl::from_der` produces only the CRL variant. Carry `CrlError` directly and map into the store error at store boundaries. `rule::named` is a useful redacted diagnostic projection, but its string fields should never become the API for branching on a malformed certificate. The nested X.509 errors already serve that purpose.
 
 # Names
 

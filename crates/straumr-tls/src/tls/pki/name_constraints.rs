@@ -1,5 +1,5 @@
 //! RFC 5280 name constraint evaluation on the selected path.
-use super::error::{CertificateReason, NameForm, PathLimit};
+use super::error::{CertificateReason, NameForm};
 use crate::ident::{ReferenceName, is_plain_host, looks_like_ip_literal, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
@@ -33,10 +33,7 @@ pub(super) fn check_names(
                 + set.email.len()
                 + set.uri.len()
                 + set.directory.len();
-            work.comparisons = work.comparisons.saturating_add(names.saturating_mul(count));
-            if work.comparisons > work.limits.comparisons {
-                return Err(CertificateReason::Limit(PathLimit::Comparisons));
-            }
+            work.compare_names(names, count)?;
         }
     }
     enforce_constraints_on_cert(cert, in_scope, server_leaf)

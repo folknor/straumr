@@ -6,7 +6,6 @@ use super::*;
 /// is reported first.
 #[test]
 fn an_unreadable_stapled_crl_is_refused() {
-    use crate::tls::StoreError;
     use crate::x509::{CrlError, Fault as Rule};
     let s = Stapling::new(b"unreadable-crl-ca");
     let garbage = vec![0x30, 0x00];
@@ -27,10 +26,10 @@ fn an_unreadable_stapled_crl_is_refused() {
     };
     let scoped = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x1c, 0x04, 0x03, 0x30, 0x01, 0x00]);
     let critical = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x63, 0x01, 0x01, 0xff, 0x04, 0x00]);
-    let extension = |refusal: &StoreError, last: u8| {
+    let extension = |refusal: &CrlError, last: u8| {
         matches!(
             refusal,
-            StoreError::Crl(CrlError::UnsupportedExtension(e)) if e.oid().body() == [0x55, 29, last]
+            CrlError::UnsupportedExtension(e) if e.oid().body() == [0x55, 29, last]
         )
     };
 
@@ -51,14 +50,13 @@ fn an_unreadable_stapled_crl_is_refused() {
         body.extend_from_slice(&encode_bit_string(&[]));
         encode_sequence(&body)
     };
-    let malformed =
-        |fault| StoreError::Crl(CrlError::Invalid(crate::x509::Error::Malformed(fault)));
+    let malformed = |fault| CrlError::Invalid(crate::x509::Error::Malformed(fault));
 
-    let reasons: [&dyn Fn(&StoreError) -> bool; 6] = [
-        &|refusal| matches!(refusal, StoreError::Crl(CrlError::Invalid(_))),
+    let reasons: [&dyn Fn(&CrlError) -> bool; 6] = [
+        &|refusal| matches!(refusal, CrlError::Invalid(_)),
         &|refusal| *refusal == malformed(Rule::CrlWindow),
         &|refusal| *refusal == malformed(Rule::EmptySignature),
-        &|refusal| *refusal == StoreError::Crl(CrlError::AlgorithmMismatch),
+        &|refusal| *refusal == CrlError::AlgorithmMismatch,
         &|refusal| extension(refusal, 28),
         &|refusal| extension(refusal, 99),
     ];

@@ -165,7 +165,7 @@ pub enum CertificateReason {
     /// another kind of name than this crate reads, or has an
     /// extension that this crate would have to act on and cannot. Any other
     /// fault is reported instead of this one.
-    StapledCrl(StoreError),
+    StapledCrl(crate::x509::CrlError),
     /// A [`CertificateVerifier`](crate::tls::CertificateVerifier) refused it
     /// and gave no closer reason than its
     /// [alert](crate::tls::CertificateError::alert) and, if it is the one of
@@ -297,8 +297,32 @@ impl CertificateReason {
             Self::OcspResponse(_) | Self::P256Issuer => 5,
             Self::Revoked => 6,
             Self::Limit(_) => 7,
-            _ => 3,
+            Self::Malformed(_)
+            | Self::InvalidSerial
+            | Self::DisallowedKey
+            | Self::UnsupportedCritical(_)
+            | Self::NotCa
+            | Self::MissingKeyUsage(_)
+            | Self::ForbiddenKeyUsage(_)
+            | Self::Purpose
+            | Self::CaExtensionOnLeaf
+            | Self::PathLen
+            | Self::NameConstraint(_)
+            | Self::Policy
+            | Self::PathDepth
+            | Self::Distrusted
+            | Self::RevocationUndetermined
+            | Self::UnsupportedAlgorithm
+            | Self::DisallowedAlgorithm
+            | Self::NameMismatch
+            | Self::Missing
+            | Self::StapledCrl(_)
+            | Self::Verifier { .. } => 3,
         }
+    }
+
+    pub(super) fn can_explain_as_self_signed(&self) -> bool {
+        self.severity() < Self::SelfSigned.severity()
     }
 
     /// Whether a certificate or a constraint of a path was at fault, as opposed to
@@ -315,7 +339,34 @@ impl CertificateReason {
         match self {
             Self::Limit(limit) => *limit == PathLimit::CertificateBytes,
             Self::PathDepth | Self::Policy => false,
-            _ => true,
+            Self::Malformed(_)
+            | Self::InvalidSerial
+            | Self::DisallowedKey
+            | Self::P256Issuer
+            | Self::UnsupportedCritical(_)
+            | Self::RejectedIssuerCandidate(_)
+            | Self::NotCa
+            | Self::MissingKeyUsage(_)
+            | Self::ForbiddenKeyUsage(_)
+            | Self::Purpose
+            | Self::CaExtensionOnLeaf
+            | Self::ExactAnchorRequired
+            | Self::PathLen
+            | Self::NameConstraint(_)
+            | Self::Distrusted
+            | Self::RevocationUndetermined
+            | Self::UnsupportedAlgorithm
+            | Self::DisallowedAlgorithm
+            | Self::InvalidSignature(_)
+            | Self::Expired
+            | Self::OcspResponse(_)
+            | Self::Revoked
+            | Self::UnknownIssuer
+            | Self::SelfSigned
+            | Self::NameMismatch
+            | Self::Missing
+            | Self::StapledCrl(_)
+            | Self::Verifier { .. } => true,
         }
     }
 
@@ -454,6 +505,16 @@ impl Fault {
         Self {
             ocsp_position: Some(entry),
             ..Self::at(reason, position)
+        }
+    }
+
+    // Exhausting diagnostic work preserves a known path refusal.
+    pub(super) fn remember_search(&mut self, other: Self, explains: bool) {
+        if !(explains
+            && matches!(other.reason, CertificateReason::Limit(_))
+            && self.reason.is_path_fault())
+        {
+            self.remember(other);
         }
     }
 

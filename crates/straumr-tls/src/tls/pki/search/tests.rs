@@ -88,7 +88,7 @@ fn spent_signature_budget_preserves_unknown_issuer() {
     let leaf = verifier.candidate(cert.to_der(), 0).unwrap();
     let kind = check_leaf_profile(&leaf.cert, ChainPurpose::Client).unwrap();
     let mut work = Work::new(Judgement::begin());
-    work.signatures.remaining = 0;
+    work.signatures.budget.0 = 0;
     assert_eq!(
         verifier.search_anchors(&[leaf], &[], kind, &mut work),
         Err(Fault::at(CertificateReason::UnknownIssuer, 0))
@@ -128,7 +128,7 @@ fn signature_cache_preserves_refusal_and_budget() {
         let mut work = Work::new(Judgement::begin());
         for _ in 0..2 {
             assert_eq!(work.signature(0, &cert, key, &policy), Ok(Err(fault)));
-            assert_eq!(work.signatures.remaining, VERIFY_LIMITS.signatures - 1);
+            assert_eq!(work.signatures.budget.0, VERIFY_LIMITS.signatures - 1);
         }
     }
 }
@@ -292,4 +292,14 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
             Fault::at(Reason::MissingKeyUsage(KeyUsageBit::CrlSign), position)
         );
     }
+}
+
+#[test]
+fn signature_budget_stays_exhausted() {
+    let mut budget = SignatureBudget::new();
+    for _ in 0..VERIFY_LIMITS.signatures {
+        budget.charge().unwrap();
+    }
+    assert_eq!(budget.charge(), Err(Exhausted));
+    assert_eq!(budget.charge(), Err(Exhausted));
 }

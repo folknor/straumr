@@ -78,8 +78,8 @@ pub(crate) struct StapledCrl(StoredCrl);
 
 impl StapledCrl {
     /// It has to be a CRL that [`CrlStore::add_der`] takes.
-    pub(crate) fn from_der(der: &[u8]) -> Result<Self, StoreError> {
-        let crl = CertificateRevocationList::from_der(der.to_vec()).map_err(StoreError::Crl)?;
+    pub(crate) fn from_der(der: &[u8]) -> Result<Self, crate::x509::CrlError> {
+        let crl = CertificateRevocationList::from_der(der.to_vec())?;
         Ok(Self(StoredCrl::new(crl)))
     }
 

@@ -49,20 +49,31 @@ impl<'a> Row<'a> {
         })
     }
 
+    // None means that every currently expected policy carries forward.
+    fn transition(
+        &self,
+        policies: &'a Policies,
+        any_counts: bool,
+    ) -> Option<impl Iterator<Item = &'a PolicyOid>> {
+        (!(any_counts && has_any(policies))).then(|| self.matched(policies))
+    }
+
     /// Goes on to a certificate with these policies, section 6.1.3 (d) and (e). An `anyPolicy`
     /// among them that `any_counts` stands for everything that was expected, so nothing changes.
     fn advance(&mut self, policies: &'a Policies, any_counts: bool) {
-        if !(any_counts && has_any(policies)) {
-            *self = Self::Concrete(self.matched(policies).collect());
+        let next = self
+            .transition(policies, any_counts)
+            .map(|matches| matches.collect());
+        if let Some(row) = next {
+            *self = Self::Concrete(row);
         }
     }
 
     /// Whether anything would be left after [`advance`](Self::advance).
     fn survives(&self, policies: &'a Policies, any_counts: bool) -> bool {
-        if any_counts && has_any(policies) {
-            !self.is_empty()
-        } else {
-            self.matched(policies).next().is_some()
+        match self.transition(policies, any_counts) {
+            None => !self.is_empty(),
+            Some(mut matches) => matches.next().is_some(),
         }
     }
 

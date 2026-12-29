@@ -61,8 +61,7 @@ impl<'a> StapleChecks<'a> {
             (Ok(_), None) => StapleRejection::Certificate,
             (Ok(response), Some(pair)) => {
                 let work = &mut self.work;
-                // A charge fails for nothing else.
-                let charge = || work.charge().map_err(|_| OcspCheckError::SignatureLimit);
+                let charge = || work.charge().map_err(Into::into);
                 match response.check_pair(pair, &self.options, charge) {
                     Ok(verified) => match verified.status() {
                         OcspCertStatus::Good => return Ok(()),

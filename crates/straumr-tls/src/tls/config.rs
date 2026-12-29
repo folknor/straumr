@@ -914,7 +914,7 @@ pub enum ConfigError {
     ClientAuthRequired,
     /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
     /// read, and why not.
-    StapledCrl(super::StoreError),
+    StapledCrl(crate::x509::CrlError),
     /// [`ServerIdentity::stapled_crl`] has no `nextUpdate`. It can revoke,
     /// but tells no client that the server's certificate is good.
     StapledCrlUndated,
