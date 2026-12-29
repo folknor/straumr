@@ -166,12 +166,6 @@ Generate the known identity and exhaustive placement match from one registry. Gi
 
 A key share is repeatedly a pair of a wire group and bytes. `codec/offer.rs::KeyExchange` exposes two vectors after checking their relationship. `crypto/kex/tls13.rs` stores group tags beside `Reserved` and `Sent` values that already imply a group, and returns a pair of vectors from the server. Keep unknown wire groups through ordering checks, then select a supported group with its associated share or a typed request for a missing share. Derive the local tag from the key. Use separate client and server share types and an opaque shared input consumable by the schedule. `ClientExchange::retry(&mut self, Option<Group>)` currently relies on the caller's round to forbid a second retry. Make the first exchange consumable into a retry exchange.
 
-## HND-044 - The length of a binder and the kind of a retry are not named
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-In `codec/extension.rs::check_client_pre_shared_key`, `OfferedHello::identities` and `conn/server.rs::Ch1Immutable`, the second member of `(Vec<u8>, usize)` means binder length. Name it and give it the checked wire range. Keep identity order and multiplicity. The snapshot needs a length compatibility test, never a claim that the PSK or its hash was authenticated. Replace `selected_group` and optional cookie at the retry boundary with cookie-only or group-with-optional-cookie. The code already rejects the empty combination. The observation `RetryRequest::Group` loses whether a cookie accompanied the group.
-
 ## HND-045 - What a group means is spread over many mappings
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

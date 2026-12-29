@@ -59,8 +59,11 @@ pub enum Negotiated {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum RetryRequest {
-    /// A key share for this group.
-    Group(super::NamedGroup),
+    /// A key share for this group and whether a cookie was also requested.
+    Group {
+        group: super::NamedGroup,
+        cookie: bool,
+    },
     /// Its cookie back, and no other change.
     Cookie,
 }
@@ -118,8 +121,11 @@ impl core::fmt::Display for OfferRefused {
         match self.after_retry {
             None => {}
             Some(RetryRequest::Cookie) => f.write_str(" after a retry for a cookie")?,
-            Some(RetryRequest::Group(group)) => {
+            Some(RetryRequest::Group { group, cookie }) => {
                 write!(f, " after a retry for {}", group.name())?;
+                if cookie {
+                    f.write_str(" and a cookie")?;
+                }
             }
         }
         if !f.alternate() {
@@ -754,9 +760,10 @@ impl Error {
                 alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
                 retry: refusal.after_retry().map(|retry| match retry {
                     RetryRequest::Cookie => straumr_diagnostics::TlsRetry::Cookie,
-                    RetryRequest::Group(group) => straumr_diagnostics::TlsRetry::Group(
-                        straumr_diagnostics::TlsGroupCode(group.codepoint()),
-                    ),
+                    RetryRequest::Group { group, cookie } => straumr_diagnostics::TlsRetry::Group {
+                        group: straumr_diagnostics::TlsGroupCode(group.codepoint()),
+                        cookie,
+                    },
                 }),
             },
             Self::Certificate(refusal) => TlsFailure::Certificate {

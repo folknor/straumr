@@ -16,7 +16,7 @@ pub struct TlsAlertCode(pub u8);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsRetry {
     Cookie,
-    Group(TlsGroupCode),
+    Group { group: TlsGroupCode, cookie: bool },
 }
 
 /// How TLS failed, on whichever side and in whichever version, in the handshake or later.

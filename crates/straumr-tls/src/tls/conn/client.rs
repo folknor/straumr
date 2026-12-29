@@ -688,12 +688,19 @@ fn on_hello_retry_request(
         }
         c.end(place)?;
     }
-    if selected_group.is_none() && cookie.is_none() {
-        return Err(Fault::EmptyRetry.into());
-    }
-
     let mut exchange = offered.exchange;
-    exchange.retry(selected_group)?;
+    let request = match (selected_group, cookie.is_some()) {
+        (None, false) => return Err(Fault::EmptyRetry.into()),
+        (None, true) => {
+            exchange.retry(None)?;
+            RetryRequest::Cookie
+        }
+        (Some(wire), cookie) => {
+            exchange.retry(Some(wire))?;
+            let group = crate::tls::NamedGroup::from_wire(wire).ok_or(Fault::RetryUnoffered)?;
+            RetryRequest::Group { group, cookie }
+        }
+    };
 
     // RFC 8446 §4.4.1: replace ClientHello1 with its synthetic message_hash.
     let mut transcript = transcript.with_alg(suite.hash);
@@ -710,8 +717,6 @@ fn on_hello_retry_request(
     let (hello, extensions) = cx.side.hello(random, &suites, &groups, &exchange, cookie)?;
     send(cx.records, &mut transcript, &hello)?;
     cx.records.settle_version();
-    let group = selected_group.and_then(crate::tls::NamedGroup::from_wire);
-    let request = group.map_or(RetryRequest::Cookie, RetryRequest::Group);
     cx.observed.retry = Some(Retry::Received(request));
     let offered = Offered {
         exchange,

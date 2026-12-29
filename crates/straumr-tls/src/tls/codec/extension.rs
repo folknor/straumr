@@ -708,12 +708,24 @@ pub(crate) fn parse_psk_key_exchange_modes(body: &[u8]) -> Result<Vec<u8>, Error
     Ok(list.to_vec())
 }
 
+/// Only length compatibility is known. No binder or PSK is authenticated.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PskIdentity {
+    identity: Vec<u8>,
+    binder_length: u8,
+}
+
+impl PskIdentity {
+    pub(crate) fn compatible(&self, hash_length: usize) -> bool {
+        usize::from(self.binder_length) == hash_length
+    }
+}
+
 /// Checks the `pre_shared_key` of a ClientHello, which this server never
 /// selects from, and gives back what a second ClientHello has to repeat: each
-/// identity, with the length of its binder. That length tells which hash its
-/// PSK goes with. Ages and binders change between the two hellos and are not
+/// identity, with the length of its binder. Ages and binders change between the two hellos and are not
 /// kept.
-pub(crate) fn check_client_pre_shared_key(body: &[u8]) -> Result<Vec<(Vec<u8>, usize)>, Error> {
+pub(crate) fn check_client_pre_shared_key(body: &[u8]) -> Result<Vec<PskIdentity>, Error> {
     const THIS: Message = Message::ClientHello;
     let identity_list = THIS.field(Field::PskIdentities);
     let binder_list = THIS.field(Field::PskBinders);
@@ -734,16 +746,22 @@ pub(crate) fn check_client_pre_shared_key(body: &[u8]) -> Result<Vec<(Vec<u8>, u
         if identity.is_empty() {
             return Err(identity_list.breaks(FormRule::EmptyEntry));
         }
-        offered.push((identity.to_vec(), 0));
+        offered.push(identity);
     }
     let mut count = 0;
+    let mut checked = Vec::with_capacity(offered.len());
     while !binders.is_empty() {
         let len = binders.vec_u8(binder_list)?.len();
         if len < MIN_PSK_BINDER {
             return Err(THIS.field(Field::PskBinder).breaks(FormRule::TooShort));
         }
-        if let Some(entry) = offered.get_mut(count) {
-            entry.1 = len;
+        if let Some(identity) = offered.get(count) {
+            let binder_length =
+                u8::try_from(len).map_err(|_| binder_list.breaks(FormRule::TooLong))?;
+            checked.push(PskIdentity {
+                identity: identity.to_vec(),
+                binder_length,
+            });
         }
         count += 1;
     }
@@ -751,7 +769,7 @@ pub(crate) fn check_client_pre_shared_key(body: &[u8]) -> Result<Vec<(Vec<u8>, u
     if count != offered.len() {
         return Err(ProtocolFault::PskBinderCount.into());
     }
-    Ok(offered)
+    Ok(checked)
 }
 
 /// A `pre_shared_key` for a ClientHello, which no client here sends: each
@@ -911,7 +929,11 @@ mod tests {
     fn offered_psks_are_checked_and_not_judged() {
         let good = client_pre_shared_key(&[(b"a", 32), (b"bc", 48), (b"d", 64), (b"e", 255)]).1;
         assert_eq!(
-            check_client_pre_shared_key(&good).unwrap(),
+            check_client_pre_shared_key(&good)
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.identity, p.binder_length))
+                .collect::<Vec<_>>(),
             [
                 (b"a".to_vec(), 32),
                 (b"bc".to_vec(), 48),

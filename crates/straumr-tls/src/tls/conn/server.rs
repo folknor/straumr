@@ -234,11 +234,11 @@ pub(crate) struct Flown {
 /// retry, but neither add nor reorder any. Ages and binders do change.
 struct Ch1Immutable {
     hello: ClientHello,
-    identities: Vec<(Vec<u8>, usize)>,
+    identities: Vec<ext::PskIdentity>,
 }
 
 impl Ch1Immutable {
-    fn from_ch(mut hello: ClientHello, identities: Vec<(Vec<u8>, usize)>) -> Self {
+    fn from_ch(mut hello: ClientHello, identities: Vec<ext::PskIdentity>) -> Self {
         hello.extensions.retain(|(ty, _)| {
             !matches!(
                 *ty,
@@ -271,7 +271,7 @@ impl Ch1Immutable {
         for identity in &self.identities {
             if remaining.peek() == Some(&identity) {
                 remaining.next();
-            } else if identity.1 == hash_len {
+            } else if identity.compatible(hash_len) {
                 return Err(Fault::RetryPskLost.into());
             }
         }

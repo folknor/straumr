@@ -394,7 +394,13 @@ fn refused_offers_keep_retry_and_first_share_details() {
     assert!(format!("{first}").len() < 150);
     assert_ne!(format!("{first:#}"), format!("{:#}", refusal(vec![], None)));
     let cookie = refusal(vec![], Some(RetryRequest::Cookie));
-    let requested = refusal(vec![], Some(RetryRequest::Group(group)));
+    let requested = refusal(
+        vec![],
+        Some(RetryRequest::Group {
+            group,
+            cookie: true,
+        }),
+    );
     assert!(matches!(
         cookie.diagnostic(),
         TlsFailure::OfferRefused {
@@ -403,6 +409,6 @@ fn refused_offers_keep_retry_and_first_share_details() {
         }
     ));
     assert!(
-        matches!(requested.diagnostic(), TlsFailure::OfferRefused {retry: Some(TlsRetry::Group(code)),..} if code.0 == group.codepoint())
+        matches!(requested.diagnostic(), TlsFailure::OfferRefused {retry: Some(TlsRetry::Group { group: code, cookie: true }),..} if code.0 == group.codepoint())
     );
 }

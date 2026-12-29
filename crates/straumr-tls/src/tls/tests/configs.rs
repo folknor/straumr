@@ -1067,7 +1067,13 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
             let Error::OfferRefused(refusal) = &error else {
                 panic!("{error:?}")
             };
-            assert_eq!(refusal.after_retry(), Some(RetryRequest::Group(X25519)));
+            assert_eq!(
+                refusal.after_retry(),
+                Some(RetryRequest::Group {
+                    group: X25519,
+                    cookie: false
+                })
+            );
             // The first hello had no key for it.
             assert_eq!(refusal.offer().first_shares, [X25519MlKem768, Secp384r1]);
         }

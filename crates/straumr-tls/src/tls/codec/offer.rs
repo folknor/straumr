@@ -245,7 +245,7 @@ impl<'a> OfferedHello<'a> {
         Ok(())
     }
 
-    pub(crate) fn identities(&self) -> Result<Vec<(Vec<u8>, usize)>, Error> {
+    pub(crate) fn identities(&self) -> Result<Vec<ext::PskIdentity>, Error> {
         self.psk
             .map_or_else(|| Ok(Vec::new()), ext::check_client_pre_shared_key)
     }
