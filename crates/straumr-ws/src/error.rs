@@ -839,14 +839,19 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
         crate::InvalidLimit,
         #[cfg(feature = "dial")]
         crate::DialError,
-    )
-    .or_else(|| straumr_crypto::known(error))
-    .or_else(|| straumr_http_core::known(error))
-    .or_else(|| straumr_time::known(error));
-    #[cfg(feature = "tls")]
-    let known = known.or_else(|| straumr_tls::known(error));
+    );
+    // The dialler includes the high-level HTTP client (HTTP core and TLS).
+    // TLS itself visits crypto and time. Visit each family once.
     #[cfg(feature = "dial")]
     let known = known.or_else(|| straumr_http::known(error));
+    #[cfg(not(feature = "dial"))]
+    let known = known.or_else(|| straumr_http_core::known(error));
+    #[cfg(all(feature = "tls", not(feature = "dial")))]
+    let known = known.or_else(|| straumr_tls::known(error));
+    #[cfg(not(feature = "tls"))]
+    let known = known
+        .or_else(|| straumr_crypto::known(error))
+        .or_else(|| straumr_time::known(error));
     known
 }
 

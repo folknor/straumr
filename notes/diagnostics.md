@@ -113,16 +113,6 @@ Keep the opened/retired pairing, distinguish startup refusal, cancellation and c
 
 # What an error keeps
 
-## DIAG-037 - Errors are shown by lists in several crates that overlap
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-**Keep error presentation and provenance distinct.** base/src/shown.rs recognises I/O wrappers and delegates to crate-owned allowlists. The composition in http/src/shown.rs, server/src/failure.rs and ws/src/error.rs has overlapping dependency paths. Reaching the same recogniser twice is redundant work, not two decisions about that type. Keep one declaration beside each owning error family and compose local recognisers without repeating transitive walks. Keep WithCauses an explicit choice to print foreign Display text and SaidByPeer a direct type-bound mark. The TLS source implementation already asks peer_alert, and WebSocket checks the immediate payload. Walking arbitrary causes here would change the meaning. The base tests for forwarding a mark, foreign Debug and chain formatting protect different contracts.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`known.rs` is a hand-maintained list of types safe to show. The crypto error implementations I inspected are represented. Keep explicit review of what can be printed. Tie each admitted type to a generated registration test for the erased error path. `RngError::System` holds a private `SystemFailure` with a foreign source, while `Os` carries an actionable code. Avoid promising finer machine distinctions for the former unless the provider actually exposes them.
-
 ## DIAG-039 - An error of a TLS limit has no number
 
 *Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
