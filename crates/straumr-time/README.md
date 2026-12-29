@@ -91,7 +91,9 @@ With no features enabled, `straumr-time` depends on `straumr-base` and
   diallers and listeners.
 - `socket` -- enables `tcp` and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
   Unix) for blocking code whose timeouts hold across signals and leave the socket usable
-  after a timeout.
+  after a timeout. Keep `SO_RCVLOWAT` at one and leave nonblocking mode alone on all
+  duplicates until handoff. The safe socket APIs here cannot inspect that threshold or
+  prevent another owner from changing these options.
 - `tokio` and `socket` together, on Unix -- add `straumr_time::UnixStream` around Tokio's. A
   write that waits for room finds out that there will never be any, also without a timeout,
   which Linux tells nobody.

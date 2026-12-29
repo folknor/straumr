@@ -358,17 +358,16 @@ impl TcpOptions {
     ///
     /// A connection that is over takes no option on macOS. There it goes on without them.
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
-        straumr_time::sockets::unless_over(self.set(socket, write_timeout))
-    }
-
-    /// macOS takes every value that can be set here.
-    fn set(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
+        use straumr_time::sockets::{OptionName, set_option};
         #[expect(
             clippy::disallowed_methods,
             reason = "`apply` knows what a refusal means"
         )]
-        socket.set_tcp_nodelay(true)?;
-        straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket)?;
+        set_option(OptionName::NoDelay, socket.set_tcp_nodelay(true))?;
+        set_option(
+            OptionName::Keepalive,
+            straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket),
+        )?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(floor) = straumr_time::limit(self.user_timeout_floor) {
             // A signed count of milliseconds, where zero is the default.
@@ -378,7 +377,10 @@ impl TcpOptions {
                 clippy::disallowed_methods,
                 reason = "Linux takes it whatever the peer has done"
             )]
-            socket.set_tcp_user_timeout(Some(bound.min(LONGEST)))?;
+            set_option(
+                OptionName::UserTimeout,
+                socket.set_tcp_user_timeout(Some(bound.min(LONGEST))),
+            )?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = write_timeout;

@@ -40,22 +40,6 @@ place is said in the hygiene accounts.
 
 # Sockets
 
-## WAIT-024 - A prepared socket relies on options that nobody looks at
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`TimedSocket::new` snapshots both timeouts, disables positive TCP linger and changes shared nonblocking mode. The server's `blocking/endpoint.rs::Socket` repeats the preparation and reversal. The time crate documents that `SO_RCVLOWAT` must be one. Neither constructor verifies it. A higher threshold can leave a small readable request waiting until another event or deadline. Another clone can change the mode, including through a second wrapper's `into_inner`, allowing a blocking call past its budget. The server also defines a second sealed family just for write shutdown, already present as `Family::shutdown` here.
-
-Share a prepared socket type with explicit blocking handoff and write shutdown, and validate or normalize the low-water setting where the platform exposes it. Document residual assumptions on the server wrapper too. Test a raised threshold and handoff on supported hosts. A Rust type cannot exclude descriptors duplicated before takeover or changes through external handles.
-
-## WAIT-025 - A refused option on Apple systems does not say which
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`sockets::unless_over` treats raw `EINVAL` and `ECONNRESET` on every Apple target as success. Its comment explicitly assumes no filter returns either for a valid setting. The server wraps its entire sequence of nodelay and keepalive settings in this classification. A different source of the same errno can silently leave linger enabled or skip later options. Existing tests check the errno table, not the reason for a refusal. `TimedSocket::new` also returns bare I/O errors from two getters, linger inspection, linger clearing and the mode change.
-
-Carry the option and stage through setup, apply the exception only at the eligible operation, and preserve a distinct already-over outcome for callers that need to know. Exercise the code table, a closed peer and injected per-stage failures. An errno alone cannot prove the connection ended. Keep that residual assumption explicit and avoid diagnostics containing addresses.
-
 # Wake-ups and foreign code
 
 # Locks

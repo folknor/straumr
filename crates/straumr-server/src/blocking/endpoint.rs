@@ -64,65 +64,42 @@ pub(crate) fn write<S: straumr_time::Socket>(
 fn linger(socket: &socket2::SockRef<'_>, time: Option<Duration>) -> io::Result<()> {
     #[expect(clippy::disallowed_methods, reason = "a refusal is dealt with here")]
     let set = socket.set_linger(time);
-    straumr_time::sockets::unless_over(set)
+    straumr_time::sockets::set_option(straumr_time::sockets::OptionName::Linger, set).map(drop)
 }
 
 /// A connected socket for [`serve_connection`](super::serve_connection), here
 /// or in `web`. It is non-blocking in here, and so is every clone of it: leave
 /// the mode alone until [`into_inner`](Self::into_inner). A TCP linger time
 /// other than zero is turned off for good, except on macOS if the connection is
-/// over already. Shutting a clone down ends whatever the driver waits for.
+/// over already. Keep SO_RCVLOWAT at one and never wrap a duplicate that
+/// could be handed back to blocking code while this wrapper is live. Shutting a clone down ends whatever the driver waits for.
 #[derive(Debug)]
-pub struct Socket<S = TcpStream>(S);
+pub struct Socket<S = TcpStream>(straumr_time::Prepared<S>);
 
-mod family {
-    use super::{Shutdown, TcpStream, io};
-
-    /// The sockets a [`Socket`](super::Socket) can hold.
-    pub trait Family: straumr_time::Socket {
-        fn end_writing(&self) -> io::Result<()>;
-    }
-    impl Family for TcpStream {
-        fn end_writing(&self) -> io::Result<()> {
-            self.shutdown(Shutdown::Write)
-        }
-    }
-    #[cfg(unix)]
-    impl Family for super::UnixStream {
-        fn end_writing(&self) -> io::Result<()> {
-            self.shutdown(Shutdown::Write)
-        }
-    }
-}
-use family::Family;
-
-impl<S: Family> Socket<S> {
+impl<S: straumr_time::Socket> Socket<S> {
     pub fn new(socket: S) -> io::Result<Self> {
-        socket.prepare()?;
-        socket.set_nonblocking(true)?;
-        Ok(Self(socket))
+        straumr_time::Prepared::new(socket).map(Self)
     }
     pub fn get_ref(&self) -> &S {
-        &self.0
+        self.0.get_ref()
     }
     /// The socket, blocking again.
     pub fn into_inner(self) -> io::Result<S> {
-        self.0.set_nonblocking(false)?;
-        Ok(self.0)
+        self.0.into_inner()
     }
     /// The socket as it is in here, for another owner that knows.
     #[cfg(feature = "tls")]
     pub(crate) fn release(self) -> S {
-        self.0
+        self.0.release()
     }
 }
 
-impl<S: Family> Stream for Socket<S> {
+impl<S: straumr_time::Socket> Stream for Socket<S> {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
-        read(&self.0, buf, wait)
+        read(self.get_ref(), buf, wait)
     }
     fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
-        write(&self.0, data, left)
+        write(self.get_ref(), data, left)
     }
     fn flush_within(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
@@ -834,7 +811,7 @@ mod tests {
             keepalive: limit,
             user_timeout_floor: limit,
         };
-        let endpoint = Endpoint::Tcp(Arc::new(socket.0), Security::Plain);
+        let endpoint = Endpoint::Tcp(Arc::new(socket.0.release()), Security::Plain);
         endpoint.setup(tcp, limit).unwrap();
         #[cfg(feature = "stub")]
         endpoint.reset_on_close().unwrap();
@@ -844,7 +821,7 @@ mod tests {
     #[test]
     fn a_forced_end_reaches_a_writer_after_the_peers_fin() {
         let (peer, socket) = pair();
-        let socket = Endpoint::Tcp(Arc::new(socket.0), Security::Plain);
+        let socket = Endpoint::Tcp(Arc::new(socket.0.release()), Security::Plain);
         peer.shutdown(Shutdown::Write).unwrap();
         let limit = straumr_test_support::patience();
         let within = move || {

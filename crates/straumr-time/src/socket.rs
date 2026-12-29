@@ -2,7 +2,7 @@
 use crate::sockets::{SAMPLE, timespec};
 use crate::{
     Deadline, SystemClock, TransportWaits, Until, Watch, Way, over,
-    sockets::{ATTEMPTS, PACE, READABLE, STEP, Vain, first, no_linger, wait, write_failed},
+    sockets::{ATTEMPTS, PACE, READABLE, STEP, Stage, Vain, first, no_linger, wait, write_failed},
 };
 use rustix::event::PollFlags;
 #[cfg(unix)]
@@ -40,6 +40,32 @@ use family::Family;
 /// nobody else can implement this.
 pub trait Socket: Family {}
 
+/// Shared nonblocking takeover. The safe socket APIs used here expose no
+/// SO_RCVLOWAT access. The caller must keep it at one and must not change
+/// blocking mode through a duplicate descriptor during ownership.
+#[derive(Debug)]
+pub struct Prepared<S>(S);
+impl<S: Socket> Prepared<S> {
+    pub fn new(socket: S) -> io::Result<Self> {
+        socket.prepare()?;
+        Stage::Nonblocking.check(socket.set_nonblocking(true))?;
+        Ok(Self(socket))
+    }
+    pub fn get_ref(&self) -> &S {
+        &self.0
+    }
+    pub fn release(self) -> S {
+        self.0
+    }
+    pub fn into_inner(self) -> io::Result<S> {
+        Stage::Blocking.check(self.0.set_nonblocking(false))?;
+        Ok(self.0)
+    }
+    pub fn end_writing(&self) -> io::Result<()> {
+        self.0.shutdown(Shutdown::Write)
+    }
+}
+
 macro_rules! family {
     ($socket:ty, $write_step:expr, $prepare:expr) => {
         impl Socket for $socket {}
@@ -52,7 +78,10 @@ macro_rules! family {
                 self.set_nonblocking(on)
             }
             fn timeouts(&self) -> io::Result<[Option<Duration>; 2]> {
-                Ok([self.read_timeout()?, self.write_timeout()?])
+                Ok([
+                    Stage::ReadTimeout.check(self.read_timeout())?,
+                    Stage::WriteTimeout.check(self.write_timeout())?,
+                ])
             }
             fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
                 Read::read(&mut &*self, buf)
@@ -181,8 +210,7 @@ impl<S: Socket> TimedSocket<S> {
     /// on the socket later changes nothing here.
     pub fn new(socket: S) -> io::Result<Self> {
         let [read_timeout, write_timeout] = socket.timeouts()?;
-        socket.prepare()?;
-        socket.set_nonblocking(true)?;
+        let socket = Prepared::new(socket)?.release();
         Ok(Self {
             socket: Arc::new(socket),
             read_timeout: read_timeout.and_then(crate::limit),
@@ -200,10 +228,7 @@ impl<S: Socket> TimedSocket<S> {
             Ok(socket) => socket,
             Err(socket) => return Err(HandoffError::Busy(Self { socket, ..self })),
         };
-        socket
-            .set_nonblocking(false)
-            .map_err(HandoffError::Restore)?;
-        Ok(socket)
+        Prepared(socket).into_inner().map_err(HandoffError::Restore)
     }
 
     /// The socket, to ask for its addresses, say. Reading from it or writing to it
