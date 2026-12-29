@@ -41,8 +41,8 @@ impl<'a> Parts<'a> {
                     }
                     Ok(())
                 },
-                |r| Ok(r.read_element()?.encoded().encoded()),
-                |r| Ok(r.read_element()?.encoded().encoded()),
+                |r| Ok(r.read_element()?.encoded()),
+                |r| Ok(r.read_element()?.encoded()),
             )?;
             Ok(Self {
                 serial: found.serial,
