@@ -123,7 +123,12 @@ impl<S: PssHasher> PssSpec<S> {
         if m.bit_len() > 8 * em_len {
             return Err(Error::Verification);
         }
-        emsa::pss_verify::<S>(msg, &mut m.to_be_bytes(em_len), em_bits, salt_len)
+        emsa::pss_verify::<S>(
+            msg,
+            &mut m.to_be_bytes(em_len).map_err(|_| Error::Verification)?,
+            em_bits,
+            salt_len,
+        )
     }
 }
 

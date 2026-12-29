@@ -387,7 +387,8 @@ mod tests {
         // (b) s + n must be rejected.
         let mal = BoxedUint::from_be_bytes(&sig)
             .add(pk.modulus())
-            .to_be_bytes(k);
+            .to_be_bytes(k)
+            .unwrap();
         assert_ne!(mal, sig, "s + n must differ from s");
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, msg, &mal),
@@ -405,9 +406,9 @@ mod tests {
     fn pkcs1v15_rejects_s_plus_n() {
         let key = rsa_test_key_a();
         let mut nb = [0u8; 256];
-        key.modulus().write_be_bytes(&mut nb);
+        key.modulus().write_be_bytes(&mut nb).unwrap();
         let mut eb = [0u8; 256];
-        key.exponent().write_be_bytes(&mut eb);
+        key.exponent().write_be_bytes(&mut eb).unwrap();
         let public = crate::rsa::RsaPublicKey::try_new(
             BoxedUint::from_be_bytes(&nb),
             BoxedUint::from_be_bytes(&eb),
@@ -427,7 +428,7 @@ mod tests {
             if sum.bit_len() > 8 * k {
                 continue; // s + n overflows k octets - not representable here.
             }
-            let mal = sum.to_be_bytes(k);
+            let mal = sum.to_be_bytes(k).unwrap();
             assert_ne!(mal, sig);
             assert_eq!(
                 public.verify_pkcs1v15::<Sha256>(&msg, &mal),

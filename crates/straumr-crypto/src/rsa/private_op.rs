@@ -396,7 +396,10 @@ pub(super) fn derive_blinder(
     salt: &BlindingSalt,
     c: &BoxedUint,
 ) -> BoxedUint {
-    let c_bytes = Zeroizing::new(c.to_be_bytes(k_bytes));
+    let c_bytes = Zeroizing::new(
+        c.to_be_bytes(k_bytes)
+            .expect("representative reduced modulo n"),
+    );
     // Reserve a whole number of HMAC tags: the loop appends 32 bytes at a
     // time and only stops once `k_bytes` are present, so for a modulus
     // length that is not a multiple of 32 (a 2056-bit key, say) the last

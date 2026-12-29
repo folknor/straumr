@@ -192,12 +192,12 @@ fn ec_prime_order_curves() {
         if mul(&[1]) != Ok(g.clone()) {
             return Outcome::Wrong("1*G");
         }
-        if mul(&n.to_be_bytes(nlen)).is_ok() {
+        if mul(&n.to_be_bytes(nlen).unwrap()).is_ok() {
             return Outcome::Wrong("n accepted as a scalar");
         }
         let neg_gy = BoxedUint::from_be_bytes(&p).sub(&BoxedUint::from_be_bytes(&gy));
-        if mul(&n.sub(&BoxedUint::from_u64(1)).to_be_bytes(nlen))
-            != Ok(sec1(&gx, &neg_gy.to_be_bytes(flen)))
+        if mul(&n.sub(&BoxedUint::from_u64(1)).to_be_bytes(nlen).unwrap())
+            != Ok(sec1(&gx, &neg_gy.to_be_bytes(flen).unwrap()))
         {
             return Outcome::Wrong("(n-1)*G != -G");
         }

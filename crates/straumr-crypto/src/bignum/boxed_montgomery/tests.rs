@@ -125,7 +125,8 @@ fn modexp_matches_u128() {
                         &BoxedUint::from_u64(b % nv),
                         SecretExponent(&BoxedUint::from_u64(e)),
                     )
-                    .to_be_bytes(8);
+                    .to_be_bytes(8)
+                    .unwrap();
                 let nn = nv as u128;
                 let mut r: u128 = 1 % nn;
                 let mut base = (b % nv) as u128 % nn;
@@ -199,7 +200,8 @@ fn pow_does_not_truncate_overwide_exponent() {
     let exp = BoxedUint::from_limbs(vec![0, 1]);
     let got = m
         .pow(&BoxedUint::from_u64(3), SecretExponent(&exp))
-        .to_be_bytes(8);
+        .to_be_bytes(8)
+        .unwrap();
 
     // Reference: square 3 sixty-four times mod n via u128.
     let mut r: u128 = 3;
@@ -465,7 +467,7 @@ fn matches_const_generic_256bit() {
         &BoxedUint::from_u64(0xdead_beef),
         SecretExponent(&BoxedUint::from_u64(65537)),
     );
-    assert_eq!(boxed.to_be_bytes(32), fixed_bytes);
+    assert_eq!(boxed.to_be_bytes(32).unwrap(), fixed_bytes);
 }
 
 /// A random `bits`-bit odd modulus; `shape` picks the top limbs: random,

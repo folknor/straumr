@@ -17,7 +17,7 @@ use crate::test_util::rsa_test_key_a;
 fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let m = raw_input(key.k, &key.n, input)?;
     let c = key.mont.pow_public(&m, PublicExponent(&key.e));
-    Ok(c.to_be_bytes(key.k))
+    Ok(c.to_be_bytes(key.k).unwrap())
 }
 
 /// A finished key of which both the full-width exponent and a CRT one were changed.
@@ -86,9 +86,9 @@ fn test_key_pair() -> (crate::rsa::RsaPrivateKey, RsaPublicKey) {
     let key = rsa_test_key_a();
     let pk = key.public_key();
     let mut n = [0u8; 256];
-    pk.modulus().write_be_bytes(&mut n);
+    pk.modulus().write_be_bytes(&mut n).unwrap();
     let mut e = [0u8; 256];
-    pk.exponent().write_be_bytes(&mut e);
+    pk.exponent().write_be_bytes(&mut e).unwrap();
     let public =
         RsaPublicKey::try_new(BoxedUint::from_be_bytes(&n), BoxedUint::from_be_bytes(&e)).unwrap();
     (key, public)
@@ -217,7 +217,8 @@ fn raw_private_roundtrips_against_raw_public() {
         .public
         .mont
         .pow(&BoxedUint::from_be_bytes(&m), SecretExponent(&key.d))
-        .to_be_bytes(k);
+        .to_be_bytes(k)
+        .unwrap();
     assert_eq!(s, expect);
     // Repeated calls (fresh blinders) agree.
     assert_eq!(raw_private(&[0x5a; 16], &key, &m).unwrap(), s);
@@ -231,7 +232,7 @@ fn raw_private_roundtrips_against_raw_public() {
     assert_eq!(raw_public(pk, &[0, 0]).unwrap(), vec![0u8; k]);
 
     // Out of range: n itself, n − 1 is the largest accepted value.
-    let n_be = key.public.n.to_be_bytes(k);
+    let n_be = key.public.n.to_be_bytes(k).unwrap();
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &n_be),
         Err(Error::MessageTooLong)
@@ -241,7 +242,12 @@ fn raw_private_roundtrips_against_raw_public() {
         raw_private(&[0x5a; 16], &key, &vec![0xff; k]),
         Err(Error::MessageTooLong)
     );
-    let n_minus_1 = key.public.n.sub(&BoxedUint::from_u64(1)).to_be_bytes(k);
+    let n_minus_1 = key
+        .public
+        .n
+        .sub(&BoxedUint::from_u64(1))
+        .to_be_bytes(k)
+        .unwrap();
     let r = raw_private(&[0x5a; 16], &key, &n_minus_1).unwrap();
     assert_eq!(raw_public(pk, &r).unwrap(), n_minus_1);
     // Wider than the modulus, even with a leading zero.

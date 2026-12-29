@@ -31,7 +31,7 @@ fn rsa_rejects_modulus_above_16384_bits() {
 /// PKCS#1 blobs.
 fn be32(u: &BoxedUint) -> Vec<u8> {
     let mut b = vec![0u8; 256];
-    u.write_be_bytes(&mut b);
+    u.write_be_bytes(&mut b).unwrap();
     b
 }
 
@@ -120,7 +120,8 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     // d = n + 1, encoded one byte wider.
     let np1 = BoxedUint::from_be_bytes(&be32(key.modulus()))
         .add(&BoxedUint::from_u64(1))
-        .to_be_bytes(257);
+        .to_be_bytes(257)
+        .unwrap();
     assert!(RsaPrivateKey::from_pkcs1_der(&blob(&np1)).is_err(), "d > n");
 }
 
@@ -131,7 +132,7 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
 fn from_pkcs1_der_rejects_inconsistent_private_exponent() {
     use crate::der::{encode_integer, encode_sequence};
     let key = rsa_test_key_a();
-    let be = |v: &BoxedUint| v.to_be_bytes(v.bit_len().div_ceil(8).max(1));
+    let be = |v: &BoxedUint| v.minimal_be_bytes();
     let der = |d: &BoxedUint| {
         encode_sequence(
             &[
@@ -295,7 +296,7 @@ fn from_pkcs1_der_rejects_nonzero_version() {
 fn from_pkcs1_der_rejects_even_exponent() {
     use crate::der::{encode_integer, encode_sequence};
     let (_, public) = test_key_pair();
-    let n_bytes = public.modulus().to_be_bytes(256);
+    let n_bytes = public.modulus().to_be_bytes(256).unwrap();
     // e = 4 (even, < 3 false but evenness gate fires).
     let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&[4])].concat());
     assert!(RsaPublicKey::from_pkcs1_der(&der).is_err());
@@ -312,7 +313,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
     use crate::der::{encode_integer, encode_sequence};
     let sk_a = gen_small_key(b"rsa-pkcs1-pq-a");
     let sk_b = gen_small_key(b"rsa-pkcs1-pq-b");
-    let be = |v: &BoxedUint| v.to_be_bytes(v.bit_len().div_ceil(8).max(1));
+    let be = |v: &BoxedUint| v.minimal_be_bytes();
     // Take sk_a's everything but graft sk_b's modulus on top.
     let one = BoxedUint::from_u64(1);
     let dp = sk_a.d.reduce(&sk_a.p.sub(&one));
@@ -346,7 +347,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
 fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     use crate::der::{encode_integer, encode_sequence};
     let sk = gen_small_key(b"rsa-pkcs1-oversized");
-    let be = |v: &BoxedUint| v.to_be_bytes(v.bit_len().div_ceil(8).max(1));
+    let be = |v: &BoxedUint| v.minimal_be_bytes();
     // A 1 MiB odd integer: harmless to build, several seconds to square
     // with the schoolbook product.
     let mut huge = alloc::vec![0x5au8; 1024 * 1024];
@@ -415,7 +416,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
 fn from_pkcs1_der_rejects_equal_primes() {
     use crate::der::{encode_integer, encode_sequence};
     let sk = gen_small_key(b"rsa-pkcs1-eq-primes");
-    let be = |v: &BoxedUint| v.to_be_bytes(v.bit_len().div_ceil(8).max(1));
+    let be = |v: &BoxedUint| v.minimal_be_bytes();
     // Forge a key with p = q = sk.p. Then n = p² is the modulus we present.
     let p_sq = sk.p.mul(&sk.p);
     let der = encode_sequence(

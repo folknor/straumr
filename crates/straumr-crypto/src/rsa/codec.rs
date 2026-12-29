@@ -39,8 +39,8 @@ impl RsaPublicKey {
     /// Encodes the key as a PKCS#1 `RSAPublicKey` DER structure.
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_sequence};
-        let n = self.n.to_be_bytes(self.k);
-        let e = self.e.to_be_bytes(self.e.bit_len().div_ceil(8).max(1));
+        let n = self.n.minimal_be_bytes();
+        let e = self.e.minimal_be_bytes();
         encode_sequence(&[encode_integer(&n), encode_integer(&e)].concat())
     }
 
@@ -193,7 +193,8 @@ impl RsaPrivateKey {
         // call. (`BoxedUint` temporaries wipe themselves.)
         let int = |v: &BoxedUint| {
             let mut octets = Zeroizing::new(alloc::vec![0; v.bit_len().div_ceil(8).max(1)]);
-            v.write_be_bytes(&mut octets);
+            v.write_be_bytes(&mut octets)
+                .expect("width from bit length");
             crate::der::SecretWriter::integer(&octets)
         };
         let multi = !self.other_primes.is_empty();

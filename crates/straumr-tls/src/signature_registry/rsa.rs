@@ -143,9 +143,9 @@ mod tests {
     fn rsa_test_public_key() -> RsaPublicKey {
         let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
-        pk.modulus().write_be_bytes(&mut n);
+        pk.modulus().write_be_bytes(&mut n).unwrap();
         let mut e = [0u8; 256];
-        pk.exponent().write_be_bytes(&mut e);
+        pk.exponent().write_be_bytes(&mut e).unwrap();
         RsaPublicKey::try_new(
             straumr_crypto::bignum::BoxedUint::from_be_bytes(&n),
             straumr_crypto::bignum::BoxedUint::from_be_bytes(&e),

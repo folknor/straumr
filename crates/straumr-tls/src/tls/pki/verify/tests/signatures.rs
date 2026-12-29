@@ -121,9 +121,15 @@ fn legacy_sha1_chain_only_under_opt_in() {
     // Wrap the const-generic public key into a RsaPublicKey so we
     // can use the AnyPublicKey SPKI encoder.
     let mut n_bytes = alloc::vec![0u8; 256];
-    key.public_key().modulus().write_be_bytes(&mut n_bytes);
+    key.public_key()
+        .modulus()
+        .write_be_bytes(&mut n_bytes)
+        .unwrap();
     let mut e_bytes = alloc::vec![0u8; 256];
-    key.public_key().exponent().write_be_bytes(&mut e_bytes);
+    key.public_key()
+        .exponent()
+        .write_be_bytes(&mut e_bytes)
+        .unwrap();
     let boxed_pub = straumr_crypto::rsa::RsaPublicKey::try_new(
         straumr_crypto::bignum::BoxedUint::from_be_bytes(&n_bytes),
         straumr_crypto::bignum::BoxedUint::from_be_bytes(&e_bytes),
@@ -195,9 +201,15 @@ fn rejects_inner_outer_algid_mismatch() {
     // Wrap the const-generic public key into a RsaPublicKey so we
     // can use the AnyPublicKey SPKI encoder.
     let mut n_bytes = alloc::vec![0u8; 256];
-    key.public_key().modulus().write_be_bytes(&mut n_bytes);
+    key.public_key()
+        .modulus()
+        .write_be_bytes(&mut n_bytes)
+        .unwrap();
     let mut e_bytes = alloc::vec![0u8; 256];
-    key.public_key().exponent().write_be_bytes(&mut e_bytes);
+    key.public_key()
+        .exponent()
+        .write_be_bytes(&mut e_bytes)
+        .unwrap();
     let boxed_pub = straumr_crypto::rsa::RsaPublicKey::try_new(
         straumr_crypto::bignum::BoxedUint::from_be_bytes(&n_bytes),
         straumr_crypto::bignum::BoxedUint::from_be_bytes(&e_bytes),

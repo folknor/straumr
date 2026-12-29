@@ -264,8 +264,8 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
         for d in [
             vec![],
             vec![0; width],
-            n.to_be_bytes(width),
-            n.to_be_bytes(width + 1),
+            n.to_be_bytes(width).unwrap(),
+            n.to_be_bytes(width + 1).unwrap(),
             above,
         ] {
             for parsed in parse(&d, &public(3)) {
@@ -590,7 +590,7 @@ fn fixed_backends_match_generic() {
     let PointOn::P256(peer_point) = &peer.0 else {
         unreachable!()
     };
-    let bytes = |v: &BoxedUint| v.to_be_bytes(33);
+    let bytes = |v: &BoxedUint| v.to_be_bytes(33).unwrap();
     // Number by number, and not with the `==` of signatures.
     let limbs = |sig: &Signature<P256Params, 4>| [sig.r(), sig.s()].map(|v| *v.value().as_limbs());
     let halves = |sig: &EcdsaSignature| {
@@ -600,8 +600,9 @@ fn fixed_backends_match_generic() {
         limbs(raw)
     };
     for d in &scalars {
-        let sk = EcdsaPrivateKey::from_bytes(curve, &d.to_be_bytes(32)).unwrap();
-        let scalar = SecretScalar::<P256Params, 4>::from_be_bytes(&d.to_be_bytes(32)).unwrap();
+        let sk = EcdsaPrivateKey::from_bytes(curve, &d.to_be_bytes(32).unwrap()).unwrap();
+        let scalar =
+            SecretScalar::<P256Params, 4>::from_be_bytes(&d.to_be_bytes(32).unwrap()).unwrap();
         let pk = sk.public_key();
         let point = scalar.public_point(&P256_ENGINE);
         assert_eq!(pk.to_sec1(), point.to_sec1(), "public key");
@@ -866,12 +867,13 @@ fn der_signature_components_must_be_nonzero_and_below_the_order() {
         let n = hex(curve.params().n);
         let max = n
             .sub(&BoxedUint::from_be_bytes(&[1]))
-            .to_be_bytes(curve.order_len());
+            .to_be_bytes(curve.order_len())
+            .unwrap();
         let der =
             |r: &[u8], s: &[u8]| encode_sequence(&[encode_integer(r), encode_integer(s)].concat());
         assert!(EcdsaSignature::from_der(&der(&max, &max), curve).is_ok());
 
-        for invalid in [&[0][..], &n.to_be_bytes(curve.order_len())] {
+        for invalid in [&[0][..], &n.to_be_bytes(curve.order_len()).unwrap()] {
             for encoded in [der(invalid, &[1]), der(&[1], invalid)] {
                 assert_eq!(
                     EcdsaSignature::from_der(&encoded, curve),

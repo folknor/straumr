@@ -335,7 +335,10 @@ impl RsaPublicKey {
 
     /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
     pub fn verify_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let em = self.recover(sig)?.to_be_bytes(self.k);
+        let em = self
+            .recover(sig)?
+            .to_be_bytes(self.k)
+            .map_err(|_| Error::Verification)?;
         let expected = emsa::pkcs1_encode::<D>(msg, self.k)?;
         if em.ct_eq(&expected).declassify() {
             Ok(())
@@ -538,7 +541,7 @@ impl RsaPrivateKey {
         let m = BoxedUint::from_be_bytes(&em);
         let s = raw_private_checked(self, &m, &salt)?;
         em.resize(self.public.k, 0);
-        s.write_be_bytes(&mut em);
+        s.write_be_bytes(&mut em).map_err(|_| Error::SelfCheck)?;
         crate::ct::declassify_mut(em.as_mut_slice());
         Ok(em)
     }

@@ -416,7 +416,9 @@ fn keygen_roundtrip_rsa2048() {
     assert!(key.modulus().is_odd());
     assert_eq!(key.exponent(), &e);
     assert_eq!(key.modulus().bit_len(), 2048);
-    let m = BoxedUint::from_u64(0x0123_4567_89ab_cdef).to_be_bytes(256);
+    let m = BoxedUint::from_u64(0x0123_4567_89ab_cdef)
+        .to_be_bytes(256)
+        .unwrap();
     let c = raw_public(key.public_key(), &m).unwrap();
     assert_ne!(c, m);
     assert_eq!(raw_private(&[0x5a; 16], &key, &c).unwrap(), m);

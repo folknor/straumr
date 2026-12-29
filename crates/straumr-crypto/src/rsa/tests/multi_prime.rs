@@ -8,7 +8,7 @@ use straumr_test_support::observed;
 
 /// Big-endian minimal encoding, as the DER encoder wants it.
 fn be_min(v: &BoxedUint) -> Vec<u8> {
-    v.to_be_bytes(v.bit_len().div_ceil(8).max(1))
+    v.minimal_be_bytes()
 }
 
 /// A hand-built PKCS#1 `RSAPrivateKey` blob: `version`, the two-prime

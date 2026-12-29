@@ -20,7 +20,7 @@ fn uint_be<const N: usize>(n: &Uint<N>) -> Vec<u8> {
 }
 
 fn minimal_octets(n: &BoxedUint) -> Vec<u8> {
-    n.to_be_bytes(n.limbs() * 8)
+    n.to_be_bytes(n.limbs() * 8).unwrap()
 }
 
 /// The wipe-on-drop encoders used for private-key export must produce

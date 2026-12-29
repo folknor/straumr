@@ -19,6 +19,7 @@ macro_rules! reviewed {
 }
 
 reviewed! {
+    crate::bignum::WidthError => crate::bignum::WidthError { width: 1 },
     crate::cipher::AeadError => crate::cipher::AeadError::TagMismatch,
     crate::cipher::AeadLengthError => crate::cipher::AeadLengthError::AssociatedData(1),
     crate::cipher::KeyLengthError => crate::cipher::KeyLengthError { expected: 1, actual: 2 },

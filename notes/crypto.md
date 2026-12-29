@@ -110,12 +110,6 @@ Make the choice an input of private assembly, with separate modes for generated 
 
 `pow_bits` takes a secret exponent and an independent public `usize`. Its contract explicitly ignores bits beyond that bound. `pow_bits_pair` accepts two triples and one bound. `raw_private_crt` constructs both bounds from limb counts. Have the factor context prepare a bounded exponentiation job when the exponent is derived. Pairing two jobs can take the maximum of their public widths. Keep the separate full-storage contract of `pow`, including overwide exponents. Never infer a schedule from a secret's significant bits. The partial-window, overwide and dispatched-versus-portable tests in `bignum/boxed_montgomery/tests.rs` are useful independent checks.
 
-## ALG-040 - Writing an integer into too little room panics
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`bignum/boxed.rs` exposes `bit_len()` and accepts a byte count in `to_be_bytes`. The latter and `write_be_bytes` panic on insufficient room. Offer a fallible fixed-width writer with a typed width error and a minimal encoding operation for public integers. Keep the current aggregate overflow check. A caller should not need a separate magnitude scan to avoid a panic.
-
 ## ALG-041 - An unchecked RSA result has the type of a checked one
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

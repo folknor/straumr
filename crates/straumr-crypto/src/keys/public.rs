@@ -336,9 +336,9 @@ mod tests {
     fn rsa_spki_roundtrip() {
         let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
-        pk.modulus().write_be_bytes(&mut n);
+        pk.modulus().write_be_bytes(&mut n).unwrap();
         let mut e = [0u8; 256];
-        pk.exponent().write_be_bytes(&mut e);
+        pk.exponent().write_be_bytes(&mut e).unwrap();
         let key = RsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
@@ -381,9 +381,9 @@ mod tests {
         // Build a real RSA public-key BIT STRING from the test key.
         let pk = rsa_test_key_a().public_key().clone();
         let mut n_bytes = [0u8; 256];
-        pk.modulus().write_be_bytes(&mut n_bytes);
+        pk.modulus().write_be_bytes(&mut n_bytes).unwrap();
         let mut e_bytes = [0u8; 256];
-        pk.exponent().write_be_bytes(&mut e_bytes);
+        pk.exponent().write_be_bytes(&mut e_bytes).unwrap();
         let key = RsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
             crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
@@ -462,9 +462,9 @@ mod tests {
     fn test_rsa_key() -> RsaPublicKey {
         let pk = rsa_test_key_a().public_key().clone();
         let mut n = [0u8; 256];
-        pk.modulus().write_be_bytes(&mut n);
+        pk.modulus().write_be_bytes(&mut n).unwrap();
         let mut e = [0u8; 256];
-        pk.exponent().write_be_bytes(&mut e);
+        pk.exponent().write_be_bytes(&mut e).unwrap();
         RsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),

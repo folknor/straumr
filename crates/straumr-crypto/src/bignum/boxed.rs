@@ -17,6 +17,19 @@ use crate::ct::{Choice, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess};
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// The requested encoding would discard nonzero high bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidthError {
+    /// Requested width in bytes. The magnitude is not exposed.
+    pub width: usize,
+}
+impl core::fmt::Display for WidthError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "integer does not fit in {} bytes", self.width)
+    }
+}
+impl core::error::Error for WidthError {}
+
 // `ConditionallySelectable` (used for the limb-wise select) requires `Copy`,
 // which `Limb` satisfies; `BoxedUint` itself selects via an inherent method.
 
@@ -187,32 +200,24 @@ impl BoxedUint {
         BoxedUint { limbs }
     }
 
-    /// Serializes this integer big-endian into a `len`-byte vector. The value
-    /// must fit; otherwise this would silently drop the high bytes.
-    ///
-    /// # Panics
-    /// Panics if `self` has any significant byte beyond position `len`
-    /// (i.e. the encoded value would not round-trip via [`Self::from_be_bytes`]).
-    pub fn to_be_bytes(&self, len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        self.write_be_bytes(&mut out);
-        out
+    /// Encode a public integer with no leading zeroes. Zero occupies one byte.
+    /// This reveals the magnitude.
+    pub fn minimal_be_bytes(&self) -> Vec<u8> {
+        self.to_be_bytes(self.bit_len().div_ceil(8).max(1))
+            .expect("width from bit length")
     }
 
-    /// Write a zero-padded big-endian value. Panics if it does not fit.
-    pub fn write_be_bytes(&self, out: &mut [u8]) {
+    /// Zero-pad to exactly `len` bytes, refusing truncation.
+    pub fn to_be_bytes(&self, len: usize) -> Result<Vec<u8>, WidthError> {
+        let mut out = vec![0u8; len];
+        self.write_be_bytes(&mut out)?;
+        Ok(out)
+    }
+
+    /// Refuse truncation before changing any output byte. Only the aggregate
+    /// overflow verdict is public, never which high byte was nonzero.
+    pub fn write_be_bytes(&self, out: &mut [u8]) -> Result<(), WidthError> {
         let len = out.len();
-        // Refuse to silently truncate: every limb byte at position >= len
-        // must be zero. Equivalently, `bit_len <= len * 8`. The check runs
-        // in O(limbs) and is unconditional on input size (no secret-dependent
-        // branch), matching the rest of this module's panic style for
-        // misuse (see `from_be_bytes` width assertion in `Uint`).
-        //
-        // The value may be secret (a private-operation result), so the bytes
-        // past `len` are OR-ed together and only that verdict is tested: a
-        // per-byte `pos < len || byte == 0` can be compiled into a branch on
-        // every byte. The verdict is public
-        // - it is a panic on misuse.
         let mut overflow = 0u8;
         for (i, &limb) in self.limbs.iter().enumerate() {
             let le = limb.to_le_bytes();
@@ -223,10 +228,9 @@ impl BoxedUint {
                 }
             }
         }
-        assert!(
-            !crate::ct::declassify(overflow != 0),
-            "BoxedUint::to_be_bytes: value does not fit in {len} bytes"
-        );
+        if crate::ct::declassify(overflow != 0) {
+            return Err(WidthError { width: len });
+        }
         out.fill(0);
         for (i, &limb) in self.limbs.iter().enumerate() {
             let le = limb.to_le_bytes();
@@ -237,6 +241,7 @@ impl BoxedUint {
                 }
             }
         }
+        Ok(())
     }
 
     /// The number of limbs in the current representation.
@@ -563,11 +568,11 @@ mod tests {
     fn byte_roundtrip_and_properties() {
         let bytes = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10];
         let u = BoxedUint::from_be_bytes(&bytes);
-        assert_eq!(u.to_be_bytes(9), bytes);
+        assert_eq!(u.to_be_bytes(9).unwrap(), bytes);
         // Zero-extends on a longer buffer.
         let mut padded = [0u8; 16];
         padded[7..].copy_from_slice(&bytes);
-        assert_eq!(u.to_be_bytes(16), padded);
+        assert_eq!(u.to_be_bytes(16).unwrap(), padded);
 
         assert_eq!(BoxedUint::from_u64(0).bit_len(), 0);
         assert_eq!(BoxedUint::from_u64(1).bit_len(), 1);
@@ -755,8 +760,14 @@ mod tests {
     fn conditional_select_and_ct_eq() {
         let a = BoxedUint::from_u64(0xAAAA);
         let b = BoxedUint::from_u64(0xBBBB);
-        assert_eq!(BoxedUint::conditional_select(&a, &b, Choice::from_bit(1)), a);
-        assert_eq!(BoxedUint::conditional_select(&a, &b, Choice::from_bit(0)), b);
+        assert_eq!(
+            BoxedUint::conditional_select(&a, &b, Choice::from_bit(1)),
+            a
+        );
+        assert_eq!(
+            BoxedUint::conditional_select(&a, &b, Choice::from_bit(0)),
+            b
+        );
 
         assert!(bool::from(a.ct_eq(&BoxedUint::from_limbs(vec![0xAAAA, 0]))));
         assert!(!bool::from(a.ct_eq(&b)));
@@ -777,24 +788,31 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "does not fit in 2 bytes")]
-    fn to_be_bytes_truncation_panics() {
-        // 0x1_0000 = 65536 needs 3 bytes; encoding into 2 must reject.
-        let _ = BoxedUint::from_u64(0x1_0000).to_be_bytes(2);
+    fn fixed_width_refuses_truncation_before_writing() {
+        let n = BoxedUint::from_u64(0x1_0000);
+        let mut out = [7; 2];
+        assert_eq!(n.write_be_bytes(&mut out), Err(WidthError { width: 2 }));
+        assert_eq!(out, [7; 2]);
+        assert_eq!(n.to_be_bytes(2), Err(WidthError { width: 2 }));
+        assert_eq!(n.minimal_be_bytes(), [1, 0, 0]);
+        assert_eq!(BoxedUint::from_u64(0).minimal_be_bytes(), [0]);
     }
 
     #[test]
     fn to_be_bytes_exact_fit_succeeds() {
         // The boundary case: the value uses exactly the supplied byte count.
-        assert_eq!(BoxedUint::from_u64(0xff).to_be_bytes(1), vec![0xff]);
+        assert_eq!(
+            BoxedUint::from_u64(0xff).to_be_bytes(1).unwrap(),
+            vec![0xff]
+        );
         // Larger buffers still zero-pad.
         assert_eq!(
-            BoxedUint::from_u64(0xff).to_be_bytes(4),
+            BoxedUint::from_u64(0xff).to_be_bytes(4).unwrap(),
             vec![0, 0, 0, 0xff]
         );
         // High zero limbs do not trigger the truncation panic.
         let u = BoxedUint::from_limbs(vec![0x42, 0, 0]);
-        assert_eq!(u.to_be_bytes(1), vec![0x42]);
+        assert_eq!(u.to_be_bytes(1).unwrap(), vec![0x42]);
     }
 }
 
