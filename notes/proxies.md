@@ -42,14 +42,6 @@ place is said in the hygiene accounts.
 
 # Logins
 
-## PXY-044 - What a login may use is a set of flags
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-Replace `Selected.configured`, the copied exchange flag and the boolean `uses_credentials` with an identity choice that can only name configured credentials when they exist. Combine provider selection and identity in one callback result. Bind the scheme and proof to the provider output for that step. Currently `Exchange::step` returns optional bytes and separate calls to `proof()` determine disclosure, continuation and refusal. `Plan::Step(None)` means start, `Some` means continue, and finishing reuses the same operation and discards any output. Explicit initial, continuing and final operations would let the last one return only completion or error.
-
-Give `Auth` transitions ownership of the state they consume. `Plan::Start` requires a selected anonymous attempt, Step requires an exchange, and `carry_out` has an internal LoginPlan error for mismatches. `Connect.due`, `retry`, `Phase::Login { last }` and the active attempt encode one continuation in several places. A pending final token should itself identify the operation allowed at zero remaining bytes. A retry should carry either a fresh connection requirement or a body to drain. This removes the duplicate last flag and the possibility of Login without work.
-
 # Connecting through a proxy
 
 ## PXY-065 - Errors know neither their stage nor their domain

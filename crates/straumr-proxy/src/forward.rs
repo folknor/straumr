@@ -295,7 +295,9 @@ impl Forwarded {
             seen
         };
         let anonymous = Attempt::Anonymous(None);
-        let sent = if whole { &used } else { &anonymous };
+        let sent = if whole { used } else { anonymous };
+        let custom = matches!(sent, Attempt::Custom);
+        let unnamed = matches!(sent, Attempt::Anonymous(_));
         let (verdict, plan) = sent.judge(&turn.proxy, &offers, &turn.nonces, &seen);
         if let Some(permit) = &mut turn.permit {
             permit.record(verdict);
@@ -303,8 +305,8 @@ impl Forwarded {
         let login = match verdict {
             LoginVerdict::Exhausted => Login::Exhausted,
             LoginVerdict::Refused => Login::Refused,
-            _ if matches!(sent, Attempt::Custom) => Login::Refused,
-            _ if matches!(sent, Attempt::Anonymous(_)) => Login::Anonymous,
+            _ if custom => Login::Refused,
+            _ if unnamed => Login::Anonymous,
             _ => Login::Inconclusive,
         };
         // HTTP owns replay. Report whether Basic could have been encoded.

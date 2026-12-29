@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use straumr_proxy::{
-    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, LoginToken,
-    Progress, Proof, Proxy, Result, Socks4Reply, SocksReply, Step, Target, drive,
+    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, Progress, Proof,
+    Proxy, Result, Socks4Reply, SocksReply, Step, Target, drive,
 };
 
 /// Hands out canned bytes in pieces of at most `piece`.
@@ -398,11 +398,11 @@ impl Write for Endless {
 /// Answers every request with a token and no progress.
 struct Tokens;
 impl LoginProvider for Tokens {
-    fn uses_credentials(&self, _: &Proxy) -> bool {
-        true
-    }
-    fn wants(&self, _: &Proxy) -> bool {
-        true
+    fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+        Some(
+            straumr_proxy::LoginIdentity::configured(proxy)
+                .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT),
+        )
     }
     fn start(
         &self,
@@ -413,11 +413,17 @@ impl LoginProvider for Tokens {
     }
 }
 impl Exchange for Tokens {
-    fn proof(&self) -> Proof {
-        Proof::Partial
+    fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+        Ok(straumr_proxy::LoginOutput {
+            token: b"t".to_vec().into(),
+            proof: Proof::Partial,
+        })
     }
-    fn step(&mut self, _: Option<&[u8]>) -> std::result::Result<Option<LoginToken>, LoginError> {
-        Ok(Some(b"t".to_vec().into()))
+    fn respond(&mut self, _: &[u8]) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+        self.initial()
+    }
+    fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+        Ok(())
     }
 }
 #[test]
@@ -463,11 +469,15 @@ struct Ntlm(Mutex<Vec<Option<Vec<u8>>>>);
 struct NtlmClient(Arc<Ntlm>, u8);
 struct Provider(Arc<Ntlm>);
 impl LoginProvider for Provider {
-    fn uses_credentials(&self, _: &Proxy) -> bool {
-        true
-    }
-    fn wants(&self, proxy: &Proxy) -> bool {
-        proxy.host() == "p"
+    fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+        if proxy.host() == "p" {
+            Some(
+                straumr_proxy::LoginIdentity::configured(proxy)
+                    .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT),
+            )
+        } else {
+            None
+        }
     }
     fn start(
         &self,
@@ -479,24 +489,36 @@ impl LoginProvider for Provider {
     }
 }
 impl Exchange for NtlmClient {
-    fn proof(&self) -> Proof {
-        if self.1 >= 2 {
-            Proof::Complete
-        } else {
-            Proof::None
-        }
-    }
-    #[expect(
-        clippy::unwrap_in_result,
-        reason = "Poisoning the fake authentication transcript indicates a test failure"
-    )]
-    fn step(
-        &mut self,
-        token: Option<&[u8]>,
-    ) -> std::result::Result<Option<LoginToken>, LoginError> {
-        self.0.0.lock().unwrap().push(token.map(Into::into));
+    fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+        self.0.0.lock().expect("transcript").push(None);
         self.1 += 1;
-        Ok((self.1 < 3).then(|| format!("type{}", self.1 * 2 - 1).into_bytes().into()))
+        Ok(straumr_proxy::LoginOutput {
+            token: b"type1".to_vec().into(),
+            proof: Proof::None,
+        })
+    }
+    fn respond(
+        &mut self,
+        token: &[u8],
+    ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+        self.0
+            .0
+            .lock()
+            .expect("transcript")
+            .push(Some(token.to_vec()));
+        self.1 += 1;
+        Ok(straumr_proxy::LoginOutput {
+            token: b"type3".to_vec().into(),
+            proof: Proof::Complete,
+        })
+    }
+    fn finish(self: Box<Self>, token: &[u8]) -> std::result::Result<(), LoginError> {
+        self.0
+            .0
+            .lock()
+            .expect("transcript")
+            .push(Some(token.to_vec()));
+        Ok(())
     }
 }
 fn ntlm(proxy: &str) -> (Handshake, Arc<Ntlm>) {
@@ -885,10 +907,7 @@ fn active_schemes_do_not_fall_back_to_passwords_or_other_providers() {
 fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
     struct HttpOnly;
     impl LoginProvider for HttpOnly {
-        fn uses_credentials(&self, _: &Proxy) -> bool {
-            panic!("HTTP identity queried for SOCKS")
-        }
-        fn wants(&self, _: &Proxy) -> bool {
+        fn select(&self, _: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
             panic!("HTTP policy queried for SOCKS")
         }
         fn start(

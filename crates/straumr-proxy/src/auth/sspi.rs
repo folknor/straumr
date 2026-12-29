@@ -71,14 +71,19 @@ impl Sspi {
     }
 }
 impl LoginProvider for Sspi {
-    fn wants(&self, proxy: &Proxy) -> bool {
-        self.policy.allows(proxy)
+    fn select(&self, proxy: &Proxy) -> Option<crate::LoginIdentity> {
+        if self.policy.allows(proxy) {
+            Some(
+                crate::LoginIdentity::configured(proxy)
+                    .unwrap_or(crate::LoginIdentity::INDEPENDENT),
+            )
+        } else {
+            None
+        }
     }
-    fn uses_credentials(&self, proxy: &Proxy) -> bool {
-        proxy.credentials.is_some()
-    }
+
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
-        if !self.wants(proxy) {
+        if !self.policy.allows(proxy) {
             return Err(Error::AuthenticationRequired);
         }
         Ok(Box::new(Client::new(
@@ -175,8 +180,31 @@ impl Client {
     }
 }
 impl Exchange for Client {
-    fn proof(&self) -> Proof {
-        self.proof
+    fn initial(&mut self) -> Result<crate::LoginOutput> {
+        self.output(None)
+    }
+    fn respond(&mut self, token: &[u8]) -> Result<crate::LoginOutput> {
+        self.output(Some(token))
+    }
+    fn finish(mut self: Box<Self>, token: &[u8]) -> Result<()> {
+        let reply = self.step(Some(token))?;
+        if !self.done || reply.is_some() {
+            return Err(Error::AuthenticationRejected);
+        }
+        Ok(())
+    }
+}
+impl Client {
+    fn output(&mut self, challenge: Option<&[u8]>) -> Result<crate::LoginOutput> {
+        let token = self.step(challenge)?.ok_or(if challenge.is_some() {
+            Error::AuthenticationRejected
+        } else {
+            Error::AuthenticationRequired
+        })?;
+        Ok(crate::LoginOutput {
+            token,
+            proof: self.proof,
+        })
     }
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>> {
         if self.done {

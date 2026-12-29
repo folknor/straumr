@@ -54,7 +54,7 @@ impl Choice {
     }
 }
 fn needs_password_gate(provider: Option<&crate::auth::Selected>) -> bool {
-    provider.is_none_or(|selected| selected.configured)
+    provider.is_none_or(|selected| selected.identity.is_configured())
 }
 
 type Observer = dyn Fn(&Target, &ConnectError) + Send + Sync;
@@ -780,12 +780,14 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         struct Alternating(AtomicUsize);
         impl LoginProvider for Alternating {
-            fn wants(&self, _: &Proxy) -> bool {
-                self.0.fetch_add(1, SeqCst) == 0
+            fn select(&self, _: &Proxy) -> Option<crate::LoginIdentity> {
+                if self.0.fetch_add(1, SeqCst) == 0 {
+                    Some(crate::LoginIdentity::INDEPENDENT)
+                } else {
+                    None
+                }
             }
-            fn uses_credentials(&self, _: &Proxy) -> bool {
-                false
-            }
+
             fn start(
                 &self,
                 _: crate::LoginScheme,

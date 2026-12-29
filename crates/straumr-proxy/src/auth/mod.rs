@@ -16,7 +16,7 @@ use crate::{
 };
 use std::{fmt, sync::Arc};
 
-pub(crate) use attempt::{Attempt, Plan, Prepared};
+pub(crate) use attempt::{Active, Attempt, Plan, Prepared, PreparedStep};
 pub(crate) use challenge::Challenges;
 pub(crate) use credentials::ConfiguredLogins;
 pub use credentials::Credentials;
@@ -167,12 +167,36 @@ impl From<LoginError> for crate::Error {
 /// the proxy is TLS: a tunnel opens on a 2xx whether or not the proxy sent a
 /// last token, since many leave it out.
 pub trait Exchange: Send {
-    /// Take the proxy's token, or none at the start, and return what to send.
-    /// An error for the token that comes with a 2xx keeps the tunnel shut.
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError>;
+    fn initial(&mut self) -> Result<LoginOutput, LoginError>;
+    fn respond(&mut self, challenge: &[u8]) -> Result<LoginOutput, LoginError>;
+    /// A final server token can only complete or fail this exchange.
+    fn finish(self: Box<Self>, token: &[u8]) -> Result<(), LoginError>;
+}
 
-    /// What the tokens given out so far prove of the user.
-    fn proof(&self) -> Proof;
+/// The proof is a property of the bytes just produced.
+pub struct LoginOutput {
+    pub token: LoginToken,
+    pub proof: Proof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    Configured,
+    Independent,
+}
+/// Whether the provider uses the password guarded by this proxy's login turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginIdentity(Identity);
+impl LoginIdentity {
+    pub const INDEPENDENT: Self = Self(Identity::Independent);
+    pub fn configured(proxy: &Proxy) -> Option<Self> {
+        proxy
+            .has_credentials()
+            .then_some(Self(Identity::Configured))
+    }
+    pub(crate) fn is_configured(self) -> bool {
+        self.0 == Identity::Configured
+    }
 }
 
 /// How far an [`Exchange`] has got with proving who the user is. It decides what the
@@ -194,16 +218,11 @@ pub enum Proof {
 pub trait LoginProvider: Send + Sync {
     /// Whether to log in to this proxy at all. Digest or Basic is then sent
     /// only when the proxy offers none of `schemes`.
-    fn wants(&self, proxy: &Proxy) -> bool;
+    fn select(&self, proxy: &Proxy) -> Option<LoginIdentity>;
     /// What `start` can do, best first.
     fn schemes(&self) -> &[LoginScheme] {
         &[LoginScheme::Negotiate, LoginScheme::Ntlm]
     }
-    /// Whether the logins for this proxy are made with the credentials in `proxy`,
-    /// and not as somebody else, such as the user who is logged on. What becomes of
-    /// a login is remembered for the credentials it was made with, and for others
-    /// not at all.
-    fn uses_credentials(&self, proxy: &Proxy) -> bool;
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>, LoginError>;
 }
 
@@ -212,23 +231,24 @@ pub trait LoginProvider: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct Selected {
     pub provider: Arc<dyn LoginProvider>,
-    pub configured: bool,
+    pub identity: LoginIdentity,
 }
 
 pub(crate) fn provider_for(
     proxy: &Proxy,
     provider: Option<Arc<dyn LoginProvider>>,
 ) -> Option<Selected> {
-    // SOCKS chooses its own wire login. Keep this guard before wants()
+    // SOCKS chooses its own wire login. Keep this guard before select()
     // so a system-identity provider never evaluates a SOCKS endpoint.
     if proxy.scheme().is_socks() || proxy.has_custom_authorization() {
         return None;
     }
-    let provider = provider.filter(|p| p.wants(proxy))?;
-    Some(Selected {
-        configured: provider.uses_credentials(proxy),
-        provider,
-    })
+    let provider = provider?;
+    let identity = provider.select(proxy)?;
+    if identity.is_configured() && !proxy.has_credentials() {
+        return None;
+    }
+    Some(Selected { provider, identity })
 }
 
 /// Whether a token has the first message of NTLM in it, bare or inside of

@@ -173,12 +173,13 @@ impl Elsewhere {
     }
 }
 impl LoginProvider for Elsewhere {
-    fn wants(&self, _: &Proxy) -> bool {
-        true
+    fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+        Some(
+            straumr_proxy::LoginIdentity::configured(proxy)
+                .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT),
+        )
     }
-    fn uses_credentials(&self, _: &Proxy) -> bool {
-        true
-    }
+
     fn start(&self, _: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
         Err(Self::failure(proxy))?
     }

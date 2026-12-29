@@ -182,26 +182,36 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
 /// credentials unjudged as well.
 #[test]
 fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
-    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, LoginToken, Proof};
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
     #[derive(Clone, Copy)]
     struct Mute(Proof);
     impl LoginProvider for Mute {
-        fn wants(&self, _: &Proxy) -> bool {
-            true
+        fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+            Some(
+                straumr_proxy::LoginIdentity::configured(proxy)
+                    .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT),
+            )
         }
-        fn uses_credentials(&self, _: &Proxy) -> bool {
-            true
-        }
+
         fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
             Ok(Box::new(*self))
         }
     }
     impl Exchange for Mute {
-        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
-            Ok(token.is_none().then(|| b"token".to_vec().into()))
+        fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+            Ok(straumr_proxy::LoginOutput {
+                token: b"token".to_vec().into(),
+                proof: self.0,
+            })
         }
-        fn proof(&self) -> Proof {
-            self.0
+        fn respond(
+            &mut self,
+            _: &[u8],
+        ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+            Err(LoginError::AuthenticationRejected)
+        }
+        fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+            Ok(())
         }
     }
     let addr = serve(|mut s| {
@@ -230,25 +240,32 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
 /// refusal. If the proxy wants the password after all, both hold.
 #[test]
 fn a_login_as_somebody_else_leaves_the_password_alone() {
-    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, LoginToken, Proof};
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
     struct Other;
     impl LoginProvider for Other {
-        fn wants(&self, _: &Proxy) -> bool {
-            true
+        fn select(&self, _: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+            Some(straumr_proxy::LoginIdentity::INDEPENDENT)
         }
-        fn uses_credentials(&self, _: &Proxy) -> bool {
-            false
-        }
+
         fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
             Ok(Box::new(Self))
         }
     }
     impl Exchange for Other {
-        fn step(&mut self, _: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
-            Ok(Some(b"token".to_vec().into()))
+        fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+            Ok(straumr_proxy::LoginOutput {
+                token: b"token".to_vec().into(),
+                proof: Proof::Complete,
+            })
         }
-        fn proof(&self) -> Proof {
-            Proof::Complete
+        fn respond(
+            &mut self,
+            _: &[u8],
+        ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+            self.initial()
+        }
+        fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+            Ok(())
         }
     }
     // Takes any token, and no password.
@@ -348,12 +365,15 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
         own: bool,
     }
     impl LoginProvider for Idle {
-        fn wants(&self, _: &Proxy) -> bool {
-            true
+        fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+            Some(if self.own {
+                straumr_proxy::LoginIdentity::configured(proxy)
+                    .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT)
+            } else {
+                straumr_proxy::LoginIdentity::INDEPENDENT
+            })
         }
-        fn uses_credentials(&self, _: &Proxy) -> bool {
-            self.own
-        }
+
         fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
             panic!("the proxy offers no scheme of a provider's");
         }
@@ -455,7 +475,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
 /// that it was made with, and only a denial is.
 #[test]
 fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
-    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, LoginToken, Proof};
+    use straumr_proxy::{Exchange, LoginError, LoginProvider, LoginScheme, Proof};
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fails {
         Start,
@@ -481,12 +501,15 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
         }
     }
     impl LoginProvider for Local {
-        fn wants(&self, _: &Proxy) -> bool {
-            true
+        fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+            Some(if self.own {
+                straumr_proxy::LoginIdentity::configured(proxy)
+                    .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT)
+            } else {
+                straumr_proxy::LoginIdentity::INDEPENDENT
+            })
         }
-        fn uses_credentials(&self, _: &Proxy) -> bool {
-            self.own
-        }
+
         fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
             self.asked.fetch_add(1, SeqCst);
             if self.at == Fails::Start {
@@ -496,18 +519,27 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
         }
     }
     impl Exchange for Local {
-        fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
-            if self.at == Fails::First || token.is_some() {
+        fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+            if self.at == Fails::First {
                 return Err(self.failure());
             }
-            Ok(Some(b"token".to_vec().into()))
+            Ok(straumr_proxy::LoginOutput {
+                token: b"token".to_vec().into(),
+                proof: if self.at == Fails::Done {
+                    Proof::Complete
+                } else {
+                    Proof::Partial
+                },
+            })
         }
-        fn proof(&self) -> Proof {
-            if self.at == Fails::Done {
-                Proof::Complete
-            } else {
-                Proof::Partial
-            }
+        fn respond(
+            &mut self,
+            _: &[u8],
+        ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+            Err(self.failure())
+        }
+        fn finish(self: Box<Self>, _: &[u8]) -> std::result::Result<(), LoginError> {
+            Err(self.failure())
         }
     }
     let addr = serve(|mut s| {
@@ -592,12 +624,14 @@ fn provider_selection_and_password_admission_use_one_decision() {
     // A policy update becomes visible on the next lookup.
     struct Changing(AtomicBool);
     impl LoginProvider for Changing {
-        fn wants(&self, _: &Proxy) -> bool {
-            self.0.swap(true, SeqCst)
+        fn select(&self, _: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+            if self.0.swap(true, SeqCst) {
+                Some(straumr_proxy::LoginIdentity::INDEPENDENT)
+            } else {
+                None
+            }
         }
-        fn uses_credentials(&self, _: &Proxy) -> bool {
-            false
-        }
+
         fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
             panic!("no provider scheme offered");
         }

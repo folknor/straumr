@@ -21,7 +21,7 @@ use straumr_crypto::{
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_proxy::{
     Error, Exchange, Handshake, HttpViolation, InvalidInput, Limits, LoginError, LoginProvider,
-    LoginScheme, LoginToken, Proof, Proxy, ProxyViolation, Step,
+    LoginScheme, Proof, Proxy, ProxyViolation, Step,
 };
 
 const AUTHORITY: &str = "t.example:443";
@@ -110,15 +110,18 @@ struct Provider {
     log: Log,
 }
 impl LoginProvider for Provider {
-    fn wants(&self, _: &Proxy) -> bool {
-        true
+    fn select(&self, proxy: &Proxy) -> Option<straumr_proxy::LoginIdentity> {
+        Some(if self.settings.configured {
+            straumr_proxy::LoginIdentity::configured(proxy)
+                .unwrap_or(straumr_proxy::LoginIdentity::INDEPENDENT)
+        } else {
+            straumr_proxy::LoginIdentity::INDEPENDENT
+        })
     }
     fn schemes(&self) -> &[LoginScheme] {
         self.settings.schemes
     }
-    fn uses_credentials(&self, _: &Proxy) -> bool {
-        self.settings.configured
-    }
+
     fn start(&self, scheme: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
         note(&self.log, Event::Start(scheme));
         Ok(Box::new(Steps {
@@ -135,16 +138,28 @@ struct Steps {
     taken: u8,
 }
 impl Exchange for Steps {
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>, LoginError> {
-        note(&self.log, Event::Step(token.map(<[u8]>::to_vec)));
+    fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+        note(&self.log, Event::Step(None));
         self.taken += 1;
-        Ok(Some(provided(self.taken).into()))
+        Ok(straumr_proxy::LoginOutput {
+            token: provided(self.taken).into(),
+            proof: self.proof,
+        })
     }
-    fn proof(&self) -> Proof {
-        match self.taken {
-            0 => Proof::None,
-            _ => self.proof,
-        }
+    fn respond(
+        &mut self,
+        token: &[u8],
+    ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
+        note(&self.log, Event::Step(Some(token.to_vec())));
+        self.taken += 1;
+        Ok(straumr_proxy::LoginOutput {
+            token: provided(self.taken).into(),
+            proof: self.proof,
+        })
+    }
+    fn finish(self: Box<Self>, token: &[u8]) -> std::result::Result<(), LoginError> {
+        note(&self.log, Event::Step(Some(token.to_vec())));
+        Ok(())
     }
 }
 

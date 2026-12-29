@@ -165,10 +165,7 @@ enum Phase {
     },
     Flush,
     Read,
-    Login {
-        /// The proxy has said all it has to, so no budget for its replies matters.
-        last: bool,
-    },
+    Login(Box<connect::Due>),
     Reconnect(SecretBuf),
     Open,
     Failed,
@@ -255,7 +252,7 @@ impl Handshake {
                 Step::Receive(needed.min(self.left))
             }
             Phase::Flush => Step::Flush,
-            Phase::Login { .. } => Step::Login,
+            Phase::Login(_) => Step::Login,
             Phase::Reconnect(_) => Step::Reconnect,
             Phase::Open => Step::Open,
             Phase::Failed => Step::Failed,
@@ -293,8 +290,11 @@ impl Handshake {
     /// Prepare the answer to the proxy's challenge. An error is final.
     pub fn log_in(&mut self) -> Result<()> {
         self.observation = Observation::default();
-        let result = match (&self.phase, &mut self.protocol) {
-            (Phase::Login { .. }, Protocol::Connect(h)) => h.log_in(),
+        let result = match (
+            std::mem::replace(&mut self.phase, Phase::Failed),
+            &mut self.protocol,
+        ) {
+            (Phase::Login(due), Protocol::Connect(h)) => h.log_in(*due),
             _ => Err(Error::Misuse(crate::Misuse::OutOfOrder)),
         };
         self.settle(result)
@@ -327,7 +327,10 @@ impl Handshake {
 
     fn settle(&mut self, result: Result<Phase>) -> Result<()> {
         let result = result.and_then(|phase| {
-            if self.left == 0 && !matches!(phase, Phase::Open | Phase::Login { last: true }) {
+            if self.left == 0
+                && !matches!(phase, Phase::Open)
+                && !matches!(&phase,Phase::Login(due) if matches!(**due,connect::Due::Finish{..}))
+            {
                 return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
             }
             self.observation.awaiting_input = matches!(phase, Phase::Read);
@@ -386,7 +389,7 @@ impl Handshake {
     /// The next step of the login is one with the proxy's credentials.
     pub(crate) fn needs_credentials(&self) -> bool {
         match (&self.phase, &self.protocol) {
-            (Phase::Login { .. }, Protocol::Connect(h)) => h.needs_credentials(),
+            (Phase::Login(due), Protocol::Connect(_)) => due.needs_credentials(),
             _ => false,
         }
     }

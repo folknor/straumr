@@ -118,7 +118,7 @@ pub enum Error {
     },
     /// A `LoginProvider`, or whom it asked, such as a domain controller, refused the
     /// login. The proxy did not. It is remembered like a refusal by the proxy if the
-    /// provider [uses](crate::LoginProvider::uses_credentials) the credentials
+    /// provider [uses](crate::LoginProvider::select) the credentials
     /// of the proxy.
     LoginDenied(Box<dyn std::error::Error + Send + Sync>),
     /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What

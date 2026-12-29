@@ -62,18 +62,18 @@ impl std::fmt::Debug for Ntlm {
     }
 }
 impl LoginProvider for Ntlm {
-    fn wants(&self, proxy: &Proxy) -> bool {
-        proxy.credentials.is_some() && self.policy.allows(proxy)
+    fn select(&self, proxy: &Proxy) -> Option<crate::LoginIdentity> {
+        crate::LoginIdentity::configured(proxy).filter(|_| self.policy.allows(proxy))
     }
-    fn uses_credentials(&self, _: &Proxy) -> bool {
-        true
-    }
+
     fn schemes(&self) -> &[LoginScheme] {
         &[LoginScheme::Ntlm]
     }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
         match (scheme, &proxy.credentials) {
-            (LoginScheme::Ntlm, _) if !self.wants(proxy) => Err(Error::AuthenticationRequired),
+            (LoginScheme::Ntlm, _) if !self.policy.allows(proxy) => {
+                Err(Error::AuthenticationRequired)
+            }
             (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::with_sources(
                 login,
                 std::sync::Arc::clone(&self.entropy),
@@ -178,20 +178,22 @@ impl Client {
     }
 }
 impl Exchange for Client {
-    fn proof(&self) -> Proof {
-        // The first message is the same for every user.
-        match self.state {
-            State::ProofIssued => Proof::Complete,
-            State::Negotiating | State::Failed => Proof::None,
-        }
-    }
-    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<LoginToken>> {
+    fn initial(&mut self) -> Result<crate::LoginOutput> {
         if !matches!(self.state, State::Negotiating) {
-            return Ok(None);
+            return Err(Error::AuthenticationRequired);
         }
-        let Some(challenge) = token else {
-            return Ok(Some(self.negotiate.clone().into()));
-        };
+        Ok(crate::LoginOutput {
+            token: self.negotiate.clone().into(),
+            proof: Proof::None,
+        })
+    }
+    fn finish(self: Box<Self>, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn respond(&mut self, challenge: &[u8]) -> Result<crate::LoginOutput> {
+        if !matches!(self.state, State::Negotiating) {
+            return Err(Error::AuthenticationRejected);
+        }
         let mut client = [0u8; 8];
         super::draw(self.entropy.as_ref(), &mut client).map_err(Error::Entropy)?;
         self.state = State::Failed;
@@ -202,7 +204,10 @@ impl Exchange for Client {
             filetime(straumr_time::unix(self.clock.as_ref())),
         )?;
         self.state = State::ProofIssued;
-        Ok(Some(token))
+        Ok(crate::LoginOutput {
+            token,
+            proof: Proof::Complete,
+        })
     }
 }
 
@@ -585,22 +590,21 @@ mod tests {
     #[test]
     fn a_failed_challenge_gives_out_no_proof() {
         let mut c = spec_client();
-        assert!(c.step(None).unwrap().is_some());
-        assert!(c.step(Some(&[])).is_err());
-        assert_eq!(c.proof(), Proof::None);
-        assert!(c.step(Some(&spec_challenge())).unwrap().is_none());
-        assert_eq!(c.proof(), Proof::None);
+        assert_eq!(c.initial().unwrap().proof, Proof::None);
+        assert!(c.respond(&[]).is_err());
+        assert!(matches!(c.state, State::Failed));
+        assert!(c.respond(&spec_challenge()).is_err());
+        assert!(matches!(c.state, State::Failed));
     }
 
     #[test]
     fn negotiate_then_authenticate_once() {
         let mut c = spec_client();
-        let first = c.step(None).unwrap().unwrap();
+        let first = c.initial().unwrap().token;
         assert_eq!(&first[..12], b"NTLMSSP\0\x01\0\0\0");
         assert_eq!(u32::from_le_bytes(first[12..16].try_into().unwrap()), FLAGS);
-        assert!(c.step(Some(&spec_challenge())).unwrap().is_some());
-        assert_eq!(c.proof(), Proof::Complete);
-        assert!(c.step(Some(&spec_challenge())).unwrap().is_none());
+        assert_eq!(c.respond(&spec_challenge()).unwrap().proof, Proof::Complete);
+        assert!(c.respond(&spec_challenge()).is_err());
     }
 
     #[test]

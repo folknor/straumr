@@ -43,7 +43,8 @@ pub(crate) use straumr_http::tls;
 
 pub use crate::auth::LoginVerdict;
 pub use crate::auth::{
-    Credentials, Exchange, LoginError, LoginPolicy, LoginProvider, LoginScheme, Ntlm, Proof,
+    Credentials, Exchange, LoginError, LoginIdentity, LoginOutput, LoginPolicy, LoginProvider,
+    LoginScheme, Ntlm, Proof,
 };
 #[cfg(windows)]
 pub use crate::auth::{Sspi, SspiFailure, SspiOperation};
