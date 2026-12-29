@@ -33,9 +33,7 @@ The bench argument reader now classifies missing, non-Unicode text, malformed nu
 
 ## KIT-002 - Parameters of the benches are described several times
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The same SFTP driver, transport, clock, server override, RTT and chunk/window descriptions recur across tables. Defaults live variously in help prose and Lua, with conversion from MiB, GiB or KiB before Rust sees bytes. The child and brokkr need independent validation because a child can run directly and an older revision can be measured. Define the units, choices, conditional defaults and ranges in one machine-readable inventory. Generate the shared parameter groups and Rust readers or compare normalized plans in a pre-test script. Keep tests for historical argument omission, such as the optional idle driver, and bump the bench version on a change of measured work.
+SFTP now shares driver, server override, clock, transport and transfer parameter groups. The idle driver deliberately remains optional for historical children. The per-workload RTT requirements, conditional defaults and conversions from MiB, GiB or KiB in Lua still lack an inventory checked against the direct Rust argument readers.
 
 ## KIT-006 - The times of the benches have no plan
 
