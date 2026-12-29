@@ -13,9 +13,8 @@ use crate::h2::hpack::HpackError;
 /// socket.
 ///
 /// [`is_abuse`](Self::is_abuse) says whether a budget was crossed (a
-/// `CONTINUATION` flood, a control frame flood, a peer that sends
-/// but does not read): what a connection gate should count against the
-/// address. Every other refusal but `Closed` is a protocol violation, which no
+/// `CONTINUATION` flood, a control frame flood or too many queued answers).
+/// A backlog can also reflect local scheduling or a stalled transport. Every other refusal but `Closed` is a protocol violation, which no
 /// correct peer commits either; a gate may count those too. Too many resets are
 /// no error, since a correct peer can get there: see
 /// [`Event::ResetsSpent`](super::Event::ResetsSpent).
@@ -60,7 +59,7 @@ impl ConnError {
             ConnErrorKind::ContinuationFlood
             | ConnErrorKind::HeaderBlockTooLarge
             | ConnErrorKind::ControlFlood
-            | ConnErrorKind::OutputBacklog => ErrorCode::ENHANCE_YOUR_CALM,
+            | ConnErrorKind::OutputBacklog { .. } => ErrorCode::ENHANCE_YOUR_CALM,
             ConnErrorKind::Closed { code } => *code,
             ConnErrorKind::Preface | ConnErrorKind::Protocol(_) => ErrorCode::PROTOCOL_ERROR,
         }
@@ -74,7 +73,7 @@ impl ConnError {
             ConnErrorKind::ContinuationFlood
                 | ConnErrorKind::HeaderBlockTooLarge
                 | ConnErrorKind::ControlFlood
-                | ConnErrorKind::OutputBacklog
+                | ConnErrorKind::OutputBacklog { .. }
         )
     }
 }
@@ -97,8 +96,8 @@ impl fmt::Display for ConnError {
             }
             ConnErrorKind::HeaderBlockTooLarge => f.write_str("field block over its byte budget"),
             ConnErrorKind::ControlFlood => f.write_str("too many control frames for the work done"),
-            ConnErrorKind::OutputBacklog => {
-                f.write_str("the peer sends frames that need answers but does not read them")
+            ConnErrorKind::OutputBacklog { queued, limit } => {
+                write!(f, "{queued} answers pending in the output (limit {limit})")
             }
             ConnErrorKind::Closed { code } => write!(f, "closed by the application ({code})"),
         }
@@ -149,7 +148,12 @@ pub enum ConnErrorKind {
     /// Budget: answers to the peer's frames (`PING` and `SETTINGS`
     /// acknowledgments, resets, window updates, and responses to requests it
     /// has reset) piled up unread in the output.
-    OutputBacklog,
+    OutputBacklog {
+        /// Answers still awaiting output consumption.
+        queued: usize,
+        /// Maximum configured pending answers.
+        limit: u32,
+    },
     /// The application closed the connection with this code.
     Closed {
         /// The code sent.

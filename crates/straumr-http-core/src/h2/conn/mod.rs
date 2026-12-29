@@ -1466,7 +1466,7 @@ impl<R: Role> Connection<R> {
     /// was full, [`poll`](Self::poll) can have an [`Event::Writable`] now,
     /// without any new input.
     pub fn consume_output(&mut self, n: usize) {
-        let full = !self.has_data_room();
+        let full = self.data_room() == 0;
         let n = n.min(self.out.len());
         if R::CLIENT {
             while self.begun < n {
@@ -1511,8 +1511,16 @@ impl<R: Role> Connection<R> {
         self.consumed + self.out.len() as u64
     }
 
-    fn has_data_room(&self) -> bool {
-        (self.config.max_output as usize).saturating_sub(self.out.len()) > frame::HEADER_LEN
+    fn data_room(&self) -> usize {
+        let max_frame = self.peer.max_frame_size as usize;
+        // Each complete frame and the last partial one need their own header.
+        let room = (self.config.max_output as usize).saturating_sub(self.out.len());
+        let full = max_frame + frame::HEADER_LEN;
+        (room / full) * max_frame + (room % full).saturating_sub(frame::HEADER_LEN)
+    }
+
+    fn can_write_data(&self) -> bool {
+        self.send_window > 0 && self.data_room() != 0
     }
 
     fn next_writable(&mut self) -> Option<StreamId> {
@@ -1522,7 +1530,7 @@ impl<R: Role> Connection<R> {
         let ready = |(&id, s): (&u32, &mut Stream<R::StreamState>)| s.take_writable().then_some(id);
         let last = self.last_writable;
         let mut next = None;
-        if self.send_window > 0 && self.has_data_room() {
+        if self.can_write_data() {
             next = self
                 .streams
                 .range_mut(last.saturating_add(1)..)
@@ -1953,7 +1961,10 @@ impl<R: Role> Connection<R> {
 
     fn check_backlog(&self) -> Result<(), Fail> {
         if self.unread_answers.len() > self.config.unread_limit() as usize {
-            return Err(ConnErrorKind::OutputBacklog);
+            return Err(ConnErrorKind::OutputBacklog {
+                queued: self.unread_answers.len(),
+                limit: self.config.unread_limit(),
+            });
         }
         Ok(())
     }
@@ -2553,7 +2564,7 @@ impl<R: Role> Connection<R> {
                         stream,
                     }));
                 }
-                let room = self.has_data_room();
+                let room = self.can_write_data();
                 let Some(s) = self.streams.get_mut(&stream.value()) else {
                     // It gives back what was sent before the stream closed. A
                     // stream that closed unused cannot be told from one that
@@ -2565,7 +2576,7 @@ impl<R: Role> Connection<R> {
                 }
                 let paid = self.ledger.update()?;
                 s.send_window += inc;
-                if room && self.send_window > 0 && s.take_writable() {
+                if room && s.take_writable() {
                     return Ok((Step::Writable(stream), paid));
                 }
                 Ok((Step::Nothing, paid))
@@ -2856,10 +2867,7 @@ impl<R: Role> Connection<R> {
             return Err(SendError::Closed);
         }
         let max_frame = self.peer.max_frame_size as usize;
-        // Each complete frame and the last partial one need their own header.
-        let room = (self.config.max_output as usize).saturating_sub(self.out.len());
-        let full = max_frame + frame::HEADER_LEN;
-        let payload = (room / full) * max_frame + (room % full).saturating_sub(frame::HEADER_LEN);
+        let payload = self.data_room();
         let conn_window = usize::try_from(self.send_window.max(0)).unwrap_or(0);
         let s = self
             .streams

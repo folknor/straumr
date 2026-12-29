@@ -264,7 +264,13 @@ fn test_attack_ping_without_reading() {
     );
     let no_control = Config::new().control_budget(u32::MAX, u32::MAX);
     let (evs, out) = attack(no_control);
-    assert_eq!(evs, [Ev::Error(ConnErrorKind::OutputBacklog)]);
+    assert_eq!(
+        evs,
+        [Ev::Error(ConnErrorKind::OutputBacklog {
+            queued: 1001,
+            limit: 1000
+        })]
+    );
     assert!(out < 1100 * 17 + 100, "{out}");
     let (evs, out) = attack(no_control.try_max_unread_answers(u32::MAX).unwrap());
     assert!(evs.is_empty());
@@ -339,7 +345,9 @@ fn test_attack_requests_without_reading() {
     assert_eq!(error, ConnErrorKind::ControlFlood);
     assert!(out < 20_000, "{out}");
     let (error, out) = attack(true);
-    assert_eq!(error, ConnErrorKind::OutputBacklog);
+    assert!(
+        matches!(error, ConnErrorKind::OutputBacklog { queued, limit } if queued > limit as usize)
+    );
     assert!(out < 20_000, "{out}");
 }
 
@@ -392,7 +400,9 @@ fn test_attack_data_without_reading() {
     };
     assert_eq!(upload(true), Ok(()));
     let (error, out) = upload(false).unwrap_err();
-    assert_eq!(error, ConnErrorKind::OutputBacklog);
+    assert!(
+        matches!(error, ConnErrorKind::OutputBacklog { queued, limit } if queued > limit as usize)
+    );
     // At most 12 updates of 13 bytes, and the GOAWAY.
     assert!(out <= 12 * 13 + 17, "{out}");
 }

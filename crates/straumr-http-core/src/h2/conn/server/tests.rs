@@ -1744,7 +1744,10 @@ fn an_answer_that_was_read_no_longer_counts() {
     conn.consume_output(ping.len() - 1);
     assert_eq!(
         run(&mut conn, &ping),
-        [Ev::Error(ConnErrorKind::OutputBacklog)]
+        [Ev::Error(ConnErrorKind::OutputBacklog {
+            queued: 3,
+            limit: 2
+        })]
     );
 }
 

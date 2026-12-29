@@ -461,12 +461,6 @@ Give a typed rejection disposition the only mapping to code and event sequence. 
 
 `ConnError::code` and `ConnError::is_abuse` each list ContinuationFlood, HeaderBlockTooLarge, ControlFlood and OutputBacklog. The client's H2Engine::poll separately enumerates the same group for limit reporting, with a protocol fallback. The four agree today. Introduce ConnErrorKind::Budget with those four reasons and derive the common classification and wire code there. Do not infer the classification from the numeric code, since an application close can supply that code too. Preserve the exact budget in the adapter. It currently merges compressed block bytes and decoded list size into ResponseHeaderList, distinguishable only via the source. Likewise the adapter treats any non-Interim over-limit response as a list limit. Use a response-specific limit type. Include actual limit and observed count where available, as OverLimit already does for the configured bound.
 
-## MSG-063 - A backlog is described as a fault of the peer
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**A backlog observation is presented as a cause.** `ConnError::Display` says the peer does not read answers. The engine sees only outstanding positions relative to `consume_output`. Scheduling or a stalled local writer can leave the same queue. Report the observed count and limit, as the client text already describes waiting answers. Test the wording and fields with an intentionally undrained output. Keep reporting in the drivers, where connection identity is available.
-
 ## MSG-064 - What a frame may do on a stream is worked out in different orders
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -500,12 +494,6 @@ Separate wire DATA octets (including padding), content octets and credit. `Strea
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `Ordered<T>` indexes both reset sequence numbers and absolute output byte positions as u64. Parameterize the order key. Use OutputEnd for consumed, ended_at, acknowledgments, answer positions and closing slots, a different sequence for reset_order and a block ID for Receiving::Fields. Rename ended_at to last_output_end since informational heads and partial DATA update it too. Keep relative buffer offsets such as begun separate.
-
-## MSG-069 - Whether there is room for data is computed twice
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`Connection::has_data_room` and send_data separately compute whether another payload byte fits. next_writable and the stream WindowUpdate arm each combine output room, connection credit and Stream::take_writable. They agree on the one-byte threshold. Let the output queue quote writable payload capacity and one scheduler claim a waiting stream. Empty ends and control frames deliberately bypass the DATA budget.
 
 ## MSG-070 - A client's own limit on streams has no single place
 

@@ -514,7 +514,10 @@ fn an_error_of_the_connection_is_all_that_is_told() {
     let mut c = Client::new();
     // The acknowledgment of the settings is the one answer.
     assert_eq!(run(&mut conn, &c.get(1, "/").take()).len(), 1);
-    let end = [Ev::Error(ConnErrorKind::OutputBacklog)];
+    let end = [Ev::Error(ConnErrorKind::OutputBacklog {
+        queued: 2,
+        limit: 1,
+    })];
     assert_eq!(run(&mut conn, &zero_update(1)), end);
     assert_eq!(run(&mut conn, b""), end);
 }
@@ -789,7 +792,18 @@ fn unread_answers_are_allowed_up_to_their_limit() {
     ] {
         let (mut conn, _) = open(config);
         assert!(run(&mut conn, &ping().repeat(limit)).is_empty());
-        let end = [Ev::Error(ConnErrorKind::OutputBacklog)];
+        let kind = ConnErrorKind::OutputBacklog {
+            queued: limit + 1,
+            limit: u32::try_from(limit).unwrap(),
+        };
+        assert_eq!(
+            ConnError::new(kind).to_string(),
+            format!(
+                "{} answers pending in the output (limit {limit})",
+                limit + 1
+            )
+        );
+        let end = [Ev::Error(kind)];
         assert_eq!(run(&mut conn, &ping()), end);
     }
 }
@@ -816,7 +830,10 @@ fn abandoned_responses_are_bounded_while_unread() {
     begin(&mut conn, &c.get(3, "/").take(), 3);
     assert_eq!(
         run(&mut conn, &rst(3)),
-        [Ev::Error(ConnErrorKind::OutputBacklog)]
+        [Ev::Error(ConnErrorKind::OutputBacklog {
+            queued: 2,
+            limit: 1
+        })]
     );
 
     // Nor does giving it up here free its place.
@@ -855,7 +872,10 @@ fn released_credit_counts_at_the_next_data() {
     assert!(run(&mut conn, &[]).is_empty());
     assert_eq!(
         run(&mut conn, &c.data(1, b"x", false).take()),
-        [Ev::Error(ConnErrorKind::OutputBacklog)]
+        [Ev::Error(ConnErrorKind::OutputBacklog {
+            queued: 2,
+            limit: 1
+        })]
     );
 }
 

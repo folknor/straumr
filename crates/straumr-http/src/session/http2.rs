@@ -204,7 +204,9 @@ impl Engine for H2Engine {
                     ErrorKind::Limit(LimitKind::H2Continuations)
                 }
                 conn::ConnErrorKind::ControlFlood => ErrorKind::Limit(LimitKind::H2ControlFrames),
-                conn::ConnErrorKind::OutputBacklog => ErrorKind::Limit(LimitKind::H2UnreadAnswers),
+                conn::ConnErrorKind::OutputBacklog { .. } => {
+                    ErrorKind::Limit(LimitKind::H2UnreadAnswers)
+                }
                 conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised) => {
                     self.raised = true;
                     ErrorKind::Protocol
