@@ -400,8 +400,10 @@ impl Outbox {
             let ready = match self.socket.wait_for_room(left) {
                 Ok(ready) => ready,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                // What is wrong with the socket, the next write to it says.
-                Err(_) => true,
+                Err(error) => {
+                    let now = self.now();
+                    return Err(self.fail_locked(self.lock(), error, now));
+                }
             };
             // real-time: as above.
             vain.waited(ready, start.elapsed());

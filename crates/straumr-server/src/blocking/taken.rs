@@ -192,8 +192,6 @@ impl Taken<'_> {
             let ready = match self.socket.wait(flags, step) {
                 Ok(ready) => ready,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                // Some systems say this of `poll` itself, for want of memory.
-                Err(e) if e.kind() == ErrorKind::WouldBlock => true,
                 Err(e) => return Err(for_application(e)),
             };
             // real-time: as above.
@@ -228,11 +226,7 @@ impl Watch for BothWays {
         thread::sleep(length.min(most));
     }
     fn wait(&self, end: Deadline) -> io::Result<bool> {
-        match self.socket.wait(input(true), self.step(end)) {
-            // For want of memory, as above.
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(true),
-            waited => waited,
-        }
+        self.socket.wait(input(true), self.step(end))
     }
 }
 

@@ -101,20 +101,6 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 # What a wait proves
 
-## WAIT-017 - An error of poll is readiness in one loop and a failure in another
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`socket.rs::complete` and `BothWays::wait`, and the server's `blocking/taken.rs::Taken::complete` and `BothWays::wait`, each translate poll's `WouldBlock` to readiness for a retry. The server's `blocking/endpoint.rs::once_ready` propagates it. This is a local resource failure according to the comments. It can appear as socket backpressure, with no original cause, and persist indefinitely when time is off. Unix `OnSocket::pause` also discards **every** error from polling the empty descriptor set. A permanent failure of that pause removes the protection against spinning.
-
-Give `sockets` one poll result that distinguishes readiness, elapsed time, interruption, resource pressure and permanent failure. Keep the driver's stop and clock checks outside. Require an explicit decision on sustained pressure, preserve the OS error and report a transition if recovery is silent. Make pause fallible. Script repeated pressure, interruption and a permanent pause error in both drivers. Check that pausing still respects the remaining budget.
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`socket::complete`, `socket::BothWays::wait`, server `blocking/taken.rs::Taken::complete` and its `BothWays::wait` all translate WouldBlock from poll into apparent readiness. The direct loops handle Interrupted locally and the two watches leave that to `exchange`. All four agree. Server `web/outbox.rs::room` treats **every** other poll error as readiness so a write can diagnose it. Server `blocking/endpoint.rs`'s single wait and `tls/stream.rs`'s wait also have callers that need raw errors. Preserve a raw wait and add one exhaustive adapter for retrying callers with an explicit option to defer other failures to the write. Use named outcomes for readiness, elapsed slice and interruption. A bool currently crosses `sockets::wait`, `Steps`, `Watch` and `Vain::waited`.
-
-`Vain` owns the two-fast-wakes threshold. The action after that threshold is scattered. `socket::complete` pauses then polls again if time remains, as scripted in `readiness_that_leads_nowhere_does_not_spin`. `waits::exchange`, server `Taken::complete` and `web/outbox.rs::room` pause then retry the operation immediately. They already differ. A new poll can delay observing a change which does not generate readiness, precisely the reason for periodic writes on Unix sockets. The server's direct Taken loop measures real elapsed time and uses its 1 ms PAUSE. Its exchange measures on Watch::now, uses time's 10 ms PACE threshold and caps a real pause at PAUSE. WS `dial/blocking.rs::Woken` uses its clock for both. Make the elapsed clock and pause cap explicit adapter policy and let one pacing state machine choose wait versus pause-then-attempt. Keep driver-specific checks after each action.
-
 ## WAIT-018 - Which failure wins if a read also finds lost output is decided in several places
 
 *Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*

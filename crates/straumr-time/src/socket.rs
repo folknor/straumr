@@ -334,11 +334,7 @@ impl<S: Socket> Watch for BothWays<S> {
             return Ok(true);
         };
         // What no wait for room is told of, the next attempt finds out.
-        match wait(&*socket, READABLE | PollFlags::OUT, self.left(end)) {
-            // Some systems say this of `poll` itself, for want of memory.
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(true),
-            waited => waited,
-        }
+        wait(&*socket, READABLE | PollFlags::OUT, self.left(end))
     }
 }
 
@@ -386,7 +382,7 @@ trait Steps<T> {
     /// Until the socket may be ready, `limit` at most. False can come back early.
     fn wait(&mut self, limit: Duration) -> io::Result<bool>;
     /// Leave the socket alone. It can end early.
-    fn pause(&mut self, length: Duration);
+    fn pause(&mut self, length: Duration) -> io::Result<()>;
 }
 
 /// Attempts until one says more than "not now", or `end` has passed. An interruption
@@ -429,7 +425,12 @@ fn complete<T>(
             return not_now();
         }
         if vain.failed() {
-            steps.pause(PACE.min(end.left(steps.now())));
+            if let Err(error) = steps.pause(PACE.min(end.left(steps.now()))) {
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(crate::sockets::poll_failure(error));
+            }
         }
         let start = steps.now();
         let left = end.left(start);
@@ -439,9 +440,7 @@ fn complete<T>(
         let ready = match steps.wait(left) {
             Ok(ready) => ready,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            // Some systems say this of `poll` itself, for want of memory.
-            Err(error) if error.kind() == ErrorKind::WouldBlock => true,
-            Err(error) => return Err(error),
+            Err(error) => return Err(crate::sockets::poll_failure(error)),
         };
         vain.waited(ready, steps.now().saturating_duration_since(start));
     }
@@ -464,14 +463,15 @@ impl<T, S: Socket, F: FnMut(&S) -> io::Result<T>> Steps<T> for OnSocket<'_, S, F
     fn wait(&mut self, limit: Duration) -> io::Result<bool> {
         wait(self.socket, self.flags, limit)
     }
-    fn pause(&mut self, length: Duration) {
+    fn pause(&mut self, length: Duration) -> io::Result<()> {
         // A sleep of the standard library goes on after a signal.
         #[cfg(unix)]
         // real-time: so does `now`.
-        poll(&mut [], Some(&timespec(length))).ok();
+        poll(&mut [], Some(&timespec(length)))?;
         #[cfg(not(unix))]
         // real-time: so does `now`.
         std::thread::sleep(length);
+        Ok(())
     }
 }
 
@@ -492,6 +492,7 @@ mod tests {
         Wait(u32, Result<bool, ErrorKind>),
         /// How much was asked for, and how much came of it.
         Pause(u32, u32),
+        PauseFailed(ErrorKind),
         /// The process does not run for a while.
         Gap(u32),
     }
@@ -536,13 +537,17 @@ mod tests {
             self.pass(length);
             result.map_err(io::Error::from)
         }
-        fn pause(&mut self, limit: Duration) {
+        fn pause(&mut self, limit: Duration) -> io::Result<()> {
             let step = self.next();
+            if let Does::PauseFailed(kind) = step {
+                return Err(kind.into());
+            }
             let Pause(asked, length) = step else {
                 panic!("a pause in place of {step:?}")
             };
             assert_eq!(limit, MS * asked);
             self.pass(length);
+            Ok(())
         }
     }
 
@@ -689,6 +694,39 @@ mod tests {
     }
 
     #[test]
+    fn readiness_errors_are_not_backpressure() {
+        let lie = Wait(0, Ok(true));
+        assert_eq!(
+            run(100, true, &[NOT_NOW, Wait(0, Err(WouldBlock))]).0,
+            Err(ErrorKind::Other)
+        );
+        let error = crate::sockets::poll_failure(WouldBlock.into());
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            WouldBlock
+        );
+        for (error, expected) in [
+            (WouldBlock, ErrorKind::Other),
+            (ErrorKind::InvalidInput, ErrorKind::InvalidInput),
+        ] {
+            let steps = [
+                NOT_NOW,
+                lie,
+                NOT_NOW,
+                lie,
+                NOT_NOW,
+                Does::PauseFailed(error),
+            ];
+            assert_eq!(run(100, true, &steps).0, Err(expected));
+        }
+    }
+
+    #[test]
     fn readiness_that_leads_nowhere_does_not_spin() {
         let p = u32::try_from(PACE.as_millis()).unwrap();
         let full = 10 * p;
@@ -705,8 +743,7 @@ mod tests {
             NOT_NOW,
             // A signal ends a pause too.
             Pause(p, 1),
-            // The system is short of memory.
-            Wait(0, Err(WouldBlock)),
+            lie,
             NOT_NOW,
             Pause(p, p),
             // Now it did wait.

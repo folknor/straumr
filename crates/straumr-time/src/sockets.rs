@@ -143,6 +143,17 @@ pub fn room_step<S: Socket>(_: &S) -> Duration {
     S::WRITE_STEP
 }
 
+/// A resource failure of poll is never a timeout or socket backpressure.
+/// Keep the system error as the cause and fail even on the first refusal.
+/// Retrying an unlimited wait could otherwise hide the failure indefinitely.
+pub(crate) fn poll_failure(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::other(error)
+    } else {
+        error
+    }
+}
+
 /// Waits until `socket` may be ready for what `flags` name, `limit` at most.
 ///
 /// False means that nothing was seen, and it can come back early with that: after a step
@@ -161,7 +172,9 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
     // real-time: the system does the waiting.
     let start = Instant::now();
     // real-time: as above.
-    let ready = poll(&mut fds, Some(&timespec(limit.min(step))))? != 0;
+    let ready = poll(&mut fds, Some(&timespec(limit.min(step))))
+        .map_err(|error| poll_failure(error.into()))?
+        != 0;
     if ready && flags == PollFlags::OUT && no_room_yet(fds[0].revents()) {
         // real-time: as above.
         std::thread::sleep(limit.saturating_sub(start.elapsed()).min(PACE));
