@@ -147,21 +147,34 @@ impl Reader {
         self.input.get_mut(filled..).unwrap_or(&mut [])
     }
 
-    /// Moves the unread input and then `rest` into a buffer that holds
-    /// exactly them, past the input buffer's size (`feed_all`).
+    /// Bulk input may outgrow the read window. Keep spare capacity private
+    /// to bulk appends and compact only when at least half has been read.
     fn hold(&mut self, rest: &[u8]) {
         if self.allocation_failed {
             return;
         }
-        let unread = self.input.get(self.pos..self.filled).unwrap_or(&[]);
-        let size = unread.len().saturating_add(rest.len());
-        // budget: caller: the slice passed to `feed_all`, held until read
-        let mut fresh = Vec::new();
-        if fresh.try_reserve_exact(size).is_err() {
-            self.allocation_failed = true;
+        let unread = self.filled - self.pos;
+        let size = unread.saturating_add(rest.len());
+        let cap = self.input.capacity();
+        if rest.len() <= cap - self.filled || (size <= cap && self.pos >= cap / 2) {
+            if rest.len() > cap - self.filled {
+                self.input.copy_within(self.pos..self.filled, 0);
+                self.pos = 0;
+                self.filled = unread;
+            }
+            self.input.truncate(self.filled);
+            self.input.extend_from_slice(rest);
+            self.filled += rest.len();
+            self.appended(rest.len());
             return;
         }
-        fresh.extend_from_slice(unread);
+        // budget: caller: amortize consecutive feed_all calls, with an exact retry
+        let Ok(mut fresh) = super::memory::replacement(size, size.max(cap.saturating_mul(2)))
+        else {
+            self.allocation_failed = true;
+            return;
+        };
+        fresh.extend_from_slice(&self.input[self.pos..self.filled]);
         fresh.extend_from_slice(rest);
         self.input.replace(fresh);
         self.filled = size;

@@ -123,16 +123,6 @@ WsError::close_code and Report::failed independently enumerate the same protocol
 
 Define a closed engine failure kind with exhaustive projections to reporting status, optional sendable Close and WsFailure. Give Writer::fail only engine failures. Keep call refusals and transport deadlines outside that input. Preserve the precise original error as payload. This is the opportunity closest to 80782dea. reports::deferred::counters already generates both accumulation and replay with an exhaustive match. No need for another registry of counters.
 
-## WSK-025 - Handing over input in bulk copies it again and again
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Whole-read input is caller bounded.** `feed_all` and Reader::hold retain unread bytes plus the whole new slice, even above input_buffer. Repeated handoff without draining can keep growing and copying that suffix. This is documented for feed_all. Acceptor::finish implicitly uses it for all bytes following the request, irrespective of the head budget. The built-in opening loop limits the read to STACK_READ. Give the server sans-IO result a borrowed leftover like Opened, and let bounded feed report the consumed count. Make any grow-to-fit adapter explicit at the call site. Test a small configured input window with a large suffix and measure retained capacity. Keep tests/feed_all.rs as a behavioral comparison.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Separate bounded input from caller-owned bulk handoff.** `feed_all` intentionally escapes the input window. `Reader::hold` allocates exactly unread plus rest and copies the unread prefix. Repeated bulk appends without polling can therefore recopy the whole accumulated input on every call. `Acceptor::finish` also takes the entire leftover slice while the client returns a borrow. Offer symmetric leftover handoff and make bulk ownership explicit. Keep normal driver reads bounded. `PreparedMessage::is_empty` asks whether encoded frames are empty, which never happens even for empty data. Name wire size and payload emptiness separately.
-
 ## WSK-030 - Receiving has several responsibilities in one place
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*

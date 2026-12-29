@@ -190,7 +190,7 @@ pub(crate) async fn accept(
     io: &mut impl OpeningIo,
     policy: &AcceptPolicy,
     connection: crate::conn::Id,
-) -> Result<Accepted, Unopened> {
+) -> Result<Accepted<'static>, Unopened> {
     let mut acceptor = Acceptor::numbered(policy.clone(), connection);
     let mut bytes = crate::conn::memory::WipedVec::default();
     let answer = receive(io, Listen::No, |chunk| {

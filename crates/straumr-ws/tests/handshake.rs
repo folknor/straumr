@@ -333,6 +333,8 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
             .accept(&wire)
             .unwrap()
             .unwrap();
+        assert_eq!(accepted.leftover.as_ptr(), wire[head..].as_ptr());
+        accepted.connection.feed_all(accepted.leftover);
         assert!(matches!(
             accepted.connection.poll(),
             Ok(straumr_ws::Event::Ping(b""))

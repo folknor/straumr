@@ -38,19 +38,35 @@ pub fn write_refusal(
 }
 
 /// An accepted connection: write [`response`](Self::response) to the
-/// transport, then drive [`connection`](Self::connection), which holds
-/// every byte that followed the head.
+/// transport, then drive [`connection`](Self::connection), after feeding
+/// the bytes in [`leftover`](Self::leftover).
 #[non_exhaustive]
-pub struct Accepted {
+pub struct Accepted<'a> {
+    /// Bytes immediately after the request head, borrowed without copying.
+    pub leftover: &'a [u8],
     /// The `101 Switching Protocols` response.
     pub response: Vec<u8>,
-    /// The server end, holding the frames that followed the head.
+    /// The server end, ready for the first frame.
     pub connection: Connection,
     /// The request, for routing on its target.
     pub handshake: ServerHandshake,
 }
 
-impl core::fmt::Debug for Accepted {
+impl Accepted<'_> {
+    /// Transfer all trailing bytes to the engine when releasing the input buffer.
+    #[must_use]
+    pub fn buffered(mut self) -> Accepted<'static> {
+        self.connection.feed_all(self.leftover);
+        Accepted {
+            connection: self.connection,
+            response: self.response,
+            handshake: self.handshake,
+            leftover: &[],
+        }
+    }
+}
+
+impl core::fmt::Debug for Accepted<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Accepted")
             .field("response_bytes", &self.response.len())
@@ -65,8 +81,7 @@ impl core::fmt::Debug for Accepted {
 /// `bytes` starts with the request head, or with empty lines before it. Until
 /// the head is complete the result is `Ok(None)`: read more, append, and call again. Then the request
 /// is validated, the same-origin policy applied ([`AcceptPolicy::new`]),
-/// the `101` written, and a server [`Connection`] built and fed the bytes
-/// that followed the head.
+/// the `101` written, and the bytes after the head returned with the connection.
 ///
 /// Each call scans `bytes` from the start; when the head arrives in many
 /// small reads, use an [`Acceptor`], which scans each byte once.
@@ -98,13 +113,14 @@ impl core::fmt::Debug for Accepted {
 /// let mut accepted = straumr_ws::accept(&wire)?.expect("complete head");
 /// assert!(accepted.response.starts_with(b"HTTP/1.1 101 "));
 /// assert_eq!(accepted.handshake.target(), "/chat");
+/// accepted.connection.feed_all(accepted.leftover);
 /// match accepted.connection.poll()? {
 ///     Event::Text(text) => assert_eq!(text, "Hello"),
 ///     other => panic!("{other:?}"),
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
+pub fn accept(bytes: &[u8]) -> Result<Option<Accepted<'_>>, RequestRefusal> {
     Acceptor::new().read_growing(bytes)
 }
 
@@ -129,7 +145,8 @@ pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
 /// for piece in request.chunks(7) {
 ///     buffer.extend_from_slice(piece);
 ///     if let Some(a) = acceptor.accept(&buffer)? {
-///         accepted = Some(a);
+///         accepted = Some(a.buffered());
+///         break;
 ///     }
 /// }
 /// assert!(accepted.expect("complete").response.starts_with(b"HTTP/1.1 101 "));
@@ -185,12 +202,14 @@ impl Acceptor {
     pub(crate) fn reply(
         &mut self,
         bytes: &[u8],
-    ) -> Result<Option<Accepted>, (RequestRefusal, Vec<u8>)> {
-        self.read_growing(bytes).map_err(|error| {
-            let mut response = Vec::new();
-            error.write_response(&mut response);
-            (error, response)
-        })
+    ) -> Result<Option<Accepted<'static>>, (RequestRefusal, Vec<u8>)> {
+        self.read_growing(bytes)
+            .map(|a| a.map(Accepted::buffered))
+            .map_err(|error| {
+                let mut response = Vec::new();
+                error.write_response(&mut response);
+                (error, response)
+            })
     }
 
     /// As [`accept`], over the buffer seen so far.
@@ -204,10 +223,10 @@ impl Acceptor {
     /// # Examples
     ///
     /// See [`Acceptor`].
-    pub fn accept(
+    pub fn accept<'a>(
         &mut self,
-        bytes: &[u8],
-    ) -> Result<Option<Accepted>, HeadReadError<RequestRefusal>> {
+        bytes: &'a [u8],
+    ) -> Result<Option<Accepted<'a>>, HeadReadError<RequestRefusal>> {
         if let Some(error) = self.terminal {
             return Err(error);
         }
@@ -226,25 +245,28 @@ impl Acceptor {
         result
     }
 
-    fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
+    fn read_growing<'a>(
+        &mut self,
+        bytes: &'a [u8],
+    ) -> Result<Option<Accepted<'a>>, RequestRefusal> {
         let parsed = self.reader.read_server(bytes, Some(self.connection))?;
         self.finish(bytes, parsed)
     }
 
-    fn finish(
+    fn finish<'a>(
         &self,
-        bytes: &[u8],
+        bytes: &'a [u8],
         parsed: Option<(ServerHandshake, usize)>,
-    ) -> Result<Option<Accepted>, RequestRefusal> {
+    ) -> Result<Option<Accepted<'a>>, RequestRefusal> {
         let Some((handshake, head_len)) = parsed else {
             return Ok(None);
         };
         // budget: max_head: the 101 response (`write_response`)
         let mut response = Vec::with_capacity(crate::tuning::RESPONSE_RESERVE);
-        let mut connection = handshake.accept(&self.policy, &mut response)?;
+        let connection = handshake.accept(&self.policy, &mut response)?;
         let rest = bytes.get(head_len..).unwrap_or(&[]);
-        connection.feed_all(rest);
         Ok(Some(Accepted {
+            leftover: rest,
             response,
             connection,
             handshake,
