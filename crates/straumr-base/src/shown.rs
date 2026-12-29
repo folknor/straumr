@@ -13,13 +13,12 @@ use std::{error::Error, fmt, io, sync::Arc};
 ///
 /// The error is not changed: its `source()` still has everything.
 ///
-/// The recursion follows the wrappers that are recognised. The drivers keep repeated failures
-/// beside one another, so how many there were does not decide the depth. A caller can construct
-/// errors as deep as it likes, as it can with `io::Error` itself.
+/// At most sixteen recognized wrappers are followed per rendering.
 #[derive(Clone, Copy)]
 pub struct Shown<'a> {
     error: &'a (dyn Error + 'static),
     known: Recogniser,
+    remaining: usize,
 }
 
 /// Which errors a crate vouches for: its own, and those that the crates below it vouch for. Of
@@ -80,11 +79,18 @@ impl<'a> Part<'a> {
         known(error).map(Self::Known)
     }
 
-    fn fmt(self, known: Recogniser, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, known: Recogniser, remaining: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(remaining) = remaining.checked_sub(1) else {
+            return f.write_str("...");
+        };
         let error = match self {
             Self::Known(Known::Plain(error)) => return error.fmt(f),
             Self::Known(Known::Around(name, source)) => {
-                let source = Shown::new(source, known);
+                let source = Shown {
+                    error: source,
+                    known,
+                    remaining,
+                };
                 return f.debug_struct(name).field("source", &source).finish();
             }
             Self::Io(error) => error,
@@ -96,7 +102,7 @@ impl<'a> Part<'a> {
         out.field("kind", &error.kind());
         match Part::of(payload, known) {
             Some(part) => out
-                .field("error", &fmt::from_fn(|f| part.fmt(known, f)))
+                .field("error", &fmt::from_fn(|f| part.fmt(known, remaining, f)))
                 .finish(),
             None => out.finish_non_exhaustive(),
         }
@@ -105,16 +111,50 @@ impl<'a> Part<'a> {
 
 impl<'a> Shown<'a> {
     pub fn new(error: &'a (dyn Error + 'static), known: Recogniser) -> Self {
-        Self { error, known }
+        Self {
+            error,
+            known,
+            remaining: 16,
+        }
     }
 }
 
 impl fmt::Debug for Shown<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match Part::of(self.error, self.known) {
-            Some(part) => part.fmt(self.known, f),
+            Some(part) => part.fmt(self.known, self.remaining, f),
             None => f.write_str("(not shown)"),
         }
+    }
+}
+
+/// A single escaped line of at most 512 bytes for an operator. Only the recogniser's
+/// approved Debug implementations and standard I/O kinds and codes are trusted.
+/// Traversal stops after sixteen errors even if a foreign source points to itself.
+/// A source implementation must still return promptly.
+pub struct OperatorError<'a>(Shown<'a>);
+
+impl<'a> OperatorError<'a> {
+    pub fn new(error: &'a (dyn Error + 'static), known: Recogniser) -> Self {
+        Self(Shown::new(error, known))
+    }
+}
+
+impl fmt::Display for OperatorError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::Line(fmt::from_fn(|f| {
+            let mut error = self.0.error;
+            for _ in 0..16 {
+                write!(f, "{:?}", Shown::new(error, self.0.known))?;
+                let Some(source) = error.source() else {
+                    return Ok(());
+                };
+                f.write_str(": ")?;
+                error = source;
+            }
+            f.write_str("...")
+        }))
+        .fmt(f)
     }
 }
 
@@ -135,7 +175,22 @@ mod tests {
             panic!("a foreign Display was asked");
         }
     }
-    impl Error for Foreign {}
+    impl Error for Foreign {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn operator_errors_bound_cycles_and_wrappers() {
+        let text = OperatorError::new(&Foreign, known).to_string();
+        assert_eq!(text.matches("(not shown)").count(), 16);
+        assert!(text.ends_with("..."));
+        let nested = (0..100).fold(foreign(), |inner, _| io::Error::other(inner));
+        assert!(shown(&nested).contains("..."));
+        let text = OperatorError::new(&nested, known).to_string();
+        assert!(text.len() <= 512 && text.ends_with("..."));
+    }
 
     #[derive(Debug)]
     struct Ours(#[expect(dead_code, reason = "its Debug shows it")] u8);

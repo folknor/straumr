@@ -133,12 +133,6 @@ Pass a small exchange identity from admission through progress to the decoder, i
 
 # What an event says
 
-## DIAG-020 - An event is printed as whatever its Debug is
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**The log rendering is whatever Debug becomes.** D/lib.rs `emit` prints the whole nested value, including structures such as retirement, earlier retirement, TLS cause and certificate fault. D/../tests/log.rs checks levels and target but never records the message. Static strings such as `CertificateFault.rule` have no length or content restriction from the type alone. Provide a dedicated compact rendering with subject first and reviewed field names. Capture messages in the adapter test and check representative deeply nested events for a single line, a documented size budget and retained identifiers. Content review still needs a person.
-
 ## DIAG-021 - A fault of a certificate becomes two strings
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
@@ -238,12 +232,6 @@ Keep the rate limit. Expose cumulative counters and current occupancy, or publis
 **The report guard is thread-local by convention.** `Reports` contains only a bool, so its type permits moving it to another thread where finish or Drop would take that thread's PENDING. Current use stays inside a synchronous poll. Make the guard thread-bound or expose a scoped closure that owns it. A compile-fail check can enforce this. The existing unwind test should remain.
 
 # What an error keeps
-
-## DIAG-036 - Chains of causes and wrapped errors are followed without a bound
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Error text has two different trust contracts.** B/causes.rs `WithCauses` writes every Display unchanged, including control characters, and follows sources until None. A cyclic foreign source never ends. B/shown.rs recursively formats recognized I/O wrappers with no depth bound. Both limitations are acknowledged. Keep the explicit full-chain formatter for trusted output and provide a bounded, escaped operator rendering using the recognizer, a depth budget and a byte budget. Test cyclic sources, nested wrappers, truncation at character boundaries and a foreign formatter that must never be called. A byte budget cannot bound time spent inside foreign code. Guard log adapters against using the raw chain. No current event adapter calls it.
 
 ## DIAG-037 - Errors are shown by lists in several crates that overlap
 

@@ -6,6 +6,7 @@ pub mod base64;
 #[doc(hidden)]
 pub mod calendar;
 mod causes;
+mod line;
 mod lock;
 #[doc(hidden)]
 pub mod panics;
@@ -45,7 +46,10 @@ struct ErrorsCrossThreads;
 
 pub use causes::WithCauses;
 #[doc(hidden)]
+pub use line::Line;
+#[doc(hidden)]
 pub use lock::{Lock, Locks, Rank, Ranked, RankedGuard, Signal, nothing_locked};
 pub use peer::SaidByPeer;
+pub use shown::OperatorError;
 #[doc(hidden)]
 pub use shown::{Known, Recogniser, Shown};

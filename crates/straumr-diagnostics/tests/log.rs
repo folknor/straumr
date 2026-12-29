@@ -9,6 +9,7 @@ use straumr_diagnostics::{
 };
 
 // Keep the process-wide logger separate from tests that install an observer.
+static MESSAGE: Mutex<String> = Mutex::new(String::new());
 struct OneLevel(Mutex<Option<log::Level>>);
 
 /// How often the logger was asked whether it wants something.
@@ -23,6 +24,7 @@ impl log::Log for OneLevel {
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
             *self.0.lock().unwrap() = Some(record.level());
+            *MESSAGE.lock().unwrap() = record.args().to_string();
         }
     }
 
@@ -160,6 +162,21 @@ fn each_event_level_can_enable_diagnostics() {
         assert_eq!((asked(), &events[..]), (before, &[event][..]));
         assert!(LOGGER.0.lock().unwrap().is_none());
     }
+    log::set_max_level(log::LevelFilter::Error);
+    emit(handshake(TlsFailure::Internal));
+    assert!(
+        MESSAGE
+            .lock()
+            .unwrap()
+            .starts_with("Connection(2) ServerFailed")
+    );
+    emit(Event::HttpInvariant {
+        file: concat!("x\n", include_str!("log.rs")),
+        line: 7,
+    });
+    let message = MESSAGE.lock().unwrap().clone();
+    assert!(message.len() <= 512 && message.ends_with("..."));
+    assert!(!message.contains(['\r', '\n']));
     log::set_max_level(log::LevelFilter::Info);
     assert!(!enabled());
     log::set_max_level(log::LevelFilter::Warn);
