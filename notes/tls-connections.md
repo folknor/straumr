@@ -154,12 +154,6 @@ Within TLS 1.3, `on_server_hello` and `on_hello_retry_request` each decide that 
 
 Separate copyable observations from owned or borrowed variable-size evidence. `Remains::of` currently fills an `EngineReport<'static>` with empty placeholders and `Remains::negotiated` patches the borrowed fields back in. Share one observation structure between live and ended views and own only the evidence allowed to survive. Keep the engine and traffic secrets out of that snapshot.
 
-## HND-038 - The peeker depends on a prefix that nobody may change
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`peek.rs` has a different contract. `ClientHelloPeeker::feed` relies on an unchanged growing prefix and on being discarded after a result. Offer a chunk-consuming inspection cursor returning a consumed count and a terminal routing result. Keep the one-shot borrowed API. A caller needing to replay the original bytes can still retain them. A routing result proves only SNI and ALPN framing. `codec/extension.rs::parse_server_name` checks UTF-8 and framing and explicitly leaves DNS policy to others. An offered host should have a distinct type from a reference identity. Preserve that distinction through `ClientHelloInfo`, observations and `Connection::peer_server_name`. Redacted Debug is worth keeping.
-
 ## HND-040 - ALPN names are checked, taken apart, built again and checked again
 
 *Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

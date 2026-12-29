@@ -182,7 +182,10 @@ fn a_cancellation_by_warning_is_passed_over_and_counted() {
     );
 
     let mut wire = alert(CANCELED).repeat(usize::from(MAX_QUIET_MESSAGES.max()));
-    assert_eq!(ClientHelloPeeker::default().feed(&wire), Ok(None));
+    assert_eq!(
+        ClientHelloPeeker::default().feed(&wire),
+        Ok((wire.len(), None))
+    );
     // What ends the connection is told, however many came before it.
     let last = [&wire[..], &alert([2, 40])].concat();
     let expected = Error::AlertReceived(A::HandshakeFailure);
@@ -343,7 +346,9 @@ fn what_is_behind_the_hello_is_judged_last() {
             10,
         ),
     ] {
-        let peeked = ClientHelloPeeker::default().feed(&wire);
+        let peeked = ClientHelloPeeker::default()
+            .feed(&wire)
+            .map(|(_, info)| info);
         assert_eq!(peeked, crate::tls::peek_client_hello(&wire));
         if readable {
             assert!(matches!(peeked, Ok(Some(_))));

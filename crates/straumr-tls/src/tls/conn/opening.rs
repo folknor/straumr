@@ -94,13 +94,12 @@ impl Opening {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn at(&self) -> usize {
         self.at
     }
 
     /// Drops from `wire` what was read, while the hello is incomplete.
-    fn compact(&mut self, wire: &mut Vec<u8>) {
+    pub(crate) fn compact(&mut self, wire: &mut Vec<u8>) {
         drop_read(wire, &mut self.at);
     }
 

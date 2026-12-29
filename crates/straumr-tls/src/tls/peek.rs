@@ -77,7 +77,14 @@ impl core::fmt::Debug for ClientHelloInfo {
 /// from one or more plaintext handshake records - the client's first flight is
 /// never encrypted - so no keys are involved.
 pub fn peek_client_hello(buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
-    ClientHelloPeeker::default().feed(buf)
+    if buf.first().is_some_and(|b| !could_start_tls(*b)) {
+        return Err(Error::NotTls);
+    }
+    Opening::default()
+        .read(buf)?
+        .as_ref()
+        .map(extract_client_hello_info)
+        .transpose()
 }
 
 /// Pulls the SNI host name and offered ALPN list out of a decoded ClientHello.
@@ -89,37 +96,47 @@ fn extract_client_hello_info(offer: &DecodedHello) -> Result<ClientHelloInfo, Er
     })
 }
 
-/// Incremental, non-consuming reassembly of the first ClientHello out of a
-/// buffer of TLS records that grows between calls.
-///
-/// The transport delivers the hello in whatever segments it likes. Parsing the
-/// whole buffer from offset 0 on every segment is quadratic in the record
-/// count: for example, a ClientHello chopped into ~10,900 six-byte records and
-/// delivered a byte at a time would cost ~3.5 × 10⁸ record-header parses.
-/// This keeps a cursor instead - [`feed`](Self::feed) resumes where the
-/// previous call stopped, so every complete record is parsed once and every handshake
-/// byte is copied once.
-///
-/// The caller's buffer must only ever grow by appending; the cursor indexes
-/// into it.
+/// Incremental routing inspection. Pass each byte only once, retaining
+/// any bytes needed to replay the flight into the chosen TLS connection.
+/// Only the incomplete record and the handshake reassembly are retained.
 #[derive(Default)]
 pub struct ClientHelloPeeker {
     opening: Opening,
+    pending: Vec<u8>,
+    started: bool,
+    ended: bool,
 }
 
 impl ClientHelloPeeker {
-    /// Inspect a growing buffer with the same outcomes as [peek_client_hello].
-    /// Append to the same prefix after each incomplete result. Discard this
-    /// peeker after a complete hello or an error.
-    pub fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
-        if buf.first().is_some_and(|b| !could_start_tls(*b)) {
-            return Err(Error::NotTls);
+    /// Returns the number of bytes consumed from this chunk and, when
+    /// the record containing the end of the hello is complete, its routing
+    /// information. After a result or error further input is refused.
+    pub fn feed(&mut self, buf: &[u8]) -> Result<(usize, Option<ClientHelloInfo>), Error> {
+        if self.ended {
+            return Err(Error::InappropriateState);
         }
-        self.opening
-            .read(buf)?
-            .as_ref()
-            .map(extract_client_hello_info)
-            .transpose()
+        self.ended = true;
+        if !self.started
+            && let Some(first) = buf.first()
+        {
+            if !could_start_tls(*first) {
+                return Err(Error::NotTls);
+            }
+            self.started = true;
+        }
+        let mut consumed = 0;
+        for chunk in buf.chunks(super::limits::FEED_CHUNK) {
+            self.pending.extend_from_slice(chunk);
+            consumed += chunk.len();
+            if let Some(hello) = self.opening.read(&self.pending)? {
+                consumed -= self.pending.len() - self.opening.at();
+                self.pending = Vec::new();
+                return Ok((consumed, Some(extract_client_hello_info(&hello)?)));
+            }
+            self.opening.compact(&mut self.pending);
+        }
+        self.ended = false;
+        Ok((consumed, None))
     }
 }
 
@@ -208,13 +225,13 @@ mod tests {
         assert_eq!(wire.len(), 407 * 1024 - 2);
         let mut peeker = ClientHelloPeeker::default();
         assert_eq!(peek_client_hello(&wire), Ok(None));
-        assert_eq!(peeker.feed(&wire), Ok(None));
+        assert_eq!(peeker.feed(&wire), Ok((wire.len(), None)));
         // Its body is no hello, which only a complete one is refused for.
         wire.push(0);
         let suites = HandshakeMessage::ClientHello.field(HandshakeField::CipherSuites);
         let refused = Err(suites.breaks(FormRule::Empty));
         assert_eq!(peek_client_hello(&wire), refused);
-        assert_eq!(peeker.feed(&wire), refused);
+        assert_eq!(peeker.feed(&[0]).map(|(_, info)| info), refused);
     }
 
     #[test]
@@ -222,8 +239,24 @@ mod tests {
         let wire = records(&[hs_type::CLIENT_HELLO, 0xff, 0xff, 0xff], 1);
         assert_eq!(peek_client_hello(&wire), Err(TOO_LONG));
         let mut peeker = ClientHelloPeeker::default();
-        assert_eq!(peeker.feed(&wire[..18]).unwrap(), None);
-        assert_eq!(peeker.feed(&wire), Err(TOO_LONG));
+        assert_eq!(peeker.feed(&wire[..18]).unwrap(), (18, None));
+        assert_eq!(peeker.feed(&wire[18..]), Err(TOO_LONG));
+    }
+
+    #[test]
+    fn inspection_stops_at_the_completing_record() {
+        let hello = records(&sample_client_hello(), 7);
+        let mut cursor = ClientHelloPeeker::default();
+        assert_eq!(cursor.feed(&hello[..3]), Ok((3, None)));
+        let tail = [&hello[3..], b"more"].concat();
+        assert_eq!(
+            cursor.feed(&tail),
+            Ok((hello.len() - 3, peek_client_hello(&hello).unwrap()))
+        );
+        assert_eq!(cursor.feed(b"more"), Err(Error::InappropriateState));
+        let mut failed = ClientHelloPeeker::default();
+        assert_eq!(failed.feed(b"GET"), Err(Error::NotTls));
+        assert_eq!(failed.feed(&hello), Err(Error::InappropriateState));
     }
 
     #[test]
@@ -300,16 +333,18 @@ mod tests {
         let mut end = 0;
         for (i, record) in full.chunks(11).enumerate() {
             end += record.len();
-            let prefix = &full[..end];
+
             if end == full.len() {
-                let info = peeker.feed(prefix).unwrap().unwrap();
+                let (used, info) = peeker.feed(record).unwrap();
+                assert_eq!(used, record.len());
+                let info = info.unwrap();
                 assert_eq!(info.server_name.as_deref(), Some("example.com"));
             } else {
-                assert_eq!(peeker.feed(prefix), Ok(None));
-                assert_eq!(peeker.feed(prefix), Ok(None));
+                assert_eq!(peeker.feed(record), Ok((record.len(), None)));
+                assert_eq!(peeker.feed(&[]), Ok((0, None)));
             }
             assert_eq!(peeker.opening.records, i + 1);
-            assert_eq!(peeker.opening.at(), end);
+            assert!(peeker.pending.is_empty());
         }
     }
 
@@ -356,11 +391,12 @@ mod tests {
         let record_count = msg.len();
 
         let mut peeker = ClientHelloPeeker::default();
-        let mut buffered: Vec<u8> = Vec::new();
+        let mut consumed = 0;
         let mut resolved = None;
         for &b in &full {
-            buffered.push(b);
-            if let Some(ch) = peeker.feed(&buffered).unwrap() {
+            let (used, info) = peeker.feed(&[b]).unwrap();
+            consumed += used;
+            if let Some(ch) = info {
                 resolved = Some(ch);
                 break;
             }
@@ -371,7 +407,7 @@ mod tests {
             peeker.opening.records, record_count,
             "every record is parsed exactly once"
         );
-        assert_eq!(peeker.opening.at(), full.len());
+        assert_eq!(consumed, full.len());
     }
 
     #[test]
