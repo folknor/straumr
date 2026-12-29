@@ -95,15 +95,22 @@ fn asks_for_what_it_has(server: &ServerConfig) {
         ServerEngine::Both { tls13, tls12 } => (Some(tls13), Some(tls12)),
     };
     let policy = &server.engines.common.signature_policy;
+    if let Some(old) = old {
+        assert!(!old.request.certificate_types.is_empty());
+    }
     for (version, request) in [
-        (TLSv1_3, new.map(|config| &config.request)),
-        (TLSv1_2, old.map(|config| &config.request)),
+        (TLSv1_3, new.map(|config| &config.request.schemes)),
+        (TLSv1_2, old.map(|config| &config.request.schemes)),
     ] {
         let Some(request) = request else { continue };
         let own = server.identity().identity().schemes(version, policy);
         assert!(!own.is_empty());
-        assert!(own.iter().all(|scheme| request.schemes.contains(scheme)));
-        assert!(!request.certificate_types().is_empty());
+        assert!(own.iter().all(|scheme| request.contains(scheme)));
+        assert!(
+            request
+                .iter()
+                .any(|scheme| scheme.is_rsa() || scheme.is_ecdsa())
+        );
     }
 }
 
