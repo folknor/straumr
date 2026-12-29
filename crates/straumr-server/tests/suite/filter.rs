@@ -1,7 +1,7 @@
 //! Filters around reply bodies, apart from what they look like on the wire,
 //! which `conformance.rs` compares between the drivers.
 #![cfg(feature = "web")]
-mod support;
+use crate::support;
 use futures_lite::{AsyncReadExt as _, future::block_on, io::Cursor};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -20,7 +20,7 @@ use straumr_server::{
 };
 use straumr_test_support::{AskedClock, Peer, eventually, patience};
 
-#[path = "filter/sent_on.rs"]
+#[path = "../filter/sent_on.rs"]
 mod sent_on;
 
 fn unanswered() -> Response {

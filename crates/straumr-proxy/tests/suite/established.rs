@@ -1,6 +1,6 @@
 //! What the diagnostics hear of TLS with a proxy that is set up.
 #![cfg(feature = "http-connector")]
-mod support;
+use crate::support;
 
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
 use std::{

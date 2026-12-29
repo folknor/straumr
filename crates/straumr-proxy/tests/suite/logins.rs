@@ -1,5 +1,5 @@
 //! Digest and NTLM against local proxies that check what they are sent.
-mod support;
+use crate::support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     io::{Read, Write},

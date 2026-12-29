@@ -1,0 +1,21 @@
+//! Shared fixtures are checked for unused code here. Tests that own process state run separately.
+
+#[path = "../support/mod.rs"]
+mod support;
+
+mod blocking;
+mod cancellation;
+mod concurrency;
+mod disconnect;
+mod extract;
+mod failures;
+mod filter;
+mod http2;
+mod making_room;
+mod refusals;
+mod streams;
+mod stub;
+mod threads;
+mod tls;
+mod upgraded;
+mod web;

@@ -1,6 +1,6 @@
 //! A client that leaves while the application still works on its request.
 #![cfg(all(feature = "web", feature = "tokio"))]
-mod support;
+use crate::support;
 use futures_lite::AsyncReadExt as _;
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -37,7 +37,7 @@ impl Drop for Guard {
     }
 }
 /// A source that has nothing until it is told to end.
-struct Quiet(#[allow(dead_code)] Option<Guard>, oneshot::Receiver<()>);
+struct Quiet(#[expect(dead_code, reason="the guard is held until drop")] Option<Guard>, oneshot::Receiver<()>);
 impl futures_lite::AsyncRead for Quiet {
     fn poll_read(
         mut self: Pin<&mut Self>,

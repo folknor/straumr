@@ -13,7 +13,7 @@ use straumr_server::{
 };
 use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
 
-mod support;
+use crate::support;
 use support::{BEYOND, Running};
 
 const SHORT: Duration = Duration::from_millis(150);

@@ -13,7 +13,7 @@ use straumr_test_support::{HandClock, Peer, patience, read_head};
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-mod support;
+use crate::support;
 
 /// Whoever stops the server need not know of the channel, nor the other way round. The
 /// listener tells all of it once it runs.

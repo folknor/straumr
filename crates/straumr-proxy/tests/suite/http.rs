@@ -1,19 +1,19 @@
 //! The connector under a straumr-http client, and PAC scripts over HTTP.
 #![cfg(feature = "http-connector")]
-#[path = "http/forwarding.rs"]
+#[path = "../http/forwarding.rs"]
 mod forwarding;
-mod support;
+use crate::support;
 /// Whose TLS a failure is about, where there is TLS with the proxy, with the
 /// origin, or one inside the other.
-#[path = "http/whose_tls.rs"]
+#[path = "../http/whose_tls.rs"]
 mod whose_tls;
 
 /// The connector judges the client's deadline on the client's clock.
-#[path = "http/clocks.rs"]
+#[path = "../http/clocks.rs"]
 mod clocks;
 
 #[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
-#[path = "http/pac.rs"]
+#[path = "../http/pac.rs"]
 mod pac;
 
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};

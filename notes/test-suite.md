@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Helpers with several copies
 
-## TST-131 - Test trees hide unused helpers behind a blanket exemption
-
-*Found after the SFTP tests had become one binary, 2026-12-29.*
-
-`crates/straumr-proxy/tests/support/mod.rs`, `crates/straumr-ws/tests/common/mod.rs`, `crates/straumr-ws/tests/support/test_env.rs`, the module `support` in `crates/straumr-tls/tests/abandoned_checks.rs` and `crates/straumr-server/tests/support/mod.rs`, the only one with a reason, allow `dead_code` for a whole module, so a helper whose last user goes away stays unnoticed. The rule `no-allow-dead-code` covers `src` and the SFTP tests only. One test binary with its modules, as `crates/straumr-sftp/tests/suite/main.rs`, lets the compiler report an unused helper. That shape works for trees whose binaries share no global allocator, observer or other state of the process.
-
 # Cryptography
 
 ## TST-022 - What tests of the symmetric code should pin

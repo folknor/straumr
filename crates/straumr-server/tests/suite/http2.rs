@@ -55,18 +55,18 @@ fn everywhere(test: impl Fn(At) + Sync) {
     support::everywhere(all, test);
 }
 
-mod support;
+use crate::support;
 use support::{AnyStop, BEYOND, Running, Stream, until_over};
 
-#[path = "http2/cancellation.rs"]
+#[path = "../http2/cancellation.rs"]
 mod cancellation;
-#[path = "http2/flow_control.rs"]
+#[path = "../http2/flow_control.rs"]
 mod flow_control;
-#[path = "http2/limits.rs"]
+#[path = "../http2/limits.rs"]
 mod limits;
-#[path = "http2/shutdown.rs"]
+#[path = "../http2/shutdown.rs"]
 mod shutdown;
-#[path = "http2/workers.rs"]
+#[path = "../http2/workers.rs"]
 mod workers;
 
 struct Served {

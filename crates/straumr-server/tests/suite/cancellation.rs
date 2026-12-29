@@ -13,7 +13,7 @@ use straumr_server::{
 };
 use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
 
-mod support;
+use crate::support;
 
 const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;

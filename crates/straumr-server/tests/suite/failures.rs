@@ -31,16 +31,16 @@ use straumr_server::{
 };
 use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
 
-mod support;
+use crate::support;
 
-#[path = "failures/body_errors.rs"]
+#[path = "../failures/body_errors.rs"]
 mod body_errors;
-#[path = "failures/cutoffs.rs"]
+#[path = "../failures/cutoffs.rs"]
 mod cutoffs;
-#[path = "failures/deadlines.rs"]
+#[path = "../failures/deadlines.rs"]
 mod deadlines;
 #[cfg(feature = "tls")]
-#[path = "failures/tls_errors.rs"]
+#[path = "../failures/tls_errors.rs"]
 mod tls_errors;
 
 use support::{BEYOND, End, Running, split, without_the_end};

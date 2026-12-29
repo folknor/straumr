@@ -1,7 +1,7 @@
 //! Replies from a stream of pieces, and the heartbeats of quiet event streams, on
 //! every driver.
 #![cfg(feature = "web")]
-mod support;
+use crate::support;
 use futures_lite::stream::{self, Stream, StreamExt as _};
 use std::{
     io::{self, ErrorKind, Read, Write},

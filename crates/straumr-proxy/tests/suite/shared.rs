@@ -2,9 +2,9 @@
 //! since the proxy settings and the roots are named by the environment.
 #![cfg(feature = "http-connector")]
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
-#[path = "shared/files.rs"]
+#[path = "../shared/files.rs"]
 mod files;
-mod support;
+use crate::support;
 use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{ConnectError, Error, HttpConnector, ProxyConnector, Resolver, Target};

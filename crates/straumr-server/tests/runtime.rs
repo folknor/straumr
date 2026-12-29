@@ -1,4 +1,8 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod support;
 
 #[path = "runtime/moved_bodies.rs"]

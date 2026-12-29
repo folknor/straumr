@@ -1,6 +1,6 @@
 //! How an `https` proxy sees the end of a connection, whether or not it got to its user.
 #![cfg(feature = "http-connector")]
-mod support;
+use crate::support;
 use futures_lite::{AsyncRead, AsyncWrite, future::block_on};
 use std::{
     io::{self, Read, Write},

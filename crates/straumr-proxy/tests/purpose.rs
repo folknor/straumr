@@ -5,6 +5,10 @@
     feature = "pac",
     not(any(windows, target_os = "macos"))
 ))]
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod support;
 
 use std::{

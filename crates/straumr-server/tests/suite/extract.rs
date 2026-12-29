@@ -6,7 +6,7 @@
     feature = "form",
     feature = "multipart"
 ))]
-mod support;
+use crate::support;
 use futures_lite::future::{block_on, yield_now};
 use serde::{
     Deserialize, Deserializer,

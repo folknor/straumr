@@ -25,6 +25,10 @@ use straumr_tls::{
     tls::{ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion},
 };
 
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod support;
 use support::{AnyStop, BEYOND, Running};
 

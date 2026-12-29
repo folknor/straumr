@@ -15,6 +15,10 @@ use straumr_server::{
 use straumr_test_support::limits::without_descriptors;
 use straumr_test_support::patience;
 
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod support;
 use support::until_open;
 

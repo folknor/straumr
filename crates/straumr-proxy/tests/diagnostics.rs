@@ -1,5 +1,9 @@
 //! One process-wide observer. Each operation has one terminal event at its own layer.
 #![cfg(feature = "http-connector")]
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod support;
 use std::{
     io::{Read, Write},

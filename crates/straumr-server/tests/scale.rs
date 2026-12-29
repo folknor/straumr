@@ -1,5 +1,4 @@
 #![cfg(all(feature = "web", feature = "tokio", target_os = "linux"))]
-mod support;
 
 use std::time::Duration;
 use straumr_server::{

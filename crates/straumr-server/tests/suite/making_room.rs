@@ -20,7 +20,7 @@ use straumr_tls::{
     tls::{ClientPolicy, Connection},
 };
 
-mod support;
+use crate::support;
 use support::{AnyStop, BEYOND, Running, Stream, until_over, without_the_end};
 
 const GRACE: Duration = Duration::from_millis(500);

@@ -12,7 +12,7 @@ use straumr_server::{
 };
 use straumr_test_support::{Peer, patience};
 
-mod support;
+use crate::support;
 use support::{End, Running, split};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

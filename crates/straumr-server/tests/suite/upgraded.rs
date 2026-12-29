@@ -25,7 +25,7 @@ use straumr_ws::{
     blocking::{self, TimedSocket, WebSocket},
 };
 
-mod support;
+use crate::support;
 use support::{BEYOND, Running};
 
 const SHORT: Duration = Duration::from_millis(50);

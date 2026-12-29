@@ -1,16 +1,16 @@
 #![cfg(feature = "web")]
-mod support;
+use crate::support;
 
-#[path = "web/body_limits.rs"]
+#[path = "../web/body_limits.rs"]
 mod body_limits;
 #[cfg(feature = "compression")]
-#[path = "web/coding.rs"]
+#[path = "../web/coding.rs"]
 mod coding;
 #[cfg(feature = "multipart")]
-#[path = "web/parts.rs"]
+#[path = "../web/parts.rs"]
 mod parts;
 #[cfg(feature = "files")]
-#[path = "web/static_files.rs"]
+#[path = "../web/static_files.rs"]
 mod static_files;
 
 #[cfg(any(feature = "compression", all(feature = "files", any(unix, windows))))]

@@ -535,7 +535,7 @@ message = "use pem_decode_secret or base64_decode_secret"
 name = "no-allow-dead-code"
 pattern = '\ballow\(\s*dead_code\b'
 require_live_paths = true
-paths = ["crates/*/src/**/*.rs", "crates/straumr-sftp/tests/**/*.rs"]
+paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
 message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
 
 # A review's number for a finding means nothing to whoever reads the comment later.
@@ -970,7 +970,7 @@ message = "report it with straumr_test_support::skipped"
 name = "server-stub-peer"
 pattern = '\b(?:TcpStream|Peer)\s*::\s*connect\b'
 require_live_paths = true
-paths = ["crates/straumr-server/tests/stub.rs"]
+paths = ["crates/straumr-server/tests/suite/stub.rs"]
 region = "code"
 multiline = true
 message = "use support::connect to bound stub connection setup, reads and writes"
@@ -1429,11 +1429,11 @@ name = "server-web-test-sockets"
 pattern = '\b(?:TcpListener\s*::\s*bind|TcpStream\s*::\s*connect|Peer\s*::\s*connect)\s*\('
 require_live_paths = true
 paths = [
-    "crates/straumr-server/tests/web.rs",
+    "crates/straumr-server/tests/suite/web.rs",
     "crates/straumr-server/tests/web/**/*.rs",
-    "crates/straumr-server/tests/extract.rs",
-    "crates/straumr-server/tests/streams.rs",
-    "crates/straumr-server/tests/filter.rs",
+    "crates/straumr-server/tests/suite/extract.rs",
+    "crates/straumr-server/tests/suite/streams.rs",
+    "crates/straumr-server/tests/suite/filter.rs",
     "crates/straumr-server/tests/filter/**/*.rs",
 ]
 region = "code"
@@ -1775,7 +1775,7 @@ message = "declare the limit in crates/straumr-sftp/src/limits.rs"
 name = "proxy-trust-files"
 pattern = '\b(?:fs|remove_file|rename|OpenOptions|File)\b'
 require_live_paths = true
-paths = ["crates/straumr-proxy/tests/shared.rs"]
+paths = ["crates/straumr-proxy/tests/suite/shared.rs"]
 region = "code"
 message = "change trust files through the parent's Scratch in shared/files.rs"
 

@@ -1,12 +1,12 @@
 //! The connector over a network of the caller's. Only the last test has sockets.
 #![cfg(feature = "http-connector")]
-#[path = "network/failover.rs"]
+#[path = "../network/failover.rs"]
 mod failover;
-#[path = "network/forwarding.rs"]
+#[path = "../network/forwarding.rs"]
 mod forwarding;
-#[path = "network/socks.rs"]
+#[path = "../network/socks.rs"]
 mod socks;
-mod support;
+use crate::support;
 
 use futures_lite::{
     AsyncRead, AsyncWrite,

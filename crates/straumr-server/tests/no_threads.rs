@@ -18,6 +18,10 @@ use straumr_server::{
 use straumr_test_support::limits::Limit;
 use straumr_test_support::{Peer, patience, read_head};
 
+#[expect(
+    dead_code,
+    reason = "isolated binary uses part of the fixtures checked in suite"
+)]
 mod support;
 use support::{Running, loopback, until_open, until_over};
 

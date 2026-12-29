@@ -1,5 +1,4 @@
 //! Real proxies and origins on loopback sockets, on threads.
-#![allow(dead_code)]
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},

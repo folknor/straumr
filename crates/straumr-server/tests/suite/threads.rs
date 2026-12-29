@@ -20,10 +20,10 @@ use straumr_ws::{
     AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
 };
 
-mod support;
+use crate::support;
 use support::{BEYOND, PROMPT, Running};
 
-#[path = "threads/sessions.rs"]
+#[path = "../threads/sessions.rs"]
 mod sessions;
 
 const SHORT: Duration = Duration::from_millis(200);

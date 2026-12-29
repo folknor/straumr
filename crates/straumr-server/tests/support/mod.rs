@@ -1,6 +1,5 @@
 //! What the tests of the servers share: one that runs, how it is stopped and what it tells of
 //! that, and the clients that trust it.
-#![allow(dead_code, reason = "each test takes what it needs")]
 use std::{
     fmt::Debug,
     io::{ErrorKind, Read, Write},

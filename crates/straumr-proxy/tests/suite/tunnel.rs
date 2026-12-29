@@ -1,11 +1,11 @@
 //! Tunnels through real proxies, and proxies that misbehave.
-#[path = "tunnel/deadlines.rs"]
+#[path = "../tunnel/deadlines.rs"]
 mod deadlines;
-#[path = "tunnel/login.rs"]
+#[path = "../tunnel/login.rs"]
 mod login;
-#[path = "tunnel/socks.rs"]
+#[path = "../tunnel/socks.rs"]
 mod socks;
-mod support;
+use crate::support;
 
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
 use std::{
