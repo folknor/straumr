@@ -247,6 +247,7 @@ impl Places {
         Some(Place(Some(Arc::clone(self))))
     }
 
+    #[cfg(test)]
     pub(crate) async fn take(self: &Arc<Self>) -> io::Result<Place> {
         self.take_reporting(|| {}).await
     }

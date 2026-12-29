@@ -17,6 +17,7 @@ use std::{
     io,
     sync::{Arc, LazyLock},
 };
+use straumr_diagnostics::{Event, report};
 use straumr_tls::{RootsError, tls::RootCertStore};
 
 static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socket::tuning::LOADS));
@@ -25,11 +26,24 @@ static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socke
 /// a failure to load: its caller gave up before it began, there was no thread, or it panicked.
 type Attempt = Shared<Result<RootCertStore, RootsError>>;
 
+/// A limit for a group of policies, in addition to the process limit of 16
+/// configured root loads. Share clones to isolate one slow group of sources.
+#[derive(Clone)]
+pub struct RootPool(Arc<Places>);
+impl RootPool {
+    /// Limit simultaneous loads in this group.
+    pub fn new(limit: std::num::NonZeroUsize) -> Self {
+        Self(Places::new(limit.get()))
+    }
+}
+
 /// Shared by a policy and its clones, and by no other policy: one that is made after the
 /// roots have changed must not get what a load before that has read.
 pub(super) struct Configured {
     current: RootsLock<Option<Arc<Attempt>>>,
     places: Arc<Places>,
+    group: Option<RootPool>,
+    source: Arc<dyn Fn() -> Result<RootCertStore, RootsError> + Send + Sync>,
 }
 
 impl Default for Configured {
@@ -39,8 +53,8 @@ impl Default for Configured {
 }
 
 enum Turn {
-    Join(Arc<Attempt>),
-    Begin(Claim),
+    Join(Arc<Attempt>, bool),
+    Begin(Claim, bool),
 }
 
 /// The duty to say what comes of an attempt.
@@ -51,18 +65,30 @@ impl Configured {
         Self {
             current: RootsLock::default(),
             places,
+            group: None,
+            source: Arc::new(RootCertStore::configured_loader()),
         }
+    }
+
+    pub(super) fn limited(group: RootPool) -> Self {
+        Self {
+            group: Some(group),
+            ..Self::default()
+        }
+    }
+
+    pub(super) async fn load(&self) -> io::Result<RootCertStore> {
+        let source = self.source.clone();
+        self.get(move || source()).await
     }
 
     fn turn(&self) -> Turn {
         let mut current = self.current.lock();
-        if let Some(attempt) = &*current
-            && attempt
-                .peek()
-                .map(|outcome| outcome.is_some_and(|o| o.is_ok()))
-                .unwrap_or(true)
-        {
-            return Turn::Join(Arc::clone(attempt));
+        if let Some(attempt) = &*current {
+            let seen = attempt.peek();
+            if seen.is_none() || matches!(&seen,Some(Some(o)) if o.is_ok()) {
+                return Turn::Join(attempt.clone(), seen.is_none());
+            }
         }
         let (claim, attempt) = offload::shared();
         let before = current.replace(Arc::clone(&attempt));
@@ -70,8 +96,9 @@ impl Configured {
 
         drop(current);
         // Its failure has a cause, which can be anybody's.
+        let retry = before.is_some();
         drop(before);
-        Turn::Begin(claim)
+        Turn::Begin(claim, retry)
     }
 
     /// Once the load has begun it is finished, also when every caller has given up, and its
@@ -83,19 +110,57 @@ impl Configured {
     ) -> io::Result<RootCertStore> {
         loop {
             match self.turn() {
-                Turn::Join(attempt) => {
-                    if let Some(outcome) = attempt.wait().await? {
+                Turn::Join(attempt, waiting) => {
+                    let outcome = attempt.wait().await?;
+                    if waiting {
+                        report!(Event::HttpRootJoined {
+                            abandoned: outcome.is_none()
+                        });
+                    }
+                    if let Some(outcome) = outcome {
                         return (*outcome).clone().map_err(io::Error::from);
                     }
                 }
-                Turn::Begin(claim) => {
-                    let place = self.places.take().await?;
-                    let settle = move |outcome: Option<&_>| {
+                Turn::Begin(claim, retry) => {
+                    let mut queued = false;
+                    // Acquire the narrower permit first so a group never reserves
+                    // the entire process budget while waiting for itself.
+                    let group = match &self.group {
+                        Some(pool) => Some(pool.0.take_reporting(|| queued = true).await?),
+                        None => None,
+                    };
+                    let place = self.places.take_reporting(|| queued = true).await?;
+                    let settle = move |outcome: Option<&Result<RootCertStore, RootsError>>| {
                         if let Some(result) = outcome.cloned() {
                             claim.put(Arc::new(result));
                         }
+                        drop(group);
                     };
-                    let outcome = offload::run(place, load, settle).await?;
+                    // Worker diagnostics are gathered until permits and the shared result
+                    // have settled, even if the initiating future has been dropped.
+                    let work = move || {
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load));
+                        let failure = match &outcome {
+                            Ok(result) => result
+                                .as_ref()
+                                .err()
+                                .map(|e| io::Error::from(e.clone()).kind()),
+                            Err(_) => Some(io::ErrorKind::Other),
+                        };
+                        report!(Event::HttpRootLoad {
+                            queued,
+                            retry,
+                            failure
+                        });
+                        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    };
+                    let outcome = offload::run(place, work, settle).await.inspect_err(|e| {
+                        report!(Event::HttpRootLoad {
+                            queued,
+                            retry,
+                            failure: Some(e.kind())
+                        });
+                    })?;
                     return outcome.map_err(io::Error::from);
                 }
             }
@@ -110,6 +175,21 @@ mod tests {
     use std::sync::mpsc;
     use straumr_base::Lock;
     use straumr_test_support::{patience, watched};
+
+    #[test]
+    fn policies_wait_for_their_group_before_taking_global_capacity() {
+        let group = RootPool::new(std::num::NonZeroUsize::MIN);
+        let held = group.0.try_take().unwrap();
+        let mut roots = Configured::limited(group);
+        roots.places = Places::new(1);
+        block_on(async {
+            let mut load = Box::pin(roots.get(works));
+            assert!(poll_once(&mut load).await.is_none());
+            assert!(roots.places.try_take().is_some());
+            drop(held);
+            load.await.unwrap();
+        });
+    }
 
     fn fails() -> Result<RootCertStore, RootsError> {
         Err(RootsError::NoSource)

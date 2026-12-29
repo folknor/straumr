@@ -6,6 +6,7 @@
 //! and connect enforces the offered ALPN list.
 //! The TLS crate owns trust configuration and certificate verification.
 mod roots;
+pub use roots::RootPool;
 
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
@@ -72,10 +73,23 @@ fn alpn(offer: &[&[u8]]) -> Vec<Vec<u8>> {
     offer.iter().map(|p| p.to_vec()).collect()
 }
 impl TlsPolicy {
+    /// Select lazy configured roots with a shared group limit.
+    pub fn lazy(pool: RootPool) -> Self {
+        Self::of(Source::Configured(Arc::new(roots::Configured::limited(
+            pool,
+        ))))
+    }
+
+    /// Load configured roots at startup under both the policy and process limits.
+    pub async fn prepared(self) -> io::Result<Self> {
+        self.preload().await?;
+        Ok(self)
+    }
+
     /// Load the configured roots now and report any configuration error.
+    /// This blocks. Async applications can call [Self::prepared] instead.
     pub fn configured() -> io::Result<Self> {
-        let trust = Trust::roots(RootCertStore::configured()?).map_err(unusable)?;
-        Ok(Self::with_trust(trust))
+        futures_lite::future::block_on(Self::default().prepared())
     }
 
     /// Load lazy roots into the cache shared with clones before serving requests. If a
@@ -84,7 +98,7 @@ impl TlsPolicy {
     pub async fn preload(&self) -> io::Result<()> {
         self.check()?;
         if let Source::Configured(cache) = &self.source {
-            cache.get(RootCertStore::configured).await?;
+            cache.load().await?;
         }
         Ok(())
     }
@@ -255,7 +269,7 @@ impl TlsPolicy {
                 config.to_builder()
             }
             Source::Configured(cache) => {
-                let roots = cache.get(RootCertStore::configured).await?;
+                let roots = cache.load().await?;
                 ours(Trust::roots(roots).map_err(unusable)?)
             }
             Source::Trust(trust) => ours(trust.clone()),

@@ -114,6 +114,7 @@ impl Event {
         use EventSubject::{Connection, Judgement, Server, SftpSession};
         use Level::{Debug, Error, Warn};
         match self {
+            Self::HttpRootLoad { .. } | Self::HttpRootJoined { .. } => parts(None,(Debug,None)),
             Self::ThreadStartFailed {
                 role: crate::ThreadRole::Http(id),
                 ..

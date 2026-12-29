@@ -597,6 +597,15 @@ events! {
         role: ThreadRole,
         kind: std::io::ErrorKind,
     },
+    /// A configured HTTP trust load. Queueing is reported after settlement so a
+    /// synchronous observer can use the same policy. No source paths are exposed.
+    HttpRootLoad {
+        queued: bool,
+        retry: bool,
+        failure: Option<std::io::ErrorKind>,
+    },
+    /// A caller joined an unfinished trust load, possibly one abandoned by its leader.
+    HttpRootJoined { abandoned: bool, },
     /// So many of the compiled-in roots cannot be used and are not trusted.
     TlsBundledRootsSkipped {
         count: usize,

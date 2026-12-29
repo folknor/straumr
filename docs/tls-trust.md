@@ -273,13 +273,17 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
   returns the Mozilla roots. There is no configuration without trust: `Trust::roots`
   fails for an empty store. Settings that are known before the roots are loaded can be
   checked with `ClientConfig::builder_without_trust(...).check()`, which cannot be built.
-- **`straumr-http`:** `TlsPolicy::default()` calls `RootCertStore::configured()`
-  lazily on the first TLS connection and fails before dialling with
+- **`straumr-http`:** `TlsPolicy::default()` captures the configured root locations at
+  construction. It reads them lazily on the first TLS connection and fails before dialling with
   `ErrorKind::TlsSetup`. The `RootsError` is the payload of the `io::Error` behind that.
   Clones share the roots once they are loaded. Connections that wait for the same
   load share its failure too. The next connection after that loads again, without a pause: a
   source that has been repaired is used from then on, and one that stays broken is read
-  again each time. Call `TlsPolicy::configured()`, or
+  again each time. A new policy samples the environment again. Abandoned loads
+  and worker failures let waiters try again. Startup and lazy loads share 16
+  process slots. Use `TlsPolicy::lazy(pool)` with clones of a `RootPool` to
+  apply a smaller limit first. Use `policy.prepared().await` for a ready
+  policy, the blocking `TlsPolicy::configured()`, or
   `TlsPolicy::preload()` on a policy, to fail at startup instead. Making a client
   only checks what needs neither a file nor a server name (`Connector::check`):
   settings of the policy that cannot work together are `ErrorKind::TlsSetup` there.

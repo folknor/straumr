@@ -35,14 +35,6 @@ place is said in the hygiene accounts.
 
 ClientSetting now identifies refused limits and InvalidSetting retains the protocol reason. Driver capacities and window sizes still share primitive integer types. OriginHost constructors still collapse URL and identity failures into None.
 
-## CLI-028 - Trust is loaded at the first request, also where there can be none
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`TlsPolicy::check` checks settings without files. Default policy runs `RootCertStore::configured` on first TLS use. With neither root feature there can be no source. With native roots the TLS crate samples SSL_CERT_FILE and SSL_CERT_DIR at load time. Different policies can observe different settings, a failed attempt retries on the next request, and clones keep the first success. The behavior is documented in `docs/tls-trust.md`. The HTTP code does not duplicate environment precedence. A plain HTTP application must still be able to start without roots. Custom factories legitimately require a target.
-
-Expose an explicit startup mode that prepares required trust before returning a ready client, keeping disabled and lazy policies explicit. Use the existing preload mechanism and one TLS-owned source snapshot, with intentional reload by constructing a new policy. Test the root feature matrix, a failed source repaired between attempts, shared clones and independent policies. The existing tests inject loads at Configured and exercise cancellation well. Keep live host trust tests separate under the test-environment guard.
-
 # Pool and dials
 
 ## CLI-036 - Routes, scheduling and transports of the pool are one piece
@@ -76,14 +68,6 @@ Make protocol capabilities explicit for serial versus multiplexed admission, upl
 Group `dead`, `search_end`, per-exchange last waits and the pause on read backpressure under failed-write recovery. Keep transport usability for shutdown separate from whether a saved error has been taken. Use a shutdown choice of skip, ordinary close with urgency, or protocol farewell with a byte budget. This keeps an H2 fault's final output independent from an ordinary close that can yield a slot to another dial.
 
 # Offloaded work
-
-## CLI-058 - Loads of roots have a limit with an exception, and nobody sees them wait
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`tls/roots.rs` defines LOADS as 16 and uses process-wide PLACES. `Configured::within` allows unit tests to inject capacity. Applications cannot isolate a slow source the way they can use DnsPool. Sixteen stuck lazy loads block unrelated new lazy loads. `TlsPolicy::configured()` instead calls the synchronous loader directly, bypassing PLACES and the cache. Thus the process limit in the comment applies to lazy loads and preload only. The README scopes its promise to default policies. A broken source can repeatedly start new work, as designed for immediate recovery. Calls already waiting on a returned RootsError share it. Thread start failure or a panic settles the claim with None, so joiners try again individually.
-
-Name the budget for the operations it covers. Offer a bounded startup loader and an injectable sublimit under the global limit. Publish queue and completion outcomes through diagnostics after state settlement, including worker failure and retry, without paths. Distinguish a join from a new load. Test with one permit, a blocked source, failed spawn and a reentrant observer using the existing logger test pattern. Preserve immediate explicit retry and document which failures are shared.
 
 ## CLI-059 - TLS source selection and reference names
 
