@@ -154,15 +154,13 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     for kind in [TimedOut, WouldBlock, BrokenPipe] {
-        let mut io = DialIo {
-            io: Some(Box::new(Fails(kind))),
-            request_unflushed: false,
-            failed: false,
-            deadline: Cutoff::after(
+        let mut io = DialIo::new(
+            Box::new(Fails(kind)),
+            Cutoff::after(
                 Arc::clone(straumr_time::SystemClock::shared()),
                 Duration::MAX,
             ),
-        };
+        );
         let calls = [
             io.poll_read(&mut cx, &mut [0]).map_ok(drop),
             io.poll_write(&mut cx, b"a").map_ok(drop),

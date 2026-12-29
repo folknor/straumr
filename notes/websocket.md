@@ -170,9 +170,3 @@ Error::Io and DialError::Io still omit the transport operation (read, write, flu
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 dial::opening_error receives the broad Error and has to declare Request and Closed unreachable. Use a client preparation error and a final client response error. Keep repeated feed after completion a separate misuse result. Similarly Driver::give_up accepts any Error and assigns everything except Io and Protocol(WriteTimeout) to GiveUp::CloseTimeout. Its callers know whether the cause is transport loss or expiry. Pass that fact directly and select the outward explanation separately.
-
-## WSK-060 - Dialing owns more than dialing
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Keep dialling narrow.** dial.rs owns configuration, HTTP target construction, the upgrade guard, a Tokio wake relay, metadata transfer and error translation. Move the relay to the Tokio dial adapter and the guard beside the HTTP Duplex opening adapter. Represent DialIo's owned clean, request outstanding, failed and transferred states directly. Its Drop must retain the single best-effort close only on a usable stream with no outstanding request, including cancellation and wrong-route return. Keep route destruction after stream disposal. Put io, tls_peer and origin_handshake in one common connected stream value consumed by either adapter. Keep the blocking wait bridge with TransportWaits, Watch and its wake counter separate from WebSocket policy. Its suspended exchange and last attempts are real transport concerns.

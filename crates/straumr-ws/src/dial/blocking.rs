@@ -53,9 +53,7 @@ pub fn dial(
 ) -> Result<(WebSocket<Stream>, Option<crate::SelectedProtocol>), DialFailure> {
     let opened = dialer.open_blocking(url, handshake)?;
     let stream = Stream {
-        io: opened.io,
-        tls_peer: opened.tls_peer,
-        handshake: opened.handshake,
+        connected: opened.stream,
         clock: Arc::clone(&opened.clock),
         read_timeout: None,
         write_timeout: None,
@@ -86,9 +84,7 @@ pub fn dial(
 /// # Ok::<(), straumr_ws::DialFailure>(())
 /// ```
 pub struct Stream {
-    io: Box<dyn Duplex>,
-    tls_peer: Option<TlsPeer>,
-    handshake: Option<HandshakeInfo>,
+    connected: Connected,
     clock: Arc<dyn Clock>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
@@ -192,7 +188,7 @@ impl Stream {
     /// without TLS, or if the connector did not say.
     #[must_use]
     pub fn tls_peer(&self) -> Option<TlsPeer> {
-        self.tls_peer
+        self.connected.tls_peer
     }
 
     /// What the TLS handshake with the server settled: the version, the cipher
@@ -200,7 +196,7 @@ impl Stream {
     /// connector did not say.
     #[must_use]
     pub fn handshake(&self) -> Option<HandshakeInfo> {
-        self.handshake
+        self.connected.handshake
     }
 
     /// The longest one read waits on the clock of the
@@ -278,7 +274,7 @@ impl Stream {
         mut poll: impl FnMut(Pin<&mut Box<dyn Duplex>>, &mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> io::Result<T> {
         let until = (!self.waits.suspended()).then(|| self.until(Way::Write, self.write_timeout));
-        let io = &mut self.io;
+        let io = &mut self.connected.io;
         let poll = |cx: &mut Context<'_>| poll(Pin::new(&mut *io), cx);
         let done = match until {
             None => {
@@ -406,7 +402,7 @@ impl Sealed for Stream {
 impl io::Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let until = self.until(Way::Read, self.read_timeout);
-        let io = &mut self.io;
+        let io = &mut self.connected.io;
         let poll =
             |cx: &mut Context<'_>| checked_count(Pin::new(&mut *io).poll_read(cx, buf), buf.len());
         let suspended = self.waits.suspended();
@@ -482,9 +478,11 @@ fn only_its_own_time_can_be_waited_out() {
     ] {
         // budget: fixed: one error kind in a box
         let mut stream = Stream {
-            io: Box::new(Says(says)),
-            tls_peer: None,
-            handshake: None,
+            connected: Connected {
+                io: Box::new(Says(says)),
+                tls_peer: None,
+                handshake: None,
+            },
             clock: Driver::Blocking.clock(),
             read_timeout: Some(Duration::from_millis(1)),
             write_timeout: Some(Duration::from_millis(1)),
@@ -505,9 +503,11 @@ fn only_its_own_time_can_be_waited_out() {
 fn stream(io: impl Duplex + 'static) -> Stream {
     Stream {
         // budget: fixed: one stream of a test
-        io: Box::new(io),
-        tls_peer: None,
-        handshake: None,
+        connected: Connected {
+            io: Box::new(io),
+            tls_peer: None,
+            handshake: None,
+        },
         clock: Driver::Blocking.clock(),
         read_timeout: None,
         write_timeout: Some(Duration::ZERO),
@@ -800,9 +800,11 @@ fn ready_io_wins_even_with_zero_time_left() {
 
     // budget: fixed: a boxed cursor over one byte, with one byte appended
     let mut stream = Stream {
-        io: Box::new(futures_lite::io::Cursor::new(vec![42])),
-        tls_peer: None,
-        handshake: None,
+        connected: Connected {
+            io: Box::new(futures_lite::io::Cursor::new(vec![42])),
+            tls_peer: None,
+            handshake: None,
+        },
         clock: Driver::Blocking.clock(),
         read_timeout: Some(Duration::ZERO),
         write_timeout: Some(Duration::ZERO),
