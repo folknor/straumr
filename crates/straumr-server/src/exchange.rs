@@ -68,14 +68,23 @@ pub(crate) struct BodyBudget {
 pub(crate) struct TooLarge;
 
 /// The most that one Vec can hold, also on a narrow target.
-fn addressable(limit: BodyLimit) -> u64 {
-    limit.0.min(isize::MAX as u64)
+pub(crate) struct CollectionCapacity(u64);
+impl CollectionCapacity {
+    pub(crate) fn new(limit: BodyLimit) -> Self {
+        Self(limit.0.min(isize::MAX as u64))
+    }
+    #[cfg(feature = "multipart")]
+    pub(crate) fn remaining(self, used: usize) -> usize {
+        usize::try_from(self.0)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(used)
+    }
 }
 
 impl BodyBudget {
     pub(crate) fn collection(limit: BodyLimit) -> BodyBudget {
         BodyBudget {
-            ceiling: addressable(limit),
+            ceiling: CollectionCapacity::new(limit).0,
             consumed: 0,
         }
     }
@@ -119,7 +128,7 @@ impl BodyBudget {
     /// The cap is on what is still to be read.
     #[cfg(feature = "web")]
     pub(crate) fn restrict_collection(&mut self, cap: BodyLimit) {
-        let end = self.consumed.saturating_add(addressable(cap));
+        let end = self.consumed.saturating_add(CollectionCapacity::new(cap).0);
         self.ceiling = self.ceiling.min(end);
     }
 

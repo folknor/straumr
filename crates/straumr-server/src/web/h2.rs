@@ -4,6 +4,31 @@
 //! [`mail`].
 mod job;
 mod mail;
+
+/// How much of a completed upload may outlive its stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retention {
+    ConnectionLost,
+    FirstReset,
+    Remaining(usize),
+}
+impl Retention {
+    fn reset(kept: usize) -> Self {
+        if kept == 0 {
+            Self::FirstReset
+        } else {
+            Self::Remaining(KEPT_UPLOADS.saturating_sub(kept))
+        }
+    }
+
+    fn holds(self, capacity: usize) -> bool {
+        match self {
+            Self::ConnectionLost | Self::FirstReset => true,
+            Self::Remaining(bytes) => capacity <= bytes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -504,7 +529,7 @@ impl Stream<'_> {
     /// The client has left it, or all of them, or the connection is over. If the
     /// work goes on, it can still read an upload that has come in whole, unless
     /// more than `room` is left of that.
-    fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect, room: Option<usize>) {
+    fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect, room: Retention) {
         self.mail.state.end(lost);
         let phase = self.mail.disconnect();
         let ends = match policy {
@@ -1254,7 +1279,7 @@ impl<'a> Conn<'a> {
     fn reset_by_peer(&mut self, number: u32, cause: ResetCause) {
         let left = self.streams.values().filter(|stream| !stream.open);
         let kept: usize = left.map(|stream| stream.mail.held()).sum();
-        let room = (kept > 0).then(|| KEPT_UPLOADS.saturating_sub(kept));
+        let room = Retention::reset(kept);
         let Some(stream) = self.streams.get_mut(&number) else {
             return;
         };
@@ -1794,7 +1819,7 @@ impl<'a> Conn<'a> {
                 if stream.open {
                     // What there is of all of them is within the window of the
                     // connection, and nothing comes after it.
-                    stream.abandon(lost, policy, None);
+                    stream.abandon(lost, policy, Retention::ConnectionLost);
                 }
                 stream.work.is_some()
             });

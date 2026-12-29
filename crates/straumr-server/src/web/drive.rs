@@ -70,8 +70,10 @@ use straumr_time::{Clock, Sleeper};
 pub enum OnDisconnect {
     /// Nothing. The server finds out when it next has something to send. On
     /// HTTP/2 a handler that goes on can still read all of an upload that had come
-    /// in whole. If a client cancels several of those before they are read, the
-    /// server has room for 1 MiB of them, and the rest of any other is lost.
+    /// in whole. After a reset, the first retained upload may exceed 1 MiB.
+    /// While any of it remains, later resets retain a complete remainder
+    /// only if it fits within 1 MiB in aggregate. Losing the entire
+    /// connection leaves all completed uploads available to their handlers.
     #[default]
     Ignore,
     /// Drop the source of a streamed reply while it has nothing to send. An

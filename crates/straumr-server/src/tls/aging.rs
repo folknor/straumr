@@ -6,6 +6,22 @@ use straumr_diagnostics::{Event, ServerIdentityStage as Stage, report};
 use straumr_time::WallClock;
 use straumr_tls::x509::{Certificate, Validity};
 
+/// Local warning history is independent of the diagnostics vocabulary.
+enum Warning {
+    Early,
+    Ending,
+    Expired,
+}
+impl Warning {
+    fn report(self) -> (u8, Stage) {
+        match self {
+            Self::Early => (1, Stage::NotYetValid),
+            Self::Ending => (2, Stage::Ending),
+            Self::Expired => (4, Stage::Expired),
+        }
+    }
+}
+
 /// The time of the leaf that an acceptor serves, and what has been told of it. It lasts for as
 /// long as that leaf is served, whatever else is replaced.
 ///
@@ -14,7 +30,7 @@ use straumr_tls::x509::{Certificate, Validity};
 pub(super) struct Aging {
     /// `None` if it cannot be read, which nobody serves.
     validity: Option<Validity>,
-    /// A bit for each [`Stage`]. The clock can be set, and go back.
+    /// A bit for each [`Warning`]. The clock can be set, and go back.
     told: AtomicU8,
 }
 
@@ -44,11 +60,7 @@ impl Aging {
     fn news(&self, now: u64) -> Option<Event> {
         let validity = self.validity.as_ref()?;
         let (stage, not_before, not_after) = stage(validity, now)?;
-        let bit = match stage {
-            Stage::NotYetValid => 1,
-            Stage::Ending => 2,
-            _ => 4,
-        };
+        let (bit, stage) = stage.report();
         let told = self.told.fetch_or(bit, Ordering::Relaxed);
         (told & bit == 0).then_some(Event::ServerIdentityAges {
             stage,
@@ -59,18 +71,18 @@ impl Aging {
 }
 
 /// Both ends belong to it, as for whoever verifies it.
-fn stage(validity: &Validity, now: u64) -> Option<(Stage, u64, u64)> {
+fn stage(validity: &Validity, now: u64) -> Option<(Warning, u64, u64)> {
     let not_before = validity.not_before.to_unix_checked().unwrap_or(0);
     let not_after = validity.not_after.to_unix_checked().unwrap_or(0);
     let left = not_after.saturating_sub(now);
     let stage = if now > not_after {
-        Stage::Expired
+        Warning::Expired
     } else if now < not_before {
-        Stage::NotYetValid
+        Warning::Early
     } else if u128::from(left) * crate::tuning::certificate::WARNING_DIVISOR
         < u128::from(not_after - not_before)
     {
-        Stage::Ending
+        Warning::Ending
     } else {
         return None;
     };

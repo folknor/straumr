@@ -268,16 +268,20 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
 /// An upload that has come in whole outlives its stream, but not without limit.
 #[test]
 fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
+    assert!(Retention::reset(0).holds(KEPT_UPLOADS + 1));
+    assert!(!Retention::reset(KEPT_UPLOADS + 1).holds(1));
+    assert!(Retention::reset(KEPT_UPLOADS - 1).holds(1));
     let clock = system();
     let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
     let mut cx = Context::from_waker(Waker::noop());
     // What there is room for, what is read before, and whether the rest is lost.
     for (room, before, gone) in [
-        (None, 0, false),
-        (Some(100), 0, false),
-        (Some(99), 0, true),
-        (Some(99), 1, false),
-        (Some(0), 100, false),
+        (Retention::ConnectionLost, 0, false),
+        (Retention::FirstReset, 0, false),
+        (Retention::Remaining(100), 0, false),
+        (Retention::Remaining(99), 0, true),
+        (Retention::Remaining(99), 1, false),
+        (Retention::Remaining(0), 100, false),
     ] {
         let framing = BodyFraming::Length(100);
         let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
@@ -395,7 +399,7 @@ fn a_disconnect_decides_the_reply_before_waking_the_handler() {
             assert!(stream.mail.begin_reply());
         }
         let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
-        stream.abandon(&lost, OnDisconnect::EndReply, None);
+        stream.abandon(&lost, OnDisconnect::EndReply, Retention::ConnectionLost);
         assert_eq!(handler.woke.load(Ordering::Relaxed), 1);
         assert_eq!(stream.work.is_none(), started);
         assert!(!stream.mail.begin_reply());

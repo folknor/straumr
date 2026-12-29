@@ -25,7 +25,7 @@
 //!     Ok(Response::text(FinalStatus::OK, &format!("{} {title} {size}", card.as_str())))
 //! }
 //! let mut app = App::default();
-//! app.route(Method::POST, "/cards/:card", BodyLimit(52 << 20), attach);
+//! app.route(Method::POST, "/cards/:card", BodyLimit(Limits::default().total), attach);
 //!
 //! let form = "--b\r\nContent-Disposition: form-data; name=title\r\n\r\nInvoice\r\n\
 //!     --b\r\nContent-Disposition: form-data; name=file; filename=a.pdf\r\n\r\n%PDF\r\n--b--\r\n";
@@ -170,8 +170,7 @@ fn invalid() -> BodyError {
 /// A part can be streamed past the size of one Vec on a narrow target.
 /// Only the headers and a part collected in memory need to fit in one.
 fn room(used: usize, limit: u64) -> usize {
-    let ceiling = usize::try_from(limit).unwrap_or(usize::MAX);
-    ceiling.min(isize::MAX.unsigned_abs()).saturating_sub(used)
+    crate::exchange::CollectionCapacity::new(BodyLimit(limit)).remaining(used)
 }
 /// What the bytes of an open part have in them.
 #[derive(Debug, PartialEq, Eq)]
@@ -541,6 +540,8 @@ mod tests {
         let max = isize::MAX.unsigned_abs();
         assert_eq!(room(max - 1, u64::MAX), 1);
         assert_eq!(room(max, u64::MAX), 0);
+        assert_eq!(room(max + 1, u64::MAX), 0);
+        assert_eq!(room(0, u64::MAX), max);
         assert_eq!(room(3, 4), 1);
         assert_eq!(room(4, 4), 0);
     }

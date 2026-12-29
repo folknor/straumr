@@ -224,12 +224,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 `tls.rs::Identity::checked` converts AnyPrivateKey to SigningKey itself and supplies a private Wrong string for a non-signing key. Put the fallible conversion beside SigningKey in straumr-tls. Identity construction returns the whole ConfigError universe, so a wildcard maps anything unfamiliar to Certificate(0). IdentityKeyUsage currently reaches that wildcard and does concern the leaf. Future errors need not. Return a closed identity construction error carrying the field, including absent chain and leaf usage, and project it into ConfigError there. The current source chain does preserve the TLS error. The clock-unavailable and expiry-overflow cases in self_signed_with_sources are plain Other strings and merit distinct generation errors.
 
-## SRV-032 - A new stage of a certificate's age would share a bit with another
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`tls/aging.rs` computes a diagnostic stage, then maps a non-exhaustive external enum to bits with a wildcard for expired. A new stage would share a suppression bit. Make a private closed warning kind own its bit and diagnostic conversion. Keep the per-leaf shared warning history across replacements. Keep this advisory time calculation separate from certificate verification.
-
 # Routes and requests
 
 ## SRV-033 - Adding a synchronous route can only panic
@@ -443,16 +437,6 @@ Give the reader one timed poll operation with explicit outcomes for data, own er
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
 **A streaming limit also authorizes buffering.** `extract.rs` passes NO_CAP to typed Json and Form. `body.rs::receive` spells the same maximum again for collected routes. `BodyBudget` still enforces all route limits and addressability. With a very large or unlimited route, however, there is no practical independent memory ceiling. The callback server's collection limit does not apply here. Conversely the typed multipart extractor chooses `Limits::default()` unconditionally, even if the route permits a different form size. Make collection policy explicit on the app or route, including typed multipart limits, and take the tighter remaining allowance. Use a distinct type for streaming versus collection and test typed async, blocking, collected and nested routes under different caps. Manual readers already accept a cap.
-
-## SRV-057 - The largest collection is computed twice
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**The size of one addressable Vec has two definitions.** `../exchange.rs::addressable` and `multipart.rs::room` separately clamp to isize maximum, with different integer conversions and accounting for bytes already used. They agree on the current ceiling. Share the ceiling and checked remaining-space operation, keeping whole-body and per-part accounting distinct. Extend the multipart boundary tests to the common helper and narrow targets. The multipart example also copies the 52 MiB default into a route limit. Derive that example's limit from `Limits::default().total` if the intent is to admit one default form.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`multipart::room` and `src/exchange.rs::addressable` both cap a collection by the maximum addressable Vec size. They agree. Use one collection capacity type with a remaining-room operation for body collection, part collection and header storage. Keep streamed part limits in u64. A stream can exceed one allocation on narrow targets.
 
 ## SRV-058 - Which answer goes with a refusal is chosen in several places
 
@@ -753,12 +737,6 @@ The engine gives `StreamId`, which already implements Ord and Hash. `Conn::strea
 `written`, `owed`, `engine.output_end()` and `acknowledged()` are absolute positions. `Stream::received` is an upload byte count. `buffered_reply` records that a write has crossed into unflushed output. Put the first group in an output progress object with operations for marking reply output, advancing, flushing and confirming. `ResetsSpent` also marks output needing confirmation. Preserve that case. Idle admission, farewell and reporting need different projections of this state.
 
 `head: Option<(u64, Instant)>` associates the identity of a fields block with its start, independently of stream identity. Name that pair. Keep the block identity across repeated observations and start a new timer when a single engine feed finishes one block and begins another. The head timeout tests already explain why a stream ID alone would be insufficient.
-
-## SRV-101 - Losing a connection and resetting a stream are the same option
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Stream::abandon` and `Mail::leave` use None for both an entire lost connection and the first retained upload after a reset. `Conn::reset_by_peer` applies the aggregate 1 MiB allowance only when there is already retained capacity. This exception is explicit in `../tuning.rs`. Name the three cases, including remaining capacity in bytes. The public wording on `OnDisconnect::Ignore` could explain that the first retained upload may exceed 1 MiB. The existing cancellation test uses 200,000-byte uploads.
 
 ## SRV-102 - Connected and disconnected work of HTTP/2 share one state
 

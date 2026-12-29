@@ -320,14 +320,14 @@ impl Mail {
     /// The body has come in whole and stays, unless more is left of it than there
     /// is `room` for. Then only a read of the rest finds that it is `lost`: whoever
     /// does not ask for it has no failed upload.
-    pub fn leave(&self, room: Option<usize>, lost: &BodyError) {
+    pub fn leave(&self, room: super::Retention, lost: &BodyError) {
         let mut inner = self.inner.lock();
         inner.over = true;
         let at = std::mem::take(&mut inner.at);
         inner.data.drain(..at);
         inner.data.shrink_to_fit();
         let mut data = Vec::new();
-        if room.is_some_and(|room| inner.data.capacity() > room) {
+        if !room.holds(inner.data.capacity()) {
             data = std::mem::take(&mut inner.data);
             inner.lost = Some(lost.clone());
         }
