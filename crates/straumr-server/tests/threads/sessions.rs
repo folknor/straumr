@@ -84,7 +84,7 @@ fn websocket_sessions_drain() {
     let Message::Close(Some(frame)) = ws.read().unwrap() else {
         panic!("no goodbye");
     };
-    assert_eq!(frame.code, CloseCode::GOING_AWAY);
+    assert_eq!(frame.code(), CloseCode::GOING_AWAY);
     assert_eq!(server.ended(), 0);
 }
 
@@ -201,7 +201,7 @@ fn parked_sessions_echo_hear_news_and_drain() {
         let Message::Close(Some(frame)) = message else {
             panic!("no goodbye: {message:?}");
         };
-        assert_eq!(frame.code, CloseCode::GOING_AWAY);
+        assert_eq!(frame.code(), CloseCode::GOING_AWAY);
         assert!(matches!(ws.read(), Err(straumr_ws::Error::Closed)));
     }
     assert_eq!(server.ended(), 0);
