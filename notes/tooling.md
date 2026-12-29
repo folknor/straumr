@@ -229,15 +229,7 @@ Move private-default checks beside their crate's constructors. `tests/settings.r
 
 ## KIT-056 - The gate's lists are repeated, and checked in parts
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-brokkr's all, doctests, windows-all and macos-all need explicit package and feature lists because the virtual workspace and separate invocations require them. `check_workspace.py` checks the four inventories against manifests. Keep that check, generate repeated lists if possible and verify lane-specific environment and target settings separately. The local native declaration is unconditional because of the owner's Cargo config. A host building the baseline locally still opts out of the baseline assertion. Bind it to an explicit native recipe and retain the baseline CI check.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-Cargo manifests determine workspace membership and available features. `brokkr.toml` enumerates them in all, doctests, windows-all and macos-all. `scripts/check_workspace.py` reconstructs them and compares sets, catches duplicates and handles the deliberately different alone sweep. The three workflows select the Cargo workspace with all features. Generate the four explicit projections from the inventory where Brokkr requires lists. Keep package-local feature unification, default/minimal builds and forbidden dependency edges as explicit distinct policies. The inventory check alone does not guarantee that a named doctest lane still runs doctests.
-
-`devtools/{fuzz,fuzz-ws}/.cargo/config.toml` and their Brokkr configs repeat the instrumented build. `check_workspace.py::fuzz_errors` compares them after removing project and target directory. It validates those keys only when present. Removing a key from just one file can pass normalization, and losing coverage flags from both would preserve equality. Generate from one coverage specification with required per-package paths. Keep the engine's runtime check for actual coverage. The two thin Python entry points should obtain package identity from their manifests.
+The four explicit package and feature lists in brokkr.toml are still maintained by hand. The checker compares them with Cargo and now verifies test selection, native flags and cross-target settings. Generate the repeated lists from the checked inventory while preserving package-local unification and the distinct default and minimal builds.
 
 ## KIT-060 - That a test was skipped is known from its output
 

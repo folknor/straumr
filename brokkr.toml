@@ -80,9 +80,9 @@ features = [
     "straumr-ws/public-suffix",
 ]
 parallel = { budget = "cores" }
-# The owner's cargo config builds with `-Ctarget-cpu=native`, so this run is
-# declared native; the CI workflows build for the baseline CPU, where
+# Explicit native flags for local builds. CI builds for the baseline CPU, where
 # straumr-crypto's `build_stays_within_sandy_bridge` holds them to it.
+rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
 # The parallel lane above cannot run doctests (they live in cargo's `--doc`
@@ -140,6 +140,7 @@ features = [
     "straumr-ws/native-roots", "straumr-ws/system-trust",
     "straumr-ws/public-suffix",
 ]
+rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
 # Where there is no engine for proxy scripts, which "all" cannot show.
@@ -149,6 +150,7 @@ packages = ["straumr-proxy"]
 features = ["straumr-proxy/http-connector"]
 lib_tests = true
 only = ["without_an_engine", "engine_is_missing", "depend_on_the_path", "pooled_by_path"]
+rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
 # Exercise dispatch and the cryptography under both runtime masks on the host.

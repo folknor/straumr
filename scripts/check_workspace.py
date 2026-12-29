@@ -283,15 +283,46 @@ def bench_errors(config):
             yield f"{cpu}: wrong bench recipe"
     mask = crypto["bench_params"]["crypto_mask"]["mask"]
     levels = (ROOT / "crates/straumr-crypto/src/cpu/levels.rs").read_text(encoding="utf-8")
-    tables = re.findall(r"const LEVELS: .*?= &\[(.*?)\n\];", levels, re.S)
+    tables = re.findall(r"^profiles!\s*\{(.*?)^\}", levels, re.M | re.S)
     choices = mask["choices"]
-    if (len(tables) != 2 or mask.get("default") != "sandybridge" or "sandybridge" not in choices
+    if (len(tables) != 2 or not re.search(r"const LEVELS: .*? HOST\];", levels)
+            or mask.get("default") != "sandybridge" or "sandybridge" not in choices
             or choices.count("none") != 1 or len(set(choices)) != len(choices)):
         yield "invalid bench CPU mask catalogue or default"
     for table in tables:
         names = set(re.findall(r'level\(\s*"([\w-]+)"', table))
-        if not set(choices) <= names | {"none"} or "HOST," not in table:
+        if not set(choices) <= names | {"none"} or len(names) != len(re.findall(r"\blevel\(", table)):
             yield "bench masks must resolve on every architecture"
+
+
+def lane_errors(config):
+    native = {"all", "doctests", "proxy-without-pac"}
+    targets = {"windows-all": "x86_64-pc-windows-msvc", "macos-all": "aarch64-apple-darwin"}
+    seen = set()
+    for section in ("check", "lint_sweep"):
+        for lane in config[section]:
+            name = lane["name"]
+            if name in seen and name in FULL_SWEEPS:
+                yield f"{name}: duplicate sweep"
+            seen.add(name)
+            env = lane.get("env", {})
+            if name in native:
+                if (section != "check" or "target" in lane or lane.get("rustflags") != ["-Ctarget-cpu=native"]
+                        or env != {"STRAUMR_NATIVE_BUILD": "1"}):
+                    yield f"{name}: expected a local native test recipe"
+            elif "STRAUMR_NATIVE_BUILD" in env:
+                yield f"{name}: unexpected native exemption"
+            if name in targets:
+                expected = {"CARGO_UNSTABLE_BUILD_STD": "std,panic_abort,test"} if name == "macos-all" else {}
+                if (section != "lint_sweep" or lane.get("target") != targets[name] or lane.get("when") != "off"
+                        or env != expected or lane.get("rustflags")):
+                    yield f"{name}: wrong cross-target recipe"
+            if name in FULL_SWEEPS:
+                if lane.get("doc_only", False) != (name == "doctests") or any(
+                        lane.get(key) for key in ("only", "lib_tests", "exclude", "skip")):
+                    yield f"{name}: wrong test selection"
+    for name in sorted(native - seen):
+        yield f"{name}: missing native lane"
 
 
 def environment_errors(config, read_text=lambda path: (ROOT / path).read_text(encoding="utf-8")):
@@ -387,6 +418,7 @@ def main():
                 if (entry.startswith("dep:") or "/" in entry) and dependency in development - normal:
                     errors.append(f"{name}/{feature}: uses dev-only dependency {dependency}")
 
+    errors.extend(lane_errors(config))
     sweeps = [entry for entry in config["check"] + config["lint_sweep"]
               if entry["name"] in (*FULL_SWEEPS, ALONE_SWEEP)
               or set(entry.get("packages", [])) == packages]

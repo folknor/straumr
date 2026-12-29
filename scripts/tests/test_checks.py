@@ -253,6 +253,15 @@ class Checks(unittest.TestCase):
         lane["rustflags"].pop()
         self.assertTrue(list(workspace.bench_errors(config)))
 
+    def test_lane_contract(self):
+        for label, key in (("all", "rustflags"), ("doctests", "doc_only"),
+                           ("windows-all", "target"), ("macos-all", "env")):
+            config = workspace.read(release.ROOT / "brokkr.toml")
+            self.assertEqual(list(workspace.lane_errors(config)), [])
+            lanes = config["check"] + config["lint_sweep"]
+            next(lane for lane in lanes if lane["name"] == label).pop(key)
+            self.assertTrue(list(workspace.lane_errors(config)))
+
     def test_coverage_builds(self):
         self.assertEqual(list(workspace.fuzz_errors()), [])
         for key in ("project", "target-dir", "rustflags", "profile", "overflow-checks"):
