@@ -57,7 +57,7 @@ use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 use straumr_crypto::rsa::RsaPublicKey;
 use straumr_crypto::with_digest;
 
-const DEFAULT_MIN_RSA_BITS: u32 = 2048;
+use crate::x509::limits::DEFAULT_MIN_RSA_BITS;
 
 /// Looks up an algorithm by the OID of an X.509 `AlgorithmIdentifier`.
 pub fn find_by_oid(oid: Oid<'_>) -> Option<AlgorithmId> {
@@ -364,10 +364,10 @@ mod policy {
         /// this bounds what a peer-chosen key costs per verification; the
         /// structural parse ceiling ([`RsaPolicy::max_bits`]) is above it.
         pub const MAX_RSA_BITS: u32 = {
-            const BITS: u32 = 8192;
+            let bits = crate::x509::limits::MAX_RSA_BITS;
             // No key is generated that no policy would admit.
-            assert!(RsaPolicy::GENERATION.max_bits == BITS as usize);
-            BITS
+            assert!(RsaPolicy::GENERATION.max_bits == bits as usize);
+            bits
         };
 
         /// Whether a signature of this algorithm by this key is acceptable for this
@@ -650,6 +650,10 @@ mod tests {
 
     #[test]
     fn modern_policy_permits_default_set() {
+        assert_eq!(
+            SignaturePolicy::modern().min_rsa_bits,
+            crate::x509::limits::DEFAULT_MIN_RSA_BITS
+        );
         let policy = SignaturePolicy::modern();
         for id in [
             AlgorithmId::Pkcs1Sha256,

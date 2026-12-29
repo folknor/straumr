@@ -50,67 +50,7 @@ Give independent tuning choices a crate-private home with units, architecture, r
 
 **RSA work budgets.** A reader of `rsa/mod.rs` finds the accepted and generated key sizes in `RsaPolicy`. The rest of the work limits take a search through `rsa/keygen.rs` (64 rounds, a window of 32,768, eight windows and 512 pairs), `bignum/prime.rs` (sieve bound and 128 draws, also used by EC through `ec/values.rs`), and `rsa/private_op.rs` (refresh every 64 uses and an unrelated literal 64 in `find_blinder`). The last two can change independently. Give each budget a name under its operation, with one internal index of limits and their rationale. Keep the common sampler under bignum. Put its draw budget there with it. Keep algorithm requirements fixed. No application setting is needed. A scoped brokkr owner rule like the ones introduced in 75be4664 can catch new limit declarations and literal retry ranges outside the owners. Use the existing rejection callbacks to test the final permitted attempt and exhaustion separately. Keep the ML-DSA 821-attempt expectation in `mldsa/sign.rs::last_attempt` independent of `ATTEMPTS` as a check on the chosen specification revision.
 
-## SET-014 - The rules on TLS limits miss the connector, tables and platform codes
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-The existing limits lints cover declared numeric constants in selected modules. They do not cover connector code, inline literals, path tables, signed platform codes or the excluded Windows key-log file. Extend them narrowly by ownership domain and use behavior tests for the cross-crate and external contracts. I found no production stdout or stderr write in the scoped modules, no automatic SSLKEYLOGFILE environment lookup, and no evidence that their test scratch files belong in another tool's directory.
-
 # Numbers with more than one owner
 
-## SET-015 - The limits on RSA keys are outside both lists of TLS
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`src/signature_registry/mod.rs` owns `DEFAULT_MIN_RSA_BITS` at 2048 and `SignaturePolicy::MAX_RSA_BITS` at 8192. Neither owner lint in `brokkr.toml` covers this directory. The ceiling repeats `straumr_crypto::rsa::RsaPolicy::GENERATION.max_bits` with a compile-time equality assertion. The direction of dependencies prevents crypto reading the TLS policy. TLS can read the crypto value directly if equality is the contract, or retain the assertion for independently chosen limits. The default floor also matches generation today but governs a separate decision. The CT log floor in `x509/sct.rs` is explicitly independent.
-
-Put chosen verification limits in the trust inventory, keep the public associated constant as its projection, and extend `tls-trust-limits-owner` and the guide checks to the registry. Preserve the generation assertion and size boundary tests. Check the 2048 claims in `policy.rs`, `docs/security.md` and `docs/tls-trust.md` against the public policy. Avoid coupling the log policy to profile tuning.
-
-## SET-029 - The five seconds for revocation lose fractions, and bound less than they seem to
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-The five-second Windows revocation allowance and root file sizes already live in `x509/limits.rs`. `REVOCATION_MILLIS` checks nonzero and fit but silently floors fractional milliseconds. Require exact conversion with a const assertion. `scripts/check_tls_evidence.py` checks the guide's sizes and duration. The repeated sizes in `roots.rs` rustdoc need the same check or a link. The Windows request timeout does not interrupt the OS call or govern all fetching. macOS also delegates fetching to the host. Test driver behavior with a blocking `PathVerifier` substitute and cap outstanding work. A hard limit on native call duration cannot be enforced by the current synchronous interface.
-
 # Texts and checks of texts
-
-## SET-030 - The limit on details is repeated in prose that nothing checks
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**The limit on details has an unchecked prose copy.** `x509/limits.rs::DETAILS`, `docs/timeouts-and-errors.md` and the rustdoc on `straumr-diagnostics::Event::TlsDetailOmitted` all say 32. `scripts/check_tls_evidence.py` checks the guide and `judgement.rs` tests use the constant. The event lives below TLS in the dependency graph and cannot import TLS. Describe the event without the number or check its rustdoc with the same script. Keep the existing omission-event test.
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Numbers cross documentation boundaries unchecked by the local tests.** D/lib.rs repeats five seconds and 256 from process.rs, 32 from TLS x509/limits.rs `DETAILS`, and a minute from TLS tls/limits.rs `VERIFIER_REFUSALS_QUIET`. The guide repeats them. They agree with production today. Diagnostics cannot import TLS to obtain its constants. Have each owning crate check its event documentation and guide fragments against the value or generate the fragments in a workspace check. Include which messages consume the queue. Follow the existing limits evidence pattern.
-
-## SET-031 - The limits of the peeker are repeated in several sentences
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Peeker bounds are copied into several sentences.** The 64 KiB message cap, 64 extensions and 407 KiB decision bound in `peek.rs` have different owners. `limits.rs::published_limits_match_the_engines` checks one matching KiB limit phrase and the computed decision bound. It does not check every 64 KiB mention or the extension count in peek. The guide script checks the extension row elsewhere. `the_longest_undecided_buffer` independently pins 407 KiB minus two and constructs the boundary. These values agree. Keep that independent example. Put each numeric claim in one documented place per interface, cross-link the rest and check each remaining sentence against its own owner. The public docs and the independent fixture have good reasons to repeat values.
-
-## SET-032 - The pauses for a signer are repeated where no check looks
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`SIGNER_FIRST_PAUSE`, `SIGNER_LONGEST_PAUSE` and `SIGNER_PAUSE_PART` are the runtime owners. `src/stream/signing.rs` repeats 50 microseconds, 10 milliseconds and an eighth in prose and in an independent sequence test. The guide repeats them too. The test pins actual behavior, but the evidence script checks `SIGNER_LISTEN_BYTES` alone among signer settings. Its duration reader handles seconds. The owner lint also misses `NonZeroU32`.
-
-Extend the evidence reader to the two smaller units and the nonzero divisor, check the complete polling row and rustdoc, and include nonzero integer types in the lint. Keep the numeric sequence as an independent regression oracle. These copies currently agree.
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`SignerPause` already reads the three constants and shares `straumr_time::Backoff`. Its two rustdocs, the example sequence in `signing.rs` and `straumr-family-tests/tests/settings.rs::guide_signer` repeat 50 us, one eighth and 10 ms. The tests pin the implementation and the guide, but the rustdoc copies can drift. Link the method to the type's one description and check that description in the evidence script.
-
-## SET-033 - The numbers of the verifier limits are repeated in a test and a rustdoc
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-The 64 and 1,024 copies in rustdoc, the handbook and the guides already have coverage through `a_limit_has_the_numbers_it_says`, `published_limits_match_the_engines` and `scripts/check_tls_evidence.py`. The test in `tests/abandoned_checks.rs` spells 64 again as `LIMIT`, and repeats 60 seconds in a conditional assertion. The event's rustdoc in `straumr-diagnostics/src/lib.rs` says a minute. The unit timeline in `crew.rs` independently pins the minute. The integration test has no access to private constants and skips its warning count check entirely when slow. Have the evidence script check these cross-crate copies too, or expose a read-only description of the policy. Keep an independent expected schedule in one test.
-
-## SET-034 - Caps of X.509 are written out in prose and fixtures
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Copies beyond the owner lint.** Commit 75be4664 removed literal caps from ParseLimit variant docs and added a checked example. The literal "64 extensions" remains in `cert/build.rs`, both CSR creation and reading docs, and the CRL and OCSP readers. `structure_tests.rs`, `cert/build/tests.rs` and `csr.rs` build fixtures with 64 and 65, and the policy test above repeats 256 and 257 in counts and slices. A changed cap requires editing each of these. Link prose to the relevant variant and size boundary fixtures from its max, as `sct/tests.rs` does with MAX_SCTS. Keep a single independent contract assertion per published number. The guide needs readable numbers outside Rust. Keep the settings and tls-evidence checks described by `docs/lints.md` and add a text check for stray numeric cap prose. The existing `tls-trust-limits-owner` checks declarations, skips tests and cannot catch these copies.
 

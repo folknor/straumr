@@ -82,3 +82,8 @@ pub(super) const MAGNITUDE_OCTETS: usize = INTEGER_OCTETS;
 /// Bound normalization and duplicate detection for caller-supplied host
 /// lists. A repeated input still costs one normalization.
 pub(super) const HOSTS: usize = 4096;
+
+/// Default verification profile. CT logs and key generation have their own floors.
+pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
+/// All generated key sizes must fit this verification ceiling.
+pub(crate) const MAX_RSA_BITS: u32 = 8192;

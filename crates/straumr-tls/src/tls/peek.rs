@@ -68,7 +68,7 @@ impl core::fmt::Debug for ClientHelloInfo {
 ///   isn't a ClientHello).
 ///
 /// A hello can come in records of a byte each and then takes six times its length, so
-/// a client that is nobody yet can have its caller hold more than the 64 KiB. No `buf` of
+/// the buffer can grow beyond the handshake limit. No `buf` of
 /// 407 KiB or more is answered `Ok(None)`. A server's [`Connection`](crate::tls::Connection)
 /// drops the records as it reads them.
 ///
@@ -109,7 +109,6 @@ pub struct ClientHelloPeeker {
 
 impl ClientHelloPeeker {
     /// Inspect a growing buffer with the same outcomes as [peek_client_hello].
-    /// The 64 KiB limit counts only the handshake message.
     /// Append to the same prefix after each incomplete result. Discard this
     /// peeker after a complete hello or an error.
     pub fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {

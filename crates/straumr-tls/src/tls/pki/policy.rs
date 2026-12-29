@@ -1033,7 +1033,7 @@ mod tests {
             .iter()
             .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
             .collect();
-        assert_eq!(pairs.len(), 256);
+        assert_eq!(pairs.len(), policies.len().pow(2));
         let issuer = [asserts(&refs), maps(&pairs)];
         let roots = roots(&[limits(Some(0), None)]);
         let deepest = crate::x509::limits::VERIFY_LIMITS.depth - 1;
@@ -1067,7 +1067,8 @@ mod tests {
         }
 
         const TOO_MANY_MAPPINGS: Error = Error::LimitExceeded(ParseLimit::PolicyMappings);
-        let cap = 256usize;
+        let cap = ParseLimit::PolicyMappings.max();
+        assert_eq!(cap, ParseLimit::CertificatePolicies.max());
         // Enough distinct policies to form one more pair than the cap.
         let policies = policy_set((cap.isqrt() + 1) as u128);
         let refs: Vec<&PolicyOid> = policies.iter().collect();

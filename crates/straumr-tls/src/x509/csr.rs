@@ -253,7 +253,7 @@ impl CertificationRequest {
     /// Not signed is what a CA would have to refuse, by the rules of
     /// [`Certificate::issue_with_extensions`](super::Certificate::issue_with_extensions):
     /// a subject with a character that its attribute cannot hold or with nothing
-    /// but white space, an extension that is there twice, more than 64 extensions
+    /// but white space, an extension that is there twice, more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows
     /// ([`Error::LimitExceeded`]), and a `subjectAltName`
     /// with an entry that names nobody or that a reader has to refuse. The subject
     /// can be empty. The other extensions are the caller's own affair.
@@ -307,8 +307,8 @@ impl CertificationRequest {
     /// Reads the structure of all of a request, down to what the next paragraph lists. It is
     /// refused, as a certificate would be, for anything in it that is
     /// not strict DER or left over, a version other than 1, no signature, a subject that cannot
-    /// be read, a second `extensionRequest`, an extension that is there twice, and more than
-    /// 64 extensions.
+    /// be read, a second `extensionRequest`, an extension that is there twice, and more extensions than
+    /// [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows.
     ///
     /// The key, the signature's algorithm and the values of the extensions are framed and not
     /// looked into. They can be damaged, or of a kind that this crate does not know, and only
@@ -613,13 +613,14 @@ mod tests {
             assert_eq!(created.err(), count.err());
             count
         };
-        let ids: Vec<u128> = (0..65).collect();
-        assert_eq!(request(&ids[..64]), Ok(64));
+        let cap = crate::x509::ParseLimit::Extensions.max();
+        let ids: Vec<u128> = (0..=cap as u128).collect();
+        assert_eq!(request(&ids[..cap]), Ok(cap));
         assert_eq!(
             request(&ids),
             Err(Error::LimitExceeded(ParseLimit::Extensions))
         );
-        let repeated = [&ids[..64], &[0]].concat();
+        let repeated = [&ids[..cap], &[0]].concat();
         assert_eq!(
             request(&repeated),
             Err(Error::Malformed(Fault::Extensions(

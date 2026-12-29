@@ -700,8 +700,8 @@ fn read_number(value: &[u8]) -> Result<CrlNumber, Error> {
 
 impl CertificateRevocationList {
     /// Reads all of a CRL. It is refused, as a certificate would be, for anything that is
-    /// not strict DER or left over, for an extension that is there twice, and for more than
-    /// 64 extensions in one list. So it is if
+    /// not strict DER or left over, for an extension that is there twice, and for more extensions than
+    /// [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows in one list. So it is if
     ///
     /// * it is not signed, or the signature's algorithm is not the same inside and outside
     ///   ([`CrlError::AlgorithmMismatch`]). One that this crate does not know is no matter

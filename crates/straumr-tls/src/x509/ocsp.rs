@@ -692,8 +692,8 @@ impl<'a> OcspCheckOptions<'a> {
 impl OcspResponse {
     /// Reads all of a successful `BasicOCSPResponse`, the only type of response there is in
     /// RFC 6960. It is refused for anything that is not strict DER or left over, but for a
-    /// version 1 that is spelled out, for an extension that is there twice, and for more than
-    /// 64 extensions in one list. So it is if
+    /// version 1 that is spelled out, for an extension that is there twice, and for more extensions than
+    /// [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows in one list. So it is if
     ///
     /// * the responder gave an error in place of a status ([`OcspError::Unsuccessful`]);
     /// * it is of another type ([`OcspError::UnsupportedType`]);

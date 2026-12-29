@@ -265,6 +265,7 @@ fn a_list_of_extensions_is_the_same_everywhere() {
     let value = encode_octet_string(&[5, 0]);
     let null = encode_null();
     let plain = |id| extension(private(id).as_oid(), &[&value]);
+    let cap = crate::x509::ParseLimit::Extensions.max() as u128;
     let many = |ids: &mut dyn Iterator<Item = u128>| ids.flat_map(plain).collect::<Vec<u8>>();
     let long = oid::of_any_size().map(|id| extension(id.as_oid(), &[&value]));
     let odd = |fields: &[&[u8]]| extension(private(1).as_oid(), fields);
@@ -311,18 +312,18 @@ fn a_list_of_extensions_is_the_same_everywhere() {
             [plain(1), null.clone()].concat(),
             NoDer,
         ),
-        ("as many as are read", many(&mut (0..64)), Fine),
-        ("one more", many(&mut (0..65)), TooMany),
+        ("as many as are read", many(&mut (0..cap)), Fine),
+        ("one more", many(&mut (0..=cap)), TooMany),
         // The limit is ours and the repetition a defect.
         (
             "one more, a repeated one",
-            many(&mut (0..64).chain([0])),
+            many(&mut (0..cap).chain([0])),
             Breaks(Duplicate),
         ),
         // An extension is read to its end before it is compared with the others.
         (
             "one more, a repeated one, not critical, spelled out",
-            [many(&mut (0..64)), odd(&[&encode_boolean(false), &value])].concat(),
+            [many(&mut (0..cap)), odd(&[&encode_boolean(false), &value])].concat(),
             Breaks(CriticalFalse),
         ),
         (

@@ -522,7 +522,8 @@ fn published_limits_match_the_engines() {
     )));
     let hello = MAX_CLIENT_HELLO.max() / 1024;
     let peek = include_str!("peek.rs");
-    assert!(peek.contains(&format!("{hello} KiB limit")));
+    assert!(peek.contains(&format!("header exceeds {hello} KiB")));
+    assert!(peek.contains(&format!("more than {} extensions", MAX_EXTENSIONS.max())));
     // The longest buffer without a complete hello, by the rules of `Opening`: alerts, a byte
     // of the hello in each record, and a last record without its end. It is just short of this.
     let wire = usize::from(events) * (RECORD_HEADER_LEN + 2)

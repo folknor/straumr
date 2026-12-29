@@ -60,8 +60,7 @@ impl Default for SignerPause {
 }
 
 impl SignerPause {
-    /// How long to wait before the signer is asked again: 50 microseconds at first, and
-    /// longer by an eighth each time up to 10 milliseconds. This does not wait itself.
+    /// The next delay in the [`SignerPause`] schedule. This does not wait itself.
     #[must_use]
     pub fn pause(&mut self) -> Duration {
         self.0.pause()

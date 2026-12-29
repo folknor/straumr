@@ -361,11 +361,11 @@ message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}, or
 # has only sizes of structures of Windows.
 [[textlint]]
 name = "tls-limits-owner"
-pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration|(?:\w+::)*Bound<\w+>) ='
-except = ['\bconst (?:HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
+pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)|(?:\w+::)*Bound<\w+>) ='
+except = ['\bconst (?:COLON|HTTPS_PORT): u16 =', '\bconst (?:USER_SIZE|ACL_SIZE|HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/keylog/windows.rs", "crates/straumr-tls/src/tls/pki/**/*.rs"]
+paths = ["crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/pki/**/*.rs"]
 region = "code"
 test_code = "skip"
 message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here if a wire format gives it"
@@ -375,10 +375,10 @@ message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here
 # What refers to the limits by another name begins with `super::` or `VERIFY_LIMITS`.
 [[textlint]]
 name = "tls-trust-limits-owner"
-pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) ='
-except = ['= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst REVOCATION_MILLIS: u32 = \{', '\bconst \w+: u32 = 0x']
+pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)) ='
+except = ['= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/system/**/*.rs", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/roots/**/*.rs"]
+paths = ["crates/straumr-tls/src/signature_registry/**/*.rs","crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/system/**/*.rs", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/roots/**/*.rs"]
 exclude = ["crates/straumr-tls/src/x509/limits.rs"]
 region = "code"
 test_code = "skip"
@@ -1822,3 +1822,13 @@ exclude = ["crates/straumr-time/src/tuning.rs"]
 region = "code"
 test_code = "skip"
 message = "name wait choices and OS bounds in tuning.rs"
+
+[[textlint]]
+name = "tls-platform-owners"
+pattern = '\bconst \w+: (?:i32|isize|&\[(?:isize|&str)\]) =|\b(?:Duration::from_(?:secs|millis)|with_capacity)\(\d'
+except = ['const (?:UNIX_)?(?:FILES|DIRS): &\[&str\]', 'const (?:ITEM_NOT_FOUND|NO_TRUST_SETTINGS|CERTIFICATE_EXPIRED|CERTIFICATE_NOT_VALID_YET|CERTIFICATE_REVOKED|NOT_TRUSTED|CREATE_CHAIN_FAILED|HOST_NAME_MISMATCH|OPERATIONAL):']
+require_live_paths = true
+paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/roots/**/*.rs","crates/straumr-tls/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
+region = "code"
+test_code = "skip"
+message = "keep native locations in roots/native, OSStatus codes in macos_decide and budgets in limits.rs"

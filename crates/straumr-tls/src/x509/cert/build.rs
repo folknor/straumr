@@ -429,7 +429,7 @@ impl Certificate {
     /// has to. Verifiers would refuse nearly all of these:
     ///
     /// - The validity ends before it begins.
-    /// - There are more than 64 extensions.
+    /// - There are more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows.
     /// - The subject's key is an RSA key of a size, or with a public exponent, that
     ///   [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) does not allow.
     /// - The serial number is zero or exceeds 159 bits, the issuer is empty, or a name has a

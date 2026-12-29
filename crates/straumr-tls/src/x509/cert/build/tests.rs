@@ -618,7 +618,8 @@ fn an_unreadable_extension_hides_nothing() {
             extensions: alloc::vec![extension],
         };
         let instant = Validity::new(at(2024), at(2024));
-        let most = filled(sound.extensions.clone(), 64);
+        let cap = crate::x509::ParseLimit::Extensions.max();
+        let most = filled(sound.extensions.clone(), cap);
         for order in [
             sound.clone(),
             Order {
@@ -640,9 +641,9 @@ fn an_unreadable_extension_hides_nothing() {
         }
 
         let twice = [&sound.extensions[..], &sound.extensions].concat();
-        let too_many = filled(sound.extensions.clone(), 65);
+        let too_many = filled(sound.extensions.clone(), cap + 1);
         // The repeated one is the last of them, beyond where the count is over.
-        let both = [&too_many[..], &too_many[64..]].concat();
+        let both = [&too_many[..], &too_many[cap..]].concat();
         for (order, expected) in [
             (
                 Order {

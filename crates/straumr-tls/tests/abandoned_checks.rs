@@ -292,9 +292,13 @@ async fn both_limits_hold(versions: [Ends; 2]) {
         since: None,
     };
     assert_eq!(warnings[0], first);
-    if first_refusal.elapsed() < Duration::from_secs(60) {
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-    }
+    // Even if a slow run crosses a reporting interval, each additional
+    // warning must have had a whole interval of its own.
+    let quiet = Duration::from_secs(60);
+    assert!(
+        (warnings.len() - 1) as u128 <= first_refusal.elapsed().as_nanos() / quiet.as_nanos(),
+        "{warnings:?}"
+    );
 
     // The end of a judgement is told whenever it comes, also if its handshake is long over.
     let gate = Arc::new(Gate {

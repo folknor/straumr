@@ -36,7 +36,22 @@ TRUST = "docs/tls-trust.md"
 TIMEOUTS = "docs/timeouts-and-errors.md"
 # How the guides word each limit, by its name in the code. `n` is the number, `plain` the same
 # without commas, `kib` and `size` are of bytes, and `hours` of seconds.
+EVENTS = "crates/straumr-diagnostics/src/event.rs"
+ABANDONED = "crates/straumr-tls/tests/abandoned_checks.rs"
+ROOTS = "crates/straumr-tls/src/roots.rs"
+POLICY = "crates/straumr-tls/src/tls/policy.rs"
 WORDING = [
+    ("DEFAULT_MIN_RSA_BITS", POLICY, "RSA from {plain} bits, P-256"),
+    ("DEFAULT_MIN_RSA_BITS", POLICY, "profile's own {plain} bits stay"),
+    ("DEFAULT_MIN_RSA_BITS", POLICY, "own key can be RSA from {plain}"),
+    ("DEFAULT_MIN_RSA_BITS", "docs/security.md", "RSA (>= {plain} bits)"),
+    ("DEFAULT_MIN_RSA_BITS", TRUST, "requires RSA keys of at least {plain} bits"),
+    ("DEFAULT_MIN_RSA_BITS", TRUST, "RSA below {plain} bits is refused"),
+    ("DETAILS", EVENTS, "more than {plain} of them."),
+    ("ROOT_BUNDLE_BYTES", ROOTS, "Bundles must be regular files of at most {size}"),
+    ("HASHED_ROOT_BYTES", ROOTS, "hashed files /// regular files of at most {size}."),
+    ("ABANDONED_VERIFIER_THREADS", ABANDONED, "const LIMIT: usize = {plain};"),
+    ("VERIFIER_REFUSALS_QUIET", ABANDONED, "let quiet = Duration::from_secs({plain});"),
     ("certificates", TRUST, "At most **{n} certificates** in the chain"),
     ("certificate_bytes", TRUST, "At most **{kib} KiB** per certificate"),
     ("chain_bytes", TRUST, "**{kib} KiB** total across the pool"),
@@ -83,11 +98,11 @@ WORDING = [
 
 def number(expression):
     """The value of a number, a product or a shift of numbers, alone, as the maximum of a
-    `Bound` or as the seconds of a `Duration`. Anything else is a ValueError."""
-    inner = re.fullmatch(r"Bound::new\((.+), TlsLimit::\w+\)|Duration::from_secs\((.+)\)",
+    `Bound` or in the declared unit of a duration or nonzero count. Anything else is a ValueError."""
+    inner = re.fullmatch(r"Bound::new\((.+), TlsLimit::\w+\)|Duration::from_(?:secs|millis|micros)\((.+)\)|NonZeroU32::new\((\d+)\)\.unwrap\(\)",
                          " ".join(expression.split()))
     if inner:
-        expression = inner[1] or inner[2]
+        expression = inner[1] or inner[2] or inner[3]
     shifted = [1]
     for place, part in enumerate(expression.split("<<")):
         product = 1
@@ -126,7 +141,30 @@ def guide_errors():
                     yield f"{name}: a second {limit}"
                 limits[limit] = value
     guides = {name: " ".join((ROOT / name).read_text(encoding="utf-8").split())
-              for name in (TRUST, TIMEOUTS)}
+              for name in {path for _, path, _ in WORDING}}
+    # Check units as well as the numbers. The prose fractions have no digits.
+    for name, unit in [("SIGNER_FIRST_PAUSE", "micros"), ("SIGNER_LONGEST_PAUSE", "millis")]:
+        if not limits[name].startswith(f"Duration::from_{unit}("):
+            yield f"{name} must be expressed in {unit}"
+    first = number(limits["SIGNER_FIRST_PAUSE"])
+    last = number(limits["SIGNER_LONGEST_PAUSE"])
+    if number(limits["SIGNER_PAUSE_PART"]) != 8:
+        yield "signer polling prose assumes an eighth"
+    row = (f"| Signer polling | {first} µs to {last} ms | Without a descriptor the driver "
+           f"waits {first} µs before asking again. Each pause grows by an eighth up to {last} ms. |")
+    if guides[TIMEOUTS].count(row) != 1:
+        yield f"{TIMEOUTS}: expected once: {row!r}"
+    signing = (TLS / "src/stream/signing.rs").read_text(encoding="utf-8")
+    pause = (f"no more than {first} microseconds and an eighth of the pauses "
+             f"before, and never by more than {last} milliseconds")
+    if pause not in " ".join(signing.replace("///", "").split()):
+        yield f"SignerPause: expected {pause!r}"
+    if (limits["VERIFIER_REFUSALS_QUIET"] != "Duration::from_secs(60)"
+            or any("a minute or more" not in guides[path] for path in (EVENTS, TIMEOUTS))):
+        yield "verifier refusal notices must agree on one minute"
+    for path in (TLS / "src/x509").rglob("*.rs"):
+        if re.search(r"///.*\b\d+ extensions\b", path.read_text(encoding="utf-8")):
+            yield f"{path}: refer to ParseLimit::Extensions"
     for name, guide, wording in WORDING:
         if name not in limits:
             yield f"no limit {name} in the sources of straumr-tls"
