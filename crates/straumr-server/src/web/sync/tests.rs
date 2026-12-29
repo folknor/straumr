@@ -4,6 +4,15 @@ use futures_lite::AsyncReadExt;
 use std::{sync::mpsc, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
+fn maybe_compress(reply: Reply, compress: bool) -> Reply {
+    #[cfg(feature = "compression")]
+    if compress {
+        return reply.compress(&head().view());
+    }
+    assert!(!compress);
+    reply
+}
+
 fn runtime() -> Runtime {
     Builder::new_current_thread().build().unwrap()
 }
@@ -67,17 +76,20 @@ fn a_body_runs_where_its_request_was_called() {
     });
     let (a, b) = (runtime(), runtime());
     for called in [Some(&a), None] {
-        for (compress, written) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (compress, written) in [
+            (false, false),
+            (false, true),
+            #[cfg(feature = "compression")]
+            (true, false),
+            #[cfg(feature = "compression")]
+            (true, true),
+        ] {
             let call = app.call(Request::new(head(), Vec::new()));
             let reply = match called {
                 Some(rt) => rt.block_on(call),
                 None => block_on(call),
             };
-            let reply = if compress {
-                reply.compress(&head().view())
-            } else {
-                reply
-            };
+            let reply = maybe_compress(reply, compress);
             assert_eq!(
                 reply.response().header_value("content-encoding").is_some(),
                 compress
@@ -156,7 +168,11 @@ fn a_missing_worker_is_recognised_through_a_pipe() {
 /// right there, and only once the place is free again.
 #[test]
 fn a_panic_in_a_body_reaches_its_reader() {
-    for compress in [false, true] {
+    for compress in [
+        false,
+        #[cfg(feature = "compression")]
+        true,
+    ] {
         let mut app = App::default();
         app.max_workers(1);
         app.route(Method::GET, "/", BodyLimit(0), |_| async {
@@ -167,10 +183,10 @@ fn a_panic_in_a_body_reaches_its_reader() {
             })
         });
         for _ in 0..2 {
-            let mut reply = block_on(app.call(Request::new(head(), Vec::new())));
-            if compress {
-                reply = reply.compress(&head().view());
-            }
+            let reply = maybe_compress(
+                block_on(app.call(Request::new(head(), Vec::new()))),
+                compress,
+            );
             let mut reader = reply.into_reader().unwrap();
             let read = catch_unwind(AssertUnwindSafe(|| {
                 block_on(reader.read_to_end(&mut Vec::new()))
@@ -327,6 +343,7 @@ fn a_body_runs_on_the_workers_it_is_given() {
     assert_eq!(started(), 0);
     // Also behind a filter, and with the ones that were given last.
     let reply = made(tx.clone()).with_workers(&none).with_workers(&one);
+    #[cfg(feature = "compression")]
     let reply = reply.compress(&head().view());
     assert!(!read(reply).unwrap().is_empty());
     assert_eq!((started(), ran.recv().unwrap()), (1, None));
@@ -467,6 +484,7 @@ fn a_route_slot_is_taken_when_the_handler_is_due() {
     assert_eq!(reply.response().status(), 200);
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn compression_after_the_call_keeps_the_worker_limit() {
     let mut app = App::default();

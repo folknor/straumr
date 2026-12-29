@@ -184,13 +184,7 @@ Add plan-level tests independent of the implementation's availability constants.
 
 ## TST-102 - Tests of the web drivers by contract
 
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-- `../../tests/conformance.rs` is a valuable exact HTTP/1 transcript matrix. Keep byte assertions there. Add a protocol-independent outcome matrix for handler calls, worker admission, source polls, cancellation, phase and failure identity. Use separate encoders and expectations for HTTP/2 resets, body suppression and trailers. Include memory, standalone streams and both listeners. Agreement between live drivers alone misses the memory discrepancy.
-- Keep `h2/tests/{head_timeouts,shutdown,uploads,refusals}.rs` as state-machine tests. Move the flow-control tests in `h2/job.rs` to the producer/consumer contract and retain real-window coverage. Add a test that releasing the socket leaves surviving work able to finish without an engine. Preserve the cancellation tests in `../../tests/http2/cancellation.rs` for the cross-thread lifetime.
-- Separate timer/index tests in `park/tests.rs` from backend and thread-exhaustion tests. Exercise every wait purpose against each signal including a stale generation and failed watch. Keep the existing stale-readiness, frozen-clock, wake-before-park and single-claim cases. Pair outbox tests with session-level tests for calls made on and off the owner thread, deferred input and a pump failure during session teardown.
-- Keep drop-order and worker-panic tests close to the owning guards. `sync/tests.rs` as a whole is gated on both Tokio and compression, including tests about worker ownership. Split out cases that do not need compression and use the minimal feature gate per group. Keep public route semantics in `../../tests/concurrency.rs`, and put cancellation before and after a grant, expiry, and release of body reservations next to the queue model.
-- Keep the Unix path tests with the single shared binder. Both listeners already use it. Test error identity and path omission together, including an inconclusive probe. Keep process-level restart and replacement tests independent of the async runtime.
+The server HTTP/1 conformance matrix already compares dispatch, refusal, phase and failure identity for streams, listeners and memory. Check producer poll counts and cancellation in the same cases. Compare with the HTTP/2 expectations for body suppression, reset and trailers. Check owner-thread versus off-thread session teardown when an outbox pump fails.
 
 ## TST-104 - Extend the socket check to the remaining server tests
 

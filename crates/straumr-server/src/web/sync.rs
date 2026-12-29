@@ -1058,5 +1058,5 @@ pub(super) fn pipe(
 #[cfg(test)]
 mod pipe_tests;
 
-#[cfg(all(test, feature = "tokio", feature = "compression"))]
+#[cfg(all(test, feature = "tokio"))]
 mod tests;

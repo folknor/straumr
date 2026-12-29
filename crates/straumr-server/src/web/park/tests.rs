@@ -29,89 +29,9 @@ fn ends(connection: Connection) -> (Peer, Endpoint) {
     )
 }
 
-const BACKEND_PROBE: Duration = Duration::from_millis(20);
-
-macro_rules! backend {
-    ($name:ident, $sys:ty) => {
-        #[test]
-        fn $name() {
-            for connection in Connection::each() {
-                let held = connection.held;
-                let sys = <$sys>::new().unwrap();
-                let (mut client, socket) = ends(connection);
-                let (_quiet, other) = pair();
-                sys.add(&socket, 7, Interest::Input).unwrap();
-                sys.add(&other, 8, Interest::Input).unwrap();
-                let mut keys = Vec::new();
-                // Rings and quiet sockets are not reported.
-                sys.ring();
-                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
-                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
-                assert!(keys.is_empty(), "{keys:?}");
-                client.write_all(b"x").unwrap();
-                let end = Instant::now() + patience();
-                while keys.is_empty() && Instant::now() < end {
-                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-                }
-                assert_eq!(keys, [7]);
-                // Deleted, it stays quiet though its input is unread.
-                sys.delete(&socket, 7, Interest::Input);
-                keys.clear();
-                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
-                assert!(keys.is_empty(), "{keys:?}");
-                // Added again, it is reported again.
-                sys.add(&socket, 9, Interest::Input).unwrap();
-                while keys.is_empty() && Instant::now() < end {
-                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-                }
-                assert_eq!(keys, [9]);
-                sys.delete(&socket, 9, Interest::Input);
-                keys.clear();
-                // A full socket is not reported for its unread input, nor for
-                // the end of it.
-                client.shutdown(std::net::Shutdown::Write).unwrap();
-                fill(tcp(&socket));
-                let end = Instant::now() + patience();
-                sys.add(&socket, 10, Interest::Room).unwrap();
-                sys.ring();
-                for _ in 0..2 {
-                    sys.wait(&mut keys, BACKEND_PROBE).unwrap();
-                }
-                // Over TCP there can be room again by now. That is told, and once more after this.
-                if !keys.is_empty() {
-                    assert!(!held && keys.iter().all(|key| *key == 10), "{keys:?}");
-                    keys.clear();
-                    sys.delete(&socket, 10, Interest::Room);
-                    sys.add(&socket, 10, Interest::Room).unwrap();
-                }
-                let reading = thread::spawn(move || {
-                    std::io::copy(&mut client, &mut std::io::sink()).unwrap();
-                });
-                while keys.is_empty() && Instant::now() < end {
-                    sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-                }
-                assert_eq!(keys, [10]);
-                sys.delete(&socket, 10, Interest::Room);
-                // Whichever comes first of the two, and nothing once deleted.
-                for (input, room) in [(true, true), (false, true), (true, false)] {
-                    let both = Interest::Duplex { input, room };
-                    keys.clear();
-                    sys.add(&socket, 11, both).unwrap();
-                    while keys.is_empty() && Instant::now() < end {
-                        sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
-                    }
-                    assert!(keys.contains(&11) && keys.iter().all(|key| *key == 11));
-                    sys.delete(&socket, 11, both);
-                }
-                keys.clear();
-                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
-                assert!(keys.is_empty(), "{keys:?}");
-                socket.shutdown(std::net::Shutdown::Write).unwrap();
-                reading.join().unwrap();
-            }
-        }
-    };
-}
+mod backends;
+mod signals;
+mod timers;
 /// Registering takes no event from whoever waits, which would never see
 /// it again: it comes once.
 #[test]
@@ -221,9 +141,6 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
     }
     poller.finish();
 }
-
-backend!(native_backend, sys::Sys);
-backend!(poll_backend, fallback::Sys);
 
 #[test]
 fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
@@ -939,107 +856,6 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
     assert_eq!(poller.parked(), 1);
     clock.advance(HOUR);
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (2, Reason::Expired));
-    drop(watcher);
-}
-
-#[test]
-fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
-    let clock = HandClock::new();
-    let poller = Poller::idle(Threads::default(), Duration::from_secs(10)).unwrap();
-    let start = Now::by(&*clock.handle());
-    let (tx, rx) = mpsc::channel();
-    poller.threads.set_barren(true);
-    for (id, times) in [
-        (1, Times::default()),
-        (2, until(start.clock + Duration::from_secs(4))),
-    ] {
-        let tx = tx.clone();
-        let job: Job = Box::new(move || tx.send(id).unwrap());
-        assert!(poller.submit(times, job).is_none());
-    }
-    poller.plan(false);
-    poller.threads.set_barren(false);
-    for second in [1, 4, 9, 10] {
-        // The first looks at the system's time alone, a little after the start.
-        let passed = Duration::from_secs(second);
-        let system = if second == 10 { passed * 2 } else { passed };
-        poller.run_due(Now {
-            clock: start.clock + passed,
-            system: start.system + system,
-        });
-        match second {
-            4 => assert_eq!(rx.recv_timeout(patience()).unwrap(), 2),
-            10 => assert_eq!(rx.recv_timeout(patience()).unwrap(), 1),
-            _ => assert_eq!(
-                poller.table().backlog.len(),
-                if second == 1 { 2 } else { 1 }
-            ),
-        }
-    }
-    poller.finish();
-}
-
-#[test]
-fn a_failed_dispatch_keeps_the_times_still_ahead() {
-    const HOUR: Duration = Duration::from_secs(3600);
-    let threads = Threads::default();
-    threads.set_barren(true);
-    // Without its thread, so that nobody empties the backlog.
-    let poller = Poller::idle(threads, HOUR * 2).unwrap();
-    let now = Now::by(&*HandClock::new().handle());
-    let end = Some(now.clock + HOUR);
-    let times = Times {
-        wake: Some(now.clock),
-        end,
-        look: Some(now.system),
-    };
-    poller.attempt(times, Box::new(|| {}), now, None);
-    assert_eq!(poller.threads.owed(), 1);
-    poller.plan(false);
-    let left = |poller: &Poller| {
-        let table = poller.table();
-        let (_, deferred) = table.backlog.first_key_value().unwrap();
-        assert_eq!(table.backlog.len(), 1);
-        deferred.times
-    };
-    // The look is the usual retry by now.
-    let times = left(&poller);
-    assert_eq!((times.wake, times.end), (None, end));
-    assert!(times.look.unwrap() > now.system + HOUR);
-    let due = poller.table().due(now.system, None);
-    assert_eq!(due.clock, Deadline::at(now.clock + HOUR));
-    assert_eq!(due.system, times.look);
-    // Tried after its end as well, it gets the usual retry alone.
-    let later = Now {
-        clock: now.clock + HOUR * 2,
-        ..now
-    };
-    poller.run_due(later);
-    // It is the same debt.
-    assert_eq!(poller.threads.owed(), 1);
-    poller.plan(false);
-    let times = left(&poller);
-    assert_eq!((times.wake, times.end), (None, None));
-    assert!(times.look.unwrap() > now.system + HOUR);
-    assert_eq!(poller.table().due(now.system, None).clock, Deadline::NEVER);
-}
-
-#[test]
-fn parking_again_and_again_leaves_one_timer() {
-    let (poller, watcher) = Poller::start(
-        system(),
-        Threads::default(),
-        crate::tuning::web::DEFAULT_POLL_RETRY,
-    )
-    .unwrap();
-    let (_client, socket) = pair();
-    let late = until(Instant::now() + Duration::from_secs(3600));
-    for _ in 0..100 {
-        poller.park(1, socket.clone(), Interest::Input, late, Box::new(drop));
-        assert_eq!(poller.table().timers.len(), 1);
-        assert!(poller.notify(1));
-        assert!(poller.table().timers.is_empty());
-    }
     drop(watcher);
 }
 
