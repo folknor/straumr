@@ -746,6 +746,57 @@ fn an_exchange_tells_which_end_it_was() {
 }
 
 #[test]
+fn an_exchange_keeps_the_first_mark_across_equal_observations() {
+    for same_step in [true, false] {
+        let (waits, fake, start) = (TransportWaits::default(), Fake::default(), Instant::now());
+        let clock = asked(move || start);
+        let mut operations = [Operation::default(), Operation::default()];
+        let mut steps = 0;
+        let result = exchange(&waits.no_room(), |last| {
+            steps += 1;
+            assert!(steps <= 4);
+            if last {
+                // Neither the deferred last look nor its retry observes an empty read.
+                return if steps == 3 {
+                    Step::Interrupted
+                } else {
+                    Step::<()>::Blocked
+                };
+            }
+            for (index, op) in operations.iter_mut().enumerate() {
+                if if same_step {
+                    steps == 1
+                } else {
+                    steps == index + 1
+                } {
+                    op.within(
+                        Some(bounded(start + Duration::from_secs(2), &clock, true, false)),
+                        || {
+                            let until = waits.until(Way::Read, Deadline::NEVER, &clock);
+                            waits.no_input(&until, || {
+                                Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
+                            });
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            if same_step && steps == 2 {
+                fake.seconds.set(2);
+                return Step::Again;
+            }
+            Step::Blocked
+        });
+        let Exchanged::NotNow(err) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(steps, 4);
+        assert!(operations[0].resume(&err));
+        assert!(!operations[1].resume(&err));
+    }
+}
+
+#[test]
 fn an_exchange_cannot_defer_an_expired_bound_forever() {
     for interrupted in [true, false] {
         let waits = TransportWaits::default();

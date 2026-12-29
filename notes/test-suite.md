@@ -53,12 +53,6 @@ The most useful additions would be a handoff partway through quiet accounting, a
 
 # Time, base and diagnostics
 
-## TST-067 - Tests of time should follow the contracts
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-The first additional cases I would require are a deferred last read with no empty observation, two transports cut in one direction with the earlier error returned, equal ends carrying different marks within and across exchange steps, and a discarded loss whose destructor speaks inside an enclosing poll. Include a compile-fail check that a read plan cannot produce a room error. Keep the existing full-range finite-time, no-clock-read-when-off, pause-at-expiry, nested scope, and stopped-process cases as independent oracles. These are proposed checks only.
-
 # HTTP
 
 ## TST-073 - Decisions of HTTP/1.1 to test at their boundaries

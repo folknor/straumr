@@ -544,6 +544,10 @@ impl TransportWaits {
     }
 
     /// [`no_room`](Self::no_room) of a write or a flush that has waited, or would have.
+    ///
+    /// # Panics
+    /// The transport and direction of an [`Until`] are chosen at runtime.
+    /// A read or another socket's wait cannot report a write failure here.
     #[must_use]
     pub fn no_room_by(&self, until: &Until) -> io::Error {
         until.check(self, Way::Write);
