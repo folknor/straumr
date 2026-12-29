@@ -23,23 +23,20 @@ impl Challenges {
     }
 
     pub fn basic(&self) -> bool {
-        self.list
-            .iter()
-            .any(|c| c.scheme.eq_ignore_ascii_case(super::BASIC))
+        self.list.iter().any(|c| c.scheme == Scheme::Basic)
     }
 
     fn find(&self, scheme: LoginScheme) -> Option<&Challenge> {
         self.list
             .iter()
-            .find(|c| c.scheme.eq_ignore_ascii_case(scheme.name()))
+            .find(|c| c.scheme == Scheme::Provider(scheme))
     }
 
     pub(super) fn offers(&self, scheme: LoginScheme) -> bool {
-        self.find(scheme).is_some_and(|c| {
-            c.params.is_empty()
-                && c.token68
-                    .as_ref()
-                    .is_none_or(|token| base64::decode(token.bytes(), |_| ()).is_ok())
+        self.find(scheme).is_some_and(|c| match &c.body {
+            Body::Bare => true,
+            Body::Parameters(_) => false,
+            Body::Token68(token) => base64::decode(token.bytes(), |_| ()).is_ok(),
         })
     }
 
@@ -56,23 +53,24 @@ impl Challenges {
         if self.malformed {
             return Err(invalid());
         }
-        let bare = |c: &Challenge| c.params.is_empty() && c.token68.is_none();
+        let bare = |c: &Challenge| matches!(c.body, Body::Bare);
         let mut matches = self
             .list
             .iter()
-            .filter(|c| c.scheme.eq_ignore_ascii_case(scheme.name()));
+            .filter(|c| c.scheme == Scheme::Provider(scheme));
         let Some(offer) = matches.next() else {
             return Ok(None);
         };
         // An exchange has one continuation. A bare challenge must not
         // hide a second challenge carrying a final token. Bare ones alone
         // are one refusal, however often the proxy repeats it.
-        if !offer.params.is_empty() || matches.any(|other| !bare(offer) || !bare(other)) {
+        if matches!(offer.body, Body::Parameters(_))
+            || matches.any(|other| !bare(offer) || !bare(other))
+        {
             return Err(invalid());
         }
         offer
-            .token68
-            .as_ref()
+            .token68()
             .map(|token| {
                 // Room for what a broken one gives too, so that it is never moved.
                 let mut bytes = Vec::with_capacity(token.len().div_ceil(4) * 3);
@@ -87,21 +85,55 @@ impl Challenges {
 /// login, so it has no `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Challenge {
-    /// Lowercase.
-    pub(super) scheme: String,
-    token68: Option<String>,
-    /// Names lowercase, values unquoted.
-    params: std::collections::BTreeMap<String, String>,
+    scheme: Scheme,
+    body: Body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scheme {
+    Basic,
+    Digest,
+    Provider(LoginScheme),
+    Extension(String),
+}
+impl Scheme {
+    fn parse(name: &str) -> Self {
+        if name.eq_ignore_ascii_case(super::BASIC) {
+            return Self::Basic;
+        }
+        if name.eq_ignore_ascii_case(super::DIGEST) {
+            return Self::Digest;
+        }
+        for scheme in [LoginScheme::Negotiate, LoginScheme::Ntlm] {
+            if name.eq_ignore_ascii_case(scheme.name()) {
+                return Self::Provider(scheme);
+            }
+        }
+        Self::Extension(name.to_ascii_lowercase())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Body {
+    Bare,
+    Token68(String),
+    Parameters(std::collections::BTreeMap<String, String>),
 }
 impl Challenge {
-    pub(super) fn param(&self, name: &str) -> Option<&str> {
-        self.params.get(name).map(String::as_str)
+    pub(super) fn digest(&self) -> bool {
+        self.scheme == Scheme::Digest
     }
-
-    fn add_param(&mut self, member: &[u8]) -> Option<()> {
-        // RFC 9110 section 11.2 requires unique names within a challenge.
-        let (name, value) = parameter(member)?;
-        self.params.insert(name, value).is_none().then_some(())
+    fn token68(&self) -> Option<&str> {
+        let Body::Token68(token) = &self.body else {
+            return None;
+        };
+        Some(token)
+    }
+    pub(super) fn param(&self, name: &str) -> Option<&str> {
+        let Body::Parameters(params) = &self.body else {
+            return None;
+        };
+        params.get(name).map(String::as_str)
     }
 }
 
@@ -157,28 +189,27 @@ pub(super) fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
         let rest = trim_ows(tail);
         if rest.starts_with(b"=") {
             // Only a challenge already using auth-param can be continued.
-            let previous = out.last_mut().filter(|c| !c.params.is_empty())?;
-            previous.add_param(member)?;
-            continue;
-        }
-        let mut challenge = Challenge {
-            scheme: std::str::from_utf8(&member[..end])
-                .ok()?
-                .to_ascii_lowercase(),
-            token68: None,
-            params: Default::default(),
-        };
-        if !rest.is_empty() {
-            if !tail.starts_with(b" ") {
+            let Body::Parameters(params) = &mut out.last_mut()?.body else {
+                return None;
+            };
+            let (name, value) = parameter(member)?;
+            // Parameter names must be unique within the challenge.
+            if params.insert(name, value).is_some() {
                 return None;
             }
-            if token68(rest) {
-                challenge.token68 = Some(std::str::from_utf8(rest).ok()?.to_owned());
-            } else {
-                challenge.add_param(rest)?;
-            }
+            continue;
         }
-        out.push(challenge);
+        let scheme = Scheme::parse(std::str::from_utf8(&member[..end]).ok()?);
+        let body = if rest.is_empty() {
+            Body::Bare
+        } else if !tail.starts_with(b" ") {
+            return None;
+        } else if token68(rest) {
+            Body::Token68(std::str::from_utf8(rest).ok()?.to_owned())
+        } else {
+            Body::Parameters([parameter(rest)?].into())
+        };
+        out.push(Challenge { scheme, body });
     }
     Some(out)
 }
@@ -191,7 +222,7 @@ mod tests {
         let valid = parse(br#", Digest realm = "a, b",, nonce = "x\",y", Basic, "#).unwrap();
         assert_eq!(valid[0].param("realm"), Some("a, b"));
         assert_eq!(valid[0].param("nonce"), Some("x\",y"));
-        assert_eq!(valid[1].scheme, "basic");
+        assert_eq!(valid[1].scheme, Scheme::Basic);
         for invalid in [
             "nonce=x",
             "Basic, nonce=x",
@@ -213,13 +244,24 @@ mod tests {
     #[test]
     fn challenge_grammar() {
         let list = parse(b"Negotiate, NTLM TlRMTVNTUAAC==, Basic realm=\"a, \\\"b\\\"\", Digest nonce=x,qop=auth").unwrap();
-        let schemes: Vec<_> = list.iter().map(|c| c.scheme.as_str()).collect();
-        assert_eq!(schemes, ["negotiate", "ntlm", "basic", "digest"]);
-        assert_eq!(list[1].token68.as_deref(), Some("TlRMTVNTUAAC=="));
+        let schemes: Vec<_> = list.iter().map(|c| c.scheme.clone()).collect();
+        assert_eq!(
+            schemes,
+            [
+                Scheme::Provider(LoginScheme::Negotiate),
+                Scheme::Provider(LoginScheme::Ntlm),
+                Scheme::Basic,
+                Scheme::Digest
+            ]
+        );
+        assert_eq!(list[1].token68(), Some("TlRMTVNTUAAC=="));
         assert_eq!(list[2].param("realm"), Some("a, \"b\""));
         assert_eq!(list[3].param("qop"), Some("auth"));
         assert!(parse(b"Basic realm=\"open").is_none());
         assert!(parse(b"=").is_none());
+        let extra = parse(b"Private a=b").unwrap();
+        assert_eq!(extra[0].scheme, Scheme::Extension("private".into()));
+        assert_eq!(extra[0].param("a"), Some("b"));
     }
 
     #[test]

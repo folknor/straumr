@@ -344,12 +344,6 @@ Replace `Selected.configured`, the copied exchange flag and the boolean `uses_cr
 
 Give `Auth` transitions ownership of the state they consume. `Plan::Start` requires a selected anonymous attempt, Step requires an exchange, and `carry_out` has an internal LoginPlan error for mismatches. `Connect.due`, `retry`, `Phase::Login { last }` and the active attempt encode one continuation in several places. A pending final token should itself identify the operation allowed at zero remaining bytes. A retry should carry either a fresh connection requirement or a body to drain. This removes the duplicate last flag and the possibility of Login without work.
 
-## PXY-046 - A challenge can hold a token and parameters
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Challenges` has a useful field-atomic parser. Its product still allows a token and parameters together, and arbitrary string scheme comparisons persist in Basic, Digest and provider lookup. Use Bare, Token68 or nonempty Parameters and recognized scheme or extension. Keep extension names open. Preserve the distinction between skipping a malformed field during initial choice and requiring an unambiguous token during an active exchange. A typed reason for no usable offer would also let callers distinguish absent, malformed and unsupported challenges without disclosing field values.
-
 ## PXY-048 - Failed cleanup of SSPI is not reported
 
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

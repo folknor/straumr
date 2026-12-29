@@ -123,7 +123,7 @@ impl Session {
     pub fn pick(offers: &Challenges) -> Option<(Self, bool)> {
         let mut best: Option<(Self, bool)> = None;
         for c in &offers.list {
-            if !c.scheme.eq_ignore_ascii_case(super::DIGEST) {
+            if !c.digest() {
                 continue;
             }
             let (Some(realm), Some(nonce)) = (c.param("realm"), c.param("nonce")) else {
