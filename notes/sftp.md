@@ -237,18 +237,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 # Local files
 
-## SFT-039 - A relative path means another file after a change of directory
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Relative transfer names still depend on process state.** `Place::new` deliberately binds the current directory at transfer time, independently of SSH preparation. Unix joins an unmodified relative name because normalizing `file/.` changes its meaning. Other hosts use `absolute`; gate lookup calls `absolute` again. Changing directory between a cancelled transfer and a later relative retry or `local_file_at_rest` can select another file and gate. The driver wraps errors with the original spelling, which can then be ambiguous. Offer a resolved local path or injected directory used for transfer, retry and rest, leaving the convenience call as the sole ambient boundary. Test two injected bases and preserve trailing-component behavior. Keep the existing Clippy restriction on ambient reads.
-
-## SFT-040 - The order of writes is kept by path and not by file
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Gates identify path spellings, not files.** The Tokio driver explicitly excludes links and case variants from its guarantee. The same issue applies to multiple hard links and alternate directory spellings. A retry through an alias may proceed while the old write still runs. A blocking pass also intentionally waits without a session timer. Make reuse of the resolved transfer identity easy and document the same boundary on both drivers. Test same-key ordering and alias behavior on hosts supporting those aliases. A path-only lint cannot establish filesystem identity, especially before creation.
-
 ## SFT-041 - Being a regular file does not make the target ours
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*

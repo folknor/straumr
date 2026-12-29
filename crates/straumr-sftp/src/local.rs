@@ -105,6 +105,43 @@ fn open_target(path: &Path, offset: u64) -> io::Result<File> {
     Ok(file)
 }
 
+/// A local transfer name resolved once. Pass the same value to both drivers,
+/// retries and `tokio::local_file_at_rest` to keep using the same path after
+/// a working directory change. The gate orders individual outstanding writes.
+/// Links, alternate spellings and case variants can have independent gates.
+/// A blocking call waits for a previous step without a session timer.
+///
+/// Resolution does not check confinement or ownership. Use a trusted directory.
+/// Named transfers follow links and may truncate existing regular files.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalPath(PathBuf);
+
+impl AsRef<Path> for LocalPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl LocalPath {
+    /// Resolve a name relative to an absolute base without consulting the current directory.
+    /// An absolute name overrides the base. Drive-relative names are refused.
+    pub fn under(base: &Path, name: &Path) -> io::Result<Self> {
+        if !base.is_absolute() || name.as_os_str().is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = base.join(name);
+        if !path.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self(path))
+    }
+
+    /// Resolve the name now, preserving a trailing slash or dot on Unix.
+    pub fn resolve(path: &Path) -> io::Result<Self> {
+        Place::new(path).map(|place| Self(place.path))
+    }
+}
+
 /// The path of a local file, bound to the working directory of now.
 pub(crate) struct Place {
     path: PathBuf,
@@ -231,7 +268,43 @@ mod open_tests {
     use std::io::Write;
     use std::time::{Duration, SystemTime};
 
-    /// Cutting a file changes its time, on Linux also to the length that it has.
+    #[test]
+    fn local_names_keep_their_base_and_last_component() {
+        let dir = straumr_test_support::Scratch::new("sftp-names");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let name = Path::new("file/.");
+        let first = LocalPath::under(&a, name).unwrap();
+        let second = LocalPath::under(&b, name).unwrap();
+        assert_ne!(first.as_ref(), second.as_ref());
+        #[cfg(unix)]
+        assert_eq!(
+            LocalPath::resolve(first.as_ref())
+                .unwrap()
+                .as_ref()
+                .as_os_str(),
+            a.join(name).as_os_str()
+        );
+        assert!(LocalPath::under(Path::new("relative"), name).is_err());
+        assert!(LocalPath::under(&a, Path::new("")).is_err());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn hard_links_have_independent_path_gates() {
+        let dir = straumr_test_support::Scratch::new("sftp-alias");
+        let path = dir.path().join("file");
+        let alias = dir.path().join("alias");
+        std::fs::write(&path, b"x").unwrap();
+        if std::fs::hard_link(&path, &alias).is_err() {
+            return;
+        }
+        let original = Place::new(&path).unwrap();
+        let _held = original.gate.try_hold().unwrap();
+        assert!(Place::new(&path).unwrap().gate.try_hold().is_none());
+        assert!(Place::new(&alias).unwrap().gate.try_hold().is_some());
+    }
+
     #[test]
     fn a_file_is_cut_only_if_it_is_too_long() {
         let dir = straumr_test_support::Scratch::new("sftp-local");
