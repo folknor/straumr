@@ -77,6 +77,10 @@ Move: use `straumr_base::panics::wake` at each.
 
 Bench: N/A
 
+*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
+
+**Wake handling bypasses the family panic boundary.** `Process::poll_end` uses waker_of and let_go, but `process::record` and `process::wake` both take a raw Waker and directly call wake after unlocking. The lock discipline is good. docs/lints.md also requires panics::wake. A caller panic can unwind a detached collector or watch task, and raw wake has the double-panic risk described in straumr-base/src/panics.rs. Store CallerWaker and take it through one helper. Ban direct wake in these modules and test a reentrant waker and a panicking one. I found no await under a ranked guard.
+
 ## SHR-056 - A blocking call through `ProxyConnector` can wait for itself if the observer looks up a proxy
 
 *Paths relative to `crates/`. From reading, not run.*

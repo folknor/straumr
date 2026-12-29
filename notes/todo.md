@@ -41,6 +41,10 @@ application would have to supply one or let itself be started again.
 
 Bench: PARTLY - `brokkr bench proxy-pac --work load,evaluate --script small,large`, us_per_operation, load_us, load_peak_kib and loaded_rss_kib, and window_allocated_bytes and window_peak_bytes with `--build allocations`: the baseline for another engine. No script there tries to use up memory, and none runs in a process of its own. See straumr#162.
 
+*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
+
+The guide explicitly acknowledges Boa has no heap limit. Worker and loop caps do not bound retained JS globals, intermediate strings or the full answer copied by `Program::ask` before the 32-route cap. A hard heap and execution bound requires engine accounting or a supervised isolated process.
+
 ### All unsafe code, for review
 
 Everything that uses `unsafe`, listed on 2026-12-23 at the owner's request, also where
@@ -202,6 +206,10 @@ straumr-tls and straumr-sftp give the reasons. We might want to reconsider each 
   and a session that had failed under another driver and is handed over can report `VerifierUnavailable` in place of
   `InappropriateState`. It is a change of all four engines.
   Bench: COVERED - `brokkr bench tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`.
+
+  *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
+
+  A larger architectural opportunity is for the engine to surface a suspended verification request, so only actual verifier calls reserve check capacity. Currently `take_in_async` moves the whole connection and buffer to a worker on every nonempty pre-completion feed for a blocking verifier. Even input that never reaches verification can receive VerifierUnavailable. Moving that boundary requires a real engine continuation that retains the unconsumed input and resumes the same handshake exactly once.
 
 ## Settled: leave as it is
 

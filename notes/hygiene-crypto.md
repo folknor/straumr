@@ -94,3 +94,9 @@ generality is probably worth making live; I have not measured it. ECDSA on P-384
 is in the bench `signature`, ECDH in `key-agreement`.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op, for safegcd in place of Fermat; the same with `ecdsa-p256`, `--group p256` and `--group x25519` for a cut to four limbs. P-521 is in no bench.
+
+*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
+
+`bignum/safegcd.rs` imports `crate::ec::MAX_FIELD_LIMBS` through `ec/mod.rs` from `ec/weierstrass.rs` to size signed-limb workspace and constrain `SafegcdModulus`. EC itself depends on bignum. A change to the curve family therefore changes scratch space in a lower layer. The heap-width `invert_odd` has a different allocation contract.
+
+Give fixed-width bignum its own supported workspace capacity or accept a statically sized workspace from the instantiating engine. Assert each curve fits at instantiation. EC can derive its own maximum for `values::octets`, explicit parameter parsing and recoding. This removes the reverse import and separates a storage capability from the set of offered algorithms. Keep the shared divstep implementation and independent inverse oracles.

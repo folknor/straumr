@@ -65,3 +65,9 @@ system. It takes a later mistake to matter.
 Move: a type of its own for the codes that prove it.
 
 Bench: N/A
+
+*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
+
+`Pac::Unreachable(Arc<PacFailureCause>)` can hold any cause, including evaluation failure.
+
+Keep `PacUnreachable` narrow until formatting the public failure.

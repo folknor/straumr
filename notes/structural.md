@@ -33,6 +33,12 @@ constructor, and report it as an `ExtraRootError`. From reading, not run.
 
 Bench: NONE - needs Windows and macOS, and a root on which the two parsers disagree.
 
+*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
+
+A certificate accepted by the common parser can first fail native conversion during a request. The extra-root operation then loses the input index that `ExtraRootError` carries at construction. Windows also discards the malformed status in `Store::add` before converting that case to a platform error.
+
+Validate platform representability at construction where possible, retaining the first original index and operation code.
+
 ## Channels, locks and wakes
 
 ## STR-795 - Require the event-listener that wakes outside its lock, once there is one
@@ -67,3 +73,7 @@ release has the fix: require that version in the manifest of straumr-http, for
 at whether a new timer still notifies the reactor.
 
 Bench: NONE - needs Windows; http-callers with TCP there would show it.
+
+*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
+
+`Rearm::after` uses system time on Windows intentionally. A paused request clock cannot drive a reactor repair. It depends on async-io timer registration behavior, as the source explains. Cargo.lock still selects async-io 2.7.0 and polling 3.12.0. There is no evidence this workaround is dead. Keep a dependency review check on updates, the isolated Windows reactor test and the real-time exception. Removal needs a dependency floor for downstream builds.

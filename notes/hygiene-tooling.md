@@ -119,6 +119,10 @@ first. A failure that is found in a read or in the opening needs a stream that t
 
 Bench: N/A
 
+*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
+
+**Real-time margins encode machine assumptions.** `tests/last_answers.rs` uses a 200 ms peer delay and a four-second ceiling against LAST_ANSWER_TIME, and `tests/dial/deadlines.rs` sleeps SHORT to infer that timers have been armed. A delayed worker can miss the intended ordering or fail on elapsed time alone. Replace inferred ordering with explicit barriers or a clock that records arming. Retain real socket checks for OS behavior, use shared patience for hang guards and derive policy-relative intervals from the policy. The Unix-only mute helper already records the Linux/macOS difference and shuts down the local write side deliberately.
+
 ## TOOL-068 - The fuzz target `bodies` accepts "ends early" for a body that is one byte over the decoded limit
 
 *Paths relative to the repository. From reading, not run.*

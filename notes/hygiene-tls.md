@@ -39,6 +39,10 @@ starts to refuse and an unknown issuer loses its reason. Both fail closed, and o
 
 Bench: N/A
 
+*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
+
+`macos_decide::status_codes_match_security_headers` checks eight copied values with xcrun and SecBase.h. It omits the operational table and the numeric settings domains. It assumes a particular SDK header path, decimal spelling and assignment on one line. Header reformatting alone can fail it. Use a symbol/value table covering the operational entries and named domains, check the relevant declarations on macOS and require the test in `scripts/ci_required_tests.py`. Pin native behavior for the private plist keys separately. A header check cannot validate private layout.
+
 ## TLS-119 - Client authentication and a single staple cannot be changed on a built server configuration
 
 *Paths relative to `crates/straumr-tls/src/tls/`.*
@@ -127,3 +131,7 @@ Move: decide on both together, since they are about how long a key lives and how
   inside the step that completes it. That is why the configuration is kept whole today.
 
 Bench: PARTLY - `brokkr bench --rounds 3 --versus threads signature --key rsa2048 --threads 1,2,4,8`, kv.busy_per_op, for what sharing a cache costs. How long a key stays in memory is in no bench.
+
+*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
+
+Keep one shared owner for immutable identity data. Today `EngineIdentity::new` clones the signing key while settings retain the identity, despite the comment about one key per identity. Cloning the key value does not by itself establish a deep copy of every underlying key.

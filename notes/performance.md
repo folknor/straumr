@@ -153,3 +153,87 @@ Move: take the first block of a stream from the thread and give it back with the
 on. It must hold nothing of another connection when it is lent.
 
 Bench: COVERED - `brokkr bench server-reply --protocol h2 --reply stream,buffered --driver blocking,tokio --build allocations --requests 64000`, kv.bytes_per_op and window_sizes in record.child, and the same with `--build native` for the wall.
+
+The entries from here on are from the hygiene hunt and the design hunt of 2026-12-29. They too are from reading, nobody has measured them, and no bench has been chosen for them yet.
+
+## PERF-188 - GCM computes its tag mask twice where no fused kernel runs
+
+*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
+
+One concrete cost is visible in `open_fused`. It computes `tag_mask` before `fused_bulk` can return `None`. The fallback then calls `tag`, which computes it again. This is a redundant AES operation in the source on the software GHASH route, including AES-only x86. Choose the route first or pass one mask to both continuations. No timing claim.
+
+## PERF-189 - The transcript of a handshake is kept and hashed again for each use
+
+*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
+
+`crypto/hash.rs::Transcript` retains and rehashes every message. The raw TLS 1.2 client-auth signature input justifies buffering on that path. TLS 1.3 can switch to a streaming digest after suite selection, snapshot for `hash_with`, and restart with the synthetic retry message. This removes repeated traversal and retention of large certificate messages. Verify snapshot support and compare against the current concatenation and retry vectors before changing representation.
+
+## PERF-190 - Extensions of a hello are copied to be compared
+
+*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
+
+`codec/handshake.rs::parse_extensions` copies every body. `Ch1Immutable::from_ch` normalizes owned data and the second-hello path clones the whole hello to compare it. A borrowed ordered view over framed bytes can compare invariant fields and extension order while retaining only the first snapshot. Keep unknown extensions and key-share position. `conn/server/retry_tests.rs` checks both order and which change is named.
+
+## PERF-191 - Small writes and reads of HTTP/2 move the rest of the buffer
+
+*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
+
+**Short writes and feeds compact eagerly.** `consume_output` drains the front of a vector after every write. `feed` drains the consumed prefix whenever present, even when there is already room at the end. Tiny advances repeatedly move the remaining bytes. Keep an offset and compact when capacity requires it, preserving the client partial-frame boundary and absolute answer positions. Test bytewise and bulk transfers for identical events and output. Count bytes moved in an instrumented test to enforce amortized behavior. No timing claim was measured.
+
+## PERF-192 - HPACK computes the length of a string twice and searches its table in order
+
+*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
+
+`hpack/encoder.rs::string` computes encoded_len and huffman::encode computes it again to reserve. Pass the known length into an internal writer. Table::find linearly searches dynamic entries, so any indexing change should be measured against actual configured sizes. No timing claims here.
+
+## PERF-193 - A path is copied for a route that will not be remembered
+
+*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
+
+**The route cache bounds storage after allocating the key.** `acquire` copies the path into an Arc before recall, including when retention is off or the path is longer than `KNOWN_PATH_BYTES`. Only `learn` rejects these keys. Let the pool decide eligibility on a borrowed path before copying or allocating a lookup number. Test allocation counts for disabled reuse and overlong paths along with `no_route_is_remembered_that_is_of_no_use`. Retained entries are bounded. This is avoidable transient work.
+
+## PERF-194 - The router collects captures of routes that lose
+
+*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
+
+`Router::resolve` also allocates rank and capture vectors while scanning losing candidates. Precompute pattern specificity and gather captures for the winner only, while still collecting all allowed methods. No timing claim here.
+
+## PERF-195 - Ordering of proxies moves lists and builds addresses again and again
+
+*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
+
+`Search::begin` removes the first element of a Vec on every launch and `failed` can put it back at the front. A deque fits both operations. `DownList::order` also constructs owned proxy addresses during repeated health comparisons and `prefer_winners` scans rivals under the shared lock. Compute candidate keys and health ranks once per ordering pass. These are source-level costs only, with no timing claim.
+
+## PERF-196 - The settings of a system are cloned for each lookup, with the script in them
+
+*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
+
+Live settings are cloned for each lookup and again for the previous reading in News. Inline text is also a String cache key and `Cache::evaluate` clones Source before joining even an already completed flight. A shared immutable reading and shared redacted script text would avoid copying whole scripts and unrelated proxy data on warm requests. Make manual matching accept the explicit bypass policy so it need not mutate a cloned reading.
+
+## PERF-197 - One board wakes every waiting lookup and script
+
+*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
+
+`work.rs` uses one process-wide ADMISSION board. `Board::change` wakes all watchers, including unrelated resolver and script turns. Watch registration and removal scan a vector. This is a possible contention cost, not a measured bottleneck. If separating wait sets, preserve atomic acquisition of all required resources and the property that an unpolled future reserves nothing.
+
+## PERF-198 - Changes of SFTP are searched one by one
+
+*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
+
+`Client::apply` repeatedly scans waiting entries to find one completed ticket. Reverse completion order in a batch of dropped closes can revisit a long unanswered prefix. `Changes::sweep` also repeatedly searches and removes individual entries, and its Done predicate can clone refusal text via outcome(). Separate indexed live work and bounded history would allow direct completion and stable bulk eviction. These are code-path observations with no timing measurements.
+
+## PERF-199 - The status text of a refusal is copied, and messages print in full
+
+*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
+
+`Client::refused` clones a message even where the caller owns the Status. `Fate::from` already moves it into ForeignText. Move the conversion to the checked refusal boundary. Raw Status, Name, Handle and ExtensionRecord derive Debug over byte vectors, so a debug dump of a decoded message can be much larger than the bounded peer text shown in errors. The current debug test covers file contents. Give opaque bytes a length-only or bounded representation and retain explicit access to the originals.
+
+## PERF-200 - The messages of ssh are parsed under a lock with allocations
+
+*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
+
+**A small repeated cost under the process lock.** Login::read allocates a shown vector per chunk, is_cut_success formats a constant pattern per eligible line and Said::parse renders the PID repeatedly. Tail::push shifts the retained prefix on every overflowing chunk. Both messages methods build an entire Failure under KnownLock to extract only its message. This is bounded work, but a chatty process competes with completion observation. Keep one collector-owned parser and ring, cache immutable match text, and publish bounded snapshots or a shared message accessor. Check chunk equivalence and allocation counts with the existing flood and tail fixtures.
+
+*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
+
+One small performance observation belongs with the stderr work. `Login::read` allocates a shown buffer per read, `is_cut_success` formats a fixed search string for each eligible unmarked line, and `Tail::push` shifts the retained prefix out of a Vec on every overflow. Both `messages` methods build an entire failure while holding Known just to extract the text. A bounded rolling tail, a reusable line sink, and a text-only snapshot would reduce lock work. Preserve the first-whole-line rule and the pending line's share of the bound. I measured none of these costs.
