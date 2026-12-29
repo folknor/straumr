@@ -547,7 +547,7 @@ impl ServerConfig12 {
             Curve::of(group).ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
         let own = EcdheKey::generate(curve, rng)?;
         let point = crate::tls::crypto::kex::outgoing(own.share());
-        let to_sign = signed_message(&hello.client_random, &hello.server_random, group, &point);
+        let to_sign = signed_message(hello.randoms(), group, &point);
         let version = ProtocolVersion::TLSv1_2;
         let signature = self
             .identity

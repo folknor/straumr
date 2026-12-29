@@ -408,7 +408,14 @@ fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
                     said.point.clone_from(share);
                 }
                 if let Some((scheme, key)) = lie.signs {
-                    let over = codec::signed_message(&ours, &theirs, said.group, &said.point);
+                    let over = codec::signed_message(
+                        crate::tls::crypto::prf::Randoms {
+                            client: &ours,
+                            server: &theirs,
+                        },
+                        said.group,
+                        &said.point,
+                    );
                     said.scheme = SignatureScheme::numbered(scheme);
                     said.signature = signature(key, scheme, &over);
                 }

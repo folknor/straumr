@@ -103,14 +103,12 @@ impl ServerKeyExchange {
 /// This is exposed because the message lives in the codec but the
 /// `client_random` / `server_random` come from the connection state.
 pub(crate) fn signed_message(
-    client_random: &[u8; 32],
-    server_random: &[u8; 32],
+    randoms: crate::tls::crypto::prf::Randoms<'_>,
     group: NamedGroup,
     point: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + 32 + 1 + 2 + 1 + point.len());
-    out.extend_from_slice(client_random);
-    out.extend_from_slice(server_random);
+    out.extend_from_slice(&randoms.hello_order());
     write_parameters(&mut out, group, point);
     out
 }
@@ -498,14 +496,28 @@ mod tests {
                 scheme: SignatureScheme::ECDSA_SECP384R1_SHA384,
                 signature: alloc::vec![2; 72],
             };
-            let signed = signed_message(&[11; 32], &[22; 32], group, &exchange.point);
+            let signed = signed_message(
+                crate::tls::crypto::prf::Randoms {
+                    client: &[11; 32],
+                    server: &[22; 32],
+                },
+                group,
+                &exchange.point,
+            );
             let body = parse_one(&exchange.encode(), hs_type::SERVER_KEY_EXCHANGE);
             assert_eq!(&signed[64..], &body[..4 + length]);
         }
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
         let point = [0x04u8, 0xaa, 0xbb, 0xcc];
-        let m = signed_message(&cr, &sr, NamedGroup::SECP256R1, &point);
+        let m = signed_message(
+            crate::tls::crypto::prf::Randoms {
+                client: &cr,
+                server: &sr,
+            },
+            NamedGroup::SECP256R1,
+            &point,
+        );
 
         let mut expected = Vec::new();
         expected.extend_from_slice(&cr);

@@ -26,3 +26,10 @@ pub(crate) use suite::{
 
 #[cfg(test)]
 pub(crate) use suite::lookup_any as lookup_any_suite;
+
+/// The party producing a handshake proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sender {
+    Client,
+    Server,
+}

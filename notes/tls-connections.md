@@ -182,12 +182,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `crypto/suite.rs` already has a good single row per supported suite. Its result loses information again. `SuiteParams` is a bundle of independently constructible fields, `sig_kind: Option<SigKind>` doubles as the version, `lookup_tls12` and `lookup` return the same type, and `KeySchedule::new` takes any supported ID. Generate `Suite12` with a required authentication family and `Suite13` with its schedule parameters from those rows. Let the common public ID project to one of them. Carry them into `Hello12`, `Asked`, `Round::Retried`, server plans and the schedule. Generate uniqueness checks for wire codes at compile time. `implemented_suites_round_trip_and_partition_by_version` currently exercises the reverse lookup.
 
-## HND-055 - The two randoms of TLS 1.2 can be swapped
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`conn/keys12.rs::Hello12` pairs the randoms, then `Keys12::derive` unpacks them in opposite orders for `crypto/prf.rs::master_secret` and `crypto/aead12.rs::derive_pair`. `prf::key_block`, `prf::tls12_exporter` and `codec/handshake12.rs::signed_message` take same-sized sibling inputs. Pass one named pair with purpose-specific serialization. Return `Pair12` directly from expansion. Give `Keys12::finished` and `verify` a sender, since the current `prf::Label` also admits master-secret and key-expansion labels. Keep the macro that automatically reserves handshake labels against exporter use.
-
 ## HND-056 - A chain and its OCSP responses are two lists that go by position
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

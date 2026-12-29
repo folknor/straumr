@@ -101,15 +101,8 @@ fn prf_bytes(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: &mut 
 ///
 /// This is the classic derivation; extended master secret (RFC 7627) is a
 /// separate computation in [`extended_master_secret`].
-pub(crate) fn master_secret(
-    hash: HashAlg,
-    premaster: &[u8],
-    client_random: &[u8; 32],
-    server_random: &[u8; 32],
-) -> MasterSecret {
-    let mut seed = [0u8; 64];
-    seed[..32].copy_from_slice(client_random);
-    seed[32..].copy_from_slice(server_random);
+pub(crate) fn master_secret(hash: HashAlg, premaster: &[u8], randoms: Randoms<'_>) -> MasterSecret {
+    let seed = randoms.hello_order();
     MasterSecret::derive(|out| prf(hash, premaster, Label::MASTER_SECRET, &seed, out))
 }
 
@@ -147,6 +140,21 @@ pub(crate) struct Randoms<'a> {
     pub(crate) server: &'a [u8; 32],
 }
 
+impl Randoms<'_> {
+    pub(crate) fn hello_order(self) -> [u8; 64] {
+        let mut seed = [0; 64];
+        seed[..32].copy_from_slice(self.client);
+        seed[32..].copy_from_slice(self.server);
+        seed
+    }
+    fn expansion_order(self) -> [u8; 64] {
+        let mut seed = [0; 64];
+        seed[..32].copy_from_slice(self.server);
+        seed[32..].copy_from_slice(self.client);
+        seed
+    }
+}
+
 /// Derives the `key_block` (RFC 5246 §6.3):
 ///
 /// ```text
@@ -159,9 +167,7 @@ pub(crate) struct Randoms<'a> {
 /// caller wants. Each direction takes a key and a fixed IV. The IV is
 /// four bytes for AES-GCM and twelve for ChaCha20-Poly1305.
 pub(crate) fn key_block(hash: HashAlg, master: &[u8; 48], randoms: Randoms<'_>, out: &mut [u8]) {
-    let mut seed = [0u8; 64];
-    seed[..32].copy_from_slice(randoms.server);
-    seed[32..].copy_from_slice(randoms.client);
+    let seed = randoms.expansion_order();
     prf(hash, master, Label::KEY_EXPANSION, &seed, out);
 }
 
@@ -208,21 +214,21 @@ pub(crate) fn tls12_exporter(
     hash: HashAlg,
     master: &[u8; 48],
     input: ExporterInput<'_>,
-    client_random: &[u8; 32],
-    server_random: &[u8; 32],
+    randoms: Randoms<'_>,
     out: &mut [u8],
 ) {
     // seed = client_random ‖ server_random [‖ uint16(len(context)) ‖ context]
     let extra = input.context.map_or(0, |(_, context)| 2 + context.len());
     let mut seed = alloc::vec::Vec::with_capacity(64 + extra);
-    seed.extend_from_slice(client_random);
-    seed.extend_from_slice(server_random);
+    seed.extend_from_slice(&randoms.hello_order());
     if let Some((len, context)) = input.context {
         seed.extend_from_slice(&len.to_be_bytes());
         seed.extend_from_slice(context);
     }
     prf_bytes(hash, master, input.label, &seed, out);
 }
+
+use super::Sender;
 
 /// Computes a TLS 1.2 Finished `verify_data` (RFC 5246 §7.4.9):
 ///
@@ -238,11 +244,20 @@ pub(crate) fn tls12_exporter(
 pub(crate) fn finished_verify_data(
     hash: HashAlg,
     master: &[u8; 48],
-    label: Label,
+    label: Sender,
     transcript_hash: &[u8],
 ) -> VerifyData {
     let mut out = VerifyData::default();
-    prf(hash, master, label, transcript_hash, &mut out);
+    prf(
+        hash,
+        master,
+        match label {
+            Sender::Client => Label::CLIENT_FINISHED,
+            Sender::Server => Label::SERVER_FINISHED,
+        },
+        transcript_hash,
+        &mut out,
+    );
     out
 }
 
@@ -250,7 +265,7 @@ pub(crate) fn finished_verify_data(
 pub(crate) fn verify_finished(
     hash: HashAlg,
     master: &[u8; 48],
-    label: Label,
+    label: Sender,
     transcript_hash: &[u8],
     body: &VerifyData,
 ) -> Result<(), Error> {
@@ -276,23 +291,58 @@ mod tests {
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
 
-        let ms1 = master_secret(HashAlg::Sha256, &premaster, &cr, &sr);
-        let ms2 = master_secret(HashAlg::Sha256, &premaster, &cr, &sr);
+        let ms1 = master_secret(
+            HashAlg::Sha256,
+            &premaster,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
+        );
+        let ms2 = master_secret(
+            HashAlg::Sha256,
+            &premaster,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
+        );
         assert_eq!(ms1, ms2, "master_secret must be deterministic");
         assert_eq!(ms1.bytes().len(), 48);
 
         // Different premaster -> different secret.
         let other_pm = [0x43u8; 48];
-        let ms3 = master_secret(HashAlg::Sha256, &other_pm, &cr, &sr);
+        let ms3 = master_secret(
+            HashAlg::Sha256,
+            &other_pm,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
+        );
         assert_ne!(ms1, ms3);
 
         // Swapping client_random and server_random changes the result (the
         // master-secret seed is cr||sr, so order matters).
-        let ms4 = master_secret(HashAlg::Sha256, &premaster, &sr, &cr);
+        let ms4 = master_secret(
+            HashAlg::Sha256,
+            &premaster,
+            Randoms {
+                client: &sr,
+                server: &cr,
+            },
+        );
         assert_ne!(ms1, ms4);
 
         // SHA-384 dispatch gives a different (still 48-byte) value.
-        let ms_sha384 = master_secret(HashAlg::Sha384, &premaster, &cr, &sr);
+        let ms_sha384 = master_secret(
+            HashAlg::Sha384,
+            &premaster,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
+        );
         assert_ne!(ms1, ms_sha384);
     }
 
@@ -320,7 +370,14 @@ mod tests {
         // separation - the labels are different so the PRF streams diverge).
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
-        let legacy = master_secret(HashAlg::Sha256, &premaster, &cr, &sr);
+        let legacy = master_secret(
+            HashAlg::Sha256,
+            &premaster,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
+        );
         // Use a 48-byte SHA-384 session hash for a sanity check across hashes.
         let ems_sha384 = extended_master_secret(HashAlg::Sha384, &premaster, &[0xa5u8; 48]);
         assert_ne!(ems1, legacy);
@@ -334,14 +391,14 @@ mod tests {
         for hash in [HashAlg::Sha256, HashAlg::Sha384] {
             let transcript = hash.hash(b"handshake");
             let th = transcript.as_slice();
-            let body = finished_verify_data(hash, &master, Label::CLIENT_FINISHED, th);
+            let body = finished_verify_data(hash, &master, Sender::Client, th);
             assert_eq!(
-                verify_finished(hash, &master, Label::CLIENT_FINISHED, th, &body),
+                verify_finished(hash, &master, Sender::Client, th, &body),
                 Ok(())
             );
             for (label, transcript) in [
-                (Label::SERVER_FINISHED, th),
-                (Label::CLIENT_FINISHED, hash.hash(b"other").as_slice()),
+                (Sender::Server, th),
+                (Sender::Client, hash.hash(b"other").as_slice()),
             ] {
                 assert_eq!(
                     verify_finished(hash, &master, label, transcript, &body),
@@ -356,41 +413,22 @@ mod tests {
         let master = [0x55u8; 48];
         let transcript = [0xaau8; 32];
 
-        let vd_client = finished_verify_data(
-            HashAlg::Sha256,
-            &master,
-            Label::CLIENT_FINISHED,
-            &transcript,
-        );
-        let vd_server = finished_verify_data(
-            HashAlg::Sha256,
-            &master,
-            Label::SERVER_FINISHED,
-            &transcript,
-        );
+        let vd_client = finished_verify_data(HashAlg::Sha256, &master, Sender::Client, &transcript);
+        let vd_server = finished_verify_data(HashAlg::Sha256, &master, Sender::Server, &transcript);
         assert_eq!(vd_client.len(), 12);
         assert_eq!(vd_server.len(), 12);
         // Different labels must produce different verify_data.
         assert_ne!(vd_client, vd_server);
 
         // Deterministic.
-        let vd_client_again = finished_verify_data(
-            HashAlg::Sha256,
-            &master,
-            Label::CLIENT_FINISHED,
-            &transcript,
-        );
+        let vd_client_again =
+            finished_verify_data(HashAlg::Sha256, &master, Sender::Client, &transcript);
         assert_eq!(vd_client, vd_client_again);
 
         // A changed transcript flips the output.
         let mut transcript2 = transcript;
         transcript2[0] ^= 1;
-        let vd_other = finished_verify_data(
-            HashAlg::Sha256,
-            &master,
-            Label::CLIENT_FINISHED,
-            &transcript2,
-        );
+        let vd_other = finished_verify_data(HashAlg::Sha256, &master, Sender::Client, &transcript2);
         assert_ne!(vd_client, vd_other);
     }
 
@@ -483,8 +521,10 @@ mod tests {
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", None),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut a,
         );
         let mut b = [0u8; 32];
@@ -492,8 +532,10 @@ mod tests {
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", None),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut b,
         );
         assert_eq!(a, b);
@@ -502,8 +544,10 @@ mod tests {
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", None),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut long,
         );
         // Prefix-extension property of P_hash.
@@ -515,8 +559,10 @@ mod tests {
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-other", None),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut other_label,
         );
         assert_ne!(a, other_label);
@@ -529,16 +575,20 @@ mod tests {
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", None),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut no_ctx,
         );
         tls12_exporter(
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", Some(&[])),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut empty_ctx,
         );
         assert_ne!(
@@ -553,16 +603,20 @@ mod tests {
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", Some(b"alpha")),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut ctx1,
         );
         tls12_exporter(
             HashAlg::Sha256,
             &master,
             input(b"EXPERIMENTAL-test", Some(b"beta")),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut ctx2,
         );
         assert_ne!(ctx1, ctx2);
@@ -573,8 +627,10 @@ mod tests {
             HashAlg::Sha384,
             &master,
             input(b"EXPERIMENTAL-test", None),
-            &cr,
-            &sr,
+            Randoms {
+                client: &cr,
+                server: &sr,
+            },
             &mut sha384,
         );
         assert_ne!(a, sha384);

@@ -120,9 +120,9 @@ pub(crate) struct RecordCrypter12 {
     fail_seals: bool,
 }
 
-pub(crate) struct WritePair {
-    pub(crate) client: RecordCrypter12,
-    pub(crate) server: RecordCrypter12,
+pub(crate) struct Pair12 {
+    pub(crate) client: alloc::boxed::Box<RecordCrypter12>,
+    pub(crate) server: alloc::boxed::Box<RecordCrypter12>,
 }
 
 impl RecordCrypter12 {
@@ -164,7 +164,7 @@ impl RecordCrypter12 {
         alg: AeadAlgorithm,
         master: &[u8; 48],
         randoms: prf::Randoms<'_>,
-    ) -> WritePair {
+    ) -> Pair12 {
         let key_len = alg.key_len();
         let layout = NonceLayout::of(alg);
         let iv_len = layout.fixed_iv_len();
@@ -177,7 +177,10 @@ impl RecordCrypter12 {
         let server_key = alg.import_key(s_key).expect("split at key length");
         let client = Self::bound(client_key, layout.bind(c_iv));
         let server = Self::bound(server_key, layout.bind(s_iv));
-        WritePair { client, server }
+        Pair12 {
+            client: client.into(),
+            server: server.into(),
+        }
     }
 
     /// The current sequence counter (next record's `seq_num`).
@@ -646,7 +649,7 @@ mod tests {
             "e8e28391119fef9c3476f3d04aaa22f0dba4b71040a9349161b4e8da0c6595b2\
              2d532f486fafcc8e8628b6db7b77fc1b",
         );
-        let WritePair {
+        let Pair12 {
             mut client,
             mut server,
         } = RecordCrypter12::derive_pair(
@@ -696,7 +699,7 @@ mod tests {
 
         // And the same keys seal what OpenSSL sent, byte for byte: the
         // construction is deterministic in the sequence number.
-        let WritePair {
+        let Pair12 {
             mut client,
             mut server,
         } = RecordCrypter12::derive_pair(
@@ -772,7 +775,7 @@ mod tests {
             let mut reads_client = RecordCrypter12::new(test_key(alg, c_key), c_iv);
             let mut reads_server = RecordCrypter12::new(test_key(alg, s_key), s_iv);
 
-            let WritePair {
+            let Pair12 {
                 mut client,
                 mut server,
             } = RecordCrypter12::derive_pair(

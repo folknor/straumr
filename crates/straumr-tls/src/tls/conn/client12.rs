@@ -31,10 +31,10 @@ use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, ExtensionType,
     NamedGroup, Random, ServerHello, SignatureScheme, hs_type,
 };
+use crate::tls::crypto::Sender;
 #[cfg(test)]
 use crate::tls::crypto::default_suites;
 use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
-use crate::tls::crypto::prf::Label;
 use crate::tls::crypto::sign::{SigningSeed, sign_client_certificate_verify};
 use crate::tls::crypto::{Transcript, lookup_tls12};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
@@ -744,7 +744,7 @@ fn on_server_hello_done(
     // with our Finished, and the server's comes under the other key.
     cx.records.change_write_key(pair.client)?;
     cx.records.expect_change(pair.server)?;
-    let finished = keys.finished(Label::CLIENT_FINISHED, &transcript);
+    let finished = keys.finished(Sender::Client, &transcript);
     send(cx.records, &mut transcript, &finished)?;
     let flown = Flown12 {
         keys,

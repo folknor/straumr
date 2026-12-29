@@ -17,7 +17,7 @@ use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, NamedGroup, SignatureScheme, hs_type,
 };
 use crate::tls::config::{ChainStatus, PeerRole};
-use crate::tls::crypto::prf::Label;
+use crate::tls::crypto::Sender;
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
 use crate::tls::opts::{ClientCommon, ServerCommon};
@@ -103,7 +103,7 @@ impl VerifiedServer {
 }
 
 impl PeerEvidence for VerifiedServer {
-    const FINISHED12: Label = Label::SERVER_FINISHED;
+    const FINISHED12: Sender = Sender::Server;
 
     fn into_shown(self) -> Shown {
         let ServerCertificates { chain, ocsp, crl } = self.certificates;
@@ -194,13 +194,12 @@ impl ServerCertificates {
                 | AnyPublicKey::MlDsa(_) => Ok(()),
             }
         })?;
-        let (cr, sr) = (&hello.client_random, &hello.server_random);
         verify_signature(
             ProtocolVersion::TLSv1_2,
             THIS,
             exchange.scheme,
             &key,
-            &signed_message(cr, sr, exchange.group, &exchange.point),
+            &signed_message(hello.randoms(), exchange.group, &exchange.point),
             &exchange.signature,
             &common.signature_policy,
         )?;
@@ -283,7 +282,7 @@ impl ClientIdentity {
 }
 
 impl PeerEvidence for ClientIdentity {
-    const FINISHED12: Label = Label::CLIENT_FINISHED;
+    const FINISHED12: Sender = Sender::Client;
 
     fn into_shown(self) -> Shown {
         Shown {
