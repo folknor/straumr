@@ -120,14 +120,17 @@ const USER_SIZE: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usiz
 /// to. In words, for the alignment of a pointer.
 struct User(Box<[usize; USER_SIZE.div_ceil(size_of::<usize>())]>);
 
+// GetCurrentThreadEffectiveToken is inline in processthreadsapi.h and
+// has no imported symbol in windows-sys. Never close the pseudo-handle.
+const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;
+fn effective_token() -> HANDLE {
+    ptr::without_provenance_mut(CURRENT_THREAD_EFFECTIVE_TOKEN.cast_unsigned())
+}
+
 impl User {
     /// The one that this thread impersonates, or else the one of the process.
     fn effective() -> io::Result<Self> {
-        // What `GetCurrentThreadEffectiveToken` of processthreadsapi.h gives, which is an inline
-        // function there. It is no handle to close.
-        const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;
-        let token: HANDLE =
-            ptr::without_provenance_mut(CURRENT_THREAD_EFFECTIVE_TOKEN.cast_unsigned());
+        let token = effective_token();
         let mut user = Self(Box::new([0; _]));
         let mut used = 0;
         let size = u32::try_from(size_of_val(&*user.0)).map_err(io::Error::other)?;
@@ -359,9 +362,82 @@ impl Drop for Descriptor {
 mod tests {
     use super::*;
     use crate::tls::{KeyLog, file_keylog};
-    use alloc::format;
+    use alloc::{format, string::String};
     use std::fs;
     use straumr_test_support::{Scratch, require_peer, skipped};
+
+    #[test]
+    fn effective_token_matches_windows_sdk() {
+        let root = std::env::var_os("ProgramFiles(x86)")
+            .or_else(|| std::env::var_os("ProgramFiles"))
+            .unwrap();
+        let include = std::path::PathBuf::from(root).join("Windows Kits/10/Include");
+        let Ok(versions) = fs::read_dir(include) else {
+            skipped("Windows SDK is unavailable");
+            return;
+        };
+        let mut checked = false;
+        for version in versions {
+            let path = version.unwrap().path().join("um/processthreadsapi.h");
+            if !path.is_file() {
+                continue;
+            }
+            let header = fs::read(&path).unwrap();
+            let dense: String = String::from_utf8_lossy(&header)
+                .split_ascii_whitespace()
+                .collect();
+            let Some((_, body)) = dense.split_once("GetCurrentThreadEffectiveToken(VOID){") else {
+                continue;
+            };
+            let number = body
+                .strip_prefix("return(HANDLE)(LONG_PTR)")
+                .and_then(|x| x.split_once(';'))
+                .unwrap()
+                .0;
+            assert_eq!(
+                number.parse::<isize>().unwrap(),
+                CURRENT_THREAD_EFFECTIVE_TOKEN,
+                "{path:?}"
+            );
+            checked = true;
+        }
+        if !checked {
+            skipped("no installed SDK declares GetCurrentThreadEffectiveToken");
+        }
+    }
+
+    #[test]
+    fn effective_token_follows_impersonation() {
+        use windows_sys::Win32::Security::{
+            ImpersonateSelf, RevertToSelf, SecurityImpersonation, TOKEN_TYPE, TokenImpersonation,
+            TokenPrimary, TokenType,
+        };
+        fn kind() -> io::Result<TOKEN_TYPE> {
+            let mut value: TOKEN_TYPE = 0;
+            let mut used = 0;
+            let size = size::<TOKEN_TYPE>()?;
+            // SAFETY: TokenType writes a TOKEN_TYPE to this aligned buffer.
+            done(unsafe {
+                GetTokenInformation(
+                    effective_token(),
+                    TokenType,
+                    (&raw mut value).cast(),
+                    size,
+                    &raw mut used,
+                )
+            })?;
+            Ok(value)
+        }
+        assert_eq!(kind().unwrap(), TokenPrimary);
+        // SAFETY: only the test thread impersonates its own process identity.
+        // Obtain the result before any assertions and revert on the same thread.
+        done(unsafe { ImpersonateSelf(SecurityImpersonation) }).unwrap();
+        let during = kind();
+        // SAFETY: pairs the successful ImpersonateSelf above.
+        done(unsafe { RevertToSelf() }).unwrap();
+        assert_eq!(during.unwrap(), TokenImpersonation);
+        assert_eq!(kind().unwrap(), TokenPrimary);
+    }
 
     /// A directory whose new files anybody may read and change.
     fn open_directory() -> Scratch {
