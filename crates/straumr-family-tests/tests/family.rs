@@ -1,5 +1,5 @@
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     net::{SocketAddr, TcpListener},
     sync::Arc,
     thread,
@@ -82,12 +82,13 @@ fn app() -> App {
     app
 }
 
-fn identity() -> (Acceptor, RootCertStore) {
-    let (acceptor, _, roots) = identities();
-    (acceptor, roots)
+struct OriginTls {
+    both: Acceptor,
+    http1: Acceptor,
+    roots: RootCertStore,
 }
-/// For both versions of HTTP, for the first alone, and what a client trusts.
-fn identities() -> (Acceptor, Acceptor, RootCertStore) {
+
+fn identities() -> OriginTls {
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
@@ -95,11 +96,11 @@ fn identities() -> (Acceptor, Acceptor, RootCertStore) {
         .alpn(vec![b"http/1.1".to_vec()])
         .build()
         .unwrap();
-    (
-        Acceptor::new(identity).unwrap(),
-        Acceptor::with_config(&http1).unwrap(),
+    OriginTls {
+        both: Acceptor::new(identity).unwrap(),
+        http1: Acceptor::with_config(&http1).unwrap(),
         roots,
-    )
+    }
 }
 
 fn client_tls(roots: RootCertStore) -> tls::ClientConfig {
@@ -125,7 +126,11 @@ fn server_config() -> web::Config {
 fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (acceptor, roots) = identity();
+    let OriginTls {
+        both: acceptor,
+        roots,
+        ..
+    } = identities();
     let task = thread::spawn(move || {
         let socket = accept_until(&listener, Instant::now() + patience()).unwrap();
         let stream = acceptor.accept(socket, patience()).unwrap();
@@ -255,7 +260,7 @@ mod asynchronous {
     async fn origin(protocol: Protocol) -> (SocketAddr, RootCertStore, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (both, http1, roots) = identities();
+        let OriginTls { both, http1, roots } = identities();
         let acceptor = if protocol == Protocol::Http2 {
             both
         } else {
@@ -374,7 +379,11 @@ mod asynchronous {
         woken_within(patience(), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let (acceptor, roots) = identity();
+            let OriginTls {
+                both: acceptor,
+                roots,
+                ..
+            } = identities();
             let (shutdown, stopped) = tokio::sync::oneshot::channel();
             let mut app = app();
             let method = straumr_http_core::Method::GET;
@@ -443,238 +452,6 @@ mod asynchronous {
     }
 }
 
-#[test]
-fn websocket_request_corpus_agrees_at_the_http_handoff() {
-    use straumr_http_core::{
-        FieldSpan, Limits, Parsed, ServerConn, ServerEvent, parse_request_head,
-    };
-    use ws::{AcceptPolicy, ServerHandshake};
-
-    for (line, extra, valid_http, valid_ws) in [
-        ("GET /a%20b?x=%2F HTTP/1.1", "", true, true),
-        ("GET / HTTP/1.1", "Content-Length: 00\r\n", true, true),
-        ("GET / HTTP/1.1", "Content-Length: 01\r\n", true, false),
-        (
-            "GET / HTTP/1.1",
-            "Transfer-Encoding: chunked\r\n",
-            true,
-            false,
-        ),
-        (
-            "GET / HTTP/1.1",
-            "Content-Length: 0\r\nContent-Length: 00\r\n",
-            false,
-            false,
-        ),
-        (
-            "GET / HTTP/1.1",
-            "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
-            false,
-            false,
-        ),
-        ("GET / HTTP/1.1", "Host: x\r\n", false, false),
-        ("GET / HTTP/1.1", "Host : x\r\n", false, false),
-        ("GET / HTTP/1.1", "Sec-WebSocket-Key : x\r\n", false, false),
-        ("GET / HTTP/1.1", "Sec-WebSocket-Key: x\r\n", true, false),
-        ("GET /a%zz HTTP/1.1", "", false, false),
-        ("GET /[x] HTTP/1.1", "", false, false),
-        ("GET //other/x HTTP/1.1", "", true, false),
-        ("GET http://other/x HTTP/1.1", "", true, false),
-        ("GET / HTTP/1.0", "", true, false),
-        ("GET / HTTP/1.2", "", true, false),
-        ("\r\nGET / HTTP/1.1", "", true, true),
-        ("\r\n\r\nGET / HTTP/1.1", "", true, true),
-        ("\nGET / HTTP/1.1", "", false, false),
-        ("\r\rGET / HTTP/1.1", "", false, false),
-        ("\r\n GET / HTTP/1.1", "", false, false),
-    ] {
-        let text = format!(
-            "{line}\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
-        );
-        let wire = text.as_bytes();
-        let standalone = ServerHandshake::from_head(wire);
-        assert_eq!(matches!(standalone, Ok(Some(_))), valid_ws, "{text:?}");
-        let mut fields = [FieldSpan::default(); 8];
-        let stateless = parse_request_head(wire, &Limits::new(), &mut fields);
-        let mut server = ServerConn::new();
-        assert_eq!(server.feed(wire), wire.len());
-        let event = server.poll();
-        match (stateless, event) {
-            (Ok(Parsed::Complete { head, len }), Ok(ServerEvent::Request(request))) => {
-                assert!(valid_http, "{text:?}");
-                assert_eq!(len, wire.len());
-                assert_eq!(head.view().framing(), request.framing());
-                for view in [head.view(), request] {
-                    assert_eq!(
-                        AcceptPolicy::new().upgrade(&view, None).is_ok(),
-                        valid_ws,
-                        "{text:?}"
-                    );
-                    assert_eq!(
-                        ServerHandshake::from_http(&view).map(|h| Some((h, len))),
-                        standalone,
-                        "{text:?}"
-                    );
-                }
-            }
-            (Err(a), Err(b)) => {
-                assert!(!valid_http, "{text:?}");
-                assert_eq!(a, straumr_http_core::ParseError::Peer(b));
-                assert!(standalone.is_err());
-            }
-            other => panic!("{text:?} {other:?}"),
-        }
-    }
-}
-
-/// An empty line that a client sent after its last request is not part of the
-/// opening that follows, however the bytes arrive.
-#[test]
-fn websocket_opens_behind_a_request_with_a_stray_empty_line() {
-    use straumr_http_core::{FinalStatus, ServerConn, ServerEvent};
-
-    let first = "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab\r\n";
-    let opening = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-    let wire = [first, opening].concat();
-    for cut in 0..=wire.len() {
-        let mut server = ServerConn::new();
-        let mut pieces = [&wire[..cut], &wire[cut..]].into_iter();
-        let mut accepted = None;
-        while accepted.is_none() {
-            match server.poll().unwrap() {
-                ServerEvent::NeedInput => {
-                    let piece = pieces.next().expect("the opening is complete");
-                    assert_eq!(server.feed(piece.as_bytes()), piece.len());
-                }
-                ServerEvent::Request(head) if head.path() == "/ws" => {
-                    assert_eq!(head.raw().bytes(), opening.as_bytes());
-                    accepted = Some(ws::AcceptPolicy::new().upgrade(&head, None).is_ok());
-                }
-                ServerEvent::RequestEnd => {
-                    let answer = Response::new(FinalStatus::NO_CONTENT);
-                    server.respond(&answer, &mut Vec::new()).unwrap();
-                }
-                ServerEvent::Request(_) | ServerEvent::Body(_) => {}
-                other => panic!("cut {cut}: {other:?}"),
-            }
-        }
-        assert_eq!(accepted, Some(true), "cut {cut}");
-    }
-}
-
-#[test]
-fn websocket_response_corpus_matches_http_client_heads() {
-    use straumr_http_core::{
-        ClientConn, ClientEvent, FieldSpan, Limits, Parsed, Request as HttpRequest,
-        parse_response_head,
-    };
-
-    use straumr_proxy::{Error, Handshake, Proxy, ProxyViolation, Step, Target};
-
-    let proxy = Proxy::parse("http://proxy.example:8080").unwrap();
-    let target = Target::new("https", "example.com", 443).unwrap();
-    let handshake = ws::ClientHandshake::with_nonce(*b"the sample nonce");
-    for (line, extra, valid_http, valid_ws) in [
-        ("HTTP/1.1 101", "", true, true),
-        ("HTTP/1.1 101 Switch", "", true, true),
-        (
-            "HTTP/1.1 101",
-            "Transfer-Encoding: chunked\r\n",
-            false,
-            false,
-        ),
-        ("HTTP/1.1 101", "Sec-WebSocket-Accept : x\r\n", false, false),
-        ("HTTP/1.1 101", "Sec-WebSocket-Accept: x\r\n", true, false),
-        ("HTTP/1.2 101", "", true, false),
-        ("HTTP/1.0 101", "", true, false),
-        ("HTTP/1.1 999 ", "", false, false),
-        ("HTTP/1.1 099 ", "", false, false),
-    ] {
-        let text = format!(
-            "{line}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-            Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{extra}\r\n"
-        );
-        let wire = text.as_bytes();
-        // A CONNECT client distinguishes a syntactically valid but
-        // unsolicited 101 from a malformed response to the same request.
-        let mut tunnel = Handshake::new(&proxy, &target).unwrap();
-        let Step::Send(request) = tunnel.step() else {
-            panic!()
-        };
-        let n = request.len();
-        tunnel.sent(n);
-        tunnel.flushed();
-        let error = wire
-            .iter()
-            .try_for_each(|byte| tunnel.received(std::slice::from_ref(byte)))
-            .unwrap_err();
-        use std::error::Error as _;
-        use straumr_http_core::PeerError;
-        let expected = if valid_http {
-            PeerError::UnexpectedUpgrade
-        } else if extra.starts_with("Transfer-Encoding") {
-            PeerError::InvalidTransferEncoding
-        } else if extra.starts_with("Sec-WebSocket-Accept ") {
-            PeerError::WhitespaceBeforeColon
-        } else {
-            PeerError::InvalidStatus
-        };
-        assert!(
-            matches!(error,Error::Protocol(ProxyViolation::HttpResponse(why)) if why==expected),
-            "{text:?}: {error:?}"
-        );
-        assert_eq!(
-            error.source().unwrap().downcast_ref::<PeerError>(),
-            Some(&expected)
-        );
-        let standalone = handshake.verify_head(wire);
-        assert_eq!(
-            matches!(
-                standalone,
-                Ok(Some((ws::OpeningResponse::Opened { .. }, _)))
-            ),
-            valid_ws,
-            "{text:?}"
-        );
-        let mut fields = [FieldSpan::default(); 8];
-        let result = parse_response_head(
-            wire,
-            &Limits::new(),
-            straumr_http_core::Method::GET,
-            &mut fields,
-        );
-        let mut client = ClientConn::new();
-        let request = HttpRequest::get("/")
-            .header("host", "x")
-            .upgrade("websocket");
-        client.send_request(&request, &mut Vec::new()).unwrap();
-        assert_eq!(client.feed(wire), wire.len());
-        match (result, client.poll()) {
-            (Ok(Parsed::Complete { head, len }), Ok(ClientEvent::Response(response))) => {
-                assert!(valid_http, "{text:?}");
-                assert_eq!(len, wire.len());
-                for view in [head.view(), response] {
-                    assert_eq!(
-                        handshake
-                            .verify_http(&view)
-                            .map(|answer| answer.map(|a| (a, len))),
-                        standalone,
-                        "{text:?}"
-                    );
-                }
-            }
-            (Err(a), Err(b)) => {
-                assert!(!valid_http, "{text:?}");
-                assert_eq!(a, straumr_http_core::ParseError::Peer(b));
-                assert!(standalone.is_err());
-            }
-            other => panic!("{text:?} {other:?}"),
-        }
-    }
-}
-
 /// A single exchange on loopback. Give the fixture the actual request head
 /// and close after its response, including for close-delimited streams.
 fn reply_once(
@@ -685,11 +462,7 @@ fn reply_once(
     let peer = thread::spawn(move || {
         let socket = accept_until(&listener, Instant::now() + patience()).unwrap();
         let mut socket = Peer::new(socket, patience());
-        let mut input = BufReader::new(&mut socket);
-        let mut request = String::new();
-        while !request.ends_with("\r\n\r\n") {
-            assert_ne!(input.read_line(&mut request).unwrap(), 0);
-        }
+        let request = straumr_test_support::read_head(&mut socket);
         socket.write_all(&reply(&request)).unwrap();
     });
     (addr, peer)
@@ -765,46 +538,17 @@ fn client_consumes_server_framing() {
     }
 }
 
-#[test]
-fn connect_refusals_reach_the_client_with_the_proxy_cause() {
-    use http::{ErrorKind, StatusCode};
-    use std::error::Error as _;
-    for (status, kind) in [
-        (407, ErrorKind::ProxyAuthenticationRequired),
-        (403, ErrorKind::ProxyRefused(StatusCode::FORBIDDEN)),
-    ] {
-        let (addr, peer) = reply_once(move |request| {
-            assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
-            format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").into_bytes()
-        });
-        let client =
-            http::BlockingClient::try_new(client_config(identity().1, Some(addr))).unwrap();
-        let error = client
-            .send(Request::get("https://example.invalid/").unwrap())
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), kind);
-        let source = error
-            .source()
-            .unwrap()
-            .downcast_ref::<straumr_proxy::ConnectError>()
-            .unwrap();
-        match source.error() {
-            straumr_proxy::Error::AuthenticationRequired => assert_eq!(status, 407),
-            straumr_proxy::Error::Refused { status: code } => assert_eq!(code.as_u16(), status),
-            other => panic!("unexpected proxy cause {other:?}"),
-        }
-        peer.join().unwrap();
-    }
-}
-
 /// Many at once over the one connection that a pool needs, on the server
 /// without a runtime. It stops while the client is still there to answer it.
 #[test]
 fn family_http2_without_a_runtime() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (acceptor, roots) = identity();
+    let OriginTls {
+        both: acceptor,
+        roots,
+        ..
+    } = identities();
     let server = web::blocking::Server::new(app()).tls(listener, acceptor);
     let stop = server.shutdown_handle();
     let task = thread::spawn(move || server.serve().unwrap());

@@ -562,6 +562,45 @@ fn an_answer_that_does_not_come() {
 /// evidence tells that it had the request itself in one case, and a `CONNECT` in the
 /// other.
 #[test]
+fn connect_refusals_reach_the_client_with_the_proxy_cause() {
+    use std::io::Write as _;
+    use straumr_http::StatusCode;
+    for (status, kind) in [
+        (407, ErrorKind::ProxyAuthenticationRequired),
+        (403, ErrorKind::ProxyRefused(StatusCode::FORBIDDEN)),
+    ] {
+        let (addr, peer) = serve(1, move |mut socket| {
+            let request = straumr_test_support::read_head(&mut socket);
+            assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
+            socket.write_all(format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").as_bytes())
+        });
+        let (_, connector) = through(addr, TlsPolicy::default(), false);
+        let client = BlockingClient::try_new(Config {
+            connector,
+            total_timeout: patience(),
+            ..Config::default()
+        })
+        .unwrap();
+        let error = client
+            .send(Request::get("https://example.invalid/").unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind);
+        let source = error
+            .source()
+            .unwrap()
+            .downcast_ref::<straumr_proxy::ConnectError>()
+            .unwrap();
+        match source.error() {
+            straumr_proxy::Error::AuthenticationRequired => assert_eq!(status, 407),
+            straumr_proxy::Error::Refused { status: code } => assert_eq!(code.as_u16(), status),
+            other => panic!("unexpected proxy cause {other:?}"),
+        }
+        peer.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 fn a_proxy_that_wants_a_login() {
     use std::io::Write;
     for forward in [false, true] {

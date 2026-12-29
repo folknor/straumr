@@ -209,12 +209,6 @@ Test Server::concurrent starts one scoped thread per connection. Stop is effecti
 
 Move private-default checks beside their crate's constructors. `tests/settings.rs` reads source text, flattens whitespace, checks bindings and builds display strings, including the proxy tuning, connector and resolver checks. Code spelling can change without behavior changing, while a later override can leave the expected initializer intact. Export a test-only typed projection of effective defaults or check them inside the owning crate. Let the family layer compare typed settings and units to the guide tables. Keep the existing public field and method bindings and the live two-reader comparison in `proxy_variables.rs`. Those exercise externally visible behavior.
 
-## KIT-055 - Family tests of several subjects share a file
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`straumr-family-tests/tests/family.rs` combines app and origin construction, TLS/ALPN variants, blocking and runtime clients, WebSocket handoff corpora, framing and proxy refusal causes. Separate the HTTP/WS grammar handoff corpus from end-to-end transport scenarios and group proxy cause checks with the typed failure cases of `errors.rs`. Keep that file's display expectations distinct from source-chain and retry assertions. Put origin, trust and ALPN selection in a fixture returning named fields instead of `(Acceptor, Acceptor, RootCertStore)`. Swapping the two acceptors changes negotiation without a type error.
-
 # Gate, lints and CI
 
 ## KIT-056 - The gate's lists are repeated, and checked in parts
