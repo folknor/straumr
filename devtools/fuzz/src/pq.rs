@@ -121,7 +121,7 @@ static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
         let mut rng = HmacDrbg::<Sha256>::new(b"fuzz ML-DSA", b"fixture", &[]).unwrap();
         let (cert, key) =
             Certificate::loopback_mldsa_with_rng(set, &validity(), &[], &mut rng).unwrap();
-        let signature = key.try_sign(&mut rng, b"m").unwrap();
+        let signature = key.try_sign(&mut rng, b"m").unwrap().into_bytes();
         let expanded = PrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
         let spki = key.public_key().to_spki_der();
         let algorithm = Reader::new(&spki)

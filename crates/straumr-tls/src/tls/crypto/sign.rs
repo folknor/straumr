@@ -329,6 +329,7 @@ impl SigningKey {
             // The TLS context string is already in content. FIPS 204 ctx is empty.
             Self::MlDsa(key) => key
                 .try_sign(rng.ok_or(Error::InappropriateState)?, content)
+                .map(straumr_crypto::mldsa::Signature::into_bytes)
                 .map_err(|cause| match cause {
                     straumr_crypto::mldsa::Error::Entropy(e) => Error::Entropy(e),
                     other => Error::MlDsaSigning(other),

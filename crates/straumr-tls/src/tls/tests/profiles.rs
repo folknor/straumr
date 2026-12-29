@@ -296,7 +296,8 @@ fn signature(key: Option<&SigningKey>, scheme: u16, message: &[u8]) -> Vec<u8> {
         }
         (Some(SigningKey::MlDsa(key)), 0x0904..=0x0906) => key
             .try_sign(&mut straumr_crypto::rng::OsRng, message)
-            .unwrap(),
+            .unwrap()
+            .into_bytes(),
         _ => vec![0x5a; 64],
     }
 }

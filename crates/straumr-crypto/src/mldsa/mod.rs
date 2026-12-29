@@ -129,6 +129,49 @@ fn hash(parts: &[&[u8]]) -> [u8; 64] {
     out
 }
 
+/// A public signature with a parameter set and exact wire length. Parsing
+/// checks framing and canonical hints. Verification checks the message.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Signature {
+    set: ParameterSet,
+    bytes: Vec<u8>,
+}
+impl Signature {
+    pub fn parse(set: ParameterSet, bytes: &[u8]) -> Result<Self, Error> {
+        parse_hints(set, bytes)?;
+        Ok(Self {
+            set,
+            bytes: bytes.to_vec(),
+        })
+    }
+    pub fn parameter_set(&self) -> ParameterSet {
+        self.set
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+impl core::ops::Deref for Signature {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+fn parse_hints(set: ParameterSet, bytes: &[u8]) -> Result<Vec<Poly>, Error> {
+    if bytes.len() != set.signature_len() {
+        return Err(Error::MalformedSignature);
+    }
+    packed::unpack_hints(set.params(), bytes)
+}
+struct Representative([u8; 64]);
+struct MaskSeed(Zeroizing<[u8; 64]>);
+struct Expansion<'a> {
+    rho: &'a [u8; 32],
+    key: &'a [u8; 32],
+    s1: &'a [Poly],
+    s2: &'a [Poly],
+}
+
 /// A verification key. Retaining one never retains private key material.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey {
@@ -170,13 +213,13 @@ impl PublicKey {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-    fn representative(&self, ctx: &[u8], msg: &[u8]) -> Option<[u8; 64]> {
-        Some(hash(&[
+    fn representative(&self, ctx: &[u8], msg: &[u8]) -> Option<Representative> {
+        Some(Representative(hash(&[
             &self.tr,
             &[0, u8::try_from(ctx.len()).ok()?],
             ctx,
             msg,
-        ]))
+        ])))
     }
 }
 
@@ -225,12 +268,16 @@ impl PrivateKey {
             )]
             sample::noise(&material[32..96], p.eta, i as u16, v);
         }
+        let (s1, s2) = noise.split_at(p.l);
         Self::prepare(
             set,
             Some(Zeroizing::new(*seed)),
-            &material[..32],
-            &material[96..],
-            &noise,
+            Expansion {
+                rho: material[..32].try_into().unwrap(),
+                key: material[96..].try_into().unwrap(),
+                s1,
+                s2,
+            },
         )
     }
 
@@ -265,7 +312,17 @@ impl PrivateKey {
                 fault: ImportFault::Inconsistent,
             });
         }
-        let key = Self::prepare(set, None, &bytes[fields.rho], &bytes[fields.key], &noise);
+        let (s1, s2) = noise.split_at(p.l);
+        let key = Self::prepare(
+            set,
+            None,
+            Expansion {
+                rho: bytes[fields.rho].try_into().unwrap(),
+                key: bytes[fields.key].try_into().unwrap(),
+                s1,
+                s2,
+            },
+        );
         key.check_expanded(bytes)?;
         Ok(key)
     }
@@ -292,9 +349,12 @@ impl PrivateKey {
     fn prepare(
         set: ParameterSet,
         seed: Option<Zeroizing<[u8; 32]>>,
-        rho: &[u8],
-        key: &[u8],
-        noise: &[Poly],
+        Expansion {
+            rho,
+            key,
+            s1: low_noise,
+            s2: high_noise,
+        }: Expansion<'_>,
     ) -> Self {
         let p = set.params();
         let mut expanded = Zeroizing::new(vec![0; set.expanded_key_len()]);
@@ -302,8 +362,9 @@ impl PrivateKey {
         expanded[fields.rho].copy_from_slice(rho);
         expanded[fields.key].copy_from_slice(key);
         let packed_noise = &mut expanded[fields.noise];
-        for (v, out) in noise
+        for (v, out) in low_noise
             .iter()
+            .chain(high_noise)
             .zip(packed_noise.chunks_exact_mut(p.noise_bytes()))
         {
             v.pack_noise(out, p.eta);
@@ -318,7 +379,11 @@ impl PrivateKey {
         let mut s1 = vector(p.l, Ntt::zero);
         let mut s2 = vector(p.k, Ntt::zero);
         let mut t0 = vector(p.k, Ntt::zero);
-        for (dst, v) in s1.iter_mut().chain(s2.iter_mut()).zip(noise) {
+        for (dst, v) in s1
+            .iter_mut()
+            .chain(s2.iter_mut())
+            .zip(low_noise.iter().chain(high_noise))
+        {
             dst.transform(v);
         }
         let mut acc = Zeroizing::new(Acc::zero());
@@ -331,7 +396,7 @@ impl PrivateKey {
             acc.row(row, &s1);
             acc.invert(&mut low);
             for j in 0..N {
-                let t = canonical(low.0[j] + noise[p.l + i].0[j]);
+                let t = canonical(low.0[j] + high_noise[i].0[j]);
                 (high.0[j], low.0[j]) = power2round(t);
             }
             high.pack_t1(&mut packed_high[i * T1_BYTES..][..T1_BYTES]);

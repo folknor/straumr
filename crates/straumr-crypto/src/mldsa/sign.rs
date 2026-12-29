@@ -32,7 +32,7 @@ impl PrivateKey {
         &self,
         rng: &mut R,
         msg: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Signature, Error> {
         let mut rnd = Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut rnd[..]).map_err(Error::Entropy)?;
         let mu = self
@@ -42,12 +42,16 @@ impl PrivateKey {
         self.sign_mu(&mu, &rnd)
     }
 
-    pub(super) fn sign_mu(&self, mu: &[u8; 64], rnd: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    pub(super) fn sign_mu(
+        &self,
+        Representative(mu): &Representative,
+        rnd: &[u8; 32],
+    ) -> Result<Signature, Error> {
         let key = &self.0;
         let set = key.public.set;
         let p = set.params();
-        let mut seed = Zeroizing::new([0; 64]);
-        shake(&[&key.expanded[p.expanded().key], rnd, mu], &mut seed[..]);
+        let mut seed = MaskSeed(Zeroizing::new([0; 64]));
+        shake(&[&key.expanded[p.expanded().key], rnd, mu], &mut seed.0[..]);
 
         // Allocate once. Each attempt overwrites the entire candidate.
         let mut z = vector(p.l, Poly::zero);
@@ -138,7 +142,7 @@ impl PrivateKey {
                 v.pack_z(out, p);
             }
             packed::pack_hints(p, &mut sig, &hints);
-            Ok(Some(sig))
+            Ok(Some(Signature { set, bytes: sig }))
         })
     }
 }
@@ -150,15 +154,16 @@ impl PublicKey {
         self.verify_mu(&mu, sig)
     }
 
-    pub(super) fn verify_mu(&self, mu: &[u8; 64], sig: &[u8]) -> Result<(), Error> {
-        if sig.len() != self.set.signature_len() {
-            return Err(Error::MalformedSignature);
-        }
+    pub(super) fn verify_mu(
+        &self,
+        Representative(mu): &Representative,
+        sig: &[u8],
+    ) -> Result<(), Error> {
+        let hints = parse_hints(self.set, sig)?;
         let p = self.set.params();
         let fields = p.signature();
         let digest = &sig[fields.commitment];
         let encoded = &sig[fields.response];
-        let hints = packed::unpack_hints(p, sig)?;
         let mut z = Vec::with_capacity(p.l);
         let mut tmp = Poly::zero();
         for bytes in encoded.chunks_exact(p.z_bytes()) {

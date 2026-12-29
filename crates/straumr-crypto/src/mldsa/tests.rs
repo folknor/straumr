@@ -27,6 +27,12 @@ fn sizes_and_round_trips() {
         let sig = sk
             .try_sign(&mut drbg(b"mldsa", b"sign"), b"Message")
             .unwrap();
+        assert_eq!(sig.parameter_set(), set);
+        assert_eq!(Signature::parse(set, &sig).unwrap(), sig);
+        assert_eq!(
+            Signature::parse(set, &sig[1..]),
+            Err(Error::MalformedSignature)
+        );
         assert_eq!(pk.verify(b"Message", &sig), Ok(()));
         assert_eq!(pk.verify(b"message", &sig), Err(Error::Verification));
         assert_eq!(
@@ -396,7 +402,7 @@ fn decoder_mutations() {
         for end in 0..spki.len() {
             assert!(PublicKey::from_spki_der(&spki[..end]).is_err());
         }
-        for (mut bytes, private) in [(sig, false), (der, true)] {
+        for (mut bytes, private) in [(sig.into_bytes(), false), (der, true)] {
             for i in 0..bytes.len() {
                 bytes[i] ^= 1 << (i % 8);
                 if private {

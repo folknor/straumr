@@ -59,7 +59,7 @@ fn openssl() {
                     &[&args[..], &["-pkeyopt", opt]].concat(),
                 );
                 let mut rng = OneDraw(Some(rnd));
-                assert_eq!(key.try_sign(&mut rng, msg).unwrap(), sig);
+                assert_eq!(key.try_sign(&mut rng, msg).unwrap().into_bytes(), sig);
                 assert!(rng.0.is_none());
             }
         }

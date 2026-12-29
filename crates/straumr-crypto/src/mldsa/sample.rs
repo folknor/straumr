@@ -68,7 +68,7 @@ pub(super) fn noise(seed: &[u8], eta: Eta, nonce: u16, out: &mut Poly) {
     }
 }
 
-pub(super) fn masks(p: Params, seed: &[u8; 64], nonce: u16, out: &mut [Poly]) {
+pub(super) fn masks(p: Params, seed: &super::MaskSeed, nonce: u16, out: &mut [Poly]) {
     let mut buf = Zeroizing::new([0; Z_MAX_BYTES]);
     let bytes = &mut buf[..p.z_bytes()];
     for (j, v) in out.iter_mut().enumerate() {
@@ -76,7 +76,7 @@ pub(super) fn masks(p: Params, seed: &[u8; 64], nonce: u16, out: &mut [Poly]) {
             clippy::cast_possible_truncation,
             reason = "the mask vector has l entries, at most seven"
         )]
-        shake(&[seed, &(nonce + j as u16).to_le_bytes()], bytes);
+        shake(&[&seed.0[..], &(nonce + j as u16).to_le_bytes()], bytes);
         v.unpack_z(bytes, p);
     }
 }

@@ -73,14 +73,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 **EC container errors.** `ec/key.rs::parse_sec1` maps an unexpected version, disagreement between inner and outer curve names and absence of both names to `Malformed`. Its display names only the encoding. `ec/x25519.rs` similarly merges a wrong private field width and a mismatching companion public key into `InvalidKey`. Carry a field and rule for structural import failures, preserving DER causes. Use table tests for each container form and verify that higher-level key readers retain those reasons. Keep verification failures coarse.
 
-# ML-KEM and ML-DSA
-
-## ALG-056 - Unrelated values of ML-DSA are slices of the same type
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mldsa/mod.rs::PrivateKey::prepare` accepts `rho` and `key` as slices and concatenated noise whose split is implicit. `PublicKey::representative`, `sign_mu`, `verify_mu` and sampling exchange 64-byte arrays for unrelated quantities. Name the expansion inputs, message representative and mask seed. Use typed views over existing buffers. A public ML-DSA signature can carry its parameter set and exact encoding length on creation, with a separate parsing step for structural checks. Keep mathematical verification distinct from successful parsing.
-
 # Private keys and their envelopes
 
 ## ALG-069 - Containers of keys live in the generic DER code

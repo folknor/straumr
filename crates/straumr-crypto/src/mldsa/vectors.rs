@@ -293,12 +293,12 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
                     continue;
                 };
                 if !mu.is_empty() {
-                    assert_eq!(m, mu, "{id:?}");
+                    assert_eq!(m.0, mu, "{id:?}");
                 }
                 m
             }
-            1 | 3 => hash(&[&public.tr, msg]),
-            2 => mu.try_into().unwrap(),
+            1 | 3 => Representative(hash(&[&public.tr, msg])),
+            2 => Representative(mu.try_into().unwrap()),
             _ => panic!(),
         };
         if let Some(key) = signer {
@@ -306,6 +306,7 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             assert!(
                 key.sign_mu(&representative, rnd.try_into().unwrap())
                     .unwrap()
+                    .as_ref()
                     == sig,
                 "{id:?}"
             );

@@ -189,7 +189,8 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
             assert!(matches!(request.message.len() - hash_at, 32 | 48));
             let mut sig = key
                 .try_sign(&mut straumr_crypto::rng::OsRng, &request.message)
-                .unwrap();
+                .unwrap()
+                .into_bytes();
             if bad == Some(is_server) {
                 sig[0] ^= 1;
                 assert_eq!(end.provide_signature(sig), Err(Error::OwnSignatureInvalid));
