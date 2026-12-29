@@ -5,7 +5,7 @@
 use super::*;
 use crate::algorithm_oid;
 use crate::der::{
-    Oid, algorithm_identifier_with, encode_bit_string, encode_context, encode_null,
+    Error, Oid, algorithm_identifier_with, encode_bit_string, encode_context, encode_null,
     encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
 };
 use crate::ec::{self, CurveId, EcdsaPrivateKey, X25519Error, X25519PrivateKey};
