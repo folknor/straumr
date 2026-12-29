@@ -1076,3 +1076,5 @@ fn a_san_in_place_of_the_subject_is_critical() {
         Some(Error::Malformed(Fault::EmptySubject))
     );
 }
+
+mod views;

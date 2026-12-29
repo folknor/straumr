@@ -31,12 +31,6 @@ place is said in the hygiene accounts.
 
 # TLS and certificates
 
-## TST-053 - Tests of X.509 should cross the views
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Keep tests around contracts.** `structure_tests.rs` already exercises common framing across containers. Keep those independent wire cases, the raw CSR attribute tests, OCSP issuer-hash vectors, SCT millisecond and duplicate-log tests, and mixed ML-DSA issuance. Move codec cases beside their families. Add a cross-view suite covering partial inspection, structural checks, strict reading, local issuance and external assembly with explicit expected differences. Include simultaneous list faults, multiple CNs, unknown and partially understood critical values, and multiple responder candidates with exhausted work. Test reported failure stages as well as acceptance. Keep independent expected values even where the registry generates exhaustive dispatch. A round trip through two consumers of the same declaration cannot check the declaration itself.
-
 # Time, base and diagnostics
 
 # HTTP
