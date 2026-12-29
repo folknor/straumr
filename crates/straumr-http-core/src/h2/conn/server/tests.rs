@@ -2121,7 +2121,7 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     }
     assert_eq!(events.len(), 2);
     assert_eq!(
-        [conn.input.capacity(), conn.list.len(),],
+        [conn.input.bytes.capacity(), conn.list.len(),],
         [0; 2],
         "nothing is left in them"
     );
@@ -2137,11 +2137,11 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     assert_eq!(sent, Ok(ResponsePlan::Ended));
     conn.shrink_idle_above(0);
     assert_eq!(reader.read(&mut conn).len(), 1);
-    assert!(conn.out.capacity() > 0);
+    assert!(conn.out.bytes.capacity() > 0);
     conn.shrink_idle_above(usize::MAX);
-    assert!(conn.out.capacity() > 0);
+    assert!(conn.out.bytes.capacity() > 0);
     conn.shrink_idle_above(0);
-    assert_eq!(conn.out.capacity(), 0);
+    assert_eq!(conn.out.bytes.capacity(), 0);
     assert_eq!(conn.list.allocations(), [0; 2]);
 }
 
@@ -2335,7 +2335,7 @@ fn reset_responses_count_only_until_their_own_last_byte_is_written() {
         });
         run_ok(&mut conn, &c.take());
         conn.consume_output(response - 1);
-        assert_eq!(conn.unread_answers.len(), 2);
+        assert_eq!(conn.out.unread_answers.len(), 2);
         conn.consume_output(1);
         assert!(run(&mut conn, &ping).is_empty());
     }
@@ -2355,7 +2355,7 @@ fn a_reset_counts_unread_informational_responses() {
         code: ErrorCode::CANCEL,
     });
     run_ok(&mut conn, &c.take());
-    assert_eq!(conn.unread_answers.len(), 1);
+    assert_eq!(conn.out.unread_answers.len(), 1);
 }
 
 #[test]

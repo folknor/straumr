@@ -315,8 +315,8 @@ impl Engine for H2Engine {
             // open go on. If there are none, the connection closes at once, perhaps
             // before the GOAWAY is out, which says nothing that a server needs.
             Event::ResetsSpent => Step::Retire(Retirement::ResetsSpent),
-            Event::Priority { .. } | Event::Writable { .. } => Step::Control,
-            _ => return Err(Error::invariant()),
+            Event::Writable { .. } => Step::Control,
+            Event::Request { .. } | Event::Priority { .. } => return Err(Error::invariant()),
         })
     }
 

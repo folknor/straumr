@@ -89,16 +89,4 @@ Put the pinned body range, decoder and trailer scanner behind one receive operat
 
 # Streams and connections of HTTP/2
 
-## MSG-078 - One module owns every part of a connection
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`conn/mod.rs` owns configuration and its tests, preface, framing, role dispatch, output retirement, stream lifecycle, credit, shutdown, HPACK scratch, event borrowing and scheduling. The role trait delegates headers and priority but leaves R::CLIENT branches throughout. Every client also has server projection scratch, pending priorities and closing slots. Every server has a client stream allocator and partial-output tracking. Moving methods into more impl files alone would leave the same coupling.
-
-Make an input cursor own feed, partial-frame observation and deferred consumption of borrowed DATA. Have a field-block assembler own the stream, end flag, sequence, bytes and continuation count together. Currently collecting and block can vary independently. A separate decoder context can borrow the assembler's finished bytes. This removes the need to take the whole input out of self in step and the block out in field_block.
-
-Give an output queue ownership of frame boundaries, started units, capacity, consumed positions and pending answer positions. Record indivisible HEADERS-through-CONTINUATION units when written. Today consume_output reparses its own bytes via unit_end to discover which prefix must survive client failure. A head cursor with occasional compaction also avoids moving the entire suffix on every short write. Retain client truncation versus server flush behavior and the partial-output tests in client/tests/budgets.rs.
-
-Retain a small conductor that runs one transition and lends its result. Today Step, Queued and Event encode overlapping vocabularies, especially Writable, with conversion in next_event and Queued::into_event. Partition borrowed payloads from owned notifications and make client and server event sets exhaustive for their drivers. Both adapters currently have catch-all branches for irrelevant events that would also swallow a new relevant one.
-
 # Frames, settings and HPACK

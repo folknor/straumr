@@ -1,0 +1,152 @@
+//! Positions, atomic write units, deferred DATA release and field assembly.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct OutputQueue {
+    pub(super) bytes: Vec<u8>,
+    head: usize,
+    pub(super) consumed: OutputEnd,
+    required: OutputEnd,
+    units: VecDeque<OutputEnd>,
+    pub(super) unread_answers: BTreeSet<OutputEnd>,
+}
+impl OutputQueue {
+    pub(super) fn pending(&self) -> &[u8] {
+        &self.bytes[self.head..]
+    }
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len() - self.head
+    }
+    pub(super) fn end(&self) -> OutputEnd {
+        OutputEnd(self.consumed.0 + self.len() as u64)
+    }
+    pub(super) fn preface(&mut self) {
+        self.units.clear();
+        self.required = self.end();
+    }
+    pub(super) fn boundary(&mut self) {
+        self.units.push_back(self.end());
+    }
+    pub(super) fn consume(&mut self, n: usize, client: bool) -> OutputEnd {
+        let n = n.min(self.len());
+        self.head += n;
+        self.consumed.0 += n as u64;
+        if client {
+            while self.required < self.consumed {
+                self.required = self
+                    .units
+                    .pop_front()
+                    .expect("each client write has a boundary");
+            }
+        }
+        while self
+            .unread_answers
+            .first()
+            .is_some_and(|&end| end <= self.consumed)
+        {
+            let _ = self.unread_answers.pop_first();
+        }
+        if self.head >= self.len() {
+            let _ = self.bytes.drain(..self.head);
+            self.head = 0;
+        }
+        self.consumed
+    }
+    pub(super) fn discard_unstarted(&mut self) {
+        self.units.clear();
+        self.bytes
+            .truncate(self.head + (self.required.0 - self.consumed.0) as usize);
+    }
+    pub(super) fn shrink(&mut self, limit: usize) {
+        if self.units.is_empty() && self.units.capacity() * size_of::<OutputEnd>() > limit {
+            self.units = VecDeque::new();
+        }
+        if self.unread_answers.is_empty() && ordered::release_roots(limit) {
+            self.unread_answers = BTreeSet::new();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Input {
+    pub(super) bytes: Vec<u8>,
+    pub(super) start: usize,
+    pub(super) deferred: usize,
+}
+impl Input {
+    pub(super) fn release(&mut self) {
+        self.start += std::mem::take(&mut self.deferred);
+    }
+    pub(super) fn feed(&mut self, bytes: &[u8], cap: usize) -> usize {
+        self.release();
+        if self.start > 0 {
+            let _ = self.bytes.drain(..self.start);
+            self.start = 0;
+        }
+        let n = cap.saturating_sub(self.bytes.len()).min(bytes.len());
+        self.bytes.extend_from_slice(&bytes[..n]);
+        n
+    }
+    pub(super) fn receiving(&self, block: BlockId) -> Option<Receiving> {
+        let input = self.bytes.get(self.start + self.deferred..)?;
+        let stream = FrameHeader::parse(input).map(|header| header.stream);
+        let kind = *input.get(FrameHeader::TYPE_OFFSET)?;
+        if kind == FrameType::HEADERS.value() {
+            Some(Receiving::Fields { block, stream })
+        } else if kind == FrameType::DATA.value() {
+            stream.map(|stream| Receiving::Data { stream })
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) struct Assembler {
+    pub(super) bytes: Vec<u8>,
+    pub(super) active: Option<Block>,
+    pub(super) sequence: BlockId,
+}
+impl Assembler {
+    pub(super) fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            active: None,
+            sequence: BlockId(0),
+        }
+    }
+    pub(super) fn begin(&mut self, stream: StreamId, end_stream: bool) {
+        self.bytes.clear();
+        self.active = Some(Block {
+            stream,
+            end_stream,
+            continuations: 0,
+        });
+    }
+    pub(super) fn continuation(&mut self, limit: u32) -> Result<(), Fail> {
+        let b = self
+            .active
+            .as_mut()
+            .ok_or(ConnErrorKind::Protocol(Violation::UnexpectedContinuation))?;
+        if b.continuations >= limit {
+            return Err(ConnErrorKind::ContinuationFlood);
+        }
+        b.continuations += 1;
+        Ok(())
+    }
+    pub(super) fn append(
+        &mut self,
+        fragment: &[u8],
+        limit: u32,
+        done: bool,
+    ) -> Result<Option<Block>, Fail> {
+        if self.bytes.len() + fragment.len() > limit as usize {
+            return Err(ConnErrorKind::HeaderBlockTooLarge);
+        }
+        self.bytes.extend_from_slice(fragment);
+        if !done {
+            return Ok(None);
+        }
+        self.sequence.0 = self.sequence.0.wrapping_add(1);
+        Ok(self.active.take())
+    }
+}

@@ -86,10 +86,12 @@ mod server;
 pub use client::{RequestMarks, RequestParts, RequestTarget};
 use sealed::Step;
 pub use server::{OversizedHead, Protocol, ReceivedRequest, RequestForm, ResponsePlan};
+mod buffers;
 mod error;
 mod event;
 mod fields;
 mod ordered;
+use buffers::{Assembler, Input, OutputQueue};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Identity {
@@ -149,7 +151,6 @@ pub use priority::{PriorityParams, Urgency};
 use crate::h2::error::{ErrorCode, FrameError};
 use crate::h2::frame::{
     self, Decoded, Frame, FrameHeader, FrameType, MAX_WINDOW, SettingId, SettingValues, StreamId,
-    flags,
 };
 use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 
@@ -1384,27 +1385,14 @@ pub struct Connection<R: Role> {
     state: State,
     // Shutdown can begin while the peer is still sending its preface.
     preface: Preface,
-    input: Vec<u8>,
-    start: usize,
-    /// Bytes of the frame behind the last `Data` event, consumed on the
-    /// next call.
-    pending_consume: usize,
-    out: Vec<u8>,
-    /// The bytes that have left `out`, over the life of the connection.
-    consumed: OutputEnd,
-    /// Client: what is at the front of `out` and has to go out before a last
-    /// `GOAWAY` can: the preface, or the rest of a frame or of a whole field block
-    /// that has begun to.
-    begun: usize,
-    /// Where each answer still in `out` ends, counted like `consumed`.
-    unread_answers: BTreeSet<OutputEnd>,
+    input: Input,
+    out: OutputQueue,
     decoder: Decoder,
     encoder: Encoder,
     list: HeaderList,
-    block: Vec<u8>,
+    assembly: Assembler,
     // An outbound head can interleave with an inbound CONTINUATION chain.
     outbound: Vec<u8>,
-    collecting: Option<Block>,
     limits: Limits,
     streams: BTreeMap<ClientId, Stream<R::StreamState>>,
     recent_resets: Ordered<Late, ResetOrder>,
@@ -1418,8 +1406,6 @@ pub struct Connection<R: Role> {
     /// Server: the `DATA` that can still be on its way for streams beyond the
     /// final `GOAWAY`: what the connection window was when that went out.
     excluded_window: i64,
-    /// The field blocks received whole, whatever became of them.
-    field_blocks: BlockId,
     /// Server: these streams still count towards the cap.
     closing: Ordered<(), OutputEnd>,
     last_peer_stream: Option<ClientId>,
@@ -1460,7 +1446,10 @@ impl<R: Role> std::fmt::Debug for Connection<R> {
             .field("streams", &self.streams.len())
             .field("last_peer_stream", &self.last_peer_stream)
             .field("next_stream", &self.next_stream)
-            .field("buffered", &self.input.len().saturating_sub(self.start))
+            .field(
+                "buffered",
+                &self.input.bytes.len().saturating_sub(self.input.start),
+            )
             .field("output", &self.out.len())
             .field("send_window", &self.send_window)
             .field("recv_window", &self.recv_window)
@@ -1543,13 +1532,8 @@ impl<R: Role> Connection<R> {
             } else {
                 Preface::Magic
             },
-            input: Vec::new(),
-            start: 0,
-            pending_consume: 0,
-            out: Vec::new(),
-            consumed: OutputEnd(0),
-            begun: 0,
-            unread_answers: BTreeSet::new(),
+            input: Input::default(),
+            out: OutputQueue::default(),
             // Both directions start at 4096. Even an increased limit
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
             decoder: Decoder::new(
@@ -1561,9 +1545,8 @@ impl<R: Role> Connection<R> {
                     .expect("valid HPACK table size"),
             ),
             list: HeaderList::new(config.get_max_header_list_size() as usize),
-            block: Vec::new(),
+            assembly: Assembler::new(),
             outbound: Vec::new(),
-            collecting: None,
             limits: config
                 .request_limits
                 .with_max_body(crate::BodyLimit(u64::MAX)),
@@ -1575,7 +1558,6 @@ impl<R: Role> Connection<R> {
                 .max(tuning::LEAST_LATE),
             forgotten: None,
             excluded_window: 0,
-            field_blocks: BlockId(0),
             closing: Ordered::new(),
             last_peer_stream: None,
             peer: SettingValues::default(),
@@ -1599,7 +1581,7 @@ impl<R: Role> Connection<R> {
             },
         };
         conn.send_preface();
-        conn.begun = conn.out.len();
+        conn.out.preface();
         conn
     }
 
@@ -1608,7 +1590,7 @@ impl<R: Role> Connection<R> {
         let mut params = Vec::with_capacity(7);
         if R::CLIENT {
             // The client speaks first, and refuses server push.
-            self.out.extend_from_slice(crate::H2_PREFACE);
+            self.out.bytes.extend_from_slice(crate::H2_PREFACE);
             params.push((SettingId::ENABLE_PUSH, 0));
         } else {
             params.push((SettingId::MAX_CONCURRENT_STREAMS, c.max_concurrent_streams));
@@ -1631,7 +1613,8 @@ impl<R: Role> Connection<R> {
             params.push((SettingId::HEADER_TABLE_SIZE, c.header_table_size));
         }
         // Every value was checked by the setters.
-        let result = frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
+        let result =
+            frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out.bytes);
         result.expect("internally constructed HTTP/2 frame must fit");
         self.settings_unacked += 1;
         if c.connection_window > frame::INITIAL_WINDOW_SIZE {
@@ -1659,9 +1642,12 @@ impl<R: Role> Connection<R> {
             let result = frame::settings_frame(
                 &[(SettingId::INITIAL_WINDOW_SIZE, window)],
                 frame::DEFAULT_MAX_FRAME_SIZE,
-                &mut self.out,
+                &mut self.out.bytes,
             );
             result.expect("internally constructed HTTP/2 frame must fit");
+            if R::CLIENT {
+                self.out.boundary();
+            }
             self.settings_unacked += 1;
         }
         if window > self.windows.connection_window {
@@ -1682,23 +1668,16 @@ impl<R: Role> Connection<R> {
         if self.state == State::Closed {
             return 0;
         }
-        self.apply_consume();
-        if self.start > 0 {
-            let _ = self.input.drain(..self.start);
-            self.start = 0;
-        }
-        let cap = crate::tuning::input_capacity(self.config.max_frame_size);
-        let room = cap.saturating_sub(self.input.len());
-        let n = room.min(bytes.len());
-        self.input
-            .extend_from_slice(bytes.get(..n).unwrap_or_default());
-        n
+        self.input.feed(
+            bytes,
+            crate::tuning::input_capacity(self.config.max_frame_size),
+        )
     }
 
     /// The bytes waiting to be written to the socket.
     #[must_use]
     pub fn output(&self) -> &[u8] {
-        &self.out
+        self.out.pending()
     }
 
     /// Marks the first `n` bytes of [`output`](Self::output) as written. Call
@@ -1707,48 +1686,17 @@ impl<R: Role> Connection<R> {
     /// without any new input.
     pub fn consume_output(&mut self, n: usize) {
         let full = self.data_room() == 0;
-        let n = n.min(self.out.len());
-        if R::CLIENT {
-            while self.begun < n {
-                self.begun = self.unit_end(self.begun);
-            }
-            self.begun -= n;
-        }
-        let _ = self.out.drain(..n);
+        let consumed = self.out.consume(n, R::CLIENT);
         if full {
             self.check_writable = true;
-        }
-        self.consumed.0 += n as u64;
-        let consumed = self.consumed;
-        while self
-            .unread_answers
-            .first()
-            .is_some_and(|&at| at <= consumed)
-        {
-            let _ = self.unread_answers.pop_first();
         }
         // A response can end before its request does, so streams can enter
         // this index in a different order from their ends in the output.
         while self.closing.pop_through(consumed).is_some() {}
     }
 
-    /// Where the frame at `at` in the output ends, with the rest of its field
-    /// block: no other frame may come in between.
-    fn unit_end(&self, mut at: usize) -> usize {
-        // The output is only ever added to by whole frames.
-        while let Some(header) = self.out.get(at..).and_then(FrameHeader::parse) {
-            at += frame::HEADER_LEN + header.len as usize;
-            let fields = matches!(header.kind, FrameType::HEADERS | FrameType::CONTINUATION);
-            if !fields || header.flags & flags::END_HEADERS != 0 {
-                return at.min(self.out.len());
-            }
-        }
-        self.out.len()
-    }
-
-    /// Where the output ends, in all the bytes ever written.
     fn written(&self) -> OutputEnd {
-        OutputEnd(self.consumed.0 + self.out.len() as u64)
+        self.out.end()
     }
 
     fn opening_stream(&self, role: R::StreamState, end_stream: bool) -> Stream<R::StreamState> {
@@ -1816,29 +1764,27 @@ impl<R: Role> Connection<R> {
     /// The HPACK tables stay: the peer mirrors them.
     /// Empty tree indexes release their roots only at a zero threshold.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
-        self.apply_consume();
-        if self.start >= self.input.len() {
-            self.input.clear();
-            self.start = 0;
+        self.input.release();
+        if self.input.start >= self.input.bytes.len() {
+            self.input.bytes.clear();
+            self.input.start = 0;
         }
-        if self.collecting.is_none() {
-            self.block.clear();
+        if self.assembly.active.is_none() {
+            self.assembly.bytes.clear();
         }
         self.outbound.clear();
         self.list.shrink_above(retained_bytes);
         if self.streams.is_empty() && ordered::release_roots(retained_bytes) {
             self.streams = BTreeMap::new();
         }
-        if self.unread_answers.is_empty() && ordered::release_roots(retained_bytes) {
-            self.unread_answers = BTreeSet::new();
-        }
+        self.out.shrink(retained_bytes);
         self.recent_resets.shrink_idle_above(retained_bytes);
         self.closing.shrink_idle_above(retained_bytes);
         self.decoder.shrink_idle_above(retained_bytes);
         for buffer in [
-            &mut self.input,
-            &mut self.out,
-            &mut self.block,
+            &mut self.input.bytes,
+            &mut self.out.bytes,
+            &mut self.assembly.bytes,
             &mut self.outbound,
         ] {
             if buffer.is_empty() && buffer.capacity() > retained_bytes {
@@ -1978,7 +1924,7 @@ impl<R: Role> Connection<R> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        self.apply_consume();
+        self.input.release();
         loop {
             if let Some(q) = self.events.pop_front() {
                 return Ok(Some(q.into_event()));
@@ -2001,7 +1947,7 @@ impl<R: Role> Connection<R> {
                     len,
                     end_stream,
                 } => {
-                    let data = self.input.get(at..at + len).unwrap_or_default();
+                    let data = self.input.bytes.get(at..at + len).unwrap_or_default();
                     return Ok(Some(Event::Data {
                         stream,
                         data,
@@ -2054,10 +2000,6 @@ impl<R: Role> Connection<R> {
         }
     }
 
-    fn apply_consume(&mut self) {
-        self.start += std::mem::take(&mut self.pending_consume);
-    }
-
     /// Ends the connection with `kind`: a `GOAWAY` goes out and every later
     /// call reports the error.
     ///
@@ -2068,11 +2010,11 @@ impl<R: Role> Connection<R> {
         let error = ConnError::with_config(
             kind,
             &self.config,
-            self.collecting.as_ref().map(|b| b.stream),
+            self.assembly.active.as_ref().map(|b| b.stream),
         );
         if self.state != State::Closed {
             if R::CLIENT {
-                self.out.truncate(self.begun);
+                self.out.discard_unstarted();
             }
             // Streams that came after the final GOAWAY of a shutdown were left
             // out by it. The peer may have sent them again elsewhere, so no
@@ -2212,8 +2154,22 @@ impl<R: Role> Connection<R> {
     fn write_frame(&mut self, f: &Frame<'_>) {
         // Every frame written here is well formed and under the peer's
         // maximum (16,384 at least). Dropping a frame would desynchronize state.
-        let result = frame::encode(f, self.peer.max_frame_size, &mut self.out);
+        let result = frame::encode(f, self.peer.max_frame_size, &mut self.out.bytes);
         result.expect("internally constructed HTTP/2 frame must fit");
+        if R::CLIENT
+            && !matches!(
+                f,
+                Frame::Headers {
+                    end_headers: false,
+                    ..
+                } | Frame::Continuation {
+                    end_headers: false,
+                    ..
+                }
+            )
+        {
+            self.out.boundary();
+        }
     }
 
     /// An answer to the peer (an acknowledgment or a reset), counted
@@ -2226,17 +2182,17 @@ impl<R: Role> Connection<R> {
     /// Resets can charge earlier responses in any order. Each answer ends
     /// at a distinct frame boundary, and may already have left the output.
     fn count_answer(&mut self, at: OutputEnd) -> Result<(), Fail> {
-        if at <= self.consumed {
+        if at <= self.out.consumed {
             return Ok(());
         }
-        let _ = self.unread_answers.insert(at);
+        let _ = self.out.unread_answers.insert(at);
         self.check_backlog()
     }
 
     fn check_backlog(&self) -> Result<(), Fail> {
-        if self.unread_answers.len() > self.config.unread_limit() as usize {
+        if self.out.unread_answers.len() > self.config.unread_limit() as usize {
             return Err(ConnErrorKind::OutputBacklog {
-                queued: self.unread_answers.len(),
+                queued: self.out.unread_answers.len(),
                 limit: self.config.unread_limit(),
             });
         }
@@ -2249,7 +2205,7 @@ impl<R: Role> Connection<R> {
     /// read the updates before it gets there.
     fn write_window_update(&mut self, stream: StreamId, increment: u32) {
         self.write_frame(&Frame::WindowUpdate { stream, increment });
-        let _ = self.unread_answers.insert(self.written());
+        let _ = self.out.unread_answers.insert(self.written());
     }
 
     /// Remembers a stream this side gave up, for what the peer can still send
@@ -2417,12 +2373,12 @@ impl<R: Role> Connection<R> {
             return Ok(None);
         }
         if self.preface == Preface::Magic {
-            let have = self.input.get(self.start..).unwrap_or_default();
+            let have = self.input.bytes.get(self.input.start..).unwrap_or_default();
             return match crate::is_h2_preface(have) {
                 None => Ok(None),
                 Some(false) => Err(ConnErrorKind::Preface),
                 Some(true) => {
-                    self.start += crate::H2_PREFACE.len();
+                    self.input.start += crate::H2_PREFACE.len();
                     self.preface = Preface::FirstSettings;
                     Ok(Some(Step::Nothing))
                 }
@@ -2430,14 +2386,14 @@ impl<R: Role> Connection<R> {
         }
         // The frame borrows the input while the handler changes the rest of
         // the connection; the handler never touches the input itself.
-        let input = std::mem::take(&mut self.input);
+        let input = std::mem::take(&mut self.input.bytes);
         let result = self.frame_step(&input, now);
-        self.input = input;
+        self.input.bytes = input;
         result
     }
 
     fn frame_step(&mut self, input: &[u8], now: Option<Instant>) -> Result<Option<Step>, Fail> {
-        let rest = input.get(self.start..).unwrap_or_default();
+        let rest = input.get(self.input.start..).unwrap_or_default();
         let decoded =
             frame::decode(rest, self.config.max_frame_size).map_err(ConnErrorKind::Frame)?;
         if matches!(decoded, Decoded::Incomplete { .. }) {
@@ -2450,13 +2406,15 @@ impl<R: Role> Connection<R> {
             }
             self.preface = Preface::Complete;
         }
-        if let Some(b) = &self.collecting
+        if let Some(b) = &self.assembly.active
             && !matches!(&decoded,Decoded::Frame{frame:Frame::Continuation{stream,..},..} if *stream==b.stream)
         {
             return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected));
         }
         let (handled, len) = match decoded {
-            Decoded::Frame { frame, len } => (self.handle(frame, self.start, now, first)?, len),
+            Decoded::Frame { frame, len } => {
+                (self.handle(frame, self.input.start, now, first)?, len)
+            }
             Decoded::StreamError {
                 kind,
                 stream,
@@ -2467,9 +2425,9 @@ impl<R: Role> Connection<R> {
         };
         let (step, _paid) = handled;
         if matches!(step, Step::Data { .. }) {
-            self.pending_consume = len;
+            self.input.deferred = len;
         } else {
-            self.start += len;
+            self.input.start += len;
         }
         Ok(Some(step))
     }
@@ -2607,39 +2565,17 @@ impl<R: Role> Connection<R> {
                 fragment,
                 ..
             } => {
-                self.block.clear();
-                self.append_block(fragment)?;
-                if end_headers {
-                    self.field_block(stream, end_stream)
-                } else {
-                    self.collecting = Some(Block {
-                        stream,
-                        end_stream,
-                        continuations: 0,
-                    });
-                    Ok((Step::Nothing, Paid::by(Bound::Block)))
-                }
+                self.assembly.begin(stream, end_stream);
+                self.fragment(fragment, end_headers)
             }
             Frame::Continuation {
                 end_headers,
                 fragment,
                 ..
             } => {
-                let Some(b) = self.collecting.as_mut() else {
-                    return Err(ConnErrorKind::Protocol(Violation::UnexpectedContinuation));
-                };
-                if b.continuations >= self.config.get_max_continuations() {
-                    return Err(ConnErrorKind::ContinuationFlood);
-                }
-                b.continuations += 1;
-                let (stream, end_stream) = (b.stream, b.end_stream);
-                self.append_block(fragment)?;
-                if end_headers {
-                    self.collecting = None;
-                    self.field_block(stream, end_stream)
-                } else {
-                    Ok((Step::Nothing, Paid::by(Bound::Block)))
-                }
+                self.assembly
+                    .continuation(self.config.get_max_continuations())?;
+                self.fragment(fragment, end_headers)
             }
             Frame::PriorityUpdate { prioritized, field } => {
                 R::priority_update(self, prioritized, field)
@@ -2748,7 +2684,7 @@ impl<R: Role> Connection<R> {
             Frame::PushPromise { .. } => Err(ConnErrorKind::Protocol(Violation::PushPromise)),
             Frame::Ping { ack, payload } => {
                 if ack {
-                    if self.probes.confirm(payload, self.consumed) {
+                    if self.probes.confirm(payload, self.out.consumed) {
                         // The reset budget can have run out in between.
                         if payload == SHUTDOWN_PING && !self.is_cut_off() {
                             self.cut_off("");
@@ -2762,7 +2698,7 @@ impl<R: Role> Connection<R> {
                         && self
                             .probes
                             .adaptive
-                            .take_if(|end| *end <= self.consumed)
+                            .take_if(|end| *end <= self.out.consumed)
                             .is_some()
                     {
                         if let Some(now) = now {
@@ -2862,22 +2798,20 @@ impl<R: Role> Connection<R> {
         }
     }
 
-    fn append_block(&mut self, fragment: &[u8]) -> Result<(), Fail> {
-        if self.block.len() + fragment.len() > self.config.get_max_header_block() as usize {
-            return Err(ConnErrorKind::HeaderBlockTooLarge);
-        }
-        self.block.extend_from_slice(fragment);
-        Ok(())
-    }
-
-    /// A complete field block: a new request, or trailers.
-    fn field_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
-        self.field_blocks.0 = self.field_blocks.0.wrapping_add(1);
+    fn fragment(&mut self, fragment: &[u8], done: bool) -> Handled {
+        let Some(Block {
+            stream, end_stream, ..
+        }) = self
+            .assembly
+            .append(fragment, self.config.get_max_header_block(), done)?
+        else {
+            return Ok((Step::Nothing, Paid::by(Bound::Block)));
+        };
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
         self.decoder
             .decode_collect(
-                &self.block,
+                &self.assembly.bytes,
                 &mut self.list,
                 if !R::CLIENT && !self.streams.contains_key(&stream.value()) {
                     super::request_meta::Summary::request()
@@ -2954,7 +2888,7 @@ impl<R: Role> Connection<R> {
     /// it, here at `at`. A client that keeps to the cap never notices that
     /// this side counts it too.
     fn hold_slot(&mut self, stream: StreamId, at: OutputEnd) {
-        if !R::CLIENT && at > self.consumed {
+        if !R::CLIENT && at > self.out.consumed {
             self.closing.insert(stream.value(), at, ());
         }
     }
@@ -3071,22 +3005,13 @@ impl<R: Role> Connection<R> {
         if self.state == State::Closed || self.preface == Preface::Magic {
             return None;
         }
-        let block = self.field_blocks;
+        let block = self.assembly.sequence;
         // Whatever frame comes next, the block is that of its first stream.
-        if let Some(begun) = &self.collecting {
+        if let Some(begun) = &self.assembly.active {
             let stream = Some(begun.stream);
             return Some(Receiving::Fields { block, stream });
         }
-        let input = self.input.get(self.start + self.pending_consume..)?;
-        let stream = FrameHeader::parse(input).map(|header| header.stream);
-        let kind = *input.get(FrameHeader::TYPE_OFFSET)?;
-        if kind == FrameType::HEADERS.value() {
-            Some(Receiving::Fields { block, stream })
-        } else if kind == FrameType::DATA.value() {
-            stream.map(|stream| Receiving::Data { stream })
-        } else {
-            None
-        }
+        self.input.receiving(block)
     }
 
     /// Encodes and writes a field section, the one way any goes out.

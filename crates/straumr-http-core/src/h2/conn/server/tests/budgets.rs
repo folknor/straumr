@@ -304,7 +304,7 @@ fn without_reset_credit_the_open_requests_go_on() {
                     refuse(
                         &mut conn,
                         stream,
-                        wire[4] & flags::END_STREAM != 0,
+                        wire[4] & frame::flags::END_STREAM != 0,
                         crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
                     );
                 } else {
@@ -588,7 +588,7 @@ fn an_oversized_request_costs_one_reset() {
             let ended = |ev: &Ev| matches!(ev, Ev::Error(_) | Ev::ResetsSpent);
             assert!(!evs.iter().any(ended), "{i}: {evs:?}");
             assert_eq!(conn.open_streams(), 0, "{i}");
-            let unread = |conn: &ServerConn| (conn.closing.len(), conn.unread_answers.len());
+            let unread = |conn: &ServerConn| (conn.closing.len(), conn.out.unread_answers.len());
             assert_eq!(unread(&conn), held, "{i}");
             conn.consume_output(usize::MAX);
             assert_eq!(unread(&conn), (0, 0), "{i}");
@@ -788,7 +788,7 @@ fn a_reset_after_the_response_is_free_once() {
             conn.consume_output(usize::MAX);
         }
         run_ok(&mut conn, &rst(1));
-        assert_eq!(conn.unread_answers.len(), usize::from(unread));
+        assert_eq!(conn.out.unread_answers.len(), usize::from(unread));
         let end = [Ev::Error(ConnErrorKind::ControlFlood)];
         assert_eq!(run(&mut conn, &rst(1)), end);
     }
@@ -881,7 +881,7 @@ fn released_credit_counts_at_the_next_data() {
     }
     assert_eq!(run(&mut conn, &c.take()).len(), 4);
     conn.release(sid(1), 3 * 16_384);
-    assert_eq!(conn.unread_answers.len(), 2);
+    assert_eq!(conn.out.unread_answers.len(), 2);
     assert!(run(&mut conn, &[]).is_empty());
     assert_eq!(
         run(&mut conn, &c.data(1, b"x", false).take()),
@@ -1021,9 +1021,9 @@ fn a_peer_reset_retires_both_claims_on_a_local_reset() {
         assert!(run(&mut conn, &rst(1)).is_empty());
         assert!(!conn.recently_reset(1));
         assert_eq!(conn.closing.len(), 0);
-        assert_eq!(conn.unread_answers.len(), usize::from(!sent));
+        assert_eq!(conn.out.unread_answers.len(), usize::from(!sent));
         conn.consume_output(1);
-        assert!(conn.unread_answers.is_empty());
+        assert!(conn.out.unread_answers.is_empty());
 
         let end = [Ev::Error(ConnErrorKind::ControlFlood)];
         assert_eq!(run(&mut conn, &rst(1)), end);

@@ -1039,7 +1039,10 @@ impl<'a> Conn<'a> {
                     }
                     // Room is looked at with every pass, and a client that goes
                     // away has nothing more to ask.
-                    _ => {}
+                    Event::GoAway { .. } | Event::Writable { .. } => {}
+                    Event::Response { .. } | Event::Informational { .. } => {
+                        unreachable!("server cannot receive responses")
+                    }
                 }
             }
             if self.last.is_some() || taken == 0 {

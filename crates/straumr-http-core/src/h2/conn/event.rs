@@ -52,7 +52,6 @@ where
 
 /// What [`Connection::poll`] reports. `Debug` shows the length of the data and
 /// of every field's value, and not what is in them.
-#[non_exhaustive]
 pub enum Event<'a> {
     /// The peer has opened a stream with a request head. Whatever is in
     /// `request`, the stream is the caller's to end from here on, with an answer
