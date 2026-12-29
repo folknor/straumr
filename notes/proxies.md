@@ -482,22 +482,6 @@ In `connector/search.rs`, `Running.index` is resolver position and `Running.orde
 
 `Reached` and `Opened` pair a stream with optional forwarding. A forwarded proxy connection is already called a Tunnel, and standalone `tunnel` silently discards the second tuple member. Make forward and connected-to-target outcomes distinct, with the proxy login attached only to the former. Express a socket requirement through the requested handoff type instead of `Means.needs_socket`. Preserve `Unclaimed` until the recipient actually takes responsibility, especially during the origin TLS race.
 
-## PXY-057 - A SOCKS refusal can hold a success or have two forms
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`socks.rs` already derives code, text and decoding from one table per version. Its exhaustive byte test constructs only through From. Public `Other(5)` for V5 has the same code as ConnectionRefused but different equality and display, and proxy retry policy matches named variants. Unknown values can also represent success codes in a refusal type. The built-in handshake filters success and decodes canonically. Use a private byte representation with named constants or a checked unknown payload and a separate success outcome. Test canonical equality and display across all bytes and both handshake success codes. Keep independent protocol vectors. These public types are used by the proxy and are live.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`socks.rs` generates known codes and meanings together, but public `Other(u8)` permits `Socks5Reply::Other(5)` alongside ConnectionRefused. They compare differently and display differently. The retry match in `straumr-proxy/src/connector.rs` also treats the named variant specially. The handshake uses canonical conversion today. There is no evidence that it produces the ambiguous representation. More surprisingly, converting 90 for v4 or 0 for v5 produces an unknown refusal for a success byte.
-
-Use one closed version-specific decoder with success, named refusal and unknown refusal. Give unknown codes a private checked payload or store a private raw refusal and expose its classification. Generate the inverse code and meaning from the same rows, rejecting duplicate rows at compile time. The handshake should be able to extract a refusal only from the refusal branch. Keep v5 login status separate from CONNECT status. The existing all-byte test checks round trips and punctuation but treats success as unknown and never constructs a noncanonical Other directly.
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-The reply definitions in `straumr-http/src/socks.rs` even permit `Other(0)` for v5 or `Other(90)` for v4 and aliases of known codes. The wire decoders exclude successes today. A version-specific decoder returning success or a privately constructed refusal would enforce that at the type boundary.
-
 ## PXY-058 - The times in a judgement mean different things
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

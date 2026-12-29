@@ -711,7 +711,10 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
             assert_eq!(error.connect_stage(), Some(stage), "{step:?}");
         }
-        for reply in [SocksReply::V4(91.into()), SocksReply::V5(5.into())] {
+        for reply in [
+            SocksReply::V4(straumr_http::Socks4Reply::decode(91).unwrap_err()),
+            SocksReply::V5(straumr_http::Socks5Reply::decode(5).unwrap_err()),
+        ] {
             let error = ConnectError::without_route(Error::Socks(reply));
             let error = connector_error(error, Deadline::NEVER);
             assert_eq!(error.kind(), ErrorKind::Socks(reply));

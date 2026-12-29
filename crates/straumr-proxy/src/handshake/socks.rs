@@ -77,9 +77,9 @@ impl Socks4 {
             )));
         }
         if let Some(&code) = self.reply.get(1)
-            && code != 90
+            && let Err(reply) = crate::Socks4Reply::decode(code)
         {
-            return Err(Error::Socks(SocksReply::V4(code.into())));
+            return Err(Error::Socks(SocksReply::V4(reply)));
         }
         Ok(if self.needed() == 0 {
             Phase::Open
@@ -223,8 +223,8 @@ impl Socks5 {
                 self.connect()
             }
             State::Reply => {
-                if code != 0 {
-                    return Err(Error::Socks(SocksReply::V5(code.into())));
+                if let Err(reply) = crate::Socks5Reply::decode(code) {
+                    return Err(Error::Socks(SocksReply::V5(reply)));
                 }
                 if self.buf.get(2).is_some_and(|&reserved| reserved != 0) {
                     return Err(Error::Protocol(crate::ProxyViolation::Socks(

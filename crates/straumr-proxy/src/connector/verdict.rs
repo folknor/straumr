@@ -149,7 +149,9 @@ pub(super) mod cases {
         failed_dial(DialTarget::Origin, source)
     }
     pub fn socks(code: u8) -> Error {
-        Error::Socks(SocksReply::V5(code.into()))
+        Error::Socks(SocksReply::V5(
+            straumr_http::Socks5Reply::decode(code).unwrap_err(),
+        ))
     }
     pub fn at(reach: Reach, phase: Phase) -> Standing {
         Standing {

@@ -288,7 +288,9 @@ fn refusals() {
     for code in [1, 2, 5, 8, 99] {
         // The rest of a refusal is often missing.
         let result = run("socks5h://p", [5, 0, 5, code]).0;
-        assert!(matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(code.into())));
+        assert!(
+            matches!(result, Err(Error::Socks(c)) if c == SocksReply::V5(straumr_http::Socks5Reply::decode(code).unwrap_err()))
+        );
     }
     assert!(matches!(
         run("socks5h://u:p@p", [5, 2, 1, 1]).0,
@@ -300,7 +302,7 @@ fn refusals() {
     ));
     assert!(matches!(
         run("socks4a://p", [0, 91, 0, 0, 0, 0, 0, 0]).0,
-        Err(Error::Socks(SocksReply::V4(Socks4Reply::Rejected)))
+        Err(Error::Socks(SocksReply::V4(Socks4Reply::REJECTED)))
     ));
 }
 #[test]

@@ -64,7 +64,12 @@ fn reachability_for_route_selection_and_pac_fetches() {
             },
             false,
         ),
-        (Error::Socks(SocksReply::V5(3.into())), false),
+        (
+            Error::Socks(SocksReply::V5(
+                straumr_http::Socks5Reply::decode(3).unwrap_err(),
+            )),
+            false,
+        ),
         (Error::Protocol(ProxyViolation::ReplyTooLong), false),
         (Error::InvalidConnect(UsageError::ReservedHeader), false),
         (

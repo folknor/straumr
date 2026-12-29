@@ -41,35 +41,24 @@ impl fmt::Display for SocksReply {
 
 /// The codes of one version, each with its meaning.
 macro_rules! replies {
-    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $code:literal, $text:literal;)* }) => {
+    ($(#[$meta:meta])* $name:ident ($success:literal) { $($(#[$vmeta:meta])* $variant:ident = $code:literal, $text:literal;)* }) => {
         $(#[$meta])*
-        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-        pub enum $name {
-            $($(#[$vmeta])* $variant,)*
-            /// A code that the protocol does not define.
-            Other(u8),
-        }
+        pub struct $name(u8);
         impl $name {
+            $($(#[$vmeta])* pub const $variant: Self = Self($code);)*
+            /// Decode the status of a CONNECT request.
+            pub fn decode(code: u8) -> Result<(), Self> {
+                if code == $success { Ok(()) } else { Err(Self(code)) }
+            }
             /// The byte that the proxy sent.
-            pub fn code(self) -> u8 {
-                match self {
-                    $(Self::$variant => $code,)*
-                    Self::Other(code) => code,
-                }
-            }
+            pub fn code(self) -> u8 { self.0 }
+            #[deny(unreachable_patterns)]
             fn meaning(self) -> Option<&'static str> {
-                match self {
-                    $(Self::$variant => Some($text),)*
-                    Self::Other(_) => None,
-                }
-            }
-        }
-        impl From<u8> for $name {
-            fn from(code: u8) -> Self {
-                match code {
-                    $($code => Self::$variant,)*
-                    code => Self::Other(code),
+                match self.0 {
+                    $success => unreachable!("success cannot be a refusal"),
+                    $($code => Some($text),)*
+                    _ => None,
                 }
             }
         }
@@ -77,26 +66,26 @@ macro_rules! replies {
 }
 
 replies! {
-    /// A refusal over SOCKS 4. [`Rejected`](Self::Rejected) stands for nearly all of
+    /// A refusal over SOCKS 4. [`REJECTED`](Self::REJECTED) stands for nearly all of
     /// them, whatever the reason.
-    Socks4Reply {
-        Rejected = 91, "request rejected or failed";
-        IdentUnavailable = 92, "no identd on this host";
-        IdentMismatch = 93, "identd names another user";
+    Socks4Reply(90) {
+        REJECTED = 91, "request rejected or failed";
+        IDENT_UNAVAILABLE = 92, "no identd on this host";
+        IDENT_MISMATCH = 93, "identd names another user";
     }
 }
 
 replies! {
     /// A refusal over SOCKS 5, from RFC 1928.
-    Socks5Reply {
-        GeneralFailure = 1, "general failure";
-        NotAllowed = 2, "not allowed by the rules";
-        NetworkUnreachable = 3, "network unreachable";
-        HostUnreachable = 4, "host unreachable";
-        ConnectionRefused = 5, "connection refused";
-        TtlExpired = 6, "TTL expired";
-        CommandUnsupported = 7, "command not supported";
-        AddressTypeUnsupported = 8, "address type not supported";
+    Socks5Reply(0) {
+        GENERAL_FAILURE = 1, "general failure";
+        NOT_ALLOWED = 2, "not allowed by the rules";
+        NETWORK_UNREACHABLE = 3, "network unreachable";
+        HOST_UNREACHABLE = 4, "host unreachable";
+        CONNECTION_REFUSED = 5, "connection refused";
+        TTL_EXPIRED = 6, "TTL expired";
+        COMMAND_UNSUPPORTED = 7, "command not supported";
+        ADDRESS_TYPE_UNSUPPORTED = 8, "address type not supported";
     }
 }
 
@@ -107,15 +96,21 @@ mod tests {
     #[test]
     fn a_code_means_what_its_version_says() {
         for code in 0..=u8::MAX {
-            let four = SocksReply::V4(code.into());
-            let five = SocksReply::V5(code.into());
-            assert_eq!((four.version(), four.code()), (4, code));
-            assert_eq!((five.version(), five.code()), (5, code));
-            let known = |reply: SocksReply| reply.to_string().contains(',');
-            assert_eq!(known(four), (91..=93).contains(&code));
-            assert_eq!(known(five), (1..=8).contains(&code));
+            let four = Socks4Reply::decode(code);
+            let five = Socks5Reply::decode(code);
+            assert_eq!(four.is_ok(), code == 90);
+            assert_eq!(five.is_ok(), code == 0);
+            for (version, refusal, known) in [
+                (4, four.err().map(SocksReply::V4), (91..=93).contains(&code)),
+                (5, five.err().map(SocksReply::V5), (1..=8).contains(&code)),
+            ] {
+                if let Some(reply) = refusal {
+                    assert_eq!((reply.version(), reply.code()), (version, code));
+                    assert_eq!(reply.to_string().contains(','), known);
+                }
+            }
         }
-        assert_eq!(Socks4Reply::from(3), Socks4Reply::Other(3));
-        assert_eq!(Socks5Reply::from(91), Socks5Reply::Other(91));
+        assert_eq!(Socks5Reply::decode(5), Err(Socks5Reply::CONNECTION_REFUSED));
+        assert_eq!(Socks4Reply::decode(91), Err(Socks4Reply::REJECTED));
     }
 }

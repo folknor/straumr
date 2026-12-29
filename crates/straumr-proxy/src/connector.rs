@@ -730,12 +730,12 @@ impl ProxyConnector {
                 return result.map(|io| (io, None));
             };
             match code {
-                Socks5Reply::NetworkUnreachable
-                | Socks5Reply::HostUnreachable
-                | Socks5Reply::ConnectionRefused
-                | Socks5Reply::TtlExpired => {}
+                Socks5Reply::NETWORK_UNREACHABLE
+                | Socks5Reply::HOST_UNREACHABLE
+                | Socks5Reply::CONNECTION_REFUSED
+                | Socks5Reply::TTL_EXPIRED => {}
                 // Only two families. A second such refusal rules out both.
-                Socks5Reply::AddressTypeUnsupported if rejected_v4.is_none() => {
+                Socks5Reply::ADDRESS_TYPE_UNSUPPORTED if rejected_v4.is_none() => {
                     rejected_v4 = current.ip().map(|ip| ip.is_ipv4());
                 }
                 _ => return Err(Error::Socks(reply)),

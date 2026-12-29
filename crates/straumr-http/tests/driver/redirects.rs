@@ -480,7 +480,9 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         ErrorKind::Proxy,
         ErrorKind::ProxyTls,
         ErrorKind::ProxyRefused(StatusCode::BAD_GATEWAY),
-        ErrorKind::Socks(SocksReply::V5(1.into())),
+        ErrorKind::Socks(SocksReply::V5(
+            straumr_http::Socks5Reply::decode(1).unwrap_err(),
+        )),
         ErrorKind::ProxyAuthenticationRequired,
         ErrorKind::ProxyAuthenticationRejected,
         ErrorKind::Local(LocalKind::Random),

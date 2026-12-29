@@ -43,7 +43,7 @@ fn refusal_before_silence(code: u8) {
     assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");
     // The refusal survives the silence, and direct is never tried.
     assert!(
-        matches!(e, Error::Socks(reply) if reply == SocksReply::V5(code.into())),
+        matches!(e, Error::Socks(reply) if reply == SocksReply::V5(straumr_http::Socks5Reply::decode(code).unwrap_err())),
         "{e:?}"
     );
 }
@@ -95,7 +95,9 @@ fn socks_skips_an_unsupported_family_without_spending_the_address_limit() {
         if expected == 0 {
             result.unwrap();
         } else {
-            assert!(matches!(why(result), Error::Socks(r) if r == SocksReply::V5(expected.into())));
+            assert!(
+                matches!(why(result), Error::Socks(r) if r == SocksReply::V5(straumr_http::Socks5Reply::decode(expected).unwrap_err()))
+            );
         }
         let v6 = "2001:db8::1"
             .parse::<std::net::Ipv6Addr>()
@@ -167,11 +169,41 @@ fn a_mapped_address_is_of_the_family_that_it_is_sent_as() {
 #[test]
 fn a_socks_code_is_read_by_its_version() {
     for (scheme, greeting, code, reply, tries) in [
-        ("socks5", &[5, 0][..], 3, SocksReply::V5(3.into()), 2),
-        ("socks5", &[5, 0], 1, SocksReply::V5(1.into()), 1),
-        ("socks5", &[5, 0], 91, SocksReply::V5(91.into()), 1),
-        ("socks4", &[], 3, SocksReply::V4(3.into()), 1),
-        ("socks4", &[], 91, SocksReply::V4(91.into()), 1),
+        (
+            "socks5",
+            &[5, 0][..],
+            3,
+            SocksReply::V5(straumr_http::Socks5Reply::decode(3).unwrap_err()),
+            2,
+        ),
+        (
+            "socks5",
+            &[5, 0],
+            1,
+            SocksReply::V5(straumr_http::Socks5Reply::decode(1).unwrap_err()),
+            1,
+        ),
+        (
+            "socks5",
+            &[5, 0],
+            91,
+            SocksReply::V5(straumr_http::Socks5Reply::decode(91).unwrap_err()),
+            1,
+        ),
+        (
+            "socks4",
+            &[],
+            3,
+            SocksReply::V4(straumr_http::Socks4Reply::decode(3).unwrap_err()),
+            1,
+        ),
+        (
+            "socks4",
+            &[],
+            91,
+            SocksReply::V4(straumr_http::Socks4Reply::decode(91).unwrap_err()),
+            1,
+        ),
     ] {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&count);
