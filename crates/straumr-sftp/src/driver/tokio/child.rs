@@ -363,7 +363,8 @@ mod tests {
                     let mut command = straumr_test_support::require_peer("sleep");
                     command.arg("30");
                     let reaper = crate::process::reaper().unwrap();
-                    let (_child, stdio) = Child::spawn(reaper, command, 1).unwrap();
+                    let (_child, stdio) =
+                        Child::spawn(reaper, command, crate::session::next_id()).unwrap();
                     Pid::from_raw(stdio.pid.cast_signed()).unwrap()
                 })
                 .collect()
