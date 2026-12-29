@@ -407,12 +407,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 * Move the unrelated forwarding, session, extraction, conditional, admission and shutdown cases out of the root web test file into suites by behavior. Keep the wire helper that compares in-memory exchange with a blocking peer. Share the response cases across `tests/filter.rs`, `tests/in_process.rs`, `tests/streams.rs` and wire suites where the expected outcome really is common. Explicitly vary unspecified versus zero, length-changing filters, pending trailers, HEAD, replacement after upload failure and caught producer errors.
 * Add construction tests for invalid and duplicate asset validators, coding slots independent of preference permutation, typed registration failures across execution modes, and nested decoration. Keep `conditional`'s full-precision ranges, multipart's all-cut oracle, SSE's split BOM and heartbeat tests, and DEFLATE's independent inflate, flush and reuse checks. Those test observable behavior or independent implementations. They should survive the ownership changes.
 
-## TST-138 - The registry's answer on an eviction has no test of its own
-
-*Found while the HTTP/2 head timeout stopped racing an eviction, 2026-12-29.*
-
-`head_timeout` in `crates/straumr-server/src/web/h2.rs` asks `Link::evicted` whether the place of a late connection is wanted. `h2_a_head_is_not_late_once_the_server_does_not_wait_for_it` exercises that decision through a scripted link only. The Tokio driver's `evicted` in `web/runtime.rs`, which reads the registry because the notification may not have arrived, has no test that puts an eviction between the clock and the notification.
-
 # WebSocket
 
 ## TST-107 - Tests of WebSocket know private batch sizes

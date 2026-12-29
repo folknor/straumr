@@ -787,6 +787,53 @@ async fn an_interruption_is_no_error_to_http2() {
         .unwrap();
 }
 
+/// The clock wakes the line after selection under the registry lock and
+/// before the listener has called the selected connection's notification.
+#[tokio::test]
+async fn h2_eviction_is_visible_before_notification() {
+    use h2::Link as _;
+    let info = ContextInfo::default();
+    let place = Held::alone((info.id, info.listener), hand::clock());
+    let mut cfg = Config::default();
+    cfg.transport.clocks = hand::clocks();
+    let socket = Socket {
+        stream: tokio::io::duplex(1).0,
+        cfg: &cfg,
+        total: Deadline::NEVER,
+        stop: info.stop.stopped(),
+        place: &place,
+        ends: Arc::default(),
+        owner: Caller,
+        head: true,
+        inlet: Inlet::default(),
+        whose: info.whose(),
+        phase: &mut Phase::Head,
+        ended: &mut None,
+    };
+    let mut line = Line::new(socket);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(place.seat.idle(hand::now()));
+    assert!(!line.evicted());
+    assert!(line.poll_evicted(&mut cx).is_pending());
+    hand::pass(Duration::from_secs(1));
+    let now = hand::now();
+    let mut pending = crate::admission::AdmissionQueue::new(Default::default(), Duration::MAX);
+    pending.push(now, now, ()).unwrap();
+    // Split the two operations that Hall::evict normally performs together.
+    let (victims, _) = place
+        .seat
+        .hall
+        .lock()
+        .places
+        .evict(pending.demand(), 1, now);
+    assert_eq!(victims.len(), 1);
+    assert!(line.evicted());
+    assert!(line.poll_evicted(&mut cx).is_pending());
+    place.wake.notify_one();
+    assert!(line.poll_evicted(&mut cx).is_ready());
+    assert!(line.evicted());
+}
+
 /// Whatever is there already is read into the buffers that there are.
 #[tokio::test]
 async fn idle_buffers_go_once_a_read_has_to_wait() {
