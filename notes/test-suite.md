@@ -226,12 +226,6 @@ In `memcheck.rs`, `RELEASED` is a rolling pair of counts. `ec/memcheck.rs` inter
 
 # TLS and certificates
 
-## TST-137 - The Limbo comparison needs a feature that nothing says
-
-*Found while the Limbo corpus was pinned, 2026-12-29; not run without the feature.*
-
-`compare_limbo` of `crates/straumr-tls/tests/limbo.rs` needs the feature `public-suffix`, which `docs/test-environment.md` does not say and nothing enforces. By the corpus's feature tags, wildcard cases should fail without it, as disagreements that look like defects of the verifier. Require the feature for the test, or refuse with a message that names it, and say so in the guide.
-
 ## TST-041 - Some literals are a contract and others are setup
 
 *Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

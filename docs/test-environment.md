@@ -84,7 +84,8 @@ that model, and no guest or other CPU with the same features, is for whoever ran
 `brokkr test -p straumr-tls pki_` compares the certificate checks with those of OpenSSL
 and runs mutated chains. It also connects to public hosts, so it needs the Internet.
 
-`compare_limbo` holds the verifier to the x509-limbo corpus and needs no network. Download
+All three x509-limbo comparisons require the default `public-suffix` feature to judge
+wildcards. `compare_limbo` checks the pinned corpus offline. Download
 [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
 to a place outside the source tree. Then run
 `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test takes
