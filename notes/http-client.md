@@ -296,12 +296,6 @@ Use a validated, nonempty address set with a single conversion error, and keep B
 
 `DialContext::resolve`, the exhausted-with-no-failure branch of `socket.rs::race`, and proxy `Attempt::lookup` for `Found::Addresses` all manufacture Unreachable with NotFound. The same proxy function lowers `Found::ByName` to an empty list when allowed, and `SystemNetwork::connect` reports Local with InvalidInput for an empty list. These are legitimate different outcomes for different facts. The representation hides the difference. Normalize an empty address answer once at the raw lookup boundary and never send a by-name request through an address-only dial. Preserve known-host bypass at both entry points. They already call one owner, `known_host`, before handing work to different extension points.
 
-## CLI-062 - The route to a loopback can hold any address
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Route::Loopback(Option<SocketAddr>)` can currently hold any address. Represent local-name resolution and a checked local address separately. Derive connector choice and routing eligibility from that route instead of unpacking it twice in `acquire` and passing a bool to the async work.
-
 ## CLI-063 - The cutoff of a dial ends only the start of attempts
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

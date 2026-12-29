@@ -14,7 +14,24 @@ pub(super) enum Route {
     Configured(Option<SocketAddr>),
     // With no override, only a localhost name can take this path. Tcp
     // resolves it locally to both loopback addresses without a DNS lookup.
-    Loopback(Option<SocketAddr>),
+    Localhost,
+    Loopback(LocalAddress),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LocalAddress(SocketAddr);
+
+impl LocalAddress {
+    fn checked(address: SocketAddr) -> std::result::Result<Self, AdmissionFailure> {
+        if address.ip().to_canonical().is_loopback() {
+            Ok(Self(address))
+        } else {
+            Err(AdmissionFailure::Request(InvalidRequest::PinnedAddress))
+        }
+    }
+    pub(super) fn socket(self) -> SocketAddr {
+        self.0
+    }
 }
 
 pub(super) struct Admitted {
@@ -68,13 +85,10 @@ impl RequestPolicy {
                     Some(Loopback::Literal(ip)) => Some(ip),
                     None => return Err(refused()),
                 };
-                if pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback()) {
-                    return Err(AdmissionFailure::Request(InvalidRequest::PinnedAddress));
+                match pin.or_else(|| literal.map(|ip| SocketAddr::new(ip, endpoint.port()))) {
+                    Some(address) => LocalAddress::checked(address).map(Route::Loopback),
+                    None => Ok(Route::Localhost),
                 }
-                let port = endpoint.port();
-                Ok(Route::Loopback(
-                    pin.or_else(|| literal.map(|ip| SocketAddr::new(ip, port))),
-                ))
             }
             (Scheme::Http, SchemePolicy::HttpsOnly) => Err(refused()),
             _ => Err(AdmissionFailure::Request(InvalidRequest::Scheme)),
@@ -571,7 +585,7 @@ mod tests {
             RequestPolicy::admit(req, cfg, false).map(|a| a.route)
         };
         for name in ["localhost", "LOCALHOST.", "app.localhost", "a.b.localhost."] {
-            assert_eq!(route(name, &cfg).unwrap(), Route::Loopback(None));
+            assert_eq!(route(name, &cfg).unwrap(), Route::Localhost);
         }
         for (name, ip) in [
             ("127.0.0.2", "127.0.0.2:88"),
@@ -580,7 +594,7 @@ mod tests {
         ] {
             assert_eq!(
                 route(name, &cfg).unwrap(),
-                Route::Loopback(Some(ip.parse().unwrap()))
+                Route::Loopback(LocalAddress(ip.parse().unwrap()))
             );
         }
         for name in [
@@ -597,7 +611,7 @@ mod tests {
         cfg.addresses.insert("example.test".into(), pin);
         assert_eq!(
             route("app.localhost", &cfg).unwrap(),
-            Route::Loopback(Some(pin))
+            Route::Loopback(LocalAddress(pin))
         );
         assert_eq!(
             route("example.test", &cfg).unwrap_err().kind(),

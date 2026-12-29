@@ -637,11 +637,15 @@ impl Client {
         let deadline = total.within(cfg.connect_timeout.get());
         let end = deadline.end();
         let preferred = cfg.protocol.preferred(host.scheme());
-        let routing = match route {
-            Route::Configured(_) => cfg.connector.route(host, &deadline),
-            Route::Loopback(_) => None,
+        let (address, mut connector, routing): (_, Arc<dyn Connector>, _) = match route {
+            Route::Configured(addr) => (
+                addr,
+                Arc::clone(&cfg.connector),
+                cfg.connector.route(host, &deadline),
+            ),
+            Route::Localhost => (None, Arc::new(Tcp), None),
+            Route::Loopback(addr) => (Some(addr.socket()), Arc::new(Tcp), None),
         };
-        let mut connector = Arc::clone(&cfg.connector);
         let mut partition = RoutePartition::Shared;
         // The first checkout tells the pool what the connector said.
         let mut asked = None;
@@ -699,10 +703,6 @@ impl Client {
             };
             let connection = ticket.connection();
             call.dial = Some(connection);
-            let (address, loopback) = match route {
-                Route::Configured(addr) => (addr, false),
-                Route::Loopback(addr) => (addr, true),
-            };
             let target = Target {
                 origin: host.clone(),
                 deadline: deadline.clone(),
@@ -721,10 +721,7 @@ impl Client {
                 requirement: RouteRequirement::Any,
             };
             let connector = Arc::clone(&connector);
-            let work = async move {
-                let connector = if loopback { &Tcp } else { connector.as_ref() };
-                target.connect(connector).await
-            };
+            let work = async move { target.connect(connector.as_ref()).await };
             let mut dialing = Dialing::new(ticket, &deadline, work);
             call.connects = dialing.connects();
             let dialed = std::future::poll_fn(|cx| dialing.poll(cx));
