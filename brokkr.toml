@@ -1887,7 +1887,7 @@ require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/roots/**/*.rs","crates/straumr-tls/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
 region = "code"
 test_code = "skip"
-message = "keep native locations in roots/native, OSStatus codes in macos_decide and budgets in limits.rs"
+message = "keep native locations in roots/native, OSStatus codes in system/macos/decision.rs and budgets in limits.rs"
 
 [[textlint]]
 name = "crypto-kernel-tuning-owner"
