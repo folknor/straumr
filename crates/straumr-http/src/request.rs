@@ -110,7 +110,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub fn new(method: Method, url: &str) -> Result<Self> {
-        let url = Url::parse(url).map_err(|_| Unbuilt::Invalid(InvalidRequest::Url))?;
+        let url = Url::parse(url).map_err(|e| Unbuilt::Construction(ConstructionError::Url(e)))?;
         Ok(Self {
             method,
             url,
@@ -233,7 +233,7 @@ impl Request {
     }
     pub fn query(mut self, fields: &impl Serialize) -> Result<Self> {
         let q = serde_urlencoded::to_string(fields)
-            .map_err(|_| Unbuilt::Invalid(InvalidRequest::Query))?;
+            .map_err(|e| Unbuilt::Construction(ConstructionError::Query(e)))?;
         if !q.is_empty() {
             let q = self
                 .url
@@ -249,14 +249,15 @@ impl Request {
     }
     pub fn json(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
-            serde_json::to_vec(value).map_err(|_| Unbuilt::Invalid(InvalidRequest::Json))?,
+            serde_json::to_vec(value)
+                .map_err(|e| Unbuilt::Construction(ConstructionError::Json(e)))?,
         ))
         .header("content-type", "application/json")
     }
     pub fn form(self, value: &impl Serialize) -> Result<Self> {
         self.body(Body::bytes(
             serde_urlencoded::to_string(value)
-                .map_err(|_| Unbuilt::Invalid(InvalidRequest::Form))?,
+                .map_err(|e| Unbuilt::Construction(ConstructionError::Form(e)))?,
         ))
         .header("content-type", "application/x-www-form-urlencoded")
     }
@@ -371,5 +372,39 @@ mod tests {
         }
         fields.insert(RETRY_AFTER, HeaderValue::from_bytes(&[255]).unwrap());
         assert_eq!(delay(&fields), None);
+    }
+}
+
+/// The parser or serializer failure retained by [`Error::construction`].
+/// Explicitly inspecting a serializer's error can reveal input data.
+#[non_exhaustive]
+pub enum ConstructionError {
+    Url(url::ParseError),
+    Json(serde_json::Error),
+    Query(serde_urlencoded::ser::Error),
+    Form(serde_urlencoded::ser::Error),
+}
+impl ConstructionError {
+    pub(crate) fn rule(&self) -> InvalidRequest {
+        match self {
+            Self::Url(_) => InvalidRequest::Url,
+            Self::Json(_) => InvalidRequest::Json,
+            Self::Query(_) => InvalidRequest::Query,
+            Self::Form(_) => InvalidRequest::Form,
+        }
+    }
+}
+impl std::fmt::Display for ConstructionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url(category) => write!(f, "{} ({category})", self.rule()),
+            Self::Json(error) => write!(f, "{} ({:?})", self.rule(), error.classify()),
+            Self::Query(_) | Self::Form(_) => std::fmt::Display::fmt(&self.rule(), f),
+        }
+    }
+}
+impl std::fmt::Debug for ConstructionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }

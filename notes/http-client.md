@@ -77,12 +77,6 @@ Make session expose an attempt snapshot and put the fold in a call history with 
 
 `download` installs a private pin that `decode::Plan::prepare` consumes and validates. `put` returns an ordinary mutable request with Manual as a default only. Body, Content-Range and redirect policy can subsequently change independently. Give upload chunks and probes their own request intent if their construction guarantees are to survive edits. `acknowledged` takes only headers and treats missing Range as zero even if the caller supplied a different response status. Offer an operation on an actual 308 response that distinguishes an empty prefix, a confirmed prefix and a refusal. Keep provider-specific JSON gaps separate from HTTP byte-range syntax.
 
-## CLI-012 - Building a request loses the cause of a failure
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Request construction loses safe detail.** `Request::new` discards the URL parse category. `query`, `form` and `json` discard the serialization error. The caller learns which operation failed but cannot inspect why. Keep the typed cause behind a redacted error, with a safe category where available, as response JSON already does with `InvalidJson`. Retain the Unbuilt evidence and test with a serializer whose text contains a marker. Neither Display nor Debug should quote it. The existing builder's first-error rule should stay.
-
 ## CLI-013 - The history of a chain is copied again and again
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*

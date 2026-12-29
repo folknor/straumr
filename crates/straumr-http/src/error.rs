@@ -312,6 +312,7 @@ pub(crate) struct Evidence {
 /// [`Error`] that says that nothing was sent, which no error that exists already
 /// can be turned into: that one could be about a request that was.
 pub(crate) enum Unbuilt {
+    Construction(crate::ConstructionError),
     Invalid(crate::InvalidRequest),
     /// A header map cannot hold the field.
     HeaderMap,
@@ -321,6 +322,13 @@ pub(crate) enum Unbuilt {
 impl From<Unbuilt> for Error {
     fn from(why: Unbuilt) -> Self {
         let error = match why {
+            Unbuilt::Construction(detail) => {
+                let detail_rule = detail.rule();
+                Self {
+                    known: Some(Contained::new(Arc::new(Known::Construction(detail)))),
+                    ..Self::invalid(detail_rule)
+                }
+            }
             Unbuilt::Invalid(why) => Self::invalid(why),
             Unbuilt::HeaderMap => Self::limit(LimitKind::HeaderMap),
             Unbuilt::Random(e) => Self::with_source(ErrorKind::Local(LocalKind::Random), e),
@@ -364,6 +372,7 @@ impl Cause {
 
 /// What is known of the cause beside its type.
 enum Known {
+    Construction(crate::ConstructionError),
     /// See [`Error::with_tls`].
     Tls(TlsPeer, tls::Error),
     /// See [`Error::told_as`].
@@ -781,7 +790,17 @@ impl Error {
     pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
         match self.known()? {
             Known::Tls(peer, error) => Some((*peer, error)),
-            Known::Told(_) => None,
+            Known::Told(_) | Known::Construction(_) => None,
+        }
+    }
+
+    /// The original URL parse or serialization error, when construction failed.
+    /// The ordinary error chain retains only the safe request rule.
+    pub fn construction(&self) -> Option<&crate::ConstructionError> {
+        if let Known::Construction(detail) = self.known()? {
+            Some(detail)
+        } else {
+            None
         }
     }
 

@@ -115,11 +115,32 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     struct Unserialisable;
     impl serde::Serialize for Unserialisable {
         fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("no"))
+            Err(serde::ser::Error::custom("private-marker"))
         }
     }
     const URL: &str = "https://a.test/";
     let get = || Request::get(URL).unwrap();
+    for error in [
+        get().json(&Unserialisable),
+        get().query(&Unserialisable),
+        get().form(&Unserialisable),
+    ] {
+        let error = error.unwrap_err();
+        let detail = error.construction().unwrap();
+        assert!(!format!("{error} {error:?} {detail} {detail:?}").contains("private-marker"));
+        let raw = match detail {
+            crate::ConstructionError::Json(e) => e.to_string(),
+            crate::ConstructionError::Form(e) | crate::ConstructionError::Query(e) => e.to_string(),
+            _ => panic!(),
+        };
+        assert_eq!(raw, "private-marker");
+    }
+    assert!(matches!(
+        Request::get("a").unwrap_err().construction(),
+        Some(crate::ConstructionError::Url(
+            url::ParseError::RelativeUrlWithoutBase
+        ))
+    ));
     let full = || {
         let mut request = get();
         for n in 0.. {
