@@ -54,7 +54,7 @@ pub(crate) struct ServerConfig {
     /// for one (this crate's private extension `STAPLED_CRL`).
     /// The `build` of the configuration made sure that a client can read it and that it
     /// fits.
-    pub(crate) stapled_crl: Option<Vec<u8>>,
+    pub(crate) stapled_crl: Option<Arc<[u8]>>,
     /// See the field of the same name in the settings of [`crate::tls::ServerConfig`].
     #[cfg(test)]
     pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
@@ -93,7 +93,7 @@ impl ServerConfig {
         common: Arc<crate::tls::opts::ServerCommon>,
         identity: Arc<crate::tls::opts::EngineIdentity>,
         plan: &ServerPlan,
-        stapled_crl: Option<Vec<u8>>,
+        stapled_crl: Option<Arc<[u8]>>,
         #[cfg(test)] chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     ) -> Self {
         ServerConfig {
@@ -141,7 +141,7 @@ impl ServerConfig {
     #[cfg(test)]
     /// Staples `crl_der` for a client that asks for a CRL.
     pub fn with_stapled_crl(mut self, crl_der: Vec<u8>) -> Self {
-        self.stapled_crl = Some(crl_der);
+        self.stapled_crl = Some(crl_der.into());
         self
     }
 
@@ -786,7 +786,7 @@ impl ServerConfig {
                 && wants.crl
                 && let Some(crl) = &self.stapled_crl
             {
-                extensions.push((ExtensionType::STAPLED_CRL, crl.clone()));
+                extensions.push((ExtensionType::STAPLED_CRL, crl.to_vec()));
             }
             #[cfg(test)]
             if let Some(Some(ocsp)) = self.chain_ocsp_responses.get(i) {

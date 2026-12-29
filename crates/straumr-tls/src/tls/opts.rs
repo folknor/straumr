@@ -55,7 +55,7 @@ pub(crate) struct ClientCommon {
 pub(crate) struct ServerCommon {
     pub core: EngineCommon,
     pub client_auth: Option<ClientAuth>,
-    pub stapled_ocsp_response: Option<Vec<u8>>,
+    pub stapled_ocsp_response: Option<Arc<[u8]>>,
     pub prefer_client_order: bool,
 }
 

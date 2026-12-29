@@ -31,6 +31,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 ## TLS-133 - Established connections retain the server configuration
 
 Identity and engine now share their signing key, including the RSA blinding cache.
-The server engine still copies staple bytes. Established connections retain the old
+Staple bytes are shared too. Established connections retain the old
 configuration after a reload. Decide whether to release it sooner, and where to run
 the last drop of a caller's signer or verifier outside the handshake step.

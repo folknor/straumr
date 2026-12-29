@@ -299,7 +299,8 @@ fn stapled_ocsp_good() {
     .sign(&ca_signer)
     .unwrap();
     let der = resp.to_der().to_vec();
-    server_config = server_config.configure(|opts| opts.stapled_ocsp_response = Some(der.clone()));
+    server_config =
+        server_config.configure(|opts| opts.stapled_ocsp_response = Some(der.clone().into()));
 
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
@@ -339,8 +340,8 @@ fn stapled_ocsp_revoked() {
     .unwrap()
     .sign(&ca_signer)
     .unwrap();
-    server_config =
-        server_config.configure(|opts| opts.stapled_ocsp_response = Some(resp.to_der().to_vec()));
+    server_config = server_config
+        .configure(|opts| opts.stapled_ocsp_response = Some(alloc::sync::Arc::from(resp.to_der())));
 
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
@@ -381,8 +382,8 @@ fn stapled_ocsp_expired_rejected() {
     .unwrap()
     .sign(&ca_signer)
     .unwrap();
-    server_config =
-        server_config.configure(|opts| opts.stapled_ocsp_response = Some(resp.to_der().to_vec()));
+    server_config = server_config
+        .configure(|opts| opts.stapled_ocsp_response = Some(alloc::sync::Arc::from(resp.to_der())));
 
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
@@ -457,7 +458,8 @@ fn tls12_stapled_ocsp_good() {
     .sign(&ca_signer)
     .unwrap();
     let der = resp.to_der().to_vec();
-    server_config = server_config.configure(|opts| opts.stapled_ocsp_response = Some(der.clone()));
+    server_config =
+        server_config.configure(|opts| opts.stapled_ocsp_response = Some(der.clone().into()));
 
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
@@ -497,8 +499,8 @@ fn tls12_stapled_ocsp_revoked() {
     .unwrap()
     .sign(&ca_signer)
     .unwrap();
-    server_config =
-        server_config.configure(|opts| opts.stapled_ocsp_response = Some(resp.to_der().to_vec()));
+    server_config = server_config
+        .configure(|opts| opts.stapled_ocsp_response = Some(alloc::sync::Arc::from(resp.to_der())));
 
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();
@@ -594,7 +596,8 @@ fn client12_before_the_flight(
         .unwrap()
         .to_der()
         .to_vec();
-        server_config = server_config.configure(|opts| opts.stapled_ocsp_response = Some(der));
+        server_config =
+            server_config.configure(|opts| opts.stapled_ocsp_response = Some(der.into()));
     }
     let mut roots = RootCertStore::new();
     roots.add_der(root_der).unwrap();

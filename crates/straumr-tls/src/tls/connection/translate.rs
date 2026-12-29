@@ -250,7 +250,7 @@ impl ServerEngines {
         let shared = Arc::new(ServerCommon {
             core: EngineCommon::new(common, verifier, signatures, issuers),
             client_auth: client_auth.clone(),
-            stapled_ocsp_response: identity.ocsp_response().map(<[u8]>::to_vec),
+            stapled_ocsp_response: identity.ocsp_response.clone(),
             prefer_client_order: policy.follows_client_order(),
         });
         let tls13 = || {
@@ -258,7 +258,7 @@ impl ServerEngines {
                 Arc::clone(&shared),
                 Arc::clone(&own),
                 &plan,
-                identity.crl().map(<[u8]>::to_vec),
+                identity.crl.clone(),
                 #[cfg(test)]
                 chain_ocsp_responses.clone(),
             ))

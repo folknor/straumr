@@ -427,8 +427,8 @@ impl Identity {
 #[derive(Clone)]
 pub struct ServerIdentity {
     identity: Identity,
-    ocsp_response: Option<Vec<u8>>,
-    crl: Option<Vec<u8>>,
+    pub(super) ocsp_response: Option<Arc<[u8]>>,
+    pub(super) crl: Option<Arc<[u8]>>,
 }
 
 impl From<Identity> for ServerIdentity {
@@ -460,7 +460,7 @@ impl ServerIdentity {
         // Size first: it bounds what is parsed.
         super::codec::extension::check_status(&der)?;
         let response = OcspResponse::from_der(der).map_err(ConfigError::StapledOcsp)?;
-        self.ocsp_response = Some(response.into_der());
+        self.ocsp_response = Some(response.into_der().into());
         Ok(self)
     }
 
@@ -469,7 +469,7 @@ impl ServerIdentity {
     pub(super) fn with_ocsp_size(mut self, size: usize) -> Self {
         let der = alloc::vec![0; size];
         super::codec::extension::check_status(&der).unwrap();
-        self.ocsp_response = Some(der);
+        self.ocsp_response = Some(der.into());
         self
     }
 
@@ -478,7 +478,7 @@ impl ServerIdentity {
     /// for TLS 1.2 alone does not send it.
     ///
     /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`](super::CrlStore::add_der) refuses
-    /// or that has no `nextUpdate`. Whether it fits together with an OCSP response is for the
+    /// or that fails [crate::x509::CertificateRevocationList::check_admission] or has no `nextUpdate`. Whether it fits together with an OCSP response is for the
     /// `build` of the server to say. Whether clients can use it (its
     /// issuer, its dates, its signature) is not checked. A client that
     /// cannot, and has no other usable CRL of that issuer, refuses the
@@ -487,10 +487,11 @@ impl ServerIdentity {
         // Size first: it bounds what is parsed.
         super::codec::extension::check_staples(None, Some(&der))?;
         let staple = StapledCrl::from_der(&der).map_err(ConfigError::StapledCrl)?;
+        staple.check_admission().map_err(ConfigError::StapledCrl)?;
         if !staple.is_dated() {
             return Err(ConfigError::StapledCrlUndated);
         }
-        self.crl = Some(der);
+        self.crl = Some(der.into());
         Ok(self)
     }
 
@@ -526,7 +527,7 @@ impl ServerIdentity {
     /// Staples whatever it is given, for tests of clients.
     #[cfg(test)]
     pub(crate) fn staple_unchecked(&mut self, crl: Option<Vec<u8>>) {
-        self.crl = crl;
+        self.crl = crl.map(Arc::from);
     }
 }
 
