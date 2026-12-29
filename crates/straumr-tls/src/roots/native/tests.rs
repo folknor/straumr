@@ -1,15 +1,8 @@
 use super::*;
+use crate::roots::tests::pem;
 use crate::test_dates::validity;
 use alloc::string::ToString;
 use straumr_crypto::der::PemError;
-
-/// A fresh self-signed certificate, a new key every call.
-fn pem() -> alloc::string::String {
-    use crate::x509::Certificate;
-    let valid = validity();
-    let (cert, _) = Certificate::loopback_server(&valid, &[]).unwrap();
-    straumr_crypto::der::pem_encode("CERTIFICATE", cert.to_der())
-}
 
 #[test]
 fn aborted_load_reports_all_skips_once() {
@@ -463,9 +456,7 @@ fn native_roots_are_left_out_only_with_nowhere_to_look() {
         (&sources(&[&empty], &[], false), Err(ErrorKind::InvalidData)),
     ] {
         let mut store = RootCertStore::new();
-        store
-            .add_der(straumr_crypto::der::pem_decode(&pem(), "CERTIFICATE").unwrap())
-            .unwrap();
+        store.add_pem(&pem()).unwrap();
         let result = add_if_expected(&mut store, sources);
         assert_eq!(
             result.map(|()| store.len() - 1).map_err(|e| e.kind()),
@@ -511,11 +502,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
     let (known, stranger) = (server(), server());
     let scratch = straumr_test_support::Scratch::new("named-alone");
     let file = scratch.path().join("roots.pem");
-    std::fs::write(
-        &file,
-        straumr_crypto::der::pem_encode("CERTIFICATE", known.to_der()),
-    )
-    .unwrap();
+    std::fs::write(&file, known.to_pem()).unwrap();
     let mut roots = RootCertStore::new();
     let report = roots.add_native_roots_from(Some(&file), Some(&[]));
     assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));

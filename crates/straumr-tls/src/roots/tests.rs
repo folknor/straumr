@@ -1,7 +1,8 @@
 use super::{PemError, PemLabel, PemRootsError, StoreError};
 use crate::test_dates::validity;
 
-fn pem() -> alloc::string::String {
+/// A fresh self-signed certificate, a new key every call.
+pub(super) fn pem() -> alloc::string::String {
     use crate::x509::Certificate;
     let valid = validity();
     Certificate::loopback_server(&valid, &[])
@@ -205,28 +206,105 @@ fn a_bundled_root_that_is_left_out_is_reported() {
     );
 }
 
-/// The union is never empty: a store that trusts nobody would blame every
-/// server for what this build lacks.
+fn check_io_error(error: super::RootsError) {
+    let (kind, text) = (error.kind(), alloc::format!("{error:?}"));
+    let error = std::io::Error::from(error);
+    let inner: &super::RootsError = error.get_ref().unwrap().downcast_ref().unwrap();
+    assert_eq!((error.kind(), alloc::format!("{inner:?}")), (kind, text));
+}
+
 #[test]
-fn configured_has_roots_or_fails() {
-    let result = super::RootCertStore::configured();
-    if let Ok(store) = &result {
-        assert!(!store.is_empty());
-    }
-    // With `native-roots` the rest is up to the host and its environment.
-    if cfg!(not(feature = "native-roots")) {
-        assert_eq!(result.is_ok(), cfg!(feature = "webpki-roots"));
-    }
-    // Whatever it is, it is still there for whoever has it as an I/O error.
-    if let Err(error) = result {
-        let (kind, text) = (error.kind(), alloc::format!("{error:?}"));
-        let error = std::io::Error::from(error);
-        let inner: &super::RootsError = error.get_ref().unwrap().downcast_ref().unwrap();
-        assert_eq!((error.kind(), alloc::format!("{inner:?}")), (kind, text));
-    }
-    let none = std::io::Error::from(super::RootsError::NoSource);
+fn no_source_is_not_found() {
+    let none = super::RootsError::NoSource;
     assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
-    assert!(none.get_ref().unwrap().is::<super::RootsError>());
+    check_io_error(none);
+}
+
+#[cfg(not(feature = "native-roots"))]
+#[test]
+fn configured_uses_only_the_compiled_bundle() {
+    // Even with system-trust, configured reads no files without native-roots.
+    let result = super::RootCertStore::configured(); // machine trust
+    #[cfg(feature = "webpki-roots")]
+    assert_eq!(result.unwrap().len(), super::RootCertStore::mozilla().len());
+    #[cfg(not(feature = "webpki-roots"))]
+    assert!(matches!(result, Err(super::RootsError::NoSource)));
+}
+
+/// Supply both parts of the source plan in a child process. Even on macOS and
+/// Windows, where on_test_machine runs in place, these constructors read files.
+#[cfg(feature = "native-roots")]
+fn with_bundle(test: &str, file: &std::path::Path, check: impl FnOnce()) {
+    use super::native::{ENV_DIR, ENV_FILE};
+    use alloc::string::String;
+    use std::{env, process::Command};
+
+    // A nonempty list with no directories suppresses the platform defaults.
+    let dirs = env::join_paths(["", ""]).unwrap();
+    if env::var_os(ENV_FILE).as_deref() == Some(file.as_os_str())
+        && env::var_os(ENV_DIR).as_ref() == Some(&dirs)
+    {
+        return check();
+    }
+
+    let run = Command::new(env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ENV_FILE, file)
+        .env(ENV_DIR, dirs)
+        .output()
+        .unwrap();
+    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
+    // A stale filter that ran no test also exits successfully.
+    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
+    assert!(run.status.success() && ran, "{test}: {out}{err}");
+}
+
+#[cfg(feature = "native-roots")]
+#[test]
+fn configured_includes_the_named_bundle() {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/ed25519_refusal_root.pem"
+    );
+    let test = "roots::tests::configured_includes_the_named_bundle";
+    with_bundle(test, file.as_ref(), || {
+        let native = super::RootCertStore::native().unwrap(); // machine trust
+        assert_eq!(native.len(), 1);
+        let mut union = super::RootCertStore::configured().unwrap(); // machine trust
+        #[cfg(feature = "webpki-roots")]
+        let bundled = super::RootCertStore::mozilla().len();
+        #[cfg(not(feature = "webpki-roots"))]
+        let bundled = 0;
+        assert_eq!(union.len(), bundled + 1);
+        // The extra root must be the one we supplied.
+        union
+            .add_pem(&std::fs::read_to_string(file).unwrap())
+            .unwrap();
+        assert_eq!(union.len(), bundled + 1);
+    });
+}
+
+/// A directory in place of the file fails even beside Mozilla roots.
+#[cfg(feature = "native-roots")]
+#[test]
+fn configured_requires_the_named_bundle() {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata");
+    let test = "roots::tests::configured_requires_the_named_bundle";
+    with_bundle(test, directory.as_ref(), || {
+        let result = super::RootCertStore::configured(); // machine trust
+        let Err(error) = result else {
+            panic!("accepted a directory as a root bundle");
+        };
+        assert!(matches!(
+            error,
+            super::RootsError::Unreadable {
+                setting: super::RootSetting::EnvFile,
+                ..
+            }
+        ));
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        check_io_error(error);
+    });
 }
 
 #[cfg(all(feature = "native-roots", target_os = "linux"))]
@@ -234,7 +312,6 @@ fn configured_has_roots_or_fails() {
 #[ignore = "reads the trusted roots of the host"]
 fn native_bundle() {
     let mut store = super::RootCertStore::new();
-    let loaded = store.add_native_roots().unwrap();
-    std::eprintln!("loaded {loaded} native certificates");
-    assert!(loaded > 0);
+    let loaded = store.add_native_roots().unwrap(); // machine trust
+    assert!(loaded > 0, "loaded {loaded} native certificates");
 }
