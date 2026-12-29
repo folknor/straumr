@@ -854,7 +854,7 @@ impl Client {
                     continue;
                 }
             };
-            let expected = sent.expected(&head)?;
+            let response = sent.response(&head)?;
             let redirect_refused = match redirects.next(&mut sent, &hop.origin, &mut head, cfg) {
                 RedirectStep::Final => None,
                 // The response says so to its caller, which is why no event does. Of one
@@ -877,20 +877,15 @@ impl Client {
                     continue;
                 }
             };
-            // A pinned range is not decoded, so its length bounds the wire too, and
-            // says better what is wrong with a body that goes on after it.
-            let reader = if expected.is_some_and(|range| range <= cfg.wire_limit.0) {
-                reader
-            } else {
-                decode::bounded(reader, cfg.wire_limit)
-            };
-            let reader = if sent.decode(head.status) {
-                decode::reader(&mut head.headers, reader, progress.exchange())
-            } else {
-                reader
-            };
+            let (reader, budget) = response.open(
+                &mut head,
+                reader,
+                progress.exchange(),
+                sent.decoded_limit,
+                cfg.wire_limit,
+                cfg.limits.buffered_body,
+            );
             let alarm = total.alarm();
-            let buffered = cfg.limits.buffered_body;
             return Ok(move |hop| Response {
                 hop,
                 status: head.status.into(),
@@ -902,7 +897,7 @@ impl Client {
                 body: ResponseBody::Reading(Reading {
                     reader,
                     total: alarm,
-                    budget: BodyBudget::new(sent.decoded_limit, expected, buffered),
+                    budget,
                 }),
             });
         }

@@ -34,12 +34,78 @@ impl LocalAddress {
     }
 }
 
+/// One decision per hop, taken before the outgoing header budget is charged.
+#[derive(Clone)]
+enum Plan {
+    Automatic,
+    PassThrough,
+    Range { inserted_identity: bool },
+    Resume(std::sync::Arc<resume::Download>),
+}
+
+impl Plan {
+    fn prepare(req: &mut Request, enabled: bool) -> std::result::Result<Self, AdmissionFailure> {
+        if let Some(pin) = req.resume.take() {
+            pin.validate(req).map_err(AdmissionFailure::Request)?;
+            return Ok(Self::Resume(std::sync::Arc::new(pin)));
+        }
+        let headers = &mut req.headers;
+        let missing = !headers.contains_key(ACCEPT_ENCODING);
+        let (plan, offer) = if headers.contains_key(RANGE) {
+            (
+                Self::Range {
+                    inserted_identity: missing,
+                },
+                straumr_http_core::ContentCoding::Identity.token(),
+            )
+        } else if enabled && req.method != Method::HEAD {
+            (Self::Automatic, decode::ACCEPTED_CODINGS.as_str())
+        } else {
+            return Ok(Self::PassThrough);
+        };
+        if missing {
+            headers
+                .try_insert(ACCEPT_ENCODING, HeaderValue::from_static(offer))
+                .map_err(|_| AdmissionFailure::Limit(LimitKind::HeaderMap))?;
+        }
+        Ok(plan)
+    }
+
+    fn redirect(&self, headers: &mut HeaderMap) {
+        // Recompute generated identity on every hop. A later cross-origin
+        // redirect can drop Range even after several same-origin hops.
+        if matches!(
+            self,
+            Self::Range {
+                inserted_identity: true
+            }
+        ) {
+            headers.remove(ACCEPT_ENCODING);
+        }
+    }
+
+    fn automatic(&self, status: straumr_http_core::Status) -> bool {
+        matches!(self, Self::Automatic) && status.has_complete_representation()
+    }
+
+    fn expected(
+        &self,
+        status: straumr_http_core::Status,
+        headers: &HeaderMap,
+    ) -> Result<Option<u64>> {
+        match self {
+            Self::Resume(pin) => pin.expected(status, headers).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
 pub(super) struct Admitted {
     pub request: Request,
     pub route: Route,
     pub host: OriginHost,
     decoded_limit: DecodedBytes,
-    decode: decode::Plan,
+    decode: Plan,
 }
 
 /// The URL parser lets targets pass that HTTP does not have, such as one with a
@@ -138,7 +204,7 @@ impl RequestPolicy {
                 .validate(&request)
                 .map_err(AdmissionFailure::Request)?;
         }
-        let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
+        let decode = Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
             && (!left_origin || can_forward_cross_origin(&USER_AGENT, agent))
@@ -185,14 +251,14 @@ pub(super) struct Hop {
     content: crate::body::Content,
     pub route: Route,
     decoded_limit: DecodedBytes,
-    decode: decode::Plan,
+    decode: Plan,
 }
 
 pub(super) struct Sent {
     pub head: Arc<session::Prepared>,
     pub decoded_limit: DecodedBytes,
     retry: Option<Body>,
-    decode: decode::Plan,
+    decode: Plan,
 }
 
 /// Whether a request that got `kind` for an answer, on a connection from the pool, is
@@ -270,8 +336,13 @@ impl Hop {
 }
 
 impl Sent {
-    pub fn expected(&self, head: &session::Head) -> Result<Option<u64>> {
-        self.decode.expected(head.status, &head.headers)
+    pub fn response(&self, head: &session::Head) -> Result<decode::ResponsePlan> {
+        let exact = self.decode.expected(head.status, &head.headers)?;
+        Ok(decode::ResponsePlan::select(
+            exact,
+            self.decode(head.status),
+            &head.headers,
+        ))
     }
 
     pub fn decode(&self, status: Status) -> bool {

@@ -55,75 +55,6 @@ pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::Laz
         .join(", ")
 });
 
-/// One decision per hop, taken before the outgoing header budget is charged.
-#[derive(Clone)]
-pub(super) enum Plan {
-    Automatic,
-    PassThrough,
-    Range { inserted_identity: bool },
-    Resume(std::sync::Arc<resume::Download>),
-}
-
-impl Plan {
-    pub(super) fn prepare(
-        req: &mut Request,
-        enabled: bool,
-    ) -> std::result::Result<Self, AdmissionFailure> {
-        if let Some(pin) = req.resume.take() {
-            pin.validate(req).map_err(AdmissionFailure::Request)?;
-            return Ok(Self::Resume(std::sync::Arc::new(pin)));
-        }
-        let headers = &mut req.headers;
-        let missing = !headers.contains_key(ACCEPT_ENCODING);
-        let (plan, offer) = if headers.contains_key(RANGE) {
-            (
-                Self::Range {
-                    inserted_identity: missing,
-                },
-                ContentCoding::Identity.token(),
-            )
-        } else if enabled && req.method != Method::HEAD {
-            (Self::Automatic, ACCEPTED_CODINGS.as_str())
-        } else {
-            return Ok(Self::PassThrough);
-        };
-        if missing {
-            headers
-                .try_insert(ACCEPT_ENCODING, HeaderValue::from_static(offer))
-                .map_err(|_| AdmissionFailure::Limit(LimitKind::HeaderMap))?;
-        }
-        Ok(plan)
-    }
-
-    pub(super) fn redirect(&self, headers: &mut HeaderMap) {
-        // Recompute generated identity on every hop. A later cross-origin
-        // redirect can drop Range even after several same-origin hops.
-        if matches!(
-            self,
-            Self::Range {
-                inserted_identity: true
-            }
-        ) {
-            headers.remove(ACCEPT_ENCODING);
-        }
-    }
-
-    pub(super) fn automatic(&self, status: straumr_http_core::Status) -> bool {
-        matches!(self, Self::Automatic) && status.has_complete_representation()
-    }
-
-    pub(super) fn expected(
-        &self,
-        status: straumr_http_core::Status,
-        headers: &HeaderMap,
-    ) -> Result<Option<u64>> {
-        match self {
-            Self::Resume(pin) => pin.expected(status, headers).map(Some),
-            _ => Ok(None),
-        }
-    }
-}
-
 /// The one coding to undo, or None to hand the body over as it came. Every
 /// field and every list element counts alike (RFC 9110 section 8.4), and
 /// `identity` is no coding. A body with more than one coding, one this
@@ -146,17 +77,76 @@ fn coding(headers: &HeaderMap) -> Option<DecoderKind> {
     found
 }
 
-/// `exchange` is the one that the body comes over.
-pub(super) fn reader(
+/// A resume check happens before redirect policy sees the status. Nothing
+/// edits headers or opens a codec until that policy accepts the response.
+pub(crate) struct ResponsePlan(Representation);
+enum Representation {
+    Pass,
+    Decode(DecoderKind),
+    Exact(u64),
+}
+impl ResponsePlan {
+    pub(crate) fn select(exact: Option<u64>, automatic: bool, headers: &HeaderMap) -> Self {
+        Self(match exact {
+            Some(length) => Representation::Exact(length),
+            None if automatic => {
+                coding(headers).map_or(Representation::Pass, Representation::Decode)
+            }
+            None => Representation::Pass,
+        })
+    }
+
+    pub(crate) fn open(
+        self,
+        head: &mut session::Head,
+        source: Reader,
+        exchange: straumr_diagnostics::HttpExchange,
+        limit: DecodedBytes,
+        wire: WireBytes,
+        buffered: BufferedBytes,
+    ) -> (Reader, crate::limits::BodyBudget) {
+        let exact = match self.0 {
+            Representation::Exact(length) => Some(length),
+            _ => None,
+        };
+        // An exact range can impose the tighter wire bound and gives a
+        // more specific reason if another byte follows it.
+        let source = if exact.is_some_and(|n| n <= wire.0) {
+            source
+        } else {
+            bounded(source, wire)
+        };
+        let reader = match self.0 {
+            Representation::Decode(codec) => decode(&mut head.headers, source, exchange, codec),
+            _ => source,
+        };
+        (
+            reader,
+            crate::limits::BodyBudget::new(limit, exact, buffered),
+        )
+    }
+}
+
+#[cfg(test)]
+fn reader(
     headers: &mut HeaderMap,
     source: Reader,
     exchange: straumr_diagnostics::HttpExchange,
 ) -> Reader {
-    let Some(coding) = coding(headers) else {
-        return source;
-    };
+    match coding(headers) {
+        Some(codec) => decode(headers, source, exchange, codec),
+        None => source,
+    }
+}
+fn decode(
+    headers: &mut HeaderMap,
+    source: Reader,
+    exchange: straumr_diagnostics::HttpExchange,
+    coding: DecoderKind,
+) -> Reader {
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_ENCODING);
+    let source: Reader = Box::new(Input(source));
     let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
     Box::new(Decoded {
         exchange,
@@ -186,9 +176,56 @@ fn decoder(coding: DecoderKind, input: BufReader<Reader>) -> Reader {
     };
     decoded
 }
-/// Everything that is wrong with the coding of a body is made here, and `Decoded` tells
-/// of it. A failure of the transport is not.
+// The codec API carries only io::Error. Mark the input before it enters
+// that API, so even an unexpected EOF from the transport stays its own.
+struct Input(Reader);
+impl AsyncRead for Input {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0)
+            .poll_read(cx, out)
+            .map_err(|e| io::Error::other(Failure::Input(e)))
+    }
+}
+enum Failure {
+    Input(io::Error),
+    Codec(DecodeError),
+    Local(Error),
+}
+impl std::fmt::Debug for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("decoder failure")
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+impl std::error::Error for Failure {}
 fn fault(reason: DecodeError) -> io::Error {
+    io::Error::other(Failure::Codec(reason))
+}
+fn local(error: Error) -> io::Error {
+    io::Error::other(Failure::Local(error))
+}
+fn classify(
+    error: io::Error,
+    coding: ContentCoding,
+    exchange: straumr_diagnostics::HttpExchange,
+) -> io::Error {
+    // Brotli itself reports untagged I/O failures.
+    let reason = match error.downcast::<Failure>() {
+        Ok(Failure::Input(io)) => return io,
+        Ok(Failure::Local(error)) => return error.into(),
+        Ok(Failure::Codec(reason)) => reason,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => DecodeError::EndsEarly(coding),
+        Err(_) => DecodeError::Corrupt(coding),
+    };
+    report(exchange, reason);
     let kind = match reason {
         DecodeError::Window { .. } => ErrorKind::Limit(LimitKind::DecoderWindow),
         _ => ErrorKind::Decode,
@@ -242,7 +279,9 @@ impl AsyncRead for Decoded {
         let decoded = loop {
             match &mut self.state {
                 State::Initial(input) => {
-                    let empty = ready!(Pin::new(input).poll_fill_buf(cx))?.is_empty();
+                    let empty = ready!(Pin::new(input).poll_fill_buf(cx))
+                        .map_err(|e| classify(e, coding.coding(), exchange))?
+                        .is_empty();
                     let State::Initial(input) = std::mem::replace(&mut self.state, State::Empty)
                     else {
                         return Poll::Ready(Err(Error::invariant().into()));
@@ -255,25 +294,9 @@ impl AsyncRead for Decoded {
                 State::Empty => return Poll::Ready(Ok(0)),
             }
         };
-        let coding = coding.coding();
-        Pin::new(decoded).poll_read(cx, out).map_err(|e| {
-            let ours = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
-            let (reason, e) = if let Some(ours) = ours {
-                let reason = std::error::Error::source(ours);
-                (reason.and_then(|reason| reason.downcast_ref()).copied(), e)
-            } else {
-                let reason = if e.kind() == io::ErrorKind::UnexpectedEof {
-                    DecodeError::EndsEarly(coding)
-                } else {
-                    DecodeError::Corrupt(coding)
-                };
-                (Some(reason), fault(reason))
-            };
-            if let Some(reason) = reason {
-                report(exchange, reason);
-            }
-            e
-        })
+        Pin::new(decoded)
+            .poll_read(cx, out)
+            .map_err(|e| classify(e, coding.coding(), exchange))
     }
 }
 struct Brotli(BrotliDecoder<BufReader<Reader>>);
@@ -305,9 +328,9 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
         Z::InvalidData { .. } | Z::ChecksumMismatch { .. } | Z::ContentSizeMismatch { .. } => {
             fault(DecodeError::Corrupt(coding))
         }
-        Z::AllocationFailed => {
-            Error::new(ErrorKind::Local(crate::LocalKind::DecoderAllocation)).into()
-        }
+        Z::AllocationFailed => local(Error::new(ErrorKind::Local(
+            crate::LocalKind::DecoderAllocation,
+        ))),
         // Streaming output and no session byte limits. The upstream enum is
         // non-exhaustive, so unknown failures also need a fallback.
         // Concatenated frames are enabled. Only single-frame mode can
@@ -316,8 +339,8 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
         | Z::OutputTooSmall { .. }
         | Z::InputLimitExceeded { .. }
         | Z::OutputLimitExceeded { .. }
-        | Z::InvalidState => Error::invariant().into(),
-        _ => Error::invariant().into(),
+        | Z::InvalidState => local(Error::invariant()),
+        _ => local(Error::invariant()),
     }
 }
 
@@ -372,7 +395,7 @@ impl AsyncRead for Zstd {
 
 /// Count encoded input independently of the expansion limit. Periodically
 /// yield even when a decoder consumes input without emitting a single byte.
-pub(super) fn bounded(source: Reader, WireBytes(left): WireBytes) -> Reader {
+fn bounded(source: Reader, WireBytes(left): WireBytes) -> Reader {
     Box::new(Bounded {
         source,
         left,
@@ -433,8 +456,31 @@ mod tests {
         }
     }
     #[test]
+    fn unexpected_eof_from_input_is_not_a_codec_rejection() {
+        struct Cut;
+        impl AsyncRead for Cut {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+            }
+        }
+        for coding in ["gzip", "br", "zstd"] {
+            let mut body = reader(&mut map(&[coding]), Box::new(Cut), connection());
+            let error = block_on(body.read(&mut [0])).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(error.get_ref().is_none());
+        }
+    }
+    #[test]
     fn allocation_failure_is_local() {
-        let io = zstd_error(&mzstd::DecodeError::AllocationFailed);
+        let io = classify(
+            zstd_error(&mzstd::DecodeError::AllocationFailed),
+            ContentCoding::Zstd,
+            connection(),
+        );
         let error = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
         assert_eq!(
             error.kind(),

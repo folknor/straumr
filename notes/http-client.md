@@ -79,12 +79,6 @@ Expose an explicit startup mode that prepares required trust before returning a 
 
 # Sessions
 
-## CLI-045 - Decoding finds its cause by downcasts
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`decode::Decoded` has to downcast an I/O payload to the client error and then its source to `DecodeError` to decide whether to report a rejection. Anything foreign becomes corrupt or early EOF by I/O kind. Express codec failure, input failure and local decoder failure separately at the adapter boundary. Map once to public error and optional diagnostic. Keep text conversion outside the content decoder. A wrapped transport failure and an incomplete coded representation have different owners.
-
 ## CLI-048 - What releases a wait for 100 Continue is decided in many places
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
@@ -128,14 +122,6 @@ Use a common interruption classifier with contained payload disposal and explici
 Make protocol capabilities explicit for serial versus multiplexed admission, upload cancellation and input credit. Put proxy preparation in the serial admission path. Leave the shared pump in charge of ordering and fairness. Model a read turn with a disposition derived from `Asked` plus the independent write loss, replacing `nothing`, `unheard` and `put_off`. Preserve a held read as a separate case. Keep pre-I/O total expiry and post-I/O peer judgment separate, including the forced judgment on continuously ready work.
 
 Group `dead`, `search_end`, per-exchange last waits and the pause on read backpressure under failed-write recovery. Keep transport usability for shutdown separate from whether a saved error has been taken. Use a shutdown choice of skip, ordinary close with urgency, or protocol farewell with a byte budget. This keeps an H2 fault's final output independent from an ordinary close that can yield a slot to another dial.
-
-## CLI-055 - The plan for a response is put together twice
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`decode::Plan` currently owns request defaults, redirect cleanup, range handling and resume validation. `client/policy.rs::Sent` forwards two questions to it. `Client::follow` then independently composes the wire bound, optional decoder and `BodyBudget`. Move negotiation and redirect provenance to request policy. Produce one response plan with pass-through, decode with a selected codec, or verified range with exact length. Resolve resume errors before following redirects, as today. Construct the reader and apply header edits together only for a final response.
-
-Keep wire and delivered-byte accounting at different layers. The exact range can replace the wire bound only for undecoded input and only when no larger than that bound. Keep the one-byte excess probe and range precedence at ties. Put Brotli and Zstd adapters beside gzip, with shared input failure and diagnostic conversion. Move multipart assembly out of `body.rs`. A validated part head and its body belong together, and `finish` should return a body with its matching content type. The current MIME check proves header-value syntax only. An arbitrary header-safe string is accepted as a part type. If media type validity is intended, take a parsed media type or name the weaker contract explicitly.
 
 # Offloaded work
 

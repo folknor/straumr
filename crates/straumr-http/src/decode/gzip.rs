@@ -82,7 +82,7 @@ impl AsyncRead for Gzip {
             let before = (s.inflate.total_in(), s.inflate.total_out());
             let status = s.inflate.decompress(bytes, out, InflateFlush::NoFlush);
             let delta = |now: u64, before: u64| {
-                usize::try_from(now - before).map_err(|_| io::Error::from(Error::invariant()))
+                usize::try_from(now - before).map_err(|_| super::local(Error::invariant()))
             };
             let read = delta(s.inflate.total_in(), before.0)?;
             let written = delta(s.inflate.total_out(), before.1)?;
@@ -100,10 +100,10 @@ impl AsyncRead for Gzip {
                 }
                 Ok(_) => stuck.then(corrupt),
                 Err(InflateError::DataError) => Some(corrupt()),
-                Err(InflateError::MemError) => {
-                    Some(Error::new(ErrorKind::Local(crate::LocalKind::DecoderAllocation)).into())
-                }
-                Err(_) => Some(Error::invariant().into()),
+                Err(InflateError::MemError) => Some(super::local(Error::new(ErrorKind::Local(
+                    crate::LocalKind::DecoderAllocation,
+                )))),
+                Err(_) => Some(super::local(Error::invariant())),
             };
             if written > 0 {
                 s.failure = failure;
