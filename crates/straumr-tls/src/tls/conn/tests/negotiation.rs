@@ -464,7 +464,7 @@ fn tls12_cipher_suite_restriction_is_honoured() {
     let only = crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384;
     let mut cfg = client_config12(roots);
     alloc::sync::Arc::make_mut(&mut cfg.plan)
-        .suites
+        .cipher_suites
         .retain(|suite| *suite == only);
     let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);

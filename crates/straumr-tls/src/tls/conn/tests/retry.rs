@@ -277,7 +277,8 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
             alloc::sync::Arc::make_mut(&mut config.plan).groups =
                 alloc::vec![crate::tls::NamedGroup::Secp384r1MlKem1024];
         }
-        alloc::sync::Arc::make_mut(&mut config.plan).shares = shares.iter().map(known).collect();
+        alloc::sync::Arc::make_mut(&mut config.plan).first_shares =
+            shares.iter().map(known).collect();
         let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
         let first = client.write_tls();
         let sent = client_hello_shares(&first);

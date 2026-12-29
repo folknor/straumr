@@ -93,11 +93,11 @@ fn signature_lists_have_distinct_scopes() {
     let [v13, v12, spanning] = [Versions::Tls13, Versions::Tls12, Versions::Both]
         .map(|versions| Offer::of_defaults(&common, versions));
     let (v13, both, chain) = (
-        v13.schemes,
-        spanning.schemes,
-        v13.certificate_schemes.list().unwrap(),
+        v13.signature_schemes,
+        spanning.signature_schemes,
+        v13.advice.list().unwrap(),
     );
-    assert_eq!(v12.schemes, both);
+    assert_eq!(v12.signature_schemes, both);
     for scheme in [
         SignatureScheme::RSA_PKCS1_SHA256,
         SignatureScheme::RSA_PKCS1_SHA384,

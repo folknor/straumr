@@ -97,7 +97,7 @@ struct Signatures<'a> {
 pub(crate) struct Advice(Option<Vec<SignatureScheme>>);
 
 impl Advice {
-    fn new(schemes: Vec<SignatureScheme>) -> Self {
+    pub(crate) fn new(schemes: Vec<SignatureScheme>) -> Self {
         Self((!schemes.is_empty()).then_some(schemes))
     }
     pub(crate) fn list(&self) -> Option<&[SignatureScheme]> {

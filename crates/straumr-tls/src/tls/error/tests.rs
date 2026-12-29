@@ -11,12 +11,12 @@ fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
 
     let refused = || {
         let offer = alloc::sync::Arc::new(Offer {
-            versions: alloc::vec::Vec::new(),
+            versions: crate::tls::Versions::Tls13,
             groups: alloc::vec::Vec::new(),
             first_shares: alloc::vec::Vec::new(),
             cipher_suites: alloc::vec::Vec::new(),
             signature_schemes: alloc::vec::Vec::new(),
-            certificate_schemes: None,
+            advice: crate::tls::plan::Advice::new(alloc::vec::Vec::new()),
         });
         Error::OfferRefused(OfferRefused::new(A::CloseNotify, offer, None))
     };
@@ -380,12 +380,12 @@ fn refused_offers_keep_retry_and_first_share_details() {
         Error::OfferRefused(OfferRefused::new(
             A::HandshakeFailure,
             alloc::sync::Arc::new(Offer {
-                versions: vec![],
+                versions: crate::tls::Versions::Tls13,
                 groups: vec![group],
                 first_shares: shares,
                 cipher_suites: vec![],
                 signature_schemes: vec![],
-                certificate_schemes: None,
+                advice: crate::tls::plan::Advice::new(alloc::vec::Vec::new()),
             }),
             retry,
         ))
