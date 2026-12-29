@@ -39,7 +39,7 @@ impl<'a> Parts<'a> {
                     if seq.peek_tag() == Some(tag::context(0)) {
                         seq.read_element()?.encoded();
                     }
-                    Ok(())
+                    Ok::<_, straumr_crypto::der::Error>(())
                 },
                 |r| Ok(r.read_element()?.encoded()),
                 |r| Ok(r.read_element()?.encoded()),

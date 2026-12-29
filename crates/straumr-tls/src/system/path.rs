@@ -270,7 +270,7 @@ mod tests {
         // SHA-1, one that nothing here knows, and two that contradict each other.
         let sha1 = straumr_crypto::der::algorithm_identifier(
             straumr_crypto::oid!(1, 2, 840, 113_549, 1, 1, 5),
-            true,
+            straumr_crypto::der::Parameters::Null,
         );
         let child = bare(true, &sha1, &sha1, spki);
         let refused = Some(CertificateReason::DisallowedAlgorithm);
