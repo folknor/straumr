@@ -14,6 +14,8 @@ mod dates;
 mod full;
 mod head;
 mod hex;
+#[cfg(target_os = "linux")]
+pub mod limits;
 mod machine;
 mod net;
 #[cfg(feature = "observer")]

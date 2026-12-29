@@ -26,6 +26,13 @@ fn value(request: &Request) -> &HeaderValue {
 
 #[test]
 fn a_login_that_was_not_sent_is_never_freed_unwiped() {
+    straumr_test_support::child::isolated(
+        "a_login_that_was_not_sent_is_never_freed_unwiped",
+        exercise,
+    );
+}
+
+fn exercise() {
     let closed = ClosedPort::new();
     let url = format!("http://{}/", closed.address());
     let get = || Request::get(&url).unwrap();

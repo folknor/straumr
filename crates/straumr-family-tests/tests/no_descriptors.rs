@@ -5,7 +5,6 @@
 //! The limit holds for the whole process, so this file has only the one test.
 #![cfg(target_os = "linux")]
 
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
@@ -18,24 +17,13 @@ use straumr_http::{
 use straumr_proxy::{
     DialStep, DialTarget, Error, HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target,
 };
+use straumr_test_support::limits::without_descriptors;
 use straumr_test_support::{Peer, patience};
 use straumr_ws::{ClientHandshake, DialError, Dialer};
 
 /// Nobody is asked, so it does not matter that nobody listens there.
 const NOBODY: &str = "127.0.0.1:9";
 const LOCAL: ErrorKind = ErrorKind::Local(LocalKind::Socket);
-
-/// What is open stays open.
-fn without_descriptors(work: impl FnOnce()) {
-    let before = getrlimit(Resource::Nofile);
-    let none = Rlimit {
-        current: Some(0),
-        maximum: before.maximum,
-    };
-    setrlimit(Resource::Nofile, none).unwrap();
-    work();
-    setrlimit(Resource::Nofile, before).unwrap();
-}
 
 /// Through a proxy, and directly if that is of no use.
 fn proxied() -> ProxyConnector {
@@ -76,6 +64,15 @@ fn is_local(error: &Error) -> bool {
 
 #[test]
 fn a_host_without_descriptors_blames_itself() {
+    straumr_test_support::child::isolated("a_host_without_descriptors_blames_itself", exercise);
+}
+
+fn exercise() {
+    use rustix::process::{Resource, getrlimit};
+    let before = getrlimit(Resource::Nofile);
+    let unwind = std::panic::catch_unwind(|| without_descriptors(|| panic!("leave")));
+    assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"leave"));
+    assert_eq!(getrlimit(Resource::Nofile), before);
     start_the_reactor();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -2,15 +2,12 @@
 //!
 //! The limit holds for the whole process, so this file has only the one test.
 #![cfg(all(target_os = "linux", feature = "web"))]
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::{
-    io::ErrorKind,
     net::SocketAddr,
     sync::{
         Mutex,
         mpsc::{self, Receiver},
     },
-    thread,
 };
 use straumr_diagnostics::{Event, ServerPhase, set_observer};
 use straumr_server::{
@@ -18,33 +15,11 @@ use straumr_server::{
     blocking::{self, Decision},
     web::{self, App},
 };
+use straumr_test_support::limits::Limit;
 use straumr_test_support::{Peer, patience, read_head};
 
 mod support;
 use support::{Running, loopback, until_open, until_over};
-
-/// No thread starts for as long as this is there. Those that run stay.
-struct NoThreads(Rlimit);
-impl NoThreads {
-    /// None if the limit does not hold for whoever runs this, as for root.
-    fn begin() -> Option<Self> {
-        let before = getrlimit(Resource::Nproc);
-        let none = Rlimit {
-            current: Some(0),
-            maximum: before.maximum,
-        };
-        let limit = Self(before);
-        setrlimit(Resource::Nproc, none).unwrap();
-        let refused = thread::Builder::new().spawn(|| ()).err()?;
-        assert_eq!(refused.kind(), ErrorKind::WouldBlock, "{refused:?}");
-        Some(limit)
-    }
-}
-impl Drop for NoThreads {
-    fn drop(&mut self) {
-        setrlimit(Resource::Nproc, self.0).unwrap();
-    }
-}
 
 /// How many connections had a place as each of these was told.
 static TOLD: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
@@ -69,7 +44,7 @@ fn observe(event: Event) {
 fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAddr) {
     let listening = events.recv_timeout(patience()).unwrap();
     assert!(matches!(listening, ListenerEvent::Listening { .. }));
-    let Some(limit) = NoThreads::begin() else {
+    let Some(limit) = Limit::no_threads() else {
         straumr_test_support::skipped("the limit on threads does not hold for this user");
         return;
     };

@@ -20,7 +20,7 @@ straumr-diagnostics = { workspace = true, optional = true }
 # How a test waits. It is apart for the crates that this one is built on.
 straumr-test-wait.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }
-rustix = { workspace = true, features = ["event", "net"] }
+rustix = { workspace = true, features = ["event", "net", "process"] }
 socket2.workspace = true
 
 [lints]

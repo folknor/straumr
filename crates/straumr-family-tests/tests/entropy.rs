@@ -69,11 +69,26 @@ fn config(source: &Arc<dyn EntropySource>) -> ClientConfig {
 
 #[test]
 fn one_source_serves_every_crate_and_each_failed_draw_is_told_once() {
-    straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+    straumr_test_support::child::isolated(
+        "one_source_serves_every_crate_and_each_failed_draw_is_told_once",
+        exercise,
+    );
+}
+
+fn exercise() {
+    const CAP: usize = 32;
+    straumr_diagnostics::set_observer(|event| {
+        let mut events = EVENTS.lock().unwrap();
+        if events.len() < CAP {
+            events.push(event);
+        }
+    })
+    .unwrap();
     // That the SFTP session began and ended is no news of a draw, and its end can be told
     // from another thread.
     let told = || {
         let mut events = std::mem::take(&mut *EVENTS.lock().unwrap());
+        assert!(events.len() < CAP, "event capture filled");
         events
             .retain(|event| !matches!(event, Event::SftpStarted { .. } | Event::SftpEnded { .. }));
         events

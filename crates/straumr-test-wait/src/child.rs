@@ -84,6 +84,16 @@ fn drain(mut pipe: impl Read, token: String) -> (Vec<u8>, [bool; 2]) {
     (tail, seen)
 }
 
+/// Keep process-wide state separate even when a harness gains other tests.
+pub fn isolated(test: &str, work: impl FnOnce()) {
+    if enter(test, "isolated") {
+        work();
+        complete(test, "isolated");
+    } else {
+        run(&mut command(test, "isolated"), test, "isolated");
+    }
+}
+
 pub fn run(cmd: &mut Command, test: &str, case: &str) {
     let result = observe(cmd, test, case, patience(), true);
     assert!(result.status.success(), "{test}: {result:?}");

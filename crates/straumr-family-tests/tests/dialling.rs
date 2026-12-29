@@ -265,7 +265,7 @@ fn every_connector_waits_for_the_clients_pool() {
     let pool = DnsPool::new(NonZeroUsize::MIN);
     let (taken, is_taken) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
+    let released = Mutex::new(Some(released));
     let own = DialContext::new(DialOptions {
         dns: pool.clone(),
         ..DialOptions::default()
@@ -275,7 +275,11 @@ fn every_connector_waits_for_the_clients_pool() {
             // Said by the thread that is about to ask the system, which has the place.
             if wait == DialWait::Resolver {
                 taken.send(()).unwrap();
-                let _closed = released.lock().unwrap().recv();
+                let released = released.lock().unwrap().take().unwrap();
+                assert_eq!(
+                    released.recv_timeout(patience()),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
             }
         });
         let runtime = tokio::runtime::Builder::new_current_thread()

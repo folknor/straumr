@@ -2,7 +2,6 @@
 //!
 //! The limit holds for the whole process, so this file has only the one test.
 #![cfg(all(target_os = "linux", feature = "web", feature = "tokio"))]
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::{
     net::{SocketAddr, TcpListener},
     sync::mpsc::{self, Receiver},
@@ -13,24 +12,11 @@ use straumr_server::{
     ListenerEvent, ServerStats, Streak, blocking,
     web::{self, App, runtime},
 };
+use straumr_test_support::limits::without_descriptors;
 use straumr_test_support::patience;
 
 mod support;
 use support::until_open;
-
-/// What is open stays open. A few are left to the count, which is all taken: a `poll` for more
-/// sockets than the limit is refused as such.
-fn without_descriptors<T>(work: impl FnOnce() -> T) -> T {
-    let before = getrlimit(Resource::Nofile);
-    let none = Rlimit {
-        current: Some(3),
-        maximum: before.maximum,
-    };
-    setrlimit(Resource::Nofile, none).unwrap();
-    let done = work();
-    setrlimit(Resource::Nofile, before).unwrap();
-    done
-}
 
 fn recovers(
     events: &Receiver<ListenerEvent>,
@@ -84,6 +70,13 @@ fn recovers(
 
 #[test]
 fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
+    straumr_test_support::child::isolated(
+        "a_server_says_that_it_accepts_again_and_nothing_if_it_never_did",
+        exercise,
+    );
+}
+
+fn exercise() {
     let bound = || {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

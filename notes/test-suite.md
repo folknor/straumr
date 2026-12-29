@@ -55,20 +55,6 @@ Put exact-test selection and completion evidence in a small dependency-light chi
 
 Use one exit constant, pass an explicit test identity from the test harness, and require a child completion record tied to that identity in addition to the exit status. Keep the expected diagnostic checks and C locale. Use a supervised test peer with a deadline and bounded capture that continues draining both pipes. Test missing completion, wrong status, expected report, excess output and timeout with a controlled child. The actual Valgrind client request numbers and instruction sequence are an external ABI. Keep the positive and negative instrument tests as the independent check.
 
-## TST-004 - Changed process limits are not put back after a panic, and the helpers differ
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Process limit restoration differs between tests.** `tests/no_descriptors.rs::without_descriptors` restores the limit only after normal return. `tests/no_threads.rs::NoThreads` has a drop guard and checks whether the restriction took effect. Both isolate the experiment in a single-test binary, limiting the impact. The descriptor test also assumes descriptors zero through two are occupied. Use one scoped resource-limit guard with an effectiveness check and explicit handling of an unsupported host. Test restoration during a caught unwind in an isolated binary. Keep the process isolation.
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`tests/no_descriptors.rs` assumes descriptors 0 through 2 are occupied and that NSS needs another one. A closed standard descriptor leaves an available slot under a limit of three. A panic skips restoration. Keep process isolation, use a restoring guard and establish the actual descriptor precondition before attributing the outcome to glibc. Test the guard on early return. A deterministic injected failure remains necessary alongside this host test.
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Family no_descriptors restores the process file limit only on normal return. Entropy uses one process-wide observer and an unbounded event vector. Wiped credentials relies on the allocator's single-test convention. Enforce process-global tests in dedicated child entry points, restore mutable limits by guard, bound event capture and have the gate check binary isolation. Test panic restoration. In dialling the resolver callback holds the receiver mutex across recv. Move the receiver out of an Option first and give the wait a bound.
-
 ## TST-007 - Tests read the thread names of the system in several ways
 
 *Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
