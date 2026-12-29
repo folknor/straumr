@@ -1,5 +1,8 @@
 //! SFTP v3 messages and framing.
 mod codec;
+mod operation;
+pub use operation::Op;
+pub(crate) use operation::operations;
 mod extension;
 /// SFTP packet type numbers.
 #[allow(missing_docs)]

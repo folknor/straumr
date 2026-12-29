@@ -27,28 +27,6 @@ place is said in the hygiene accounts.
 
 # Protocol and session
 
-## SFT-001 - What an operation is, sends and returns is listed in several places
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Operation identity, projection and the account of a change are maintained independently.** `session::calls::define_calls!` pairs request variants with reply kinds, `proto/codec.rs` matches them again for Debug names, Op, extension and encoding, and `change.rs` maps Mutation to Op. `Client::ask`, `simple`, `simple_file` and `ask_step` take an independently constructed mutation and call. A mismatched path or request can compile and be reported as a different operation. OPEN, FSETSTAT, FSYNC, CLOSE, rename and remove have multiple construction sites. Make a typed operation produce its wire request and its owned account together, including the distinct path displayed for atomic publication. Derive the operation metadata from a single declaration and have queueing return the operation it recorded. Keep byte vectors independent. Test the emitted request against the account for every mutation, including both operands. The special bounded READ macro is a useful existing precedent.
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-There are 23 request variants. The independent inventories are `proto/kinds.rs`, the constants in `proto/extension.rs`, `Request`, its Debug names, `operation`, `extension` and `encode_body` in `proto/codec.rs`, `error.rs::Op` and its Display, and `session.rs::calls::define_calls!`. The latter already generates the expectation and projection together, including a special rule tying READ to its length. It cannot require a row for a new Request. `Expect`, `Answer` and `Session::accept` then describe the permitted result shapes. Cleanup independently supplies `Request::Close` and `Expect::Status` in `close_abandoned`.
-
-The current rows agree. The dangerous default is `Request::extension` returning None for everything unlisted. Extended body arms omit the header because a separate branch wrote it. Missing one row can therefore lose both the capability requirement and the packet header. Conversely the extension check at admission and the encoder's use of that same extension are good reuse.
-
-Move Op to the protocol. Extend the call declaration into a closed operation definition with the variant, arguments, display spelling, required header (ordinary opcode or named versioned extension), payload writer and success shape. Derive the raw request, typed constructor, operation and header from it. Emit the header once. Require exhaustive shape validation and compile-time uniqueness of ordinary opcodes and extension selectors. Carry READ's bound in its shape. Have cleanup submit the same close call with a discard disposition. Keep hand-written payload order and independently spelled wire fixtures, especially for SYMLINK. The important property of 80782dea is that adding a case forces every relevant answer.
-
-On input, `Message::decode_reusing` admits a numeric range plus EXTENDED_REPLY, then treats the wildcard as extended. These agree only for today's contiguous range. Decode a closed inbound tag once, with an explicit ExtendedReply arm. Similarly `ATTR_KNOWN`, the encode presence array, the subsequent writes and the decode flag tests independently associate flags with ordered fields. Derive the mask and both walks from one ordered field description, retaining the deliberate difference between reported and settable mode bits. `Message::decode` and `message_length` also independently define a valid body length. Share a checked body length, keeping the login-text diagnostic specific to framing.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`error::Op` is defined among failures. `proto/codec.rs::Request::operation` determines the ticket's operation. `change.rs::Mutation::operation` independently assigns operations to changes. `Client::wait` returns the ticket's identity for ordinary calls, while `Client::refusal` uses the mutation's, and the atomic commit refusal uses `Entry::operation` via the mutation. `Client::ask` and `client/atomic.rs::ask_step` accept a mutation and a call separately. The pairings in the client, path methods and atomic upload agree where inspected. A wrong pairing can still compile because erasing the reply leaves no relation between the two. Choosing the public destination for an atomic refusal is a separate, intentional path decision.
-
-Move operation identity to the protocol. Give each changing request one constructor that produces its call and change record together, deriving the operation once. Keep the operation with the recorded request after the ticket goes away. Make the common description supply the display name and extension requirement too. `Request::extension` currently has a wildcard for all ordinary requests. The encoder already consumes its answer, so there is no competing extension lookup in that encoder.
-
 ## SFT-007 - Ids of sessions, requests, changes and positions are plain numbers
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*

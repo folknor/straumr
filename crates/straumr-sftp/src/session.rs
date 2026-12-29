@@ -154,7 +154,7 @@ pub mod calls {
         ($(
             #[$doc:meta]
             fn $name:ident $(<$lifetime:lifetime>)? ($($arg:ident: $ty:ty),* $(,)?)
-            -> $call:ty; $variant:ident $fields:tt => $kind:ident;
+            -> $call:ty; $variant:ident $fields:tt => $kind:ident, $label:literal, $header:ident($tag:ident);
         )*) => {$(
             #[$doc]
             pub fn $name $(<$lifetime>)? ($($arg: $ty),*) -> $call {
@@ -168,99 +168,7 @@ pub mod calls {
         };
     }
 
-    define_calls! {
-        /// Build the open operation.
-        fn open<'a>(path: &'a RemotePath, options: OpenOptions, attrs: &'a Attrs) -> Call<'a, Handle>;
-            Open { path, options, attrs } => Handle;
-
-        /// Build the close operation.
-        fn close<'a>(handle: &'a Handle) -> Call<'a, ()>;
-            Close { handle } => Status;
-
-        /// Read a nonempty chunk. EOF yields `None`.
-        fn read<'a>(handle: &'a Handle, offset: u64, len: u32) -> Call<'a, Option<Vec<u8>>>;
-            Read { handle, offset, len } => Data;
-
-        /// Build the write operation.
-        fn write<'a>(handle: &'a Handle, offset: u64, data: &'a [u8]) -> Call<'a, ()>;
-            Write { handle, offset, data } => Status;
-
-        /// Build the lstat operation.
-        fn lstat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
-            Lstat { path } => Attrs;
-
-        /// Build the fstat operation.
-        fn fstat<'a>(handle: &'a Handle) -> Call<'a, Attrs>;
-            Fstat { handle } => Attrs;
-
-        /// Build the set stat operation.
-        fn set_stat<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
-            SetStat { path, attrs } => Status;
-
-        /// Build the fset stat operation.
-        fn fset_stat<'a>(handle: &'a Handle, attrs: &'a Attrs) -> Call<'a, ()>;
-            FsetStat { handle, attrs } => Status;
-
-        /// Build the open dir operation.
-        fn open_dir<'a>(path: &'a RemotePath) -> Call<'a, Handle>;
-            OpenDir { path } => Handle;
-
-        /// Read a batch. EOF and an empty batch both yield `None`.
-        fn read_dir<'a>(handle: &'a Handle) -> Call<'a, Option<Vec<Name>>>;
-            ReadDir { handle } => Name;
-
-        /// Build the remove operation.
-        fn remove<'a>(path: &'a RemotePath) -> Call<'a, ()>;
-            Remove { path } => Status;
-
-        /// Build the mkdir operation.
-        fn mkdir<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
-            Mkdir { path, attrs } => Status;
-
-        /// Build the rmdir operation.
-        fn rmdir<'a>(path: &'a RemotePath) -> Call<'a, ()>;
-            Rmdir { path } => Status;
-
-        /// Build the real path operation.
-        fn real_path<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
-            RealPath { path } => OneName;
-
-        /// Build the stat operation.
-        fn stat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
-            Stat { path } => Attrs;
-
-        /// Build the rename operation.
-        fn rename<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
-            Rename(paths) => Status;
-
-        /// Build the read link operation.
-        fn read_link<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
-            ReadLink { path } => OneName;
-
-        /// Build the symlink operation.
-        fn symlink<'a>(target: &'a SymlinkTarget, link: &'a RemotePath) -> Call<'a, ()>;
-            Symlink { target, link } => Status;
-
-        /// Build the posix rename operation.
-        fn posix_rename<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
-            PosixRename(paths) => Status;
-
-        /// Build the fsync operation.
-        fn fsync<'a>(handle: &'a Handle) -> Call<'a, ()>;
-            Fsync { handle } => Status;
-
-        /// Build the stat vfs operation.
-        fn stat_vfs<'a>(path: &'a RemotePath) -> Call<'a, StatVfs>;
-            StatVfs { path } => StatVfs;
-
-        /// Build the hard link operation.
-        fn hard_link<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
-            HardLink(paths) => Status;
-
-        /// Build the limits operation.
-        fn limits() -> Call<'static, Limits>;
-            Limits {} => Limits;
-    }
+    crate::proto::operations!(define_calls);
 }
 /// The reply a request may get, besides a status that reports a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

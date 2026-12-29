@@ -6,12 +6,13 @@
 //! as its fields, because bytes left over mean the two sides disagree.
 
 use super::kinds::{self as kind, *};
+use super::operation::Header;
 use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
 use crate::error::{Error, Result, Violation, protocol};
 use crate::limits::SPARE_DATA;
 pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
 use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
-use crate::{ForeignText, Limit, Op, PathPair, RemotePath, SymlinkTarget};
+use crate::{ForeignText, Limit, PathPair, RemotePath, SymlinkTarget};
 use std::fmt;
 
 /// The bytes of a message's length prefix.
@@ -279,44 +280,11 @@ impl fmt::Debug for Hidden {
 }
 
 impl Request<'_> {
-    /// The operation reported when the server refuses this request.
-    pub fn operation(&self) -> Op {
-        match self {
-            Self::Open { .. } => Op::Open,
-            Self::Close { .. } => Op::Close,
-            Self::Read { .. } => Op::Read,
-            Self::Write { .. } => Op::Write,
-            Self::Lstat { .. } => Op::Lstat,
-            Self::Fstat { .. } => Op::Fstat,
-            Self::SetStat { .. } => Op::SetStat,
-            Self::FsetStat { .. } => Op::FsetStat,
-            Self::OpenDir { .. } => Op::OpenDir,
-            Self::ReadDir { .. } => Op::ReadDir,
-            Self::Remove { .. } => Op::Remove,
-            Self::Mkdir { .. } => Op::Mkdir,
-            Self::Rmdir { .. } => Op::Rmdir,
-            Self::RealPath { .. } => Op::RealPath,
-            Self::Stat { .. } => Op::Stat,
-            Self::Rename(_) => Op::Rename,
-            Self::ReadLink { .. } => Op::ReadLink,
-            Self::Symlink { .. } => Op::Symlink,
-            Self::PosixRename(_) => Op::PosixRename,
-            Self::Fsync { .. } => Op::Fsync,
-            Self::StatVfs { .. } => Op::StatVfs,
-            Self::HardLink(_) => Op::HardLink,
-            Self::Limits => Op::Limits,
-        }
-    }
-
     /// The extension the server must advertise before this request is queued.
     pub fn extension(&self) -> Option<Extension> {
-        match self {
-            Self::PosixRename(_) => Some(Extension::POSIX_RENAME),
-            Self::HardLink(_) => Some(Extension::HARDLINK),
-            Self::Fsync { .. } => Some(Extension::FSYNC),
-            Self::StatVfs { .. } => Some(Extension::STATVFS),
-            Self::Limits => Some(Extension::LIMITS),
-            _ => None,
+        match self.operation().header() {
+            Header::Extension(extension) => Some(extension),
+            Header::Standard(_) => None,
         }
     }
 
@@ -343,9 +311,12 @@ impl Request<'_> {
 
     fn encode_body(&self, id: u32, out: &mut RequestBody<'_>) -> Result<()> {
         use Request as R;
-        if let Some(extension) = self.extension() {
-            out.head(kind::EXTENDED, id)?;
-            out.bytes(extension.name.as_bytes())?;
+        match self.operation().header() {
+            Header::Standard(tag) => out.head(tag, id)?,
+            Header::Extension(extension) => {
+                out.head(kind::EXTENDED, id)?;
+                out.bytes(extension.name.as_bytes())?;
+            }
         }
         match *self {
             R::Open {
@@ -353,7 +324,6 @@ impl Request<'_> {
                 options,
                 attrs,
             } => {
-                out.head(kind::OPEN, id)?;
                 out.bytes(path.as_bytes())?;
                 out.u32(options.flags())?;
                 attrs.encode(out)
@@ -363,7 +333,6 @@ impl Request<'_> {
                 offset,
                 len,
             } => {
-                out.head(kind::READ, id)?;
                 out.bytes(handle.as_bytes())?;
                 out.u64(offset)?;
                 out.u32(len)?;
@@ -374,73 +343,37 @@ impl Request<'_> {
                 offset,
                 data,
             } => {
-                out.head(kind::WRITE, id)?;
                 out.bytes(handle.as_bytes())?;
                 out.u64(offset)?;
                 out.bytes(data)
             }
             R::SetStat { path, attrs } => {
-                out.head(kind::SETSTAT, id)?;
                 out.bytes(path.as_bytes())?;
                 attrs.encode(out)
             }
             R::FsetStat { handle, attrs } => {
-                out.head(kind::FSETSTAT, id)?;
                 out.bytes(handle.as_bytes())?;
                 attrs.encode(out)
             }
             R::Mkdir { path, attrs } => {
-                out.head(kind::MKDIR, id)?;
                 out.bytes(path.as_bytes())?;
                 attrs.encode(out)
             }
-            R::Close { handle } => {
-                out.head(kind::CLOSE, id)?;
-                out.bytes(handle.as_bytes())
-            }
-            R::Lstat { path } => {
-                out.head(kind::LSTAT, id)?;
-                out.bytes(path.as_bytes())
-            }
-            R::Fstat { handle } => {
-                out.head(kind::FSTAT, id)?;
-                out.bytes(handle.as_bytes())
-            }
-            R::OpenDir { path } => {
-                out.head(kind::OPENDIR, id)?;
-                out.bytes(path.as_bytes())
-            }
-            R::ReadDir { handle } => {
-                out.head(kind::READDIR, id)?;
-                out.bytes(handle.as_bytes())
-            }
-            R::Remove { path } => {
-                out.head(kind::REMOVE, id)?;
-                out.bytes(path.as_bytes())
-            }
-            R::Rmdir { path } => {
-                out.head(kind::RMDIR, id)?;
-                out.bytes(path.as_bytes())
-            }
-            R::RealPath { path } => {
-                out.head(kind::REALPATH, id)?;
-                out.bytes(path.as_bytes())
-            }
-            R::Stat { path } => {
-                out.head(kind::STAT, id)?;
-                out.bytes(path.as_bytes())
-            }
-            R::ReadLink { path } => {
-                out.head(kind::READLINK, id)?;
-                out.bytes(path.as_bytes())
-            }
+            R::Close { handle } => out.bytes(handle.as_bytes()),
+            R::Lstat { path } => out.bytes(path.as_bytes()),
+            R::Fstat { handle } => out.bytes(handle.as_bytes()),
+            R::OpenDir { path } => out.bytes(path.as_bytes()),
+            R::ReadDir { handle } => out.bytes(handle.as_bytes()),
+            R::Remove { path } => out.bytes(path.as_bytes()),
+            R::Rmdir { path } => out.bytes(path.as_bytes()),
+            R::RealPath { path } => out.bytes(path.as_bytes()),
+            R::Stat { path } => out.bytes(path.as_bytes()),
+            R::ReadLink { path } => out.bytes(path.as_bytes()),
             R::Rename(PathPair { from, to }) => {
-                out.head(kind::RENAME, id)?;
                 out.bytes(from.as_bytes())?;
                 out.bytes(to.as_bytes())
             }
             R::Symlink { target, link } => {
-                out.head(kind::SYMLINK, id)?;
                 out.bytes(target.as_bytes())?;
                 out.bytes(link.as_bytes())
             }
@@ -564,12 +497,26 @@ impl Message {
                 extensions,
             });
         }
-        if !(kind::STATUS..=kind::ATTRS).contains(&kind) && kind != kind::EXTENDED_REPLY {
-            return Err(protocol(Violation::MessageType(kind)));
+        enum Tag {
+            Status,
+            Handle,
+            Data,
+            Name,
+            Attrs,
+            Extended,
         }
+        let tag = match kind {
+            kind::STATUS => Tag::Status,
+            kind::HANDLE => Tag::Handle,
+            kind::DATA => Tag::Data,
+            kind::NAME => Tag::Name,
+            kind::ATTRS => Tag::Attrs,
+            kind::EXTENDED_REPLY => Tag::Extended,
+            _ => return Err(protocol(Violation::MessageType(kind))),
+        };
         let id = r.u32()?;
-        let reply = match kind {
-            kind::STATUS => {
+        let reply = match tag {
+            Tag::Status => {
                 let code = StatusCode::from_raw(r.u32()?);
                 // Old servers leave out the language, or the text as well.
                 let mut message = Vec::new();
@@ -581,21 +528,21 @@ impl Message {
                 }
                 Reply::Status(Status { code, message })
             }
-            kind::HANDLE => {
+            Tag::Handle => {
                 let handle = r.bytes()?;
                 if handle.len() > MAX_HANDLE {
                     return Err(protocol(Violation::HandleTooLong));
                 }
                 Reply::Handle(Handle(handle.to_vec()))
             }
-            kind::DATA => {
+            Tag::Data => {
                 let bytes = r.bytes()?;
                 let mut data = spare.pop().unwrap_or_default();
                 data.clear();
                 data.extend_from_slice(bytes);
                 Reply::Data(data)
             }
-            kind::NAME => {
+            Tag::Name => {
                 let count = r.u32()?;
                 let mut names = Vec::new();
                 for _ in 0..count {
@@ -607,8 +554,8 @@ impl Message {
                 }
                 Reply::Name(names)
             }
-            kind::ATTRS => Reply::Attrs(Attrs::decode(&mut r)?),
-            _ => Reply::Extended(std::mem::take(&mut r.0).to_vec()),
+            Tag::Attrs => Reply::Attrs(Attrs::decode(&mut r)?),
+            Tag::Extended => Reply::Extended(std::mem::take(&mut r.0).to_vec()),
         };
         r.finish()?;
         Ok(Message::Reply { id, reply })
