@@ -15,7 +15,17 @@ fn aborted_load_reports_all_skips_once() {
     let (report, events) = observed(|| store.add_native_roots_from(Some(&missing), Some(&[])));
     assert!(report.source_error.is_some());
     assert_eq!(report.skipped.len(), 1);
-    assert_eq!(events, [TlsInstalledRootsSkipped { count: 1 }]);
+    assert_eq!(
+        events,
+        [TlsInstalledRootsSkipped {
+            count: 1,
+            load: straumr_diagnostics::TlsRootLoad {
+                unreadable: 1,
+                aborted: true,
+                ..Default::default()
+            }
+        }]
+    );
 
     let bundle = scratch.path().join("bundle.pem");
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
@@ -26,7 +36,19 @@ fn aborted_load_reports_all_skips_once() {
     assert_eq!(report.loaded, 0);
     assert!(store.is_empty());
     assert_eq!(report.skipped.len(), 2);
-    assert_eq!(events, [TlsInstalledRootsSkipped { count: 2 }]);
+    assert_eq!(
+        events,
+        [TlsInstalledRootsSkipped {
+            count: 2,
+            load: straumr_diagnostics::TlsRootLoad {
+                bundle: 1,
+                unreadable: 1,
+                refused: 1,
+                aborted: true,
+                ..Default::default()
+            }
+        }]
+    );
 }
 
 #[test]
@@ -765,4 +787,87 @@ fn installed_roots_search_order() {
             "/etc/openssl/certs"
         ])
     );
+}
+
+#[test]
+fn aggregate_limits_roll_back_after_a_good_bundle() {
+    let space = straumr_test_support::Scratch::new("installed-budget");
+    let dir = space.path();
+    let bundle = dir.join("roots.pem");
+    let text = pem();
+    std::fs::write(&bundle, &text).unwrap();
+    std::fs::write(dir.join("12345678.0"), &text).unwrap();
+    let plan = RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_owned()]));
+    // Two selected locations and both directory entries, including the non-hash.
+    let exact = Budget {
+        bytes: 2 * text.len() as u64,
+        entries: 4,
+        certificates: 2,
+    };
+    for (budget, limit) in [
+        (
+            Budget {
+                bytes: exact.bytes - 1,
+                ..exact
+            },
+            RootLimit::Bytes,
+        ),
+        (
+            Budget {
+                entries: 3,
+                ..exact
+            },
+            RootLimit::Entries,
+        ),
+        (
+            Budget {
+                certificates: 1,
+                ..exact
+            },
+            RootLimit::Certificates,
+        ),
+    ] {
+        let mut store = RootCertStore::new();
+        let out = transaction::run(&mut store, &plan, RootRequirement::Aggregate, budget);
+        assert!(matches!(out.stopped,Some(SkipReason::LoadLimit(got)) if got==limit));
+        assert!(store.is_empty() && out.outcome().is_err());
+        assert_eq!((out.rolled_back, out.accepted, out.loaded), (1, 0, 0));
+    }
+    let out = transaction::run(
+        &mut RootCertStore::new(),
+        &plan,
+        RootRequirement::EachNamed,
+        exact,
+    );
+    assert_eq!(out.outcome().unwrap(), 1);
+    assert_eq!((out.summary.bundle, out.summary.directories), (1, 1));
+}
+
+#[test]
+fn named_sources_can_be_required_and_failure_samples_are_bounded() {
+    let space = straumr_test_support::Scratch::new("installed-required");
+    let dir = space.path();
+    let bad = dir.join("bad");
+    let good = dir.join("12345678.0");
+    let count = crate::x509::limits::ROOT_LOAD_DETAILS + 3;
+    let block = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    std::fs::write(&bad, block.repeat(count)).unwrap();
+    std::fs::write(&good, pem()).unwrap();
+    let mut store = RootCertStore::new();
+    let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_owned()]));
+    let out = plan.load_with(&mut store, RootRequirement::EachNamed);
+    assert!(matches!(out.stopped, Some(SkipReason::RequiredSource)));
+    assert!(store.is_empty());
+    let out = plan.load(&mut store);
+    assert_eq!(out.outcome().unwrap(), 1);
+    assert_eq!(out.skipped_count(), count);
+    assert_eq!(out.skipped.len(), crate::x509::limits::ROOT_LOAD_DETAILS);
+    assert_eq!((out.summary.bundle, out.summary.directories), (0, 1));
+    let usual = RootPlan {
+        files: Selection::Usual(alloc::vec![bad, good]),
+        dirs: Selection::Disabled,
+    };
+    let out = usual.load(&mut RootCertStore::new());
+    assert_eq!(out.sources.len(), 1);
+    assert!(out.outcome().is_err());
 }

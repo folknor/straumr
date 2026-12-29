@@ -91,3 +91,13 @@ pub(super) const HOSTS: usize = 4096;
 pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 /// All generated key sizes must fit this verification ceiling.
 pub(crate) const MAX_RSA_BITS: u32 = 8192;
+
+/// Aggregate work across the bundle and every selected directory.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) const ROOT_LOAD_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) const ROOT_LOAD_ENTRIES: usize = 65_536;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) const ROOT_LOAD_CERTIFICATES: usize = 16_384;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub(crate) const ROOT_LOAD_DETAILS: usize = 64;

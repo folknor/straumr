@@ -1,4 +1,58 @@
 use super::Certificates;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootLimit {
+    Entries,
+    Bytes,
+    Certificates,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootRequirement {
+    /// One usable certificate anywhere in the selection suffices.
+    Aggregate,
+    /// Also require one from each explicitly named file and directory.
+    EachNamed,
+}
+
+#[derive(Clone, Copy)]
+struct Budget {
+    entries: usize,
+    bytes: u64,
+    certificates: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        use crate::x509::limits::*;
+        Self {
+            entries: ROOT_LOAD_ENTRIES,
+            bytes: ROOT_LOAD_BYTES,
+            certificates: ROOT_LOAD_CERTIFICATES,
+        }
+    }
+}
+
+impl NativeRoots {
+    fn skip(&mut self, path: &Path, index: Option<usize>, reason: SkipReason) {
+        match reason {
+            SkipReason::Io(_)
+            | SkipReason::NotAFile
+            | SkipReason::NoHashedFiles
+            | SkipReason::TooLarge { .. } => self.summary.unreadable += 1,
+            SkipReason::Refused(_) => self.summary.refused += 1,
+            _ => self.summary.malformed += 1,
+        }
+        if self.skipped.len() < crate::x509::limits::ROOT_LOAD_DETAILS {
+            self.skipped.push(Skipped {
+                path: path.to_path_buf(),
+                index,
+                reason,
+            });
+        }
+    }
+}
+
 use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
 use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
@@ -61,10 +115,19 @@ enum Selection<T> {
 
 /// A snapshot of the installed root locations. Inspect the search order
 /// without opening a file. Loading the plan again reads the files again.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RootPlan {
     files: Selection<PathBuf>,
     dirs: Selection<Vec<PathBuf>>,
+}
+
+impl core::fmt::Debug for RootPlan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RootPlan")
+            .field("files", &self.files().len())
+            .field("directories", &self.directories().len())
+            .finish()
+    }
 }
 
 impl RootPlan {
@@ -144,6 +207,15 @@ impl RootPlan {
 
     /// Load this selection into a store. Resolve relative paths with
     /// [Self::relative_to] first to keep them fixed across reloads.
+    pub fn load_with(
+        &self,
+        store: &mut RootCertStore,
+        requirement: RootRequirement,
+    ) -> NativeRoots {
+        transaction::run(store, self, requirement, Budget::default())
+    }
+
+    /// Require a usable certificate anywhere in the selection.
     pub fn load(&self, store: &mut RootCertStore) -> NativeRoots {
         load(store, self)
     }

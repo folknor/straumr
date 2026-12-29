@@ -76,9 +76,16 @@ An explicitly selected directory with no hash names adds one
 `SkipReason::NoHashedFiles` entry to the native roots report, even when a
 separate bundle loads successfully.
 
-A load that skipped anything also reports how much to `straumr-diagnostics` (if enabled),
-with `TlsInstalledRootsSkipped`, whichever function it was. What was skipped and why is
-in the report that `add_native_roots_reporting()` and `add_native_roots_from()` return.
+By default `RootRequirement::Aggregate` accepts any usable source among those
+read. Use `plan.load_with(&mut roots, RootRequirement::EachNamed)` to require
+a usable root in each explicitly named file and directory. A load examines up
+to 65,536 locations and directory entries, reads up to 64 MiB and tries up to
+16,384 certificates, counting duplicates. Exceeding any limit rolls back the
+whole load.
+
+The report retains the first 64 failures. `skipped_count()` includes every skip.
+`TlsInstalledRootsSkipped` reports whether the load aborted, usable occurrences
+from bundles and directories, and counts of read, format and admission failures.
 
 A file is PEM text with any number of certificates, or one certificate in DER. A DER file that is damaged or
 refused is not searched for PEM.
@@ -501,7 +508,7 @@ The rule is part of the policy: set it with `issuers(...)` on a `ClientPolicy` o
 `ServerPolicy`, before the configuration is made from it. A configuration keeps its policy, also
 through `to_builder()`. `TlsPolicy::with_client_policy(...)` takes the policy for HTTP, proxies and
 WebSockets, and the configurations from `TlsPolicy::custom` bring their own. A `CertificatePolicy`,
-which has no such policy, has `with_issuer_policy(...)`.
+checks `with_issuer_policy(...)` against `with_signature_policy(...)` in either order. Both return a `Result`.
 
 - It judges every issuer on the path, including the trust anchor (even if not
   sent by the peer), and never the peer's own leaf key, exact pins, or

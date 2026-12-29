@@ -88,8 +88,8 @@ pub use tls::{
     TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode,
 };
 pub use tls_events::{
-    CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsSystemVerdict,
-    TlsVerifierLimit,
+    CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsRootLoad,
+    TlsSystemVerdict, TlsVerifierLimit,
 };
 pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
 

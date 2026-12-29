@@ -207,18 +207,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 # Stores and roots
 
-## CERT-073 - Counts alone hide a partial load and a rollback
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`native::load` reports the same `TlsInstalledRootsSkipped { count }` for a completed load with one bad block and a load aborted by one missing file. The count excludes otherwise usable entries discarded on rollback. The tests in `roots/native/tests.rs::aborted_load_reports_all_skips_once` pin that meaning. A readable but unusable explicitly chosen file can be masked by one good default directory. The first readable default bundle ends the file search even when it contributes nothing. These are actual selection rules. A caller asking only for `configured()` may see success and one warning with no indication of which source contributed trust.
-
-Give each load a bounded summary with outcome, source class, usable count and skip categories. Allow an explicit source to be required to supply a usable certificate. Keep the present aggregate rule available by name. Test a malformed explicit file with a usable directory and two readable default bundles where only the second has a usable certificate. Check event contents with `straumr_test_support::observed`.
-
-## CERT-077 - The limits on root files do not bound a load
-
-Directory entries are now filtered during enumeration, with errors preserved. Individual files are bounded. The transaction still needs aggregate limits on entries examined, bytes, roots and retained failure details. Roll back on exhaustion. Count every refusal even when retaining bounded samples, and test with small injected limits.
-
 # Verifiers of Windows and macOS
 
 ## CERT-082 - macOS does not say why a decision was left to it

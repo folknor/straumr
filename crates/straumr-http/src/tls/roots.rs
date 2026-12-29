@@ -330,7 +330,12 @@ mod tests {
         static LOGGER: Lock<Option<Logger>> = Lock::new(None);
         // The only observer of the unit tests.
         straumr_diagnostics::set_observer(|event| {
-            if event == (TlsInstalledRootsSkipped { count: 4711 }) {
+            if event
+                == (TlsInstalledRootsSkipped {
+                    count: 4711,
+                    load: Default::default(),
+                })
+            {
                 let logger = LOGGER.lock().take();
                 logger.into_iter().for_each(|logger| logger());
             }
@@ -347,7 +352,10 @@ mod tests {
                 tell.send(got).unwrap();
             }));
             let load = move || {
-                straumr_diagnostics::report!(TlsInstalledRootsSkipped { count: 4711 });
+                straumr_diagnostics::report!(TlsInstalledRootsSkipped {
+                    count: 4711,
+                    load: Default::default()
+                });
                 if works_out { works() } else { fails() }
             };
             let got = watched(patience(), move || block_on(same.get(load)));

@@ -143,3 +143,15 @@ pub enum StapleRejection {
     /// It is authentic, and the responder does not know the certificate.
     StatusUnknown,
 }
+
+/// Installed root load totals, including occurrences later rolled back.
+/// Source counts include duplicate usable certificates. No paths are recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlsRootLoad {
+    pub bundle: usize,
+    pub directories: usize,
+    pub unreadable: usize,
+    pub malformed: usize,
+    pub refused: usize,
+    pub aborted: bool,
+}

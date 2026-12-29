@@ -209,7 +209,16 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
         report.skipped.len()
     });
     assert_eq!(count, 2);
-    assert_eq!(told, [Event::TlsInstalledRootsSkipped { count }]);
+    assert_eq!(
+        told,
+        [Event::TlsInstalledRootsSkipped {
+            count,
+            load: straumr_diagnostics::TlsRootLoad {
+                refused: 2,
+                ..Default::default()
+            }
+        }]
+    );
 }
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]

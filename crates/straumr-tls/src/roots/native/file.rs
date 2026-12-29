@@ -1,6 +1,7 @@
 //! Bounded regular-file reads and decoding of installed roots.
 use super::*;
 /// Bound reads even if a file grows after the metadata check.
+#[cfg(test)]
 pub(super) fn read_root_file(path: &Path, limit: u64) -> Result<Vec<u8>, SkipReason> {
     read_with(path, limit, open_root)
 }
@@ -18,9 +19,19 @@ pub(super) fn open_root(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+#[cfg(test)]
 pub(super) fn read_with(
     path: &Path,
     limit: u64,
+    open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> Result<Vec<u8>, SkipReason> {
+    read(path, limit, &mut Budget::default(), open)
+}
+
+pub(super) fn read(
+    path: &Path,
+    limit: u64,
+    left: &mut Budget,
     open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
 ) -> Result<Vec<u8>, SkipReason> {
     use std::io::Read;
@@ -39,8 +50,16 @@ pub(super) fn read_with(
             observed: metadata.len(),
         });
     }
+    if metadata.len() > left.bytes {
+        return Err(SkipReason::LoadLimit(RootLimit::Bytes));
+    }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+    let result = file.take(limit.min(left.bytes) + 1).read_to_end(&mut bytes);
+    left.bytes = left
+        .bytes
+        .checked_sub(bytes.len() as u64)
+        .ok_or(SkipReason::LoadLimit(RootLimit::Bytes))?;
+    result.map_err(io)?;
     if bytes.len() as u64 > limit {
         return Err(SkipReason::TooLarge {
             limit,
@@ -64,53 +83,63 @@ fn is_der(bytes: &[u8]) -> bool {
 }
 
 /// Every PEM certificate in a file, or the file as one DER certificate.
+#[cfg(test)]
 pub(super) fn add_file(
     store: &mut RootCertStore,
     out: &mut NativeRoots,
     path: &Path,
     bytes: &[u8],
 ) {
-    let mut skip = |index, reason| {
-        out.skipped.push(Skipped {
-            path: path.to_path_buf(),
-            index,
-            reason,
-        });
-    };
-    // The store knows by its bytes a root that it has. One that it refuses is
-    // reported at every occurrence.
-    let mut add = |der: &[u8]| -> Result<(), crate::tls::StoreError> {
-        let before = store.len();
-        store.admit(der, crate::tls::pki::Origin::Bundle)?;
-        out.accepted += 1;
-        out.loaded += store.len() - before;
-        Ok(())
-    };
-    // OpenSSL takes a DER file in a hashed directory too.
+    decode(store, out, path, bytes, &mut Budget::default()).unwrap();
+}
+
+pub(super) fn decode(
+    store: &mut RootCertStore,
+    out: &mut NativeRoots,
+    path: &Path,
+    bytes: &[u8],
+    left: &mut Budget,
+) -> Result<(), SkipReason> {
+    let mut add =
+        |out: &mut NativeRoots, index, der: Result<&[u8], SkipReason>| -> Result<(), SkipReason> {
+            left.certificates = left
+                .certificates
+                .checked_sub(1)
+                .ok_or(SkipReason::LoadLimit(RootLimit::Certificates))?;
+            match der.and_then(|der| {
+                store
+                    .admit(der, crate::tls::pki::Origin::Bundle)
+                    .map_err(SkipReason::Refused)
+            }) {
+                Ok(admission) => {
+                    out.accepted += 1;
+                    out.loaded += usize::from(admission == crate::tls::pki::Admission::Inserted);
+                }
+                Err(reason) => out.skip(path, index, reason),
+            }
+            Ok(())
+        };
     if is_der(bytes) {
-        if let Err(e) = add(bytes) {
-            skip(None, SkipReason::Refused(e));
-        }
-        return;
+        return add(out, None, Ok(bytes));
     }
-    // The text between the certificates can be in any encoding. A character that
-    // is replaced here inside a block makes that block malformed.
     let decoded = alloc::string::String::from_utf8_lossy(bytes);
     let mut blocks = Certificates::new(&decoded);
-    for (index, decoded) in blocks.by_ref() {
-        let result = decoded
-            .map_err(SkipReason::Pem)
-            .and_then(|der| add(&der).map_err(SkipReason::Refused));
-        if let Err(reason) = result {
-            skip(Some(index), reason);
-        }
+    for (index, der) in blocks.by_ref() {
+        add(
+            out,
+            Some(index),
+            der.as_deref().map_err(|err| SkipReason::Pem(err.clone())),
+        )?;
     }
     if blocks.no_certificate().is_some() {
-        // Nothing is replaced in what is text to begin with.
-        let reason = match decoded {
-            Cow::Borrowed(_) => SkipReason::NoCertificate,
-            Cow::Owned(_) => SkipReason::UnknownFormat,
-        };
-        skip(None, reason);
+        out.skip(
+            path,
+            None,
+            match decoded {
+                Cow::Borrowed(_) => SkipReason::NoCertificate,
+                Cow::Owned(_) => SkipReason::UnknownFormat,
+            },
+        );
     }
+    Ok(())
 }

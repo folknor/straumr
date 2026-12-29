@@ -695,6 +695,7 @@ events! {
     /// only they vouch for is not trusted.
     TlsInstalledRootsSkipped {
         count: usize,
+        load: TlsRootLoad,
     },
     /// A configuration was built that hands the secrets of its connections to a key
     /// log. Whoever has them can read the traffic.

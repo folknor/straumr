@@ -498,7 +498,11 @@ pub struct NativeRoots {
     pub rolled_back: usize,
     /// Files and directories that were read, whether or not they held roots.
     pub sources: alloc::vec::Vec<std::path::PathBuf>,
-    /// What was left out, and why.
+    /// Counts by source and cause, including failures beyond the sample.
+    pub summary: straumr_diagnostics::TlsRootLoad,
+    /// Why loading stopped short of the selected sources.
+    pub stopped: Option<SkipReason>,
+    /// First 64 failures in encounter order.
     pub skipped: alloc::vec::Vec<Skipped>,
     /// A source that was named explicitly and cannot be read. Nothing was added
     /// then.
@@ -546,6 +550,10 @@ impl core::fmt::Debug for Skipped {
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum SkipReason {
+    /// A transaction exhausted its aggregate allowance.
+    LoadLimit(RootLimit),
+    /// An explicitly required source contained no usable certificate.
+    RequiredSource,
     /// It cannot be read.
     Io(alloc::sync::Arc<std::io::Error>),
     /// The source is not a regular file.
@@ -584,6 +592,8 @@ impl core::fmt::Debug for SkipReason {
 impl SkipReason {
     fn name(&self) -> &'static str {
         match self {
+            Self::LoadLimit(_) => "LoadLimit",
+            Self::RequiredSource => "RequiredSource",
             Self::Io(_) => "Io",
             Self::NotAFile => "NotAFile",
             Self::NoHashedFiles => "NoHashedFiles",
@@ -600,6 +610,10 @@ impl SkipReason {
 impl core::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::LoadLimit(limit) => {
+                return write!(f, "installed roots exceeded the {limit:?} limit");
+            }
+            Self::RequiredSource => "required root source supplied no usable certificate",
             Self::Io(_) => "it cannot be read",
             Self::NotAFile => "expected a regular root file",
             Self::NoHashedFiles => "no hashed root files in directory (run c_rehash)",
@@ -764,7 +778,7 @@ impl core::fmt::Display for RootsError {
                     return write!(
                         f,
                         "directory #{} in {} cannot be read",
-                        ordinal + 1,
+                        ordinal.saturating_add(1),
                         native::ENV_DIR
                     );
                 }
@@ -773,7 +787,7 @@ impl core::fmt::Display for RootsError {
                     return write!(
                         f,
                         "a given directory of root certificates cannot be read (#{})",
-                        ordinal + 1
+                        ordinal.saturating_add(1)
                     );
                 }
             },
@@ -847,6 +861,11 @@ impl core::fmt::Display for Skipped {
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl NativeRoots {
+    /// Total number skipped, even when only a sample was kept.
+    pub fn skipped_count(&self) -> usize {
+        self.summary.unreadable + self.summary.malformed + self.summary.refused
+    }
+
     pub(crate) fn into_result(self) -> std::io::Result<usize> {
         self.outcome().map_err(std::io::Error::from)
     }
@@ -860,6 +879,11 @@ impl NativeRoots {
                 setting: *setting,
                 ordinal: *ordinal,
                 source: source.clone(),
+                report: self.clone().into(),
+            }
+        } else if let Some(reason) = &self.stopped {
+            RootsError::Unusable {
+                reason: Some(reason.clone()),
                 report: self.clone().into(),
             }
         } else if self.accepted != 0 {
@@ -885,7 +909,7 @@ impl NativeRoots {
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 mod native;
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub use native::RootPlan;
+pub use native::{RootLimit, RootPlan, RootRequirement};
 
 #[cfg(test)]
 mod tests;
