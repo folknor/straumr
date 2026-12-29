@@ -154,15 +154,20 @@ async fn settled<T>(
     #[cfg(target_os = "linux")]
     let mut ask = ask;
     #[cfg(target_os = "linux")]
-    if let Some(end) = end_of(process) {
+    if let Ok(end) = end_of(process).inspect_err(|why| why.record()) {
         // Behind the opening, so it was the right process if it still runs.
         if let Some(answer) = ask() {
             return answer;
         }
-        if end.readable().await.is_ok()
-            && let Some(answer) = ask()
-        {
-            return answer;
+        match end.readable().await {
+            Ok(_) => {
+                if let Some(answer) = ask() {
+                    return answer;
+                } else {
+                    crate::WatchFallback::Early.record();
+                }
+            }
+            Err(_) => crate::WatchFallback::Readiness.record(),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -175,21 +180,30 @@ async fn settled<T>(
 #[expect(unsafe_code, reason = "Tokio asks for a promise about the descriptor")]
 fn end_of(
     process: &ChildLock<Option<std::process::Child>>,
-) -> Option<::tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+) -> Result<::tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, crate::WatchFallback> {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    let pid = process.lock().as_ref()?.id();
+    let pid = process
+        .lock()
+        .as_ref()
+        .ok_or(crate::WatchFallback::Open)?
+        .id();
     let end = crate::process::end_of(pid)?;
     // Tokio asks for this too, though nobody reads here. Asked for at the opening it would take
     // Linux 5.10.
-    let flags = fcntl_getfl(&end).ok()?;
-    fcntl_setfl(&end, flags | OFlags::NONBLOCK).ok()?;
+    let flags = fcntl_getfl(&end).map_err(|_| crate::WatchFallback::Flags)?;
+    fcntl_setfl(&end, flags | OFlags::NONBLOCK).map_err(|_| crate::WatchFallback::Flags)?;
     // SAFETY: the descriptor was opened just now and nobody else has it. An `OwnedFd` stays the
     // same open descriptor until it is dropped, and the `AsyncFd` holds it until it has
     // deregistered it.
-    unsafe {
+    registration(|| unsafe {
         ::tokio::io::unix::AsyncFd::register_with_interest(end, ::tokio::io::Interest::READABLE)
-    }
-    .ok()
+            .map_err(io::Error::from)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn registration<T>(register: impl FnOnce() -> io::Result<T>) -> Result<T, crate::WatchFallback> {
+    straumr_time::TokioClock::register(register).map_err(|_| crate::WatchFallback::Registration)
 }
 
 /// Wait for something about the process by asking again and again.
@@ -202,7 +216,9 @@ async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
     #[cfg(unix)]
     let mut children = {
         use ::tokio::signal::unix::{SignalKind, signal};
-        signal(SignalKind::child()).ok()
+        straumr_time::TokioClock::register(|| signal(SignalKind::child()))
+            .inspect_err(|_| crate::WatchFallback::Signal.record())
+            .ok()
     };
     let mut backoff = Backoff::default();
     loop {
@@ -220,7 +236,10 @@ async fn asked<T>(mut ask: impl FnMut() -> Option<T>) -> T {
             if let Some(signal) = &mut children {
                 match signal.poll_recv(cx) {
                     Poll::Ready(Some(())) => return Poll::Ready(()),
-                    Poll::Ready(None) => children = None,
+                    Poll::Ready(None) => {
+                        crate::WatchFallback::Signal.record();
+                        children = None;
+                    }
                     Poll::Pending => {}
                 }
             }
@@ -267,6 +286,19 @@ mod tests {
     use rustix::process::{Pid, test_kill_process};
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn registration_failure_preserves_the_reason() {
+        let runtime = ::tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        assert_eq!(
+            registration::<()>(|| Err(io::ErrorKind::PermissionDenied.into())),
+            Err(crate::WatchFallback::Registration)
+        );
+    }
+
     use crate::driver::tokio::Sftp;
     use crate::{Error, SessionOptions};
 

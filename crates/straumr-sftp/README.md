@@ -175,6 +175,23 @@ fn report(error: &straumr_sftp::Error) {
 }
 ```
 
+## Process diagnostics
+
+Both drivers collect a bounded stderr tail with `from_command`. Use
+`close_with_report` to inspect the exit status, collection outcome and
+truncation even after all requests succeeded. `Failure::write_diagnostics`
+copies that tail synchronously to a sink you choose and reports write errors.
+Treat the bytes as untrusted.
+
+`from_command_with_stderr` gives the child your handle directly. You own
+rotation, quotas and any pipe reader. A full pipe can stall the child and
+descendants can keep writing after the session closes.
+
+On Linux both drivers try to watch a process descriptor during shutdown.
+`WatchFallback::count` distinguishes unavailable descriptors, resource limits
+and runtime registration or readiness failures. The Tokio fallback on Unix
+subscribes to the process-wide child signal facility and polls with backoff.
+
 ## Guides
 
 - [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
@@ -187,15 +204,3 @@ Dual-licensed under MIT OR Apache-2.0.
 The wire protocol codec and models in `src/proto/` and `src/model/` began from
 `plainwire` (`plainwire-sftp-proto`, MIT OR Apache-2.0). See the crate's
 `NOTICE` file and `LICENSES/` for details.
-
-## Process diagnostics
-
-Both drivers collect a bounded stderr tail with `from_command`. Use
-`close_with_report` to inspect the exit status, collection outcome and
-truncation even after all requests succeeded. `Failure::write_diagnostics`
-copies that tail synchronously to a sink you choose and reports write errors.
-Treat the bytes as untrusted.
-
-`from_command_with_stderr` gives the child your handle directly. You own
-rotation, quotas and any pipe reader. A full pipe can stall the child and
-descendants can keep writing after the session closes.

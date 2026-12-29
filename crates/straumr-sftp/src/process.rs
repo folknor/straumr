@@ -385,16 +385,65 @@ impl ProcessFailure {
     }
 }
 
-/// A descriptor of the process with this number that is readable once it has ended, whoever
-/// reaps it. Nothing else is to be learned from that: what became of it, [`observe`] says.
-///
-/// `None` where there is no such thing: before Linux 5.3, in a sandbox that refuses the call,
-/// or with no descriptor left. The number can be that of another process by now. It was not
-/// if the process is found still running after this.
+/// Why process observation switched to another backend. Counted once
+/// per failed setup or wait, never once per retry of the polling loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WatchFallback {
+    /// The kernel has no process descriptors.
+    Unsupported,
+    /// The host refused a process descriptor.
+    Denied,
+    /// The process or system descriptor limit was reached.
+    Exhausted,
+    /// Another error opening a descriptor.
+    Open,
+    /// The descriptor could not be made nonblocking.
+    Flags,
+    /// The runtime could not register the descriptor.
+    Registration,
+    /// Polling the descriptor failed.
+    Readiness,
+    /// The descriptor became readable before exit could be observed.
+    Early,
+    /// No Unix child signal subscription could be maintained.
+    Signal,
+}
+impl WatchFallback {
+    fn counter(self) -> &'static std::sync::atomic::AtomicUsize {
+        use std::sync::atomic::AtomicUsize;
+        static COUNTS: [AtomicUsize; WatchFallback::Signal as usize + 1] =
+            [const { AtomicUsize::new(0) }; WatchFallback::Signal as usize + 1];
+        &COUNTS[self as usize]
+    }
+    /// Process-wide count since startup, wrapping at the machine word size.
+    pub fn count(self) -> usize {
+        self.counter().load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(any(target_os = "linux", all(feature = "tokio", unix)))]
+    pub(crate) fn record(self) {
+        self.counter()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub(crate) fn end_of(pid: u32) -> Option<std::os::fd::OwnedFd> {
-    let pid = rustix::process::Pid::from_raw(pid.cast_signed())?;
-    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+fn descriptor<T>(open: impl FnOnce() -> rustix::io::Result<T>) -> Result<T, WatchFallback> {
+    use rustix::io::Errno;
+    open().map_err(|error| match error {
+        Errno::NOSYS => WatchFallback::Unsupported,
+        Errno::PERM | Errno::ACCESS => WatchFallback::Denied,
+        Errno::MFILE | Errno::NFILE => WatchFallback::Exhausted,
+        _ => WatchFallback::Open,
+    })
+}
+
+/// Readiness only advises another observation. The process number can
+/// already have been reused, so always check again after opening.
+#[cfg(target_os = "linux")]
+pub(crate) fn end_of(pid: u32) -> Result<std::os::fd::OwnedFd, WatchFallback> {
+    let pid = rustix::process::Pid::from_raw(pid.cast_signed()).ok_or(WatchFallback::Open)?;
+    descriptor(|| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
 }
 
 /// How often to ask whether a process has ended where nothing tells of it.
@@ -548,9 +597,19 @@ mod collection;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descriptor_failures_select_a_reason_without_a_host_prerequisite() {
+        use rustix::io::Errno;
+        for (error, reason) in [
+            (Errno::NOSYS, WatchFallback::Unsupported),
+            (Errno::PERM, WatchFallback::Denied),
+            (Errno::MFILE, WatchFallback::Exhausted),
+        ] {
+            assert_eq!(descriptor::<()>(|| Err(error)), Err(reason));
+        }
+    }
 
-    /// The verdict does not depend on what is kept, and a line without an end is
-    /// kept too.
     #[test]
     fn worker_loss_is_reported_only_while_observation_is_live() {
         for retired in [false, true] {
@@ -579,6 +638,8 @@ mod tests {
         }
     }
 
+    /// The verdict does not depend on what is kept, and a line without an end is
+    /// kept too.
     #[test]
     fn a_verdict_outlives_the_text_it_was_read_from() {
         let mut state = ProcessFailure::new(

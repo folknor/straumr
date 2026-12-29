@@ -99,7 +99,9 @@ pub(super) struct ProcessEnd<P = u32> {
 impl ProcessEnd {
     pub(super) fn open(self) -> Option<ProcessEnd<std::os::fd::OwnedFd>> {
         Some(ProcessEnd {
-            process: crate::process::end_of(self.process)?,
+            process: crate::process::end_of(self.process)
+                .inspect_err(|why| why.record())
+                .ok()?,
             wake: self.wake,
         })
     }
@@ -114,7 +116,17 @@ impl ProcessEnd<std::os::fd::OwnedFd> {
             PollFd::new(&self.process, PollFlags::IN),
             PollFd::new(&*self.wake, PollFlags::IN),
         ];
-        while poll(&mut fds, None) == Err(rustix::io::Errno::INTR) {}
+        loop {
+            match poll(&mut fds, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Ok(_)
+                    if !fds[0]
+                        .revents()
+                        .intersects(PollFlags::ERR | PollFlags::NVAL) => {}
+                _ => crate::WatchFallback::Readiness.record(),
+            }
+            return;
+        }
     }
 }
 
