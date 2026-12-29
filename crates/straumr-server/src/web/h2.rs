@@ -67,7 +67,7 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            ConnError, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
+            BlockId, ConnError, Event, OversizedHead, PriorityParams, Probe, Receiving, ResetCause,
             ResponseHead, ResponsePlan, SendError, ServerConn, Urgency,
         },
         frame::StreamId,
@@ -669,7 +669,7 @@ struct Conn<'a> {
     served: bool,
     /// The field block on its way, by the number of those before it, and since
     /// when it is.
-    head: Option<(u64, Instant)>,
+    head: Option<(BlockId, Instant)>,
     /// The place was told that a head has begun, since it was last told of a request or that it
     /// is idle.
     resumed: bool,
@@ -1646,7 +1646,7 @@ impl<'a> Conn<'a> {
         None
     }
     /// The number of the field block that has begun and is not whole yet.
-    fn block(&self) -> Option<u64> {
+    fn block(&self) -> Option<BlockId> {
         match self.engine.receiving()? {
             Receiving::Fields { block, .. } => Some(block),
             Receiving::Data { .. } => None,

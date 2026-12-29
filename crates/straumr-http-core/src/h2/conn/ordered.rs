@@ -15,12 +15,12 @@ fn idle_index_retention() {
     assert!(!release_roots(usize::MAX));
 }
 
-pub(super) struct Ordered<T> {
-    streams: BTreeMap<u32, (u64, T)>,
-    positions: BTreeSet<(u64, u32)>,
+pub(super) struct Ordered<T, K> {
+    streams: BTreeMap<u32, (K, T)>,
+    positions: BTreeSet<(K, u32)>,
 }
 
-impl<T> Ordered<T> {
+impl<T, K: Copy + Ord> Ordered<T, K> {
     pub(super) fn new() -> Self {
         Self {
             streams: BTreeMap::new(),
@@ -40,7 +40,7 @@ impl<T> Ordered<T> {
         self.streams.get_mut(&id).map(|(_, value)| value)
     }
 
-    pub(super) fn insert(&mut self, id: u32, at: u64, value: T) {
+    pub(super) fn insert(&mut self, id: u32, at: K, value: T) {
         let Entry::Vacant(entry) = self.streams.entry(id) else {
             debug_assert!(false, "stream retired twice");
             return;
@@ -49,7 +49,7 @@ impl<T> Ordered<T> {
         let _ = self.positions.insert((at, id));
     }
 
-    pub(super) fn remove(&mut self, id: u32) -> Option<u64> {
+    pub(super) fn remove(&mut self, id: u32) -> Option<K> {
         let (at, _) = self.streams.remove(&id)?;
         let removed = self.positions.remove(&(at, id));
         debug_assert!(removed);
@@ -64,7 +64,7 @@ impl<T> Ordered<T> {
         }
     }
 
-    pub(super) fn pop_through(&mut self, limit: u64) -> Option<u32> {
+    pub(super) fn pop_through(&mut self, limit: K) -> Option<u32> {
         let &(at, id) = self.positions.first()?;
         if at > limit {
             return None;

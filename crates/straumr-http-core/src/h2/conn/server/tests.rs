@@ -2098,7 +2098,7 @@ fn the_send_windows_are_told() {
 /// The number of the block that has begun, if one has.
 fn block(conn: &ServerConn) -> Option<u64> {
     match conn.receiving()? {
-        Receiving::Fields { block, .. } => Some(block),
+        Receiving::Fields { block, .. } => Some(block.0),
         Receiving::Data { .. } => None,
     }
 }

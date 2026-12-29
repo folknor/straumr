@@ -859,6 +859,14 @@ pub enum Probe {
     Finished,
 }
 
+/// Identity of a field block within one connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockId(u64);
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OutputEnd(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ResetOrder(u64);
+
 /// What the peer has begun to send and owes the rest of, from
 /// [`Connection::receiving`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -871,7 +879,7 @@ pub enum Receiving {
         /// an earlier look, that block has ended and another has begun. Events
         /// alone do not tell: some blocks cause none, such as one on a stream that
         /// this side has reset.
-        block: u64,
+        block: BlockId,
         /// The stream, once the whole frame header is there.
         stream: Option<StreamId>,
     },
@@ -980,7 +988,7 @@ struct Stream<S> {
     send_window: i64,
     wants_write: bool,
     /// End offset of the latest local field section or DATA, including 1xx.
-    ended_at: u64,
+    last_output_end: OutputEnd,
 }
 
 /// A stream this side reset lately, or the peer's `GOAWAY` left out, whose late
@@ -1069,15 +1077,15 @@ const BDP_PING: [u8; 8] = *b"straum\x00\x02";
 /// transport can be answered. An early ACK spends ordinary control credit.
 #[derive(Default, Debug)]
 struct Probes {
-    normal: Option<([u8; 8], u64)>,
-    shutdown: Option<u64>,
-    adaptive: Option<u64>,
-    acknowledged: u64,
+    normal: Option<([u8; 8], OutputEnd)>,
+    shutdown: Option<OutputEnd>,
+    adaptive: Option<OutputEnd>,
+    acknowledged: OutputEnd,
     sequence: u64,
 }
 
 impl Probes {
-    fn confirm(&mut self, payload: [u8; 8], consumed: u64) -> bool {
+    fn confirm(&mut self, payload: [u8; 8], consumed: OutputEnd) -> bool {
         let at = if payload == SHUTDOWN_PING {
             self.shutdown.take_if(|end| *end <= consumed)
         } else {
@@ -1195,13 +1203,13 @@ pub struct Connection<R: Role> {
     pending_consume: usize,
     out: Vec<u8>,
     /// The bytes that have left `out`, over the life of the connection.
-    consumed: u64,
+    consumed: OutputEnd,
     /// Client: what is at the front of `out` and has to go out before a last
     /// `GOAWAY` can: the preface, or the rest of a frame or of a whole field block
     /// that has begun to.
     begun: usize,
     /// Where each answer still in `out` ends, counted like `consumed`.
-    unread_answers: BTreeSet<u64>,
+    unread_answers: BTreeSet<OutputEnd>,
     decoder: Decoder,
     encoder: Encoder,
     list: HeaderList,
@@ -1211,10 +1219,10 @@ pub struct Connection<R: Role> {
     collecting: Option<Block>,
     limits: Limits,
     streams: BTreeMap<u32, Stream<R::StreamState>>,
-    recent_resets: Ordered<Late>,
+    recent_resets: Ordered<Late, ResetOrder>,
     /// Each stream can be reset here only once, so even the last stream ID
     /// cannot exhaust this sequence.
-    reset_order: u64,
+    reset_order: ResetOrder,
     /// Maximum number of recent resets to remember.
     late_cap: usize,
     /// The highest stream that had to make room for another one there.
@@ -1223,9 +1231,9 @@ pub struct Connection<R: Role> {
     /// final `GOAWAY`: what the connection window was when that went out.
     excluded_window: i64,
     /// The field blocks received whole, whatever became of them.
-    field_blocks: u64,
+    field_blocks: BlockId,
     /// Server: these streams still count towards the cap.
-    closing: Ordered<()>,
+    closing: Ordered<(), OutputEnd>,
     last_peer_stream: u32,
     peer: SettingValues,
     settings_unacked: u32,
@@ -1350,7 +1358,7 @@ impl<R: Role> Connection<R> {
             start: 0,
             pending_consume: 0,
             out: Vec::new(),
-            consumed: 0,
+            consumed: OutputEnd(0),
             begun: 0,
             unread_answers: BTreeSet::new(),
             // Both directions start at 4096. Even an increased limit
@@ -1372,13 +1380,13 @@ impl<R: Role> Connection<R> {
                 .with_max_body(crate::BodyLimit(u64::MAX)),
             streams: BTreeMap::new(),
             recent_resets: Ordered::new(),
-            reset_order: 0,
+            reset_order: ResetOrder(0),
             late_cap: (config.max_concurrent_streams as usize)
                 .saturating_mul(tuning::LATE_PER_STREAM)
                 .max(tuning::LEAST_LATE),
             forgotten: 0,
             excluded_window: 0,
-            field_blocks: 0,
+            field_blocks: BlockId(0),
             closing: Ordered::new(),
             last_peer_stream: 0,
             peer: SettingValues::default(),
@@ -1517,7 +1525,7 @@ impl<R: Role> Connection<R> {
         if full {
             self.check_writable = true;
         }
-        self.consumed += n as u64;
+        self.consumed.0 += n as u64;
         let consumed = self.consumed;
         while self
             .unread_answers
@@ -1546,8 +1554,8 @@ impl<R: Role> Connection<R> {
     }
 
     /// Where the output ends, in all the bytes ever written.
-    fn written(&self) -> u64 {
-        self.consumed + self.out.len() as u64
+    fn written(&self) -> OutputEnd {
+        OutputEnd(self.consumed.0 + self.out.len() as u64)
     }
 
     fn opening_stream(&self, role: R::StreamState, end_stream: bool) -> Stream<R::StreamState> {
@@ -1567,7 +1575,7 @@ impl<R: Role> Connection<R> {
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
-            ended_at: 0,
+            last_output_end: OutputEnd(0),
         }
     }
 
@@ -1710,7 +1718,7 @@ impl<R: Role> Connection<R> {
     /// takes some of them back.
     #[must_use]
     pub fn output_end(&self) -> u64 {
-        self.written()
+        self.written().0
     }
 
     /// Up to where the peer has read the output, counted as in
@@ -1722,7 +1730,7 @@ impl<R: Role> Connection<R> {
     /// consumes only output handed to the transport.
     #[must_use]
     pub const fn acknowledged(&self) -> u64 {
-        self.probes.acknowledged
+        self.probes.acknowledged.0
     }
 
     /// The number of open streams.
@@ -2005,7 +2013,7 @@ impl<R: Role> Connection<R> {
 
     /// Resets can charge earlier responses in any order. Each answer ends
     /// at a distinct frame boundary, and may already have left the output.
-    fn count_answer(&mut self, at: u64) -> Result<(), Fail> {
+    fn count_answer(&mut self, at: OutputEnd) -> Result<(), Fail> {
         if at <= self.consumed {
             return Ok(());
         }
@@ -2056,11 +2064,11 @@ impl<R: Role> Connection<R> {
             .late_cap
             .max(open.saturating_mul(tuning::LATE_PER_STREAM));
         if self.recent_resets.len() >= self.late_cap
-            && let Some(id) = self.recent_resets.pop_through(u64::MAX)
+            && let Some(id) = self.recent_resets.pop_through(ResetOrder(u64::MAX))
         {
             self.forgotten = self.forgotten.max(id);
         }
-        self.reset_order += 1;
+        self.reset_order.0 += 1;
         self.recent_resets.insert(late.id, self.reset_order, late);
     }
 
@@ -2461,7 +2469,7 @@ impl<R: Role> Connection<R> {
                 if !R::CLIENT {
                     // Part of the response may still wait in the
                     // output, where no slot stands for it any more.
-                    self.count_answer(s.ended_at)?;
+                    self.count_answer(s.last_output_end)?;
                 }
                 // Body bytes the application still held go back to
                 // the connection window.
@@ -2661,7 +2669,7 @@ impl<R: Role> Connection<R> {
 
     /// A complete field block: a new request, or trailers.
     fn field_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
-        self.field_blocks = self.field_blocks.wrapping_add(1);
+        self.field_blocks.0 = self.field_blocks.0.wrapping_add(1);
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
         self.decoder
@@ -2707,7 +2715,7 @@ impl<R: Role> Connection<R> {
     fn mark_stream_output(&mut self, stream: StreamId) {
         let at = self.written();
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            s.ended_at = at;
+            s.last_output_end = at;
         }
     }
 
@@ -2732,14 +2740,14 @@ impl<R: Role> Connection<R> {
             && let Some(s) = self.streams.remove(&stream.value())
         {
             self.release_connection(s.held);
-            self.hold_slot(stream, s.ended_at);
+            self.hold_slot(stream, s.last_output_end);
         }
     }
 
     /// The peer counts a stream as open until it reads the frame that ends
     /// it, here at `at`. A client that keeps to the cap never notices that
     /// this side counts it too.
-    fn hold_slot(&mut self, stream: StreamId, at: u64) {
+    fn hold_slot(&mut self, stream: StreamId, at: OutputEnd) {
         if !R::CLIENT && at > self.consumed {
             self.closing.insert(stream.value(), at, ());
         }

@@ -182,12 +182,6 @@ Keep StreamId for the 31-bit wire space including zero. Add nonzero stream IDs f
 
 Separate wire DATA octets (including padding), content octets and credit. `Stream::take` returns two u32s in parked, held order. release returns both to the stream and only held to the connection, discard returns only held to the connection. Name that result and let a receive-credit object implement park, take, release, discard and retire. Keep signed send windows for settings reductions. Use distinct initial capacities, current balances and positive increments. `Config::get_reset_budget` and get_control_budget also return interchangeable pairs whose rates have different denominators.
 
-## MSG-068 - Two orders of the engine are the same integer
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`Ordered<T>` indexes both reset sequence numbers and absolute output byte positions as u64. Parameterize the order key. Use OutputEnd for consumed, ended_at, acknowledgments, answer positions and closing slots, a different sequence for reset_order and a block ID for Receiving::Fields. Rename ended_at to last_output_end since informational heads and partial DATA update it too. Keep relative buffer offsets such as begun separate.
-
 ## MSG-073 - The growth of the window depends on which poll is called
 
 *Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
