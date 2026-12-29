@@ -820,7 +820,7 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
 #[test]
 fn ed25519_is_refused_from_either_role() {
     use super::peer::{ServerCertificates, judge_client, judge_server};
-    let der = |pem| straumr_crypto::der::pem_decode(pem, "CERTIFICATE").unwrap();
+    let der = |pem: &str| straumr_crypto::der::pem_decode(pem, "CERTIFICATE").unwrap();
     let root = der(&std::fs::read_to_string(straumr_test_support::TEST_ROOT).unwrap());
     let leaf = der(include_str!("../../../../testdata/ed25519_leaf.pem"));
     let intermediate = der(include_str!(
