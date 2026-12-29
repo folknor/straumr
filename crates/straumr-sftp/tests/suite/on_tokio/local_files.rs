@@ -223,10 +223,11 @@ fn a_download_given_up_does_not_make_its_file_later() {
         let (remote, local) = (dir.remote("remote"), dir.path("local"));
         fs::write(dir.path("remote"), "content").unwrap();
         let runtime = with_blocking_threads(1);
+        // Process launch also needs the blocking thread. Occupy it only for the file step.
+        let clock = HandClock::new();
+        let mut sftp = runtime.block_on(on_hand(&clock));
         let hold = occupy(&runtime);
         runtime.block_on(async {
-            let clock = HandClock::new();
-            let mut sftp = on_hand(&clock).await;
             let options = DownloadOptions::default();
             let mut checkpoint = DownloadCheckpoint::default();
             let download = sftp.download_file(&remote, &local, &options, &mut checkpoint);
@@ -283,6 +284,8 @@ fn a_step_without_a_thread_is_not_waited_for() {
     let (remote, path) = (dir.remote("remote"), dir.path("local"));
     fs::write(dir.path("remote"), "content").unwrap();
     let runtime = with_blocking_threads(1);
+    let clock = HandClock::new();
+    let mut sftp = runtime.block_on(on_hand(&clock));
     let (go, wait) = std::sync::mpsc::channel();
     let (from, to) = (remote.clone(), path.clone());
     let blocking = runtime.spawn_blocking(move || {
@@ -293,8 +296,6 @@ fn a_step_without_a_thread_is_not_waited_for() {
             .unwrap()
     });
     runtime.block_on(async {
-        let clock = HandClock::new();
-        let mut sftp = on_hand(&clock).await;
         let (options, mut checkpoint) = (DownloadOptions::default(), DownloadCheckpoint::default());
         let download = sftp.download_file(&remote, &path, &options, &mut checkpoint);
         drop(stuck(&clock, download, || true).await);
