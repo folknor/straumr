@@ -1,24 +1,33 @@
 //! Trust from the platform verifier or an installed root bundle.
 #[cfg(not(any(windows, target_os = "macos")))]
 use crate::tls::RootCertStore;
-use crate::tls::{StoreError, Trust, pki::TrustAnchor, trust::PlatformVerifier};
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::tls::trust::PlatformVerifier;
+use crate::tls::{StoreError, Trust, pki::TrustAnchor};
 use crate::x509::{Certificate, Validity};
-use alloc::{sync::Arc, vec::Vec};
+#[cfg(any(windows, target_os = "macos", test))]
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use std::io;
 
 #[cfg(any(windows, test))]
 mod decide;
+#[cfg(any(windows, target_os = "macos", test))]
 mod machine;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_decide;
+#[cfg(any(windows, target_os = "macos", test))]
 mod path;
+#[cfg(any(windows, target_os = "macos", test))]
 mod staples;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) use machine::{Machine, Server};
+#[cfg(any(windows, target_os = "macos", test))]
 use path::judge;
 
 /// Server trust as this machine is set up, for one line on every platform:
@@ -84,13 +93,7 @@ pub struct SystemTrust(Backend);
 
 #[derive(Clone)]
 enum Backend {
-    #[cfg_attr(
-        not(any(windows, target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "Only native verifier targets construct this backend"
-        )
-    )]
+    #[cfg(any(windows, target_os = "macos", test))]
     Platform(Arc<Machine>),
     #[cfg(not(any(windows, target_os = "macos")))]
     BuiltIn {
@@ -114,7 +117,8 @@ impl SystemTrust {
     }
 
     /// Also trust these DER certificates, for a private CA or a self-signed
-    /// server. Each must name itself as its issuer. One that may not issue
+    /// server. Up to 4096 entries and 16 MiB of DER are accepted, including duplicates.
+    /// Each must name itself as its issuer. One that may not issue
     /// certificates only vouches for itself. Anything else is `InvalidInput`, and so is
     /// what a [`RootCertStore`](crate::tls::RootCertStore) would not take, such as a root with a critical extension that
     /// is unknown here. That holds on every platform, also where the system knows more.
@@ -129,12 +133,12 @@ impl SystemTrust {
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let machine = Machine::new(windows::Verifier, platform_extras(roots)?);
+            let machine = Machine::new(windows::Verifier, collect_extras(roots)?);
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(target_os = "macos")]
         {
-            let machine = Machine::new(macos::Verifier, platform_extras(roots)?);
+            let machine = Machine::new(macos::Verifier, collect_extras(roots)?);
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -148,10 +152,8 @@ impl SystemTrust {
         installed: impl FnOnce(&mut RootCertStore) -> crate::NativeRoots,
     ) -> io::Result<Self> {
         let mut roots = RootCertStore::new();
-        for (index, der) in extras.into_iter().enumerate() {
-            let (anchor, _) =
-                parse_extra(&der).map_err(|error| ExtraRootError::input(index, error))?;
-            roots.add_anchor(anchor);
+        for extra in collect_extras(extras)? {
+            roots.add_anchor(extra.anchor);
         }
         let report = installed(&mut roots);
         report.outcome()?;
@@ -163,6 +165,7 @@ impl SystemTrust {
     /// network. An async driver then has to do that on another thread.
     pub fn blocks(&self) -> bool {
         match &self.0 {
+            #[cfg(any(windows, target_os = "macos", test))]
             Backend::Platform(machine) => machine.blocks(),
             #[cfg(not(any(windows, target_os = "macos")))]
             Backend::BuiltIn { .. } => false,
@@ -173,6 +176,7 @@ impl SystemTrust {
     /// they could not be read or used. Empty when using a platform verifier.
     pub fn skipped(&self) -> &[crate::Skipped] {
         match &self.0 {
+            #[cfg(any(windows, target_os = "macos", test))]
             Backend::Platform(_) => &[],
             #[cfg(not(any(windows, target_os = "macos")))]
             Backend::BuiltIn { skipped, .. } => skipped,
@@ -184,6 +188,7 @@ impl Trust {
     /// Authenticate the server as this machine would.
     pub fn system(trust: &SystemTrust) -> Self {
         match &trust.0 {
+            #[cfg(any(windows, target_os = "macos", test))]
             Backend::Platform(machine) => {
                 Self::delegate(PlatformVerifier::System(Arc::clone(machine)))
             }
@@ -195,15 +200,9 @@ impl Trust {
 
 /// A root the caller supplied.
 pub(crate) struct Extra {
+    #[cfg(any(windows, target_os = "macos", test))]
     der: Vec<u8>,
     /// Whether it may issue, and the limits it sets for what is below it.
-    #[cfg_attr(
-        not(any(windows, target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "Only a verifier that accepts a path below it asks for its limits"
-        )
-    )]
     anchor: TrustAnchor,
     #[cfg(any(target_os = "macos", test))]
     validity: Validity,
@@ -225,6 +224,10 @@ pub enum ExtraRootFault {
     Refused(StoreError),
     /// Its subject and issuer differ, so it is not a root.
     NotSelfIssued,
+    /// Too many entries, including duplicates.
+    Count,
+    /// The total input would exceed the root bundle allowance.
+    Bytes,
 }
 
 impl ExtraRootError {
@@ -247,6 +250,10 @@ impl core::fmt::Display for ExtraRootError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let index = self.index;
         match self.fault {
+            ExtraRootFault::Count => write!(f, "too many extra roots at index {index}"),
+            ExtraRootFault::Bytes => {
+                write!(f, "extra roots exceed the byte limit at index {index}")
+            }
             ExtraRootFault::Refused(_) => write!(f, "the extra root at index {index} is unusable"),
             ExtraRootFault::NotSelfIssued => {
                 write!(
@@ -265,22 +272,21 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.fault {
             ExtraRootFault::Refused(cause) => Some(cause),
-            ExtraRootFault::NotSelfIssued => None,
+            ExtraRootFault::NotSelfIssued | ExtraRootFault::Bytes | ExtraRootFault::Count => None,
         }
     }
 }
 
 /// Every extra root comes through here, whoever verifies with it. Subject and issuer have
 /// to be the same name, which a `RootCertStore` does not ask of a pin.
-fn parse_extra(der: &[u8]) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
+fn parse_extra(der: &[u8], digest: [u8; 32]) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
     let parsed = Certificate::decode_checked(der)
         .map_err(|error| ExtraRootFault::Refused(StoreError::Certificate(error)))?;
     if !parsed.fields.self_issued {
         return Err(ExtraRootFault::NotSelfIssued);
     }
     let validity = parsed.fields.validity.clone();
-    let anchor = TrustAnchor::new(parsed, straumr_crypto::hash::sha256(der))
-        .map_err(ExtraRootFault::Refused)?;
+    let anchor = TrustAnchor::new(parsed, digest).map_err(ExtraRootFault::Refused)?;
     Ok((anchor, validity))
 }
 
@@ -390,6 +396,7 @@ pub struct PlatformError {
 }
 
 impl PlatformError {
+    #[cfg(any(windows, target_os = "macos", test))]
     fn failed(operation: PlatformOperation, code: Option<i64>) -> crate::tls::VerifierError {
         crate::tls::VerifierError::unavailable(Self { operation, code })
     }
@@ -426,25 +433,45 @@ impl core::fmt::Display for PlatformError {
 
 impl core::error::Error for PlatformError where Self: Send + Sync + 'static {}
 
-#[cfg(any(windows, target_os = "macos"))]
-fn platform_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {
-    roots
-        .into_iter()
-        .enumerate()
-        .map(|(index, der)| Extra::parse(der).map_err(|error| ExtraRootError::input(index, error)))
-        .collect()
+fn collect_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {
+    use crate::x509::limits::{EXTRA_ROOTS, ROOT_BUNDLE_BYTES};
+    let mut left = ROOT_BUNDLE_BYTES;
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut extras = Vec::new();
+    for (index, der) in roots.into_iter().enumerate() {
+        if index >= EXTRA_ROOTS {
+            return Err(ExtraRootError::input(index, ExtraRootFault::Count));
+        }
+        left = left
+            .checked_sub(der.len() as u64)
+            .ok_or_else(|| ExtraRootError::input(index, ExtraRootFault::Bytes))?;
+        let digest = straumr_crypto::hash::sha256(&der);
+        if seen.insert(digest) {
+            extras.push(
+                Extra::from_input(der, digest)
+                    .map_err(|error| ExtraRootError::input(index, error))?,
+            );
+        }
+    }
+    Ok(extras)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 impl Extra {
+    #[cfg(test)]
     fn parse(der: Vec<u8>) -> Result<Self, ExtraRootFault> {
-        let (anchor, validity) = parse_extra(&der)?;
+        let digest = straumr_crypto::hash::sha256(&der);
+        Self::from_input(der, digest)
+    }
+
+    fn from_input(der: Vec<u8>, digest: [u8; 32]) -> Result<Self, ExtraRootFault> {
+        let (anchor, validity) = parse_extra(&der, digest)?;
         // Windows judges the validity of a pin by itself.
         #[cfg(not(any(target_os = "macos", test)))]
         let _ = validity;
         Ok(Self {
             #[cfg(any(target_os = "macos", test))]
             validity,
+            #[cfg(any(windows, target_os = "macos", test))]
             der,
             anchor,
         })

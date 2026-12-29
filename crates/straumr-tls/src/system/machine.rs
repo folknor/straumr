@@ -102,10 +102,6 @@ impl<'a> CheckedTime<'a> {
     }
 
     /// Seconds since 1970, as macOS counts them but for the epoch. An `f64` holds each exactly.
-    #[cfg_attr(
-        not(any(windows, target_os = "macos", test)),
-        expect(dead_code, reason = "Only a native verifier converts the time")
-    )]
     pub(super) fn unix(self) -> u64 {
         self.unix
     }
@@ -113,13 +109,6 @@ impl<'a> CheckedTime<'a> {
 
 /// The path on which a platform accepted a server, and by whose trust. It goes from the
 /// server's certificate up to a trust anchor, each followed by its issuer.
-#[cfg_attr(
-    not(any(windows, target_os = "macos", test)),
-    expect(
-        dead_code,
-        reason = "Only native verifier targets have a platform that accepts a path"
-    )
-)]
 pub(crate) enum AcceptedPath<'a> {
     /// The machine trusts the anchor, by its own rules and with whatever these make of the
     /// limits in it. More chains follow the first if the anchor is trusted because of
@@ -149,18 +138,17 @@ pub(crate) trait PathVerifier: Send + Sync {
 pub(crate) struct Machine {
     verifier: Box<dyn PathVerifier>,
     extras: Vec<Extra>,
+    by_digest: alloc::collections::BTreeMap<[u8; 32], usize>,
 }
 
 impl Machine {
-    #[cfg_attr(
-        not(any(windows, target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "Only native verifier targets have a verifier of the machine"
-        )
-    )]
     pub(crate) fn new(verifier: impl PathVerifier + 'static, extras: Vec<Extra>) -> Self {
         Self {
+            by_digest: extras
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.anchor.cert_sha256, i))
+                .collect(),
             verifier: Box::new(verifier),
             extras,
         }
@@ -197,7 +185,11 @@ impl Machine {
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.
     fn supplied(&self, cert: &[u8]) -> bool {
-        self.extras.iter().any(|extra| extra.der == cert)
+        !self.extras.is_empty()
+            && self
+                .by_digest
+                .get(&straumr_crypto::hash::sha256(cert))
+                .is_some_and(|&i| self.extras[i].der == cert)
     }
 
     /// One for a test in which nobody is to ask it.

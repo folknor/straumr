@@ -58,6 +58,10 @@ pub(crate) const OCSP_MAX_AGE: u64 = 24 * 60 * 60;
 #[cfg(all(windows, feature = "system-trust"))]
 pub(crate) const REVOCATION_FETCH: Duration = Duration::from_secs(5);
 
+/// Bound the input iterator even if every certificate is a duplicate.
+#[cfg(feature = "system-trust")]
+pub(crate) const EXTRA_ROOTS: usize = 4096;
+
 /// A bundle of the system's roots.
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub(crate) const ROOT_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;

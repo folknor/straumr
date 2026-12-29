@@ -302,6 +302,19 @@ mod tests {
     }
 
     #[test]
+    fn conversion_failure_precedes_settings() {
+        let extras = [stand_in(1, true)];
+        let result = anchors(
+            &extras,
+            &[2],
+            &Time::from_unix(10),
+            |_| Err::<(), _>(PlatformError::failed(PlatformOperation::Length, None)),
+            |_, _| panic!("query without a certificate"),
+        );
+        assert!(matches!(result, Err(VerifierError::Unavailable(_))));
+    }
+
+    #[test]
     fn pins_apply_only_to_the_exact_leaf_within_its_validity() {
         use crate::x509::Validity;
         let extras = [true, false].map(|issues| Extra {

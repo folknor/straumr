@@ -43,7 +43,7 @@ mod identity;
 mod issuers;
 mod judgement;
 mod name_constraints;
-#[cfg(feature = "system-trust")]
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 mod platform_staples;
 mod policy;
 mod revocation;
@@ -62,19 +62,19 @@ pub use identity::registry_suffix;
 #[cfg(test)]
 pub(crate) use identity::verify_hostname;
 pub use issuers::IssuerPolicy;
-#[cfg(feature = "system-trust")]
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use issuers::is_p256;
 pub(crate) use judgement::Judgement;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
-#[cfg(feature = "system-trust")]
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use platform_staples::StapleChecks;
-#[cfg(feature = "system-trust")]
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use revocation::Pair;
 pub use store::RootCertStore;
 #[cfg(any(feature = "system-trust", all(test, feature = "webpki-roots")))]
 pub(crate) use store::TrustAnchor;
 pub use verify::CertificatePolicy;
-#[cfg(feature = "system-trust")]
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use verify::supplied_path;
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 

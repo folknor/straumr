@@ -1026,3 +1026,21 @@ mod on_windows {
         }
     }
 }
+
+#[test]
+fn extra_roots_charge_duplicates_before_deduplication() {
+    use super::{ExtraRootError, ExtraRootFault, collect_extras};
+    use crate::x509::limits::{EXTRA_ROOTS, ROOT_BUNDLE_BYTES};
+    let der = root("extra", &key(), true, Ku::KEY_CERT_SIGN)
+        .to_der()
+        .to_vec();
+    assert_eq!(collect_extras([der.clone(), der.clone()]).unwrap().len(), 1);
+    let failure = |result: std::io::Result<Vec<Extra>>| {
+        result.err().unwrap().downcast::<ExtraRootError>().unwrap()
+    };
+    let error = failure(collect_extras(core::iter::repeat(der)));
+    assert_eq!(error.index(), EXTRA_ROOTS);
+    assert_eq!(error.fault(), &ExtraRootFault::Count);
+    let error = failure(collect_extras([vec![0; ROOT_BUNDLE_BYTES as usize + 1]]));
+    assert_eq!(error.fault(), &ExtraRootFault::Bytes);
+}

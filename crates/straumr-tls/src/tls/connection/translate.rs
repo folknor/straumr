@@ -25,7 +25,7 @@ struct Platform {
     /// The signatures this configuration accepts. They judge the path that the system
     /// accepted, and tell whether the leaf of a refused one signed itself.
     policy: crate::signature_registry::SignaturePolicy,
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     issuers: super::super::IssuerPolicy,
 }
 impl Platform {
@@ -49,7 +49,7 @@ impl CertificateVerifier for Platform {
     fn blocks(&self) -> bool {
         match &self.verifier {
             PlatformVerifier::Opaque(verifier) => verifier.blocks(),
-            #[cfg(feature = "system-trust")]
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             PlatformVerifier::System(machine) => machine.blocks(),
         }
     }
@@ -72,7 +72,7 @@ impl CertificateVerifier for Platform {
                 super::super::pki::platform_leaf(leaf, name, check(peer.name_exempt), false)?;
                 verifier.verify(peer).map_err(explained)
             }
-            #[cfg(feature = "system-trust")]
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             PlatformVerifier::System(machine) => {
                 machine.verify(peer, &self.issuers, &self.policy, explained)
             }
@@ -126,7 +126,7 @@ impl ClientEngines {
             ServerAuth::Platform { verifier, .. } => Some(Arc::new(Platform {
                 verifier: verifier.clone(),
                 policy: signatures.clone(),
-                #[cfg(feature = "system-trust")]
+                #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
                 issuers: issuers.clone(),
             })),
             _ => common.certificate_verifier.clone(),

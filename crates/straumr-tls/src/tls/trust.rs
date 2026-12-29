@@ -52,7 +52,7 @@ pub(crate) enum PlatformVerifier {
     /// A verifier of the caller's, which gives its verdict and no more.
     Opaque(Arc<dyn CertificateVerifier>),
     /// The verifier of this machine, which also says what path it chose.
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     System(Arc<crate::system::Machine>),
 }
 
@@ -61,7 +61,7 @@ impl PlatformVerifier {
     pub(super) fn tells_the_path(&self) -> bool {
         match self {
             Self::Opaque(_) => false,
-            #[cfg(feature = "system-trust")]
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             Self::System(_) => true,
         }
     }

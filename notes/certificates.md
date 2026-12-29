@@ -453,14 +453,6 @@ Split root discovery, input decoding and store grants. Put the transaction and r
 
 # Verifiers of Windows and macOS
 
-## CERT-081 - Extra roots are kept and converted differently by each backend
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/mod.rs::built_in` parses each extra and `RootCertStore::add_anchor` deduplicates it. `platform_extras` collects every occurrence in a vector. `Machine::supplied` scans it and both platform adapters rebuild native certificates on each handshake. macOS can repeat three settings queries per duplicate. No total count or byte budget applies to this caller-supplied iterator.
-
-Build one bounded, indexed, deduplicated collection for all backends. Continue to evaluate changing OS trust settings per handshake. Test repeated roots, a failing native conversion and resource limits through injectable conversions. Keep independent native ownership per call wherever the platform requires it.
-
 ## CERT-082 - macOS does not say why a decision was left to it
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -500,12 +492,6 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 **Windows time conversion is duplicated.** `auth/ntlm.rs::filetime` and `straumr-tls/src/system/decide.rs::filetime` independently know the 11,644,473,600 second epoch offset and 10,000,000 ticks per second. The TLS version has checked whole seconds and splits words. NTLM keeps subsecond ticks, saturates and substitutes 1970 for missing wall time. The missing-time policy is documented but gives no local indication if a peer subsequently refuses. Put checked tick conversion in the shared calendar layer, leave policies at the boundaries and test the epoch, fractional truncation and range ends. Test a missing wall clock with and without a supplied timestamp. Emit a diagnostic only if the substitute time is used.
-
-## CERT-089 - On systems without a verifier the code for one is unreachable
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-On a non-Windows, non-macOS production build `SystemTrust::with_extra_roots` can construct only `BuiltIn`. The private `Backend::Platform`, `Machine::new`, native conversions and path machinery still participate in type checking through unreachable variants. The targeted `expect(dead_code)` annotations in `system/mod.rs` and `machine.rs` explain why. Keep the portable decision tests and both native implementations. Gate the entire native backend, including its trust and translation arms, on native targets or tests if the aim is to remove the unreachable production branch. Enforce with the platform feature matrix and deny unexpected dead code. I found no evidence for deleting a verifier globally.
 
 ## CERT-091 - An answer of the system, a usable path and a verdict are close to one type
 

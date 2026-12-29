@@ -161,7 +161,7 @@ pub(crate) fn platform_leaf(
 ///
 /// `path` goes from the server's own certificate up to that of `anchor`, both included,
 /// with none on it twice.
-#[cfg(feature = "system-trust")]
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) fn supplied_path(
     server: &crate::system::Server<'_>,
     path: &[Vec<u8>],

@@ -339,7 +339,7 @@ impl SignatureWork {
     }
 
     /// Tells that the response sent with `entry` could not establish a status.
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub fn staple_skipped(&mut self, entry: usize, cause: straumr_diagnostics::StapleRejection) {
         self.trail
             .tell(|judgement, search| Event::TlsStapleSkipped {
@@ -1035,7 +1035,7 @@ impl Verifier<'_> {
     /// of those can (see `search_anchors`). The staples are those of the
     /// chain that was `sent`, which starts with the same leaf, and a fault is laid to a
     /// certificate by its place there. One that the system had from elsewhere has none.
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(super) fn verify_chosen(
         &self,
         sent: &[Vec<u8>],
@@ -1049,7 +1049,7 @@ impl Verifier<'_> {
         })
     }
 
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     fn check_chosen(
         &self,
         sent: &[Vec<u8>],
