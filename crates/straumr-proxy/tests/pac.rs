@@ -110,6 +110,7 @@ fn chromium_pac_library_boundary_cases() {
         r#"isPlainHostName("::1")"#,
         r#"isPlainHostName("::192.186.1.1")"#,
         r#"isInNetEx("::fffe:192.168.100.5", "192.168.1.1/16")"#,
+        r#"isInNetEx("127.0.0.1", "127.0.0.1/+32")"#,
         r#"isInNetEx("127.0.0.1 ", "127.0.0.1/32")"#,
     ] {
         check(expression, "false");

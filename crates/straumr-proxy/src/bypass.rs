@@ -35,7 +35,7 @@ enum Rule {
     NameGlob(String),
     /// A glob of digits, such as `10.*`. It never matches a name.
     AddressGlob(String),
-    Network(IpAddr, u8),
+    Network(Prefix),
 }
 
 /// A rule, and the only protocol and port it holds for if it names them.
@@ -149,9 +149,7 @@ impl Bypass {
                     Rule::Glob(pattern) => glob(pattern, host),
                     Rule::NameGlob(pattern) => ip.is_none() && glob(pattern, host),
                     Rule::AddressGlob(pattern) => ip.is_some_and(|a| glob(pattern, &a.to_string())),
-                    Rule::Network(network, bits) => {
-                        ip.is_some_and(|a| contains(*network, *bits, a))
-                    }
+                    Rule::Network(prefix) => ip.is_some_and(|a| prefix.contains(a)),
                 }
         });
         if self.reversed {
@@ -198,7 +196,7 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     if let Ok(ip) = literal.parse::<IpAddr>() {
         let ip = ip.to_canonical();
         let bits = if ip.is_ipv4() { 32 } else { 128 };
-        return Some((Rule::Network(ip, bits), port));
+        return Some((Rule::Network(Prefix { network: ip, bits }), port));
     }
     if host.contains(['[', ']', '<', '>', '@', '\\', ':']) {
         return None;
@@ -243,10 +241,6 @@ fn parse_place(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
 }
 /// `10.0.0.0/8`, `[2001:db8::]/32` and the macOS short form `169.254/16`.
 fn network(address: &str, bits: &str) -> Option<Rule> {
-    if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let bits: u8 = bits.parse().ok()?;
     let mut address = match address.strip_prefix('[') {
         Some(inner) => inner.strip_suffix(']')?,
         None => address,
@@ -258,25 +252,55 @@ fn network(address: &str, bits: &str) -> Option<Rule> {
         }
     }
     let address: IpAddr = address.parse().ok()?;
-    if bits > if address.is_ipv4() { 32 } else { 128 } {
-        return None;
+    let mut prefix = Prefix::parse(address, bits)?;
+    // Bypass compares the canonical peer. Only a prefix confined to
+    // the mapped range can be converted to an IPv4 network.
+    if address.is_ipv6() && address.to_canonical().is_ipv4() && prefix.bits >= 96 {
+        prefix.network = address.to_canonical();
+        prefix.bits -= 96;
     }
-    Some(match address.to_canonical() {
-        v4 @ IpAddr::V4(_) if address.is_ipv6() && bits >= 96 => Rule::Network(v4, bits - 96),
-        _ => Rule::Network(address, bits),
-    })
+    Some(Rule::Network(prefix))
 }
-pub(crate) fn contains(network: IpAddr, bits: u8, address: IpAddr) -> bool {
-    match (network, address) {
-        (IpAddr::V4(n), IpAddr::V4(a)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
-            (n.to_bits() ^ a.to_bits()) & mask == 0
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Prefix {
+    network: IpAddr,
+    bits: u8,
+}
+impl Prefix {
+    pub(crate) fn parse(network: IpAddr, length: &str) -> Option<Self> {
+        if !length.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        (IpAddr::V6(n), IpAddr::V6(a)) => {
-            let mask = u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0);
-            (n.to_bits() ^ a.to_bits()) & mask == 0
+        Self::new(network, length.parse().ok()?)
+    }
+    fn new(network: IpAddr, bits: u8) -> Option<Self> {
+        let width = if network.is_ipv4() { 32 } else { 128 };
+        (bits <= width).then_some(Self { network, bits })
+    }
+    /// PAC compares across families using the mapped representation,
+    /// including IPv6 networks broader than the mapped range.
+    #[cfg(any(feature = "pac", test))]
+    pub(crate) fn contains_mapped(self, ip: IpAddr) -> bool {
+        self.contains(match (ip, self.network) {
+            (IpAddr::V4(v4), IpAddr::V6(_)) => v4.to_ipv6_mapped().into(),
+            (_, IpAddr::V4(_)) => ip.to_canonical(),
+            _ => ip,
+        })
+    }
+    fn contains(self, address: IpAddr) -> bool {
+        let Self { network, bits } = self;
+        match (network, address) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
+                (n.to_bits() ^ a.to_bits()) & mask == 0
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0);
+                (n.to_bits() ^ a.to_bits()) & mask == 0
+            }
+            _ => false,
         }
-        _ => false,
     }
 }
 /// `*` and `?` wildcards, for patterns the operator wrote.
@@ -525,6 +549,31 @@ mod tests {
     }
 
     #[test]
+    fn prefixes_have_checked_widths_and_explicit_family_rules() {
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        for (network, width) in [(peer, 32), ("::1".parse().unwrap(), 128)] {
+            for invalid in ["+1", "-1", "", &(width + 1).to_string()] {
+                assert!(Prefix::parse(network, invalid).is_none());
+            }
+            assert!(Prefix::new(network, width).unwrap().contains(network));
+            assert!(Prefix::new(network, 0).unwrap().contains(network));
+        }
+        for bits in [0, 95, 96, 97, 128] {
+            let mapped = "::ffff:192.0.2.1";
+            let prefix = Prefix::new(mapped.parse().unwrap(), bits).unwrap();
+            assert!(prefix.contains_mapped(peer));
+            assert_eq!(
+                hits(
+                    &format!("{mapped}/{bits}"),
+                    Dialect::NoProxy,
+                    "http://192.0.2.1/"
+                ),
+                bits >= 96
+            );
+        }
+    }
+
+    #[test]
     fn no_proxy_table() {
         for (list, url, expected) in [
             ("example.com", "http://example.com/", true),
@@ -692,13 +741,13 @@ mod tests {
         fn cidr_agrees_with_a_bit_by_bit_model(n: u32, a: u32, bits in 0u8..=32) {
             let model = (0..bits).all(|i| (n >> (31 - i)) & 1 == (a >> (31 - i)) & 1);
             let (n, a) = (std::net::Ipv4Addr::from(n), std::net::Ipv4Addr::from(a));
-            proptest::prop_assert_eq!(contains(n.into(), bits, a.into()), model);
+            proptest::prop_assert_eq!(Prefix::new(n.into(), bits).unwrap().contains(a.into()), model);
         }
         #[test]
         fn cidr6_agrees_with_a_single_flipped_bit(n: u128, flip in 0u32..128, bits in 0u8..=128) {
             let a = n ^ (1 << (127 - flip));
             let (n, a) = (std::net::Ipv6Addr::from(n), std::net::Ipv6Addr::from(a));
-            proptest::prop_assert_eq!(contains(n.into(), bits, a.into()), flip >= u32::from(bits));
+            proptest::prop_assert_eq!(Prefix::new(n.into(), bits).unwrap().contains(a.into()), flip >= u32::from(bits));
         }
         #[test]
         fn glob_agrees_with_the_backtracking_oracle(

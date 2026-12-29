@@ -115,16 +115,6 @@ Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4
 
 `Bypass` has parallel skipped and places vectors. Store one rejected entry with its nonempty-entry index, text and typed reason. Derive reporting, comparison and inspection from it. Preserve the opt-in raw text accessor and emit only safe metadata. Make HostPattern express exact literal or DNS suffix with an explicit apex mode. The current host plus Reach permits an IP suffix internally. Keep auth allow-list semantics in `auth/policy.rs` separate.
 
-## PXY-013 - Networks and address families are compared by two sets of rules
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Network prefixes have two validation paths.** `bypass::network` checks decimal digits, expands short IPv4 and canonicalizes mapped prefixes at 96 bits and above. Boa `isInNetEx` parses u8 directly and maps across families at comparison. A leading plus on the length passes Rust unsigned parsing but fails the bypass digit check. A mapped target is canonicalized to IPv4 for bypass, while PAC can compare it to a broad IPv6 prefix. Keep intentional dialect differences explicit in a checked prefix type. Its constructor can enforce width before `contains` subtracts bits. Test both dialects on signed lengths, zero, full width and mapped prefixes on both sides of 96.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`bypass.rs::{parse_place,network,contains}` and the `isInNetEx` entry in `pac/script.rs` separately decide family widths and mapped-address handling. Both enforce 32 and 128. Bypass canonicalizes mapped targets and converts mapped networks only at widths of at least 96. PAC maps a v4 candidate into v6 for a v6 network. Thus a v4 candidate against `::/0` matches in PAC and misses in bypass. PAC also uses integer parsing directly where bypass requires ASCII digits. Keep distinct input grammars and explicitly select family comparison semantics. Give a checked Prefix ownership of widths, mask construction and membership. The current free `contains` relies on every caller proving the subtraction valid. Legacy `isInNet` takes a mask, which need not be a prefix.
-
 ## PXY-015 - The identity of a proxy's address is written twice
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

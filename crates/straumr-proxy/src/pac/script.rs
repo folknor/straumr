@@ -10,7 +10,7 @@ mod place;
 use crate::work::{Allowance, Runner};
 use crate::{
     Error, Result, Target,
-    bypass::{Meter, contains, glob_within},
+    bypass::{Meter, Prefix, glob_within},
     work::{Turn, tell, told_after},
 };
 use boa_engine::{
@@ -632,20 +632,12 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
     }),
     ("isInNetEx", 2, |_, a, c| {
         let (ip, prefix) = (arg(a, 0, c)?, arg(a, 1, c)?);
-        let parsed = prefix.split_once('/').and_then(|(net, bits)| {
-            let (net, bits) = (net.parse::<IpAddr>().ok()?, bits.parse::<u8>().ok()?);
-            let max = if net.is_ipv4() { 32 } else { 128 };
-            (bits <= max).then_some((ip.parse().ok()?, net, bits))
-        });
-        // As browsers, an address and a prefix of the other family compare
-        // through the IPv4-mapped form.
-        let within = |ip: IpAddr, net: IpAddr, bits: u8| match (ip, net) {
-            (IpAddr::V4(v4), IpAddr::V6(_)) => contains(net, bits, v4.to_ipv6_mapped().into()),
-            (IpAddr::V6(_), IpAddr::V4(_)) => contains(net, bits, ip.to_canonical()),
-            _ => contains(net, bits, ip),
-        };
+        let parsed = prefix
+            .split_once('/')
+            .and_then(|(net, bits)| Prefix::parse(net.parse().ok()?, bits));
         Ok(parsed
-            .is_some_and(|(ip, net, bits)| within(ip, net, bits))
+            .zip(ip.parse().ok())
+            .is_some_and(|(prefix, ip)| prefix.contains_mapped(ip))
             .into())
     }),
     ("sortIpAddressList", 1, |_, a, c| {
