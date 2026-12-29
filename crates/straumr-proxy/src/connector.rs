@@ -519,6 +519,12 @@ impl ProxyConnector {
     #[cfg(feature = "http-connector")]
     pub(crate) fn check_policies(&self) -> Result<()> {
         self.origin_tls.check().map_err(Error::OriginTlsSetup)?;
+        self.prepare()
+    }
+    /// Check the TLS policy for statically known HTTPS proxies before dialing.
+    /// Standalone tunnels leave origin TLS to their caller. Dynamic routes are
+    /// checked when selected. Unlike validation this can invoke policy callbacks.
+    pub fn prepare(&self) -> Result<()> {
         if self.resolver.names_https_proxy() {
             self.proxy_tls.check().map_err(Error::ProxyTlsSetup)?;
         }
@@ -531,8 +537,13 @@ impl ProxyConnector {
     }
     /// This connector's own time from now, whatever limits it from outside.
     #[cfg(feature = "http-connector")]
-    pub(crate) fn allowance(&self, clock: &Arc<dyn Clock>) -> Cutoff {
-        Cutoff::after(Arc::clone(clock), self.timeout)
+    pub(crate) fn lookup_budget(&self, outer: &Cutoff) -> (Cutoff, Cutoff, TimeLimit) {
+        let own = Cutoff::after(Arc::clone(outer.clock()), self.timeout);
+        if own.end() <= outer.end() {
+            (own.clone(), own, TimeLimit::Connector)
+        } else {
+            (own, outer.clone(), TimeLimit::Caller)
+        }
     }
     #[cfg(feature = "http-connector")]
     pub(crate) fn capped(outer: &Cutoff, own: Duration) -> (Cutoff, TimeLimit) {
@@ -812,6 +823,30 @@ impl ProxyConnector {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[cfg(feature = "http-connector")]
+    #[test]
+    fn lookup_samples_the_budget_once() {
+        struct Tick(Instant, std::sync::atomic::AtomicUsize);
+        impl Clock for Tick {
+            fn now(&self) -> Instant {
+                self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)
+            }
+            fn sleep_until(&self, _: Instant) -> straumr_http::Sleep {
+                unreachable!()
+            }
+        }
+        let start = Instant::now();
+        let clock = Arc::new(Tick(start, Default::default()));
+        let outer = Cutoff::until(
+            clock,
+            straumr_time::Deadline::after(start, Duration::from_millis(1500)),
+        );
+        let c = ProxyConnector::new(Resolver::direct()).with_timeout(Duration::from_secs(1));
+        let (own, end, first) = c.lookup_budget(&outer);
+        assert_eq!(own.end(), end.end());
+        assert!(first == TimeLimit::Connector);
+    }
 
     /// The limit that is first decides whether a timeout is the proxy's.
     #[cfg(feature = "http-connector")]

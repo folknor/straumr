@@ -46,7 +46,7 @@ pub struct HttpConnector {
 /// requests: whichever of the routes one has got, another request could have got that too.
 #[derive(Clone)]
 struct Ways(Arc<WaysLock<Vec<KnownList>>>);
-type KnownList = (WeakRouteId, Arc<[Route]>);
+type KnownList = (WeakRouteId, std::sync::Weak<[Route]>);
 impl std::fmt::Debug for Ways {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Ways")
@@ -55,13 +55,20 @@ impl std::fmt::Debug for Ways {
 impl Ways {
     fn of(&self, routes: Vec<Route>) -> (RouteId, Arc<[Route]>) {
         let mut ways = self.0.lock();
-        let known = ways.iter().find(|(_, known)| **known == *routes);
-        if let Some(way) = known.and_then(|(id, known)| Some((id.upgrade()?, Arc::clone(known)))) {
+        let mut found = None;
+        ways.retain(|(id, known)| {
+            let Some(id) = id.upgrade() else { return false };
+            if let Some(list) = known.upgrade().filter(|list| **list == *routes) {
+                found = Some((id, list));
+            }
+            true
+        });
+        if let Some(way) = found {
             return way;
         }
-        ways.retain(|(id, _)| id.upgrade().is_some());
-        let (id, routes) = (RouteId::new(), Arc::<[Route]>::from(routes));
-        ways.push((id.downgrade(), Arc::clone(&routes)));
+        let routes = Arc::<[Route]>::from(routes);
+        let id = RouteId::holding(Arc::clone(&routes));
+        ways.push((id.downgrade(), Arc::downgrade(&routes)));
         (id, routes)
     }
 }
@@ -187,8 +194,7 @@ impl HttpConnector {
         self.routes.report(&target, opened.await).map_err(failed)
     }
     async fn find(&self, target: Target, deadline: &Cutoff) -> straumr_http::Result<Routed> {
-        let own = self.routes.allowance(deadline.clock());
-        let (end, limit) = self.routes.within(deadline);
+        let (own, end, limit) = self.routes.lookup_budget(deadline);
         let found = self.routes.find(&target, &end, limit).await;
         let found = self.routes.report(&target, found);
         let found = found.map_err(|e| connector_error(e, deadline.end()))?;
@@ -626,9 +632,11 @@ mod tests {
         let others = others.map(id);
         assert!(others.iter().all(|other| *other != first));
         assert_eq!(connector.ways.0.lock().len(), 4);
-        // An id that nobody has any more is no other's, and its list goes with the next one.
-        drop((first, others));
-        let _again = id(list());
+        let secret = connector.ways.0.lock()[3].1.clone();
+        assert!(secret.upgrade().is_some());
+        drop(others);
+        assert!(secret.upgrade().is_none());
+        assert_eq!(first, id(list()));
         assert_eq!(connector.ways.0.lock().len(), 1);
     }
 
@@ -669,7 +677,9 @@ mod tests {
             assert!(HttpConnector::new(routes.clone()).check().is_ok());
             let origin = HttpConnector::new(routes.clone().with_origin_tls(unusable()));
             assert_eq!(origin.check().unwrap_err().kind(), ErrorKind::TlsSetup);
-            let proxies = HttpConnector::new(routes.with_proxy_tls(unusable()));
+            let routes = routes.with_proxy_tls(unusable());
+            assert_eq!(routes.prepare().is_err(), known);
+            let proxies = HttpConnector::new(routes);
             let error = proxies.check().err();
             let kind = error.map(|error| error.kind());
             assert_eq!(kind, known.then_some(ErrorKind::TlsSetup));

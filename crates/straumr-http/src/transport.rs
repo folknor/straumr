@@ -334,11 +334,27 @@ pub type Routing<'a> = Pin<Box<dyn Future<Output = Result<Routed>> + Send + 'a>>
 /// as long as there is one: a client keeps those of its connections. It finds them again by a
 /// [`WeakRouteId`], which does not keep them.
 #[derive(Clone, Debug, Default)]
-pub struct RouteId(Arc<()>);
+pub struct RouteId(Arc<RouteLifetime>);
+
+#[derive(Default)]
+struct RouteLifetime {
+    _owner: Option<Box<dyn Send + Sync>>,
+}
+impl std::fmt::Debug for RouteLifetime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteLifetime")
+    }
+}
 impl RouteId {
     /// Of a way like no other.
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Keep the connector's route description alive while any clone of this id exists.
+    pub fn holding(owner: impl Send + Sync + 'static) -> Self {
+        Self(Arc::new(RouteLifetime {
+            _owner: Some(Box::new(owner)),
+        }))
     }
     pub fn downgrade(&self) -> WeakRouteId {
         WeakRouteId(Arc::downgrade(&self.0))
@@ -356,7 +372,7 @@ impl std::hash::Hash for RouteId {
     }
 }
 #[derive(Clone, Debug)]
-pub struct WeakRouteId(std::sync::Weak<()>);
+pub struct WeakRouteId(std::sync::Weak<RouteLifetime>);
 impl WeakRouteId {
     /// The id, if anybody still has it.
     pub fn upgrade(&self) -> Option<RouteId> {

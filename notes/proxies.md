@@ -470,18 +470,6 @@ Expose the core's accumulated disposition at the final head, distinguishing a co
 
 `down::Wait::silent` decides whether a wait alone suffices or a chain is needed using FAIR_WAIT. `Running::hold_against` repeats the threshold to set the diagnostic `added_up`. They agree. Return a typed change from the down list carrying the reason for a new mark. Let the reporter translate that result directly. The separate questions in `Standing::leaves_next` and `Standing::evidence` should stay separate. The verdict tests show why a partial dial, no route, or a TLS byte can have different consequences for failover and health.
 
-## PXY-053 - A lookup counts its time from two moments
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Lookup starts two clocks for one allowance.** In `http.rs::find`, `allowance` starts the connector budget and `within` caps the outer cutoff with a fresh full duration. The first supplies `OnRoutes.left`, the second ends the lookup. A clock advance between samples can give lookup time that the accounting clock already considers spent. Excluding pool time is intentional. Derive both cutoffs and the limiting party from one sampled start, then freeze the unused duration before pooling. Test with a clock that advances on reads, including a caller deadline between the two possible ends.
-
-## PXY-054 - Which faults a check at startup finds depends on the entry point
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Startup checks are split by entry point.** `ProxyConnector::validate` and `validate_with_settings` add only the zero-timeout issue to resolver findings. The HTTP trait check separately calls `check_policies` for the origin and statically known HTTPS proxies. Standalone users can get a clean inspection and find out about a bad proxy policy only in `reach`. The guide correctly says that inspection calls no TLS callbacks. Offer an explicit fallible preparation step shared with the HTTP adapter, with the origin check only for consumers of origin TLS. Test a failing policy for a fixed HTTPS proxy before any dial, while keeping snapshot inspection free of callbacks. Dynamic routes and challenge-dependent credentials still need checks at use as described in `reference/error-model.md`.
-
 ## PXY-055 - Positions, starts and choices of routes are plain numbers
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
@@ -527,12 +515,6 @@ The reply definitions in `straumr-http/src/socks.rs` even permit `Other(0)` for 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 `Limits::new` accepts three interchangeable usize arguments. Use named head bytes, aggregate input bytes and request count with nonzero constructors. `Handshake::sent` silently saturates and advances to Flush for an oversized count, and out-of-phase `sent`, `flushed` and `reconnected` silently do nothing. In contrast `received` and `log_in` fail terminally on misuse. Let the offered write cursor validate the count and make each acknowledgement consume a matching step or return typed Misuse. Extend `tests/handshake.rs::misuse_is_an_error` to cover the output side.
-
-## PXY-061 - Route IDs that are gone keep their lists alive
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Dead route IDs leave live lists.** `http.rs::Ways::of` stores weak IDs alongside strong route arrays, including credentials and headers. Cleanup runs only on a miss. A burst of distinct live lists followed by hits on one survivor keeps all the dead lists until a miss or connector drop. There is no connector-wide capacity independent of live IDs. This is peak retention, not indefinite growth from sequential misses with no live IDs. Have the identity or a companion held by its users own the array and intern weak references, pruning dead metadata on a bounded schedule. Preserve equality for live IDs. Extend the existing four-list test to drop all but one, perform only hits and check array release via weak references.
 
 ## PXY-062 - Whether a forwarded request was complete is decided twice
 
