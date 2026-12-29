@@ -84,7 +84,7 @@ pub use roots::{
     CertSha256, InvalidFingerprint, PemRoots, PemRootsError, RootsError, SkippedPem, SpkiSha256,
 };
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub use roots::{NativeRoots, RootSetting, SkipReason, Skipped};
+pub use roots::{NativeRoots, RootPlan, RootSetting, SkipReason, Skipped};
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};
 #[cfg(feature = "system-trust")]

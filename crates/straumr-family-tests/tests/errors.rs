@@ -132,12 +132,17 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             "unreadable",
             Box::new(RootsError::Unreadable {
                 setting: RootSetting::File,
+                ordinal: 0,
+                report: Default::default(),
                 source: shared(),
             }),
         ),
         (
             "unusable",
-            Box::new(RootsError::Unusable(Some(SkipReason::Io(shared())))),
+            Box::new(RootsError::Unusable {
+                reason: Some(SkipReason::Io(shared())),
+                report: Default::default(),
+            }),
         ),
         ("dial", Box::new(DialError::Unreachable(make()))),
         (

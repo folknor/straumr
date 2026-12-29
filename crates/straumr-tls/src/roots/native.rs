@@ -51,14 +51,102 @@ const UNIX_DIRS: &[&str] = &[
     "/etc/openssl/certs",
 ];
 
-pub(super) struct Sources {
-    pub files: Vec<PathBuf>,
-    /// Read only the first that can be read.
-    pub first_file_only: bool,
-    pub dirs: Vec<PathBuf>,
-    pub explicit_dirs: bool,
-    /// Named by the environment and not by the caller.
-    pub env: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Selection<T> {
+    Usual(Vec<PathBuf>),
+    Environment(T),
+    Supplied(T),
+    Disabled,
+}
+
+/// A snapshot of the installed root locations. Inspect the search order
+/// without opening a file. Loading the plan again reads the files again.
+#[derive(Clone, Debug)]
+pub struct RootPlan {
+    files: Selection<PathBuf>,
+    dirs: Selection<Vec<PathBuf>>,
+}
+
+impl RootPlan {
+    /// Bundle candidates in order. The first readable bundle ends the search.
+    pub fn files(&self) -> &[PathBuf] {
+        match &self.files {
+            Selection::Usual(files) => files,
+            Selection::Environment(file) | Selection::Supplied(file) => core::slice::from_ref(file),
+            Selection::Disabled => &[],
+        }
+    }
+
+    /// Hashed directories, in search order.
+    pub fn directories(&self) -> &[PathBuf] {
+        match &self.dirs {
+            Selection::Usual(dirs) | Selection::Environment(dirs) | Selection::Supplied(dirs) => {
+                dirs
+            }
+            Selection::Disabled => &[],
+        }
+    }
+
+    /// The setting requiring a particular bundle, if any.
+    pub fn file_setting(&self) -> Option<RootSetting> {
+        match self.files {
+            Selection::Usual(_) | Selection::Disabled => None,
+            Selection::Environment(_) => Some(RootSetting::EnvFile),
+            Selection::Supplied(_) => Some(RootSetting::File),
+        }
+    }
+
+    /// The setting requiring particular directories, if any.
+    pub fn directory_setting(&self) -> Option<RootSetting> {
+        match self.dirs {
+            Selection::Usual(_) | Selection::Disabled => None,
+            Selection::Environment(_) => Some(RootSetting::EnvDirs),
+            Selection::Supplied(_) => Some(RootSetting::Dirs),
+        }
+    }
+
+    /// Do not search for a bundle, even on Unix.
+    pub fn without_bundle(mut self) -> Self {
+        self.files = Selection::Disabled;
+        self
+    }
+
+    /// Do not search hashed directories.
+    pub fn without_directories(mut self) -> Self {
+        self.dirs = Selection::Disabled;
+        self
+    }
+
+    /// Freeze relative locations against a single absolute directory.
+    pub fn relative_to(mut self, base: &Path) -> std::io::Result<Self> {
+        if !base.is_absolute() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let resolve = |path: &mut PathBuf| -> std::io::Result<()> {
+            if !path.is_absolute() {
+                *path = base.join(&*path);
+                if !path.is_absolute() {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+            }
+            Ok(())
+        };
+        if let Selection::Environment(path) | Selection::Supplied(path) = &mut self.files {
+            resolve(path)?;
+        }
+        if let Selection::Environment(dirs) | Selection::Supplied(dirs) = &mut self.dirs {
+            for dir in dirs {
+                resolve(dir)?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Load this selection into a store. Resolve relative paths with
+    /// [Self::relative_to] first to keep them fixed across reloads.
+    pub fn load(&self, store: &mut RootCertStore) -> NativeRoots {
+        load(store, self)
+    }
 }
 
 /// The directories in a value of `SSL_CERT_DIR`. An empty entry, as before a
@@ -69,7 +157,8 @@ fn listed_dirs(value: &OsStr) -> Vec<PathBuf> {
         .collect()
 }
 
-impl Sources {
+impl RootPlan {
+    /// Read the two environment variables once, falling back independently.
     pub fn from_env() -> Self {
         Self::resolve(|name| std::env::var_os(name))
     }
@@ -79,21 +168,29 @@ impl Sources {
         let file = var(ENV_FILE).map(PathBuf::from);
         let dirs = var(ENV_DIR).map(|dirs| listed_dirs(&dirs));
         Self {
-            env: true,
-            ..Self::with_overrides(file.as_deref(), dirs.as_deref())
+            files: file.map_or_else(
+                || Selection::Usual(FILES.iter().map(PathBuf::from).collect()),
+                Selection::Environment,
+            ),
+            dirs: dirs.map_or_else(
+                || Selection::Usual(DIRS.iter().map(PathBuf::from).collect()),
+                Selection::Environment,
+            ),
         }
     }
 
-    pub(super) fn with_overrides(file: Option<&Path>, dirs: Option<&[PathBuf]>) -> Self {
+    /// Choose explicit locations without consulting the environment.
+    /// Each omitted override selects the platform defaults independently.
+    pub fn with_overrides(file: Option<&Path>, dirs: Option<&[PathBuf]>) -> Self {
         Self {
             files: file.map_or_else(
-                || FILES.iter().map(PathBuf::from).collect(),
-                |file| alloc::vec![file.to_path_buf()],
+                || Selection::Usual(FILES.iter().map(PathBuf::from).collect()),
+                |file| Selection::Supplied(file.to_path_buf()),
             ),
-            first_file_only: file.is_none(),
-            dirs: dirs.map_or_else(|| DIRS.iter().map(PathBuf::from).collect(), <[_]>::to_vec),
-            explicit_dirs: dirs.is_some(),
-            env: false,
+            dirs: dirs.map_or_else(
+                || Selection::Usual(DIRS.iter().map(PathBuf::from).collect()),
+                |dirs| Selection::Supplied(dirs.to_vec()),
+            ),
         }
     }
 }
@@ -104,16 +201,36 @@ impl Sources {
 #[cfg(any(feature = "native-roots", test))]
 pub(super) fn add_if_expected(
     store: &mut RootCertStore,
-    sources: &Sources,
+    sources: &RootPlan,
 ) -> Result<(), RootsError> {
-    if sources.files.is_empty() && sources.dirs.is_empty() {
+    if sources.files().is_empty() && sources.directories().is_empty() {
         return Ok(());
     }
     load(store, sources).outcome().map(|_| ())
 }
 
-pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
-    let out = load_sources(store, sources);
+pub(super) fn load(store: &mut RootCertStore, sources: &RootPlan) -> NativeRoots {
+    let relative = sources
+        .files()
+        .iter()
+        .chain(sources.directories())
+        .find(|path| !path.is_absolute());
+    let out = if let Some(path) = relative {
+        match std::env::current_dir().and_then(|base| sources.clone().relative_to(&base)) {
+            Ok(resolved) => load_sources(store, &resolved),
+            Err(error) => {
+                let mut report = NativeRoots::default();
+                report.skipped.push(Skipped {
+                    path: path.clone(),
+                    index: None,
+                    reason: SkipReason::Io(Arc::new(error)),
+                });
+                report
+            }
+        }
+    } else {
+        load_sources(store, sources)
+    };
     if !out.skipped.is_empty() {
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsInstalledRootsSkipped {
             count: out.skipped.len()
@@ -122,7 +239,7 @@ pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots 
     out
 }
 
-fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
+fn load_sources(store: &mut RootCertStore, sources: &RootPlan) -> NativeRoots {
     let mut out = NativeRoots::default();
     let mut staged = store.clone();
     let skip = |out: &mut NativeRoots, path: &Path, reason: SkipReason| {
@@ -132,39 +249,35 @@ fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
             reason,
         });
     };
-    let fail = |mut out: NativeRoots, setting, path: &Path, reason: SkipReason| {
+    let fail = |mut out: NativeRoots, setting, ordinal, path: &Path, reason: SkipReason| {
         let source = match &reason {
             SkipReason::Io(e) => Arc::clone(e),
             other => Arc::new(std::io::Error::new(ErrorKind::InvalidData, other.clone())),
         };
         skip(&mut out, path, reason);
-        out.source_error = Some(RootsError::Unreadable { setting, source });
+        out.source_error = Some((setting, ordinal, source));
         out.rolled_back = core::mem::take(&mut out.accepted);
         out.loaded = 0;
         out
     };
-    let (file_setting, dirs_setting) = if sources.env {
-        (RootSetting::EnvFile, RootSetting::EnvDirs)
-    } else {
-        (RootSetting::File, RootSetting::Dirs)
-    };
-    for path in &sources.files {
+    for path in sources.files() {
         match read_root_file(path, ROOT_BUNDLE_BYTES) {
             Ok(bytes) => {
                 out.sources.push(path.clone());
                 add_file(&mut staged, &mut out, path, &bytes);
-                if sources.first_file_only {
-                    break;
+                break;
+            }
+            Err(reason) => {
+                if let Some(setting) = sources.file_setting() {
+                    return fail(out, setting, 0, path, reason);
+                }
+                if !matches!(&reason, SkipReason::Io(e) if e.kind() == ErrorKind::NotFound) {
+                    skip(&mut out, path, reason);
                 }
             }
-            Err(reason) if !sources.first_file_only => {
-                return fail(out, file_setting, path, reason);
-            }
-            Err(SkipReason::Io(e)) if e.kind() == ErrorKind::NotFound => {}
-            Err(reason) => skip(&mut out, path, reason),
         }
     }
-    for dir in &sources.dirs {
+    for (ordinal, dir) in sources.directories().iter().enumerate() {
         // A listing that breaks off is no listing. The number of entries has
         // no cap: whoever can fill a directory of roots can add a root to it,
         // which is worse, and dropping some of many would hide roots.
@@ -182,17 +295,19 @@ fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
         });
         let mut names = match listed {
             Ok(names) => names,
-            Err(e) if sources.explicit_dirs => {
-                return fail(out, dirs_setting, dir, SkipReason::Io(Arc::new(e)));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => {
+                if let Some(setting) = sources.directory_setting() {
+                    return fail(out, setting, ordinal, dir, SkipReason::Io(Arc::new(e)));
+                }
+                if e.kind() == ErrorKind::NotFound {
+                    continue;
+                }
                 skip(&mut out, dir, SkipReason::Io(Arc::new(e)));
                 continue;
             }
         };
         out.sources.push(dir.clone());
-        if sources.explicit_dirs && names.is_empty() {
+        if sources.directory_setting().is_some() && names.is_empty() {
             skip(&mut out, dir, SkipReason::NoHashedFiles);
         }
         names.sort();

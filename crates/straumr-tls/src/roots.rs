@@ -257,7 +257,7 @@ impl RootCertStore {
         #[cfg(not(feature = "webpki-roots"))]
         let mut roots = Self::new();
         #[cfg(feature = "native-roots")]
-        native::add_if_expected(&mut roots, &native::Sources::from_env())?;
+        native::add_if_expected(&mut roots, &native::RootPlan::from_env())?;
         if roots.is_empty() {
             return Err(RootsError::NoSource);
         }
@@ -343,7 +343,7 @@ impl RootCertStore {
     /// `SystemTrust` asks Windows itself.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots_reporting(&mut self) -> NativeRoots {
-        native::load(self, &native::Sources::from_env())
+        native::load(self, &native::RootPlan::from_env())
     }
 
     /// Load roots with caller-supplied source overrides, without reading the
@@ -360,7 +360,7 @@ impl RootCertStore {
         file: Option<&std::path::Path>,
         dirs: Option<&[std::path::PathBuf]>,
     ) -> NativeRoots {
-        native::load(self, &native::Sources::with_overrides(file, dirs))
+        native::load(self, &native::RootPlan::with_overrides(file, dirs))
     }
 }
 
@@ -478,7 +478,7 @@ pub struct NativeRoots {
     pub skipped: alloc::vec::Vec<Skipped>,
     /// A source that was named explicitly and cannot be read. Nothing was added
     /// then.
-    pub source_error: Option<RootsError>,
+    source_error: Option<(RootSetting, usize, alloc::sync::Arc<std::io::Error>)>,
 }
 
 /// A file or a certificate in it that [`NativeRoots`] left out.
@@ -615,6 +615,10 @@ pub enum RootsError {
     Unreadable {
         /// What named it.
         setting: RootSetting,
+        /// Zero-based position in the file or directory selection.
+        ordinal: usize,
+        /// The attempted load, including paths and skipped entries.
+        report: alloc::sync::Arc<NativeRoots>,
         /// The system's error, or `InvalidData` around the [`SkipReason`] for a
         /// file that is not regular or too large.
         source: alloc::sync::Arc<std::io::Error>,
@@ -625,10 +629,23 @@ pub enum RootsError {
     /// No usable root. Reports the first read failure, or the first other
     /// reason for skipping an entry if all reads succeeded.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-    Unusable(Option<SkipReason>),
+    Unusable {
+        reason: Option<SkipReason>,
+        report: alloc::sync::Arc<NativeRoots>,
+    },
 }
 
 impl RootsError {
+    /// Detailed load evidence. Paths are available here and omitted from
+    /// ordinary error formatting.
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+    pub fn report(&self) -> Option<&NativeRoots> {
+        match self {
+            Self::Unreadable { report, .. } | Self::Unusable { report, .. } => Some(report),
+            Self::NoSource | Self::NotInstalled => None,
+        }
+    }
+
     /// Of the failure to read a source, `NotFound` without a source, and `InvalidData` for
     /// one that has no usable root.
     pub fn kind(&self) -> std::io::ErrorKind {
@@ -639,9 +656,12 @@ impl RootsError {
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => std::io::ErrorKind::NotFound,
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unusable(Some(SkipReason::Io(cause))) => cause.kind(),
+            Self::Unusable {
+                reason: Some(SkipReason::Io(cause)),
+                ..
+            } => cause.kind(),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unusable(_) => std::io::ErrorKind::InvalidData,
+            Self::Unusable { .. } => std::io::ErrorKind::InvalidData,
         }
     }
 }
@@ -658,15 +678,21 @@ impl core::fmt::Debug for RootsError {
         match self {
             Self::NoSource => f.write_str("NoSource"),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unreadable { setting, source } => f
+            Self::Unreadable {
+                setting,
+                ordinal,
+                source,
+                ..
+            } => f
                 .debug_struct("Unreadable")
                 .field("setting", setting)
+                .field("ordinal", ordinal)
                 .field("source", &Shown::new(&**source, crate::known))
                 .finish(),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => f.write_str("NotInstalled"),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unusable(reason) => f.debug_tuple("Unusable").field(reason).finish(),
+            Self::Unusable { reason, .. } => f.debug_tuple("Unusable").field(reason).finish(),
         }
     }
 }
@@ -676,7 +702,9 @@ impl core::fmt::Display for RootsError {
         f.write_str(match self {
             Self::NoSource => "this build has no source of root certificates for this platform",
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unreadable { setting, .. } => match setting {
+            Self::Unreadable {
+                setting, ordinal, ..
+            } => match setting {
                 RootSetting::EnvFile => {
                     return write!(
                         f,
@@ -685,10 +713,21 @@ impl core::fmt::Display for RootsError {
                     );
                 }
                 RootSetting::EnvDirs => {
-                    return write!(f, "a directory {} names cannot be read", native::ENV_DIR);
+                    return write!(
+                        f,
+                        "directory #{} in {} cannot be read",
+                        ordinal + 1,
+                        native::ENV_DIR
+                    );
                 }
                 RootSetting::File => "the given file of root certificates cannot be read",
-                RootSetting::Dirs => "a given directory of root certificates cannot be read",
+                RootSetting::Dirs => {
+                    return write!(
+                        f,
+                        "a given directory of root certificates cannot be read (#{})",
+                        ordinal + 1
+                    );
+                }
             },
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled if !native::HAS_KNOWN_LOCATIONS => {
@@ -697,7 +736,7 @@ impl core::fmt::Display for RootsError {
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => "no root certificate bundle or directory installed",
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unusable(_) => "no usable root certificate",
+            Self::Unusable { .. } => "no usable root certificate",
         })
     }
 }
@@ -712,9 +751,12 @@ where
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unreadable { source, .. } => Some(&**source),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unusable(Some(reason)) => Some(reason),
+            Self::Unusable {
+                reason: Some(reason),
+                ..
+            } => Some(reason),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::NotInstalled | Self::Unusable(None) => None,
+            Self::NotInstalled | Self::Unusable { reason: None, .. } => None,
         }
     }
 }
@@ -740,8 +782,13 @@ impl NativeRoots {
     /// Returns newly inserted roots. A duplicate-only load succeeds with zero.
     /// The report remains available on either outcome.
     pub fn outcome(&self) -> Result<usize, RootsError> {
-        let error = if let Some(error) = &self.source_error {
-            error.clone()
+        let error = if let Some((setting, ordinal, source)) = &self.source_error {
+            RootsError::Unreadable {
+                setting: *setting,
+                ordinal: *ordinal,
+                source: source.clone(),
+                report: self.clone().into(),
+            }
         } else if self.accepted != 0 {
             return Ok(self.loaded);
         } else if self.sources.is_empty() && self.skipped.is_empty() {
@@ -753,7 +800,10 @@ impl NativeRoots {
                 .map(|s| &s.reason)
                 .min_by_key(|reason| !matches!(reason, SkipReason::Io(_)))
                 .cloned();
-            RootsError::Unusable(reason)
+            RootsError::Unusable {
+                reason,
+                report: self.clone().into(),
+            }
         };
         Err(error)
     }
@@ -761,6 +811,8 @@ impl NativeRoots {
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 mod native;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub use native::RootPlan;
 
 #[cfg(test)]
 mod tests;

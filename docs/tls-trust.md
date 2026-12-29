@@ -53,6 +53,20 @@ and hash directories:
    standard hashed directories, reading only `c_rehash`-named files
    (`5ad8a5d6.0`).
 
+Use `straumr_tls::RootPlan::from_env()` to capture the locations at startup or
+`RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
+`files()` and `directories()` before loading. Use `without_bundle()` for a
+directories-only installation or `without_directories()` for a bundle alone.
+Call `relative_to(base)` with an absolute directory to pin relative locations.
+Each `plan.load(&mut store)` reads the files again and adds to the store.
+For a replacement, load a fresh store and check the report before switching.
+
+Check `report.outcome()` even when `report.loaded` is zero. A duplicate-only
+load succeeds. `accepted` includes duplicates, and `rolled_back` counts
+usable occurrences discarded after a source failed. `RootsError::report()`
+provides the failed load's details when available. Treat paths in the report
+as private.
+
 Duplicates across sources are added once. Unparseable or unsupported entries
 (such as OpenSSL `TRUSTED CERTIFICATE` blocks) are skipped and listed by
 `add_native_roots_reporting()`. An unreadable path named explicitly by

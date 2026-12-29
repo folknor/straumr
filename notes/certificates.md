@@ -461,10 +461,6 @@ Require a grant origin at admission, with one exhaustive projection to imposed c
 
 **Refresh has no retention policy of its own.** `CrlStore` explicitly has no cap. Same DER is deduplicated, successive versions of a list accumulate until the application calls `retain`. Every lookup considers the configured lists for that issuer. The signature budget does not limit stored bytes or the number of entries considered before a signature is attempted. Root additions, distrust sets and private anchor sets likewise grow with distinct application inputs. These are application-owned collections. A peer's single CRL is a separate borrowed overlay. For refreshers provide a checked snapshot replacement with submitted count and byte limits, explicit coverage review and retention of the previous snapshot on failure. Test repeated refresh, refusal and clone isolation. The library cannot infer safe retirement from age or a supplied CRL number alone.
 
-## CERT-072 - A load of roots does not say which source failed
-
-The load report keeps skipped paths and block positions, size refusals give the observed bytes and limit, and system trust moves out the skips. Errors returned without the report still need a source ordinal and access to details without printing private paths. Preserve the original I/O cause.
-
 ## CERT-073 - Counts alone hide a partial load and a rollback
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -475,23 +471,7 @@ Give each load a bounded summary with outcome, source class, usable count and sk
 
 ## CERT-075 - When and from where roots are read depends on who asks
 
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`Sources::resolve` correctly owns both variables, independent fallback, empty values and separator-only directory lists. `Sources::from_env` reads them afresh on each load. Relative paths remain relative through metadata, open, directory enumeration and later child opens. `RootCertStore::configured` also depends on the unified feature set. `straumr-http/src/tls.rs` defaults to loading on the first TLS request, shares a success across clones and retries a failure on the next connection. Its `check()` skips files. `TlsPolicy::configured()` and `preload()` already provide eager alternatives. `straumr-proxy/src/connector.rs::shared_system` keeps the first successful file-based system trust for the process.
-
-An installation error can first surface long after construction. Different clients can use different snapshots of the same deployment. The docs explicitly warn that even programs with raised privileges honor the two variables. Make a resolved source plan a public startup input with explicit choices for defaults, disabled sources and supplied paths. Currently `None` selects defaults and only directories have an explicit off setting, so a directories-only load cannot disable Unix bundle search through the public override API. Resolve relative paths against one supplied base or require absolute paths. Make refresh and lazy retry explicit. Share a single in-flight result where process-wide sharing is promised. Restrict environment reads to the adapter with textlint, test with injected lookups and a synthetic base, and use synchronized loaders to check concurrent success and failure. Whether the parent environment is trusted needs a deployment decision.
-
-## CERT-076 - The places of installed roots are flags that can contradict each other
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`roots/native.rs` equates all Unix targets with the same ten bundle paths and four directories. Missing defaults disappear silently. A Unix image with a different layout gets `NotInstalled` if none exist, including when native roots are required alongside compiled roots. A machine with only an unrelated readable default may instead get a partial set. On non-Unix with no overrides `add_if_expected` skips the source, whereas an explicit native load fails. On macOS file loading ignores keychain changes. These differences are documented in part. The directory name filter also ignores ordinary PEM names, non-UTF-8 names and CRL names. Only explicitly selected directories get a no-hash warning.
-
-Represent search order, source origin and whether a source is required together. Today `first_file_only` also decides whether a file error aborts, `explicit_dirs` controls both failure and reporting, and one `env` bit describes both lists even if only one was overridden. Replace the independent booleans with source variants. Expose a dry inspection of the plan. Test the actual ordered defaults as a reviewed fixture, as well as absence, unreadable candidates, empty directories and non-Unix behavior. The current known-location test checks emptiness only. Real installation coverage still needs representative host images.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`roots/native.rs::Sources` combines two vectors with `first_file_only`, `explicit_dirs` and `env`. The first flag determines both when to stop and whether read failure aborts. The environment bit is set even when all paths are defaults. A file choice of usual candidates or one named file, and a directory choice of usual locations or a named list, each carrying its origin, would make the invalid combinations disappear. Derive `RootSetting` from that choice. Preserve the distinction between no override and an explicitly empty directory list. The first **readable** usual file ends the search even when it contains no usable certificate.
+RootPlan now captures the selected locations, supports disabling either source class, and pins relative paths against one base. HTTP and proxy callers still choose different eager, lazy and process-wide refresh policies. Document the retry and refresh choices at those callers and coordinate concurrent first loads where process-wide sharing is intended.
 
 ## CERT-077 - The limits on root files do not bound a load
 
