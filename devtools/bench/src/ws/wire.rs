@@ -358,7 +358,7 @@ mod tests {
             flow: Flow::Echo,
             content: Content::Text,
             size: 5,
-            frame: 0,
+            frame: None,
             depth: 2,
             messages: 40,
         };

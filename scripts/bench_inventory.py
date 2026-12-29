@@ -2,6 +2,7 @@
 from collections import Counter
 import re
 from workspace import ROOT, read
+from ws_workload import projections
 
 # These exceptions are semantic. A script directory need not match a module.
 ALIASES = {"sftp-files": "sftp-transfer"}
@@ -25,6 +26,9 @@ def commands(source):
 
 
 def errors(config, load=read, text=lambda path: path.read_text(encoding="utf-8")):
+    for path, projection in projections():
+        if text(path) != projection:
+            yield f"{path}: refresh with scripts/ws_workload.py"
     yield from sftp_errors(load(ROOT / "brokkr.d/benches-sftp.toml"), text)
     files = sorted((ROOT / "brokkr.d").glob("benches*.toml"))
     if sorted(config.get("include", [])) != sorted(str(path.relative_to(ROOT)) for path in files):

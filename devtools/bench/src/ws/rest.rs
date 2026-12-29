@@ -114,7 +114,7 @@ impl Quiet {
             flow: Flow::Echo,
             content: if ping { Content::Ping } else { Content::Text },
             size: if ping { 8 } else { number(self.size)? },
-            frame: 0,
+            frame: None,
             depth: if ping { 1 } else { number(self.burst)? },
             messages: 1,
         })

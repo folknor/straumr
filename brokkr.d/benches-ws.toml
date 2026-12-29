@@ -31,7 +31,7 @@ params.depth = { integer = "u32", min = 1, max = 1024, default = "1", help = "ec
 params.empty = { integer = "u32", min = 0, max = 10000, default = "0", help = "echo: receives that find nothing between a batch and its answers" }
 params.keepalive = { choices = ["off", "armed"], default = "off", help = "armed: a ping interval and an idle timeout of hours, so the timers run and none is due" }
 params.transport = { choices = ["tcp", "memory"], default = "tcp", help = "tcp: a peer process over loopback; memory: no socket and no peer, for differences too small for loopback" }
-params.messages = { integer = "u64", min = 1, help = "messages in the window, a multiple of depth; by default about 20 seconds of them in calibration" }
+params.messages = { integer = "u64", min = 1, max = 9007199254740991, help = "messages in the window, a multiple of depth; by default about 20 seconds of them in calibration" }
 
 [bench.ws-handshake]
 script_file = "../benches/ws/ws-handshake.lua"

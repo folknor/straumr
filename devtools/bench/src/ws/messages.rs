@@ -52,6 +52,7 @@ enum Driver {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sending {
+    None,
     Each,
     Queued,
     Prepared,
@@ -78,11 +79,11 @@ impl Load {
     }
 
     fn limits(plan: &Plan) -> Result<Limits, Failure> {
-        if plan.frame == 0 {
+        let Some(frame) = plan.frame else {
             return Ok(Limits::new());
-        }
+        };
         Limits::new()
-            .try_with_send_frame(plan.frame as u64)
+            .try_with_send_frame(frame.get() as u64)
             .map_err(|e| e.to_string())
     }
 
@@ -186,32 +187,35 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = match driver_name.as_str() {
         "tokio" => Driver::Tokio,
         "tokio-split" => Driver::Split,
-        _ => Driver::Blocking,
+        "blocking" => Driver::Blocking,
+        _ => return Err(args.reject("unknown driver")),
     };
     let recv = args.choice("recv", &["owned", "into"])?;
     let send = args.choice("send", &["each", "queued", "prepared"])?;
     let sending = match send.as_str() {
         "queued" => Sending::Queued,
         "prepared" => Sending::Prepared,
-        _ => Sending::Each,
+        "each" if plan.flow == Flow::Recv || plan.content == Content::Ping => Sending::None,
+        "each" => Sending::Each,
+        _ => return Err(args.reject("unknown send mode")),
     };
-    let empty = usize::try_from(args.u64("empty")?).map_err(|e| format!("--empty: {e}"))?;
+    let (low, high) = super::domain::EMPTY;
+    let empty = args.bounded("empty", low, high)?;
     let keepalive = args.choice("keepalive", &["off", "armed"])?;
     let transport = args.choice("transport", &["tcp", "memory"])?;
+    super::domain::driver(
+        plan.flow.name(),
+        plan.content.name(),
+        plan.side.name(),
+        &send,
+        &recv,
+        empty,
+    )
+    .map_err(|e| args.reject(e))?;
+    args.finish()?;
+    let empty = usize::try_from(empty).map_err(|e| args.reject(e.to_string()))?;
     if transport == "tcp" {
         crate::network::own(report)?;
-    }
-    if empty > 0 && (plan.flow != Flow::Echo || plan.content == Content::Ping) {
-        return Err("--empty is for an echo of messages".to_owned());
-    }
-    if plan.flow == Flow::Send && recv == "into" {
-        return Err("--recv into: a send receives nothing".to_owned());
-    }
-    if sending != Sending::Each && (plan.flow == Flow::Recv || plan.content == Content::Ping) {
-        return Err("--send is for messages that are sent".to_owned());
-    }
-    if sending == Sending::Prepared && plan.side == Side::Client {
-        return Err("--send prepared is for a server: a client masks every frame".to_owned());
     }
 
     let phases = Phases::start(markers);
@@ -413,6 +417,7 @@ fn blocking_send<S: Read + Write>(
     for i in 0..load.plan.depth {
         let message = held.get(i).unwrap_or(&load.message);
         match load.sending {
+            Sending::None => return Err("no outgoing data in this plan".into()),
             Sending::Each => ws.send(message).map_err(failed)?,
             Sending::Queued => ws.queue_message(message).map_err(|e| e.to_string())?,
             Sending::Prepared => {

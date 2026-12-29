@@ -9,12 +9,6 @@ use crate::common::{Args, Failure, Outcome};
 /// What acknowledges a one-way run: one small binary message.
 pub const ACK: &[u8] = b"ok";
 
-const MAX_SIZE: usize = 1 << 20;
-const MAX_DEPTH: usize = 1024;
-/// The most payload in one batch. Half of what a connection queues at most.
-const MAX_BATCH: usize = 16 << 20;
-/// The least `Limits::try_with_send_frame` takes.
-const MIN_FRAME: usize = 125;
 /// How many of the first masking keys are compared with each other.
 const KEYS: usize = 4096;
 
@@ -60,8 +54,8 @@ pub struct Plan {
     pub flow: Flow,
     pub content: Content,
     pub size: usize,
-    /// Payload bytes in a frame. Zero: every message is one frame.
-    pub frame: usize,
+    /// A validated fragment payload, or one whole message.
+    pub frame: Option<std::num::NonZeroUsize>,
     pub depth: usize,
     /// In the window.
     pub messages: u64,
@@ -72,45 +66,30 @@ impl Plan {
         let side = Side::parse(args)?;
         let flow = Flow::parse(args)?;
         let content = Content::parse(args)?;
-        let mut count = |name| -> Result<usize, Failure> {
-            usize::try_from(args.u64(name)?).map_err(|e| format!("--{name}: {e}"))
+        use super::domain;
+        let mut count = |name, (lo, hi)| -> Result<usize, Failure> {
+            usize::try_from(args.bounded(name, lo, hi)?)
+                .map_err(|e| args.reject(format!("--{name}: {e}")))
         };
-        let (size, frame, depth) = (count("size")?, count("frame")?, count("depth")?);
-        let messages = args.u64("messages")?;
-        if !(1..=MAX_SIZE).contains(&size) {
-            return Err(format!("--size {size}: 1 to {MAX_SIZE}"));
-        }
-        if frame != 0 && !(MIN_FRAME..size).contains(&frame) {
-            return Err(format!(
-                "--frame {frame}: 0, or at least {MIN_FRAME} and less than the size"
-            ));
-        }
-        if !(1..=MAX_DEPTH).contains(&depth) || depth * size > MAX_BATCH {
-            return Err(format!(
-                "--depth {depth}: 1 to {MAX_DEPTH}, and at most {MAX_BATCH} bytes in a batch"
-            ));
-        }
-        if messages == 0 || !messages.is_multiple_of(depth as u64) {
-            return Err(format!(
-                "--messages {messages}: a positive multiple of the depth"
-            ));
-        }
-        if flow == Flow::Recv && depth != 1 {
-            return Err("--depth is for echo and send".to_owned());
-        }
-        if content == Content::Ping
-            && (flow != Flow::Echo || depth != 1 || frame != 0 || size > 125)
-        {
-            return Err(
-                "--content ping: echo, one at a time, 125 bytes at most and no --frame".to_owned(),
-            );
-        }
+        let size = count("size", domain::SIZE)?;
+        let frame = count("frame", domain::FRAME)?;
+        let depth = count("depth", domain::DEPTH)?;
+        let messages = args.bounded("messages", domain::MESSAGES.0, domain::MESSAGES.1)?;
+        domain::wire(
+            flow.name(),
+            content.name(),
+            size as u64,
+            frame as u64,
+            depth as u64,
+            messages,
+        )
+        .map_err(|e| args.reject(e))?;
         Ok(Self {
             side,
             flow,
             content,
             size,
-            frame,
+            frame: std::num::NonZeroUsize::new(frame),
             depth,
             messages,
         })
@@ -120,7 +99,7 @@ impl Plan {
     pub fn args(&self) -> Vec<String> {
         let numbers = [
             ("size", self.size as u64),
-            ("frame", self.frame as u64),
+            ("frame", self.frame.map_or(0, |n| n.get() as u64)),
             ("depth", self.depth as u64),
             ("messages", self.messages),
         ];
@@ -158,7 +137,7 @@ impl Plan {
         Shape {
             content: self.content,
             payload: payload(self.content, self.size),
-            frame: self.frame,
+            frame: self.frame.map_or(0, std::num::NonZeroUsize::get),
         }
     }
 
@@ -476,7 +455,7 @@ mod tests {
             flow: Flow::Echo,
             content,
             size,
-            frame,
+            frame: std::num::NonZeroUsize::new(frame),
             depth: 1,
             messages: 1,
         }
@@ -492,7 +471,7 @@ mod tests {
                         flow,
                         content,
                         size: 8,
-                        frame: 0,
+                        frame: None,
                         depth: 1,
                         messages: 10,
                     };

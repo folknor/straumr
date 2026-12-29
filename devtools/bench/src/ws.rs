@@ -11,6 +11,7 @@
 //!   the other ends, each in a process of its own so that the sidecar's figures
 //!   are those of the measured side; no benches.
 
+mod domain;
 mod handshake;
 mod idle;
 mod messages;

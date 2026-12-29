@@ -123,33 +123,9 @@ local function messages(params)
     return string.format("%d", batches * depth)
 end
 
+local check = require("ws_messages")
 function validate(params)
-    local size, frame, depth = tonumber(params.size), tonumber(params.frame), tonumber(params.depth)
-    if frame ~= 0 and (frame < 125 or frame >= size) then
-        fail("--frame is 0, or at least 125 and less than --size")
-    end
-    if depth * size > 16777216 then
-        fail("a batch of --depth messages has at most 16 MiB")
-    end
-    if params.messages ~= nil and tonumber(params.messages) % depth ~= 0 then
-        fail("--messages is a multiple of --depth")
-    end
-    if params.flow == "recv" and (depth ~= 1 or params.send ~= "each") then
-        fail("--depth and --send are for echo and send")
-    end
-    if params.flow == "send" and params.recv ~= "owned" then
-        fail("--recv is for echo and recv")
-    end
-    if tonumber(params.empty) ~= 0 and (params.flow ~= "echo" or params.content == "ping") then
-        fail("--empty is for an echo of messages")
-    end
-    if params.send == "prepared" and params.side == "client" then
-        fail("--send prepared is for a server: a client masks every frame")
-    end
-    if params.content == "ping" and (params.flow ~= "echo" or depth ~= 1 or frame ~= 0
-        or size > 125 or params.send ~= "each") then
-        fail("--content ping is an echo, one at a time, of at most 125 bytes, and sends nothing itself")
-    end
+    check(params)
 end
 
 function bench(params, keys)

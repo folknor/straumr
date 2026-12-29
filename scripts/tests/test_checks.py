@@ -275,6 +275,16 @@ class Checks(unittest.TestCase):
                 return path.read_text(encoding="utf-8").replace(source, replacement)
             self.assertEqual(list(workspace.registry_errors(config, text=mutate)), [expected])
 
+    def test_ws_projections(self):
+        config = workspace.read(release.ROOT / "brokkr.toml")
+        for name in ("domain.rs", "ws_messages.lua", "benches-ws.toml"):
+            def mutate(path):
+                source = path.read_text(encoding="utf-8")
+                return source + "drift" if path.name == name else source
+            errors = list(workspace.registry_errors(config, text=mutate))
+            self.assertEqual(len(errors), 1)
+            self.assertIn(name + ": refresh", errors[0])
+
     def test_registry(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
 

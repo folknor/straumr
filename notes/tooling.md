@@ -43,10 +43,6 @@ The final report has a bounded counted frame and typed Lua decoding, and old rev
 
 The HTTP peer now invalidates the sample on unexpected worker errors and treats explicit socket disconnects separately. SFTP's say renders the error chain. The instruments still use String as Failure and lose typed causes before the final boundary. Carry errors with operation and safe subject until rendering, cover nested errors and the process exit in tests, and restrict direct diagnostic writes outside that boundary.
 
-## KIT-021 - What a WebSocket workload may be is decided in two layers
-
-The peer choice parsers and renderers share a declaration and round-trip tests. Brokkr rejects leading zeroes before Lua, which now also checks numeric zero. Cross-option rules still live in Lua and Rust. Derive the shared validation and TOML projection from one workload definition, representing ping, receive-only and fragmentation separately. Keep cost estimation and independent wire assertions.
-
 ## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
 
 The command reader, measurement library, procfs counters, shared manifest, fixture author and measured binary now have separate modules or executables. Move host discovery to a leaf without diagnostics and preserve check_observer. The benchmark still aliases the unobserved test support dependency. Pass the TLS root fixture into machine.rs or move that helper into test TLS so generic support no longer reaches into a sibling's testdata.
