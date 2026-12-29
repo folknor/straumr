@@ -132,14 +132,11 @@ impl OriginHost {
     pub fn from_url(url: Url) -> Option<Self> {
         let scheme = http_scheme(&url)?;
         let port = url.port_or_known_default()?;
-        // Reject a second root label before the TLS layer can independently
-        // strip another dot from an already normalized reference name.
-        let host = url.host_str()?;
-        if host == "." || host.ends_with("..") {
-            return None;
-        }
         let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())?;
+        if !authority.view().endpoint().host.is_web_host() {
+            return None;
+        }
         Some(Self(Arc::new(Endpoint {
             scheme,
             port,

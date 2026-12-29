@@ -731,9 +731,9 @@ proptest! {
 fn proxy_limits_validate_at_construction() {
     use straumr_http_core::Setting;
     for (head, wanted) in [
-        (0, Setting::HeadBytes),
-        (15, Setting::HeadBytes),
-        ((16 << 20) + 1, Setting::HeaderBytes),
+        (0, Setting::HeadPreset),
+        (15, Setting::HeadPreset),
+        ((16 << 20) + 1, Setting::HeadPreset),
     ] {
         let Err(Error::InvalidLimit(error)) = Limits::new(straumr_proxy::HandshakeBudget {
             head_bytes: head,

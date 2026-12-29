@@ -146,6 +146,7 @@ macro_rules! settings {
     };
 }
 settings! {
+    HeadPreset for_head {}
     HeadBytes max_head_bytes {
         /// A whole head: its start line, its fields, and the empty lines before a request.
         HeadBytes REQUEST_HEADER_FIELDS_TOO_LARGE "message head exceeds the configured byte limit" => over_head;
@@ -461,7 +462,9 @@ impl Limits {
     /// One budget for a head as a whole, however it is divided among its lines,
     /// and once more for all interim heads together. The number of fields has only
     /// its ceiling. The rest is as in [`new`](Self::new): the body has its default
-    /// budgets, or less where `bytes` is less than those.
+    /// budgets, or less where `bytes` is less than those. The chunk line
+    /// inherits the start-line ceiling and keeps its default even for small heads.
+    /// [Setting::HeadPreset] gives the intersection of the affected settings.
     ///
     /// # Errors
     ///
@@ -481,6 +484,9 @@ impl Limits {
     /// # Ok::<(), straumr_http_core::InvalidLimit>(())
     /// ```
     pub const fn for_head(bytes: usize) -> Result<Self, InvalidLimit> {
+        if let Err(error) = validate(Setting::HeadPreset, bytes as u64) {
+            return Err(error);
+        }
         macro_rules! set {
             ($limits:expr, $setter:ident) => {
                 match $limits.$setter(bytes) {
@@ -946,6 +952,22 @@ impl Setting {
         const ANY: u64 = u32::MAX as u64;
         match self {
             // `HTTP/1.1 200` and two line ends.
+            Self::HeadPreset => {
+                let mut range = Self::HeadBytes.bounds();
+                let others = [Self::HeaderBytes, Self::FieldLine, Self::InterimBytes];
+                let mut i = 0;
+                while i < others.len() {
+                    let (min, max) = others[i].bounds();
+                    if min > range.0 {
+                        range.0 = min;
+                    }
+                    if max < range.1 {
+                        range.1 = max;
+                    }
+                    i += 1;
+                }
+                range
+            }
             Self::HeadBytes => (16, 2 * CAP),
             Self::StartLine => (16, CAP),
             Self::HeaderBytes | Self::TrailerBytes => (2, CAP),

@@ -148,6 +148,16 @@ impl<T> Host<T> {
 }
 
 impl Host<&[u8]> {
+    /// A web host may carry one trailing root dot. Removing it must
+    /// leave a nonempty name with no second root dot to strip.
+    #[must_use]
+    pub fn is_web_host(self) -> bool {
+        match self {
+            Self::Name(name) => !name.is_empty() && name != b"." && !name.ends_with(b".."),
+            Self::V4(_) | Self::V6(_) => true,
+        }
+    }
+
     /// Names compared ASCII case-insensitively, addresses by value.
     #[must_use]
     pub fn eq_ignore_ascii_case(&self, other: &Host<impl AsRef<[u8]>>) -> bool {

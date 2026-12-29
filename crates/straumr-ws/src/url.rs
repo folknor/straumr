@@ -201,6 +201,9 @@ impl WsUrl {
         let default = scheme.default_port();
         // budget: caller: parts of the URL the caller passes
         let port = parsed.port().unwrap_or(default);
+        if !parsed.host.is_web_host() {
+            return Err(UrlError::InvalidAuthority);
+        }
         let name = match parsed.host {
             Host::Name(name) => std::str::from_utf8(name)
                 .map_err(|_| UrlError::InvalidAuthority)?
@@ -208,11 +211,6 @@ impl WsUrl {
             Host::V4(a) => a.to_string(),
             Host::V6(a) => format!("[{a}]"),
         };
-        // Match OriginHost even without the dial feature. Removing one
-        // root dot must leave a name with no further root dot to strip.
-        if name == "." || name.ends_with("..") {
-            return Err(UrlError::InvalidAuthority);
-        }
         let host_len = name.len();
         // RFC 6455 section 4.1: the port only when it is not the default.
         let authority = if port == default {

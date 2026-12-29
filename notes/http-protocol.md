@@ -69,12 +69,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 
 `parse/interpret.rs::scan_fields` has a hand-written length mask, maximum 17, string comparisons and a second length check to tell Proxy-Connection from Connection. The mask currently covers the recognized names. A new comparison can compile while its length is silently skipped. `fields.rs::ReservedHeader::for_name` and the web RequestBuilder independently identify Content-Length and Transfer-Encoding as framing. `check_request_field`, `interpret_request` via scan_fields and `raw::validate` recognize Host and check uniqueness. A static field-name classification in `fields.rs` should generate the length dispatch and return a known role or Other. Project the overlapping properties independently. Transfer-Encoding is both framing and hop-by-hop. Keep the existing shared HOP_BY_HOP and trailer predicates as one decision each, and keep the independent validation of foreign storage.
 
-## MSG-012 - A web host is checked for its dots in two crates
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`OriginHost::from_url` and `straumr-ws/src/url.rs` each reject a lone dot and a double final dot. The latter explicitly wants the same decision even without dialing. `OriginHost::tls_name` then strips a dot, while TLS `ident.rs::ReferenceName::parse` has its own root normalization. Put the web-host shape rule on HTTP core's parsed host view. Keep TLS identity normalization with ReferenceName. Preserve URL canonicalization, the `from_parts` host comparison, and the loopback policy's separate check of a physical pin. Those checks establish different facts.
-
 # Heads of HTTP/1.1
 
 ## MSG-014 - A response is parsed without knowing its request
@@ -157,14 +151,6 @@ In `server.rs::HeadPlan`, `Option<Encoder>` and `BodyPlan` can disagree. Commit 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 `ClientConn::end_body_with_trailers` and `ServerConn::end_body_with_trailers` each select allowed encoders, validate, emit or finish, and then transition their own state. They agree for length and chunked. The server validates and discards trailers for a close-delimited HTTP/1.0 fallback. Put that distinction in `Encoder::finish_with_trailers`, retaining validation before output and keeping the connection-specific success transitions outside. On input, both `poll_body` implementations filter forbidden fields and suppress an empty filtered event. Put that policy in the shared reporting path. Standalone `ChunkedDecoder` intentionally locates raw trailer bytes and needs a separate projection.
-
-## MSG-037 - The preset for one head has another range than its name says
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Setting::HeadBytes.bounds()` ends at twice HARD_CAP. `Limits::for_head` first accepts that range, then applies the same input to HeaderBytes, FieldLine and InterimBytes. Its actual maximum is HARD_CAP. The test `one_budget_for_a_head_leaves_the_body_alone` confirms the first value above that comes back labelled HeaderBytes. The preset also forces StartLine to HARD_CAP, so even a 16-byte preset leaves the default chunk line at 8192. The rustdoc's general description of lower body budgets is easy to read too broadly.
-
-Expose the intersection as the preset's own range, identify the supplied preset in its error and document the chunk-line exception. Derive the range from the constituent bounds. Check both endpoints, the adjacent failures and the resulting dependent settings. Keep the wider independent combined setting.
 
 ## MSG-038 - Two fixed limits are reported as faults of syntax
 

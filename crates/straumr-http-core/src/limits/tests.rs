@@ -181,8 +181,9 @@ fn one_budget_for_a_head_leaves_the_body_alone() {
     let list = Limits::for_head(1024).unwrap().field_list_size();
     assert_eq!(list, 2 * 1024 + 512 * 36 + 256);
     let refused = |bytes| Limits::for_head(bytes).unwrap_err().setting;
-    assert_eq!(refused(15), Setting::HeadBytes);
-    assert_eq!(refused(HARD_CAP + 1), Setting::HeaderBytes);
+    assert_eq!(Setting::HeadPreset.bounds(), (16, HARD_CAP as u64));
+    assert_eq!(refused(15), Setting::HeadPreset);
+    assert_eq!(refused(HARD_CAP + 1), Setting::HeadPreset);
 }
 
 #[test]
