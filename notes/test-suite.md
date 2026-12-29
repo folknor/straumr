@@ -113,12 +113,6 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 
 `system/tests.rs::wall` reads the wall clock minus a minute independently of `recent_validity`. The latter is converted to X.509 dates both here and in `tests/system.rs`. `names` draws random names, and several pure report tests generate fresh keys. Keep unique names for native cache isolation and recent dates for OS tests. Hand pure decision tests a fixed instant and deterministic fixtures. Provide a common recent validity and verification instant from one reading. Enforce ambient calls only in designated host fixtures. The fixed 2026 verification instant in `a_named_file_is_all_that_is_trusted_on_every_system` should be tied to the shared validity interval or asserted to lie within it.
 
-## TST-011 - Fixtures of X.509 name files of another crate
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Fixture coupling and stale explanation.** `../../tests/pki.rs::pki_ps256_and_thumbprints` names a sibling crypto crate's PEM by a relative include_str path. It depends on workspace layout at compile time. Expose the fixture from one test-support owner and restrict sibling testdata includes to that owner. I found no production write into another tool's directory.
-
 ## TST-012 - Trust for system tests is set up in two ways
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*

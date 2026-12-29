@@ -93,7 +93,7 @@ fn pki_ps256_and_thumbprints() {
         hash::{Sha256, sha1, sha256},
         rsa::RsaPrivateKey,
     };
-    let pem = include_str!("../../straumr-crypto/testdata/rsa2048_test_a.pem");
+    let pem = straumr_test_support::pem::RSA_2048;
     let rsa = RsaPrivateKey::from_pkcs1_pem(pem).unwrap();
     for signer in [
         Ps256Signer::from_pem(pem),

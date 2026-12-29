@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn pss_issuance_says_that_a_key_is_too_small() {
         let key = RsaPrivateKey::from_pkcs8_pem_with_policy(
-            include_str!("../../../straumr-crypto/testdata/rsa512_selfsigned_key.pem"),
+            straumr_test_support::pem::RSA_512,
             &straumr_crypto::rsa::RsaPolicy::LEGACY,
         )
         .unwrap();

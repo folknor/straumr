@@ -186,9 +186,7 @@ fn issue_with_pss(key: &RsaPrivateKey) -> Vec<u8> {
 
 #[test]
 fn issuing_with_pss_is_repeatable() {
-    let key = rsa_key(include_str!(
-        "../../straumr-crypto/testdata/rsa2048_test_a.pem"
-    ));
+    let key = rsa_key(straumr_test_support::pem::RSA_2048);
     assert_eq!(issue_with_pss(&key), issue_with_pss(&key.clone()));
 }
 
@@ -197,9 +195,7 @@ fn issuing_with_pss_is_repeatable() {
 #[cfg(straumr_probe)]
 #[test]
 fn deterministic_pss_issuance_does_not_repeat_the_blinding() {
-    let key = rsa_key(include_str!(
-        "../../straumr-crypto/testdata/rsa2048_test_a.pem"
-    ));
+    let key = rsa_key(straumr_test_support::pem::RSA_2048);
     let [first, second] = probe::assert_fresh_blinding(&key, issue_with_pss);
     assert_eq!(first, second);
 }
@@ -257,9 +253,7 @@ fn no_certificate_is_shown(broken: &RsaPrivateKey) {
 /// Such a key can come from a file: nobody tests its factors for being prime.
 #[test]
 fn a_client_whose_own_key_fails_shows_no_certificate() {
-    no_certificate_is_shown(&rsa_key(include_str!(
-        "../../straumr-crypto/testdata/rsa2048_composite_factor.pem"
-    )));
+    no_certificate_is_shown(&rsa_key(straumr_test_support::pem::RSA_COMPOSITE_FACTOR));
 }
 
 /// The suites a client offers if nobody chose any, best first.

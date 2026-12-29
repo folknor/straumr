@@ -192,7 +192,11 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
                 assert!(server.is_handshake_complete());
             } else {
                 let refusal = out.refused_by(End::Server, AlertDescription::BadCertificate);
-                assert_eq!(why_err(refusal), Fault::at(Reason::DisallowedKey, 0), "{v:?}");
+                assert_eq!(
+                    why_err(refusal),
+                    Fault::at(Reason::DisallowedKey, 0),
+                    "{v:?}"
+                );
             }
         }
     }
@@ -325,8 +329,7 @@ impl CaFixture {
 /// (`openssl req -x509 -newkey rsa:512 -sha256`, CA:FALSE, serverAuth +
 /// clientAuth, valid 2026-10-29..2046-10-24) and its PKCS#8 key.
 const RSA512_CERT_PEM: &str = include_str!("../../../testdata/rsa512_selfsigned_cert.pem");
-const RSA512_KEY_PEM: &str =
-    include_str!("../../../../straumr-crypto/testdata/rsa512_selfsigned_key.pem");
+const RSA512_KEY_PEM: &str = straumr_test_support::pem::RSA_512;
 
 /// End to end over TLS 1.2 (`ECDHE-RSA` with an `rsa_pkcs1_sha256`
 /// `ServerKeyExchange`): a 512-bit RSA server certificate is refused by

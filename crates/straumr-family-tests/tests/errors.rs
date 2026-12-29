@@ -264,7 +264,7 @@ fn an_unusable_private_key_keeps_its_cause() {
     use straumr_crypto::ec::X25519Error;
     use straumr_crypto::{algorithm_oid, der, ec, keys::PrivateKeyError as KeyError, mldsa};
     use straumr_server::tls::{IdentityError, IdentityField};
-    let encrypted = include_str!("../../straumr-crypto/testdata/p256_pkcs8_openssl_default.pem");
+    let encrypted = straumr_test_support::pem::P256_ENCRYPTED;
     let damaged = der::pem_encode("PRIVATE KEY", &[0x30, 5, 2, 1, 0]);
     // The algorithm has parameters, which neither of these may have.
     let [mldsa, x25519] = [algorithm_oid::ID_ML_DSA_44, algorithm_oid::ID_X25519].map(|oid| {

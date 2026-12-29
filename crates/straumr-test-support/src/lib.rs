@@ -19,6 +19,7 @@ mod net;
 #[cfg(feature = "observer")]
 mod observed;
 mod peer;
+pub mod pem;
 pub mod random;
 mod server;
 pub use clock::{AskedClock, HandClock, SkewedClock};
