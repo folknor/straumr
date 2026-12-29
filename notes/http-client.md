@@ -79,16 +79,6 @@ Expose an explicit startup mode that prepares required trust before returning a 
 
 # Sessions
 
-## CLI-040 - Three different ends of an exchange have similar names
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-In `session.rs`, `Exchange.answered` means a final head was accepted, `pipe::Record.answered` includes interim and rejected answers, and `Record.answering` records partial input. `Record::unprocessed` and `Progress::loss` deliberately use different evidence. For example, partial input alone rules out silence but does not set the complete-answer flag. Calling all of these "answered" makes a future change to retry semantics too easy.
-
-Use a monotone observation enum (nothing, partial, head evidence) for the record and a separate awaiting-final or final-with-status-class state for the exchange. Carry a peer assurance only from the H2 reset event that supplies it. Replace `Failed { error, refused: bool }` with distinct rejection and reset outcomes. Preserve the distinction between an invalid head, a peer refusal, and local proof that nothing was sent. `Loss` should expose the evidence that justifies a replay decision, with private construction. Keep `client/policy.rs::repeats` responsible for method and error eligibility.
-
-Separately, `WriteSpan.end == None` covers both an end that has yet to be queued and one already reached. `tail` can be positive after `upload` disappears. `stopped`, `cut` and `success` decide whether the caller sees a successful status followed by an upload error. Use an upload state with producing, final bytes queued, stopped with reason, and transport-complete cases. Give the write tracker explicit first-byte and final-byte markers in the shared output, including a distinct no-body case. Keep the tracker alive after removal from `active` when it can still learn something. The preface, control frames and another stream's bytes must never count as the first byte of this request. A bodyless request is upload-complete before its head is dispatched.
-
 ## CLI-045 - Decoding finds its cause by downcasts
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

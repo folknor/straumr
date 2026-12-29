@@ -382,7 +382,15 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
         x.written(1, Deadline::NEVER);
     }
     assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);
-    let first_end = pump.active.values().next().unwrap().span.end.unwrap();
+    let first_end = pump
+        .active
+        .values()
+        .next()
+        .unwrap()
+        .span
+        .end
+        .pending()
+        .unwrap();
     for x in pump.active.values_mut() {
         x.written(first_end, Deadline::NEVER);
     }

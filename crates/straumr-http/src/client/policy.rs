@@ -209,7 +209,7 @@ pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> 
             | ErrorKind::GoAway(_)
             | ErrorKind::PingTimeout
     );
-    gone && loss.silent && (loss.unprocessed || method.is_idempotent())
+    gone && loss.silent() && (loss.unprocessed() || method.is_idempotent())
 }
 
 impl Admitted {
@@ -545,11 +545,7 @@ mod tests {
         ];
         for silent in [true, false] {
             for unprocessed in [true, false] {
-                let loss = session::Loss {
-                    silent,
-                    unprocessed,
-                    retired: None,
-                };
+                let loss = session::Loss::observed(silent, unprocessed);
                 for kind in gone {
                     for method in [
                         Method::GET,

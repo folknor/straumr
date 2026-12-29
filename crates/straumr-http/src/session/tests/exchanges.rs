@@ -533,7 +533,7 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     x.written(12, later);
     assert_eq!(x.patience().end, later, "the write is progress");
     assert!(!progress.upload_complete());
-    assert!(x.span.end.is_some());
+    assert!(x.span.end.pending().is_some());
     x.written(1, Deadline::NEVER);
     assert!(progress.upload_complete());
     assert_eq!(progress.dispatch(), Dispatch::Sent);
@@ -556,7 +556,7 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let s = &mut w.work.session;
     let n = s.wire.output().len();
     let x = s.active.values_mut().next().unwrap();
-    assert!(x.stopped && x.tail > 0);
+    assert!(x.stop.stopped() && x.tail > 0);
     x.written(n, Deadline::NEVER);
     assert!(!x.uploading());
     assert!(!call.pipe.progress.upload_complete());

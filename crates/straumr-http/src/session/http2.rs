@@ -235,10 +235,7 @@ impl Engine for H2Engine {
                         // The core took it, so the connection is in order. A map
                         // has limits of its own, on the length of a name and the
                         // number of them.
-                        Err(e) => ExchangeEvent::Failed {
-                            error: header_error(e),
-                            refused: false,
-                        },
+                        Err(e) => ExchangeEvent::Rejected(header_error(e)),
                     },
                 )
             }
@@ -272,10 +269,7 @@ impl Engine for H2Engine {
                 };
                 Step::Exchange(
                     stream,
-                    ExchangeEvent::Failed {
-                        error: Error::with_source(kind, reason),
-                        refused: false,
-                    },
+                    ExchangeEvent::Rejected(Error::with_source(kind, reason)),
                 )
             }
             Event::Reset {
@@ -291,9 +285,10 @@ impl Engine for H2Engine {
                 };
                 Step::Exchange(
                     stream,
-                    ExchangeEvent::Failed {
-                        error: Error::with_source(kind, cause),
-                        refused: unprocessed,
+                    if unprocessed {
+                        ExchangeEvent::Unprocessed(Error::with_source(kind, cause))
+                    } else {
+                        ExchangeEvent::Reset(Error::with_source(kind, cause))
                     },
                 )
             }
@@ -611,7 +606,12 @@ mod tests {
                         Step::NeedInput => break,
                         // The core's own reset, of an exchange that is over.
                         Step::Exchange(key, _) if seen.iter().any(|(k, _)| *k == key.value()) => {}
-                        Step::Exchange(key, ExchangeEvent::Failed { error, .. }) => {
+                        Step::Exchange(
+                            key,
+                            ExchangeEvent::Rejected(error)
+                            | ExchangeEvent::Reset(error)
+                            | ExchangeEvent::Unprocessed(error),
+                        ) => {
                             assert_eq!(error.kind(), kind, "{error:?}");
                             seen.push((key.value(), None));
                         }
@@ -677,7 +677,12 @@ mod tests {
                         assert!(!failed && !engine.can_begin());
                         retired = true;
                     }
-                    Step::Exchange(of, ExchangeEvent::Failed { .. }) => {
+                    Step::Exchange(
+                        of,
+                        ExchangeEvent::Rejected(_)
+                        | ExchangeEvent::Reset(_)
+                        | ExchangeEvent::Unprocessed(_),
+                    ) => {
                         assert_eq!(of, key);
                         failed = true;
                     }
@@ -779,7 +784,12 @@ mod tests {
                     Step::Exchange(_, ExchangeEvent::Head { headers, .. }) => {
                         length = Some(headers["a"].len());
                     }
-                    Step::Exchange(_, ExchangeEvent::Failed { error, .. }) => panic!("{error:?}"),
+                    Step::Exchange(
+                        _,
+                        ExchangeEvent::Rejected(error)
+                        | ExchangeEvent::Reset(error)
+                        | ExchangeEvent::Unprocessed(error),
+                    ) => panic!("{error:?}"),
                     _ => {}
                 }
             }
