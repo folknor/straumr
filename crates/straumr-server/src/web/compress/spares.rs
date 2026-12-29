@@ -278,7 +278,7 @@ mod tests {
         })
         .take(2 << 20)
         .collect();
-        super::super::zstd(
+        super::super::session::zstd(
             &mut enc,
             &data,
             super::super::EncoderOperation::End,

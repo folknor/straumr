@@ -338,13 +338,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Compression and files
 
-## SRV-081 - Choosing a representation, storing it and coding it share modules
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-
-Separate `compress.rs` into negotiation/eligibility, encoding sessions and the existing spare pool. The raw DEFLATE and Huffman code has no dependency on routing or HTTP. Keep it a private codec module with its own tests. The web I/O block size currently also sets the cutoff for eager compression and the zstd output buffer. Changing a driver buffer can therefore change whether a reply has a known length, whether the size-saving check runs and what HEAD advertises. Give the eager cutoff an explicit policy name and tests independent of driver buffer tuning. The raw DEFLATE block size is a separate format constraint already.
-
 # Blocking and Tokio drivers
 
 ## SRV-082 - The borrowed upload has a lock that no check sees
