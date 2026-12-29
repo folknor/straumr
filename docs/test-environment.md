@@ -8,7 +8,12 @@ crate refuses an older one, or another project's `openssl`. Node.js has to
 be 22.15 or later: `crates/straumr-ws/tests/node.rs` runs its built-in `WebSocket`, which
 is on by default since 22.0, and the HTTP tests its zstd. The CI workflows use the Node.js
 of the runner image and print its version with those of the other peers. The OpenSSH
-tests also use the usual Unix utilities. The checks of `straumr-crypto` for
+tests also use the usual Unix utilities, /bin/sh and a UTF-8 scratch path on a
+filesystem that allows executable scripts. On Linux the SFTP notification tests
+require Linux 5.3 or later and permission to open process descriptors with
+`pidfd_open`. The host gate checks these prerequisites. The OpenSSH suite
+checks the peer selected by test support and the default SSH executable, which
+prefers an executable `/usr/bin/ssh` on Unix. The checks of `straumr-crypto` for
 secret-dependent work, which are started by hand, require Valgrind, and the macOS
 SDK header test uses xcrun. Resolve host tools with `straumr_test_support` in unit tests, integration tests and benchmarks.
 The `test-peer-resolution` lint checks bare program literals in these trees. On Unix

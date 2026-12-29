@@ -527,11 +527,36 @@ impl Drop for Scratch {
     }
 }
 
+/// The Linux SFTP driver tests require the notification path even on hosts
+/// where normal use could fall back to periodic checks.
+#[cfg(target_os = "linux")]
+pub fn require_process_descriptors() {
+    rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .expect("test requires Linux 5.3 or newer with permission to open process descriptors");
+}
+
 /// Those that the gate needs. Valgrind is for a test that is started by hand, and
 /// `xcrun` is there on macOS alone. Both fail by name where they are asked for.
 #[cfg(all(test, unix))]
 #[test]
 fn host_peers_are_installed() {
+    #[cfg(target_os = "linux")]
+    require_process_descriptors();
+    executable(Path::new("/bin/sh")).expect("Unix fixtures use /bin/sh");
+    let scratch = Scratch::new("script");
+    let script = scratch.path().join("probe");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        Command::new(&script)
+            .status()
+            .expect("test scratch must allow executable scripts")
+            .success()
+    );
     for tool in [
         "openssl",
         "curl",

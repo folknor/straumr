@@ -143,7 +143,7 @@ fn looks<T: Send + 'static>(
 /// The writer has nothing to write and goes on to wait for the end of the process.
 #[cfg(target_os = "linux")]
 fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
-    crate::process::require_end_of();
+    straumr_test_support::require_process_descriptors();
     let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
     let process = pipes.process.as_ref().unwrap().child.id();
     let wake = Arc::new(wake);
@@ -186,7 +186,7 @@ fn a_stop_ends_the_wait_for_a_process() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
-    crate::process::require_end_of();
+    straumr_test_support::require_process_descriptors();
     watched(|| {
         let mut command = straumr_test_support::require_peer("sh");
         // The version packet, and nothing else for as long as it takes.

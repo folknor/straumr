@@ -28,6 +28,41 @@ use straumr_sftp::{
 
 const HOST: &str = "Sftp.Test.Invalid";
 
+/// The interop peer comes from test support. Independently exercise the
+/// default SSH selection, which prefers the system installation.
+#[test]
+fn default_and_fixture_ssh_programs_accept_the_test_host() {
+    let fixture = straumr_test_support::require_path("ssh");
+    let command = SshConfig::new(HOST)
+        .command(quick().connect_timeout)
+        .unwrap()
+        .into_command();
+    let selected = std::path::Path::new(command.get_program());
+    let usual = std::path::Path::new("/usr/bin/ssh");
+    if straumr_test_support::executable(usual).is_ok() {
+        assert_eq!(selected, usual);
+    }
+    let mut programs = vec![selected];
+    if selected != fixture {
+        programs.push(&fixture);
+    }
+    for program in programs {
+        let version = Command::new(program).arg("-V").output().unwrap();
+        assert!(version.status.success());
+        eprintln!(
+            "SSH peer {program:?} {}",
+            String::from_utf8_lossy(&version.stderr)
+                .trim()
+                .escape_default()
+        );
+        straumr_test_support::child::checked(
+            Command::new(program).args(["-G", "-F", "/dev/null", HOST]),
+            "ssh configuration",
+            64 * 1024,
+        );
+    }
+}
+
 #[test]
 fn accepted_users_work_with_the_installed_ssh() {
     let ssh = straumr_test_support::require_path("ssh");

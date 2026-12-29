@@ -286,12 +286,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 **Timing is sometimes the synchronization.** The inherited-pipe shell waits 0.5 s before probing against a 100 ms last-words budget and a 1 s wall bound. tests/suite/changes/process.rs assumes a collector ran within 700 ms and elsewhere infers its exit from exactly one runtime task. tests/suite/on_tokio/process.rs cancels after 200 ms and tests/diagnostics.rs after 300 ms. The blocking thread tests use a 50 ms opening timeout, and drop_later sleeps 200 ms to count looks. Slow scheduling or adding a background task changes what these tests measure. Signal collection, watch registration and pipe release explicitly, advance HandClock for session limits and use test-support patience for hangs. Retain separate real process latency and no-polling observations where elapsed time is the subject. Extend the sleep review to shell fragments, which Rust Clippy cannot see.
 
-## TST-127 - The environment that SSH tests need is enforced in part
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Test environment drift is only partly enforced.** docs/test-environment.md requires marked SSH diagnostics, while process::require_end_of also demands Linux 5.3 and permission to open process descriptors for selected tests. The OpenSSH tests explicitly select the test-support SSH path, whereas production prefers /usr/bin/ssh. A passing interop run need not cover the default executable. Record the actual peer identity in the test harness, exercise the default selection separately when distinct, and make the descriptor prerequisite visible in the host gate. The distinct test and production search policies are intentional. A shared resolver that silently changed either would erase useful coverage.
-
 ## TST-128 - Tests of the SFTP drivers by contract
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

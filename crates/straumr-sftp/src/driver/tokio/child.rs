@@ -394,7 +394,7 @@ mod tests {
     fn an_end_is_noticed_while_time_is_paused() {
         noticed_while_time_is_paused(async |process| {
             #[cfg(target_os = "linux")]
-            crate::process::require_end_of();
+            straumr_test_support::require_process_descriptors();
             settled(process, || look(process).transpose()).await
         });
         noticed_while_time_is_paused(async |process| asked(|| look(process).transpose()).await);
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn an_end_is_told_to_one_alone() {
         use ::tokio::signal::unix::{SignalKind, signal};
-        crate::process::require_end_of();
+        straumr_test_support::require_process_descriptors();
         straumr_test_support::watched(straumr_test_support::patience(), || {
             let runtime = Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async {
