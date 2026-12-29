@@ -27,7 +27,7 @@ pub use dates::{EXPIRED, VALID_FROM, VALID_UNTIL, recent_validity};
 pub use full::{Connection, arrived, fill};
 pub use head::{head_so_far, read_head};
 pub use hex::{from_hex, from_hex_vec};
-pub use machine::{is_test_machine, on_test_machine};
+pub use machine::{TEST_ROOT, bundle, is_test_machine, on_test_machine, with_bundle};
 pub use net::ClosedPort;
 #[cfg(feature = "observer")]
 pub use observed::{observe, observed};

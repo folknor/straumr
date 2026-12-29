@@ -577,18 +577,14 @@ fn test_a_dialled_stream_says_whose_tls_it_runs() {
     }
 }
 
-#[cfg(feature = "system-trust")]
-#[path = "../../straumr-tls/tests/support/trust.rs"]
-mod trust;
-
 /// The forwarded `system-trust` feature: the machine does not know the test
 /// server's certificate.
 #[cfg(feature = "system-trust")]
 #[test]
 fn test_system_trust_refuses_a_private_server() {
-    straumr_test_support::on_test_machine(|| {
+    straumr_test_support::on_test_machine("test_system_trust_refuses_a_private_server", || {
         let (server, _) = secure_echo();
-        let trust = trust::test_trust([]);
+        let trust = straumr_test_support::test_trust!([]);
         let dialer = Dialer::new().with_tls(TlsPolicy::with_trust(Trust::system(&trust)));
         let url = format!("wss://localhost:{}/", server.address().port());
         fails(&url, &request(), &dialer, |e| {

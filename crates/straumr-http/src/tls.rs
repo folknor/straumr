@@ -355,10 +355,6 @@ fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e)
 }
 
-#[cfg(all(test, feature = "blocking", feature = "system-trust"))]
-#[path = "../../straumr-tls/tests/support/trust.rs"]
-mod trust;
-
 #[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
@@ -786,12 +782,16 @@ mod tests {
             assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
         }
         #[cfg(feature = "system-trust")]
-        straumr_test_support::on_test_machine(|| {
-            let policy = TlsPolicy::with_trust(Trust::system(&trust::test_trust([])));
-            assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
-            let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
-            assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
-        });
+        straumr_test_support::on_test_machine(
+            "tls::tests::a_client_policy_goes_with_every_trust_but_a_factorys",
+            || {
+                let policy =
+                    TlsPolicy::with_trust(Trust::system(&straumr_test_support::test_trust!([])));
+                assert_eq!(config(&policy).unwrap().offer().groups.len(), 4);
+                let narrow = policy.with_client_policy(ClientPolicy::public().hybrid_only());
+                assert_eq!(config(&narrow).unwrap().offer().groups, hybrid);
+            },
+        );
         let private = roots().with_client_policy(ClientPolicy::private());
         let setting = |policy: &TlsPolicy| {
             let error = config(policy).err().unwrap();
@@ -826,11 +826,15 @@ mod tests {
     #[cfg(feature = "system-trust")]
     #[test]
     fn system_trust_refuses_a_stranger() {
-        straumr_test_support::on_test_machine(|| {
-            let trust = trust::test_trust([]);
-            let (client, _) = connect(&TlsPolicy::with_trust(Trust::system(&trust)), &[], async {});
-            let e = client.unwrap_err();
-            assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));
-        });
+        straumr_test_support::on_test_machine(
+            "tls::tests::system_trust_refuses_a_stranger",
+            || {
+                let trust = straumr_test_support::test_trust!([]);
+                let (client, _) =
+                    connect(&TlsPolicy::with_trust(Trust::system(&trust)), &[], async {});
+                let e = client.unwrap_err();
+                assert_eq!(refusal(&e), Some(AlertDescription::UnknownCa));
+            },
+        );
     }
 }

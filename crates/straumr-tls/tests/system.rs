@@ -3,9 +3,6 @@
 #[cfg(feature = "ureq")]
 #[path = "ureq_projects/loopback.rs"]
 mod loopback;
-#[path = "support/trust.rs"]
-mod trust;
-
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -21,7 +18,6 @@ use straumr_tls::{
     },
     x509::{Certificate, Time, Validity},
 };
-use trust::test_trust;
 
 fn system_limit() -> Duration {
     6 * patience()
@@ -70,7 +66,7 @@ fn reason(e: &io::Error) -> &Error {
 
 #[test]
 fn system_handshakes() {
-    on_test_machine(|| {
+    on_test_machine("system_handshakes", || {
         for version in [TLSv1_2, TLSv1_3] {
             for (known, name, exempt, refusal) in [
                 (true, "localhost", false, None),
@@ -90,7 +86,8 @@ fn system_handshakes() {
                 ),
             ] {
                 let (port, der, peer) = serve();
-                let mut trust = Trust::system(&test_trust(known.then_some(der)));
+                let mut trust =
+                    Trust::system(&straumr_test_support::test_trust!(known.then_some(der)));
                 if exempt {
                     trust = trust.dangerously_accept_invalid_hostnames();
                 }
@@ -177,16 +174,16 @@ mod http {
 
     #[test]
     fn system_ureq() {
-        on_test_machine(|| {
+        on_test_machine("http::system_ureq", || {
             let (port, der, peer) = serve();
-            let trust = test_trust([der]);
+            let trust = straumr_test_support::test_trust!([der]);
             let url = format!("https://localhost:{port}/");
             let body = get(connector(trusting(&trust)), &url);
             assert_eq!(body.unwrap(), "hello");
             peer.join().unwrap();
 
             let (port, _, peer) = serve();
-            let trust = test_trust([]);
+            let trust = straumr_test_support::test_trust!([]);
             let url = format!("https://localhost:{port}/");
             let error = refusal(get(connector(trusting(&trust)), &url));
             assert_eq!(
@@ -204,12 +201,12 @@ mod http {
     #[cfg(target_os = "linux")]
     #[test]
     fn system_ureq_hostname_exemption() {
-        on_test_machine(|| {
+        on_test_machine("http::system_ureq_hostname_exemption", || {
             // The two keep their own answers, whichever is asked first.
             for lax_first in [true, false] {
                 let (port, der, peer) = serve_on("127.0.0.2");
                 let (second, der2, peer2) = serve_on("127.0.0.2");
-                let trust = test_trust([der, der2]);
+                let trust = straumr_test_support::test_trust!([der, der2]);
                 let strict = connector(trusting(&trust));
                 let lax = Trust::system(&trust).dangerously_accept_invalid_hostnames();
                 let lax = connector(trusting(&trust).trust(lax));

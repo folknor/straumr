@@ -314,10 +314,7 @@ fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
     return SystemTrust::with_extra_roots(roots).unwrap(); // machine trust
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let file = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/testdata/ed25519_refusal_root.pem"
-        );
+        let file = straumr_test_support::TEST_ROOT;
         SystemTrust::built_in(roots, |store| {
             store.add_native_roots_from(Some(file.as_ref()), Some(&[]))
         })

@@ -579,10 +579,10 @@ name = "test-trust-owner"
 pattern = '\bSystemTrust::(?:new|with_extra_roots)\('
 require_live_paths = true
 paths = ["crates/**/*.rs"]
-exclude = ["crates/straumr-tls/tests/support/trust.rs"]
+exclude = ["crates/straumr-test-support/src/machine.rs"]
 region = "code"
 allow_marker = "// machine trust"
-message = "take the trust from test_trust in crates/straumr-tls/tests/support/trust.rs, within straumr_test_support::on_test_machine"
+message = "take the trust from test_trust in crates/straumr-test-support/src/machine.rs, within straumr_test_support::on_test_machine"
 
 # Feature unification can make configured read the installed roots too.
 [[textlint]]

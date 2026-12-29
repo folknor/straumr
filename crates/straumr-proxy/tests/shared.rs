@@ -37,6 +37,12 @@ fn run_application(test: &str, environment: &[(&str, &str)], changes: &[&dyn Fn(
     ] {
         run.env_remove(name);
     }
+    if let Some((_, file)) = environment
+        .iter()
+        .find(|(name, _)| *name == "SSL_CERT_FILE")
+    {
+        straumr_test_support::bundle(&mut run, std::path::Path::new(file));
+    }
     run.env(APPLICATION, test).envs(environment.iter().copied());
     let mut child = run
         .stdin(Stdio::piped())
@@ -218,7 +224,6 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
                 ("XDG_CONFIG_HOME", home),
                 ("XDG_CONFIG_DIRS", home),
                 ("SSL_CERT_FILE", roots.to_str().unwrap()),
-                ("SSL_CERT_DIR", ":"),
             ],
             &[&|| files::remove(&scratch)],
         );
@@ -267,7 +272,6 @@ fn the_trust_of_the_machine_or_none() {
                 ("HTTP_PROXY", &format!("https://localhost:{}", addr.port())),
                 ("NO_PROXY", "<-loopback>"),
                 ("SSL_CERT_FILE", &path("roots.pem")),
-                ("SSL_CERT_DIR", ":"),
                 (
                     ORIGINS,
                     &format!(

@@ -30,7 +30,7 @@ loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 Where trust comes from files, no test of the gate needs installed roots: those that take
 some `SystemTrust` bring the roots. Most run again in a process of their own, whose installed
 root is checked in. `straumr_test_support::on_test_machine` does that, and the trust is that of
-`crates/straumr-tls/tests/support/trust.rs`. The unit tests of `straumr-tls` can also hand that
+`straumr_test_support::test_trust!`. The unit tests of `straumr-tls` can also hand that
 root to the verifier without a process, and the test of the shared proxy connector has a process
 whose bundle it makes, installs and removes. On Windows and macOS the tests of
 `SystemTrust` ask the system. The tests of `RootCertStore::configured` with
@@ -54,7 +54,6 @@ directories and sockets need up to about 50 of them, whatever the test is called
 | `STRAUMR_LIMBO_JSON` | Test support | Required path to the external x509-limbo JSON corpus for `compare_limbo`, `limbo_unpinned` and `limbo_live`. |
 | `STRAUMR_SURVEY_HOSTS` | Test support | Required path to the server list for the ignored public internet surveys. |
 | `STRAUMR_SURVEY_GROUPS` | Test support | Comma-separated UTF-8 group names for the custom survey. Unset uses the public policy. |
-| `STRAUMR_TEST_MACHINE` | Test support | Set by `on_test_machine` alone, for the process it starts: the name of the test that runs there. Never set it by hand. |
 | `STRAUMR_TEST_PATIENCE` | `straumr-test-wait` | Positive whole number of seconds that a test waits for what has to happen before it calls it stuck, default 10. Some wait a multiple of it. Raise it on a slow or busy machine. No limit that is itself under test depends on it. `brokkr check` refuses any other value before it runs a test. Otherwise the first test that needs the number fails. |
 | `STRAUMR_TEST_CPU` | CPU probes of `straumr-crypto` | Capability level for the unit tests of `straumr-crypto`, for builds that tests look into from outside (`--cfg straumr_probe`, the `tls-probe` lanes of `brokkr.toml`) and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host. Use a name from `LEVELS` in `crates/straumr-crypto/src/cpu/levels.rs` to cap detected features. Unknown names fail, whatever asks for the CPU first, and so does an empty value. The Memcheck checks take `haswell` if it is unset and refuse a level that has more. The shared `crypto_mask` in `brokkr.d/benches-crypto.toml` offers a subset across architectures. Its `none` sets `host` explicitly so an inherited mask cannot cap the child. Outside x86-64 its x86 masks select portable paths. Other builds ignore it, those of the unit tests of `straumr-tls` included. The unit tests of `straumr-crypto` and the probe also walk levels by themselves, and never above this one. |
 | `STRAUMR_EXPECT_CPU` | CPU probes of `straumr-crypto` | For a run by hand on a real machine: the level, from the same `LEVELS`, that its CPU is. The unit tests of `straumr-crypto` and the builds with `--cfg straumr_probe` read it, bench builds do not. What it asks for is below. |

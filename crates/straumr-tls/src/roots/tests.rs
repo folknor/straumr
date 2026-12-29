@@ -231,43 +231,12 @@ fn configured_uses_only_the_compiled_bundle() {
     assert!(matches!(result, Err(super::RootsError::NoSource)));
 }
 
-/// Supply both parts of the source plan in a child process. Even on macOS and
-/// Windows, where on_test_machine runs in place, these constructors read files.
-#[cfg(feature = "native-roots")]
-fn with_bundle(test: &str, file: &std::path::Path, check: impl FnOnce()) {
-    use super::native::{ENV_DIR, ENV_FILE};
-    use alloc::string::String;
-    use std::{env, process::Command};
-
-    // A nonempty list with no directories suppresses the platform defaults.
-    let dirs = env::join_paths(["", ""]).unwrap();
-    if env::var_os(ENV_FILE).as_deref() == Some(file.as_os_str())
-        && env::var_os(ENV_DIR).as_ref() == Some(&dirs)
-    {
-        return check();
-    }
-
-    let run = Command::new(env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(ENV_FILE, file)
-        .env(ENV_DIR, dirs)
-        .output()
-        .unwrap();
-    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-    // A stale filter that ran no test also exits successfully.
-    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
-    assert!(run.status.success() && ran, "{test}: {out}{err}");
-}
-
 #[cfg(feature = "native-roots")]
 #[test]
 fn configured_includes_the_named_bundle() {
-    let file = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/testdata/ed25519_refusal_root.pem"
-    );
+    let file = straumr_test_support::TEST_ROOT;
     let test = "roots::tests::configured_includes_the_named_bundle";
-    with_bundle(test, file.as_ref(), || {
+    straumr_test_support::with_bundle(test, file.as_ref(), || {
         let native = super::RootCertStore::native().unwrap(); // machine trust
         assert_eq!(native.len(), 1);
         let mut union = super::RootCertStore::configured().unwrap(); // machine trust
@@ -290,7 +259,7 @@ fn configured_includes_the_named_bundle() {
 fn configured_requires_the_named_bundle() {
     let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata");
     let test = "roots::tests::configured_requires_the_named_bundle";
-    with_bundle(test, directory.as_ref(), || {
+    straumr_test_support::with_bundle(test, directory.as_ref(), || {
         let result = super::RootCertStore::configured(); // machine trust
         let Err(error) = result else {
             panic!("accepted a directory as a root bundle");

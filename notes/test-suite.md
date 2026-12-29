@@ -29,7 +29,7 @@ place is said in the hygiene accounts.
 
 ## TST-002 - That a child test ran is proven by the English of the test harness, in many copies
 
-The base, diagnostics, HTTP body and proxy worker tests now use the supervised child helper in straumr-test-wait. Migrate the remaining process tests below, including the TLS native roots tests.
+The base, diagnostics, HTTP body and proxy worker tests now use the supervised child helper in straumr-test-wait. Migrate the remaining process tests below, apart from machine trust and native roots, which already use it.
 
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
@@ -41,11 +41,11 @@ The base, diagnostics, HTTP body and proxy worker tests now use the supervised c
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-`machine.rs` runs a closure by parsing its type name, checking a literal English libtest summary and setting a sibling TLS data path and SSL_CERT_DIR to a colon. `is_test_machine` accepts any present marker, even empty, whereas on_test_machine requires the test name. A matching inherited value skips setup without checking roots. Family `proxy_variables.rs` repeats the summary and invocation, uses UTF-8 CASE for row selection but mere presence for agent mode. An inherited CASE can select just one row or skip construction of the test proxy. Use an explicit child case and acknowledgement tied to the expected configuration. Centralize test re-exec, bound captured output and wait, verify root and directory settings, and test stale markers, zero matches and child failure. Retain native trust on macOS and Windows where the test calls for it.
+Family `proxy_variables.rs` uses UTF-8 CASE for row selection but mere presence for agent mode. An inherited CASE can select just one row or skip construction of the test proxy. Use an explicit child case and acknowledgement.
 
 *Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
 
-`straumr-test-support/src/machine.rs`, `straumr-family-tests/tests/proxy_variables.rs` and `straumr-proxy/tests/{diagnostics,shared}.rs` look for a libtest success summary with one pass, zero failures and zero ignored. `straumr-crypto/src/memcheck.rs` uses a shorter one-pass prefix. The predicates differ even if the usual exact runs agree. A successful zero-test process is a real concern already covered by the nested closure test in `machine.rs`.
+`straumr-family-tests/tests/proxy_variables.rs` and `straumr-proxy/tests/{diagnostics,shared}.rs` look for a libtest success summary with one pass, zero failures and zero ignored. `straumr-crypto/src/memcheck.rs` uses a shorter one-pass prefix. The predicates differ even if the usual exact runs agree. A successful zero-test process is a real concern already covered by the nested closure test in `machine.rs`.
 
 Put exact-test selection and completion evidence in a small dependency-light child-test helper. Make the child acknowledge the selected case on completion and require success as well. Allow wrapping the process for a memory checker. Keep environment edits, machine setup and checker-specific evidence local. Avoid deriving an executable test ID from a closure's diagnostic type name. The signals test's interactive child has its own synchronization needs.
 
@@ -100,18 +100,6 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
 
 `system/tests.rs::wall` reads the wall clock minus a minute independently of `recent_validity`. The latter is converted to X.509 dates both here and in `tests/system.rs`. `names` draws random names, and several pure report tests generate fresh keys. Keep unique names for native cache isolation and recent dates for OS tests. Hand pure decision tests a fixed instant and deterministic fixtures. Provide a common recent validity and verification instant from one reading. Enforce ambient calls only in designated host fixtures. The fixed 2026 verification instant in `a_named_file_is_all_that_is_trusted_on_every_system` should be tied to the shared validity interval or asserted to lie within it.
-
-## TST-012 - Trust for system tests is set up in two ways
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/tests.rs::test_trust` and `straumr-test-support/src/machine.rs` build different relative paths to the same ed25519 refusal fixture. `tls/conn/tests/authentication.rs` also embeds it. The first two choose OS trust on Windows and macOS independently. The child-process helper and `straumr-proxy/tests/shared.rs` both set SSL_CERT_FILE and a literal colon for SSL_CERT_DIR. That separator works on the Unix tests, while the native loader uses platform splitting. Share a test fixture path and a command configurator using `join_paths`. Keep a literal-name contract test independent of production constants. Check that the child loaded only the fixture. The current machine helper checks file existence and the variable spelling.
-
-## TST-013 - The HTTP client's TLS tests include a file of another crate
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`tls.rs` includes the sibling TLS crate's test support by relative path for system trust. This assumes the workspace layout for that test feature combination. Move the shared fixture into straumr-test-tls if dependencies permit, or one dedicated test-support owner below both consumers. Check for cross-crate source inclusions and run the relevant workspace feature combinations. The fixed validity interval in a_root and the manual signer test serves configuration-only tests. The live verification tests already use recent_validity. Keep that distinction explicit.
 
 ## TST-131 - Test trees hide unused helpers behind a blanket exemption
 

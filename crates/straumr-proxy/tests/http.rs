@@ -204,19 +204,15 @@ fn origin_certificates_and_address_overrides() {
     assert_eq!(page.unwrap(), "origin");
     assert!(contains(&proxy_log, &format!("CONNECT {https} ")));
 }
-#[cfg(feature = "system-trust")]
-#[path = "../../straumr-tls/tests/support/trust.rs"]
-mod trust;
-
 /// The forwarded `system-trust` feature: the machine does not know the test
 /// origin's certificate, so a tunnelled request to it is refused.
 #[cfg(feature = "system-trust")]
 #[test]
 fn system_trust_refuses_a_private_origin() {
-    straumr_test_support::on_test_machine(|| {
+    straumr_test_support::on_test_machine("system_trust_refuses_a_private_origin", || {
         let (https, log, _) = https_origin();
         let (addr, _) = proxy(Rules::default());
-        let trust = trust::test_trust([]);
+        let trust = straumr_test_support::test_trust!([]);
         let c = client(
             ProxyConnector::new(explicit(&format!("http://{addr}"))).with_origin_tls(
                 TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&trust)),

@@ -1,66 +1,70 @@
 //! A machine with known trusted roots.
+use crate::child;
+use std::{env, path::Path, process::Command};
 
-use std::process::Command;
+pub const TEST_ROOT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../straumr-tls/testdata/ed25519_refusal_root.pem"
+);
 
-const MACHINE: &str = "STRAUMR_TEST_MACHINE";
 /// Windows and macOS have their own trust, which nobody replaces for a test.
 const OWN_TRUST: bool = cfg!(any(windows, target_os = "macos"));
 
-/// Runs a test on a machine whose only installed root is one that nobody signs with here, so
-/// that it needs no bundle. On Windows and macOS it just runs. Elsewhere it runs again in a
-/// process of its own, since the environment is where a machine's roots are named.
-///
-/// `test` has to be a closure in the test function itself: the name of the test is taken from
-/// that of its type.
-pub fn on_test_machine<F: FnOnce()>(test: F) {
-    let path = std::any::type_name::<F>();
-    let name = path
-        .strip_suffix("::{{closure}}")
-        .and_then(|path| path.split_once("::"))
-        .map_or(path, |(_, name)| name);
-    if OWN_TRUST || std::env::var_os(MACHINE).is_some_and(|running| running == name) {
-        return test();
-    }
-    let root = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../straumr-tls/testdata/ed25519_refusal_root.pem"
-    );
-    let run = Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(MACHINE, name)
-        .env("SSL_CERT_FILE", root)
-        // A list that names no directory.
-        .env("SSL_CERT_DIR", ":")
-        .output()
-        .unwrap();
-    let [out, err] = [&run.stdout, &run.stderr].map(|text| String::from_utf8_lossy(text));
-    // A name that no test has is a success too.
-    let ran = out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
-    assert!(run.status.success() && ran, "{name}: {out}{err}");
+pub fn bundle(command: &mut Command, file: &Path) {
+    command
+        .env("SSL_CERT_FILE", file)
+        .env("SSL_CERT_DIR", env::join_paths(["", ""]).unwrap());
 }
 
-/// Whether the roots here are known, or the system decides itself.
+fn configured(file: &Path) -> bool {
+    env::var_os("SSL_CERT_FILE").as_deref() == Some(file.as_os_str())
+        && env::var_os("SSL_CERT_DIR") == Some(env::join_paths(["", ""]).unwrap())
+}
+
+/// Select file trust even on systems with a separate platform verifier.
+pub fn with_bundle(test: &str, file: &Path, check: impl FnOnce()) {
+    if child::enter(test, "bundle") {
+        assert!(configured(file), "unexpected trust settings for {test}");
+        check();
+        child::complete(test, "bundle");
+    } else {
+        let mut command = child::command(test, "bundle");
+        bundle(&mut command, file);
+        child::run(&mut command, test, "bundle");
+    }
+}
+
+/// Run with a known bundle unless the platform chooses trust itself.
+pub fn on_test_machine(name: &str, test: impl FnOnce()) {
+    if OWN_TRUST {
+        test();
+    } else {
+        with_bundle(name, TEST_ROOT.as_ref(), test);
+    }
+}
+
+/// Keep the TLS dependency in the calling test and check the machine at use.
+#[macro_export]
+macro_rules! test_trust {
+    ($roots:expr) => {{
+        assert!($crate::is_test_machine());
+        ::straumr_tls::SystemTrust::with_extra_roots($roots).unwrap()
+    }};
+}
+
 pub fn is_test_machine() -> bool {
-    OWN_TRUST || std::env::var_os(MACHINE).is_some()
+    OWN_TRUST || configured(TEST_ROOT.as_ref())
 }
 
 #[test]
 fn a_test_machine_has_the_test_root_alone() {
-    on_test_machine(|| {
+    on_test_machine("machine::a_test_machine_has_the_test_root_alone", || {
         assert!(is_test_machine());
         if !OWN_TRUST {
-            let root = std::env::var_os("SSL_CERT_FILE").unwrap();
-            assert!(std::path::Path::new(&root).is_file());
-            assert_eq!(std::env::var_os("SSL_CERT_DIR").unwrap(), ":");
+            assert!(Path::new(TEST_ROOT).is_file());
+            let dirs = env::var_os("SSL_CERT_DIR").unwrap();
+            assert_eq!(env::split_paths(&dirs).count(), 2);
+            assert!(env::split_paths(&dirs).all(|dir| dir.as_os_str().is_empty()));
         }
     });
-}
-
-/// A closure further in gives a name that no test has, which must not pass for success.
-#[test]
-fn a_test_that_did_not_run_there_fails_here() {
-    if !OWN_TRUST {
-        let nested = || on_test_machine(|| {});
-        assert!(std::panic::catch_unwind(nested).is_err());
-    }
 }
