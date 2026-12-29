@@ -1471,7 +1471,7 @@ impl ServerConn {
             push_framing(out, encoder);
         }
         match persistence {
-            Persistence::CloseAfter(_) => out.put(b"connection: close\r\n"),
+            Persistence::CloseAfter(_) => out.put(crate::wire::CLOSE),
             Persistence::KeepAlive if version == Version::Http10 => {
                 out.put(b"connection: keep-alive\r\n");
             }
@@ -1571,7 +1571,8 @@ impl ServerConn {
             return Err(UsageError::InterimNotAllowed);
         }
         *interim = ContinueState::Sent;
-        out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        write_status_line(out, crate::status::CONTINUE);
+        out.extend_from_slice(b"\r\n");
         Ok(())
     }
 

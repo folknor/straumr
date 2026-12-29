@@ -2,7 +2,7 @@
 
 use crate::{
     PeerError, UsageError,
-    grammar::{check_field_value, is_h2c, is_protocol, is_token, list_members, trim_ows},
+    grammar::{Protocol, check_field_value, is_token, list_members, trim_ows},
 };
 
 /// The HTTP expectation for an interim response before sending the body.
@@ -213,13 +213,7 @@ pub fn is_trailer_forbidden(name: &[u8]) -> bool {
 /// Checks the protocol of a `101`: a token or a `name/version` product
 /// token, never `h2c` (RFC 9113 section 3.1).
 pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), UsageError> {
-    if !is_protocol(protocol) {
-        Err(UsageError::InvalidHeaderValue)
-    } else if is_h2c(protocol) {
-        Err(UsageError::DeprecatedProtocol)
-    } else {
-        Ok(())
-    }
+    Protocol::parse(protocol).map(|_| ())
 }
 
 /// Checks the protocols of a `426`: a comma-separated list, each member as for
@@ -263,8 +257,14 @@ pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), UsageError> {
 fn trailer_errors_follow_field_order_then_name_before_value() {
     let bad = ("host", b"\r".as_slice());
     let other = ("bad name", b"".as_slice());
-    assert_eq!(check_trailers(&[bad, other]), Err(UsageError::TrailerNotAllowed));
-    assert_eq!(check_trailers(&[other, bad]), validate_field(other.0, other.1));
+    assert_eq!(
+        check_trailers(&[bad, other]),
+        Err(UsageError::TrailerNotAllowed)
+    );
+    assert_eq!(
+        check_trailers(&[other, bad]),
+        validate_field(other.0, other.1)
+    );
 }
 
 /// Check an individual HTTP field before adding it to a head.

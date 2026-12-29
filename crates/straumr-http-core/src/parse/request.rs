@@ -2,7 +2,7 @@
 use super::{interpret::RequestInfo, scanner::Field};
 use crate::{
     BodyFraming, HeaderValues, Headers, ListElements, Method, Persistence, TargetForm, Version,
-    grammar::protocol_matches,
+    grammar::{Protocol, Selection},
     headers::{find_header, header_values},
     redact::Hidden,
 };
@@ -494,8 +494,11 @@ impl<'a> RequestHead<'a> {
     /// Whether the request's `Upgrade` field offers `protocol` (see
     /// [`Response::switching_protocols`](crate::Response::switching_protocols)).
     pub(crate) fn offers(&self, protocol: &[u8]) -> bool {
-        self.upgrade_protocols()
-            .any(|e| protocol_matches(protocol, e))
+        Protocol::parse(protocol).is_ok_and(|chosen| {
+            self.upgrade_protocols()
+                .filter_map(|e| Protocol::parse(e).ok())
+                .any(|offer| chosen.answers(offer, Selection::Send))
+        })
     }
 }
 

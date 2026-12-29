@@ -280,7 +280,11 @@ pub(crate) const fn must_be_empty(kind: ResponseKind, status: Status) -> bool {
 /// Begin an empty refusal. Append additional fields and a final CRLF.
 pub fn write_refusal_head<O: crate::Output + ?Sized>(out: &mut O, status: RefusalStatus) {
     write_status_line(out, status.as_status());
-    out.put(b"content-length: 0\r\nconnection: close\r\n");
+    crate::wire::push_framing(
+        out,
+        crate::body::Encoder::Length(crate::body::BodyLength::new(0)),
+    );
+    out.put(crate::wire::CLOSE);
 }
 
 /// Writes `HTTP/1.1 <code> <phrase>` CRLF: one copy from the compile-time

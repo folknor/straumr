@@ -8,7 +8,7 @@ use crate::{
     body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
     fields::{check_request_field, check_trailers, is_continue},
-    grammar::{is_upgrade_protocol, list_elements, protocol_matches},
+    grammar::{Protocol, Selection, list_elements},
     memchr::find_byte,
     method::Kind,
     out::{OutBody, request::Continue},
@@ -50,14 +50,15 @@ impl UpgradeOffer {
         }
         let mut named = false;
         for chosen in response.header_list("upgrade") {
-            if !is_upgrade_protocol(chosen) {
+            let Ok(chosen) = Protocol::parse(chosen) else {
                 return false;
-            }
+            };
             named = true;
             let offered = self
                 .0
                 .iter()
-                .any(|o| protocol_matches(chosen, o) || protocol_matches(o, chosen));
+                .filter_map(|o| Protocol::parse(o).ok())
+                .any(|offer| chosen.answers(offer, Selection::Receive));
             if !offered {
                 return false;
             }
@@ -558,7 +559,7 @@ fn write_request(
     out.extend_from_slice(request.fields());
     push_framing(out, encoder);
     if request.close {
-        out.extend_from_slice(b"connection: close\r\n");
+        out.extend_from_slice(crate::wire::CLOSE);
     }
     out.extend_from_slice(b"\r\n");
     if let OutBody::Full(b) = &request.body {

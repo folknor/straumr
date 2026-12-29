@@ -462,7 +462,12 @@ pub(crate) fn interpret_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grammar::{is_h2c, protocol_matches};
+    use crate::grammar::{Protocol, Selection, is_h2c};
+    fn protocol_matches(chosen: &[u8], offer: &[u8]) -> bool {
+        Protocol::parse(chosen).is_ok_and(|token| {
+            Protocol::parse(offer).is_ok_and(|o| token.answers(o, Selection::Send))
+        })
+    }
     #[test]
     fn test_protocol_matching_rules() {
         assert!(protocol_matches(b"websocket", b"websocket"));

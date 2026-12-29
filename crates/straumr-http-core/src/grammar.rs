@@ -552,26 +552,62 @@ pub(crate) fn is_h2c(protocol: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"h2c")
 }
 
-/// Only a valid product token can be offered or selected for a switch.
-pub(crate) fn is_upgrade_protocol(element: &[u8]) -> bool {
-    is_protocol(element) && !is_h2c(element)
+#[derive(Clone, Copy)]
+pub(crate) struct Protocol<'a>(&'a [u8]);
+
+pub(crate) enum Selection {
+    Send,
+    Receive,
 }
 
-/// Whether a `101` naming `chosen` answers an `Upgrade` offer `element`:
-/// ASCII case-insensitive, and a name without a version matches an offer of
-/// that name with any version (`websocket` answers `websocket/13`).
-pub(crate) fn protocol_matches(chosen: &[u8], element: &[u8]) -> bool {
-    if is_h2c(element) || is_h2c(chosen) {
-        return false;
+impl<'a> Protocol<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, crate::UsageError> {
+        if !is_protocol(bytes) {
+            Err(crate::UsageError::InvalidHeaderValue)
+        } else if is_h2c(bytes) {
+            Err(crate::UsageError::DeprecatedProtocol)
+        } else {
+            Ok(Self(bytes))
+        }
     }
-    if chosen.eq_ignore_ascii_case(element) {
-        return true;
+
+    /// A sender may omit an offered version. A receiver also accepts a
+    /// versioned answer to a bare offer. Two explicit versions must agree.
+    pub(crate) fn answers(self, offer: Self, direction: Selection) -> bool {
+        let split = |bytes: &'a [u8]| {
+            let mut parts = bytes.splitn(2, |&b| b == b'/');
+            (parts.next().unwrap(), parts.next())
+        };
+        let (chosen, version) = split(self.0);
+        let (name, offered) = split(offer.0);
+        chosen.eq_ignore_ascii_case(name)
+            && match (version, offered) {
+                (None, _) => true,
+                (Some(_), None) => matches!(direction, Selection::Receive),
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            }
     }
-    !chosen.contains(&b'/')
-        && element
-            .iter()
-            .position(|&b| b == b'/')
-            .is_some_and(|i| element[..i].eq_ignore_ascii_case(chosen))
+}
+
+pub(crate) fn is_upgrade_protocol(element: &[u8]) -> bool {
+    Protocol::parse(element).is_ok()
+}
+
+#[test]
+fn upgrade_selection_direction() {
+    let bare = Protocol::parse(b"ws").unwrap();
+    let versioned = Protocol::parse(b"WS/13").unwrap();
+    assert!(!versioned.answers(bare, Selection::Send));
+    assert!(versioned.answers(bare, Selection::Receive));
+    assert!(bare.answers(versioned, Selection::Send));
+    assert_eq!(
+        Protocol::parse(b"h2c/1").err(),
+        Some(crate::UsageError::DeprecatedProtocol)
+    );
+    assert_eq!(
+        Protocol::parse(b"ws/").err(),
+        Some(crate::UsageError::InvalidHeaderValue)
+    );
 }
 
 #[cfg(test)]

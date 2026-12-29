@@ -230,43 +230,11 @@ Both `parse/request.rs` and `parse/response.rs` implement header_str with a firs
 
 **Agreement protected by a comparison test.** `Request::connect/new/header` then `ClientConn::send_request/write_request` and the direct `ClientConn::send_connect` share the low-level checks. They separately arrange Host, aggregate Expect, account for field size, reject a continue wait without content, reject pipelining and construct the plan. `client/tests.rs::a_connect_without_a_request_is_the_same_connect` compares bytes, first errors and subsequent state across six starting conditions. Keep the test. Introduce a request planner over a borrowed field source and the existing indexed builder. Give it a single ordered validation and admission procedure followed by infallible emission to Output. The direct path can still borrow all fields and compute a reservation without allocating a Request.
 
-## MSG-026 - What an upgrade token is has two owners
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`grammar.rs::is_upgrade_protocol` combines protocol syntax and exclusion of h2c. `fields.rs::check_upgrade_protocol` repeats both decisions to supply distinct errors. Make the boolean a projection of one checked classification. Test the individual protocol decision separately from the deliberately different handling of empty or invalid list members.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`grammar::is_upgrade_protocol` and `fields::check_upgrade_protocol` agree on product syntax and h2c exclusion. One returns a bool, the other an error. `protocol_matches` itself excludes h2c again. Give a checked protocol token a fallible constructor and make offer filtering and outgoing diagnostics projections of it. Keep filtering malformed offers distinct from refusing any malformed selected member.
-
-## MSG-027 - Client and server compare an offer and a selection differently
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-**Different by direction.** `grammar::protocol_matches(chosen, element)` permits a bare selection against a versioned offer. `RequestHead::offers` and `ServerConn::response_persistence` use that direction. `client.rs::UpgradeOffer::switches_to_offered` tries both orders. With a bare websocket offer and websocket/13 selection the client accepts and the server would decline to generate it. `src/client/tests.rs::test_switching_protocols_must_name_an_offered_protocol` explicitly requires that acceptance. `parse/interpret.rs` tests the asymmetric predicate and `server/tests.rs` exercises a bare selection. This may be intended receiver latitude. Make it explicit in one relation with typed Offer and Selection arguments and a direction, and preserve the stricter sender rule. Keep WebSocket-specific verification separate.
-
-## MSG-028 - The line of 100 Continue is written by hand
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`status.rs` generates the 100 line from the registry. `ServerConn::send_continue` writes the whole line and terminator literally. The `http-continue-owner` rule matches the hyphenated expectation. The `http1-line-owner` pattern matches a separator or a request-line suffix. Neither catches that status literal. Use `write_status_line` with CONTINUE and append the empty line. Forbid literal HTTP/1.1 status lines outside the registry in production. Compare the actual continue output with the registry line plus CRLF.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`ServerConn::send_continue` and `send_informational` independently require an active HTTP/1.1 exchange and idle response writer. Both agree. Put the common eligibility on the exchange, keeping the extra body-progress gate for 100. `send_continue` writes its own literal status line while the registry already produces it. The generic interim writer should be able to render the checked 100 internally without exposing 100 as a public InterimStatus.
-
 ## MSG-029 - Which responses are interim is decided in several ways
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 `status.rs` separates FinalStatus (including 101), InterimStatus (102-199) and the dedicated 100 path. `Status::is_informational` correctly includes all three kinds of 1xx. `ClientConn::poll_head` checks hand-off first and then 100 inside informational handling. `straumr-ws/src/client/verify.rs::verify_http` separately excludes 101 before skipping informationals. Both agree. Give Status an exhaustive HTTP/1 disposition returning Continue, Interim(InterimStatus), Switch or ordinary final. Keep the numeric class for callers asking that different question. Use the same projection to derive the subsets.
-
-## MSG-030 - The close field and an empty length are written in several places
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-The close field occurs in `client.rs::write_request`, the server response writer and `status.rs::write_refusal_head`. The refusal also embeds a zero length separately from `wire.rs::push_framing`. Give wire.rs the fixed fields or their emitters and check exact output, including the intentional absence of the terminating blank line from the refusal helper. A text rule can exclude wire.rs and test fixtures.
 
 ## MSG-031 - The size of a field line is computed in several places, partly without a check
 
