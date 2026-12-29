@@ -243,15 +243,42 @@ impl Drop for World {
     }
 }
 
+fn path_text(path: &std::path::Path) -> &str {
+    let text = path.to_str().expect("OpenSSH fixtures require UTF-8 paths");
+    assert!(
+        !text.chars().any(char::is_control),
+        "control in OpenSSH fixture path"
+    );
+    text
+}
+
+/// A word in a shell script. OpenSSH configuration uses different quoting.
+fn word(path: &std::path::Path) -> String {
+    format!("'{}'", path_text(path).replace('\'', "'\\''"))
+}
+
+fn directive(path: &std::path::Path) -> String {
+    let path = path_text(path).replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{path}\"")
+}
+
+#[test]
+fn shell_and_config_quote_paths_separately() {
+    let path = std::path::Path::new("a b'c\"d");
+    assert_eq!(word(path), "'a b'\\''c\"d'");
+    assert_eq!(directive(path), "\"a b'c\\\"d\"");
+}
+
 impl World {
     fn new() -> Self {
         let dir = Scratch::new();
-        let user = straumr_test_support::require_peer("id")
-            .arg("-un")
-            .output()
-            .unwrap()
-            .stdout;
+        let user = straumr_test_support::child::checked(
+            straumr_test_support::require_peer("id").arg("-un"),
+            "id -un",
+            4096,
+        );
         let user = String::from_utf8(user).unwrap().trim().to_owned();
+        assert!(!user.is_empty() && !user.chars().any(char::is_control));
         let mut world = Self {
             loopback: None,
             dir,
@@ -296,8 +323,8 @@ impl World {
         let config = format!(
             "HostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n\
              KbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n{more}",
-            self.dir.remote("host"),
-            self.dir.remote("authorized"),
+            directive(&self.dir.path("host")),
+            directive(&self.dir.path("authorized")).replace('%', "%%"),
         );
         fs::write(self.dir.path("sshd_config"), config).unwrap();
     }
@@ -321,18 +348,19 @@ impl World {
     }
 
     fn proxy(&self) -> String {
-        let program = |name| {
-            let path = straumr_test_support::require_path(name);
-            path.to_str().unwrap().replace('\'', "'\\''")
-        };
+        self.proxy_script().replace('%', "%%")
+    }
+
+    fn proxy_script(&self) -> String {
+        let program = |name| word(&straumr_test_support::require_path(name));
         if let Some(Loopback { address, .. }) = &self.loopback {
-            return format!("'{}' {} {}", program("nc"), address.ip(), address.port());
+            return format!("{} {} {}", program("nc"), address.ip(), address.port());
         }
         format!(
-            "'{}' -i -f '{}' -E '{}'",
+            "{} -i -f {} -E {}",
             program("sshd"),
-            self.dir.remote("sshd_config"),
-            self.dir.remote("sshd_log"),
+            word(&self.dir.path("sshd_config")),
+            word(&self.dir.path("sshd_log")),
         )
     }
 
@@ -622,7 +650,7 @@ fn a_host_certificate_counts_on_every_port() {
     .unwrap();
     world.serve(&format!(
         "HostCertificate {}\n",
-        world.dir.remote("host-cert.pub")
+        directive(&world.dir.path("host-cert.pub"))
     ));
     for (principal, accepted) in [("sftp.test.invalid", true), ("other.invalid", false)] {
         let signed = straumr_test_support::require_peer("ssh-keygen")
@@ -694,7 +722,7 @@ fn a_proxy_cannot_be_mistaken_for_ssh() {
         let config = |then: &str| {
             // `ssh` puts an `exec` before the command, so a list needs a file.
             let proxy = world.script("proxy", &format!("echo '{pose}' >&2\n{then}"));
-            let proxy = format!("'{}'", proxy.display());
+            let proxy = word(&proxy).replace('%', "%%");
             SshConfig::new(HOST)
                 .program(straumr_test_support::require_path("ssh"))
                 .user(&world.user)
@@ -710,7 +738,7 @@ fn a_proxy_cannot_be_mistaken_for_ssh() {
             assert!(failure.message.to_string_lossy().contains(pose), "{error}");
         }
         // What `ssh` itself says is still found behind it.
-        let config = config(&format!("exec {}", world.proxy()));
+        let config = config(&format!("exec {}", world.proxy_script()));
         let error = connect(&config).unwrap_err();
         assert!(matches!(error, Error::Authentication(_)), "{error}");
         let error = connect(&config.known_hosts(world.dir.path("wrong"))).unwrap_err();
@@ -768,12 +796,12 @@ fn the_remote_command_cannot_be_mistaken_for_ssh() {
 fn a_script_that_becomes_ssh_is_recognised() {
     let world = World::new();
     let ssh = straumr_test_support::require_path("ssh");
-    let ssh = ssh.display();
+    let ssh = word(&ssh);
     let config = world.config(world.key("stranger", None));
-    let script = world.script("becomes", &format!("exec '{ssh}' \"$@\""));
+    let script = world.script("becomes", &format!("exec {ssh} \"$@\""));
     let error = connect(&config.clone().program(script)).unwrap_err();
     assert!(matches!(error, Error::Authentication(_)), "{error}");
-    let script = world.script("runs", &format!("'{ssh}' \"$@\"\nexit $?"));
+    let script = world.script("runs", &format!("{ssh} \"$@\"\nexit $?"));
     let error = connect(&config.program(script)).unwrap_err();
     assert!(matches!(error, Error::Connect(_)), "{error}");
     assert!(error.to_string().contains("Permission denied"), "{error}");
@@ -788,7 +816,7 @@ fn the_password_is_given_for_the_question_ssh_asks() {
     let known = format!("sftp.test.invalid,[sftp.test.invalid]:2222,::1 {key}");
     fs::write(world.dir.path("known"), known).unwrap();
     let asked = world.dir.path("asked");
-    let body = format!("printf '%s' \"$1\" > '{}'; echo no", asked.display());
+    let body = format!("printf '%s' \"$1\" > {}; echo no", word(&asked));
     let recorder = world.script("ask", &body);
     let password = || world.config(Auth::Password("sesame".into()));
     let address = SshConfig::new("0:0::0:1")
@@ -934,7 +962,7 @@ fn a_configuration_file_is_read_only_on_request() {
 #[test]
 fn unusable_settings_fail_before_anything_runs() {
     let world = World::new();
-    let program = world.script("marker", &format!("touch '{}'", world.dir.remote("ran")));
+    let program = world.script("marker", &format!("touch {}", word(&world.dir.path("ran"))));
     let config = || world.config(world.key("key", None)).program(&program);
     let locked = |p: &str| world.key("locked", Some(p));
     let pipe = world.dir.path("pipe");
@@ -1019,10 +1047,10 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
     let limits = straumr_sftp::proto::Extension::LIMITS.name;
     fs::write(world.dir.path("version"), common::version(&[(limits, "1")])).unwrap();
     let body = format!(
-        "{}\ntake 9 >/dev/null\ncat '{}'\ntake 1 >/dev/null\n\
+        "{}\ntake 9 >/dev/null\ncat {}\ntake 1 >/dev/null\n\
          echo \"sshconnect2.c:verify_host_key_callback():1 (pid=$$): Host key\" >&2\nexit 255",
         common::TAKE,
-        world.dir.remote("version"),
+        word(&world.dir.path("version")),
     );
     let config = world
         .config(Auth::Default)

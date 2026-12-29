@@ -13,7 +13,10 @@ fn reaped_without_another_thread() {
     for name in [STDERR_THREAD, READ_THREAD, WRITE_THREAD] {
         faults::refuse(name);
         // This program is missing, which nobody finds out.
-        let result = Sftp::from_command(Command::new("/nonexistent"), SessionOptions::default());
+        let result = Sftp::from_command(
+            Command::new(scratch.path().join("missing")),
+            SessionOptions::default(),
+        );
         assert!(
             matches!(&result, Err(Error::WorkerSpawn { name: refused, .. }) if *refused == name),
             "{result:?}"

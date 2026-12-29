@@ -584,7 +584,8 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         Error::Connect(failure) => assert_eq!(failure.message, "end"),
         error => panic!("{error}"),
     }
-    let missing = Sftp::from_command(Command::new("/nonexistent/ssh"), quick());
+    let scratch = Scratch::new();
+    let missing = Sftp::from_command(Command::new(scratch.path("missing-ssh")), quick());
     assert!(matches!(missing, Err(Error::Spawn { .. })));
 }
 

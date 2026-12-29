@@ -439,7 +439,11 @@ fn refused_settings_are_named_and_never_quoted() {
             (Setting::Program, Fault::NotAFile),
         ),
         (
-            config().program("qu3ry").validate().unwrap_err(),
+            config()
+                .program("qu3ry")
+                .environment([] as [(&str, &str); 0])
+                .validate()
+                .unwrap_err(),
             (Setting::Program, Fault::ProgramNotFound),
         ),
         (

@@ -286,12 +286,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 **Timing is sometimes the synchronization.** The inherited-pipe shell waits 0.5 s before probing against a 100 ms last-words budget and a 1 s wall bound. tests/suite/changes/process.rs assumes a collector ran within 700 ms and elsewhere infers its exit from exactly one runtime task. tests/suite/on_tokio/process.rs cancels after 200 ms and tests/diagnostics.rs after 300 ms. The blocking thread tests use a 50 ms opening timeout, and drop_later sleeps 200 ms to count looks. Slow scheduling or adding a background task changes what these tests measure. Signal collection, watch registration and pipe release explicitly, advance HandClock for session limits and use test-support patience for hangs. Retain separate real process latency and no-polling observations where elapsed time is the subject. Extend the sleep review to shell fragments, which Rust Clippy cannot see.
 
-## TST-125 - Commands in fixtures rely on layout and quoting
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Fixture commands rely on host layout and quoting.** Blocking tests use /nonexistent and interop uses /nonexistent/ssh. The configuration tests also expect a bare qu3ry to be missing. Use an uncreated child of Scratch and an explicit empty search environment. tests/suite/openssh.rs resolves tools via test support but invokes /bin/sh scripts, embeds utility names in shell, assumes executable scratch, UTF-8 paths and an account from id -un without checking exit success. World::proxy escapes apostrophes in the program but interpolates scratch paths through RemotePath display, and the wrapper script test inserts ssh.display() inside single quotes. A valid temporary root can therefore break the fixture. Centralize shell argument passing and SSH option quoting, check command status, exercise spaces and apostrophes, and record genuine host prerequisites in docs/test-environment.md.
-
 ## TST-127 - The environment that SSH tests need is enforced in part
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
