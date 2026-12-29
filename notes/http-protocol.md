@@ -29,24 +29,6 @@ place is said in the hygiene accounts.
 
 # Heads of HTTP/1.1
 
-## MSG-005 - Which codings exist, and in what order, is listed by hand
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`straumr-http-core/src/coding.rs` manually lists variants, ALL, token spellings and an alias. `decode::ACCEPTED_CODINGS` reverses ALL and removes identity. `coding` accepts one known nonidentity coding, `decoder` separately constructs it, and `report` maps the coding again. They agree today. Client advertisement order depends on a shared enumeration order. Adding a variant to the enum and exhaustive matches can still omit it from ALL. The advertised-token test starts from the same list and cannot see the omission.
-
-Generate the core vocabulary, canonical token, aliases and enumeration together. Own client support separately with an exhaustive conversion to optional decoder kind and an explicit preference order checked for completeness and uniqueness. Let that kind construct its adapter and identify the diagnostic coding. Identity then cannot reach the decoder's invariant branch. Preserve pass-through for unknown and stacked codings and the stricter independent resume rules.
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Identity and preference order.** `../web.rs::is_coded` and `reply.rs::unreadable` spell identity independently of `ContentCoding::Identity.token()`. `coding.rs` uses the order of core's `ContentCoding::ALL` for ties, discriminants for indexes and a separate `UNASKED` order for a missing field. The orders intentionally differ. The array lengths alone would allow a duplicated entry or an omitted enum variant. Use the token accessor for input and the 415 hint, make order a named negotiation policy and test that both orders are permutations and every coding round-trips at its index. Preserve `tests/content_coding.rs` and `tests/web/coding.rs` distinctions between absent, empty, excluded and unknown.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`straumr-http-core/src/coding.rs` gives each coding a discriminant by declaration order and separately lists `ContentCoding::ALL`. `coding::weights` writes exact entries by discriminant but builds the final array with `ALL.map` in enumeration order. `Preferences::accept` and `ranked` read that array by discriminant. They agree today. Reordering ALL to change tie preference alone would assign some clients' weights to different codings. Equal array lengths prove neither identity nor uniqueness. `ContentCoding::parse` also searches ALL, and `straumr-http/src/decode.rs::ACCEPTED_CODINGS` reverses it for the client offer.
-
-Give core one exhaustive coding definition with token, aliases and a typed coding-indexed container. Generate enumeration from that definition. Keep tie order and absent-field order as named server preferences with compile-time permutation checks, and make client offer order explicit. `UNASKED` deliberately differs from ties. Use a bounded thousandths type for qualities and resolve exclusions once. Derive acceptance and ranking from the same effective preferences, including the unasked case.
-
 # Heads of HTTP/1.1
 
 ## MSG-016 - The scanner of upgrades relies on the length of a buffer that it does not own

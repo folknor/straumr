@@ -12,12 +12,44 @@ use straumr_http_core::ContentCoding;
 
 mod gzip;
 
-// Every non-identity coding has a decoder in the exhaustive match below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoderKind {
+    Gzip,
+    Br,
+    Zstd,
+}
+impl DecoderKind {
+    const fn for_coding(c: ContentCoding) -> Option<Self> {
+        match c {
+            ContentCoding::Gzip => Some(Self::Gzip),
+            ContentCoding::Br => Some(Self::Br),
+            ContentCoding::Zstd => Some(Self::Zstd),
+            ContentCoding::Identity => None,
+        }
+    }
+    const fn coding(self) -> ContentCoding {
+        match self {
+            Self::Gzip => ContentCoding::Gzip,
+            Self::Br => ContentCoding::Br,
+            Self::Zstd => ContentCoding::Zstd,
+        }
+    }
+}
+const OFFER: [DecoderKind; ContentCoding::ALL.len() - 1] =
+    [DecoderKind::Gzip, DecoderKind::Br, DecoderKind::Zstd];
+const _: () = {
+    let mut order = [ContentCoding::Identity; ContentCoding::ALL.len()];
+    let mut i = 0;
+    while i < OFFER.len() {
+        order[i] = OFFER[i].coding();
+        i += 1;
+    }
+    assert!(ContentCoding::permutation(order));
+};
 pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    ContentCoding::ALL
+    OFFER
         .into_iter()
-        .rev()
-        .filter(|c| *c != ContentCoding::Identity)
+        .map(DecoderKind::coding)
         .map(ContentCoding::token)
         .collect::<Vec<_>>()
         .join(", ")
@@ -98,14 +130,14 @@ impl Plan {
 /// client does not know, or a field it cannot read is passed on undecoded
 /// with its headers intact, so the caller sees what happened instead of
 /// losing the response; `x-gzip` is `gzip` (RFC 9110 section 8.4.1.3).
-fn coding(headers: &HeaderMap) -> Option<ContentCoding> {
+fn coding(headers: &HeaderMap) -> Option<DecoderKind> {
     let mut found = None;
     for value in headers.get_all(CONTENT_ENCODING) {
         for token in straumr_http_core::grammar::list_elements(value.as_bytes()) {
             let known = ContentCoding::parse(std::str::from_utf8(token).ok()?)?;
-            if known == ContentCoding::Identity {
+            let Some(known) = DecoderKind::for_coding(known) else {
                 continue;
-            }
+            };
             if found.replace(known).is_some() {
                 return None;
             }
@@ -140,20 +172,19 @@ const ZSTD_LIMITS: DecodeLimits =
         Err(_) => panic!("invalid decoder window"),
     };
 
-fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
+fn decoder(coding: DecoderKind, input: BufReader<Reader>) -> Reader {
     let decoded: Reader = match coding {
-        ContentCoding::Gzip => Box::new(gzip::Gzip::new(input)),
-        ContentCoding::Br => Box::new(Brotli(BrotliDecoder::new(input))),
-        ContentCoding::Zstd => Box::new(Zstd {
+        DecoderKind::Gzip => Box::new(gzip::Gzip::new(input)),
+        DecoderKind::Br => Box::new(Brotli(BrotliDecoder::new(input))),
+        DecoderKind::Zstd => Box::new(Zstd {
             input,
             session: Decompressor::new(DecoderConfig::default().with_limits(ZSTD_LIMITS))
                 .into_session(),
             flush: false,
             finished: false,
         }),
-        ContentCoding::Identity => return Err(Error::invariant()),
     };
-    Ok(decoded)
+    decoded
 }
 /// Everything that is wrong with the coding of a body is made here, and `Decoded` tells
 /// of it. A failure of the transport is not.
@@ -175,12 +206,11 @@ fn report(connection: ClientConnection, reason: DecodeError) {
         // About text, whose coding was undone before that.
         DecodeError::NotUtf8 { .. } => return,
     };
-    let coding = match coding {
-        ContentCoding::Gzip => HttpCoding::Gzip,
-        ContentCoding::Br => HttpCoding::Brotli,
-        ContentCoding::Zstd => HttpCoding::Zstd,
-        // It has no decoder that could refuse anything.
-        ContentCoding::Identity => return,
+    let coding = match DecoderKind::for_coding(coding) {
+        Some(DecoderKind::Gzip) => HttpCoding::Gzip,
+        Some(DecoderKind::Br) => HttpCoding::Brotli,
+        Some(DecoderKind::Zstd) => HttpCoding::Zstd,
+        None => return,
     };
     straumr_diagnostics::report!(Event::HttpDecodeRejected {
         connection,
@@ -191,7 +221,7 @@ fn report(connection: ClientConnection, reason: DecodeError) {
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
     connection: ClientConnection,
-    coding: ContentCoding,
+    coding: DecoderKind,
     state: State,
 }
 
@@ -218,13 +248,14 @@ impl AsyncRead for Decoded {
                         return Poll::Ready(Err(Error::invariant().into()));
                     };
                     if !empty {
-                        self.state = State::Reading(decoder(coding, input)?);
+                        self.state = State::Reading(decoder(coding, input));
                     }
                 }
                 State::Reading(decoded) => break decoded,
                 State::Empty => return Poll::Ready(Ok(0)),
             }
         };
+        let coding = coding.coding();
         Pin::new(decoded).poll_read(cx, out).map_err(|e| {
             let ours = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
             let (reason, e) = if let Some(ours) = ours {
@@ -483,7 +514,11 @@ mod tests {
             (&["compress"], None),
             (&["gzip;q=1"], None),
         ] {
-            assert_eq!(coding(&map(fields)), expected, "{fields:?}");
+            assert_eq!(
+                coding(&map(fields)).map(DecoderKind::coding),
+                expected,
+                "{fields:?}"
+            );
         }
     }
     #[test]

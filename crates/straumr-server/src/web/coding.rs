@@ -25,12 +25,22 @@ const UNASKED: [ContentCoding; ContentCoding::ALL.len()] = [
     ContentCoding::Zstd,
 ];
 
+const TIES: [ContentCoding; ContentCoding::ALL.len()] = [
+    ContentCoding::Zstd,
+    ContentCoding::Br,
+    ContentCoding::Gzip,
+    ContentCoding::Identity,
+];
+const _: () = assert!(ContentCoding::permutation(TIES) && ContentCoding::permutation(UNASKED));
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Quality(u16);
+
 /// What a request accepts, kept without its head.
 #[derive(Clone, Copy)]
 pub(super) enum Preferences {
     /// It has no such field. An empty one is something else: it asks for no coding.
     Unasked,
-    Weights([u16; ContentCoding::ALL.len()]),
+    Weights([Quality; ContentCoding::ALL.len()]),
 }
 impl Preferences {
     pub fn of(h: &RequestHead<'_>) -> Self {
@@ -44,16 +54,16 @@ impl Preferences {
     pub fn accept(self, coding: ContentCoding) -> bool {
         match self {
             Self::Unasked => true,
-            Self::Weights(weights) => weights[coding as usize] != 0,
+            Self::Weights(weights) => weights[coding as usize].0 != 0,
         }
     }
     pub fn ranked(self) -> impl Iterator<Item = ContentCoding> {
         let choices = match self {
             Self::Unasked => UNASKED.map(Some),
             Self::Weights(weights) => {
-                let mut choices = ContentCoding::ALL.map(|c| (weights[c as usize], c));
+                let mut choices = TIES.map(|c| (weights[c as usize], c));
                 choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
-                choices.map(|(q, c)| (q != 0).then_some(c))
+                choices.map(|(q, c)| (q.0 != 0).then_some(c))
             }
         };
         choices.into_iter().flatten()
@@ -101,17 +111,17 @@ pub(super) fn unavailable() -> super::Reply {
     refusal(None).into()
 }
 
-fn weights(h: &RequestHead<'_>) -> [u16; ContentCoding::ALL.len()] {
+fn weights(h: &RequestHead<'_>) -> [Quality; ContentCoding::ALL.len()] {
     let mut wildcard = None;
     let mut exact = [None; ContentCoding::ALL.len()];
     for element in h.header_list("accept-encoding") {
         // This grammar permits only coding tokens and weights. A quote
         // could hide an explicit exclusion inside one list element.
         if element.contains(&b'"') {
-            return [0; ContentCoding::ALL.len()];
+            return [Quality(0); ContentCoding::ALL.len()];
         }
         let Ok(part) = std::str::from_utf8(element) else {
-            return [0; ContentCoding::ALL.len()];
+            return [Quality(0); ContentCoding::ALL.len()];
         };
         let mut p = part.split(';');
         let coding = p.next().unwrap_or_default().trim_ascii();
@@ -134,12 +144,12 @@ fn weights(h: &RequestHead<'_>) -> [u16; ContentCoding::ALL.len()] {
         *slot = Some(slot.unwrap_or(1000u16).min(q));
     }
     ContentCoding::ALL.map(|name| {
-        exact[name as usize].unwrap_or_else(|| {
+        Quality(exact[name as usize].unwrap_or_else(|| {
             if name == ContentCoding::Identity && wildcard != Some(0) {
                 1
             } else {
                 wildcard.unwrap_or(0)
             }
-        })
+        }))
     })
 }
