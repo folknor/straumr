@@ -1483,8 +1483,8 @@ impl OcspResponseBuilder {
     /// `responseStatus = successful` and the BasicOCSPResponse inside.
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<OcspResponse, Error> {
         let prepared = self.prepare(signer.algorithm())?;
-        let signature = signer.sign(prepared.tbs())?;
-        prepared.finish(&signature)
+        // system source: prepared responses accept another RNG
+        prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
     }
 
     /// Begins two-phase signing for a responder key held outside the process
@@ -1502,7 +1502,7 @@ impl OcspResponseBuilder {
         let certs = self.extra_certs.into_iter().chain(certs);
         Ok(PreparedOcsp {
             tbs,
-            algid: sig_alg.algorithm_identifier(),
+            algorithm: sig_alg,
             certs: certs.collect(),
         })
     }
@@ -1591,11 +1591,22 @@ impl OcspResponseBuilder {
 /// the resulting signature to obtain the complete [`OcspResponse`].
 pub struct PreparedOcsp {
     tbs: Vec<u8>,
-    algid: Vec<u8>,
+    algorithm: SignatureAlgId,
     certs: Vec<Vec<u8>>,
 }
 
 impl PreparedOcsp {
+    /// Signs with the supplied source after checking the prepared algorithm.
+    /// The caller must select the correct key among keys of that algorithm.
+    pub fn sign_with_rng(
+        self,
+        signer: &crate::x509::CertSigner<'_>,
+        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+    ) -> Result<OcspResponse, Error> {
+        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        self.finish(&signature)
+    }
+
     /// The DER `tbsResponseData` bytes the external signer must sign. The
     /// signer applies the hash/padding of the algorithm passed to
     /// [`OcspResponseBuilder::prepare`]; these bytes are unhashed.
@@ -1606,7 +1617,7 @@ impl PreparedOcsp {
     /// Assembles the final `OCSPResponse` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoded as documented on
     /// the [`SignatureAlgId`] variant). An empty one is [`Error::Malformed`].
-    /// All of it is read back before it is handed out, but for the certificates in it.
+    /// Reads back the structure without checking embedded certificates or verifying the signature.
     pub fn finish(self, signature: &[u8]) -> Result<OcspResponse, Error> {
         OcspResponse::from_der(self.assemble(signature)).map_err(|error| match error {
             OcspError::Invalid(error) => error,
@@ -1617,11 +1628,20 @@ impl PreparedOcsp {
     }
 
     fn assemble(self, signature: &[u8]) -> Vec<u8> {
+        Self::encode(
+            self.tbs,
+            &self.algorithm.algorithm_identifier(),
+            self.certs,
+            signature,
+        )
+    }
+
+    fn encode(tbs: Vec<u8>, algorithm: &[u8], certs: Vec<Vec<u8>>, signature: &[u8]) -> Vec<u8> {
         // BasicOCSPResponse SEQUENCE { tbs, sigAlg, signature, [0] certs OPTIONAL }.
-        let mut bocsp = super::signed::signed_fields(self.tbs, &self.algid, signature);
-        if !self.certs.is_empty() {
+        let mut bocsp = super::signed::signed_fields(tbs, algorithm, signature);
+        if !certs.is_empty() {
             // certs [0] EXPLICIT SEQUENCE OF Certificate.
-            let certs_seq = encode_sequence(&self.certs.concat());
+            let certs_seq = encode_sequence(&certs.concat());
             bocsp.extend_from_slice(&encode_context(0, &certs_seq));
         }
         let basic = encode_sequence(&bocsp);

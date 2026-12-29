@@ -1308,7 +1308,10 @@ fn a_crl_is_signed() {
             straumr_crypto::hash::HashId::Sha256,
         ))
         .unwrap();
-    let (tbs, algorithm) = (prepared.tbs.clone(), prepared.algid.clone());
+    let (tbs, algorithm) = (
+        prepared.tbs.clone(),
+        prepared.algorithm.algorithm_identifier(),
+    );
     assert!(prepared.finish(&[]).is_err());
     let unsigned = encode_sequence(&[tbs, algorithm, encode_bit_string(&[])].concat());
     assert_eq!(

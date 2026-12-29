@@ -95,26 +95,6 @@ Certificate clones share one immutable owner including both caches. The offset p
 
 # Issuing
 
-## CERT-023 - Bind prepared documents to the signing algorithm
-
-Local CRL signing now uses preparation and all four writers share the signed DER fields. The prepared objects still encode the identifier without retaining a typed signing algorithm for comparison with a local signer. Bind local signing to the selected algorithm and caller RNG. Keep external assembly explicit about whether it verifies a signature.
-
-## CERT-024 - Which randomness signs a document is chosen in many places
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**The RNG choice is spread across convenience APIs.** `CertSigner::sign` selects OsRng. Certificate issuance, CRL signing and OCSP signing reach it implicitly. An injected source is possible via prepare, sign_with_rng and finish. That route makes the caller keep the algorithm and signer paired, as the warning on sign_with_rng acknowledges. CSR creation already offers both routes. In `identity.rs` the P-384 path relies on ECDSA drawing nothing during signing, while the ML-DSA path manually carries the supplied RNG through preparation and signing. Give prepared documents a common local signing operation taking the signer and RNG, checking the prepared algorithm, with the system source selected only at the convenience boundary. Keep external finish available. Enforce with a caller-supplied failing source and a mismatched-algorithm test for each document kind. Preserve deterministic ECDSA's zero draws. An algorithm match alone cannot prove key identity.
-
-## CERT-025 - What a signing key signs with is stated apart from what it does
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`signer.rs::CertSigner::algorithm` advertises PKCS#1 with `HashId::Sha256` for RSA. `sign_with_rng` separately instantiates `sign_pkcs1v15_with_rng::<Sha256, _>`. They agree. The PSS case already carries its digest and ECDSA delegates to the same `CurveId::natural_hash` through crypto's `sign_natural`. Use one bound signing operation that can describe itself and execute with `with_digest!`. Retain the narrower set of algorithms available for issuance. The registry knows verification operations that have no local signer.
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`CertSigner::algorithm` and `sign_with_rng` also separately choose SHA-256 for ordinary RSA. Bind the advertised algorithm to the implementation in one signing profile and keep independent signature verification tests. No disagreement observed today.
-
 ## CERT-026 - A serial number, a validity or a CRL number that cannot be issued has the type of one that can
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

@@ -51,13 +51,17 @@ impl Certificate {
     ) -> Result<(Self, EcdsaPrivateKey), Error> {
         let (name, extensions) = loopback_profile(validity, extra_names)?;
         let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
-        let cert = Self::self_signed_with_extensions(
-            &CertSigner::Ecdsa(&key),
+        let signer = CertSigner::Ecdsa(&key);
+        let cert = Self::prepare(
+            signer.algorithm(),
             &name,
+            &name,
+            &signer.public_key(),
             validity,
             serial(rng)?,
             &extensions,
-        )?;
+        )?
+        .sign_with_rng(&signer, rng)?;
         Ok((cert, key))
     }
 
@@ -91,8 +95,7 @@ impl Certificate {
             serial(rng)?,
             &extensions,
         )?;
-        let signature = signer.sign_with_rng(prepared.tbs(), rng)?;
-        Ok((prepared.finish(&signature)?, key))
+        Ok((prepared.sign_with_rng(&signer, rng)?, key))
     }
 }
 

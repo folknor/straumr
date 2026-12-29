@@ -204,10 +204,21 @@ fn default_extensions(
 /// signature to obtain the complete [`Certificate`].
 pub struct PreparedCertificate {
     tbs: Vec<u8>,
-    algid: Vec<u8>,
+    algorithm: SignatureAlgId,
 }
 
 impl PreparedCertificate {
+    /// Signs with the supplied source after checking the prepared algorithm.
+    /// The caller must select the correct key among keys of that algorithm.
+    pub fn sign_with_rng(
+        self,
+        signer: &crate::x509::CertSigner<'_>,
+        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+    ) -> Result<Certificate, Error> {
+        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        self.finish(&signature)
+    }
+
     /// Every certificate that is issued is made here. Nobody gets to sign what this
     /// crate and other strict readers refuse: the assembled `TBSCertificate` goes
     /// through the rules of the reader ([`check_tbs_for_signing`]). A reader lets
@@ -215,7 +226,7 @@ impl PreparedCertificate {
     /// (RFC 5280 §4.1.2.2), a name that is blank or has a character that it cannot
     /// hold, and what [`check_extensions`] finds in a `subjectAltName`.
     fn new(
-        algid: Vec<u8>,
+        algorithm: SignatureAlgId,
         issuer: &Name,
         subject: &Name,
         subject_key: &AnyPublicKey,
@@ -223,6 +234,7 @@ impl PreparedCertificate {
         serial: SerialNumber,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
+        let algid = algorithm.algorithm_identifier();
         serial.check_for_issuing()?;
         issuer.check_for_signing(NameField::Issuer)?;
         subject.check_for_signing(NameField::Subject)?;
@@ -237,7 +249,7 @@ impl PreparedCertificate {
             extensions,
         )?;
         check_tbs_for_signing(&tbs, &algid)?;
-        Ok(Self { tbs, algid })
+        Ok(Self { tbs, algorithm })
     }
 
     /// The DER `TBSCertificate` bytes the external signer must sign. The signer
@@ -256,7 +268,7 @@ impl PreparedCertificate {
     pub fn finish(self, signature: &[u8]) -> Result<Certificate, Error> {
         let der = encode_sequence(&crate::x509::signed::signed_fields(
             self.tbs,
-            &self.algid,
+            &self.algorithm.algorithm_identifier(),
             signature,
         ));
         Certificate::assembled(der)
@@ -264,8 +276,8 @@ impl PreparedCertificate {
 
     /// The certificate with the signature of the signer whose algorithm this has.
     fn signed_by(self, signer: &CertSigner) -> Result<Certificate, Error> {
-        let signature = signer.sign(&self.tbs)?;
-        self.finish(&signature)
+        // system source: prepared certificates accept another RNG
+        self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
     }
 }
 
@@ -496,7 +508,7 @@ impl Certificate {
     ) -> Result<PreparedCertificate, Error> {
         // All of them end here, so what is issued in one step is what would be prepared.
         PreparedCertificate::new(
-            sig_alg.algorithm_identifier(),
+            sig_alg,
             &issuer.to_field(NameField::Issuer)?,
             &subject.to_field(NameField::Subject)?,
             subject_key,

@@ -359,7 +359,7 @@ fn responses_for_serial_magnitude() {
         let signature = signer.sign(&tbs).unwrap();
         let prepared = PreparedOcsp {
             tbs,
-            algid: signer.algorithm_identifier(),
+            algorithm: signer.algorithm(),
             certs: Vec::new(),
         };
         OcspResponse::from_der(prepared.assemble(&signature))
@@ -540,7 +540,7 @@ fn every_matching_row_counts() {
         let signature = signer.sign(&tbs).unwrap();
         PreparedOcsp {
             tbs,
-            algid: signer.algorithm_identifier(),
+            algorithm: signer.algorithm(),
             certs: Vec::new(),
         }
         .finish(&signature)
@@ -668,7 +668,7 @@ fn only_version_1_of_a_response_is_read() {
         let signature = signer.sign(&tbs).unwrap();
         PreparedOcsp {
             tbs,
-            algid: signer.algorithm_identifier(),
+            algorithm: signer.algorithm(),
             certs: Vec::new(),
         }
         .assemble(&signature)
@@ -895,7 +895,7 @@ fn the_name_of_a_responder_is_a_name() {
         let responder = encode_context(1, named);
         let prepared = PreparedOcsp {
             tbs: encode_sequence(&[&responder[..], rest].concat()),
-            algid: signer.algorithm_identifier(),
+            algorithm: signer.algorithm(),
             certs: Vec::new(),
         };
         OcspResponse::from_der(prepared.assemble(&[1])).map(drop)
@@ -1034,7 +1034,7 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
         let signature = signer.sign(&tbs).unwrap();
         let response = PreparedOcsp {
             tbs,
-            algid: signer.algorithm_identifier(),
+            algorithm: signer.algorithm(),
             certs: Vec::new(),
         }
         .finish(&signature);
@@ -1211,7 +1211,7 @@ fn what_a_check_misses_is_told_as_that() {
         let signature = signer.sign(&tbs).unwrap();
         PreparedOcsp {
             tbs,
-            algid: signer.algorithm_identifier(),
+            algorithm: signer.algorithm(),
             certs: Vec::new(),
         }
         .finish(&signature)
@@ -1258,12 +1258,12 @@ fn who_cannot_check_a_signature_says_why() {
     );
 
     let public = issuer.subject_public_key().unwrap();
-    let unknown = PreparedOcsp {
-        tbs: good().build_tbs_response_data().unwrap(),
-        algid: algorithm_identifier(OID_ARCHIVE_CUTOFF, false),
-        certs: Vec::new(),
-    }
-    .finish(&[1])
+    let unknown = OcspResponse::from_der(PreparedOcsp::encode(
+        good().build_tbs_response_data().unwrap(),
+        &algorithm_identifier(OID_ARCHIVE_CUTOFF, false),
+        Vec::new(),
+        &[1],
+    ))
     .unwrap();
     assert_eq!(unknown.signature_algorithm_oid(), OID_ARCHIVE_CUTOFF);
     let unsupported = Err(OcspCheckError::X509(Error::UnsupportedAlgorithm));

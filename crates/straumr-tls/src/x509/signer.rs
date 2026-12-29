@@ -3,7 +3,9 @@
 
 use alloc::vec::Vec;
 use straumr_crypto::algorithm_oid;
-use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
+#[cfg(test)]
+use straumr_crypto::rng::OsRng;
+use straumr_crypto::rng::{CryptoRng, RngCore};
 use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
 
 use super::Error;
@@ -46,8 +48,7 @@ use straumr_crypto::rsa::RsaPrivateKey;
 ///     let prepared = Certificate::prepare_general(
 ///         signer.algorithm(), &name, &name, &signer.public_key(), validity, 1, true, &[],
 ///     )?;
-///     let signature = signer.sign_with_rng(prepared.tbs(), &mut source)?;
-///     prepared.finish(&signature)
+///     prepared.sign_with_rng(&signer, &mut source)
 /// }
 /// # let hour = Validity::new(
 /// #     straumr_tls::x509::Time::from_unix(0), straumr_tls::x509::Time::from_unix(3600));
@@ -112,6 +113,18 @@ pub enum SignatureAlgId {
 }
 
 impl SignatureAlgId {
+    pub(super) fn sign(
+        self,
+        signer: &CertSigner<'_>,
+        tbs: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Error> {
+        if self != signer.algorithm() {
+            return Err(Error::UnsupportedAlgorithm);
+        }
+        signer.sign_with_rng(tbs, rng)
+    }
+
     /// The DER `AlgorithmIdentifier` for this algorithm. RSA-PKCS1 carries a
     /// NULL `parameters`, RSA-PSS its `RSASSA-PSS-params`; everything else
     /// is the bare OID.
@@ -177,11 +190,13 @@ impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
 }
 
 impl CertSigner<'_> {
+    const PKCS1_HASH: HashId = HashId::Sha256;
+
     /// The algorithm that this signs with, to [`prepare`](super::Certificate::prepare) a
     /// document for [`sign_with_rng`](Self::sign_with_rng).
     pub fn algorithm(&self) -> SignatureAlgId {
         match self {
-            Self::Rsa(_) => SignatureAlgId::RsaPkcs1(HashId::Sha256),
+            Self::Rsa(_) => SignatureAlgId::RsaPkcs1(Self::PKCS1_HASH),
             Self::RsaPss(_, hash) => SignatureAlgId::RsaPss(*hash),
             Self::MlDsa(k) => SignatureAlgId::MlDsa(k.parameter_set()),
             Self::Ecdsa(k) => SignatureAlgId::Ecdsa(k.curve().natural_hash()),
@@ -196,6 +211,7 @@ impl CertSigner<'_> {
 
     /// Signs `tbs` with the system's randomness, returning the bytes for the signature
     /// BIT STRING.
+    #[cfg(test)]
     pub(crate) fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, Error> {
         // system source: `sign_with_rng` takes another
         self.sign_with_rng(tbs, &mut OsRng)
@@ -217,7 +233,9 @@ impl CertSigner<'_> {
     ) -> Result<Vec<u8>, Error> {
         match self {
             // Not `sign_pkcs1v15`, which asks the system.
-            CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15_with_rng::<Sha256, _>(tbs, rng)?),
+            CertSigner::Rsa(k) => {
+                straumr_crypto::with_digest!(Self::PKCS1_HASH, D => Ok(k.sign_pkcs1v15_with_rng::<D, _>(tbs, rng)?))
+            }
             CertSigner::RsaPss(k, hash) => {
                 straumr_crypto::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs, rng))
             }
@@ -284,6 +302,62 @@ mod tests {
         let rsa = crate::test_util::rsa_test_key_a();
         let ec = crate::test_util::p384_key(b"source");
         let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
+        use crate::x509::{
+            Certificate, CertificationRequest, CrlBuilder, CrlError, DistinguishedName,
+            OcspResponseBuilder,
+        };
+        let name = DistinguishedName::common_name("source");
+        let validity = crate::test_dates::validity();
+        let signer = CertSigner::Rsa(&rsa);
+        let other = CertSigner::Ecdsa(&ec);
+        let algorithm = signer.algorithm();
+        let public = signer.public_key();
+        let certificate =
+            || Certificate::prepare(algorithm, &name, &name, &public, &validity, 1, &[]).unwrap();
+        let issuer = certificate()
+            .sign_with_rng(&signer, &mut Source(Some(5), 0))
+            .unwrap();
+        for (key, expected, draws) in [
+            (&other, Error::UnsupportedAlgorithm, 0),
+            (&signer, Error::Entropy(RngError::Os(5)), 1),
+        ] {
+            let mut dry = Source(None, 0);
+            assert_eq!(
+                certificate().sign_with_rng(key, &mut dry).err(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                CertificationRequest::prepare(algorithm, &name, &public, &[])
+                    .unwrap()
+                    .sign_with_rng(key, &mut dry)
+                    .err(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                OcspResponseBuilder::good(&issuer, &issuer, validity.not_before.clone(), None)
+                    .unwrap()
+                    .prepare(algorithm)
+                    .unwrap()
+                    .sign_with_rng(key, &mut dry)
+                    .err(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                CrlBuilder::new(
+                    &name,
+                    1.into(),
+                    validity.not_before.clone(),
+                    validity.not_after.clone()
+                )
+                .unwrap()
+                .prepare(algorithm)
+                .unwrap()
+                .sign_with_rng(key, &mut dry)
+                .err(),
+                Some(CrlError::from(expected))
+            );
+            assert_eq!(dry.1, 4 * draws);
+        }
         for (signer, draws, repeats) in [
             (CertSigner::Rsa(&rsa), 1, true),
             (CertSigner::RsaPss(&rsa, HashId::Sha256), 1, true),

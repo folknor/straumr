@@ -129,10 +129,21 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
 /// A PKCS#10 request ready for the holder of the subject key to sign.
 pub struct PreparedRequest {
     info: Vec<u8>,
-    algorithm: Vec<u8>,
+    algorithm: super::SignatureAlgId,
 }
 
 impl PreparedRequest {
+    /// Signs with the supplied source after checking the prepared algorithm.
+    /// The caller must select the correct key among keys of that algorithm.
+    pub fn sign_with_rng(
+        self,
+        signer: &crate::x509::CertSigner<'_>,
+        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+    ) -> Result<CertificationRequest, Error> {
+        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        self.finish(&signature)
+    }
+
     fn encode(
         algorithm: super::SignatureAlgId,
         subject: &Name,
@@ -148,10 +159,7 @@ impl PreparedRequest {
             ]
             .concat(),
         );
-        Self {
-            info,
-            algorithm: algorithm.algorithm_identifier(),
-        }
+        Self { info, algorithm }
     }
 
     /// DER CertificationRequestInfo, before hashing.
@@ -162,7 +170,7 @@ impl PreparedRequest {
     fn assemble(self, signature: &[u8]) -> Vec<u8> {
         encode_sequence(&crate::x509::signed::signed_fields(
             self.info,
-            &self.algorithm,
+            &self.algorithm.algorithm_identifier(),
             signature,
         ))
     }
@@ -280,8 +288,7 @@ impl CertificationRequest {
             &signer.public_key(),
             extensions,
         )?;
-        let signature = signer.sign_with_rng(request.tbs(), rng)?;
-        Self::from_der(request.assemble(&signature))
+        request.sign_with_rng(signer, rng)
     }
 
     /// Validates the subject and extensions as in [`Self::create_with_extensions`].

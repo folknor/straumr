@@ -310,8 +310,7 @@ impl CrlBuilder {
         rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
     ) -> Result<CertificateRevocationList, CrlError> {
         let prepared = self.prepare(signer.algorithm())?;
-        let sig = signer.sign_with_rng(prepared.tbs(), rng)?;
-        prepared.finish(&sig)
+        prepared.sign_with_rng(signer, rng)
     }
 
     /// Begins two-phase signing for a CA key held outside the process
@@ -333,7 +332,10 @@ impl CrlBuilder {
             Some(&self.crl_number),
             &algid,
         )?;
-        Ok(PreparedCrl { tbs, algid })
+        Ok(PreparedCrl {
+            tbs,
+            algorithm: sig_alg,
+        })
     }
 }
 
@@ -344,10 +346,21 @@ impl CrlBuilder {
 /// signature to obtain the complete [`CertificateRevocationList`].
 pub struct PreparedCrl {
     tbs: Vec<u8>,
-    algid: Vec<u8>,
+    algorithm: SignatureAlgId,
 }
 
 impl PreparedCrl {
+    /// Signs with the supplied source after checking the prepared algorithm.
+    /// The caller must select the correct key among keys of that algorithm.
+    pub fn sign_with_rng(
+        self,
+        signer: &crate::x509::CertSigner<'_>,
+        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+    ) -> Result<CertificateRevocationList, CrlError> {
+        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        self.finish(&signature)
+    }
+
     /// The DER `TBSCertList` bytes the external signer must sign. The signer
     /// applies the hash/padding of the algorithm passed to
     /// [`CrlBuilder::prepare`]; these bytes are unhashed.
@@ -359,11 +372,11 @@ impl PreparedCrl {
     /// `signature` (the raw `signatureValue` bytes, encoding as documented on
     /// the [`SignatureAlgId`] variant).
     /// The assembled DER goes through [`CertificateRevocationList::from_der`],
-    /// so a signed CRL meets every check a received one does.
+    /// which checks structure. It does not verify the signature.
     pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
         let der = encode_sequence(&crate::x509::signed::signed_fields(
             self.tbs,
-            &self.algid,
+            &self.algorithm.algorithm_identifier(),
             signature,
         ));
         CertificateRevocationList::from_der(der)
