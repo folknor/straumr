@@ -18,8 +18,8 @@ struct Script {
 }
 
 impl Transport for Script {
-    fn session(&self) -> u64 {
-        5
+    fn session(&self) -> crate::session::SessionId {
+        crate::session::next_id()
     }
 
     fn now(&self) -> Instant {

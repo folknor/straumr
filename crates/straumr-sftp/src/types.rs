@@ -639,13 +639,6 @@ impl Drop for RemoteFile {
     }
 }
 
-pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
-    if SessionTimeout::checked(timeout).is_none() {
-        return Err(Error::config(Setting::Timeout, SettingFault::OutOfRange));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

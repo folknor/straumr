@@ -27,22 +27,6 @@ place is said in the hygiene accounts.
 
 # Protocol and session
 
-## SFT-007 - Ids of sessions, requests, changes and positions are plain numbers
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Identifier ownership is process-local state in the core.** `session::next_id` reaches a static atomic even for an otherwise isolated sans-IO session. The same number is both diagnostic identity and part of ticket ownership. `numbered` accepts an arbitrary integer internally. The global counter is justified for joining events across drivers, and wire request numbers are correctly per session. Give the process allocator ownership of a nonzero session identity type and pass that identity through driver and core. Keep test construction private and test distinct owners and reused wire numbers. Do not make a public caller responsible for choosing unique integers. The wrapping wire-ID search and end-position check serve a real purpose.
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `Ticket`, `Pending`, `Session`, `Changes`
-
-Representation and proposed invariant: Distinguish SessionId, wrapping RequestId, OutputPosition and ChangeId. Group the ticket identity with its frame end. Replace the reply map's bare pair and the `u64::MAX` settlement sentinel with a named completion and All or Before(ChangeId). Preserve the check on frame end across ID reuse.
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Use a private nonzero session ID minted by `session::next_id`, and pass it through `Transport`, the child owner, process state, failures and tickets. Convert to the diagnostics representation at the edge. `Failure` uses zero for none, protocol errors use Option, and the same integer type also describes byte positions, change IDs and `PipeFailure::order`. Give the latter a distinct observation sequence type if ordering remains global.
-
 ## SFT-008 - Handles of files, directories and other sessions can be swapped
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

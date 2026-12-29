@@ -47,7 +47,7 @@ impl From<ReceiveError> for StepError {
 /// confirmed change reported as a timeout would tell the caller less.
 pub(crate) trait Transport {
     /// The number of the session that this is for.
-    fn session(&self) -> u64;
+    fn session(&self) -> crate::session::SessionId;
 
     /// The time of the session. Nothing else says when a deadline has passed.
     fn now(&self) -> Instant;

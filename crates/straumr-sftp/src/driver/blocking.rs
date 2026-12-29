@@ -411,6 +411,7 @@ impl Process {
 }
 
 struct Pipes {
+    id: crate::session::SessionId,
     /// The caller, who waits for `shared` or on the clock of the session.
     sleeper: Sleeper<Arc<Shared>>,
     shared: Arc<Shared>,
@@ -427,12 +428,13 @@ struct Pipes {
 
 impl Pipes {
     /// Without threads or a process yet. Dropping it stops what was started.
-    fn new(clock: Arc<dyn Clock>, session: u64) -> Self {
+    fn new(clock: Arc<dyn Clock>, session: crate::session::SessionId) -> Self {
         let shared = Arc::new(Shared {
-            session,
+            session: session.get(),
             ..Shared::default()
         });
         Self {
+            id: session,
             sleeper: Sleeper::new(
                 Arc::clone(&shared),
                 straumr_time::BlockingClock::independent(clock),
@@ -630,8 +632,8 @@ impl Drop for Pipes {
 }
 
 impl Transport for Pipes {
-    fn session(&self) -> u64 {
-        self.shared.session
+    fn session(&self) -> crate::session::SessionId {
+        self.id
     }
 
     fn now(&self) -> Instant {
@@ -916,13 +918,17 @@ impl Sftp {
             login,
         } = launch.prepare();
         let session = next_id();
-        let tail = Arc::new(KnownLock::new(ProcessFailure::new(session, collects, None)));
+        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+            session.get(),
+            collects,
+            None,
+        )));
         let mut pipes = Pipes::new(clock, session);
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
         if deadline.passed(pipes.now()) {
-            return Err(connect_expired(session, options.connect_timeout));
+            return Err(connect_expired(session.get(), options.connect_timeout));
         }
         let child = command
             .spawn()

@@ -13,7 +13,7 @@ fn what_came_before_a_known_end_is_looked_at() {
         let mut session = Session::new();
         session.take_output();
         assert!(session.receive_input(VERSION).is_ok());
-        let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
+        let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
         pipes.shared.lock().received = rest.to_vec();
         assert!(pipes.take_end(&mut session).is_none());
         pipes.shared.lock().read_ended = true;
@@ -204,7 +204,7 @@ fn an_interrupted_call_is_not_repeated_after_the_end() {
 /// The first worker can be preempted before taking the lock.
 #[test]
 fn pipe_failures_count_in_observation_order() {
-    let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
+    let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
     let read = PipeFailure::untold(PipeOp::ReadOutput, io::ErrorKind::ConnectionReset.into());
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});

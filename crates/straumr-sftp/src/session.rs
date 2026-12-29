@@ -26,12 +26,27 @@ pub(crate) struct WriterPosition {
     pub(crate) possible: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionId(std::num::NonZeroU64);
+
+impl SessionId {
+    pub(crate) fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RequestId(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputPosition(u64);
+
 /// Names one request and its response type.
 #[derive(Debug)]
 pub struct Ticket<R> {
-    number: u32,
-    session: u64,
-    end: u64,
+    number: RequestId,
+    session: SessionId,
+    end: OutputPosition,
     pub(crate) operation: Op,
     project: fn(Answer) -> Option<R>,
 }
@@ -189,11 +204,11 @@ struct Pending {
     abandoned: bool,
     operation: Op,
     /// Where the request ends in all the bytes ever queued.
-    end: u64,
+    end: OutputPosition,
 }
 
 struct Completion {
-    end: u64,
+    end: OutputPosition,
     outcome: std::result::Result<Answer, Status>,
 }
 
@@ -222,7 +237,7 @@ impl Completion {
 
 /// The client side of one SFTP connection.
 pub struct Session {
-    id: u64,
+    id: SessionId,
     decoder: Decoder,
     /// Output handed over when the first byte of an unfinished frame arrived.
     partial_sent: Option<u64>,
@@ -231,8 +246,8 @@ pub struct Session {
     /// All bytes ever handed to the driver from `output`.
     sent: u64,
     next_id: u32,
-    pending: HashMap<u32, Pending>,
-    replies: HashMap<u32, Completion>,
+    pending: HashMap<RequestId, Pending>,
+    replies: HashMap<RequestId, Completion>,
     reply_bytes: usize,
     extensions: Option<Extensions>,
     completed: u64,
@@ -264,9 +279,9 @@ impl Default for Session {
 }
 
 /// The number for one more session. The first is one, and zero is none.
-pub(crate) fn next_id() -> u64 {
+pub(crate) fn next_id() -> SessionId {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    straumr_diagnostics::allocate(&LAST).get()
+    SessionId(straumr_diagnostics::allocate(&LAST))
 }
 
 /// Only a failed receive can supply the session error of a transport.
@@ -285,7 +300,7 @@ impl Session {
     }
 
     /// The same for a session whose number is known already, from [`next_id`].
-    pub(crate) fn numbered(id: u64) -> Self {
+    pub(crate) fn numbered(id: SessionId) -> Self {
         let output = proto::init();
         Self {
             opening: output.len() as u64,
@@ -308,7 +323,7 @@ impl Session {
     /// The number of this session, which no other in the process has. The diagnostic events
     /// about it have the same, and so does [`Error::session`].
     pub fn id(&self) -> u64 {
-        self.id
+        self.id.get()
     }
 
     /// Whether this session can continue exchanging messages.
@@ -444,15 +459,15 @@ impl Session {
         request: &Request<'_>,
         expect: Expect,
         abandoned: bool,
-    ) -> Result<(u32, u64)> {
+    ) -> Result<(RequestId, OutputPosition)> {
         // Keep consumed bytes from accumulating if writes and requests interleave.
         if self.output.len() + proto::frame_len(proto::MAX_PACKET) > OUTPUT_COMPACT_AT {
             self.output.drain(..self.written);
             self.written = 0;
         }
         let id = self.free_id();
-        request.encode(id, &mut self.output)?;
-        let end = self.sent + self.output().len() as u64;
+        request.encode(id.0, &mut self.output)?;
+        let end = OutputPosition(self.sent + self.output().len() as u64);
         let pending = Pending {
             expect,
             abandoned,
@@ -464,9 +479,9 @@ impl Session {
     }
 
     /// Ids wrap around on a long connection, so skip any still in use.
-    fn free_id(&mut self) -> u32 {
+    fn free_id(&mut self) -> RequestId {
         loop {
-            let id = self.next_id;
+            let id = RequestId(self.next_id);
             self.next_id = self.next_id.wrapping_add(1);
             if !self.pending.contains_key(&id) && !self.replies.contains_key(&id) {
                 return id;
@@ -484,7 +499,7 @@ impl Session {
         }
         let result = self
             .receive_inner(bytes)
-            .map_err(|error| error.in_session(self.id));
+            .map_err(|error| error.in_session(self.id()));
         self.ended = result.is_err();
         result
     }
@@ -523,14 +538,15 @@ impl Session {
     }
 
     fn accept(&mut self, id: u32, reply: Reply, sent: u64) -> Result<()> {
+        let id = RequestId(id);
         let Some(pending) = self.pending.get(&id) else {
-            return Err(protocol(Violation::UnknownReply(id)));
+            return Err(protocol(Violation::UnknownReply(id.0)));
         };
         let operation = pending.operation;
         // What was handed over may still be on its way out, so this does not
         // prove that the server has the request. It keeps a server that answers
         // ahead from making the output grow without end.
-        if pending.end > sent {
+        if pending.end.0 > sent {
             return Err(protocol(Violation::EarlyReply(operation)));
         }
         use crate::Mismatch;
@@ -590,7 +606,7 @@ impl Session {
         };
         if operation == Op::Close && completion.outcome.is_err() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
-                session: self.id
+                session: self.id()
             });
         }
         if !abandoned {
@@ -664,7 +680,7 @@ impl Session {
     /// Whether the driver was handed the last byte of a request. Without that
     /// byte no server can have acted on it.
     pub(crate) fn was_sent<R>(&self, id: Ticket<R>) -> bool {
-        id.end <= self.sent
+        id.end.0 <= self.sent
     }
 
     /// Whether the server has been asked for something, in full, that it has not
@@ -674,7 +690,7 @@ impl Session {
             || self
                 .pending
                 .values()
-                .any(|pending| pending.end <= self.sent)
+                .any(|pending| pending.end.0 <= self.sent)
     }
 
     /// Whether the reply to `id` is here and is a refusal.

@@ -124,7 +124,7 @@ enum Writer {
 
 struct Pipes {
     /// The number of the session.
-    session: u64,
+    session: crate::session::SessionId,
     timer: Timer,
     /// Both are dropped when the session ends, which closes them, and the writer
     /// as soon as it fails.
@@ -166,7 +166,7 @@ impl Pipes {
                 // of the other pipe. Closing this one lets the server get there.
                 Err(error) => {
                     self.failure.get_or_insert(PipeFailure::new(
-                        self.session,
+                        self.session.get(),
                         PipeOp::WriteInput,
                         error,
                     ));
@@ -182,7 +182,7 @@ impl Pipes {
         {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
                 self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
+                    self.session.get(),
                     PipeOp::FlushInput,
                     error,
                 ));
@@ -196,7 +196,7 @@ impl Pipes {
 }
 
 impl Transport for Pipes {
-    fn session(&self) -> u64 {
+    fn session(&self) -> crate::session::SessionId {
         self.session
     }
 
@@ -233,7 +233,7 @@ impl Transport for Pipes {
             }
             Poll::Ready(Err(error)) => {
                 self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
+                    self.session.get(),
                     PipeOp::ReadOutput,
                     error,
                 ));
@@ -274,7 +274,7 @@ impl Transport for Pipes {
                 }
                 Poll::Ready(Err(error)) => {
                     self.failure.get_or_insert(PipeFailure::new(
-                        self.session,
+                        self.session.get(),
                         PipeOp::ReadOutput,
                         error,
                     ));
@@ -313,7 +313,7 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        let mut failure = Failure::of(self.session);
+        let mut failure = Failure::of(self.session.get());
         if let Some(process) = &mut self.process {
             let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
             failure = state.last_words();
@@ -351,7 +351,7 @@ impl Transport for Pipes {
         if let Writer::Closing(write) = &mut self.write {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
                 self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
+                    self.session.get(),
                     PipeOp::ShutdownInput,
                     error,
                 ));
@@ -600,9 +600,9 @@ impl Sftp {
 
                 if caller.strong_count() == 0 || deadline.passed(straumr_time::now(clock.as_ref()))
                 {
-                    return Err(connect_expired(session, timeout));
+                    return Err(connect_expired(session.get(), timeout));
                 }
-                let (child, stdio) = child::Child::spawn(reaper, command, session)
+                let (child, stdio) = child::Child::spawn(reaper, command, session.get())
                     .map_err(|source| crate::process::spawn_error(source, default_program))?;
                 #[cfg(not(windows))]
                 let stderr = ();
@@ -619,7 +619,7 @@ impl Sftp {
             }
             timer
                 .poll(cx, deadline)
-                .map(|()| Err(connect_expired(session, timeout)))
+                .map(|()| Err(connect_expired(session.get(), timeout)))
         })
         .await?;
         timer.disarm();
@@ -645,7 +645,11 @@ impl Sftp {
                 "the stderr pipe is missing",
             )));
         }
-        let state = ProcessFailure::new(session, collects, login.map(|plan| plan.bind(stdio.pid)));
+        let state = ProcessFailure::new(
+            session.get(),
+            collects,
+            login.map(|plan| plan.bind(stdio.pid)),
+        );
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
@@ -692,7 +696,7 @@ impl Sftp {
         options: SessionOptions,
         timer: Timer,
         deadline: Deadline,
-        session: u64,
+        session: crate::session::SessionId,
     ) -> Result<Self> {
         let pipes = Pipes {
             session,

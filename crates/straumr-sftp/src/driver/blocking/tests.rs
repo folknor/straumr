@@ -24,7 +24,7 @@ fn reaped_without_another_thread() {
     // Collected, left to a file, and stopped before the pipe was handed over.
     for (piped, given) in [(true, true), (false, false), (true, false)] {
         let tail = Arc::new(KnownLock::new(ProcessFailure::new(1, piped, None)));
-        let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
+        let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
         let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
         let mut command = straumr_test_support::require_peer("sleep");
@@ -90,7 +90,7 @@ fn pipes_of(stderr: Option<std::os::fd::OwnedFd>) -> (Pipes, io::PipeReader) {
         stderr.is_some(),
         None,
     )));
-    let mut pipes = Pipes::new(Arc::new(SystemClock), 1);
+    let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
     let (wake, writer) = io::pipe().unwrap();
     pipes.wake = Some(writer);
     if let Some(stderr) = stderr {
