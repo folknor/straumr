@@ -4,7 +4,7 @@
 use super::{
     App, Body, Concurrency, Next, NoPlace, Reader, Reply, Request, Route, Routes, Task, Whose,
     blocks::Owed,
-    concurrency::{Held, Stake},
+    concurrency::Held,
     drive::BLOCK,
     filter::{self, BodySink, Chain},
     routes::{Layer, registered},
@@ -234,7 +234,7 @@ pub(crate) struct Admitted {
 /// Wait for a place with an upload that nobody reads before there is one. It is parked
 /// for as long: whoever has the place may need the room that it takes up.
 async fn admitted_with(limit: &Concurrency, body: &mut Body) -> Result<Held, NoPlace> {
-    let mut turn = std::pin::pin!(limit.turn(Stake::Unread));
+    let mut turn = std::pin::pin!(limit.unread());
     if let Some(done) = poll_once(turn.as_mut()).await {
         return done;
     }
@@ -637,7 +637,7 @@ impl Routes {
                         Ok(data) => data,
                         Err(error) => return error.into(),
                     };
-                    let held = match parallel.turn(Stake::Whole(seat)).await {
+                    let held = match seat.turn().await {
                         Ok(held) => held,
                         Err(busy) => return busy.into(),
                     };

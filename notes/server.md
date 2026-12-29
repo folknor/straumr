@@ -512,12 +512,6 @@ The matrix agrees today, including the surprising last row. Failed OS registrati
 
 `runtime::Tasks` maps task ID to `(u64, Peer, usize)`, reconstructing default attribution if a panicking task lacks an entry. Carry a named connection identity from admission through task tracking, events and poller registration. Represent missing attribution explicitly. `Held::new` similarly falls back to a fresh disconnected notification after a debug assertion. Have admission issue its seat and wake handle together so a holder cannot be fabricated.
 
-## SRV-094 - A seat of one limit can be spent on another
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Concurrency::turn(Stake::Whole(seat))` accepts a seat from any limit. `Turn::arrive` debits the line passed to it, while `Seat::drop` decrements its own limit. Current `Routes::collected_route` uses the same limit. The interface would allow charging a different one and decrementing a zero counter. Have the seat consume itself into its own turn. Distinguish a collecting reservation from a queued or granted body hold, eliminating the arriving bit. A queued ticket belongs to exactly one of waiting, granted and expired. Store that state under one ticket ID with a FIFO index for waiting tickets. Preserve the release of an unclaimed grant on cancellation. Do not merge the body count and place count. Immediate calls can take a place while a collected upload is still arriving.
-
 ## SRV-095 - Which work ends when the client goes is decided in several places
 
 *Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
