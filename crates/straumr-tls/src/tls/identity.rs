@@ -66,12 +66,14 @@ impl SigningKey {
     /// The public half of this key as an algorithm-agnostic [`AnyPublicKey`], or
     /// `None` for [`SigningKey::External`], which holds no key material in-process.
     pub fn public_key(&self) -> Option<AnyPublicKey> {
-        Some(match self {
-            SigningKey::Rsa(k) => AnyPublicKey::Rsa(k.public_key().clone()),
-            SigningKey::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
-            SigningKey::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
-            SigningKey::External { .. } => return None,
-        })
+        use straumr_crypto::keys::SigningKeyRef;
+        let local = match self {
+            Self::Rsa(k) => SigningKeyRef::Rsa(k),
+            Self::Ecdsa(k) => SigningKeyRef::Ecdsa(k),
+            Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
+            Self::External { .. } => return None,
+        };
+        Some(local.public_key())
     }
 }
 

@@ -13,7 +13,7 @@ mod public;
 
 pub use private::{
     AnyPrivateKey, KeyOrigin, LoadedPrivateKey, PrivateKeyError, PrivateKeyKind,
-    PrivateKeyReadOptions,
+    PrivateKeyReadOptions, SigningKeyRef,
 };
 pub use pss::{PssParams, PssParamsError, PssRestriction, PssRule};
 pub use public::{AnyPublicKey, PublicKeyError};

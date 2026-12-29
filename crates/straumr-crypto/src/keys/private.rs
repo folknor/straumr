@@ -158,6 +158,34 @@ pub enum AnyPrivateKey {
     MlDsa(crate::mldsa::PrivateKey),
 }
 
+/// A local key that can sign. Certification restrictions are supplied separately.
+#[derive(Clone, Copy)]
+pub enum SigningKeyRef<'a> {
+    Rsa(&'a RsaPrivateKey),
+    Ecdsa(&'a EcdsaPrivateKey),
+    MlDsa(&'a crate::mldsa::PrivateKey),
+}
+impl SigningKeyRef<'_> {
+    /// Bare public material. An RSA key alone says nothing about PSS restrictions.
+    pub fn public_key(self) -> super::AnyPublicKey {
+        use super::AnyPublicKey;
+        match self {
+            Self::Rsa(k) => AnyPublicKey::Rsa(k.public_key().clone()),
+            Self::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
+            Self::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
+        }
+    }
+}
+impl AnyPrivateKey {
+    pub fn signing_key(&self) -> Option<SigningKeyRef<'_>> {
+        Some(match self {
+            Self::Rsa(k) => SigningKeyRef::Rsa(k),
+            Self::Ecdsa(k) => SigningKeyRef::Ecdsa(k),
+            Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
+            Self::X25519(_) => return None,
+        })
+    }
+}
 impl core::fmt::Debug for AnyPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Never print key material.

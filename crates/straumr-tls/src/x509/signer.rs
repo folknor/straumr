@@ -180,12 +180,14 @@ impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
     type Error = Error;
 
     fn try_from(key: &'a AnyPrivateKey) -> Result<Self, Error> {
-        match key {
-            AnyPrivateKey::Rsa(k) => Ok(Self::Rsa(k)),
-            AnyPrivateKey::Ecdsa(k) => Ok(Self::Ecdsa(k)),
-            AnyPrivateKey::MlDsa(k) => Ok(Self::MlDsa(k)),
-            AnyPrivateKey::X25519(_) => Err(Error::UnsupportedAlgorithm),
-        }
+        use straumr_crypto::keys::SigningKeyRef;
+        Ok(
+            match key.signing_key().ok_or(Error::UnsupportedAlgorithm)? {
+                SigningKeyRef::Rsa(k) => Self::Rsa(k),
+                SigningKeyRef::Ecdsa(k) => Self::Ecdsa(k),
+                SigningKeyRef::MlDsa(k) => Self::MlDsa(k),
+            },
+        )
     }
 }
 
@@ -249,14 +251,19 @@ impl CertSigner<'_> {
 
     /// The signer's own public key - the subject key when self-signing.
     pub fn public_key(&self) -> AnyPublicKey {
+        use straumr_crypto::keys::SigningKeyRef;
         match self {
-            CertSigner::Rsa(k) => AnyPublicKey::Rsa(k.public_key().clone()),
-            CertSigner::RsaPss(k, hash) => {
-                AnyPublicKey::RsaPss(k.public_key().clone(), PssRestriction::for_hash(*hash))
+            Self::Rsa(k) => SigningKeyRef::Rsa(k),
+            Self::Ecdsa(k) => SigningKeyRef::Ecdsa(k),
+            Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
+            Self::RsaPss(k, hash) => {
+                return AnyPublicKey::RsaPss(
+                    k.public_key().clone(),
+                    PssRestriction::for_hash(*hash),
+                );
             }
-            Self::MlDsa(k) => AnyPublicKey::MlDsa(k.public_key().clone()),
-            CertSigner::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
         }
+        .public_key()
     }
 }
 

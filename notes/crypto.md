@@ -162,12 +162,6 @@ A one-octet tag, a context number and an ENUMERATED code all travel as `u8`. `ta
 
 `der/mod.rs::read_enumerated` reads any single octet as a `u8`. `der/writer.rs::encode_enumerated` asserts a value below 128. Thus a successful read need not be a writable code. The reader explicitly delegates status validation. TLS `x509/crl.rs` checks the reason and `x509/ocsp.rs` checks the response status. This is a mismatch in the reusable API, not evidence of successful acceptance by either protocol. The test `enumerated_status_range` covers 0 and 127 and wrong sizes. Separate raw-octet reading from a checked small-code codec and test the boundary in both directions.
 
-## ALG-078 - The public half of a signing key is worked out in two crates
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-**Put local key capability in crypto.** TLS `tls/identity.rs::SigningKey::public_key` and `x509/signer.rs::CertSigner::public_key` independently project RSA, EC and ML-DSA private keys into `AnyPublicKey`. They agree for ordinary keys. X.509 adds a PSS certification choice, TLS adds external signers, and X.509 conversion from `AnyPrivateKey` excludes X25519. Give crypto a borrowed signing-key view and one public projection. Keep certification restrictions, external signing and scheme selection above it. Never infer the restrictions of a certificate from bare RSA material.
-
 # Randomness, constant time and wiping
 
 ## ALG-079 - A generator counts as fit for secrets by its digest and not by its seed
