@@ -75,6 +75,7 @@ pub use sct::{
     SctList, SctVerification,
 };
 pub use serial::{CrlNumber, SerialNumber};
+pub(crate) use sigalg::KeptAlgorithm;
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
 pub use time::{Time, Validity, ValidityError};

@@ -4,18 +4,15 @@
 use super::codec::SignatureScheme;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::cert::{CaRole, ParsedCert};
-use crate::x509::{Certificate, Error, SignatureAlgorithmIdentifier, SignatureParams};
+use crate::x509::{Certificate, Error, KeptAlgorithm, SignatureAlgorithmIdentifier};
 use alloc::vec::Vec;
-use straumr_crypto::der::OidBuf;
 use straumr_crypto::keys::AnyPublicKey;
 
 /// One certificate, as far as it can be read. What cannot is `None`: peers can know more
 /// than this crate does.
 #[derive(Clone)]
 struct Link {
-    /// The parts of the [`algorithm`](Self::algorithm), since the certificate is not kept.
-    algorithm_oid: OidBuf,
-    algorithm_params: SignatureParams,
+    algorithm: KeptAlgorithm,
     /// Without a floor for its size. That is for a policy to judge.
     key: AnyPublicKey,
     /// An issuer that verifiers accept as one.
@@ -30,7 +27,7 @@ struct Link {
 impl Link {
     /// Of the signature on it.
     fn algorithm(&self) -> SignatureAlgorithmIdentifier<'_> {
-        SignatureAlgorithmIdentifier::from_parts(self.algorithm_oid.as_oid(), self.algorithm_params)
+        self.algorithm.get()
     }
 }
 
@@ -94,8 +91,7 @@ impl ShownChain {
             }
             let issues = |role| fields.constraints.status.permits(fields.usage, role);
             links.push(Some(Link {
-                algorithm_oid: fields.algorithm.oid().into(),
-                algorithm_params: fields.algorithm.params(),
+                algorithm: fields.algorithm.keep(),
                 key: cert.key.clone(),
                 authority: issues(CaRole::Intermediate) || issues(CaRole::Anchor),
                 self_signed: signers.contains(&at),
@@ -284,8 +280,10 @@ mod tests {
         let key = rsa().public_key().clone();
         let link = |key, authority, self_signed, signers| {
             Some(Link {
-                algorithm_oid: algorithm_oid::ID_RSASSA_PSS.into(),
-                algorithm_params: SignatureParams::RsaPss(PssParams::for_hash(HashId::Sha256)),
+                algorithm: SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(
+                    HashId::Sha256,
+                ))
+                .keep(),
                 key,
                 authority,
                 self_signed,

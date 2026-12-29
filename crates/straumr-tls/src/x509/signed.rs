@@ -2,7 +2,7 @@
 //! algorithm, signature }` (the `SIGNED` of RFC 5280 §4.1.1, §5.1.1, RFC 2986 §4.2 and RFC
 //! 6960 §4.2.1). It is read here and nowhere else.
 
-use super::{Error, Fault, SignatureAlgorithmIdentifier, SignatureParams};
+use super::{Error, Fault, KeptAlgorithm, SignatureAlgorithmIdentifier};
 use crate::signature_registry::{self, SignaturePolicy};
 use core::ops::Range;
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
@@ -123,10 +123,7 @@ impl KeptSignature {
 pub(super) struct KeptEnvelope {
     tbs: Range<usize>,
     signature: Range<usize>,
-    algorithm_oid: OidBuf,
-    /// The parameters that go with it, or why there is no verifying such a signature. An
-    /// object with an algorithm that nobody here knows can be looked at all the same.
-    params: Result<SignatureParams, Error>,
+    algorithm: Result<KeptAlgorithm, (OidBuf, Error)>,
 }
 
 impl KeptEnvelope {
@@ -134,9 +131,9 @@ impl KeptEnvelope {
         Self {
             tbs: place(whole, envelope.tbs),
             signature: place(whole, envelope.signature),
-            algorithm_oid: envelope.algorithm.oid().into(),
-            params: SignatureAlgorithmIdentifier::read(&envelope.algorithm)
-                .map(|algorithm| algorithm.params()),
+            algorithm: SignatureAlgorithmIdentifier::read(&envelope.algorithm)
+                .map(SignatureAlgorithmIdentifier::keep)
+                .map_err(|error| (envelope.algorithm.oid().into(), error)),
         }
     }
 
@@ -146,15 +143,17 @@ impl KeptEnvelope {
     }
 
     pub(crate) fn algorithm_oid(&self) -> Oid<'_> {
-        self.algorithm_oid.as_oid()
+        match &self.algorithm {
+            Ok(algorithm) => algorithm.get().oid(),
+            Err((oid, _)) => oid.as_oid(),
+        }
     }
 
     pub(crate) fn algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
-        let params = self.params?;
-        Ok(SignatureAlgorithmIdentifier::from_parts(
-            self.algorithm_oid(),
-            params,
-        ))
+        self.algorithm
+            .as_ref()
+            .map(KeptAlgorithm::get)
+            .map_err(|(_, error)| *error)
     }
 
     pub(super) fn signed_within<'a>(&'a self, whole: &'a [u8]) -> Result<Evidence<'a>, Error> {

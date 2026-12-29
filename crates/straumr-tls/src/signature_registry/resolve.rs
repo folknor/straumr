@@ -507,7 +507,7 @@ mod tests {
                 CurveId::P384 => sk.sign::<Sha384>(b"hello").unwrap(),
                 CurveId::P521 => sk.sign::<Sha512>(b"hello").unwrap(),
             };
-            let sig_alg = Algorithm::from_oid(sig_alg);
+            let sig_alg = Algorithm::from_oid(sig_alg).unwrap();
             verify(&parsed, &sig_alg, b"hello", &sig.to_der()).unwrap();
             assert!(verify(&parsed, &sig_alg, b"other", &sig.to_der()).is_err());
         }
@@ -544,7 +544,10 @@ mod tests {
             salt_len: 20,
             trailer_field: 1,
         });
-        let bare = Algorithm::from_oid(algorithm_oid::ID_RSASSA_PSS);
+        assert_eq!(
+            Algorithm::from_oid(algorithm_oid::ID_RSASSA_PSS),
+            Err(Error::UnsupportedAlgorithm)
+        );
 
         let unrestricted = AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
         let r256 = AnyPublicKey::RsaPss(key.clone(), PssRestriction::for_hash(HashId::Sha256));
@@ -565,10 +568,6 @@ mod tests {
             (&plain, &alg256, Some(Id::PssRsaeSha256)),
             (&plain, &alg384, Some(Id::PssRsaeSha384)),
             (&plain, &alg256_salt20, Some(Id::PssRsaeSha256)),
-            // No parameters = SHA-1 defaults: nothing implements them.
-            (&unrestricted, &bare, None),
-            (&r256, &bare, None),
-            (&plain, &bare, None),
         ] {
             assert_eq!(resolve(k, alg), id, "{k:?} / {alg:?}");
         }
@@ -578,7 +577,7 @@ mod tests {
                 algorithm_oid::SHA384_WITH_RSA,
                 algorithm_oid::SHA1_WITH_RSA,
             ] {
-                let alg = Algorithm::from_oid(pkcs1_oid);
+                let alg = Algorithm::from_oid(pkcs1_oid).unwrap();
                 assert!(resolve(k, &alg).is_none());
                 assert_eq!(
                     verify(k, &alg, b"hi", &pkcs1).err(),
@@ -606,10 +605,6 @@ mod tests {
         );
         assert!(verify(&r384, &alg256, b"hi", &pss256).is_err());
         assert!(verify(&unrestricted, &alg256, b"other", &pss256).is_err());
-        assert_eq!(
-            verify(&unrestricted, &bare, b"hi", &pss256).err(),
-            Some(Error::UnsupportedAlgorithm)
-        );
         // A key restricted to a *shorter* salt accepts the longer one
         // (RFC 4055 §3.3) but not a shorter-still one.
         let salt20_key = AnyPublicKey::RsaPss(
@@ -665,7 +660,7 @@ mod tests {
         assert!(resolve(&r256, &odd_alg).is_none());
         assert!(verify(&r256, &odd_alg, b"hi", &pss256_mgf384).is_err());
         // The unrestricted `rsaEncryption` form of the same key is not bound.
-        let pkcs1_alg = Algorithm::from_oid(algorithm_oid::SHA256_WITH_RSA);
+        let pkcs1_alg = Algorithm::from_oid(algorithm_oid::SHA256_WITH_RSA).unwrap();
         verify(&plain, &pkcs1_alg, b"hi", &pkcs1).unwrap();
         verify(&plain, &alg256, b"hi", &pss256).unwrap();
         verify(&plain, &alg384, b"hi", &pss384).unwrap();

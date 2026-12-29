@@ -374,7 +374,7 @@ mod tests {
             algorithm_oid::ID_RSASSA_PSS_SHAKE128,
             algorithm_oid::ID_RSASSA_PSS_SHAKE256,
         ] {
-            let algorithm = SignatureAlgorithmIdentifier::from_oid(shake);
+            let algorithm = SignatureAlgorithmIdentifier::from_oid(shake).unwrap();
             assert_eq!(policy.check_chain_signature(&pss, &algorithm), Ok(()));
             assert_eq!(refused_signature(Some(algorithm), &plain, &policy), None);
             assert_eq!(

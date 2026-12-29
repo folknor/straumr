@@ -464,7 +464,9 @@ impl Sct {
             [4, 3] => algorithm_oid::ECDSA_WITH_SHA256,
             _ => return false,
         };
-        let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid);
+        let Ok(sig_alg) = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid) else {
+            return false;
+        };
         crate::signature_registry::verify(&log.key, &sig_alg, signed_data, &self.signature).is_ok()
     }
 

@@ -652,7 +652,7 @@ mod tests {
             let names = tls12_names(algorithm, issuer);
             names.map(|names| names.iter().map(|s| s.codepoint()).collect::<Vec<_>>())
         };
-        let by_oid = |oid: Oid<'_>| names(&Algorithm::from_oid(oid), None);
+        let by_oid = |oid: Oid<'_>| names(&Algorithm::from_oid(oid).unwrap(), None);
         assert_eq!(by_oid(algorithm_oid::SHA1_WITH_RSA).unwrap(), [0x0201]);
         assert_eq!(by_oid(algorithm_oid::SHA256_WITH_RSA).unwrap(), [0x0401]);
         assert_eq!(by_oid(algorithm_oid::ECDSA_WITH_SHA256).unwrap(), [0x0403]);
