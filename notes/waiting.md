@@ -356,9 +356,3 @@ The executor resolves `BLOCKING_MAX_THREADS` lazily, on first growth unless alre
 
 A place for blocking work of a lookup in `crates/straumr-proxy/src/work.rs` is one of `LOOKUP_CAPACITY` per process and is held for as long as the work runs. A `SettingsSource::reader` may use an HTTP client, and if that has a `ProxyConnector`, its lookup is an asynchronous one and needs a place too. When as many resolvers as there are places run such readers at once, and each nested lookup has something to read or a script to ask and no time limit, every place belongs to a reader that waits for a place. With a limit they fail when it ends. A direct `lookup` of another resolver inside a reader needs no place. A reserve of places only moves this to deeper nesting. Possible answers are an error at once for work that is nested in admitted work, or a place that is inherited. Whichever it is, the guide in `docs/proxy-discovery.md` does not warn of this today.
 
-## WAIT-058 - Reports of the settings queue behind a slow observer
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Settings reports can grow behind an observer.** `resolver/news.rs::News::read` appends gathered events even on unchanged results. While an observer stalls, other reads publish and leave entries in an uncapped VecDeque. A skipped notice clones the entire Bypass. With zero refresh a logger doing a lookup on each helper event can keep delivery going indefinitely, as the guide warns. The failures vector also remembers every distinct raw system or exit code until success. Store compact skipped indices, bound the queue and distinct causes, coalesce repeated observations and count omissions. Test with the reporting gate held, many reads, then release and verify order, recovery and bounded storage. Preserve the try-only gate and publication-before-delivery rule. A blocking producer here could wait on its own observer.
-

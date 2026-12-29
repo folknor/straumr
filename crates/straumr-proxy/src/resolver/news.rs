@@ -1,6 +1,7 @@
 //! What there is to tell about the settings that a resolver reads again and again.
 use crate::{
-    Error, FileFailure, NativeSettingsFailure, SettingsHelper, SettingsProgramFailure, WorkerFailure,
+    Error, FileFailure, NativeSettingsFailure, SettingsHelper, SettingsProgramFailure,
+    WorkerFailure,
 };
 use crate::{Origin, SystemSettings};
 use async_lock::Mutex as Gate;
@@ -29,15 +30,30 @@ struct Known {
     /// Up to this read the results are there for everybody.
     published: u64,
     /// Each with its read.
-    queue: VecDeque<(u64, Told)>,
+    queue: VecDeque<(u64, Event)>,
 }
 /// There can be none.
 type Read = Option<SystemSettings>;
 
-enum Told {
-    Event(Event),
-    /// The entries of its list that cannot be read.
-    Skipped(crate::Bypass, ProxyBypassList),
+const QUEUED: usize = 256;
+const CAUSES: usize = 32;
+
+// A summary cannot be published until the last read it counts has finished.
+fn enqueue(queue: &mut VecDeque<(u64, Event)>, read: u64, event: Event) {
+    if queue.len() < QUEUED {
+        queue.push_back((read, event));
+        return;
+    }
+    let add = match event {
+        Event::ReportsOmitted { count } => count,
+        _ => 1,
+    };
+    if let Some((last, Event::ReportsOmitted { count })) = queue.back_mut() {
+        *last = read;
+        *count = count.saturating_add(add);
+    } else {
+        queue.push_back((read, Event::ReportsOmitted { count: add }));
+    }
 }
 
 impl News {
@@ -54,21 +70,22 @@ impl News {
         known.reads += 1;
         let read = known.reads;
         // A helper can fail on every read even when the settings never change.
-        known.queue.extend(
-            events
-                .iter()
-                .copied()
-                .map(|event| (read, Told::Event(event))),
-        );
+        for &event in events.iter() {
+            enqueue(&mut known.queue, read, event);
+        }
         let settings = match result {
             Ok(settings) => settings,
             Err(error) => {
                 let failure = failure(error);
                 if !known.failures.contains(&failure) {
+                    if known.failures.len() == CAUSES {
+                        enqueue(&mut known.queue, read, Event::ReportsOmitted { count: 1 });
+                        return read;
+                    }
                     known.failures.push(failure);
                     let (origin, cause) = failure;
                     let event = Event::ProxySettingsReadFailed { origin, cause };
-                    known.queue.push_back((read, Told::Event(event)));
+                    enqueue(&mut known.queue, read, event);
                 }
                 return read;
             }
@@ -89,7 +106,7 @@ impl News {
             script: settings.is_some_and(|s| s.pac.is_some()),
             proxies: settings.is_some_and(|s| !s.proxies.is_empty()),
         };
-        known.queue.push_back((read, Told::Event(event)));
+        enqueue(&mut known.queue, read, event);
         if same {
             return read;
         }
@@ -100,8 +117,9 @@ impl News {
             if !old.is_some_and(|old| old.origin == new.origin && old.bypass.skips_as(&new.bypass))
             {
                 let list = ProxyBypassList::System(new.origin.into());
-                let skipped = Told::Skipped(new.bypass.clone(), list);
-                known.queue.push_back((read, skipped));
+                for event in new.bypass.skip_events(list) {
+                    enqueue(&mut known.queue, read, event);
+                }
             }
         }
         known.settings = Some(settings.cloned());
@@ -122,15 +140,12 @@ impl News {
                 return;
             };
             while let Some(told) = self.next() {
-                match told {
-                    Told::Event(event) => report!(event),
-                    Told::Skipped(bypass, list) => bypass.report_skipped(list),
-                }
+                report!(told);
             }
         }
     }
     /// The lock is not held for what is done with it.
-    fn next(&self) -> Option<Told> {
+    fn next(&self) -> Option<Event> {
         let mut known = self.known.lock();
         let ready = known.has_ready();
         let (_, told) = ready.then(|| known.queue.pop_front())??;
@@ -218,6 +233,35 @@ mod tests {
         assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound));
         let waited = told(SettingsProgramFailure::Wait(gone()));
         assert_eq!(waited, Failure::Io(io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn a_stalled_reporter_keeps_bounded_news() {
+        let news = News::default();
+        let turn = news.reporting.try_lock().unwrap();
+        let mut last = 0;
+        for _ in 0..1000 {
+            let failure = news.read(Default::default(), Err(&Error::Closed));
+            news.deliver(failure);
+            last = news.read(Default::default(), Ok(None));
+            news.deliver(last);
+        }
+        {
+            let known = news.known.lock();
+            assert_eq!(known.queue.len(), QUEUED + 1);
+            assert_eq!(
+                known.queue.back(),
+                Some(&(
+                    last,
+                    Event::ReportsOmitted {
+                        count: 2000 - QUEUED
+                    }
+                ))
+            );
+        }
+        drop(turn);
+        news.deliver(last);
+        assert!(news.known.lock().queue.is_empty());
     }
 
     /// Whoever reports has nothing to do with a read whose result is not there yet.

@@ -216,13 +216,21 @@ impl Bypass {
     }
     /// For whoever takes the list into use. Whoever only reads one has [`Self::skipped`].
     pub(crate) fn report_skipped(&self, list: straumr_diagnostics::ProxyBypassList) {
-        for entry in &self.skipped {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyBypassEntrySkipped {
+        for event in self.skip_events(list) {
+            straumr_diagnostics::report!(event);
+        }
+    }
+    pub(crate) fn skip_events(
+        &self,
+        list: straumr_diagnostics::ProxyBypassList,
+    ) -> impl Iterator<Item = straumr_diagnostics::Event> {
+        self.skipped.iter().map(
+            move |entry| straumr_diagnostics::Event::ProxyBypassEntrySkipped {
                 list,
                 reversed: self.reversed,
                 index: entry.index,
-            });
-        }
+            },
+        )
     }
     /// Whether the same is to be said of the entries of both that could not be read.
     pub(crate) fn skips_as(&self, other: &Self) -> bool {
