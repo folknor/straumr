@@ -381,7 +381,7 @@ impl Client12 {
             legacy_version: ProtocolVersion::TLSv1_2.as_u16(),
             random,
             // Empty: this client resumes nothing.
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: offer.suites.iter().map(|id| id.params().suite).collect(),
             extensions,
         }

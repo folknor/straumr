@@ -243,17 +243,36 @@ pub(crate) fn parse_extensions(bytes: &[u8], message: Message) -> Result<Vec<Raw
     Ok(out)
 }
 
+/// Empty for local hellos. A server may echo only a checked peer ID.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionId(Vec<u8>);
+
+impl core::ops::Deref for SessionId {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+// Malformed wire fixtures also exercise IDs beyond the protocol bound.
+#[cfg(test)]
+impl From<Vec<u8>> for SessionId {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
 /// Reads a `legacy_session_id<0..32>` (RFC 8446 §4.1.2/§4.1.3, RFC 5246
 /// §7.4.1.2/§7.4.1.3). The wire vector allows 255 bytes, the field 32; a
 /// longer one is out of the specified range - `decode_error` (RFC 8446 §6.2)
 /// - and must never be echoed back.
-fn read_session_id(c: &mut Cursor<'_>, message: Message) -> Result<Vec<u8>, Error> {
+fn read_session_id(c: &mut Cursor<'_>, message: Message) -> Result<SessionId, Error> {
     let place = message.field(Field::SessionId);
     let sid = c.vec_u8(place)?;
     if sid.len() > 32 {
         return Err(place.breaks(FormRule::TooLong));
     }
-    Ok(sid.to_vec())
+    Ok(SessionId(sid.to_vec()))
 }
 
 fn read_random(c: &mut Cursor<'_>, message: Message) -> Result<Random, Error> {
@@ -282,7 +301,7 @@ pub(crate) struct ClientHello {
     /// codepoint below 0x0303 outright (RFC 5246 §E.1: downgrade probes).
     pub(crate) legacy_version: u16,
     pub(crate) random: Random,
-    pub(crate) session_id: Vec<u8>,
+    pub(crate) session_id: SessionId,
     pub(crate) cipher_suites: Vec<CipherSuite>,
     pub(crate) extensions: Vec<RawExtension>,
 }
@@ -386,7 +405,7 @@ impl ClientHello {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ServerHello {
     pub(crate) random: Random,
-    pub(crate) session_id: Vec<u8>,
+    pub(crate) session_id: SessionId,
     pub(crate) cipher_suite: CipherSuite,
     pub(crate) extensions: Vec<RawExtension>,
 }
@@ -592,7 +611,7 @@ mod tests {
         let mut ch = ClientHello {
             legacy_version: 0x0303,
             random: [0; 32],
-            session_id: alloc::vec![0;256],
+            session_id: alloc::vec![0;256].into(),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256;32768],
             extensions: alloc::vec![
                 (ExtensionType::ALPN, alloc::vec![0;65532]),
@@ -600,7 +619,7 @@ mod tests {
             ],
         };
         assert_eq!(ch.try_encode(), Err(Error::Internal(I::SessionIdLength)));
-        ch.session_id.pop();
+        ch.session_id.0.pop();
         assert_eq!(ch.try_encode(), Err(Error::Internal(I::CipherSuitesLength)));
         ch.cipher_suites.pop();
         assert_eq!(ch.try_encode(), Err(Error::Internal(I::ExtensionLength)));
@@ -615,7 +634,7 @@ mod tests {
         let ch = ClientHello {
             legacy_version: 0x0303,
             random: [0x11; 32],
-            session_id: alloc::vec![0xab; 32],
+            session_id: alloc::vec![0xab; 32].into(),
             cipher_suites: alloc::vec![
                 CipherSuite::AES_128_GCM_SHA256,
                 CipherSuite::AES_256_GCM_SHA384,
@@ -640,7 +659,7 @@ mod tests {
     fn server_hello_roundtrip() {
         let sh = ServerHello {
             random: [0x22; 32],
-            session_id: alloc::vec![0xcd; 32],
+            session_id: alloc::vec![0xcd; 32].into(),
             cipher_suite: CipherSuite::AES_256_GCM_SHA384,
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
         };
@@ -660,7 +679,7 @@ mod tests {
             ClientHello {
                 legacy_version: 0x0303,
                 random: [0x11; 32],
-                session_id: alloc::vec![0xab; n],
+                session_id: alloc::vec![0xab; n].into(),
                 cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
                 extensions: alloc::vec![(
                     ExtensionType::SUPPORTED_VERSIONS,
@@ -679,7 +698,7 @@ mod tests {
         let sh = |n: usize| {
             ServerHello {
                 random: [0x22; 32],
-                session_id: alloc::vec![0xcd; n],
+                session_id: alloc::vec![0xcd; n].into(),
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256,
                 extensions: alloc::vec![(
                     ExtensionType::SUPPORTED_VERSIONS,
@@ -825,7 +844,7 @@ fn debug_omits_payloads() {
     let hello = ClientHello {
         legacy_version: 0x0303,
         random: [219; 32],
-        session_id: alloc::vec![219;32],
+        session_id: alloc::vec![219;32].into(),
         cipher_suites: Vec::new(),
         extensions: Vec::new(),
     };

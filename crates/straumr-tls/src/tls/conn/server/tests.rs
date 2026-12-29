@@ -203,7 +203,7 @@ fn server_rejects_psk_not_last_in_clienthello() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random: [0x11; 32],
-        session_id: alloc::vec::Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
         extensions: alloc::vec![
             (ExtensionType::PRE_SHARED_KEY, psk_body),
@@ -229,7 +229,7 @@ fn forged_ch_result(
     let ch = ClientHello {
         legacy_version: 0x0303,
         random: [0x22; 32],
-        session_id: alloc::vec::Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
         extensions,
     };
@@ -344,7 +344,7 @@ fn forged_hello(groups: &[NamedGroup], shares: &[(NamedGroup, Vec<u8>)]) -> Clie
     ClientHello {
         legacy_version: 0x0303,
         random: [0x22; 32],
-        session_id: alloc::vec::Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::client_supported_versions(),
@@ -622,7 +622,7 @@ fn an_offered_psk_is_checked_and_passed_over() {
         let raw = ClientHello {
             legacy_version: 0x0303,
             random: [0x22; 32],
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![crate::tls::codec::CipherSuite::AES_128_GCM_SHA256],
             extensions,
         }
@@ -819,7 +819,7 @@ fn compressed_ec_key_share_is_rejected() {
         let ch1 = ClientHello {
             legacy_version: 0x0303,
             random: [0x55; 32],
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
             extensions: alloc::vec![
                 ext::client_supported_versions(),

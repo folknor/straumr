@@ -165,7 +165,7 @@ mod tests {
         ClientHello {
             legacy_version: 0x0303,
             random: [0x42u8; 32],
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: alloc::vec![
                 ext::server_name("example.com"),
@@ -311,7 +311,7 @@ mod tests {
         let msg = ClientHello {
             legacy_version: 0x0303,
             random: [0u8; 32],
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: Vec::new(),
         }
@@ -379,7 +379,7 @@ mod tests {
         let msg = ClientHello {
             legacy_version: 0x0303,
             random: [0x42u8; 32],
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: alloc::vec![
                 ext::server_name("example.com"),

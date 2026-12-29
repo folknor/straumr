@@ -120,7 +120,7 @@ fn server12_rejects_no_overlap_suite() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::numbered(0x0000)],
         extensions: alloc::vec![
             ext::signature_algorithms(),
@@ -154,7 +154,7 @@ fn rsa_hello(extra: Option<crate::tls::codec::RawExtension>) -> Vec<u8> {
     ClientHello {
         legacy_version: 0x0303,
         random: [42; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions,
     }
@@ -241,7 +241,7 @@ fn server12_requires_signature_algorithms() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::supported_groups_list(&[NamedGroup::X25519]),
@@ -284,7 +284,7 @@ fn server12_rejects_client_without_extended_master_secret_by_default() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
@@ -325,7 +325,7 @@ fn server12_accepts_no_ems_when_requirement_disabled() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
@@ -365,7 +365,7 @@ fn server12_downgrade_sentinel_gated_on_tls13_support() {
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             extensions: alloc::vec![
                 ext::signature_algorithms(),
@@ -420,7 +420,7 @@ fn server12_emits_full_server_flight() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
@@ -634,7 +634,7 @@ fn server12_rejects_oversized_session_id() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: alloc::vec![0x5a; 33],
+        session_id: alloc::vec![0x5a; 33].into(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
@@ -687,7 +687,7 @@ fn server12_clamps_record_size_limit_above_protocol_max() {
         let ch = ClientHello {
             legacy_version: 0x0303,
             random,
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             extensions: alloc::vec![
                 ext::signature_algorithms(),

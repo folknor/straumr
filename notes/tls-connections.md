@@ -160,12 +160,6 @@ Keep ALPN names opaque. Give a validated name a 1-255 byte invariant, a server p
 
 Generate the known identity and exhaustive placement match from one registry. Give each accepted response context a closed set of decoded cases, including an explicit ignored case where appropriate. Keep the unasked-cookie exception, private CRL handling, unknown request extensions and the ordered raw bytes needed for retry. A universal eager decoder would change which error wins and what peeking requires.
 
-## HND-042 - A hello has booleans and an unbounded session ID where the protocol has three cases and 32 bytes
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`codec/offer.rs::DecodedHello` has two booleans for three compression cases. Use `OnlyNull`, `IncludesNull`, `NoNull`. Keep the deferred version parse result. Peeking and version selection intentionally ask different questions. `ClientHello` and `ServerHello` also expose a bare session ID vector despite the 32-byte bound in `read_session_id`. A bounded ID with an explicit empty value can supply both echo comparison and compatibility mode.
-
 ## HND-043 - A key share is a pair of a group and bytes, and a second retry is not ruled out by a type
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

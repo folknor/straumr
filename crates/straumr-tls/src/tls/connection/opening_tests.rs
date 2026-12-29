@@ -297,7 +297,7 @@ fn repetitive_hello() -> Vec<u8> {
     let hello = ClientHello {
         legacy_version: 0x0303,
         random: [7; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: vec![CipherSuite::numbered(0x1301)],
         extensions: vec![(Ty::PADDING, Vec::new()); 2],
     };

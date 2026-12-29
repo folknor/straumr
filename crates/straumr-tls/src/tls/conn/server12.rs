@@ -527,7 +527,7 @@ impl ServerConfig12 {
         // it, so an echo would promise a resumption we cannot honour.
         ServerHello {
             random: hello.server_random,
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suite: hello.suite.suite,
             extensions,
         }

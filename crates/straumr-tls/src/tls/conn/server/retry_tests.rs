@@ -9,7 +9,7 @@ fn retry_keeps_unknown_extensions_and_psk_order() {
     let mut hello = ClientHello {
         legacy_version: 0x0303,
         random: [1; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
         extensions: alloc::vec![(ExtensionType::numbered(0xff11), alloc::vec![7]), psk(3)],
     };
@@ -83,7 +83,7 @@ fn the_first_change_is_named() {
     let first = ClientHello {
         legacy_version: 0x0303,
         random: [1; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::numbered(1), CipherSuite::numbered(2)],
         extensions: alloc::vec![(A, Vec::new()), (B, Vec::new())],
     };
@@ -105,7 +105,7 @@ fn the_first_change_is_named() {
             Field::Extension(A),
         ),
         (|ch| ch.cipher_suites.reverse(), Field::CipherSuites),
-        (|ch| ch.session_id.push(1), Field::SessionId),
+        (|ch| ch.session_id = alloc::vec![1].into(), Field::SessionId),
         (|ch| ch.random[0] ^= 1, Field::Random),
         (|ch| ch.legacy_version -= 1, Field::LegacyVersion),
     ];

@@ -387,7 +387,7 @@ impl Client13 {
             random,
             // Empty: nothing resumes, and the rest of the middlebox
             // compatibility mode (RFC 8446 §D.4) is not offered.
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suites: suites.to_vec(),
             extensions,
         }

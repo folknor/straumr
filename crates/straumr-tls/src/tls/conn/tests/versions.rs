@@ -19,7 +19,7 @@ fn tls12_server_writes_downgrade_sentinel() {
     let ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::server_name(LOOPBACK),
@@ -85,7 +85,7 @@ fn check_scsv(fallback: bool) {
     let mut ch = ClientHello {
         legacy_version: 0x0303,
         random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: alloc::vec![
             CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
             CipherSuite::numbered(0x00ff),

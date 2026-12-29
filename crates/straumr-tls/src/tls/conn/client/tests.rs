@@ -116,7 +116,7 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
 
     let raw = ServerHello {
         random: [0x11; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         extensions: Vec::new(),
     }
@@ -178,7 +178,7 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
         assert!(client.offered().suites.contains(&cipher_suite));
         let raw = ServerHello {
             random,
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suite,
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![3, 4])],
         }
@@ -243,7 +243,7 @@ fn the_first_fault_of_a_server_hello_is_told() {
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let raw = ServerHello {
             random,
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suite: suite,
             extensions,
         }
@@ -373,7 +373,7 @@ fn rejects_server_hello_with_nonempty_session_id_echo() {
     // suite/version/key_share processing, so this minimal SH reaches it.
     let sh = ServerHello {
         random: [0x11; 32],
-        session_id: alloc::vec![0xab; 4], // non-empty: we offered empty
+        session_id: alloc::vec![0xab; 4].into(), // non-empty: we offered empty
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04],)],
     };
@@ -993,7 +993,7 @@ fn client_rejects_unsolicited_extensions() {
     // ServerHello carrying ALPN (only legal in EncryptedExtensions).
     let sh = ServerHello {
         random: [0x11; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -1015,7 +1015,7 @@ fn client_rejects_unsolicited_extensions() {
     // A server that selects a PSK nobody offered.
     let sh = ServerHello {
         random: [0x11; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -1037,7 +1037,7 @@ fn client_rejects_unsolicited_extensions() {
     // HelloRetryRequest carrying `pre_shared_key` (ServerHello-only).
     let hrr = ServerHello {
         random: HRR_RANDOM,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -1083,7 +1083,7 @@ fn client_rejects_unsolicited_extensions() {
     // Offered, but without a place in the message, or malformed there.
     let sh = ServerHello {
         random: [0x11; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -1490,7 +1490,7 @@ fn client_rejects_oversized_hrr_cookie() {
         cookie_body.extend(core::iter::repeat_n(0x41u8, len));
         let hrr = ServerHello {
             random: HRR_RANDOM,
-            session_id: alloc::vec![],
+            session_id: alloc::vec![].into(),
             cipher_suite: CipherSuite::AES_128_GCM_SHA256,
             extensions: alloc::vec![
                 (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -1515,7 +1515,7 @@ fn client_rejects_oversized_hrr_cookie() {
     let _ = client2.write_tls();
     let hrr_ok = ServerHello {
         random: HRR_RANDOM,
-        session_id: alloc::vec![],
+        session_id: alloc::vec![].into(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),

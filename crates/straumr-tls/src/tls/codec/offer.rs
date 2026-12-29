@@ -11,11 +11,17 @@ use alloc::{string::String, vec::Vec};
 
 const THIS: HandshakeMessage = HandshakeMessage::ClientHello;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    OnlyNull,
+    IncludesNull,
+    NoNull,
+}
+
 pub(crate) struct DecodedHello {
     pub(crate) hello: ClientHello,
     versions: Result<Option<Vec<ProtocolVersion>>, Error>,
-    null: bool,
-    only_null: bool,
+    compression: Compression,
 }
 
 impl DecodedHello {
@@ -27,8 +33,13 @@ impl DecodedHello {
         Ok(Self {
             hello,
             versions,
-            null: compression.contains(&0),
-            only_null: compression == [0],
+            compression: if compression == [0] {
+                Compression::OnlyNull
+            } else if compression.contains(&0) {
+                Compression::IncludesNull
+            } else {
+                Compression::NoNull
+            },
         })
     }
 
@@ -50,7 +61,7 @@ impl DecodedHello {
         if self.hello.legacy_version != ProtocolVersion::TLSv1_2.as_u16() {
             return Err(ProtocolFault::LegacyVersion.into());
         }
-        if !self.only_null {
+        if self.compression != Compression::OnlyNull {
             return Err(ProtocolFault::CompressionMethods.into());
         }
         Ok(())
@@ -60,7 +71,7 @@ impl DecodedHello {
         if self.hello.legacy_version < ProtocolVersion::TLSv1_2.as_u16() {
             return Err(VersionFault::ClientHello.into());
         }
-        if !self.null {
+        if self.compression == Compression::NoNull {
             return Err(ProtocolFault::NoNullCompression.into());
         }
         if self

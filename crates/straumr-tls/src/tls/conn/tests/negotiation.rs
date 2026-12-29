@@ -91,7 +91,7 @@ fn rejects_duplicate_extensions_in_server_hello() {
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
         random: [0x77; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, sv_body.clone()),
@@ -147,7 +147,7 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
         random: [0x22; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         // AES_256_GCM_SHA384 is supported by the library but was NOT offered.
         cipher_suite: CipherSuite::AES_256_GCM_SHA384,
         extensions: alloc::vec![
@@ -202,7 +202,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
         random: [0x33; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, sv_body),
@@ -426,7 +426,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&share));
             let sh = ServerHello {
                 random: [0x33; 32],
-                session_id: Vec::new(),
+                session_id: Default::default(),
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256,
                 extensions: alloc::vec![
                     (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -554,7 +554,7 @@ fn synthetic_tls13_server_hello(group: NamedGroup, key: &[u8]) -> Vec<u8> {
     });
     let sh = ServerHello {
         random: [0x44; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),

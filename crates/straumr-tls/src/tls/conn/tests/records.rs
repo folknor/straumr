@@ -994,7 +994,7 @@ fn synthetic_sh_record_with_trailing(trailing: &[u8]) -> Vec<u8> {
     ks.extend_from_slice(&[0u8; 31]);
     let sh = ServerHello {
         random: [0xAB; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),

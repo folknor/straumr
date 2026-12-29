@@ -171,7 +171,7 @@ fn synth_sh_record(suite: CipherSuite, exts: Vec<(ExtensionType, Vec<u8>)>) -> V
     use crate::tls::codec::write_record;
     let sh = crate::tls::codec::ServerHello {
         random: [0x11u8; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: suite,
         extensions: exts,
     };

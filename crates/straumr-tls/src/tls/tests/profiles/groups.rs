@@ -153,7 +153,7 @@ fn a_server_cannot_choose_another_group() {
                 ] {
                     let hello = ServerHello {
                         random,
-                        session_id: Vec::new(),
+                        session_id: Default::default(),
                         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
                         extensions: vec![
                             (ExtensionType::SUPPORTED_VERSIONS, vec![3, 4]),

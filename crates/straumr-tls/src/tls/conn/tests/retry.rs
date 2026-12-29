@@ -176,7 +176,7 @@ fn rejects_sh_suite_switch_after_hrr() {
     fn synthetic_sh_record(suite: CipherSuite) -> Vec<u8> {
         let sh = ServerHello {
             random: [0xAB; 32], // not the HRR sentinel, no downgrade tail
-            session_id: Vec::new(),
+            session_id: Default::default(),
             cipher_suite: suite,
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),],
         };
@@ -409,7 +409,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     // A TLS 1.2 ServerHello: no `supported_versions`, a 1.2 suite.
     let sh = ServerHello {
         random: [0x55; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         extensions: Vec::new(),
     };
@@ -586,7 +586,7 @@ pub(super) fn synthetic_hrr_record(suite: CipherSuite, selected_group: NamedGrou
 
     let sh = ServerHello {
         random: hrr_random,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: suite,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, sv_body),
@@ -629,7 +629,7 @@ fn retry_record(selected_group: crate::tls::codec::NamedGroup) -> Vec<u8> {
     put_u16(&mut ks_body, selected_group.codepoint());
     let sh = ServerHello {
         random: crate::tls::codec::HRR_RANDOM,
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -657,7 +657,7 @@ fn rejects_hrr_nonempty_session_id_echo() {
     let _ch1 = client.write_tls();
     let hrr = ServerHello {
         random: HRR_RANDOM,
-        session_id: alloc::vec![0xAA; 32],
+        session_id: alloc::vec![0xAA; 32].into(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
@@ -688,7 +688,7 @@ fn client_refuses_a_server_hello_without_a_key_share() {
     let _ch1 = client.write_tls();
     let hello = ServerHello {
         random: [0xAB; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
     };
@@ -729,7 +729,7 @@ fn compatibility_ccs_follows_the_first_server_message() {
         // Our own client sends no session id, so both hellos get it here.
         let with_id = |record: &[u8]| {
             let mut hello = decode_ch_record(record);
-            hello.session_id = id.clone();
+            hello.session_id = id.clone().into();
             let mut out = Vec::new();
             write_record(
                 &mut out,

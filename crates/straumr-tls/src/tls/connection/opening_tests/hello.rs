@@ -57,7 +57,7 @@ fn hello(version: ProtocolVersion) -> ClientHello {
     ClientHello {
         legacy_version: 0x0303,
         random: [7; 32],
-        session_id: Vec::new(),
+        session_id: Default::default(),
         cipher_suites: vec![suite],
         extensions,
     }
@@ -651,7 +651,7 @@ fn retry_prefix() {
     let changes: [(Change, Field); 4] = [
         (|ch| ch.legacy_version -= 1, Field::LegacyVersion),
         (|ch| ch.random[0] ^= 1, Field::Random),
-        (|ch| ch.session_id.push(1), Field::SessionId),
+        (|ch| ch.session_id = alloc::vec![1].into(), Field::SessionId),
         (|ch| ch.cipher_suites.reverse(), Field::CipherSuites),
     ];
     for (change, field) in changes {
