@@ -14,6 +14,8 @@ mod interop;
 mod on_tokio;
 #[cfg(unix)]
 mod openssh;
+#[cfg(unix)]
+mod process;
 mod upload_mode;
 #[cfg(windows)]
 mod windows_openssh;

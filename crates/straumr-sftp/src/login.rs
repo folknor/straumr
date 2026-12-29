@@ -772,6 +772,21 @@ mod tests {
     }
 
     #[test]
+    fn every_selected_place_accepts_only_the_bound_process() {
+        for new_keys in [false, true] {
+            for place in Place::selected(new_keys) {
+                let (source, function) = place.origin();
+                let label = format!("{source}:{function}()");
+                for mark in marks(&label, PID) {
+                    let line = format!("{mark}test");
+                    assert!(Said::parse(&line, PID, new_keys).unwrap().function == place);
+                    assert!(Said::parse(&line, PID + 1, new_keys).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_option_is_one_list() {
         assert_eq!(
             log_verbose(false),

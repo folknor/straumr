@@ -1,16 +1,5 @@
 use super::*;
 
-#[test]
-fn a_process_that_fails_says_why() {
-    run(async {
-        common::check_failure(
-            Sftp::from_command(common::failure_command(), quick())
-                .await
-                .unwrap_err(),
-        );
-    });
-}
-
 /// The process ID is there before anything is read, and the verdict when the process
 /// has ended.
 #[cfg(unix)]
@@ -78,28 +67,6 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
             sftp.stat(common::remote("/")).await,
             Err(Error::Disconnected)
         ));
-    });
-}
-
-#[test]
-fn inherited_stderr_does_not_delay_process_failure() {
-    common::inherited_stderr(|command, options| {
-        run(async { Sftp::from_command(command, options).await.unwrap_err() })
-    });
-}
-
-/// As the test of the same name in `interop.rs`.
-#[test]
-fn the_file_for_stderr_is_not_kept() {
-    let (scratch, mut stderr, command, file) = common::closes_stderr();
-    let marker = scratch.path("closed");
-    let _seen = common::Peer::start(move || {
-        assert_eq!(io::Read::read(&mut stderr, &mut [0])?, 0);
-        fs::write(marker, "")
-    });
-    run(async {
-        let sftp = Sftp::from_command_with_stderr(command, file, quick()).await;
-        sftp.unwrap().close().await.unwrap();
     });
 }
 

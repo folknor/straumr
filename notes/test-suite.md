@@ -79,10 +79,3 @@ The server HTTP/1 conformance matrix already compares dispatch, refusal, phase a
 
 # SFTP
 
-## TST-128 - Tests of the SFTP drivers by contract
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-* Put a shared table of transport decisions next to the new owner. Cover read end with queued data, a writer failing before and after a complete request, the last reply arriving alongside failure, dirty shutdown, a simultaneous deadline and child exit, and a pending in-flight write at stop. Assert the public result, change certainty and diagnostic sequence together. Retain actual scheduling tests in `driver/blocking/thread_tests.rs`, `driver/blocking/tests.rs`, `driver/tokio/child.rs` and `driver/tokio/stderr.rs`.
-* Consolidate process contract cases scattered among `tests/suite/interop.rs`, `tests/suite/on_tokio/process.rs`, `tests/suite/changes/process.rs`, `tests/diagnostics.rs` and `tests/suite/clock.rs`. Run the same child fixtures through both front ends for exit status, redirected handles, inherited streams and bounded last words. Keep executor cancellation and synchronous interruption tests backend-specific. The existing `tests/suite/changes/pipes.rs` cross-driver write-count case is a useful model.
-* Keep `tests/suite/openssh.rs` as independent evidence for emitted arguments and recognized messages. Generate coverage of all known option and place rows, but keep independently written line fixtures, wrong PID, cut and overlong lines, post-login text and chunk boundaries. A test deriving both expected and actual spelling from the same table cannot establish agreement with the installed program.

@@ -20,19 +20,6 @@ fn connect() -> Sftp {
 }
 
 #[test]
-fn confirmed_answers_survive_an_unsuccessful_child_exit() {
-    let command = common::process(
-        "cat >/dev/null; echo final >&2; exit 7",
-        std::path::Path::new("."),
-    );
-    let session = Sftp::from_command(command, quick()).unwrap();
-    let report = session.close_with_report().unwrap().unwrap();
-    assert_eq!(report.exit_code(), Some(7));
-    assert_eq!(report.capture, straumr_sftp::Capture::Complete);
-    assert_eq!(report.message, "final");
-}
-
-#[test]
 fn the_server_offers_what_we_use() {
     let sftp = connect();
     assert!(
@@ -607,7 +594,6 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         ),
         Error::TimedOut { .. }
     ));
-    common::check_failure(Sftp::from_command(common::failure_command(), quick()).unwrap_err());
     // Far more than is kept, and more than a pipe holds.
     match start(
         "head -c 500000 /dev/zero | tr '\\0' x >&2; echo >&2; echo end >&2",
@@ -619,25 +605,6 @@ fn processes_that_hang_fail_or_talk_are_handled() {
     let scratch = Scratch::new();
     let missing = Sftp::from_command(Command::new(scratch.path("missing-ssh")), quick());
     assert!(matches!(missing, Err(Error::Spawn { .. })));
-}
-
-/// The process has closed its standard error and says nothing until that is
-/// noticed, so a session that comes about shows that we hold no copy either.
-#[test]
-fn the_file_for_stderr_is_not_kept() {
-    let (scratch, mut stderr, command, file) = common::closes_stderr();
-    let marker = scratch.path("closed");
-    let _seen = common::Peer::start(move || {
-        assert_eq!(stderr.read(&mut [0])?, 0);
-        fs::write(marker, "")
-    });
-    let sftp = Sftp::from_command_with_stderr(command, file, quick()).unwrap();
-    sftp.close().unwrap();
-}
-
-#[test]
-fn inherited_stderr_does_not_delay_process_failure() {
-    common::inherited_stderr(|command, options| Sftp::from_command(command, options).unwrap_err());
 }
 
 /// The thread that reads it must not stay for as long as the descendant does.
