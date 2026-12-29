@@ -703,16 +703,6 @@ mod tests {
         )
         .build()
         .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            for socket in listener.incoming().flatten() {
-                drop(straumr_tls::TlsStream::new(
-                    socket,
-                    Connection::server(&server),
-                ));
-            }
-        });
         let strict = {
             let roots = roots.clone();
             TlsPolicy::custom(move |name, _| {
@@ -733,7 +723,7 @@ mod tests {
             .require_extended_master_secret(false)
             .with_entropy(Arc::new(OsRng))
             .with_clock(Arc::new(straumr_time::SystemClock));
-        for (policy, refused) in [
+        let cases = [
             (refuse(&given), true),
             (given, false),
             (rebuilt, true),
@@ -744,9 +734,28 @@ mod tests {
                 )),
                 false,
             ),
-        ] {
+        ];
+        let expected = cases.each_ref().map(|(_, refused)| *refused);
+        let mut refusals = expected.into_iter();
+        let (done, completed) = mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = straumr_test_support::Server::serial(listener, move |socket| {
+            let refused = refusals.next().expect("unexpected extra handshake");
+            let result = TlsStream::new(socket, Connection::server(&server));
+            if refused {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    Error::of(&error),
+                    Some(&Error::AlertReceived(AlertDescription::BadCertificate))
+                );
+            } else {
+                result.unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        for (policy, refused) in cases {
             let result = futures_lite::future::block_on(async {
-                let io = dial(address).await;
+                let io = dial(peer.address()).await;
                 policy.connect(io, "a.test", &[]).await
             });
             let reason = result.err().map(|e| {
@@ -755,6 +764,9 @@ mod tests {
             });
             assert_eq!(reason, refused.then_some(CertificateReason::P256Issuer));
         }
+        // Join even if a client assertion unwinds, before the receiver goes away.
+        drop(peer);
+        assert_eq!(completed.into_iter().count(), expected.len());
     }
 
     /// The policy reaches the configuration whichever constructor built the rest.

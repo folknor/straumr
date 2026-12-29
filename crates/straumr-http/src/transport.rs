@@ -791,7 +791,7 @@ mod tests {
             preferred_protocol: Protocol::Http1,
             context: DialContext::new(DialOptions::default()),
             driver: Driver::Blocking,
-            deadline: Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(1)),
+            deadline: Cutoff::after(Driver::Blocking.clock(), straumr_test_support::patience()),
             requirement: RouteRequirement::Any,
         }
     }

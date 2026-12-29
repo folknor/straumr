@@ -278,7 +278,7 @@ async fn race<T>(
 mod tests {
     use super::*;
     use crate::Clock;
-    use std::{net::TcpListener, sync::Arc, time::Instant};
+    use std::{net::TcpListener, sync::Arc};
 
     fn connection() -> ClientConnection {
         ClientConnection::next(crate::ClientPurpose::Application)
@@ -291,33 +291,37 @@ mod tests {
     /// Windows makes easy to confuse.
     #[test]
     fn a_dead_address_gives_way() {
-        let live = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = straumr_test_support::ClosedPort::new();
-        let dead = closed.address();
-        let live = live.local_addr().unwrap();
-        futures_lite::future::block_on(async {
-            let start = Instant::now();
-            let observer = DialWaitObserver::default();
-            let context = DialContext::new(DialOptions::default());
-            let s = context
-                .dial(vec![dead, live], Driver::Blocking, &long(), &observer)
-                .await
-                .unwrap();
-            assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
-            assert!(start.elapsed() < Duration::from_secs(5));
-            for (list, kind) in [
-                (vec![dead], io::ErrorKind::ConnectionRefused),
-                (vec![], io::ErrorKind::NotFound),
-            ] {
-                let error = context
-                    .dial(list, Driver::Blocking, &long(), &observer)
+        straumr_test_support::watched(straumr_test_support::patience(), || {
+            let live = TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = straumr_test_support::ClosedPort::new();
+            let dead = closed.address();
+            let live = live.local_addr().unwrap();
+            futures_lite::future::block_on(async {
+                let observer = DialWaitObserver::default();
+                // Only failure can start the next attempt.
+                let context = DialContext::new(DialOptions {
+                    attempt_delay: Duration::MAX,
+                    ..DialOptions::default()
+                });
+                let s = context
+                    .dial(vec![dead, live], Driver::Blocking, &long(), &observer)
                     .await
-                    .unwrap_err();
-                assert!(
-                    matches!(&error, DialError::Unreachable(e) if e.kind() == kind),
-                    "{error:?}"
-                );
-            }
+                    .unwrap();
+                assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
+                for (list, kind) in [
+                    (vec![dead], io::ErrorKind::ConnectionRefused),
+                    (vec![], io::ErrorKind::NotFound),
+                ] {
+                    let error = context
+                        .dial(list, Driver::Blocking, &long(), &observer)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(&error, DialError::Unreachable(e) if e.kind() == kind),
+                        "{error:?}"
+                    );
+                }
+            });
         });
         let a = |s: &str| s.parse().unwrap();
         assert_eq!(
@@ -541,13 +545,15 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
-    #[tokio::test(start_paused = true)]
-    async fn simultaneous_failures_each_start_a_replacement() {
-        use futures_lite::future::{pending, poll_once, ready};
+    #[test]
+    fn simultaneous_failures_each_start_a_replacement() {
+        use futures_lite::future::{block_on, pending, poll_once, ready};
         use std::sync::atomic::{AtomicBool, Ordering};
         let failed = Arc::new(AtomicBool::new(false));
+        let started = std::cell::Cell::new(0);
         let connect = |addr: SocketAddr| -> Attempt<()> {
+            started.set(started.get() + 1);
+            assert_eq!(addr.port(), started.get());
             let failed = Arc::clone(&failed);
             match addr.port() {
                 1 | 2 => Box::pin(std::future::poll_fn(move |_| {
@@ -567,14 +573,19 @@ mod tests {
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();
         let delay = Duration::from_secs(1);
-        let cutoff = Cutoff::after(Driver::Tokio.clock(), Duration::from_millis(1500));
+        let clock = straumr_test_support::HandClock::new();
+        let cutoff = Cutoff::after(clock.handle(), Duration::from_millis(1500));
         let observer = DialWaitObserver::default();
         let mut dial = Box::pin(race(connection(), list, delay, &cutoff, &observer, connect));
-        assert!(poll_once(&mut dial).await.is_none());
-        tokio::time::advance(delay).await;
-        assert!(poll_once(&mut dial).await.is_none());
+        assert!(block_on(poll_once(&mut dial)).is_none());
+        assert_eq!(started.get(), 1);
+        clock.advance(delay);
+        assert!(block_on(poll_once(&mut dial)).is_none());
+        assert_eq!(started.get(), 2);
+        // Neither replacement can wait for another tick.
         failed.store(true, Ordering::Relaxed);
-        assert!(matches!(poll_once(dial).await, Some(Ok(()))));
+        assert!(matches!(block_on(poll_once(dial)), Some(Ok(()))));
+        assert_eq!(started.get(), 4);
     }
 
     #[test]
@@ -613,16 +624,40 @@ mod tests {
     #[test]
     #[cfg(feature = "high-level-client")]
     fn queued_lookup_timeout_has_a_local_cause() {
-        use crate::{BlockingClient, Config, ErrorKind, Request};
+        use crate::{
+            BlockingClient, Config, Connect, ConnectStage, Connector, ErrorKind, Request, Target,
+            Tcp,
+        };
+        use straumr_test_support::{HandClock, patience, watched};
+
+        const LIMIT: Duration = Duration::from_millis(100);
+        struct Queued(Arc<HandClock>);
+        impl Connector for Queued {
+            fn connect(&self, target: Target) -> Connect<'_> {
+                Box::pin(async move {
+                    let mut dial = Tcp.connect(target);
+                    // With the only permit held, plain TCP first yields in the DNS queue.
+                    assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
+                    assert!(self.0.waits(LIMIT));
+                    self.0.advance(LIMIT);
+                    dial.await
+                })
+            }
+        }
+
+        let clock = HandClock::new();
         let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
         let _guard = pool.0.try_take().unwrap();
         let mut config = Config::default();
-        config.limits.dns = pool.clone();
-        config.connect_timeout = crate::NonZeroDuration::new(Duration::from_millis(100)).unwrap();
+        config.limits.dns = pool;
+        config.clock = Some(clock.handle());
+        config.connector = Arc::new(Queued(clock));
+        config.connect_timeout = crate::NonZeroDuration::new(LIMIT).unwrap();
         let client = BlockingClient::try_new(config).unwrap();
         let request = Request::get("http://example.invalid/").unwrap();
-        let error = client.send(request).err().unwrap();
+        let error = watched(patience(), move || client.send(request).err().unwrap());
         assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
         let cause = std::error::Error::source(&error).unwrap();
         assert!(matches!(
             cause.downcast_ref::<DialError>(),
