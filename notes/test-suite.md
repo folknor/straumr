@@ -92,12 +92,6 @@ place is said in the hygiene accounts.
 * Keep literal known-answer fixtures independent of generated identity rows. Generate coverage obligations for every row, including round trips through OID lookup, and require an independent expected primitive or fixture for each. A self-round-trip alone can preserve a swapped association.
 * For batching, test counts on both sides of four and eight, mixed remainders and repeated squeezes against scalar streams. For KDF boundaries, keep output untouched on rejection and preserve TLS exporter's length-before-label outcome. These are observable properties that should survive the proposed ownership changes.
 
-## TST-024 - Two helpers run OpenSSL, without a limit
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Two OpenSSL runners.** `mldsa/tests.rs::openssl` and `mlkem/tests.rs::mlkem1024_openssl_both_directions` independently build a command, set its working directory, collect all output, unwrap launch errors and check status. One returns stdout and the other discards it. The failure message includes arguments and stderr but omits exit status, and launch failure loses the command. Both wait for process completion and buffer both streams without a local bound. A stalled or noisy peer can occupy the test until an outer guard intervenes or exhaust memory. Put a checked runner on the existing test-support host program, with per-call expected binary output bounds, bounded diagnostic capture, a deadline and kill/reap on expiry. Drain both streams safely. Return binary stdout only to the caller since ML-DSA key generation puts private DER there. Enforce with a scoped ban on direct peer `.output()` and helper tests for exit, timeout and excess output. Retain `test_peer` for availability policy and `Scratch` for all peer files.
-
 ## TST-025 - Tests draw from the system's randomness and cannot be repeated
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

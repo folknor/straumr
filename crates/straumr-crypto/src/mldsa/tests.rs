@@ -307,20 +307,7 @@ fn openssl() {
         return;
     };
     let dir = Scratch::new("mldsa");
-    let run = |args: &[&str]| {
-        let output = openssl
-            .command()
-            .args(args)
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            std::string::String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
-    };
+    let run = |max, args: &[&str]| openssl.checked(dir.path(), args, max);
     let msg = b"Straumr ML-DSA interop";
     let write = |file: &str, data: &[u8]| fs::write(dir.path().join(file), data).unwrap();
     write("msg", msg);
@@ -329,7 +316,7 @@ fn openssl() {
         .copied()
         .zip(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
     {
-        let generated = run(&["genpkey", "-algorithm", name, "-outform", "DER"]);
+        let generated = run(8192, &["genpkey", "-algorithm", name, "-outform", "DER"]);
         let imported = PrivateKey::from_pkcs8_der(&generated).unwrap();
         assert_eq!(imported.parameter_set(), set);
         for key in [PrivateKey::try_generate(set, &mut OsRng).unwrap(), imported] {
@@ -337,22 +324,28 @@ fn openssl() {
             write("sk", &key.to_pkcs8_der());
             write("pk", &pk.to_spki_der());
             assert_eq!(
-                run(&[
-                    "pkey", "-in", "sk", "-inform", "DER", "-pubout", "-outform", "DER"
-                ]),
+                run(
+                    pk.to_spki_der().len(),
+                    &[
+                        "pkey", "-in", "sk", "-inform", "DER", "-pubout", "-outform", "DER"
+                    ]
+                ),
                 pk.to_spki_der()
             );
             let args = [
                 "pkeyutl", "-sign", "-rawin", "-inkey", "sk", "-keyform", "DER", "-in", "msg",
             ];
-            let theirs = run(&args);
+            let theirs = run(set.signature_len(), &args);
             pk.verify(msg, &theirs).unwrap();
             let ours = key.try_sign(&mut OsRng, msg).unwrap();
             write("sig", &ours);
-            run(&[
-                "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", "pk", "-keyform", "DER", "-in",
-                "msg", "-sigfile", "sig",
-            ]);
+            run(
+                128,
+                &[
+                    "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", "pk", "-keyform", "DER",
+                    "-in", "msg", "-sigfile", "sig",
+                ],
+            );
             for (opt, rnd) in [
                 ("deterministic:1", [0; 32]),
                 (
@@ -360,7 +353,10 @@ fn openssl() {
                     [1; 32],
                 ),
             ] {
-                let sig = run(&[&args[..], &["-pkeyopt", opt]].concat());
+                let sig = run(
+                    set.signature_len(),
+                    &[&args[..], &["-pkeyopt", opt]].concat(),
+                );
                 let mut rng = OneDraw(Some(rnd));
                 assert_eq!(key.try_sign(&mut rng, msg).unwrap(), sig);
                 assert!(rng.0.is_none());

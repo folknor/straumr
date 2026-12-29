@@ -556,19 +556,7 @@ fn mlkem1024_openssl_both_directions() {
     use std::fs;
     let scratch = straumr_test_support::Scratch::new("mlkem");
     let dir = scratch.path();
-    let run = |args: &[&str]| {
-        let output = openssl
-            .command()
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            std::string::String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let run = |args: &[&str]| openssl.checked(dir, args, 0);
     let (d, z) = acvp_seed();
     let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
     // Seed-only PKCS#8 and SubjectPublicKeyInfo for id-alg-ml-kem-1024.

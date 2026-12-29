@@ -74,7 +74,8 @@ fn drain(
                 for (record, found) in records.iter().zip(&mut seen) {
                     *found |= line == record.as_bytes();
                 }
-                if line == b"@step"
+                if !token.is_empty()
+                    && line == b"@step"
                     && let Some(step) = &step
                 {
                     let _ = step.try_send(());
@@ -115,7 +116,7 @@ pub fn observe(
     limit: Duration,
     completes: bool,
 ) -> Output {
-    supervise(cmd, test, case, limit, completes, &[])
+    supervise(cmd, test, case, limit, Some(completes), &[])
 }
 
 /// Synchronize one change of a fixture with a child blocked on stdin.
@@ -130,8 +131,23 @@ pub fn step() {
 }
 
 pub fn run_steps(cmd: &mut Command, test: &str, case: &str, steps: &[&dyn Fn()]) {
-    let result = supervise(cmd, test, case, patience(), true, steps);
+    let result = supervise(cmd, test, case, patience(), Some(true), steps);
     assert!(result.status.success(), "{test}: {result:?}");
+}
+
+/// A peer may emit private binary material. Never format its stdout.
+pub fn checked(cmd: &mut Command, label: &str, max: usize) -> Vec<u8> {
+    // A truncated tail always exceeds the caller's maximum.
+    assert!(max < CAP);
+    let output = supervise(cmd, label, "", patience(), None, &[]);
+    assert!(
+        output.status.success() && output.stdout.len() <= max,
+        "{label}: {}, stdout length {} (limit {max}), stderr: {}",
+        output.status,
+        output.stdout.len(),
+        String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(1024)])
+    );
+    output.stdout
 }
 
 fn supervise(
@@ -139,7 +155,7 @@ fn supervise(
     test: &str,
     case: &str,
     limit: Duration,
-    completes: bool,
+    completes: Option<bool>,
     steps: &[&dyn Fn()],
 ) -> Output {
     let mut child = cmd
@@ -151,10 +167,10 @@ fn supervise(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap_or_else(|error| panic!("launch {test}: {error}"));
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
-    let token = marker(test, case);
+    let token = completes.map_or_else(String::new, |_| marker(test, case));
     let (ready, requests) = std::sync::mpsc::sync_channel(1);
     let stdout = thread::spawn(move || drain(out, token, Some(ready)));
     let stderr = thread::spawn(move || drain(err, String::new(), None).0);
@@ -194,7 +210,9 @@ fn supervise(
         changes.as_slice().is_empty(),
         "{test}: missed fixture change"
     );
-    assert_eq!(seen, [true, completes], "{test}: {result:?}");
+    if let Some(completes) = completes {
+        assert_eq!(seen, [true, completes], "{test}: {result:?}");
+    }
     result
 }
 
@@ -233,6 +251,12 @@ mod tests {
         for (test, id) in [("absent", "missing"), (NAME, "early"), (NAME, "failure")] {
             assert!(std::panic::catch_unwind(|| run(&mut command(test, id), test, id)).is_err());
         }
+        for id in ["failure", "loud"] {
+            assert!(
+                std::panic::catch_unwind(|| checked(&mut command(NAME, id), id, 1024)).is_err()
+            );
+        }
+        assert!(!checked(&mut command(NAME, "early"), "short", 1024).is_empty());
         let calls = std::cell::Cell::new(0);
         let count = || calls.set(calls.get() + 1);
         run_steps(

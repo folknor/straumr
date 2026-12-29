@@ -120,6 +120,14 @@ pub fn sftp_server_path() -> Option<PathBuf> {
 pub struct HostProgram(PathBuf);
 
 impl HostProgram {
+    pub fn checked(&self, dir: &Path, args: &[&str], max_stdout: usize) -> Vec<u8> {
+        straumr_test_wait::child::checked(
+            self.command().current_dir(dir).args(args),
+            &format!("{} {args:?}", self.0.display()),
+            max_stdout,
+        )
+    }
+
     pub fn command(&self) -> Command {
         Command::new(&self.0)
     }
