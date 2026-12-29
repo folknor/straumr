@@ -91,17 +91,7 @@ impl WriteSpan {
     }
 }
 
-/// What an upload with `Expect: 100-continue` has come to. Both engines go by
-/// this, since HTTP/2 has no notion of its own of it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Expectation {
-    /// The upload is held back until this passes or the peer says to go on.
-    Waiting(Deadline),
-    /// That time is over, and nothing of the body is on its way yet.
-    Overdue,
-    /// There was none, the peer said to go on, or the upload has begun.
-    Released,
-}
+use straumr_http_core::ContinueState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UploadStop {
@@ -135,7 +125,8 @@ struct Exchange<Upload> {
     pos: usize,
     /// The reader has given its end, and is not asked again.
     final_block: bool,
-    expect: Expectation,
+    expect: ContinueState,
+    wait_until: Option<Deadline>,
     head_end: Deadline,
     idle_end: Deadline,
     /// Once the connection takes no more bytes: how long the answer is still waited for.
@@ -170,11 +161,9 @@ impl<Upload: Copy> Exchange<Upload> {
         }
         let plan = job.req.head.upload;
         let upload = upload.zip(job.req.body.take());
-        let expect = if plan.is_some_and(|plan| plan.expect_continue) {
-            Expectation::Waiting(Deadline::after(now, cfg.continue_timeout))
-        } else {
-            Expectation::Released
-        };
+        let expect = plan.map_or(ContinueState::Open, |plan| plan.expect);
+        let wait_until =
+            (expect == ContinueState::Waiting).then(|| Deadline::after(now, cfg.continue_timeout));
         let head_end = Deadline::after(now, job.req.head.head_timeout.unwrap_or(cfg.head_timeout));
         Self {
             job,
@@ -186,6 +175,7 @@ impl<Upload: Copy> Exchange<Upload> {
             pos: 0,
             final_block: false,
             expect,
+            wait_until,
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
             last_wait: Deadline::NEVER,
@@ -217,9 +207,7 @@ impl<Upload: Copy> Exchange<Upload> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
         };
-        if matches!(self.expect, Expectation::Waiting(_))
-            || wire.output().len() >= OUTPUT_HIGH_WATER
-        {
+        if self.wait_until.is_some() || wire.output().len() >= OUTPUT_HIGH_WATER {
             return Poll::Pending;
         }
         let end = if self.final_status.is_some() {
@@ -274,7 +262,7 @@ impl<Upload: Copy> Exchange<Upload> {
         if n == 0 && len != 0 {
             return Poll::Pending;
         }
-        self.expect = Expectation::Released;
+        self.expect.started();
         self.pos += n;
         self.tail = wire.output().len();
         if last && n == len {
@@ -308,7 +296,7 @@ impl<Upload: Copy> Exchange<Upload> {
         self.final_status = Some(status.class());
         // The peer has decided without the body, and is not sent one that it did
         // not ask for, however late the reader is with it.
-        let unasked = self.expect != Expectation::Released;
+        let unasked = self.expect.final_response();
         // A request that is answered before its head is out stays unsent, body
         // and all.
         if head_waits || self.uploading() && (unasked || !self.success()) {
@@ -320,7 +308,7 @@ impl<Upload: Copy> Exchange<Upload> {
             } else {
                 UploadStop::EarlyResponse
             };
-            self.expect = Expectation::Released;
+            self.wait_until = None;
         }
         Ok(Head {
             status,
@@ -709,6 +697,8 @@ impl<E: Engine> Session<E> {
             Err(e) => {
                 self.wire.forget();
                 self.update_capacity();
+                // The queue has already admitted this job, but the engine refused it.
+                job.pipe().progress.finish(Dispatch::NotSent);
                 drop(job.reject(e));
                 return;
             }
@@ -833,7 +823,8 @@ impl<E: Engine> Session<E> {
             let head = match event {
                 ExchangeEvent::Interim(status) => {
                     if status == straumr_http_core::status::CONTINUE {
-                        x.expect = Expectation::Released;
+                        x.expect.continued();
+                        x.wait_until = None;
                     }
                     continue;
                 }
@@ -911,9 +902,9 @@ impl<E: Engine> Session<E> {
                 continue;
             }
             next = next.min(x.job.end);
-            if let Expectation::Waiting(wait) = x.expect {
+            if let Some(wait) = x.wait_until {
                 if wait.passed(now) {
-                    x.expect = Expectation::Overdue;
+                    x.wait_until = None;
                 } else {
                     next = next.min(wait);
                 }
@@ -1369,7 +1360,19 @@ fn launch<E: Engine>(
 /// the same password: nothing of the head may go out after that. Nor may anything of
 /// a request that the session then says was not sent. The slot goes back once the
 /// socket is gone. What others made comes after that.
-struct Pump<E: Engine> {
+struct Pump<E: Engine>(Option<Running<E>>);
+impl<E: Engine> std::ops::Deref for Pump<E> {
+    type Target = Running<E>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().unwrap()
+    }
+}
+impl<E: Engine> std::ops::DerefMut for Pump<E> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().unwrap()
+    }
+}
+struct Running<E: Engine> {
     line: Line,
     /// It can be an application's, and be dropped after a panic of its own.
     io: Contained<Box<dyn Duplex>>,
@@ -1381,13 +1384,13 @@ impl<E: Engine> Pump<E> {
     fn new(line: Line, mut session: Session<E>, io: Box<dyn Duplex>, slot: slots::Serving) -> Self {
         let bin = line.bin();
         session.bin = Arc::clone(&bin);
-        Self {
+        Self(Some(Running {
             line,
             io: Contained::new(io),
             session,
             slot,
             bin,
-        }
+        }))
     }
 }
 /// The line answers what is still queued, and a request there can have the turn with a password.
@@ -1395,20 +1398,31 @@ impl<E: Engine> Pump<E> {
 /// has begun stays for the order above.
 impl<E: Engine> Drop for Pump<E> {
     fn drop(&mut self) {
-        self.session.wire.forget();
+        let Running {
+            line,
+            io,
+            session,
+            slot,
+            bin,
+        } = self.0.take().unwrap();
+        // Own the cleanup sequence before invoking any application hook. Tuple
+        // drop runs the remaining steps even if one of them unwinds.
+        let mut teardown = (line, io, session, slot, bin);
+        teardown.2.wire.forget();
+        drop(teardown);
     }
 }
 
 /// `clock` is that of every request it is given, whose ends it judges.
 async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     work.line.starting_thread = false;
-    let Pump {
+    let Running {
         line,
         io,
         session: s,
         slot,
         bin,
-    } = &mut work;
+    } = &mut *work;
     let io = &mut **io;
     let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
     let mut buf = vec![0; READ_BLOCK];

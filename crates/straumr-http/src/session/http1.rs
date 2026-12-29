@@ -344,7 +344,7 @@ impl Engine for H1Engine {
                 Some(n) => head.content_length(n),
                 None => head.chunked(),
             };
-            if plan.expect_continue {
+            if plan.expect == ContinueState::Waiting {
                 head = head.expect_continue();
             }
         }

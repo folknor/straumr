@@ -53,28 +53,6 @@ Expose an explicit startup mode that prepares required trust before returning a 
 
 # Sessions
 
-## CLI-048 - What releases a wait for 100 Continue is decided in many places
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-H1 core `write_request`, `ReqWrite::resume`, `ClientConn::send_body`, the finalization path and the response parser implement waiting, release on 100 or a started upload, and refusal on a final head while waiting. The session derives waiting in `Exchange::new`, marks timeout in `Session::tick`, releases in `drain` and `poll_upload`, and classifies a final answer in `Exchange::head`. H1 and H2 begin also independently decide when the header applies. The common H1 cases agree. Overdue means permission to try, while a reader still pending has sent nothing. H2 can also accept zero of a nonempty block. Neither is sufficient evidence to release the wait.
-
-Give the prepared upload one Expect decision. Use a common core transition for waiting, continued, started and declined, with the client's timer only granting permission to attempt a send. Alternatively expose the H1 transition as an event and use the same transition type in the H2 adapter. Keep the separate client policy for an unsuccessful final status after sending has begun. The core's refusal of writes after decline is a deliberate check.
-
-## CLI-052 - Stages, leases and teardown rely on an order spread over several types
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Shared::settle` accepts any target stage and replaces the previous one. `leave_wire` reads the stage first and takes the stage lock again via `settle`, relying on every writer also holding the matching capacity lock. `Hold::drop`, `Lease::drop`, `Shared::refuse` and `Job::reject` split accounting and publication. Both refusal functions record `NotSent`, masked by first-write-wins in `Progress::finish`. Rejection after engine admission needs that evidence too. Normal delivery explicitly drops the lease before publishing. Unwind depends on the declaration order in `Delivery`. Similarly `Pump` relies on field order for line, socket, session, slot and deferred drops, plus `Pump::drop` for the proxy turn.
-
-Make the stage transition API accept events with an exhaustive legal transition table and return the wake, evidence and disposal work that must follow unlocking. Bind it to the owning capacity. Give queued and admitted refusals one evidence operation. Represent ordered teardown by an owning guard used by both completion and drop. Check all transitions against used and lease counts, including cancellation before enqueue, during admission and after delivery. Extend the existing release-before-wake tests to teardown during unwinding. Lock ranks alone cannot enforce these orders.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`session/pipe.rs` contains three distinct lifetimes. The pool and pump share capacity and the admission queue. A caller and producer share a buffer until the caller lets go. Progress may outlive both while departed output is written or redirects accumulate. Give each a module and a narrow interface.
-
-Keep `Shared::settle`, reservations, expiry, idle permits, retirement and queue removal under the same capacity lock. Replace arbitrary target stages with named transitions that return the effects to perform after unlocking. The current arithmetic assumes no transition back from Free and no second acquisition of a wire lease. Keep `Line` responsible for breaking the queue ownership cycle on task loss. Preserve the distinction between `used` and `leases`, and between `leaving` for slot replacement and `drained` for pump exit. A draining connection with outstanding leases illustrates why those predicates differ.
-
 ## CLI-053 - Interrupted calls and shutdown are handled at many places
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

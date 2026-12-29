@@ -84,7 +84,7 @@ pub use straumr_base::WithCauses;
 pub use body::{BodyLength, BodyToken};
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
-pub use client::{ClientConn, ClientEvent, ClientLeniency};
+pub use client::{ClientConn, ClientEvent, ClientLeniency, ContinueState};
 pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;

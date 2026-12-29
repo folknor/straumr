@@ -367,12 +367,53 @@ enum Admission {
     Pipeline,
 }
 
+/// The state of a request's Expect handshake. A timer permits an attempt,
+/// but only accepted data or successful finalization starts the upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinueState {
+    /// No wait was requested.
+    Open,
+    /// No body has been accepted.
+    Waiting,
+    /// The peer sent 100 Continue.
+    Continued,
+    /// The sender has committed body data or framing.
+    Started,
+    /// A final response arrived while the sender still waited.
+    Declined,
+}
+
+impl ContinueState {
+    /// Decide once when preparing the upload.
+    pub fn new(wait: bool) -> Self {
+        if wait { Self::Waiting } else { Self::Open }
+    }
+    /// Whether this 100 releases a wait.
+    pub fn continued(&mut self) -> bool {
+        if *self != Self::Waiting {
+            return false;
+        }
+        *self = Self::Continued;
+        true
+    }
+    /// Record accepted bytes or final framing.
+    pub fn started(&mut self) {
+        if *self != Self::Declined {
+            *self = Self::Started;
+        }
+    }
+    /// Whether the final response declines an unstarted, uninvited upload.
+    pub fn final_response(&mut self) -> bool {
+        if *self == Self::Waiting {
+            *self = Self::Declined;
+        }
+        *self == Self::Declined
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReqWrite {
-    WaitingContinue(BodyToken, Encoder),
-    Streaming(BodyToken, Encoder),
-    /// A final status arrived instead of 100 Continue.
-    Refused,
+    Streaming(BodyToken, Encoder, ContinueState),
     Sent,
 }
 
@@ -385,30 +426,16 @@ impl ReqWrite {
     fn wire_complete(self) -> bool {
         match self {
             Self::Sent => true,
-            Self::WaitingContinue(_, Encoder::Length(length))
-            | Self::Streaming(_, Encoder::Length(length)) => length.remaining() == 0,
+            Self::Streaming(_, Encoder::Length(length), _) => length.remaining() == 0,
             _ => false,
-        }
-    }
-
-    fn resume(&mut self) -> bool {
-        if let Self::WaitingContinue(token, encoder) = *self {
-            *self = Self::Streaming(token, encoder);
-            true
-        } else {
-            false
         }
     }
 
     fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, UsageError> {
         match self {
-            Self::WaitingContinue(current, encoder) | Self::Streaming(current, encoder)
-                if *current == token =>
-            {
-                Ok(encoder)
-            }
-            Self::Refused => Err(REFUSED),
-            Self::Sent | Self::WaitingContinue(..) | Self::Streaming(..) => Err(INACTIVE_UPLOAD),
+            Self::Streaming(_, _, ContinueState::Declined) => Err(REFUSED),
+            Self::Streaming(current, encoder, _) if *current == token => Ok(encoder),
+            Self::Sent | Self::Streaming(..) => Err(INACTIVE_UPLOAD),
         }
     }
 }
@@ -531,10 +558,12 @@ impl RequestSetup {
         }
         let upload = if self.complete {
             ReqWrite::Sent
-        } else if self.expect == Continue::Wait {
-            ReqWrite::WaitingContinue(BodyToken::issue(), encoder)
         } else {
-            ReqWrite::Streaming(BodyToken::issue(), encoder)
+            ReqWrite::Streaming(
+                BodyToken::issue(),
+                encoder,
+                ContinueState::new(self.expect == Continue::Wait),
+            )
         };
         let plan = RequestPlan {
             context: self.context,
@@ -807,8 +836,8 @@ impl ClientConn {
         let admission = self.admission()?;
         let plan = write_request(request, admission, out)?;
         let token = match plan.upload {
-            ReqWrite::WaitingContinue(token, _) | ReqWrite::Streaming(token, _) => Some(token),
-            ReqWrite::Sent | ReqWrite::Refused => None,
+            ReqWrite::Streaming(token, _, _) => Some(token),
+            ReqWrite::Sent => None,
         };
         match admission {
             Admission::Idle => self.start_response(plan),
@@ -1106,8 +1135,10 @@ impl ClientConn {
     ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         upload.encoder(token)?.write(data, out)?;
-        if !data.is_empty() {
-            upload.resume();
+        if !data.is_empty()
+            && let ReqWrite::Streaming(_, _, state) = upload
+        {
+            state.started();
         }
         Ok(())
     }
@@ -1305,7 +1336,10 @@ impl ClientConn {
                 if let Err(e) = budget.charge(len, &self.limits) {
                     return Err(self.fail(e));
                 }
-                if disposition == crate::status::Disposition::Continue && current.upload.resume() {
+                if disposition == crate::status::Disposition::Continue
+                    && let ReqWrite::Streaming(_, _, state) = &mut current.upload
+                    && state.continued()
+                {
                     self.next_head();
                     return Ok(ClientEvent::Continue);
                 }
@@ -1318,8 +1352,8 @@ impl ClientConn {
             } else {
                 // A final status instead of 100 leaves the promised body
                 // unsent and prevents reuse (RFC 9110 section 10.1.1).
-                if matches!(current.upload, ReqWrite::WaitingContinue(..)) {
-                    current.upload = ReqWrite::Refused;
+                if let ReqWrite::Streaming(_, _, state) = &mut current.upload {
+                    state.final_response();
                 }
                 let mut decoder = Decoder::new();
                 decoder.start(info.framing);
@@ -1598,7 +1632,7 @@ impl ClientConn {
     /// ```
     #[must_use]
     pub fn is_waiting_for_continue(&self) -> bool {
-        matches!(&self.state, State::Active(current, _) if matches!(current.upload, ReqWrite::WaitingContinue(..)))
+        matches!(&self.state, State::Active(current, _) if matches!(current.upload, ReqWrite::Streaming(_,_,ContinueState::Waiting)))
     }
 
     /// Whether the connection can carry another request now: no request
@@ -1649,7 +1683,7 @@ impl ClientConn {
             State::Active(current, _)
                 if matches!(
                     current.upload,
-                    ReqWrite::WaitingContinue(..) | ReqWrite::Streaming(..)
+                    ReqWrite::Streaming(_,_,state) if state!=ContinueState::Declined
                 ) =>
             {
                 Progress::WritingBody

@@ -5,13 +5,13 @@ use crate::body::Content;
 #[derive(Clone, Copy)]
 pub(crate) struct UploadPlan {
     pub length: Option<u64>,
-    pub expect_continue: bool,
+    pub expect: ContinueState,
 }
 impl UploadPlan {
     fn new(length: Option<u64>, expect_continue: bool) -> Option<Self> {
         (length != Some(0)).then_some(Self {
             length,
-            expect_continue,
+            expect: ContinueState::new(expect_continue),
         })
     }
 }

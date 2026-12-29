@@ -132,9 +132,24 @@ impl Shared {
     }
     /// Returns what stage the place was at. Unless the connection is retired,
     /// one that comes free takes [`Capacity::release`] before the lock goes.
-    fn settle(&mut self, place: &Place, to: Stage) -> Stage {
+    fn settle(&mut self, place: &Place, event: Change) -> Stage {
         let mut stage = place.stage.lock();
-        let from = std::mem::replace(&mut *stage, to);
+        let from = *stage;
+        let to = match (from, event) {
+            (Stage::Waiting, Change::Admit) => Stage::Admitted,
+            (Stage::Waiting, Change::Refuse | Change::Release) => {
+                place.pipe.progress.finish(Dispatch::NotSent);
+                Stage::Free
+            }
+            (Stage::Admitted | Stage::Read | Stage::Free, Change::Release) => Stage::Free,
+            (Stage::Admitted | Stage::Waiting, Change::LeaveWire) => Stage::Read,
+            (Stage::Free, Change::LeaveWire) => Stage::Free,
+            (Stage::Read, Change::LeaveWire)
+            | (Stage::Admitted | Stage::Read | Stage::Free, Change::Admit | Change::Refuse) => {
+                unreachable!("place cannot be admitted or released twice")
+            }
+        };
+        *stage = to;
         if from != Stage::Free && to == Stage::Free {
             if from == Stage::Admitted
                 && let Some(reason) = self.abandoned
@@ -147,22 +162,18 @@ impl Shared {
             self.leases -= 1;
             place.pipe.progress.over(self);
         }
+        debug_assert!(self.leases <= self.used);
         from
     }
     /// The pump has no more to do for the place. Whether the wire is free now, and was
     /// not before this.
     fn leave_wire(&mut self, place: &Place) -> bool {
-        let on_wire = place.stage.lock().on_wire();
-        on_wire && {
-            self.settle(place, Stage::Read);
-            self.leases == 0
-        }
+        self.settle(place, Change::LeaveWire).on_wire() && self.leases == 0
     }
     /// Settled here and not when the pump gets to answer it, so that a
     /// caller giving up in between cannot cost the connection.
     fn refuse<N>(&mut self, job: &Job<N>) {
-        job.place().pipe.progress.finish(Dispatch::NotSent);
-        self.settle(job.place(), Stage::Free);
+        self.settle(job.place(), Change::Refuse);
     }
     /// The pump has nothing left to wait for and only has to run to its
     /// end. This is for good: no place can be reserved any more.
@@ -412,7 +423,7 @@ impl Capacity {
             let _released = Self::release(shared);
             return Next::Refused(job, error);
         }
-        shared.settle(job.place(), Stage::Admitted);
+        shared.settle(job.place(), Change::Admit);
         Next::Admitted(job)
     }
     /// The next request, if there is one that may still begin.
@@ -654,6 +665,12 @@ pub(super) enum Stage {
     Read,
     Free,
 }
+enum Change {
+    Admit,
+    Refuse,
+    Release,
+    LeaveWire,
+}
 impl Stage {
     fn on_wire(self) -> bool {
         matches!(self, Self::Waiting | Self::Admitted)
@@ -697,13 +714,12 @@ impl Drop for Hold {
         let Place { cap, pipe, .. } = &*self.0;
         // The pump can have the pipe for longer, and is not to be the one that drops this. It
         // goes behind everything below: it is the caller's, and can do anything then.
-        let _waker = pipe.data.lock().reader.take();
+        let _waker = pipe.take_reader();
         let mut withdrawn = None;
         let calls = {
             let mut shared = cap.lock();
-            match shared.settle(&self.0, Stage::Free) {
+            match shared.settle(&self.0, Change::Release) {
                 Stage::Waiting => {
-                    pipe.progress.finish(Dispatch::NotSent);
                     let mut jobs = shared.queue.iter();
                     let at = jobs.position(|job| Arc::ptr_eq(job.place(), &self.0));
                     withdrawn = at.and_then(|at| shared.queue.remove(at));
@@ -992,7 +1008,7 @@ impl Reservation {
         let job = Job {
             delivery: Delivery {
                 reply: Reply(Arc::clone(&place.pipe)),
-                lease: Lease(place),
+                lease: Some(Lease(place)),
             },
             number: (),
             req,
@@ -1055,384 +1071,19 @@ pub(super) struct Job<N = JobId> {
 }
 impl<N> Job<N> {
     fn place(&self) -> &Arc<Place> {
-        &self.delivery.lease.0
+        &self.delivery.lease.as_ref().unwrap().0
     }
     pub(super) fn pipe(&self) -> &Arc<Pipe> {
         &self.delivery.reply.0
     }
     pub(super) fn reject(self, error: Error) -> Submission {
-        self.pipe().progress.finish(Dispatch::NotSent);
         self.delivery.finish(None, Err(error));
         self.req
     }
 }
 
-/// The way back to the caller, and the lease that ends with it.
-///
-/// A caller that sees the end can send again at once, so the lease goes
-/// first: every last word is said by a [`Reply`] taken out with
-/// `release`. Whatever keeps the connection from being used again must be
-/// recorded in its [`Capacity`] before that. A delivery that is dropped
-/// keeps the same order by the order of its fields.
-pub(super) struct Delivery {
-    lease: Lease,
-    reply: Reply,
-}
-struct Reply(Arc<Pipe>);
-impl Drop for Reply {
-    fn drop(&mut self) {
-        // Only the pump writes it.
-        let finished = self.0.data.lock().done.is_some();
-        if !finished {
-            let gone = Error::new(ErrorKind::Local(LocalKind::Task));
-            self.0.publish(|data| data.done = Some(Err(gone)));
-        }
-    }
-}
-/// What the caller has not taken yet: the head, the body, and how it all ended. An end can
-/// be there beside a head, which then comes first.
-#[derive(Default)]
-struct Buffer {
-    /// Bytes removed by the reader since the last pump tick.
-    released: usize,
-    head: Option<Head>,
-    bytes: VecDeque<u8>,
-    /// Without a head before it, an error here is the answer to the request.
-    done: Option<Result<()>>,
-    /// The task of the caller, while that waits for the head or for more of the body.
-    reader: Option<CallerWaker>,
-}
-/// What is known of one exchange. The pump writes it down before it tells
-/// the caller of a failure, or lets code of others run that can fail. So the
-/// caller finds it here also if it gave up first, and no error has to be
-/// believed about what it says of a request.
-pub(crate) struct Progress {
-    /// The one that it was given a place on.
-    connection: ClientConnection,
-    /// One lock: facts from two moments could together say something that
-    /// never was so.
-    record: ProgressLock<Record>,
-}
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Observation {
-    #[default]
-    Nothing,
-    Partial,
-    Head,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Record {
-    /// A bodyless request has no upload even before its head is dispatched.
-    upload_complete: bool,
-    /// Set as soon as it is certain. That nothing was sent is recorded
-    /// wherever a request is refused or withdrawn from the queue, and when
-    /// the connection ends for all that wait in the output until then.
-    dispatch: Option<Dispatch>,
-    begun: Option<Begun>,
-    /// A partial input excludes silence. A head, including an interim
-    /// or rejected head, also rules out an unprocessed request.
-    observation: Observation,
-    /// The peer gave its word that it did nothing with the request.
-    refused: bool,
-    /// The last `GOAWAY` on the connection when this was done with the wire.
-    goaway: Option<PeerGoAway>,
-    /// When the pool lost the connection, if it had by then.
-    retired: Option<Stamp>,
-    /// The connection had ended by then without a word.
-    ended_without_input: bool,
-}
-#[derive(Clone, Copy)]
-struct Begun {
-    stream: Option<StreamId>,
-    ordinal: u64,
-}
-impl Record {
-    /// Without a certain answer some of it may have been sent.
-    fn dispatch(&self) -> Dispatch {
-        self.dispatch.unwrap_or(Dispatch::MaybeSent)
-    }
-    /// Nobody acted on the request of this one exchange.
-    fn unprocessed(&self) -> bool {
-        self.observation != Observation::Head
-            && (self.refused || self.dispatch() == Dispatch::NotSent)
-    }
-}
-/// What there is to know of an exchange that has failed, for whoever would make
-/// its request again.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Loss {
-    /// Nothing came that belongs to an answer.
-    silent: bool,
-    /// Nobody acted on it, whatever became of the redirects before it.
-    unprocessed: bool,
-    /// When the pool lost the connection, if it has.
-    pub retired: Option<Stamp>,
-}
-impl Loss {
-    pub(crate) fn silent(self) -> bool {
-        self.silent
-    }
-    pub(crate) fn unprocessed(self) -> bool {
-        self.unprocessed
-    }
-    #[cfg(test)]
-    pub(crate) fn observed(silent: bool, unprocessed: bool) -> Self {
-        Self {
-            silent,
-            unprocessed,
-            retired: None,
-        }
-    }
-}
-impl Progress {
-    fn lock(&self) -> RankedGuard<'_, Record> {
-        // Nothing under the lock can panic halfway.
-        self.record.lock()
-    }
-    pub(crate) fn new(connection: ClientConnection) -> Self {
-        Self {
-            connection,
-            record: ProgressLock::default(),
-        }
-    }
-    pub(crate) fn connection(&self) -> ClientConnection {
-        self.connection
-    }
-    /// The first answer stays.
-    pub(crate) fn finish(&self, dispatch: Dispatch) {
-        self.lock().dispatch.get_or_insert(dispatch);
-    }
-    /// The transport took the last byte of the request.
-    pub(super) fn complete(&self) {
-        let mut record = self.lock();
-        record.dispatch.get_or_insert(Dispatch::Sent);
-        record.upload_complete = true;
-    }
-    pub(super) fn no_body(&self) {
-        self.lock().upload_complete = true;
-    }
-    pub(crate) fn upload_complete(&self) -> bool {
-        self.lock().upload_complete
-    }
-    /// Whoever waits for the head can give up before it comes, and still
-    /// learns the stream.
-    pub(super) fn begun(&self, stream: Option<StreamId>, ordinal: u64) {
-        self.lock().begun = Some(Begun { stream, ordinal });
-    }
-    /// Only called after the response head, which requires a committed request.
-    pub(crate) fn exchange(&self) -> straumr_diagnostics::HttpExchange {
-        let begun = self.lock().begun.expect("response before request");
-        straumr_diagnostics::HttpExchange {
-            connection: self.connection,
-            ordinal: begun.ordinal,
-            stream: begun.stream.map(StreamId::value),
-        }
-    }
-    pub(super) fn observed_head(&self) {
-        self.lock().observation = Observation::Head;
-    }
-    #[cfg(test)]
-    pub(super) fn is_answered(&self) -> bool {
-        self.lock().observation == Observation::Head
-    }
-    /// The exchange is done with the wire. What comes there later is not about it.
-    fn over(&self, connection: &Shared) {
-        let mut record = self.lock();
-        record.goaway = connection.goaway;
-        record.retired = connection.retired;
-        record.ended_without_input = connection.ended_without_input;
-    }
-    pub(super) fn partial_input(&self) {
-        let mut record = self.lock();
-        if record.observation == Observation::Nothing {
-            record.observation = Observation::Partial;
-        }
-    }
-    pub(crate) fn loss(&self) -> Loss {
-        let record = *self.lock();
-        Loss {
-            silent: record.observation == Observation::Nothing,
-            unprocessed: record.unprocessed(),
-            retired: record.retired,
-        }
-    }
-    pub(super) fn refused(&self) {
-        self.lock().refused = true;
-    }
-    pub(crate) fn dispatch(&self) -> Dispatch {
-        self.lock().dispatch()
-    }
-    /// Only a settled dispatch can be folded permanently into call history.
-    pub(crate) fn settled(&self) -> Option<Dispatch> {
-        self.lock().dispatch
-    }
-
-    pub(crate) fn snapshot(&self) -> Evidence {
-        let record = *self.lock();
-        let connection = self.connection();
-        Evidence {
-            phase: match record.begun {
-                None => Phase::Reserved(connection),
-                Some(begun) => Phase::Begun {
-                    connection,
-                    reused: begun.ordinal > 1,
-                    stream: begun.stream,
-                },
-            },
-            dispatch: record.dispatch(),
-            unprocessed: record.unprocessed(),
-            redirected: false,
-            goaway: record.goaway,
-            ended_without_input: record.ended_without_input,
-        }
-    }
-}
-
-pub(super) struct Pipe {
-    pub(crate) progress: Arc<Progress>,
-    /// Partial data never passes for a whole body: only [`Delivery::finish`] says that all
-    /// is there, and a pump that panics drops the [`Reply`], which says that it is not. No
-    /// code of the caller's runs under this lock, and its waker is some.
-    data: PipeLock<Buffer>,
-    pub(super) cancel: AtomicBool,
-}
-impl Pipe {
-    fn new(connection: ClientConnection) -> Self {
-        Self {
-            progress: Arc::new(Progress::new(connection)),
-            data: PipeLock::default(),
-            cancel: AtomicBool::default(),
-        }
-    }
-    pub(super) fn buffered(&self) -> usize {
-        self.data.lock().bytes.len()
-    }
-
-    pub(super) fn take_credit(&self) -> usize {
-        std::mem::take(&mut self.data.lock().released)
-    }
-
-    /// Removing the last byte must also publish credit. Until the pump drains
-    /// it and refreshes the idle deadline, the previous deadline cannot win.
-    pub(super) fn idle_eligible(&self) -> bool {
-        let data = self.data.lock();
-        data.bytes.is_empty() && data.released == 0
-    }
-
-    /// The pump has something for the caller.
-    fn publish(&self, change: impl FnOnce(&mut Buffer)) {
-        let mut data = self.data.lock();
-        change(&mut data);
-        let reader = data.reader.take();
-        drop(data);
-        if let Some(reader) = reader {
-            wake(reader);
-        }
-    }
-    /// Waits until `look` finds something. It is called under the lock.
-    fn poll_for<T>(
-        &self,
-        cx: &Context<'_>,
-        mut look: impl FnMut(&mut Buffer) -> Option<T>,
-    ) -> Poll<T> {
-        let mut waker = None;
-        let (found, left) = loop {
-            let mut data = self.data.lock();
-            let found = look(&mut data);
-            if found.is_some() {
-                break (found, [waker, data.reader.take()]);
-            }
-            let same = |last: &CallerWaker| last.will_wake(cx.waker());
-            if data.reader.as_ref().is_some_and(same) {
-                break (None, [waker, None]);
-            }
-            if waker.is_some() {
-                break (None, [std::mem::replace(&mut data.reader, waker), None]);
-            }
-            drop(data);
-            waker = Some(CallerWaker::new(cx.waker()));
-        };
-        left.into_iter().for_each(discard);
-        found.map_or(Poll::Pending, Poll::Ready)
-    }
-    fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Head>> {
-        let found = self.poll_for(cx, |data| match (data.head.take(), &data.done) {
-            (Some(head), _) => Some(Some(Ok(head))),
-            (None, Some(Err(error))) => Some(Some(Err(error.clone()))),
-            (None, Some(Ok(()))) => Some(None),
-            (None, None) => None,
-        });
-        // That is reported, so not in there.
-        found.map(|found| found.unwrap_or_else(|| Err(Error::invariant())))
-    }
-}
-#[cfg(test)]
-impl Pipe {
-    pub(super) fn finished(&self) -> bool {
-        self.data.lock().done.is_some()
-    }
-    /// Somebody has panicked with the data of this one.
-    pub(super) fn poison(&self) {
-        let panics = std::panic::AssertUnwindSafe(|| {
-            let _data = self.data.lock();
-            panic!("with the lock");
-        });
-        assert!(std::panic::catch_unwind(panics).is_err());
-    }
-}
-impl AsyncRead for Hold {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        if out.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let Place { cap, pipe: p, .. } = &*self.0;
-        let (read, live) = std::task::ready!(p.poll_for(cx, |b| {
-            if b.bytes.is_empty() {
-                let end = b.done.clone()?;
-                return Some((end.map(|()| 0).map_err(io::Error::from), false));
-            }
-            let read = io::Read::read(&mut b.bytes, out).inspect(|&n| {
-                b.released += n;
-            });
-            Some((read, b.done.is_none()))
-        }));
-        // The pump only wants to know of an exchange it still has.
-        if live {
-            cap.wake.wake();
-        }
-        Poll::Ready(read)
-    }
-}
-
-impl Delivery {
-    fn release(self) -> Reply {
-        drop(self.lease);
-        self.reply
-    }
-    /// `head` is one the caller has not been given yet: the response ended
-    /// with it. An error without any is the answer.
-    pub(super) fn finish(self, head: Option<Head>, result: Result<()>) {
-        let reply = self.release();
-        reply.0.publish(|data| {
-            if head.is_some() {
-                data.head = head;
-            }
-            data.done = Some(result);
-        });
-    }
-    /// The head of a response that goes on.
-    pub(super) fn head(&self, head: Head) {
-        self.reply.0.publish(|data| data.head = Some(head));
-    }
-    pub(super) fn data(&self, bytes: &[u8]) {
-        let pipe = &self.reply.0;
-        pipe.publish(|data| {
-            data.bytes.extend(bytes);
-        });
-    }
-}
+mod buffer;
+mod progress;
+pub(super) use buffer::Pipe;
+use buffer::{Delivery, Reply};
+pub(crate) use progress::{Loss, Progress};

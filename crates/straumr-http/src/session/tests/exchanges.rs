@@ -562,3 +562,18 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     assert!(!call.pipe.progress.upload_complete());
     assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);
 }
+
+#[test]
+fn unwinding_releases_the_lease_before_publishing_task_loss() {
+    let (mut w, reservation) = wired(h1);
+    let mut call = w.sent(reservation, Body::empty());
+    w.released_first(&mut call, |w| {
+        let active = std::mem::take(&mut w.work.session.active);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _exchanges = active;
+            panic!("lost pump");
+        }));
+        assert!(result.is_err());
+    });
+    assert_eq!(call.refusal(), ErrorKind::Local(LocalKind::Task));
+}

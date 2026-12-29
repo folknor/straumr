@@ -124,7 +124,9 @@ impl Engine for H2Engine {
             len = n.to_string();
             fields.push(HeaderField::new(b"content-length", len.as_bytes()));
         }
-        if r.upload.is_some_and(|plan| plan.expect_continue) {
+        if r.upload
+            .is_some_and(|plan| plan.expect == ContinueState::Waiting)
+        {
             fields.push(HeaderField::new(
                 b"expect",
                 straumr_http_core::fields::CONTINUE_EXPECTATION,
