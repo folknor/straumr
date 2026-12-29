@@ -91,7 +91,9 @@ impl Child {
     pub(super) fn watch(&mut self, state: &Arc<KnownLock<ProcessFailure>>) {
         if self.watch.is_none() {
             let (process, state) = (Arc::clone(&self.process), Arc::clone(state));
+            let guard = crate::process::Worker::Watcher(Arc::clone(&state));
             self.watch = Some(self.runtime.spawn(async move {
+                let _guard = guard;
                 settled(&process, || {
                     let known = crate::process::observe(&state, || look(&process));
                     known.is_settled().then_some(())

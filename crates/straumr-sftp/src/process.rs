@@ -119,6 +119,39 @@ impl Tail {
     }
 }
 
+/// Held from scheduling, including before a task's first poll. Retirement
+/// precedes deliberate cancellation. A normal exit has already published EOF,
+/// an exit status or an error, and therefore has nothing left to do here.
+pub(crate) enum Worker {
+    Collector(std::sync::Arc<KnownLock<ProcessFailure>>),
+    #[cfg(feature = "tokio")]
+    Watcher(std::sync::Arc<KnownLock<ProcessFailure>>),
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        straumr_base::panics::contain(|| {
+            let lost = || {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "process worker stopped unexpectedly",
+                )
+            };
+            match self {
+                Self::Collector(state) => {
+                    if matches!(state.lock().stream, CaptureState::Reading) {
+                        record(state, &[], Err(lost()));
+                    }
+                }
+                #[cfg(feature = "tokio")]
+                Self::Watcher(state) => {
+                    // observe publishes and wakes on a wait error.
+                    drop(observe(state, || Err(lost())));
+                }
+            }
+        });
+    }
+}
+
 /// Record a read of standard error, and return whether it was the last.
 ///
 /// The observer and the waker are somebody else's code, which can ask here again.
@@ -500,6 +533,30 @@ mod tests {
 
     /// The verdict does not depend on what is kept, and a line without an end is
     /// kept too.
+    #[test]
+    fn worker_loss_is_reported_only_while_observation_is_live() {
+        for retired in [false, true] {
+            let state = std::sync::Arc::new(KnownLock::new(ProcessFailure::new(1, true, None)));
+            if retired {
+                retire(&state);
+            }
+            drop(Worker::Collector(state.clone()));
+            #[cfg(feature = "tokio")]
+            drop(Worker::Watcher(state.clone()));
+            let report = state.lock().failure();
+            assert_eq!(
+                report.capture,
+                if retired {
+                    Capture::Incomplete
+                } else {
+                    Capture::Failed
+                }
+            );
+            #[cfg(feature = "tokio")]
+            assert_eq!(report.wait_error.is_some(), !retired);
+        }
+    }
+
     #[test]
     fn a_verdict_outlives_the_text_it_was_read_from() {
         let mut state = ProcessFailure::new(1, true, Some(Login::new(true, true, false, 7)));

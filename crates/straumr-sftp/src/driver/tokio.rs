@@ -80,6 +80,7 @@ struct Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        crate::process::retire(&self.stderr);
         self.stop_collecting();
     }
 }
@@ -384,8 +385,9 @@ impl Pipes {
         self.read = None;
         self.write = Writer::Stopped;
         let mut process = self.process.take()?;
+        let disposition = crate::process::retire(&process.stderr);
         process.stop_collecting();
-        if crate::process::retire(&process.stderr) == crate::process::Disposition::Relinquish {
+        if disposition == crate::process::Disposition::Relinquish {
             process.child.forget();
             return None;
         }
@@ -685,8 +687,14 @@ impl Sftp {
             login.map(|plan| plan.bind(stdio.pid)),
         );
         let tail = Arc::new(KnownLock::new(state));
-        let stderr_task =
-            stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
+        let stderr_task = stderr.map(|stderr| {
+            let state = Arc::clone(&tail);
+            let guard = crate::process::Worker::Collector(Arc::clone(&tail));
+            ::tokio::spawn(async move {
+                let _guard = guard;
+                stderr::collect(stderr, state).await;
+            })
+        });
         Ok((
             stdout,
             stdin,

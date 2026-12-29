@@ -469,7 +469,17 @@ impl Pipes {
     fn start_collector(&self, tail: &Arc<KnownLock<ProcessFailure>>) -> Result<SyncSender<Stderr>> {
         let (shared, tail) = (Arc::clone(&self.shared), Arc::clone(tail));
         worker(ThreadRole::Stderr, move |stderr| {
-            shared.collect(stderr, &tail)
+            struct Notify<'a>(&'a Shared);
+            impl Drop for Notify<'_> {
+                fn drop(&mut self) {
+                    self.0.tell(|_| {});
+                }
+            }
+            straumr_base::panics::contain(|| {
+                let _notify = Notify(&shared);
+                let _guard = crate::process::Worker::Collector(Arc::clone(&tail));
+                shared.collect(stderr, &tail)
+            })
         })
     }
 
@@ -605,6 +615,12 @@ impl Pipes {
 
     fn stop(&mut self) -> Option<StopFailure> {
         self.disarm();
+        // Wakeup can immediately release the collector. Retire its observation
+        // first so deliberate cancellation never looks like a lost worker.
+        let disposition = self
+            .process
+            .as_ref()
+            .map(|process| crate::process::retire(&process.stderr));
         self.shared.lock().stop = true;
         // Behind the flag, which is what those it wakes look at.
         #[cfg(unix)]
@@ -612,14 +628,19 @@ impl Pipes {
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
             // This is the caller's code and may block, so nobody waits for it.
-            let _stopped = give(&interrupt, ());
+            if give(&interrupt, ()).is_err() {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerLost {
+                    session: self.shared.session,
+                    role: ThreadRole::Intr
+                });
+            }
         }
         let Process {
             child,
-            stderr,
+            stderr: _,
             reaper,
         } = self.process.take()?;
-        if crate::process::retire(&stderr) == crate::process::Disposition::Relinquish {
+        if disposition == Some(crate::process::Disposition::Relinquish) {
             return None;
         }
         crate::process::stop(reaper, child, self.shared.session)
@@ -1038,7 +1059,27 @@ impl Sftp {
         let setup = || {
             let mut pipes = Pipes::new(clock, session);
             if let Some(interrupt) = interrupt {
-                pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| interrupt())?);
+                pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| {
+                    struct OnPanic(u64);
+                    impl Drop for OnPanic {
+                        fn drop(&mut self) {
+                            if std::thread::panicking() {
+                                straumr_base::panics::contain(|| {
+                                    straumr_diagnostics::report!(
+                                        straumr_diagnostics::Event::SftpWorkerLost {
+                                            session: self.0,
+                                            role: ThreadRole::Intr
+                                        }
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    straumr_base::panics::contain(|| {
+                        let _guard = OnPanic(session.get());
+                        interrupt();
+                    });
+                })?);
             }
             let (reader, writer) = pipes.start_io().inspect_err(|_| {
                 // Before `read` and `write` go: dropping them can wait for the

@@ -43,12 +43,6 @@ place is said in the hygiene accounts.
 
 **Fallback is silent and incompletely injectable.** `end_of` collapses Linux version, sandbox refusal and descriptor exhaustion to None. Tokio also ignores fcntl, registration, readiness and signal registration failures. Blocking `ProcessEnd::wait` drops non-interruption poll errors. The result is extra polling with no indication why. Unix Tokio fallback also requests a process-wide child signal facility. The Linux unit tests explicitly require pidfd support even where production would fall back. Return a reason-bearing backend choice, count fallback by reason without logging every retry, and inject unsupported, exhausted and failed registration cases. Keep a real descriptor test in a host lane with that prerequisite recorded in docs/test-environment.md.
 
-## SFT-067 - A worker that is lost looks like a timeout
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-The blocking reader and writer publish loss during unwind and setup reports a closed handoff. The blocking stderr collector and interrupt callback and Tokio background tasks still lack explicit unexpected-exit reporting. Distinguish cancellation from worker loss and wake waiters without joining a potentially stuck worker in Drop.
-
 ## SFT-069 - The stderr of a caller has no limit
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
