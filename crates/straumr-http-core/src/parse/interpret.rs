@@ -270,15 +270,24 @@ pub(crate) struct RequestInfo {
 
 /// The form and, for absolute form, the authority offsets within the target.
 /// Outgoing targets need validation before they have a location in a head.
-pub(crate) struct CheckedTarget {
-    pub(crate) form: TargetForm,
-    absolute_authority: Option<(usize, usize)>,
+pub(crate) enum CheckedTarget {
+    Origin,
+    Asterisk,
+    Authority,
+    Absolute(usize, usize),
 }
-
 impl CheckedTarget {
+    pub(crate) fn form(&self) -> TargetForm {
+        match self {
+            Self::Origin => TargetForm::Origin,
+            Self::Absolute(..) => TargetForm::Absolute,
+            Self::Authority => TargetForm::Authority,
+            Self::Asterisk => TargetForm::Asterisk,
+        }
+    }
     /// Locate the effective authority and path-and-query in the head.
     pub(crate) fn spans(&self, target: Span) -> (Option<Span>, Span) {
-        if let Some((a, b)) = self.absolute_authority {
+        if let Self::Absolute(a, b) = *self {
             let start = target.start as usize;
             (
                 Some(Span::new(start + a, start + b)),
@@ -286,7 +295,7 @@ impl CheckedTarget {
             )
         } else {
             (
-                (self.form == TargetForm::Authority).then_some(target),
+                (self.form() == TargetForm::Authority).then_some(target),
                 target,
             )
         }
@@ -296,9 +305,9 @@ impl CheckedTarget {
 /// Validates a request target against the forms its method allows.
 pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget, PeerError> {
     let form = TargetForm::classify(method, target);
-    let absolute_authority = match form {
-        TargetForm::Origin if is_target_chars(target) => None,
-        TargetForm::Asterisk if method == Kind::Options => None,
+    let checked = match form {
+        TargetForm::Origin if crate::grammar::PathAndQuery::valid(target) => CheckedTarget::Origin,
+        TargetForm::Asterisk if TargetForm::allows_path(method, target) => CheckedTarget::Asterisk,
         TargetForm::Authority => {
             // CONNECT needs a non-empty port outside the brackets of an IP literal.
             if !crate::grammar::wire_authority(target)
@@ -306,15 +315,15 @@ pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget,
             {
                 return Err(PeerError::InvalidTarget);
             }
-            None
+            CheckedTarget::Authority
         }
-        TargetForm::Absolute => Some(split_absolute_form(target).ok_or(PeerError::InvalidTarget)?),
+        TargetForm::Absolute => {
+            let (a, b) = split_absolute_form(target).ok_or(PeerError::InvalidTarget)?;
+            CheckedTarget::Absolute(a, b)
+        }
         _ => return Err(PeerError::InvalidTarget),
     };
-    Ok(CheckedTarget {
-        form,
-        absolute_authority,
-    })
+    Ok(checked)
 }
 
 /// `host [":" port]` with a non-empty host: RFC 9110 section 4.2.1 makes an
@@ -397,7 +406,7 @@ pub(crate) fn interpret_request(
         start_line: whole.end,
         method_span: Span::new(0, sp1),
         target: target_span,
-        target_form: target.form,
+        target_form: target.form(),
         version,
         framing,
         content_length: facts.content_length,

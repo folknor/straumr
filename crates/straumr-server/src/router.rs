@@ -60,9 +60,7 @@ impl std::fmt::Display for Segment {
 
 /// Whether a request can have this path.
 pub(crate) fn is_path(path: &str) -> bool {
-    path.starts_with('/')
-        && !path.contains('?')
-        && straumr_http_core::grammar::is_target_chars(path.as_bytes())
+    straumr_http_core::grammar::RequestPath::parse(path).is_some()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

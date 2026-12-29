@@ -13,7 +13,6 @@ use std::{
     pin::Pin,
     sync::{Arc, Weak},
 };
-use straumr_http_core::TargetForm;
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
@@ -280,12 +279,7 @@ impl App {
     /// All of it or nothing.
     fn rewrite(&self, head: &mut OwnedRequestHead) -> Result<(), UsageError> {
         let view = head.view();
-        if self.rewrites.is_empty()
-            || !matches!(
-                view.target_form(),
-                TargetForm::Origin | TargetForm::Absolute
-            )
-        {
+        if self.rewrites.is_empty() || !view.target_form().has_path() {
             return Ok(());
         }
         let mut path = Cow::Borrowed(view.path());

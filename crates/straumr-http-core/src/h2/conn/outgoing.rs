@@ -93,7 +93,9 @@ impl<'a> Section<'a> {
         }
         let target = match request.path {
             None if connect => None,
-            Some(path) if !connect && (path.as_str() != "*" || kind == Kind::Options) => {
+            Some(path)
+                if !connect && crate::TargetForm::allows_path(kind, path.as_str().as_bytes()) =>
+            {
                 Some((request.scheme, path.as_str()))
             }
             _ => return Err(SendError::Field(Malformed::Path)),

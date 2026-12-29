@@ -5,7 +5,7 @@ pub(crate) const CLOSE: &[u8] = b"connection: close\r\n";
 
 /// Write a GET line for an upgrade. Reject an invalid path and query before writing.
 pub fn upgrade_get(out: &mut impl Output, path: &str) -> Result<(), UsageError> {
-    if !path.starts_with('/') || !crate::grammar::is_target_chars(path.as_bytes()) {
+    if crate::grammar::PathAndQuery::parse(path).is_none() {
         return Err(UsageError::InvalidTarget);
     }
     write_request_line(out, b"GET", path.as_bytes());

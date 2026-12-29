@@ -99,6 +99,14 @@ pub enum TargetForm {
 }
 
 impl TargetForm {
+    /// A route rewrite can replace the path of these forms.
+    #[must_use]
+    pub const fn has_path(self) -> bool {
+        matches!(self, Self::Origin | Self::Absolute)
+    }
+    pub(crate) fn allows_path(method: Kind, bytes: &[u8]) -> bool {
+        bytes.starts_with(b"/") || (method == Kind::Options && bytes == b"*")
+    }
     /// Pick the grammar for a target. A star in a host is a sub-delimiter.
     pub(crate) fn classify(method: Kind, target: &[u8]) -> Self {
         match target {

@@ -531,7 +531,7 @@ fn write_request(
     } else {
         ReqWrite::Streaming(BodyToken::issue(), encoder)
     };
-    let form = TargetForm::classify(method, request.target().as_bytes());
+    let form = request.form.ok_or(UsageError::InvalidTarget)?;
     let plan = RequestPlan {
         method,
         proxy: matches!(form, TargetForm::Absolute | TargetForm::Authority),

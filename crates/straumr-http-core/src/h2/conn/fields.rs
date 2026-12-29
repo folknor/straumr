@@ -325,7 +325,7 @@ fn map(
         p.authority.unwrap_or_default()
     } else {
         let path = p.path.ok_or(Malformed::MissingPseudo)?;
-        let ok = path.first() == Some(&b'/') || (path == b"*" && method == b"OPTIONS");
+        let ok = crate::TargetForm::allows_path(Kind::from_bytes(method), path);
         if !ok {
             return Err(Malformed::Path);
         }

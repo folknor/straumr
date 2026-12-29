@@ -48,6 +48,7 @@ pub(crate) enum Continue {
 pub struct Request {
     method: Method,
     target: String,
+    pub(crate) form: Option<crate::TargetForm>,
     fields: FieldBlock,
     rejected_field: Option<u32>,
     pub(crate) body: OutBody,
@@ -71,12 +72,13 @@ impl Request {
     /// ```
     #[must_use]
     pub fn new(method: Method, target: &str) -> Self {
-        let error = check_target(crate::method::Kind::from(&method), target.as_bytes())
-            .err()
-            .map(|_| UsageError::InvalidTarget);
+        let checked = check_target(crate::method::Kind::from(&method), target.as_bytes());
+        let form = checked.as_ref().ok().map(|t| t.form());
+        let error = checked.err().map(|_| UsageError::InvalidTarget);
         Self {
             method,
             target: target.into(),
+            form,
             fields: FieldBlock::default(),
             rejected_field: None,
             body: OutBody::Unbuffered(Framing::Empty),

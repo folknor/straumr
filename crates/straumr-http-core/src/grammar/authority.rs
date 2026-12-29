@@ -100,6 +100,39 @@ impl OwnedAuthority {
     }
 }
 
+/// A slash-led HTTP path with an optional query.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct PathAndQuery<'a>(&'a str);
+impl std::fmt::Debug for PathAndQuery<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::redact::Hidden(self.0.as_bytes()).fmt(f)
+    }
+}
+impl<'a> PathAndQuery<'a> {
+    pub(crate) fn valid(bytes: &[u8]) -> bool {
+        bytes.starts_with(b"/") && super::is_target_chars(bytes)
+    }
+    pub fn parse(text: &'a str) -> Option<Self> {
+        Self::valid(text.as_bytes()).then_some(Self(text))
+    }
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+/// A slash-led, query-free path for a route or rewrite.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestPath<'a>(PathAndQuery<'a>);
+impl<'a> RequestPath<'a> {
+    pub fn parse(text: &'a str) -> Option<Self> {
+        PathAndQuery::parse(text)
+            .filter(|_| !text.contains('?'))
+            .map(Self)
+    }
+    pub fn as_str(self) -> &'a str {
+        self.0.as_str()
+    }
+}
+
 /// Path and query, or the asterisk form for OPTIONS.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct OriginForm<'a>(&'a str);
@@ -111,8 +144,7 @@ impl std::fmt::Debug for OriginForm<'_> {
 }
 impl<'a> OriginForm<'a> {
     pub fn parse(path: &'a str) -> Option<Self> {
-        (path == "*" || (path.starts_with('/') && super::is_target_chars(path.as_bytes())))
-            .then_some(Self(path))
+        (path == "*" || PathAndQuery::parse(path).is_some()).then_some(Self(path))
     }
     pub fn as_str(self) -> &'a str {
         self.0

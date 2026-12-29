@@ -45,20 +45,6 @@ Generate the core vocabulary, canonical token, aliases and enumeration together.
 
 Give core one exhaustive coding definition with token, aliases and a typed coding-indexed container. Generate enumeration from that definition. Keep tie order and absent-field order as named server preferences with compile-time permutation checks, and make client offer order explicit. `UNASKED` deliberately differs from ties. Use a bounded thousandths type for qualities and resolve exclusions once. Derive acceptance and ranking from the same effective preferences, including the unasked case.
 
-## MSG-009 - What makes a valid target is spelled in several places
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`wire.rs::upgrade_get`, `grammar/authority.rs::OriginForm::parse` and the origin arm of `parse/interpret.rs::check_target` share slash and target-character requirements. OriginForm also accepts an asterisk. Use a checked path-and-query type inside the wider form and require it for GET. Test that the asterisk remains available to OPTIONS only in method-aware writers.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`TargetForm::classify/check_target`, `OriginForm::parse`, `wire::upgrade_get`, `h2/conn/fields.rs::map`, `h2/conn/outgoing.rs::Section::request` and the slash check in `straumr-http/src/transport.rs` distribute the slash and OPTIONS-only asterisk rules. They largely agree when combined. The public OriginForm alone accepts more than the GET writer. Centralize path and asterisk recognition, then project allowed forms by method and protocol. Keep HTTP/2 extended CONNECT's separate mapping.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`src/router.rs::is_path` used by pattern parsing and `App::rewrite`, and `straumr-http-core/src/raw.rs::OwnedRequestHead::set_path` spell leading slash, absence of query and target character validation independently. `App::rewrite` and `set_path` also separately recognize origin and absolute forms. They agree. Core should expose a checked request path and a target-form capability. Keep checking intermediate rewrites before the next callback and final installation against the head's size limits. The empty-to-root convention belongs to App. The repeated checks serve different purposes, the definitions of validity should be one.
-
 # Heads of HTTP/1.1
 
 ## MSG-014 - A response is parsed without knowing its request
@@ -80,12 +66,6 @@ Make a small copyable `ResponseContext` from the checked request, with method se
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 `RawHead` uses empty spans for the other direction's start-line parts. `Span::get` also returns empty for an invalid range. Give a validated head a `StartLine::Request { method, target, version }` or `Response { version, status, reason }`. Keep fallible foreign offsets separate. Store the end offset already known at scan completion. `raw::head_len` currently searches for the final field's LF again on raw view and copy paths.
-
-## MSG-019 - The form of a target is thrown away and found again
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`OriginForm::parse` accepts an asterisk. `CheckedTarget` stores a form and an optional pair of offsets. `RequestInfo` flattens those into form, target, authority and origin, with authority-form itself used as the origin for CONNECT. Replace that product with variants for origin path and query, asterisk, absolute URI with component ranges, and authority. Give `set_path` a path without query and `wire::upgrade_get` a slash-led origin target. Retain the checked form in `out/request.rs::Request` instead of throwing it away and classifying again on send.
 
 ## MSG-020 - The exact minor version is lost, and a failed request gets invented values
 

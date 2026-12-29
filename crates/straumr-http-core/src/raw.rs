@@ -10,11 +10,10 @@
 use std::fmt;
 
 use crate::{
-    FieldSpan, InvalidHead, Limits, ParseError, PeerError, RequestHead, Span, TargetForm,
-    UsageError,
+    FieldSpan, InvalidHead, Limits, ParseError, PeerError, RequestHead, Span, UsageError,
     fields::validate_field,
     forward::cmp_ignore_case,
-    grammar::{check_field_value, is_host_value, is_ows, is_target_chars, is_token},
+    grammar::{check_field_value, is_host_value, is_ows, is_token},
     memchr::find_byte,
     method::Kind,
     parse::{
@@ -357,13 +356,7 @@ impl OwnedRequestHead {
     /// ```
     pub fn set_path(&mut self, path: &str) -> Result<(), UsageError> {
         let view = self.view();
-        if !matches!(
-            view.target_form(),
-            TargetForm::Origin | TargetForm::Absolute
-        ) || !path.starts_with('/')
-            || path.contains('?')
-            || !is_target_chars(path.as_bytes())
-        {
+        if !view.target_form().has_path() || crate::grammar::RequestPath::parse(path).is_none() {
             return Err(UsageError::InvalidTarget);
         }
         if view.path() == path {
@@ -573,7 +566,7 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), In
         return Err(InvalidHead::TargetEnd);
     }
     let target = check_target(info.method, t.get(bytes)).map_err(|_| InvalidHead::InvalidTarget)?;
-    if target.form != info.target_form {
+    if target.form() != info.target_form {
         return Err(InvalidHead::InvalidTarget);
     }
     let version = Span {
