@@ -61,7 +61,10 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
             .iter()
             .map(|&(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
-        asked_host(check_host(host).unwrap(), &options)
+        asked_host(
+            &check_host(host).unwrap(),
+            Options::check(&options).unwrap(),
+        )
     };
     for (host, name) in [
         ("Example.COM", "example.com"),
@@ -535,7 +538,9 @@ fn refused_settings_are_named_and_never_quoted() {
 #[test]
 fn paths_are_one_literal_word() {
     assert_eq!(
-        quote(Path::new(r#"/a b/%h "x" \ #~"#), Setting::PrivateKey).unwrap(),
+        quote(Path::new(r#"/a b/%h "x" \ #~"#), Setting::PrivateKey)
+            .unwrap()
+            .0,
         r#""/a b/%%h \"x\" \\ #~""#
     );
     for bad in ["/a/${HOME}", "/a\nb"] {

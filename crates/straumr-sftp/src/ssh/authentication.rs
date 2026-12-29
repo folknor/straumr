@@ -35,7 +35,9 @@ impl PromptPlan {
 impl SshConfig {
     pub(super) fn authentication(
         &self,
-        host: Host<'_>,
+        host: &Host<'_>,
+        user: Option<User<'_>>,
+        options: Options<'_>,
         paths: &mut Paths<'_>,
         isolated: bool,
         set: &mut impl FnMut(&'static str, &str),
@@ -44,7 +46,7 @@ impl SshConfig {
             Auth::Default => return Ok(PromptPlan::Off),
             Auth::Password(source) => {
                 set("PreferredAuthentications", "password");
-                if self.user.is_none() {
+                if user.is_none() {
                     return Err(required(Setting::User, RequiredBy::Password));
                 }
                 (Some(source), None)
@@ -54,7 +56,7 @@ impl SshConfig {
                 set("PreferredAuthentications", "publickey");
                 set("IdentitiesOnly", "yes");
                 set("IdentityAgent", "none");
-                set("IdentityFile", &quote(&path, Setting::PrivateKey)?);
+                set("IdentityFile", &quote(&path.0, Setting::PrivateKey)?.0);
                 (passphrase.as_ref(), Some(path))
             }
         };
@@ -80,13 +82,10 @@ impl SshConfig {
         }
         let program = printenv_program()?;
         let prompts = if let Some(key) = key {
-            passphrase_prompts(&key)?
+            passphrase_prompts(&key.0)?
         } else {
-            let user = self
-                .user
-                .as_ref()
-                .ok_or_else(|| required(Setting::User, RequiredBy::Password))?;
-            let host = asked_host(host, &self.options).map_err(needed)?;
+            let User(user) = user.ok_or_else(|| required(Setting::User, RequiredBy::Password))?;
+            let host = asked_host(host, options).map_err(needed)?;
             vec![format!("{user}@{host}'s password: ")]
         };
         if prompts.iter().any(|prompt| prompt.contains('=')) {
@@ -97,7 +96,7 @@ impl SshConfig {
                 .iter()
                 .any(|bad| name.eq_ignore_ascii_case(bad))
         };
-        if let Some(index) = self.options.iter().position(leaks) {
+        if let Some(index) = options.0.iter().position(leaks) {
             return Err(needed(RequiredBy::LeakingOption(index)));
         }
         Ok(PromptPlan::BuiltIn {
@@ -115,17 +114,11 @@ impl SshConfig {
 /// refused, since the login could fail with a password that is right. This includes a family
 /// selection that could leave an IPv6 address in its original spelling.
 pub(super) fn asked_host(
-    host: Host<'_>,
-    options: &[(String, String)],
+    host: &Host<'_>,
+    options: Options<'_>,
 ) -> std::result::Result<String, RequiredBy> {
     // `ssh` keeps the first of several.
-    let option = |wanted: &str| {
-        options
-            .iter()
-            .enumerate()
-            .find(|(_, (name, _))| name.eq_ignore_ascii_case(wanted))
-            .map(|(index, (_, value))| (Setting::OptionValue(index), value.as_str()))
-    };
+    let option = |wanted: &str| options.first(wanted);
     // The option parser takes such a value as it stands.
     let literal = |value: &str, others: &[u8]| {
         !value.is_empty()
@@ -154,7 +147,7 @@ pub(super) fn asked_host(
             setting,
             check_host(value).map_err(|_| RequiredBy::UnforeseenPrompt(setting))?,
         ),
-        None => (Setting::Host, host),
+        None => (Setting::Host, *host),
     };
     let Some((address, scope)) = host.v6 else {
         let host = host.raw;

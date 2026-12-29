@@ -35,14 +35,6 @@ place is said in the hygiene accounts.
 
 # Starting ssh
 
-## SFT-059 - Checked and unchecked settings have the same types
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Keep the builder permissive if useful, but grant checked host, user, nonzero port, environment identifier, option name and option value at preparation. Separate a host suitable for argv from a predictable prompt host. `check_host` and `asked_host` ask different questions. Preserve the latter's refusal to guess. A resolved path, readable regular file, executable, and quoted SSH option word prove different things. `ResolvedProgram` is a start. Carry the checked path through key prompting and quoting without treating a quoted string as a filesystem path. File checks establish properties at preparation time only.
-
-`Variables` and extra SSH options are both lists of pairs but have different lookup rules. Encapsulate last-wins environment lookup with platform case rules. Keep first-wins prompt options, repeatable IdentityFile and raw unknown options in an ordered option collection. Preserve original indices for `Setting` and `RequiredBy`. A plain map would lose information.
-
 # Logins and the process
 
 ## SFT-063 - Reading a login depends on the English of ssh

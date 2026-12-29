@@ -179,11 +179,11 @@ impl Paths<'_> {
     }
 
     /// Check now what `ssh` would only mention in passing.
-    pub(super) fn readable(&mut self, path: &Path, setting: Setting) -> Result<PathBuf> {
+    pub(super) fn readable(&mut self, path: &Path, setting: Setting) -> Result<Readable> {
         let path = self.absolute(path, setting)?;
         let unreadable = |source| Error::unreadable(setting, source);
         match crate::local::open_regular(&path, std::fs::OpenOptions::new().read(true)) {
-            Ok(Some(_)) => Ok(path),
+            Ok(Some(_)) => Ok(Readable(path)),
             Ok(None) => Err(Error::config(setting, SettingFault::NotAFile)),
             Err(source) => Err(unreadable(source)),
         }
@@ -195,8 +195,12 @@ pub(super) fn text(path: &Path, setting: Setting) -> Result<&str> {
         .ok_or_else(|| Error::config(setting, SettingFault::NotUtf8))
 }
 
+// A preparation-time check. The child opens this path again.
+pub(super) struct Readable(pub(super) PathBuf);
+pub(super) struct Word(pub(super) String);
+
 /// A path as one word for the option parser, safe from its expansions.
-pub(super) fn quote(path: &Path, setting: Setting) -> Result<String> {
+pub(super) fn quote(path: &Path, setting: Setting) -> Result<Word> {
     let path = text(path, setting)?;
     if path.contains(|c: char| c.is_control()) || path.contains("${") {
         return Err(Error::config(setting, SettingFault::UnquotablePath));
@@ -210,5 +214,5 @@ pub(super) fn quote(path: &Path, setting: Setting) -> Result<String> {
         }
     }
     quoted.push('"');
-    Ok(quoted)
+    Ok(Word(quoted))
 }
