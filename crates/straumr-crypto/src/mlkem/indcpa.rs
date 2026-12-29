@@ -28,7 +28,7 @@ use crate::Zeroizing;
 fn vec_ntt<const K: usize>(input: &[Poly; K]) -> Zeroizing<[Ntt; K]> {
     let mut transformed = Zeroizing::new([Ntt::zero(); K]);
     for (dst, p) in transformed.iter_mut().zip(input) {
-        *dst = p.ntt()
+        *dst = p.ntt();
     }
     transformed
 }
@@ -49,6 +49,10 @@ fn basemul_acc<const K: usize>(a: &[Ntt; K], b: &[Ntt; K]) -> Product {
     r
 }
 
+#[expect(
+    clippy::chunks_exact_to_as_chunks,
+    reason = "U_POLY_BYTES depends on generic DU and cannot be a const argument on stable Rust"
+)]
 impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     /// K-PKE.KeyGen (FIPS 203 Algorithm 13). Writes `ek_PKE` to `ek` and
     /// `dk_PKE` to `dk`; sizes must be `POLYBYTES·K + 32` and `POLYBYTES·K`.

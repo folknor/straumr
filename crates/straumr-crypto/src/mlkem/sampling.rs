@@ -93,11 +93,11 @@ pub(super) fn gen_matrix<const K: usize>(
         match batch {
             #[cfg(target_arch = "x86_64")]
             Batch::Eight(kernel) => {
-                gen_matrix_batched::<_, K, LANES8>(kernel, seed, orientation, &mut a, at)
+                gen_matrix_batched::<_, K, LANES8>(kernel, seed, orientation, &mut a, at);
             }
             #[cfg(target_arch = "x86_64")]
             Batch::Four(kernel) => {
-                gen_matrix_batched::<_, K, LANES>(kernel, seed, orientation, &mut a, at)
+                gen_matrix_batched::<_, K, LANES>(kernel, seed, orientation, &mut a, at);
             }
             Batch::One => {
                 let (x, y) = orientation.suffix::<K>(at);

@@ -167,7 +167,7 @@ impl FactorPower {
     }
     #[cfg(test)]
     pub(crate) fn corrupt(&mut self, value: BoxedUint) {
-        self.exponent = value
+        self.exponent = value;
     }
     pub(crate) fn modulus(&self) -> &BoxedMontModulus {
         &self.modulus
@@ -203,7 +203,7 @@ impl MontgomeryPowers {
         let mut limbs = Limbs::zeroed(self.table.width);
         self.table.gather_into(i, &mut limbs);
         Montgomery {
-            identity: self.identity.clone(),
+            identity: Arc::clone(&self.identity),
             value: BoxedUint { limbs },
         }
     }
@@ -450,7 +450,7 @@ impl BoxedMontModulus {
     }
     fn residue(&self, value: BoxedUint) -> Montgomery {
         Montgomery {
-            identity: self.identity.clone(),
+            identity: Arc::clone(&self.identity),
             value,
         }
     }
@@ -619,7 +619,7 @@ impl BoxedMontModulus {
     /// So are they, the first of them the one of that form.
     pub(crate) fn powers(&self, base: &Montgomery) -> MontgomeryPowers {
         MontgomeryPowers {
-            identity: self.identity.clone(),
+            identity: Arc::clone(&self.identity),
             table: self.raw_powers(self.checked(base)),
         }
     }

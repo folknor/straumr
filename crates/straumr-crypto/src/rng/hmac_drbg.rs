@@ -240,6 +240,10 @@ impl<D: Digest> SecureDrbg<D> {
         })
     }
     /// Use only for a seed already reserved from a trusted source.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "consume the assertion of seed freshness once"
+    )]
     pub fn from_trusted_seed(input: TrustedSeed<'_>) -> Result<Self, RngError> {
         HmacDrbg::new(DrbgInput {
             seed: input.entropy,
@@ -507,7 +511,7 @@ mod tests {
     fn deterministic_and_seed_sensitive() {
         let mk = |seed: &[u8]| {
             let mut d = HmacDrbg::<Sha256>::new(DrbgInput {
-                seed: seed,
+                seed,
                 nonce: b"nonce",
                 personalization: &[],
             })

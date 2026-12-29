@@ -33,6 +33,7 @@ pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
     k >= D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum SaltMode {
     Exact(usize),
     Recover,

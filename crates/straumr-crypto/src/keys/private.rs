@@ -412,6 +412,7 @@ impl AnyPrivateKey {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Envelope<'a> {
     Plain(&'a [u8]),
     Encrypted(&'a [u8]),

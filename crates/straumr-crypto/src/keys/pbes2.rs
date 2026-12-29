@@ -217,7 +217,7 @@ const PEM_LABEL: PemLabel = crate::keys::PrivateFormat::Encrypted.label();
 fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut buf = Zeroizing::new(Vec::new());
     buf.try_reserve_exact(bytes.len().checked_add(extra).ok_or(Error::Capacity)?)
-        .map_err(|_| Error::Capacity)?;
+        .map_err(|_allocation| Error::Capacity)?;
     buf.extend_from_slice(bytes);
     Ok(buf)
 }
@@ -294,7 +294,7 @@ pub fn encrypt(
     // 5. Outer AlgorithmIdentifier.
     let outer_algid = algorithm_identifier(
         algorithm_oid::PBES2,
-        crate::der::Parameters::element(&pbes2_params).expect("one encoded parameter"),
+        crate::der::Parameters::element(&pbes2_params)?,
     );
 
     // 6. Final EncryptedPrivateKeyInfo.

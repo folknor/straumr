@@ -6,8 +6,8 @@ use crate::ct::{ConstantTimeEq, ConstantTimeLess, declassify};
 /// block is checked before releasing the verdict and, on success, the length.
 /// The caller owns the buffer and handles rejection and wiping.
 pub(crate) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
-    const BLOCK_SIZE: u8 = super::Cbc::BLOCK_LEN as u8;
-    let block_size = usize::from(BLOCK_SIZE);
+    let block_octets = u8::try_from(super::Cbc::BLOCK_LEN).ok()?;
+    let block_size = usize::from(block_octets);
     let len = buf.len();
     if len == 0 || !len.is_multiple_of(block_size) {
         return None;
@@ -15,11 +15,11 @@ pub(crate) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
 
     let pad = buf[len - 1];
     let mut mismatch = 0;
-    for (position, &byte) in (1..=BLOCK_SIZE).zip(buf[len - block_size..].iter().rev()) {
+    for (position, &byte) in (1..=block_octets).zip(buf[len - block_size..].iter().rev()) {
         mismatch |= position.ct_le(&pad).to_mask_u8() & (byte ^ pad);
     }
 
-    let valid = 1.ct_le(&pad) & pad.ct_le(&BLOCK_SIZE) & mismatch.ct_eq(&0);
+    let valid = 1.ct_le(&pad) & pad.ct_le(&block_octets) & mismatch.ct_eq(&0);
     valid
         .declassify()
         .then(|| len - usize::from(declassify(pad)))

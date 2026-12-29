@@ -106,7 +106,7 @@ impl KeySeeds {
     pub fn try_generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, RngError> {
         let mut pair = Self(Zeroizing::new([[0; 32]; 2]));
         for seed in pair.0.iter_mut() {
-            rng.try_fill_bytes(seed)?
+            rng.try_fill_bytes(seed)?;
         }
         Ok(pair)
     }

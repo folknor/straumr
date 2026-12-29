@@ -648,7 +648,7 @@ mod tests {
         ] {
             let mut r = Reader::new(good);
             assert_eq!(
-                r.read_unknown().map(|value| value.encoded()),
+                r.read_unknown().map(crate::der::DerElement::encoded),
                 Ok(good),
                 "{good:02x?}"
             );
@@ -775,7 +775,7 @@ mod tests {
             assert_eq!(
                 Reader::new(bad)
                     .read_unsigned_integer()
-                    .map(|value| value.body()),
+                    .map(crate::der::UnsignedInteger::body),
                 Err(Error::Malformed),
                 "{bad:02x?}"
             );
@@ -878,7 +878,7 @@ mod tests {
             assert_eq!(
                 Reader::new(&[tag, 0])
                     .read_element()
-                    .map(|value| value.encoded()),
+                    .map(crate::der::DerElement::encoded),
                 Err(Error::Malformed)
             );
             assert!(Reader::new(&[tag | 0x80, 0]).read_element().is_ok());
@@ -900,13 +900,13 @@ mod tests {
         assert_eq!(
             Reader::new(ambiguous)
                 .read_element()
-                .map(|value| value.parts()),
+                .map(crate::der::DerElement::parts),
             Err(Error::Malformed)
         );
         assert_eq!(
             Reader::new(ambiguous)
                 .read_element()
-                .map(|value| value.encoded()),
+                .map(crate::der::DerElement::encoded),
             Err(Error::Malformed)
         );
         assert_eq!(
@@ -918,7 +918,9 @@ mod tests {
         for tag in [0x1fu8, 0x3f, 0x5f, 0x7f, 0x9f, 0xbf, 0xdf, 0xff] {
             let buf = [tag, 0x01, 0x00, 0x00];
             assert_eq!(
-                Reader::new(&buf).read_element().map(|value| value.parts()),
+                Reader::new(&buf)
+                    .read_element()
+                    .map(crate::der::DerElement::parts),
                 Err(Error::Malformed),
                 "tag {tag:#04x}"
             );
@@ -929,7 +931,7 @@ mod tests {
         let seq = encode_sequence(&[0x3f, 0x81, 0x00, 0x02, 0x01, 0x01]);
         let mut r = Reader::new(&seq).read_sequence().unwrap();
         assert_eq!(
-            r.read_element().map(|value| value.encoded()),
+            r.read_element().map(crate::der::DerElement::encoded),
             Err(Error::Malformed)
         );
 

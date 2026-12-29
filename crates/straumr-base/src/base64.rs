@@ -97,11 +97,11 @@ pub fn decode(
 const INVALID: u8 = u8::MAX;
 const INVERSE: [u8; 256] = {
     let mut table = [INVALID; 256];
-    let mut i = 0;
-    while i < ALPHABET.len() {
-        let byte = ALPHABET[i];
+    let mut i = 0u8;
+    while (i as usize) < ALPHABET.len() {
+        let byte = ALPHABET[i as usize];
         assert!(byte != b'=' && table[byte as usize] == INVALID);
-        table[byte as usize] = i as u8;
+        table[byte as usize] = i;
         i += 1;
     }
     table

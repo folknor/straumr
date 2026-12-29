@@ -244,7 +244,7 @@ fn a_level_is_skipped_only_for_the_same_answers() {
 #[should_panic(expected = "host did not reach simd::blocks")]
 fn a_partial_module_name_does_not_prove_coverage() {
     let ran = at_every_level("harness: path", || {
-        entered(Kernel("cipher::other_simd::blocks"))
+        entered(Kernel("cipher::other_simd::blocks"));
     });
     ran.expect(super::HOST, Kernel("cipher::other_simd::blocks"))
         .expect(super::HOST, Kernel("simd::blocks"));

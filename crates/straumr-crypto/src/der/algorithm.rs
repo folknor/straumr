@@ -43,7 +43,7 @@ impl<'a> AlgorithmIdentifier<'a> {
         let oid = fields.read_oid()?;
         // Nobody knows their type yet, so any tag will do.
         let parameters = (!fields.is_empty())
-            .then(|| fields.read_unknown().map(|value| value.encoded()))
+            .then(|| fields.read_unknown().map(crate::der::DerElement::encoded))
             .transpose()?;
         fields.finish()?;
         Ok(Self { oid, parameters })

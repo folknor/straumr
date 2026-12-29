@@ -32,8 +32,8 @@ macro_rules! kem_set {
             type Ct = crate::mlkem::$ct;
             fn from_seeds(d: &[u8; 32], z: &[u8; 32]) -> (Self::Dk, Self::Ek) {
                 Self::Dk::from_seeds(crate::mlkem::KeySeeds::import(crate::mlkem::SeedMaterial {
-                    d: d,
-                    z: z,
+                    d,
+                    z,
                 }))
             }
             fn ek(b: &[u8]) -> Option<Self::Ek> {

@@ -181,7 +181,7 @@ pub(super) fn raw_private(
 ) -> Result<Vec<u8>, Error> {
     let c = raw_input(key.public.k, &key.public.n, input)?;
     let m = raw_private_checked(key, &c, &crate::Zeroizing::new(*salt))?;
-    Ok(m.to_be_bytes(key.public.k).unwrap())
+    m.to_be_bytes(key.public.k).map_err(|_| Error::SelfCheck)
 }
 
 /// PEM-wrapped variant of [`RsaPrivateKey::from_pkcs8_der_encrypted`].

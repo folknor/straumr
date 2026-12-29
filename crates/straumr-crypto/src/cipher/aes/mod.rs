@@ -313,13 +313,13 @@ mod tests {
                 cipher.encrypt_blocks(
                     crate::cipher::aes::whole_blocks(&mut buf)
                         .expect("encrypt_blocks needs whole blocks"),
-                )
+                );
             });
             let decrypted = crate::cpu::count_wiped(|| {
                 cipher.decrypt_blocks(
                     crate::cipher::aes::whole_blocks(&mut buf)
                         .expect("decrypt_blocks needs whole blocks"),
-                )
+                );
             });
             assert!(encrypted >= 15);
             assert!(decrypted >= 15);

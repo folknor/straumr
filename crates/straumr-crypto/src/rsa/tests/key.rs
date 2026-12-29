@@ -17,7 +17,7 @@ use crate::test_util::rsa_test_key_a;
 fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let m = raw_input(key.k, &key.n, input)?;
     let c = key.mont.pow_public(&m, PublicExponent(&key.e));
-    Ok(c.to_be_bytes(key.k).unwrap())
+    c.to_be_bytes(key.k).map_err(|_| Error::SelfCheck)
 }
 
 /// A finished key of which both the full-width exponent and a CRT one were changed.

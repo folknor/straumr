@@ -317,8 +317,20 @@ impl PrivateKey {
             set,
             None,
             Expansion {
-                rho: bytes[fields.rho].try_into().unwrap(),
-                key: bytes[fields.key].try_into().unwrap(),
+                rho: bytes[fields.rho]
+                    .try_into()
+                    .map_err(|_| Error::InvalidKey {
+                        set,
+                        form: KeyForm::Expanded,
+                        fault: ImportFault::Length,
+                    })?,
+                key: bytes[fields.key]
+                    .try_into()
+                    .map_err(|_| Error::InvalidKey {
+                        set,
+                        form: KeyForm::Expanded,
+                        fault: ImportFault::Length,
+                    })?,
                 s1,
                 s2,
             },
