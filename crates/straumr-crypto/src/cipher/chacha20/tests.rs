@@ -99,6 +99,9 @@ fn ietf_matches_libsodium() {
 
 #[test]
 fn ietf_overflow() {
+    assert_eq!(capacity(0), 1u64 << 38);
+    assert_eq!(capacity(1), (1u64 << 38) - 64);
+    assert_eq!(capacity(u32::MAX), 64);
     let (key, nonce, msg) = xcheck_inputs();
     let n12: [u8; 12] = nonce[..12].try_into().unwrap();
     let c = ChaCha20::new(&crate::Zeroizing::new(key));
@@ -202,7 +205,7 @@ fn every_kernel_matches_scalar() {
     for len in (0usize..=1100).chain([1500, 2047, 4096 + 7, 16384 + 5, 65536 + 33]) {
         for &ctr in &[0u32, 1, 100, u32::MAX - 20, u32::MAX - 16] {
             // Skip combinations that would legitimately overflow the counter.
-            if !ietf_fits(ctr, len) {
+            if len as u64 > capacity(ctr) {
                 continue;
             }
             let base: Vec<u8> = (0..len).map(|i| (i * 31 + 9) as u8).collect();

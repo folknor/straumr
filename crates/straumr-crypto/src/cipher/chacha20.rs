@@ -142,7 +142,7 @@ impl ChaCha20 {
         counter: u32,
         buf: &mut [u8],
     ) -> Result<(), CounterOverflow> {
-        if !ietf_fits(counter, buf.len()) {
+        if buf.len() as u64 > capacity(counter) {
             return Err(CounterOverflow);
         }
         self.xor_ctr32(nonce, counter, buf);
@@ -312,11 +312,15 @@ impl Backend {
     }
 }
 
-/// Whether `len` bytes starting at block `counter` stay within RFC 8439's
-/// 32-bit counter (`counter + ⌈len/64⌉ ≤ 2³²`).
-#[inline]
-fn ietf_fits(counter: u32, len: usize) -> bool {
-    u64::from(counter) + len.div_ceil(64) as u64 <= 1u64 << 32
+pub(super) const BLOCK_BYTES: usize = 64;
+#[cfg(target_arch = "x86_64")]
+pub(super) const PASS_BLOCKS: u32 = 16;
+#[cfg(target_arch = "x86_64")]
+pub(super) const PASS_BYTES: usize = PASS_BLOCKS as usize * BLOCK_BYTES;
+
+/// Bytes addressable by the remaining RFC 8439 counter values, inclusive.
+pub(super) const fn capacity(counter: u32) -> u64 {
+    ((1u64 << 32) - counter as u64) * BLOCK_BYTES as u64
 }
 
 /// Work run between the double rounds of a 16-block pass, so that its
@@ -470,7 +474,11 @@ pub(super) mod simd512 {
 
     /// XORs one full 16-block pass of keystream into `pass`.
     #[inline(always)]
-    pub(in crate::cipher) fn xor_pass(isa: Avx512f, ks: &[__m512i; 16], pass: &mut [u8; 1024]) {
+    pub(in crate::cipher) fn xor_pass(
+        isa: Avx512f,
+        ks: &[__m512i; 16],
+        pass: &mut [u8; super::PASS_BYTES],
+    ) {
         for (block, k) in pass.as_chunks_mut::<64>().0.iter_mut().zip(ks) {
             xor_block(isa, *k, block);
         }
@@ -506,7 +514,7 @@ pub(super) mod simd512 {
         let n = super::nonce_words(nonce);
         let mut ctr = counter;
         let len = buf.len();
-        let (passes, rest) = buf.as_chunks_mut::<1024>();
+        let (passes, rest) = buf.as_chunks_mut::<{ super::PASS_BYTES }>();
         for pass in passes {
             let ks = keystream16(isa, key, &n, ctr, &mut ());
             xor_pass(isa, &ks, pass);

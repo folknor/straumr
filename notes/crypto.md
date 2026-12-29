@@ -27,16 +27,6 @@ place is said in the hygiene accounts.
 
 # Authenticated encryption
 
-## ALG-003 - Sealing and opening are told apart by booleans, and a kernel returns a bare count to resume from
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-In `cipher/gcm/mod.rs`, `fused_bulk(..., true)` seals. In `cipher/chacha20poly1305.rs`, `stitched(..., true)` opens. In `cipher/aes/mod.rs`, the const parameter `DEC` is true for decryption. The first two interfaces encode opposite meanings for the same AEAD operation. Both callers currently pass the intended value. Use separate seal and open entry points backed by sealed direction types where specialization matters. Keep instruction-specific booleans private to the kernels.
-
-GCM returns `Option<(u128, usize)>` and ChaCha returns a `usize`. In both, the count means bytes already transformed, aligned well enough to resume a block counter. It is then used to split the buffer, compute a counter in different units, and choose the rollback region. Have the implementation partition the slice once and return a borrowed result with the untouched suffix and the next counter. On open, return the transformed prefix already under `Rollback`. A fallback can return an empty prefix. The GCM result also carries a GHASH accumulator. Avoid exposing both an independently supplied length and a slice.
-
-The existing guard protects unwinding **after** construction. The kernel must still avoid unwinding between its first store and returning to the guard constructor. Preserve that explicitly, including the allocation-free completion observation in `gcm/fused_x86.rs`. The generic rollback unwind test starts with a guard already armed. It cannot establish that earlier property.
-
 ## ALG-004 - The values of a GCM computation are all plain integers
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -62,16 +52,6 @@ In `cipher/poly1305.rs`, `State::block` takes a full array and a boolean indicat
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
 `Nonce96` establishes width. The caller owns uniqueness, and the TLS drivers already have the sequence and direction that justify it. Keep that ownership there. Making the byte wrapper non-Copy would do little when its public array can simply be reconstructed. For TLS 1.2, return a named pair of client and server write states from `derive_pair`. Both elements of today's tuple have the same type, and the PRF also takes two same-shaped randoms in a particular order.
-
-## ALG-007 - Where the payload of ChaCha20-Poly1305 begins and ends is computed in several places
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**ChaCha has two representations of the same counter budget.** `cipher/chacha20.rs::ietf_fits` counts rounded blocks from a supplied counter. `cipher/chacha20poly1305.rs::MAX_PLAINTEXT_LEN` multiplies the maximum counter by 64 for the payload starting at one. They agree. The outer check must happen before stitched work, and the inner API also needs its own check. Derive both from one const byte budget for a starting counter, tested at zero, one and the last counter with synthetic u64 lengths. Likewise PASS_BYTES in the AEAD and the literal 1024 in `simd512::xor_pass` describe one pass. Array typing already checks their agreement. Give the batch type ownership of that size.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`chacha20.rs::ietf_fits` computes the available blocks for an arbitrary starting counter. `chacha20poly1305.rs` fixes block zero in `poly_key`, declares `MAX_PLAINTEXT_LEN`, starts `stitched_body` at one, advances by sixteen, and reconstructs the tail counter in both `encrypt_inner` and `decrypt_inner`. The rollback closure and bench-only `ChaChaPoly1305Parts::chacha20` also use one. These agree. The standalone stream's range check remains appropriate. Give the stream a checked counter range with capacity and whole-block splitting, then give the AEAD one payload start and derive its bound and continuations from that range. Keep the test of the last legal block independent.
 
 ## ALG-009 - Which accelerated GCM runs is inferred in several places
 

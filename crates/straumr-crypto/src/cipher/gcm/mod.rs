@@ -15,6 +15,8 @@ mod fused_arm;
 #[cfg(target_arch = "x86_64")]
 mod fused_x86;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::aead::{Direction, Open, Progress, Seal};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::aes::with_schedule;
 use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey, ghash::Ghash};
 use crate::zeroize::ZeroizeOnDrop;
@@ -131,57 +133,57 @@ impl Gcm {
     /// concurrently, where the generic path makes two serial passes over the
     /// buffer.
     ///
-    /// Encrypts (`encrypt = true`) or decrypts (`false`) the leading
-    /// `fused` bytes of `buffer` in place from counter block `ctr0`, folding
-    /// that ciphertext into the accumulator after hashing `aad`. Returns
-    /// `(x, fused)`; the rest of `buffer` (a short tail) is untouched. `None`
-    /// means no fused backend, and is only ever returned before any byte is
-    /// written.
+    /// Only returns `None` before writing anything. The prefix comprises
+    /// whole blocks, and any opening prefix is guarded before returning.
     ///
-    /// Invariant the open's [`Rollback`](super::Rollback) rests on: nothing
+    /// Invariant the open's [`Rollback`](super::aead::Rollback) rests on: nothing
     /// here can unwind from the kernel's first store until this returns. The
     /// only indices are bounded by the fixed schedule and whole groups.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn fused_bulk(
+    fn fused_bulk<'a, D: Direction<'a>>(
         &self,
         ctr0: GcmCounter,
         aad: &[u8],
-        buffer: &mut [u8],
-        encrypt: bool,
-    ) -> Option<(u128, usize)> {
+        buffer: &'a mut [u8],
+        direction: D,
+    ) -> Option<(u128, Progress<'a, D::Prefix, GcmCounter>)> {
         #[cfg(target_arch = "x86_64")]
-        let (x, fused) = {
+        let (x, progress) = {
             let (tier, table) = self.ghash.clmul()?;
             let x = self.ghash.update(0, aad);
-            let n = buffer.len() & !15;
+            let (bulk, tail) = buffer.split_at_mut(buffer.len() & !15);
+            let next = ctr0.advance(bulk.len() / 16);
             let x = with_schedule!(&self.cipher, |s| fused_x86::gcm_crypt(
                 tier,
                 s,
                 ctr0,
                 table,
                 x,
-                &mut buffer[..n],
-                encrypt
+                bulk,
+                !D::OPEN
             ));
-            (x, n)
+            let prefix = direction.completed(bulk);
+            (x, Progress { prefix, tail, next })
         };
         #[cfg(target_arch = "aarch64")]
-        let (x, fused) = {
+        let (x, progress) = {
             let (isa, table) = self.ghash.pmull()?;
             let x = self.ghash.update(0, aad);
-            let n = buffer.len() & !127;
+            let (bulk, tail) = buffer.split_at_mut(buffer.len() & !127);
+            let next = ctr0.advance(bulk.len() / 16);
             let x = with_schedule!(&self.cipher, |s| fused_arm::ctr_ghash_fused(
                 isa,
                 s,
                 ctr0,
                 table,
                 x,
-                &mut buffer[..n],
-                encrypt
+                bulk,
+                !D::OPEN
             ));
-            (x, n)
+            let prefix = direction.completed(bulk);
+            (x, Progress { prefix, tail, next })
         };
-        Some((x, fused))
+        Some((x, progress))
     }
 
     /// The tag mask `E_K(J0)`. With the tag it gives the GHASH of the message,
@@ -205,17 +207,15 @@ impl Gcm {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn seal_fused(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> Option<[u8; 16]> {
         let ctr0 = GcmCounter(j0).advance(1);
-        let (x, fused) = self.fused_bulk(ctr0, aad, buffer, true)?;
-        // The counter after `fused/16` blocks; GCM `inc32` wraps modulo 2³².
         let total = buffer.len();
-        let tail = &mut buffer[fused..];
-        self.gctr(ctr0.advance(fused / 16), tail);
+        let (x, Progress { tail, next, .. }) = self.fused_bulk(ctr0, aad, buffer, Seal)?;
+        self.gctr(next, tail);
         Some(self.finish_tag(self.tag_mask(j0), x, tail, aad.len(), total))
     }
 
     /// Fused open. The stitched bulk decrypts while it hashes, so the bulk
     /// holds unauthenticated plaintext before the verdict: it is guarded by
-    /// a [`Rollback`](super::Rollback) armed the moment the kernel returns,
+    /// a [`Rollback`](super::aead::Rollback) armed the moment the kernel returns,
     /// which a mismatch or an unwind fires and only a matching tag commits.
     /// Everything else that could reach code with checks of its own -
     /// `E_K(J0)` - runs before the kernel, and the tail stays ciphertext
@@ -232,14 +232,20 @@ impl Gcm {
         let mask = self.tag_mask(j0);
         let ctr0 = GcmCounter(j0).advance(1);
         let total_len = buffer.len();
-        let (x, fused) = self.fused_bulk(ctr0, aad, buffer, false)?;
-        let (bulk, tail) = buffer.split_at_mut(fused);
-        let rollback = super::Rollback::new(bulk, |b| self.gctr(ctr0, b));
+        let restore = |b: &mut [u8]| self.gctr(ctr0, b);
+        let (
+            x,
+            Progress {
+                prefix: rollback,
+                tail,
+                next,
+            },
+        ) = self.fused_bulk(ctr0, aad, buffer, Open(restore))?;
         let expected = self.finish_tag(mask, x, tail, aad.len(), total_len);
         if let Err(mismatch) = rollback.verify(tag, &expected) {
             return Some(Err(mismatch.into()));
         }
-        self.gctr(ctr0.advance(fused / 16), tail);
+        self.gctr(next, tail);
         Some(Ok(()))
     }
 
@@ -593,8 +599,11 @@ mod tests {
             assert_eq!(gcm.cipher.wide_tier(), tier);
             assert_eq!(gcm.ghash.clmul().map(|(t, _)| t), tier);
             let mut data = [0; 128];
-            let result = gcm.fused_bulk(GcmCounter(2), &[], &mut data, true);
-            assert_eq!(result.map(|(_, n)| n), tier.map(|_| data.len()));
+            let result = gcm.fused_bulk(GcmCounter(2), &[], &mut data, Seal);
+            assert_eq!(
+                result.map(|(_, progress)| progress.tail.len()),
+                tier.map(|_| 0)
+            );
         }
     }
 
