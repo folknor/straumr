@@ -470,7 +470,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
                 poller: Arc::downgrade(&poller),
             }),
             poller,
-            leave: crate::web::sync::Leave::new(),
+            leave: crate::web::sync::Scope::new(),
             end: Deadline::NEVER,
             crowd: Crowd::default(),
             slot: Arc::clone(&slot),

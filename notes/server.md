@@ -173,20 +173,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 **The borrowed upload is outside the lock checks.** `blocking.rs` expressly uses an unranked poisoning mutex for `Lent`. `Fetching::run` holds it through `Upload::wait`, including socket work and calls to a supplied clock. `Lease::recall` closes the state and then blocks on that mutex, including in Drop. The read slice limits ordinary waiting, and finishing interim output has its own budget. A stalled callback is outside both protections. The lock-order and callback checks described in `docs/lints.md` cannot see this guard. Move the Upload out under a short ranked lock and return it through an ownership guard with explicit in-flight, failed and recalled states. Preserve the poison recovery rule that a panicked read invalidates parser continuity. Test recall during a paused read, callback panic and continued output. Ban this raw mutex exception once ownership is explicit.
 
-## SRV-083 - Permission to block and the runtime come from the thread
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Blocking permission and Tokio context are ambient.** `sync::Leave` combines a process counter, a copyable token and thread-local SCOPE. `lend` relies on callers to ensure a single thread borrows the permission at once. `Ambient::here` samples the current runtime at handoff, with no handle outside Tokio. Work moved by a layer can therefore inherit a different context. Keep the intentional first-poll decision, but make the lending authority unique and distinct from the copyable proof checked by a handler. Give an offload operation an explicit runtime-context policy and capture it at one documented boundary. Test nested lending, unwinding, a second thread, two runtimes and no runtime. A type can prevent simultaneous loans. Whether the origin or current runtime is appropriate needs an API decision.
-
-## SRV-084 - Who gives a worker and which runtime it enters is decided in several places
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`sync::Permits::run` plus `launch` and `Offload::admit` independently acquire a permit before reserving a thread and map failures to Full or NoThread. `sync::layer` and `Routes::synchronous` strip the supplied Offload down to permits and identity. Launch recovers threads from the request and samples Ambient again. `stage::admit`, `reply::into_reader` via `Home::into_offload`, and `sync::{check,pipe}` use the stored worker set and runtime. `app::Next::run` currently reconciles the thread choices. A moved future can have a different ambient runtime at execution than at capture. The distinction between an unclaimed body read by its creator and one prepared by a driver is deliberate.
-
-Pass the full execution context through the handler path and make Offload the only owner of reservation. Keep an explicit choice of capture time for the runtime, and use `Leave::holds` for permission to run a handler inline. Preserve `perform`'s permit lifetime, panic transfer and accounting after cancellation. The worker tests for a replaced request, a reused worker and a body supplied with its own workers belong at that boundary.
-
 ## SRV-096 - How much a probe may read ahead is worked out on two paths
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

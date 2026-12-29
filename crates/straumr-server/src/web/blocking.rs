@@ -357,7 +357,7 @@ impl Worker {
                 made: AtomicBool::new(false),
                 poller: Arc::downgrade(&self.poller),
             }),
-            leave: super::sync::Leave::new(),
+            leave: super::sync::Scope::new(),
             end,
             crowd: Crowd::default(),
             slot: Arc::clone(slot),
@@ -704,7 +704,7 @@ struct Exec {
     /// That of its synchronous code to block. The connection has only one thread
     /// at a time, so it is the same on each: what waited in the middle of a
     /// request goes on in place.
-    leave: super::sync::Leave,
+    leave: super::sync::Scope,
     /// When `connection_timeout` ends it, whatever it waits for.
     end: Deadline,
     crowd: Crowd,
@@ -743,7 +743,7 @@ impl Exec {
         self.go(reason == Reason::Finished);
     }
     fn go(self, last: bool) {
-        super::sync::lend(self.leave, || self.advance(last));
+        self.advance(last);
     }
     /// What to wait for, and until when at most, if the socket may be one that
     /// only says it has room.
@@ -766,7 +766,11 @@ impl Exec {
         loop {
             // What was called for by now is there for this poll to find.
             self.call.made.swap(false, Ordering::AcqRel);
-            if self.future.as_mut().poll(&mut cx).is_ready() {
+            if self
+                .leave
+                .enter(|| self.future.as_mut().poll(&mut cx))
+                .is_ready()
+            {
                 return;
             }
             let ask = self.cell.take();

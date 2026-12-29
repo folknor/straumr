@@ -522,3 +522,42 @@ fn a_closed_worker_channel_is_not_source_eof() {
         Some(NoWorker::NoResult)
     ));
 }
+
+#[test]
+fn nested_blocking_scope_restores_the_owner_after_unwind() {
+    scoped(|outer| {
+        assert!(outer.holds());
+        let caught = std::panic::catch_unwind(|| {
+            scoped(|inner| {
+                assert!(inner.holds());
+                assert!(!outer.holds());
+                panic!("inner scope");
+            })
+        });
+        assert!(caught.is_err());
+        assert!(outer.holds());
+    });
+    assert!(!Leave::here().holds());
+}
+
+#[test]
+fn moved_handler_keeps_the_runtime_of_the_request() {
+    let (a, b) = (runtime(), runtime());
+    let other = b.handle().clone();
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::default();
+    app.layer(move |req, next| {
+        let other = other.clone();
+        let mut task = Box::pin(next.run(req));
+        std::future::poll_fn(move |cx| {
+            let _entered = other.enter();
+            task.as_mut().poll(cx)
+        })
+    });
+    app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
+        tx.send(seen().1).unwrap();
+        Response::new(FinalStatus::OK)
+    });
+    a.block_on(app.call(Request::new(head(), Vec::new())));
+    assert_eq!(rx.try_recv().unwrap(), Some(a.handle().id()));
+}

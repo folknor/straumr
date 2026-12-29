@@ -79,24 +79,6 @@ impl Permits {
             .ok()
             .map(|_| Permit(std::sync::Arc::<_>::clone(self)))
     }
-    /// Run a synchronous part of a request: in place where the chain has
-    /// leave to block, otherwise on a worker of its own. Decided at the first
-    /// poll, because a layer can hand the future to another thread.
-    async fn run(
-        self: Arc<Self>,
-        req: Request,
-        leave: Leave,
-        whose: Whose,
-        job: impl FnOnce(Request) -> Reply + Send + 'static,
-    ) -> Reply {
-        if leave.holds() {
-            return job(req);
-        }
-        let Some(permit) = self.permit() else {
-            return NoWorker::Full.into();
-        };
-        launch(permit, req, whose, job).await
-    }
 }
 
 /// A limit on workers and the threads they run on, for the synchronous bodies of replies that
@@ -142,12 +124,19 @@ thread_local! {
 /// spawned on that, holds up this runtime as any blocking call would.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Leave(Option<NonZeroU64>);
-impl Leave {
-    /// For one owner, that [lends](lend) it to a thread at a time.
+/// Only the executor owns the authority to enter this scope. It lends
+/// the proof to one poll, ending before a continuation can be scheduled.
+pub(crate) struct Scope(Leave);
+impl Scope {
     pub fn new() -> Self {
-        static IDS: AtomicU64 = AtomicU64::new(1);
-        Self(NonZeroU64::new(IDS.fetch_add(1, Ordering::Relaxed)))
+        static IDS: AtomicU64 = AtomicU64::new(0);
+        Self(Leave(Some(straumr_diagnostics::allocate(&IDS))))
     }
+    pub fn enter<T>(&mut self, call: impl FnOnce() -> T) -> T {
+        lend(self.0, call)
+    }
+}
+impl Leave {
     /// That of the call in progress on this thread, if any.
     pub fn here() -> Self {
         Self(SCOPE.get())
@@ -160,12 +149,11 @@ impl Leave {
 /// thread to the chain. A waker or runtime handle can follow a task to
 /// another thread and cannot grant permission to block there.
 pub(crate) fn scoped<T>(call: impl FnOnce(Leave) -> T) -> T {
-    let leave = Leave::new();
-    lend(leave, || call(leave))
+    Scope::new().enter(|| call(Leave::here()))
 }
 /// Let this thread block for whoever has this leave. No other may have it at
 /// the same time.
-pub(crate) fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
+fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
     struct Restore(Option<NonZeroU64>, PhantomData<*const ()>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -209,6 +197,24 @@ pub(crate) struct Offload {
     pub ambient: Ambient,
 }
 impl Offload {
+    /// Run a synchronous part of a request: in place where the chain has
+    /// leave to block, otherwise on a worker of its own. Decided at the first
+    /// poll, because a layer can hand the future to another thread.
+    async fn run(
+        self,
+        req: Request,
+        leave: Leave,
+        job: impl FnOnce(Request) -> Reply + Send + 'static,
+    ) -> Reply {
+        if leave.holds() {
+            return job(req);
+        }
+        match self.admit() {
+            Ok(worker) => launch(worker, req, job).await,
+            Err(error) => error.into(),
+        }
+    }
+
     /// Reserve the worker before the head is sent, its place under the limit
     /// and its thread. A 200 cannot be taken back once its body turns out to
     /// have nobody to write it.
@@ -465,20 +471,18 @@ pub(super) fn check(
 
 /// A worker keeps its permit until the call returns, even if nobody waits.
 async fn launch(
-    permit: Permit,
+    worker: Admitted,
     req: Request,
-    whose: Whose,
     job: impl FnOnce(Request) -> Reply + Send + 'static,
 ) -> Reply {
-    let threads = req.threads.clone().unwrap_or_else(Threads::shared);
-    let thread = match threads.reserve() {
-        Ok(thread) => thread,
-        Err(error) => return NoWorker::thread(error).into(),
-    };
+    let Admitted {
+        thread,
+        permit,
+        whose,
+        ambient,
+    } = worker;
     let owing = whose.owing();
     let (tx, rx) = async_channel::bounded(1);
-    // Async handlers inside a synchronous layer still need their runtime.
-    let ambient = Ambient::here();
     thread.run(Box::new(move || {
         ambient.run(|| perform(tx, permit, owing, Phase::Handler, (), |()| job(req)));
     }));
@@ -513,11 +517,9 @@ pub(super) fn layer<R: Into<Reply>>(
     let layer = Arc::new(layer);
     Arc::new(move |req, next| {
         let layer = Arc::clone(&layer);
-        let (leave, whose) = (next.leave, next.offload.whose.clone());
-        let workers = Arc::clone(&next.offload.workers.permits);
-        Box::pin(workers.run(req, leave, whose, move |req| {
-            layer(req, SyncNext(next)).into()
-        }))
+        let leave = next.leave;
+        let workers = next.offload.clone();
+        Box::pin(workers.run(req, leave, move |req| layer(req, SyncNext(next)).into()))
     })
 }
 impl Routes {
@@ -544,9 +546,9 @@ impl Routes {
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) -> Result<&mut Route, RouteError> {
         let handler = Arc::new(handler);
-        self.synchronous(method, path, limit, move |workers, req, leave, whose| {
+        self.synchronous(method, path, limit, move |workers, req, leave| {
             let handler = Arc::clone(&handler);
-            workers.run(req, leave, whose, move |req| handler(req).into())
+            workers.run(req, leave, move |req| handler(req).into())
         })
     }
     /// See [`App::sync_route`].
@@ -574,25 +576,20 @@ impl Routes {
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) -> Result<&mut Route, RouteError> {
         let (parallel, handler) = (parallel.clone(), Arc::new(handler));
-        self.synchronous(
-            method,
-            path,
-            limit,
-            move |workers, mut req, leave, whose| {
-                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
-                async move {
-                    let held = match admitted_with(&parallel, &mut req.body).await {
-                        Ok(held) => held,
-                        Err(busy) => return busy.into(),
-                    };
-                    let job = move |req| {
-                        let _held = held;
-                        handler(req).into()
-                    };
-                    workers.run(req, leave, whose, job).await
-                }
-            },
-        )
+        self.synchronous(method, path, limit, move |workers, mut req, leave| {
+            let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+            async move {
+                let held = match admitted_with(&parallel, &mut req.body).await {
+                    Ok(held) => held,
+                    Err(busy) => return busy.into(),
+                };
+                let job = move |req| {
+                    let _held = held;
+                    handler(req).into()
+                };
+                workers.run(req, leave, job).await
+            }
+        })
     }
     /// See [`App::collected_route`].
     ///
@@ -619,48 +616,42 @@ impl Routes {
         handler: impl Fn(Request, Vec<u8>) -> R + Send + Sync + 'static,
     ) -> Result<&mut Route, RouteError> {
         let (parallel, handler) = (parallel.clone(), Arc::new(handler));
-        self.synchronous(
-            method,
-            path,
-            limit,
-            move |workers, mut req, leave, whose| {
-                let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
-                async move {
-                    let Some(seat) = parallel.seat() else {
-                        return NoPlace::Full.into();
-                    };
-                    let mode = if leave.holds() {
-                        super::body::ReadMode::Blocking
-                    } else {
-                        super::body::ReadMode::Async
-                    };
-                    let data = match req.body.receive(mode).await {
-                        Ok(data) => data,
-                        Err(error) => return error.into(),
-                    };
-                    let held = match seat.turn().await {
-                        Ok(held) => held,
-                        Err(busy) => return busy.into(),
-                    };
-                    let job = move |req| {
-                        let _held = held;
-                        handler(req, data).into()
-                    };
-                    workers.run(req, leave, whose, job).await
-                }
-            },
-        )
+        self.synchronous(method, path, limit, move |workers, mut req, leave| {
+            let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
+            async move {
+                let Some(seat) = parallel.seat() else {
+                    return NoPlace::Full.into();
+                };
+                let mode = if leave.holds() {
+                    super::body::ReadMode::Blocking
+                } else {
+                    super::body::ReadMode::Async
+                };
+                let data = match req.body.receive(mode).await {
+                    Ok(data) => data,
+                    Err(error) => return error.into(),
+                };
+                let held = match seat.turn().await {
+                    Ok(held) => held,
+                    Err(busy) => return busy.into(),
+                };
+                let job = move |req| {
+                    let _held = held;
+                    handler(req, data).into()
+                };
+                workers.run(req, leave, job).await
+            }
+        })
     }
     fn synchronous<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
         method: crate::Method,
         path: &str,
         limit: BodyLimit,
-        call: impl Fn(Arc<Permits>, Request, Leave, Whose) -> F + Send + Sync + 'static,
+        call: impl Fn(Offload, Request, Leave) -> F + Send + Sync + 'static,
     ) -> Result<&mut Route, RouteError> {
         let handler = Arc::new(move |req, leave, offload: &Offload| -> Task<Reply> {
-            let workers = Arc::clone(&offload.workers.permits);
-            Box::pin(call(workers, req, leave, offload.whose.clone()))
+            Box::pin(call(offload.clone(), req, leave))
         });
         self.register(method, path, limit, handler)
     }
