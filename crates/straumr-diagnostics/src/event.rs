@@ -457,6 +457,8 @@ events! {
     },
     ServerStubFailed {
         connection: ServerConnection,
+        phase: ServerPhase,
+        cause: ServerCause,
         kind: std::io::ErrorKind,
     },
     ServerStubUnmatched {

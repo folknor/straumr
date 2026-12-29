@@ -820,12 +820,6 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 
 **The one late warning bypasses diagnostics.** The same drop path uses `eprintln!` from a shipped feature. It lacks the stub or server number, and a stderr failure can itself panic during teardown. The event-owner rule exempts `stub.rs`, although it already uses structured stub events elsewhere. Add a typed waiting event with server number, phase and active count. If tests need an unconditional message without an observer, use a single fallible fixture reporter and ignore only its write failure. Enforce the exception narrowly with the print lint or a text rule and test a failing sink during unwind.
 
-## SRV-112 - A stub verifies although its answer failed
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Fixture success and response failure reach different channels.** `Incomplete::complete` settles the count when the reply callback returns. `Reply::reply` can subsequently substitute a 500 for an invalid response or fail while framing a stream. Both its failure callback and the outer driver in `Stub::start_on` reduce `Failed` to `ServerStubFailed { connection, kind }`. This loses phase and cause, and even application failures are Debug here while ordinary `ServerFailed` application failures are Warn. A fixture can verify while its response was invalid. The existing invalid-head test deliberately exercises substitution. Retain independent match and delivery outcomes, distinguish scripted transport faults, and route unexpected failures through one phase-aware conversion. Check the event and verification result together for invalid head, bad length, cutoff and client departure.
-
 ## SRV-115 - A disconnect of the stub is a made-up 200
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

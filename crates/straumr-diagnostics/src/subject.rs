@@ -144,7 +144,10 @@ impl Event {
                 failure,
                 ..
             } => parts(Some(Client(connection)), failure.diagnostic()),
-            Self::ServerFailed {
+            Self::ServerStubFailed {
+                connection, cause, ..
+            }
+            | Self::ServerFailed {
                 connection, cause, ..
             } => parts(
                 Some(Other(Connection(connection.id))),
@@ -238,7 +241,6 @@ impl Event {
             | Self::ServerLingerLimit { connection }
             | Self::ServerRefused { connection, .. }
             | Self::ServerRejected { connection, .. }
-            | Self::ServerStubFailed { connection, .. }
             | Self::ServerStubUnmatched { connection } => {
                 parts(Some(Other(Connection(connection.id))), (Debug, None))
             }

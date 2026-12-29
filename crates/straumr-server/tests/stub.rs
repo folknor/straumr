@@ -132,6 +132,9 @@ fn streamed_and_cut_off_responses() {
         let (head, body) = wire.split_once("\r\n\r\n").unwrap();
         assert!(head.lines().any(|line| line.eq_ignore_ascii_case(framing)));
         assert_eq!(body, payload);
+        let deliveries = stub.verification().deliveries;
+        assert_eq!(deliveries.scripted_close, usize::from(cut.is_some()));
+        assert_eq!(deliveries.failed, 0);
         assert_eq!(stub.calls()[0].body, b"data");
         assert!(stub.verified());
     }
@@ -303,6 +306,11 @@ fn close_delimited_stream_and_invalid_head_use_only_the_selected_body() {
         assert!(!head.contains("transfer-encoding:"));
         assert_eq!(body, expected);
     }
+    let deliveries = stub.verification().deliveries;
+    assert_eq!((deliveries.sent, deliveries.failed), (1, 1));
+    let failure = deliveries.first_failure.unwrap();
+    assert_eq!(failure.phase, straumr_server::Phase::Response);
+    assert_eq!(failure.cause, straumr_diagnostics::ServerCause::Application);
     assert!(stub.verified());
 }
 

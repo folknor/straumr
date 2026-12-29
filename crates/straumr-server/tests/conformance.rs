@@ -1559,9 +1559,14 @@ fn every_driver_serves_the_same_exchange() {
         let failure = match event {
             Event::ServerFailed { phase, kind, .. } => (phase, kind),
             // The stub's own name for a reply it cannot send.
-            Event::ServerStubFailed { connection, kind } => {
+            Event::ServerStubFailed {
+                connection,
+                kind,
+                phase,
+                ..
+            } => {
                 assert!(connection.server != 0 && connection.id != 0);
-                (Phase::Response, kind)
+                (phase, kind)
             }
             Event::ServerPanicked { phase, .. } => {
                 PANICS.lock().unwrap().push(phase);

@@ -103,6 +103,7 @@ pub struct Reply {
     cut_off: Option<usize>,
     reset: bool,
     hand_off: bool,
+    delivery: Option<Delivery>,
 }
 
 impl Reply {
@@ -115,6 +116,7 @@ impl Reply {
             cut_off: None,
             reset: false,
             hand_off: false,
+            delivery: None,
         }
     }
 
@@ -187,6 +189,7 @@ impl Reply {
         driver: &Driver,
         stream: &mut &Endpoint,
         conn: &mut ServerConn,
+        report: impl FnOnce(Failed),
     ) -> Result<ControlFlow<()>, Failed> {
         let deadline = driver.io.write_deadline();
         let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::wire);
@@ -202,12 +205,7 @@ impl Reply {
         let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
-            crate::exchange::head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
-                    connection: driver.io.connection(),
-                    kind: failed.error.kind(),
-                });
-            })?;
+            crate::exchange::head_out(conn, candidate, date.as_ref(), &mut out, report)?;
         let output = |stream: &mut &Endpoint, data: &[u8]| {
             let sent = driver.io.output(stream, deadline, &[data]);
             sent.map_err(Failed::wire)
@@ -258,25 +256,116 @@ impl From<Response> for Reply {
     }
 }
 
+/// A failure seen by the driver, without any request bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryFailure {
+    pub phase: crate::Phase,
+    pub cause: straumr_diagnostics::ServerCause,
+    pub kind: io::ErrorKind,
+}
+
+impl DeliveryFailure {
+    fn report(
+        connection: straumr_diagnostics::ServerConnection,
+        current: crate::Phase,
+        failed: &Failed,
+    ) -> Self {
+        let failure = Self {
+            phase: failed.phase.unwrap_or(current),
+            cause: failed.cause.diagnostic(),
+            kind: failed.error.kind(),
+        };
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
+            connection,
+            phase: failure.phase,
+            cause: failure.cause,
+            kind: failure.kind,
+        });
+        failure
+    }
+}
+
+/// Local send outcomes for completed calls. A successful write does not
+/// establish that the peer read the bytes.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Deliveries {
+    pub pending: usize,
+    pub sent: usize,
+    pub scripted_close: usize,
+    pub failed: usize,
+    pub first_failure: Option<DeliveryFailure>,
+    pub abandoned: usize,
+}
+
+struct Delivery {
+    counts: Arc<CountsLock<Counts>>,
+    settled: bool,
+}
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut counts = self.counts.lock();
+        counts.deliveries.pending -= 1;
+        counts.deliveries.abandoned += 1;
+    }
+}
+
 impl Final<&Endpoint> for Reply {
     fn send(
-        self,
+        mut self,
         driver: &Driver,
         stream: &mut &Endpoint,
         conn: &mut ServerConn,
     ) -> Result<ControlFlow<()>, Failed> {
+        let delivery = self.delivery.take();
         let reset = self.reset;
-        let result = self.reply(driver, stream, conn);
-        if reset {
+        let mut failure = None;
+        let result = self.reply(driver, stream, conn, |failed| {
+            failure = Some(DeliveryFailure::report(
+                driver.io.connection(),
+                crate::Phase::Response,
+                &failed,
+            ));
+        });
+        let result = if reset {
             // A normal half-close would turn the intended reset into a FIN.
-            stream.reset_on_close().map_err(Failed::wire)?;
-            return result.map(|_| ControlFlow::Break(()));
+            stream
+                .reset_on_close()
+                .map_err(Failed::wire)
+                .and(result.map(|_| ControlFlow::Break(())))
+        } else {
+            result
+        };
+        if let Some(mut delivery) = delivery {
+            let mut counts = delivery.counts.lock();
+            let outcomes = &mut counts.deliveries;
+            outcomes.pending -= 1;
+            if let Err(error) = &result {
+                failure.get_or_insert_with(|| DeliveryFailure {
+                    phase: error.phase.unwrap_or(crate::Phase::Response),
+                    cause: error.cause.diagnostic(),
+                    kind: error.error.kind(),
+                });
+            }
+            if let Some(failure) = failure {
+                outcomes.failed += 1;
+                outcomes.first_failure.get_or_insert(failure);
+            } else if matches!(result, Ok(ControlFlow::Break(()))) {
+                outcomes.scripted_close += 1;
+            } else {
+                outcomes.sent += 1;
+            }
+            drop(counts);
+            delivery.settled = true;
         }
         result
     }
 }
 
 struct Counts {
+    deliveries: Deliveries,
     remaining: Vec<usize>,
     // Increment before invoking any fixture code and remove only on success.
     // This also covers callbacks that unwind on the connection thread.
@@ -313,6 +402,7 @@ fn method_name(method: &crate::Method) -> &'static str {
 /// Bounded verification summary. See [Stub::remaining] for every rule.
 #[derive(Debug)]
 pub struct Verification {
+    pub deliveries: Deliveries,
     pub incomplete: usize,
     pub incomplete_cause: Option<io::ErrorKind>,
     pub unmatched: usize,
@@ -331,6 +421,7 @@ impl Counts {
             .enumerate()
             .filter(|&(_, left)| left != 0);
         Verification {
+            deliveries: self.deliveries,
             incomplete: self.incomplete,
             incomplete_cause: self.incomplete_cause,
             unmatched: self.unmatched,
@@ -428,6 +519,7 @@ impl Stub {
         });
         let log = std::sync::Arc::<_>::clone(&calls);
         let counts = Arc::new(CountsLock::new(Counts {
+            deliveries: Deliveries::default(),
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
             incomplete_cause: None,
@@ -451,10 +543,7 @@ impl Stub {
                         })
                     });
                     if let Err(failed) = result {
-                        let kind = failed.error.kind();
-                        straumr_diagnostics::report!(
-                            straumr_diagnostics::Event::ServerStubFailed { connection, kind }
-                        );
+                        DeliveryFailure::report(connection, driver.io.current(), &failed);
                     }
                     || {}
                 })
@@ -484,6 +573,8 @@ impl Stub {
     pub fn remaining(&self) -> Vec<usize> {
         self.counts.lock().remaining.clone()
     }
+    /// Whether rule matching and reply callbacks succeeded. Inspect
+    /// [Verification::deliveries] separately for the resulting writes.
     pub fn verified(&self) -> bool {
         self.counts.lock().verified()
     }
@@ -539,7 +630,7 @@ impl Drop for Stub {
 }
 
 struct Incomplete<'a> {
-    counts: &'a CountsLock<Counts>,
+    counts: &'a Arc<CountsLock<Counts>>,
     active: bool,
     cause: io::ErrorKind,
 }
@@ -560,7 +651,7 @@ impl Drop for Incomplete<'_> {
 }
 
 impl<'a> Incomplete<'a> {
-    fn start(counts: &'a CountsLock<Counts>) -> Self {
+    fn start(counts: &'a Arc<CountsLock<Counts>>) -> Self {
         counts.lock().incomplete += 1;
         Self {
             counts,
@@ -614,13 +705,18 @@ impl<'a> Incomplete<'a> {
         });
         call.selection
             .get_or_init(|| chosen.map_or(Selection::Unmatched, |(i, _)| Selection::Rule(i + 1)));
-        let reply = chosen.map_or_else(
+        let mut reply = chosen.map_or_else(
             || Reply::new(Response::new(crate::FinalStatus::NOT_FOUND)),
             |(_, rule)| (rule.reply)(&call),
         );
         {
             let mut counts = counts.lock();
             counts.incomplete -= 1;
+            counts.deliveries.pending += 1;
+            reply.delivery = Some(Delivery {
+                counts: Arc::clone(self.counts),
+                settled: false,
+            });
             self.active = false;
             if chosen.is_none() {
                 counts.unmatched += 1;
