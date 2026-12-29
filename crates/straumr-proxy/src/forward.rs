@@ -422,7 +422,7 @@ mod tests {
             )
             .unwrap()
         });
-        begun.sent(1);
+        begun.sent(1).unwrap();
 
         // While they wait for their sockets, another reply teaches the login Digest.
         let challenge = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
