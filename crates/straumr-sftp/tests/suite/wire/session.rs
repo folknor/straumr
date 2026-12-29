@@ -141,14 +141,21 @@ fn a_foreign_ticket_cannot_consume_a_reply() {
 
 #[test]
 fn every_typed_call_takes_its_wire_reply() {
-    fn check<R>(session: &mut Session, call: Call<'_, R>, response: &[u8]) -> R {
+    fn check<R>(
+        seen: &mut Headers,
+        session: &mut Session,
+        call: Call<'_, R>,
+        response: &[u8],
+    ) -> R {
         let ticket = session.request(call).unwrap();
         let request = session.take_output();
+        seen.insert(header(&request));
         let mut reply = response.to_vec();
         reply[5..9].copy_from_slice(&request[5..9]);
         session.receive(&reply).unwrap();
         session.take_reply(ticket).unwrap().unwrap().unwrap()
     }
+    let mut seen = Headers::new();
     let mut session = Session::new();
     session.take_output();
     session
@@ -172,12 +179,15 @@ fn every_typed_call_takes_its_wire_reply() {
         calls::open_dir(&p),
     ] {
         assert_eq!(
-            check(&mut session, call, &handle(0, b"h")).as_bytes(),
+            check(&mut seen, &mut session, call, &handle(0, b"h")).as_bytes(),
             file.as_bytes()
         );
     }
     for call in [calls::stat(&p), calls::lstat(&p), calls::fstat(&file)] {
-        assert_eq!(check(&mut session, call, &attrs(0, 7, 1)).size, Some(7));
+        assert_eq!(
+            check(&mut seen, &mut session, call, &attrs(0, 7, 1)).size,
+            Some(7)
+        );
     }
     for call in [
         calls::close(&file),
@@ -193,29 +203,54 @@ fn every_typed_call_takes_its_wire_reply() {
         calls::fsync(&file),
         calls::hard_link(pair),
     ] {
-        check(&mut session, call, &status(0, 0));
-    }
-    assert_eq!(
-        check(&mut session, calls::read(&file, 1, 2), &status(0, 1)),
-        None
-    );
-    assert_eq!(
-        check(&mut session, calls::read_dir(&directory), &status(0, 1)),
-        None
-    );
-    assert_eq!(
-        check(&mut session, calls::read_dir(&directory), &names(0, &[])),
-        None
-    );
-    assert_eq!(
-        check(&mut session, calls::read(&file, 1, 2), &data(0, b"ab")).unwrap(),
-        b"ab"
-    );
-    for call in [calls::read_link(&p), calls::real_path(&p)] {
-        assert_eq!(check(&mut session, call, &names(0, &[b"abc"])), b"abc");
+        check(&mut seen, &mut session, call, &status(0, 0));
     }
     assert_eq!(
         check(
+            &mut seen,
+            &mut session,
+            calls::read(&file, 1, 2),
+            &status(0, 1)
+        ),
+        None
+    );
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::read_dir(&directory),
+            &status(0, 1)
+        ),
+        None
+    );
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::read_dir(&directory),
+            &names(0, &[])
+        ),
+        None
+    );
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::read(&file, 1, 2),
+            &data(0, b"ab")
+        )
+        .unwrap(),
+        b"ab"
+    );
+    for call in [calls::read_link(&p), calls::real_path(&p)] {
+        assert_eq!(
+            check(&mut seen, &mut session, call, &names(0, &[b"abc"])),
+            b"abc"
+        );
+    }
+    assert_eq!(
+        check(
+            &mut seen,
             &mut session,
             calls::read_dir(&directory),
             &names(0, &[b"a", b"b"])
@@ -225,8 +260,9 @@ fn every_typed_call_takes_its_wire_reply() {
         2
     );
     let extended = |count| (0..count).fold(fields().u32(0), Fields::u64).message(201);
-    check(&mut session, calls::stat_vfs(&p), &extended(11));
-    check(&mut session, calls::limits(), &extended(4));
+    check(&mut seen, &mut session, calls::stat_vfs(&p), &extended(11));
+    check(&mut seen, &mut session, calls::limits(), &extended(4));
+    assert_eq!(seen, examples());
 }
 
 #[test]

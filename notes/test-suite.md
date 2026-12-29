@@ -99,15 +99,6 @@ The server HTTP/1 conformance matrix already compares dispatch, refusal, phase a
 
 # SFTP
 
-## TST-122 - SFTP tests should follow contracts
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-* Retain the independent byte constructions and property tests in `tests/suite/wire.rs`. Use a compile-time exhaustive operation inventory to require a fixture for each row. Keep the expected bytes independent of the production registry. `every_typed_call_takes_its_wire_reply` and `check_requests` currently enumerate separate lists.
-* Group frame-position and terminal-delivery cases from session unit tests, `client/end_tests.rs`, `tests/suite/changes/pipes.rs`, `changes/blocking.rs` and `hostile.rs` by the evidence being tested. Run shared traces against the core and each applicable driver. Keep scheduling-specific fixtures separate.
-* Exercise the journal and publication machine directly over admission, drop, reply, shutdown and report collection. Use the existing `changes/publication.rs`, `changes/closes.rs` and `changes/transfers.rs` as integration checks for polling order. Include repeated temporary names, late creation evidence and a reply immediately followed by a terminal error.
-* Keep independent interop coverage. Add boundary tables for a negotiated packet too small for a write, a maximum handle, unknown size at the last offset, bad name content versus cardinality, and zero versus excessive sink counts. These distinguish the decisions above without requiring a particular file layout.
-
 ## TST-128 - Tests of the SFTP drivers by contract
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

@@ -32,8 +32,8 @@ mod metadata;
 mod wire;
 use wire::{Reader, RequestBody, put_u32};
 
-// Give each new variant a row in `check_requests` in tests/suite/wire.rs. The
-// compiler checks the encoder's match, but cannot spot a missing wire example.
+// The wire suite sizes its independent examples from Op::ALL, checks
+// uniqueness, and compares them with the typed session's emitted requests.
 /// A request from the client.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the fields are those of the protocol")]

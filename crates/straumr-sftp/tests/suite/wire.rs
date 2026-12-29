@@ -198,7 +198,19 @@ struct Operands {
 /// Encode every request there is from these operands and compare each with the
 /// layout of the draft, or with that of OpenSSH for its extensions and for the
 /// order of the paths in SYMLINK.
-fn check_requests(operands: &Operands) {
+type Headers = BTreeSet<(u8, Vec<u8>)>;
+
+fn header(request: &[u8]) -> (u8, Vec<u8>) {
+    let kind = request[4];
+    let name = if kind == 200 {
+        common::split(&request[9..]).0
+    } else {
+        &[]
+    };
+    (kind, name.to_vec())
+}
+
+fn check_requests(operands: &Operands) -> Headers {
     let path = &RemotePath::new(&operands.path).unwrap();
     let to = &RemotePath::new(&operands.to).unwrap();
     let target = &SymlinkTarget::new(&operands.target).unwrap();
@@ -216,7 +228,7 @@ fn check_requests(operands: &Operands) {
     let on_handle = || id().bytes(&operands.handle);
     let with_attrs = |fields| operands.attrs.sent_by_client().put(fields);
     let extended = |name: &[u8]| id().bytes(name);
-    let cases = [
+    let cases: [_; straumr_sftp::Op::ALL.len()] = [
         (
             Request::Open {
                 path,
@@ -312,19 +324,18 @@ fn check_requests(operands: &Operands) {
             [b"before", expected.as_slice()].concat(),
             "{request:?}"
         );
-        let (kind, body) = (out[10], &out[15..]);
-        let name = if kind == 200 {
-            common::split(body).0
-        } else {
-            &[]
-        };
-        assert!(operations.insert((kind, name.to_vec())), "{request:?}");
+        assert!(operations.insert(header(&out[6..])), "{request:?}");
     }
+    operations
 }
 
 #[test]
 fn requests_have_the_layout_of_the_draft() {
     assert_eq!(init(), [0, 0, 0, 5, 1, 0, 0, 0, 3]);
+    assert_eq!(examples().len(), straumr_sftp::Op::ALL.len());
+}
+
+fn examples() -> Headers {
     check_requests(&Operands {
         id: 7,
         path: b"/a".to_vec(),
@@ -337,7 +348,7 @@ fn requests_have_the_layout_of_the_draft() {
         options: (OpenOptions::write().create_new(), 0x2a),
         attrs: WireAttrs::full(0o100_644),
         file_type: Some(FileType::Directory),
-    });
+    })
 }
 
 #[test]

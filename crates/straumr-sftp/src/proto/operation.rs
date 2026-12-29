@@ -126,6 +126,8 @@ macro_rules! describe {
             }
         }
         impl Op {
+            /// Every supported request, including the OpenSSH extensions.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
             pub(super) fn header(self)->Header {
                 match self { $(Self::$variant=>describe!(@header $header($tag)),)* }
             }
