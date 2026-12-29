@@ -1,6 +1,26 @@
 //! The HPACK encoder (RFC 7541 sections 4, 6, and 7).
 
-use super::table::Table;
+use super::int::Representation;
+use super::table::{Hit, Table};
+
+#[derive(Clone, Debug)]
+struct Updates {
+    low: usize,
+    current: usize,
+}
+
+impl Updates {
+    fn new(size: usize) -> Self {
+        Self {
+            low: size,
+            current: size,
+        }
+    }
+    fn observe(&mut self, size: usize) {
+        self.low = self.low.min(size);
+        self.current = size;
+    }
+}
 use super::{HeaderField, huffman, int};
 
 use crate::fields::credential_bytes;
@@ -53,7 +73,7 @@ pub struct Encoder {
     limit: usize,
     /// Size updates to send at the start of the next block: the smallest
     /// size the table had since the last block, and the size it has now.
-    pending: Option<(usize, usize)>,
+    pending: Option<Updates>,
 }
 
 impl Encoder {
@@ -68,7 +88,7 @@ impl Encoder {
             limit,
             // The peer's decoder starts at 4096; tell it about a smaller
             // table before the first field.
-            pending: (size != peer_max).then_some((size, size)),
+            pending: (size != peer_max).then(|| Updates::new(size)),
         }
     }
 
@@ -93,10 +113,9 @@ impl Encoder {
             return;
         }
         self.table.set_max(size);
-        self.pending = Some(match self.pending {
-            Some((low, _)) => (low.min(size), size),
-            None => (size, size),
-        });
+        self.pending
+            .get_or_insert_with(|| Updates::new(size))
+            .observe(size);
     }
 
     /// Appends the field block for `fields` to `out`.
@@ -115,10 +134,10 @@ impl Encoder {
     /// that wait for one. The fields go through the writer, so none can be
     /// encoded ahead of them.
     pub(crate) fn begin<'b>(&'b mut self, out: &'b mut Vec<u8>) -> BlockWriter<'b> {
-        if let Some((low, now)) = self.pending.take() {
-            int::encode(low, 5, 0x20, out);
+        if let Some(Updates { low, current: now }) = self.pending.take() {
+            Representation::Update.write(low, out);
             if now != low {
-                int::encode(now, 5, 0x20, out);
+                Representation::Update.write(now, out);
             }
         }
         BlockWriter { encoder: self, out }
@@ -136,26 +155,27 @@ impl Encoder {
         let never =
             field.sensitive || (!field.name.starts_with(b":") && credential_bytes(field.name));
         let found = self.table.find(field.name, field.value);
-        if let Some((index, true)) = found
+        if let Some(Hit::Exact(index)) = found
             && !never
         {
-            int::encode(index, 7, 0x80, out);
+            Representation::Indexed.write(index.get(), out);
             return;
         }
-        let name_index = found.map_or(0, |(i, _)| i);
+        let name_index = found.map_or(0, Hit::index);
         // A field that takes more than half the table would push out most of what is in it,
         // so it is not put there.
         let index_it = !never
             && self.table.max() > 0
             && field.size() <= self.table.max() / 2
             && !NOT_WORTH_INDEXING.contains(&field.name);
-        if index_it {
-            int::encode(name_index, 6, 0x40, out);
+        let representation = if index_it {
+            Representation::Incremental
         } else if never {
-            int::encode(name_index, 4, 0x10, out);
+            Representation::Never
         } else {
-            int::encode(name_index, 4, 0x00, out);
-        }
+            Representation::Without
+        };
+        representation.write(name_index, out);
         if name_index == 0 {
             string(field.name, out);
         }

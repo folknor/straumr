@@ -22,6 +22,26 @@ use super::tables::{STATIC, static_names};
 
 use super::field_size;
 
+use std::num::NonZeroUsize;
+
+pub(super) enum Lookup<'a> {
+    Static(&'static [u8], &'static [u8]),
+    Dynamic(&'a [u8], &'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hit {
+    Exact(NonZeroUsize),
+    Name(NonZeroUsize),
+}
+impl Hit {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Exact(i) | Self::Name(i) => i.get(),
+        }
+    }
+}
+
 /// The number of static table entries.
 pub(crate) const STATIC_LEN: usize = STATIC.len();
 
@@ -99,16 +119,23 @@ impl Table {
 
     /// The entry at HPACK index `index` (1-based, static entries first).
     pub(crate) fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        match self.lookup(index)? {
+            Lookup::Static(n, v) => Some((n, v)),
+            Lookup::Dynamic(n, v) => Some((n, v)),
+        }
+    }
+
+    pub(super) fn lookup(&self, index: usize) -> Option<Lookup<'_>> {
         if index == 0 {
             return None;
         }
         if let Some(&(n, v)) = STATIC.get(index - 1) {
-            return Some((n, v));
+            return Some(Lookup::Static(n, v));
         }
         let e = self.entry(index)?;
         let name = self.bytes.get(e.name.range())?;
         let value = self.bytes.get(e.value.range())?;
-        Some((name, value))
+        Some(Lookup::Dynamic(name, value))
     }
 
     /// Changes the maximum size, evicting until the table fits.
@@ -233,15 +260,15 @@ impl Table {
         name
     }
 
-    /// Finds an entry: `(index, true)` for an exact match, `(index, false)`
-    /// for a name match. Static entries are preferred for a name match, and
-    /// exact matches anywhere over a name match.
-    pub(crate) fn find(&self, name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
+    /// Prefer exact matches, then the first static or dynamic name.
+    pub(super) fn find(&self, name: &[u8], value: &[u8]) -> Option<Hit> {
         let mut by_name = None;
         if let Some((first, count)) = static_names(name) {
             for index in first..first + count {
                 if STATIC.get(index - 1).is_some_and(|&(_, v)| v == value) {
-                    return Some((index, true));
+                    return Some(Hit::Exact(
+                        NonZeroUsize::new(index).expect("one-based index"),
+                    ));
                 }
             }
             by_name = Some(first);
@@ -252,12 +279,14 @@ impl Table {
                 && n == name
             {
                 if v == value {
-                    return Some((index, true));
+                    return Some(Hit::Exact(
+                        NonZeroUsize::new(index).expect("one-based index"),
+                    ));
                 }
                 by_name = by_name.or(Some(index));
             }
         }
-        by_name.map(|i| (i, false))
+        by_name.and_then(NonZeroUsize::new).map(Hit::Name)
     }
 }
 
@@ -410,12 +439,24 @@ mod tests {
     #[test]
     fn test_find_prefers_exact_matches() {
         let mut t = Table::new(4096);
-        assert_eq!(t.find(b":method", b"GET"), Some((2, true)));
-        assert_eq!(t.find(b":method", b"PUT"), Some((2, false)));
+        assert_eq!(
+            t.find(b":method", b"GET"),
+            Some(Hit::Exact(NonZeroUsize::new(2).unwrap()))
+        );
+        assert_eq!(
+            t.find(b":method", b"PUT"),
+            Some(Hit::Name(NonZeroUsize::new(2).unwrap()))
+        );
         assert_eq!(t.find(b"x-new", b"1"), None);
         t.insert(b":method", b"PUT");
-        assert_eq!(t.find(b":method", b"PUT"), Some((62, true)));
+        assert_eq!(
+            t.find(b":method", b"PUT"),
+            Some(Hit::Exact(NonZeroUsize::new(62).unwrap()))
+        );
         t.insert(b"x-new", b"1");
-        assert_eq!(t.find(b"x-new", b"2"), Some((62, false)));
+        assert_eq!(
+            t.find(b"x-new", b"2"),
+            Some(Hit::Name(NonZeroUsize::new(62).unwrap()))
+        );
     }
 }

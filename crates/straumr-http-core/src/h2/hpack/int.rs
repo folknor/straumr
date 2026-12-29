@@ -3,6 +3,47 @@
 use super::HpackError;
 use crate::tuning::MAX_CONTINUATION;
 
+/// Field representations and size updates (RFC 7541 section 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Representation {
+    Indexed,
+    Incremental,
+    Update,
+    Never,
+    Without,
+}
+
+impl Representation {
+    const fn bits(self) -> (u8, u8) {
+        match self {
+            Self::Indexed => (7, 0x80),
+            Self::Incremental => (6, 0x40),
+            Self::Update => (5, 0x20),
+            Self::Never => (4, 0x10),
+            Self::Without => (4, 0),
+        }
+    }
+
+    pub(super) fn of(first: u8) -> Self {
+        for kind in [Self::Indexed, Self::Incremental, Self::Update, Self::Never] {
+            let (_, tag) = kind.bits();
+            if first & tag != 0 {
+                return kind;
+            }
+        }
+        Self::Without
+    }
+
+    pub(super) fn write(self, value: usize, out: &mut Vec<u8>) {
+        let (prefix, flags) = self.bits();
+        encode(value, prefix, flags, out);
+    }
+
+    pub(super) fn read(self, bytes: &[u8], pos: &mut usize) -> Result<usize, HpackError> {
+        decode(bytes, pos, self.bits().0)
+    }
+}
+
 /// A size update has a five-bit prefix, and seven bits in each byte after it.
 pub(crate) const MAX_TABLE_SIZE: u32 = 31 + ((1 << (7 * MAX_CONTINUATION)) - 1);
 

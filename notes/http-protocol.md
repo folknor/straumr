@@ -464,15 +464,3 @@ Apply the pattern from 80782dea here. Keep open wire numbers, convert once to Kn
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `hpack/int.rs::decode` bounds continuation bytes, while encode accepts arbitrary usize. Encoder::new caps table updates but string lengths have no corresponding check. At sufficiently large raw string lengths the standalone encoder can produce an integer outside its own decoder's domain. This concerns the standalone API and unusually large local fields. The normal connection list limits are much lower. Make the supported integer domain explicit at preparation time, before changing the encoder table.
-
-## MSG-086 - Matches in the table and truncated strings are unnamed pairs
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`hpack/table.rs::find` returns Option<(usize, bool)> for exact vs name-only hits. Zero is an absent literal name index and an invalid indexed field. Use a nonzero index and an explicit match kind. In `hpack/decoder.rs`, `(Src, usize)` can denote a complete string or just a retained prefix plus full decoded length. Make completeness explicit so a truncated name cannot be used as a full name. Replace `Encoder.pending`'s pair by a low-water mark and final size with a single observe operation.
-
-## MSG-088 - Encoder and decoder each choose tags and prefixes
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`hpack/encoder.rs::field` and `decoder.rs::decode` separately choose representation tags, integer prefix widths and indexing behavior. begin and decode also know the size-update tag, with another recognition in the required-shrink check. These agree. Use a representation enum with integer prefix and table effect, including separate literal-without-indexing and never-indexed variants. Keep credential policy on the encoder side. The decoder's literal-name branch and Table::get also independently split the static and dynamic index spaces. Return a typed lookup with origin so the dynamic name can survive eviction without a second classification.
