@@ -86,6 +86,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
         let entry = cache.entry(source).unwrap();
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         let load = move |_: &Cutoff| Judged {
+            retention: Retention::Keep,
             candidate: None,
             loaded,
         };
@@ -393,7 +394,6 @@ pub(super) fn verdict(loaded: &Loaded) -> String {
         Loaded::Absent => "absent".into(),
         Loaded::Unreachable(_) => "unreachable".into(),
         Loaded::Failed(why) => shown(why),
-        Loaded::Hurried(why) => format!("hurried {}", shown(why)),
     }
 }
 /// The reason and its number, without what else an error has to say.
@@ -444,17 +444,18 @@ fn a_failure_in_a_hurry_is_not_kept() {
     let cache = cache(clock.handle());
     let target = Target::parse("https://example.test/").unwrap();
     let source = Source::Location(format!("http://{}/script", server.address()));
-    for (whole, kept) in [(false, false), (true, true)] {
+    for (budget, kept) in [(Budget::Shortened, false), (Budget::Whole, true)] {
         let entry = cache.entry(&source).unwrap();
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         let load = move |_: &Cutoff| Judged {
             candidate: None,
-            loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)).on(whole),
+            retention: Says::Time.retention(budget),
+            loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)),
         };
         block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
         drop(entry);
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
-        assert!(time.is_whole());
+        assert_eq!(time.available(), Budget::Whole);
         let ask = cache.evaluate(&source, &target, &Runner::Caller, &mut time);
         assert_eq!(block_on(ask).is_err(), kept);
         cache.entries.lock().clear();
@@ -518,14 +519,15 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (domain(FileFailure::Open(io())), Says::Source),
     ] {
         assert_eq!(why.says(), says, "{why:?}");
-        let (hurried, whole) = (Loaded::failed(why).on(false), says != Says::Here);
-        assert_eq!(matches!(hurried, Loaded::Failed(_)), says == Says::Source);
-        if let Loaded::Failed(why) | Loaded::Hurried(why) = hurried {
-            assert_eq!(
-                matches!(Loaded::Failed(why).on(true), Loaded::Failed(_)),
-                whole
-            );
-        }
+        let failed = Loaded::failed(why);
+        assert_eq!(
+            failed.retention(Budget::Shortened) == Retention::Keep,
+            says == Says::Source
+        );
+        assert_eq!(
+            failed.retention(Budget::Whole) == Retention::Keep,
+            says != Says::Here
+        );
     }
 }
 

@@ -62,6 +62,17 @@ pub(crate) struct Allowance {
     left: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Budget {
+    Whole,
+    Shortened,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retention {
+    Keep,
+    Retry,
+}
+
 impl Allowance {
     pub(crate) fn new(clock: Arc<dyn Clock>, all: Duration) -> Self {
         Self {
@@ -71,8 +82,12 @@ impl Allowance {
         }
     }
     /// Whether nothing was spent yet.
-    pub(crate) fn is_whole(&self) -> bool {
-        self.left == self.all
+    pub(crate) fn available(&self) -> Budget {
+        if self.left == self.all {
+            Budget::Whole
+        } else {
+            Budget::Shortened
+        }
     }
     #[cfg(any(windows, target_os = "macos", feature = "pac"))]
     pub(crate) fn is_spent(&self) -> bool {
@@ -829,7 +844,10 @@ mod tests {
             let own = flight.join(&Runner::Caller, &mut c, |_| 2);
             assert_eq!(*own.await.unwrap(), 2);
             assert_eq!(*second.await.unwrap(), 2);
-            assert!(a.is_whole() && b.is_whole());
+            assert_eq!(
+                (a.available(), b.available()),
+                (Budget::Whole, Budget::Whole)
+            );
         });
         child::complete(NAME, "");
     }
@@ -975,7 +993,7 @@ mod tests {
             block_on(waiting).unwrap_err().kind(),
             io::ErrorKind::QuotaExceeded
         );
-        assert!(time.is_whole());
+        assert_eq!(time.available(), Budget::Whole);
     }
 
     #[test]

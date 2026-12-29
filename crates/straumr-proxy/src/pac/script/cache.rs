@@ -9,13 +9,14 @@ use crate::{
     pac::{Pac, Source, parse_pac_result},
     system::HelperEnvironment,
     tuning::pac as limits,
-    work::{Allowance, Flight, Runner},
+    work::{Allowance, Budget, Flight, Retention, Runner},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use straumr_http::Cutoff;
 
 /// What became of a source, and at which candidate if it was searched for.
 struct Judged {
+    retention: Retention,
     candidate: Option<WpadCandidate>,
     loaded: Loaded,
 }
@@ -29,9 +30,6 @@ enum Loaded {
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     Unreachable(crate::PacUnreachable),
     Failed(Arc<Cause>),
-    /// A local resource limit or a shortened deadline says nothing about
-    /// the script, so whoever asks next tries again.
-    Hurried(Arc<Cause>),
 }
 impl Cause {
     fn says(&self) -> Says {
@@ -114,10 +112,10 @@ impl Loaded {
         Self::Failed(Arc::new(why))
     }
 
-    fn on(self, whole: bool) -> Self {
+    fn retention(&self, budget: Budget) -> Retention {
         match self {
-            Self::Failed(why) if !why.says().lasts(whole) => Self::Hurried(why),
-            loaded => loaded,
+            Self::Failed(why) => why.says().retention(budget),
+            _ => Retention::Keep,
         }
     }
 }
@@ -171,11 +169,11 @@ impl Cache {
             // load can end, and let go, in between.
             let held = Arc::get_mut(entry).is_none();
             let stays = match entry.done() {
+                Some((_, judged)) if judged.retention == Retention::Retry => false,
                 Some((at, judged)) => {
                     now.saturating_duration_since(at)
                         < match judged.loaded {
                             Loaded::Script(_) => self.script_ttl,
-                            Loaded::Hurried(_) => Duration::ZERO,
                             _ => self.failure_ttl,
                         }
                 }
@@ -216,6 +214,7 @@ impl Cache {
         let entry = self.entry(&Source::Detect).unwrap();
         let mut time = Allowance::new(Arc::clone(&self.runtime.clock), Duration::MAX);
         let loaded = move |_: &Cutoff| Judged {
+            retention: Retention::Keep,
             candidate: None,
             loaded: failure.map_or(Loaded::Absent, Loaded::failed),
         };
@@ -246,11 +245,11 @@ impl Cache {
             (source.clone(), self.runtime.clone(), self.helpers.clone());
         let tls = self.tls.clone();
         // Of whoever has the load run, also for those who join with more time.
-        let whole = time.is_whole();
+        let available = time.available();
         let load = move |budget: &Cutoff| {
             let judged = load_source(&named, budget, &runtime, &helpers, &tls);
             Judged {
-                loaded: judged.loaded.on(whole),
+                retention: judged.loaded.retention(available),
                 ..judged
             }
         };
@@ -272,9 +271,7 @@ impl Cache {
             Loaded::Absent => Ok(Pac::Absent),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Unreachable(why) => Ok(Pac::Unreachable(why.clone())),
-            Loaded::Failed(why) | Loaded::Hurried(why) => {
-                Err(source.failure_at(judged.candidate, Arc::clone(why)))
-            }
+            Loaded::Failed(why) => Err(source.failure_at(judged.candidate, Arc::clone(why))),
         }
     }
 }
@@ -301,6 +298,7 @@ fn load_source(
         }
     };
     Judged {
+        retention: Retention::Keep,
         candidate: None,
         loaded,
     }

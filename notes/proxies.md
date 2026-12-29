@@ -99,12 +99,6 @@ Fixed budgets miss whole dimensions. DNS bounds entries and calls but keeps arbi
 
 In `pac/wpad.rs`, Candidate pairs a public diagnostic index with an arbitrary String. In `cache/fetch.rs` that index variant decides which validation and response rules apply. `cache.rs::Judged` then carries an independent optional candidate beside Loaded, and `Source::failure_at` silently ignores it for other sources. Use Lease and Guess variants with private constructors, a verified guessed host or a lease location and the corresponding ordinal. Carry provenance on the loaded program and on candidate failures. Keep the strategy lazy. A lease that answers must not trigger hostname reads. The guessed-host status and undeclared non-script exceptions in `load_guessed` are deliberate differences from a named fetch. WinHTTP's download error can include a 404 where a portable named HTTP status is final. Preserve native evidence instead of pretending all backends know the status.
 
-## PXY-033 - Whether a result is kept is decided by a flag
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`work.rs::Allowance` measures charged work, `Cutoff` bounds a wait, and a standalone `PacScript::find_proxy` charges waiting for a turn while resolver `find_on` excludes it. These are intentional contracts. `Flight::join_then` charges only overlap and the initiating caller determines cacheability. Replace the loose whole bool going into `Says::lasts` with a budget classification captured from Allowance. Use a retention decision separate from the failure. `Loaded::Hurried` currently also means local capacity or worker failure, while settings encode the same do-not-keep result as a zero TTL. Keep their distinct success and failure TTL rules. The code already shares file and helper classification through Says.
-
 ## PXY-036 - The modules of discovery depend on each other in circles
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

@@ -50,14 +50,19 @@ pub(super) fn search(
         match loaded {
             Loaded::Absent | Loaded::Unreachable(_) => continue,
             Loaded::Script(_) => {}
-            Loaded::Failed(_) | Loaded::Hurried(_) => {
+            Loaded::Failed(_) => {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
             }
         }
-        return Judged { candidate, loaded };
+        return Judged {
+            retention: super::Retention::Keep,
+            candidate,
+            loaded,
+        };
     }
     // Every candidate is judged, so the time does not matter any more.
     Judged {
+        retention: super::Retention::Keep,
         candidate: None,
         loaded: Loaded::Absent,
     }

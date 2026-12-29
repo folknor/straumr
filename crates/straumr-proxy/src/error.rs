@@ -437,13 +437,11 @@ pub(crate) enum Says {
 }
 #[cfg(any(unix, windows, feature = "pac"))]
 impl Says {
-    /// Whether the next lookup is to be told as well. `whole` if this one had all of
-    /// its time.
-    pub(crate) fn lasts(self, whole: bool) -> bool {
-        match self {
-            Self::Source => true,
-            Self::Time => whole,
-            Self::Here => false,
+    pub(crate) fn retention(self, budget: crate::work::Budget) -> crate::work::Retention {
+        use crate::work::{Budget, Retention::*};
+        match (self, budget) {
+            (Self::Source, _) | (Self::Time, Budget::Whole) => Keep,
+            (Self::Here, _) | (Self::Time, Budget::Shortened) => Retry,
         }
     }
 }

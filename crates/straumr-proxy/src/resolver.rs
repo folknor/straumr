@@ -147,19 +147,23 @@ enum Kind {
 type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
 type SettingsRead = Flight<Reading>;
 
+use crate::work::{Budget, Retention};
 struct Reading {
+    retention: Retention,
     result: std::result::Result<Option<SystemSettings>, Arc<Error>>,
     ttl: Option<Duration>,
 }
 
-fn cache_settings_error(error: &Error, whole: bool) -> bool {
+fn cache_settings_error(error: &Error, budget: Budget) -> Retention {
     match error {
-        Error::SettingsProgram { cause, .. } => cause.says().lasts(whole),
-        Error::KdeSettings(cause) => cause.says().lasts(whole),
-        Error::MacOsSettings(cause) | Error::WinHttpSettings(cause) => cause.says().lasts(whole),
-        Error::SystemRead(inner) => cache_settings_error(inner, whole),
+        Error::SettingsProgram { cause, .. } => cause.says().retention(budget),
+        Error::KdeSettings(cause) => cause.says().retention(budget),
+        Error::MacOsSettings(cause) | Error::WinHttpSettings(cause) => {
+            cause.says().retention(budget)
+        }
+        Error::SystemRead(inner) => cache_settings_error(inner, budget),
         // A custom reader can return any other error.
-        _ => true,
+        _ => Retention::Keep,
     }
 }
 
@@ -575,27 +579,37 @@ impl Resolver {
             let now = straumr_time::now(self.0.clock.as_ref());
             let mut read = read.lock();
             if read.done().is_some_and(|(at, reading)| {
-                reading
-                    .ttl
-                    .is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
+                reading.retention == Retention::Retry
+                    || reading
+                        .ttl
+                        .is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
             }) {
                 expired = Some(std::mem::take(&mut *read));
             }
             Arc::clone(&read)
         };
         drop(expired);
-        let whole = time.is_whole();
+        let budget = time.available();
         let refresh = self.0.options.refresh();
         let failure_ttl = self.0.options.failure_ttl();
         let (seen, told) = (Arc::clone(news), Arc::clone(news));
         let work = move |end: &Cutoff| {
             let (result, events) = straumr_diagnostics::gather(|| reader(end).map_err(Arc::new));
-            let ttl = match &result {
-                Ok(_) => straumr_time::limit(refresh),
-                Err(error) if cache_settings_error(error, whole) => Some(refresh.min(failure_ttl)),
-                Err(_) => Some(Duration::ZERO),
+            let (retention, ttl) = match &result {
+                Ok(_) => (Retention::Keep, straumr_time::limit(refresh)),
+                Err(error) => (
+                    cache_settings_error(error, budget),
+                    Some(refresh.min(failure_ttl)),
+                ),
             };
-            (Reading { result, ttl }, events)
+            (
+                Reading {
+                    result,
+                    retention,
+                    ttl,
+                },
+                events,
+            )
         };
         // They go out in the order of the reads, with what there is to say of the result.
         let keep = move |reading: &Reading, events| {

@@ -251,14 +251,17 @@ fn environment_validation_and_loopback_defaults() {
 #[test]
 fn a_short_deadline_is_only_shared_with_the_current_readers() {
     let late = Error::MacOsSettings(crate::NativeSettingsFailure::Deadline);
-    assert!(!cache_settings_error(&late, false));
-    assert!(cache_settings_error(&late, true));
+    assert_eq!(
+        cache_settings_error(&late, Budget::Shortened),
+        Retention::Retry
+    );
+    assert_eq!(cache_settings_error(&late, Budget::Whole), Retention::Keep);
     let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
     for here in [
         Error::KdeSettings(crate::FileFailure::Worker(start())),
         Error::MacOsSettings(crate::NativeSettingsFailure::Worker(start())),
     ] {
-        assert!(!cache_settings_error(&here, true));
+        assert_eq!(cache_settings_error(&here, Budget::Whole), Retention::Retry);
     }
 }
 
