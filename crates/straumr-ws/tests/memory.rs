@@ -72,8 +72,8 @@ fn test_memory_per_connection_matches_formula() {
     drop(conn);
 
     // 2. Slow consumer: send until the output budget refuses. Peak is at
-    //    most twice the budget plus headroom (vector doubling) and the
-    //    64 KiB compaction slack.
+    //    most twice the budget plus headroom (vector doubling). No prefix
+    //    has been written, so no compaction allowance applies here.
     let limits = Limits::new().with_max_output(1 << 20);
     let base = GLOBAL.begin();
     let mut conn = Connection::server().with_limits(limits);
@@ -86,7 +86,7 @@ fn test_memory_per_connection_matches_formula() {
     assert_eq!(conn.send_binary(&chunk), Err(WsError::OutputFull));
     assert!(conn.buffered_output() as u64 <= limits.max_output());
     let peak = GLOBAL.peak_since(base);
-    let bound = 2 * ((1 << 20) + usize::try_from(Limits::CONTROL_HEADROOM).unwrap()) + 64 * 1024;
+    let bound = 2 * usize::try_from(limits.max_output() + Limits::CONTROL_HEADROOM).unwrap();
     assert!(
         peak <= bound,
         "output peak {peak} > {bound} after {sent} sends"

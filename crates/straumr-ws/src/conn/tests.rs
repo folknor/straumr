@@ -285,13 +285,37 @@ fn test_send_over_send_frame_split_into_frames() {
 
 #[test]
 fn test_output_advance_compacts_written_prefix() {
-    let mut conn = Connection::server();
-    for _ in 0..100 {
-        conn.send_binary(&[0u8; 1000]).unwrap();
+    use crate::tuning::OUT_COMPACT;
+    // Leave some bytes pending while crossing the compaction threshold.
+    let budget = OUT_COMPACT * 2 + 4096;
+    let mut conn = Connection::server().with_limits(Limits::new().with_max_output(budget as u64));
+    const FRAME: usize = 1000 + 4;
+    for _ in 0..(OUT_COMPACT + 2).div_ceil(FRAME) {
+        conn.send_binary(&[7; 1000]).unwrap();
     }
-    let total = conn.output().len();
-    conn.advance_output(70_000).unwrap();
-    assert_eq!(conn.output().len(), total - 70_000);
+    let wire = conn.output().to_vec();
+    let base = conn.output().as_ptr();
+    conn.advance_output(OUT_COMPACT).unwrap();
+    assert_eq!(conn.output().as_ptr(), base.wrapping_add(OUT_COMPACT));
+    let written = (OUT_COMPACT + 1).max(wire.len() / 2 + 1);
+    conn.advance_output(written - OUT_COMPACT).unwrap();
+    assert_eq!(conn.output(), &wire[written..]);
+    assert_eq!(
+        conn.output().as_ptr(),
+        base,
+        "prefix retained past both thresholds"
+    );
+    // Fill again while the suffix is still queued.
+    for _ in 0..(budget - conn.buffered_output()) / FRAME {
+        conn.send_binary(&[3; 1000]).unwrap();
+    }
+    assert_eq!(conn.send_binary(&[3; 1000]), Err(WsError::OutputFull));
+    assert!(conn.output().starts_with(&wire[written..]));
+    assert!(conn.buffered_output() <= budget);
+    assert!(
+        conn.memory_in_use()
+            <= 2 * (budget + usize::try_from(Limits::CONTROL_HEADROOM).unwrap()) + OUT_COMPACT
+    );
     conn.advance_output(usize::MAX).unwrap();
     assert!(conn.output().is_empty());
 }

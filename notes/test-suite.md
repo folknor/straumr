@@ -226,16 +226,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 # WebSocket
 
-## TST-107 - Tests of WebSocket know private batch sizes
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Tests depend on private batch and buffer choices.** tests/memory.rs repeats the output compaction slack of 64 KiB and counts it in a loop that never advances output, so that loop cannot exercise compaction. Add a partial-drain case and calculate the bound in a crate-local test with access to OUT_COMPACT. 
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Tests repeat the numbers they aim to exercise.** `ending/tests.rs` LATE, `tests/blocking_driver.rs` CLOSING, the paused closing cases and diagnostics' 6000 and 60000 ms encode current defaults. `tests/async_driver/closing.rs` sweeps 56 through 72 around the private TURN of 64 and separately divides by 64. A budget change can silently move the boundary outside the sweep. Ending tests repeat SEARCH_READ. Use the public constants for dependent expectations, move private boundary sweeps into crate tests or configure explicit local budgets, and keep independent pins for the actual public promises. The guide's 1 KiB minimum search charge is not checked by the close_search getter alone. Check it against SEARCH_READ.
-
 ## TST-108 - The audit of allocations sees less than it claims
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
