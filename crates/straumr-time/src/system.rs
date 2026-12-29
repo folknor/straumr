@@ -29,6 +29,19 @@ use straumr_base::{
 pub struct SystemClock;
 
 impl SystemClock {
+    /// A cancellable, one-shot callback for a queue with no polling task.
+    /// Also wakes on keeper failure. The caller checks the time again.
+    #[doc(hidden)]
+    pub fn register(at: Instant, waker: Waker) -> io::Result<Box<dyn Send>> {
+        let mut sleep = SystemSleep::until(at);
+        // real-time: system timer admission and refusal cooldown.
+        let _started = TIMERS.start(Instant::now());
+        if !TIMERS.enter(&mut sleep.key, at, waker) {
+            return Err(io::Error::other("timer thread unavailable"));
+        }
+        Ok(Box::new(sleep))
+    }
+
     /// One handle for everybody.
     #[must_use]
     pub fn shared() -> &'static Arc<dyn Clock> {
@@ -141,7 +154,7 @@ impl Timers {
     /// Whether the thread sees to it.
     fn enter(&self, sleep: &mut Option<(Instant, u64)>, at: Instant, waker: Waker) -> bool {
         let mut state = self.state.lock();
-        if state.keeper != Keeper::Running {
+        if !matches!(state.keeper, Keeper::Running | Keeper::Starting) {
             drop(state);
             crate::discard_foreign(waker);
             return false;
@@ -176,9 +189,13 @@ impl Timers {
                 let until = Instant::now() + RETRY;
                 let mut state = self.0.state.lock();
                 state.keeper = Keeper::Refused(until);
-                if state.fallback.is_none() {
-                    state.fallback = Some(until - RETRY);
-                    drop(state);
+                // Queue callbacks may have registered while startup was in flight.
+                let due = std::mem::take(&mut state.due);
+                let first = state.fallback.is_none();
+                state.fallback.get_or_insert(until - RETRY);
+                drop(state);
+                crate::foreign(|| wake_all(due.into_values()));
+                if first {
                     transition(straumr_diagnostics::Event::TimerFallback);
                 }
             }

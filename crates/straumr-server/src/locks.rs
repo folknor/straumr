@@ -41,6 +41,9 @@ straumr_base::lock_classes! {
     /// Who has a place under a limit, and who waits for one.
     #[cfg(feature = "web")]
     Turns: TurnsLock under [];
+    /// Manual queue time is sampled in FIFO order. Callbacks run unlocked.
+    #[cfg(feature="web")]
+    QueueTime: QueueTimeLock under [Turns];
     /// The connections that wait on the poller.
     #[cfg(feature = "web")]
     Table: TableLock under [];

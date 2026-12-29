@@ -1,11 +1,8 @@
 //! A limit on how much of an application runs at once, whose callers can wait
 //! their turn.
-use super::{Reply, Threads};
-use crate::{
-    failure::shown,
-    locks::TurnsLock,
-    time::{Deadline, MAX_WAIT},
-};
+mod timers;
+use super::Reply;
+use crate::{failure::shown, locks::TurnsLock, time::Deadline};
 use futures_lite::future::block_on;
 use std::{
     collections::BTreeMap,
@@ -18,9 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::{
-    RankedGuard, Signal,
+    RankedGuard,
     wakers::{CallerWaker, wake_all},
 };
+pub use timers::ManualQueueClock;
 
 /// So many at once, and the others wait or are turned away. A clone is the same
 /// limit, so it can be shared: by several routes, see
@@ -31,9 +29,8 @@ use straumr_base::{
 /// Whoever has waited longest gets the next place. Nobody who comes later takes
 /// it, also if the one it went to is slow to pick it up. The timeout is for the
 /// wait until then. It goes by the system's clock and not by the
-/// [`Clocks`](crate::Clocks) of a server, since several may share the limit. One
-/// thread of the process keeps the time for as long as anybody waits with a
-/// timeout.
+/// [`Clocks`](crate::Clocks) of a server, since several may share the limit. All limits share the process timer queue by default.
+/// [`Self::with_queue_clock`] allows explicit control over time.
 ///
 /// An upload that is received before its call waits, see
 /// [`App::collected_route`](super::App::collected_route), counts as one that
@@ -52,14 +49,8 @@ struct Shared {
     /// How many may wait. None do if there is no time or no place to wait for.
     queue: usize,
     timeout: Duration,
-    /// Where the keeper runs. It has no place under any limit. Outside of tests these are
-    /// those of the process, and that is no setting: there is one keeper at most for each limit,
-    /// it runs nothing of the application's, and the limit can be that of several servers, none
-    /// of whose threads would be the right ones.
-    threads: Threads,
+    clock: Option<ManualQueueClock>,
     line: TurnsLock<Line>,
-    /// For the keeper: nobody waits any more.
-    empty: Signal,
 }
 /// Whoever has a place and whoever waits. Each place that is taken belongs to
 /// one [`Place`], or to a grant that its caller has not collected yet. While
@@ -78,49 +69,39 @@ struct Line {
     /// In the order they came. All have the same time, so the first is also
     /// the next to run out of it.
     waiting: BTreeMap<u64, Waiter>,
-    /// The keeper is there, and looks at the line again before it goes.
-    kept: bool,
+    // Timer cancellation takes other locks. Drain after unlocking.
+    retired: Vec<timers::Registration>,
 }
 struct Waiter {
     // Once removed from the line, only the waiting future retains the outcome.
     outcome: Arc<OnceLock<Outcome>>,
     end: Deadline,
     waker: CallerWaker,
+    timer: Option<timers::Registration>,
 }
 enum Outcome {
     Granted,
     Late,
+    Stopped,
 }
 impl Line {
-    /// Turn away whoever is late. Nobody has a place by an old look at the
-    /// clock, so this comes first in everything, with the time as it is now that
-    /// the line is locked. None if nobody waits, which is most of the time, and takes no look
-    /// at the clock.
-    ///
-    /// The lock itself stays, also where a place is free. Who has one, who has been granted one
-    /// and does not know yet, who waits and whose upload is under way have to add up, so a count
-    /// beside the lock could not give a place away. A request that finds one takes the lock
-    /// twice, and all that a limit costs it is less than a fiftieth of the request.
-    fn expire(&mut self, wakes: &mut Vec<CallerWaker>) -> Option<Instant> {
-        if self.waiting.is_empty() {
-            return None;
-        }
-        // real-time: one limit can be that of several servers, each with a clock of its own.
-        let now = Instant::now();
+    /// Settle ties in FIFO order using the clock sampled with the line locked.
+    fn expire(&mut self, now: Instant, wakes: &mut Vec<CallerWaker>) {
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now)
         {
             let waiter = first.remove();
             assert!(waiter.outcome.set(Outcome::Late).is_ok());
+            self.retired.extend(waiter.timer);
             wakes.push(waiter.waker);
         }
-        Some(now)
     }
     /// A place is given back, and goes to the first who waits.
-    fn release(&mut self, wakes: &mut Vec<CallerWaker>) {
-        self.expire(wakes);
+    fn release(&mut self, now: Instant, wakes: &mut Vec<CallerWaker>) {
+        self.expire(now, wakes);
         if let Some((_, waiter)) = self.waiting.pop_first() {
             assert!(waiter.outcome.set(Outcome::Granted).is_ok());
+            self.retired.extend(waiter.timer);
             wakes.push(waiter.waker);
         } else {
             self.taken -= 1;
@@ -140,34 +121,11 @@ impl Shared {
         self.line.lock()
     }
     /// Unlock the line and wake whom that concerns.
-    fn tell(&self, line: RankedGuard<'_, Line>, wakes: Vec<CallerWaker>) {
-        if line.kept && line.waiting.is_empty() {
-            self.empty.notify_one();
-        }
+    fn tell(&self, mut line: RankedGuard<'_, Line>, wakes: Vec<CallerWaker>) {
+        let timers = std::mem::take(&mut line.retired);
         drop(line);
+        drop(timers);
         wake_all(wakes);
-    }
-    fn watch(&self) {
-        loop {
-            let mut wakes = Vec::new();
-            let mut line = self.line();
-            loop {
-                let now = line.expire(&mut wakes);
-                if !wakes.is_empty() {
-                    break;
-                }
-                let first = line.waiting.first_key_value();
-                let Some((now, (_, first))) = now.zip(first) else {
-                    line.kept = false;
-                    return;
-                };
-                let left = first.end.step(now).unwrap_or(MAX_WAIT);
-                // real-time: as in `expire`.
-                let woken = self.empty.wait_timeout(line, left);
-                line = woken.0;
-            }
-            self.tell(line, wakes);
-        }
     }
 }
 
@@ -183,17 +141,30 @@ impl Concurrency {
     /// free is given at once, whatever the other two are.
     #[must_use]
     pub fn with_queue(parallel: usize, waiting: usize, timeout: Duration) -> Self {
-        Self::on(Threads::shared(), parallel, waiting, timeout)
+        Self::on(None, parallel, waiting, timeout)
     }
-    fn on(threads: Threads, parallel: usize, waiting: usize, timeout: Duration) -> Self {
+    /// Use a manually advanced scheduler shared by the supplied clock's clones.
+    pub fn with_queue_clock(
+        clock: ManualQueueClock,
+        parallel: usize,
+        waiting: usize,
+        timeout: Duration,
+    ) -> Self {
+        Self::on(Some(clock), parallel, waiting, timeout)
+    }
+    fn on(
+        clock: Option<ManualQueueClock>,
+        parallel: usize,
+        waiting: usize,
+        timeout: Duration,
+    ) -> Self {
         let none = parallel == 0 || timeout.is_zero();
         Self(Arc::new(Shared {
             parallel,
             queue: if none { 0 } else { waiting },
             timeout,
-            threads,
+            clock,
             line: TurnsLock::default(),
-            empty: Signal::new(),
         }))
     }
     /// Take a place, or wait for one. It needs no particular executor. Dropped
@@ -258,7 +229,7 @@ impl Concurrency {
         let shared = &self.0;
         let mut wakes = Vec::new();
         let mut line = shared.line();
-        line.expire(&mut wakes);
+        line.expire(shared.now(), &mut wakes);
         let free = shared.has_room(&line) && line.bodies < shared.capacity();
         if free {
             line.arriving += 1;
@@ -287,7 +258,7 @@ impl Drop for Place {
         let shared = &self.0.0;
         let mut wakes = Vec::new();
         let mut line = shared.line();
-        line.release(&mut wakes);
+        line.release(shared.now(), &mut wakes);
         shared.tell(line, wakes);
     }
 }
@@ -375,29 +346,17 @@ impl Future for Turn<'_> {
         let mut waker = CallerWaker::new(cx.waker());
         let limit = self.limit;
         let shared = &limit.0;
-        // Reserving may start a system thread. Recheck admission and the
-        // keeper after that unlocked interval, even if reservation failed.
-        // A spare reservation returns to the pool after tell unlocks.
-        let mut reservation = None;
-        let (mut line, wakes) = loop {
-            let mut wakes = Vec::new();
-            let mut line = shared.line();
-            line.expire(&mut wakes);
-            if self.ticket.is_some()
-                || line.taken < shared.parallel
-                || self.is_refused(&line)
-                || line.kept
-                || shared.timeout == Duration::MAX
-                || reservation.is_some()
-            {
-                break (line, wakes);
-            }
-            shared.tell(line, wakes);
-            reservation = Some(shared.threads.reserve());
-        };
+        let mut wakes = Vec::new();
+        let mut line = shared.line();
+        let now = shared.now();
+        line.expire(now, &mut wakes);
+        let mut arm = None;
         let done = if let Some(Ticket { id, outcome }) = &self.ticket {
             match outcome.get() {
                 Some(Outcome::Granted) => Poll::Ready(Ok(self.granted())),
+                Some(Outcome::Stopped) => Poll::Ready(Err(NoPlace::NoThread(Arc::new(
+                    io::Error::other("timer stopped"),
+                )))),
                 Some(Outcome::Late) => Poll::Ready(Err(NoPlace::TimedOut)),
                 None => {
                     #[expect(
@@ -417,26 +376,11 @@ impl Future for Turn<'_> {
         } else if self.is_refused(&line) {
             Poll::Ready(Err(NoPlace::Full))
         } else {
-            // Install the keeper and its first waiter under the same lock. A
-            // thread was reserved if the wait is timed and had none.
-            if !line.kept
-                && let Some(reserved) = reservation.take()
-            {
-                let thread = match reserved {
-                    Ok(thread) => thread,
-                    Err(error) => {
-                        shared.tell(line, wakes);
-                        return Poll::Ready(Err(NoPlace::NoThread(Arc::new(error))));
-                    }
-                };
-                let keeper = Arc::clone(shared);
-                thread.run(Box::new(move || keeper.watch()));
-                line.kept = true;
-            }
             let id = line.joined;
             line.joined += 1;
             // real-time: as in `expire`. Read here, whoever comes later also ends later.
-            let end = Deadline::after(Instant::now(), shared.timeout);
+            let end = Deadline::after(now, shared.timeout);
+            arm = end.instant().map(|at| (id, at));
             self.arrive(&mut line);
             // With the ticket, so that nobody who waits is without.
             if matches!(self.stake, Stake::Unread) {
@@ -448,6 +392,7 @@ impl Future for Turn<'_> {
                 id,
                 Waiter {
                     end,
+                    timer: None,
                     waker,
                     outcome: outcome.clone(),
                 },
@@ -459,6 +404,24 @@ impl Future for Turn<'_> {
             self.ticket = None;
         }
         shared.tell(line, wakes);
+        if let Some((id, at)) = arm {
+            // Startup, inline expiry and cancellation can all run other code.
+            let registration = shared.register(id, at);
+            let mut line = shared.line();
+            if let Some(waiter) = line.waiting.get_mut(&id) {
+                match registration {
+                    Ok(timer) => waiter.timer = Some(timer),
+                    Err(error) => {
+                        let old = line.waiting.remove(&id);
+                        drop(line);
+                        drop(old);
+                        self.ticket = None;
+                        return Poll::Ready(Err(NoPlace::NoThread(Arc::new(error))));
+                    }
+                }
+            }
+            drop(line);
+        }
         done
     }
 }
@@ -478,7 +441,7 @@ impl Drop for Turn<'_> {
         let mut line = shared.line();
         let waiter = line.waiting.remove(&id);
         if let Some(Outcome::Granted) = outcome.get() {
-            line.release(&mut wakes);
+            line.release(shared.now(), &mut wakes);
         }
         shared.tell(line, wakes);
         drop(waiter);
@@ -625,7 +588,7 @@ mod tests {
         drop((place, c));
         assert_eq!(counts(&limit), (0, 0, 0));
         // No time was to be kept.
-        assert!(!limit.0.line().kept);
+        assert!(limit.0.line().retired.is_empty());
     }
 
     #[test]
@@ -649,17 +612,16 @@ mod tests {
     /// The last to poll it is woken.
     #[test]
     fn waiting_turns_keep_their_own_expired_outcomes() {
-        let limit = Concurrency::with_queue(1, 1, Duration::MAX);
+        let mut at = Instant::now();
+        let clock = ManualQueueClock::new(at);
+        let limit = Concurrency::with_queue_clock(clock.clone(), 1, 1, SHORT);
         let place = limit.acquire_blocking().unwrap();
         let bell = Arc::default();
         let mut old = Vec::new();
         for _ in 0..128 {
             old.push(join(&limit, &bell));
-            let mut line = limit.0.line();
-            line.waiting.first_entry().unwrap().get_mut().end = Deadline::at(Instant::now());
-            let mut wakes = Vec::new();
-            line.expire(&mut wakes);
-            limit.0.tell(line, wakes);
+            at += SHORT;
+            clock.advance_to(at);
             assert_eq!(counts(&limit), (1, 0, 0));
         }
         drop(place);
@@ -686,7 +648,31 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_ends_on_time_and_the_keeper_with_the_last_one() {
+    fn many_limits_expire_together_without_repolling() {
+        let start = Instant::now();
+        let clock = ManualQueueClock::new(start);
+        let limits: Vec<_> = (0..128)
+            .map(|_| Concurrency::with_queue_clock(clock.clone(), 1, 2, SHORT))
+            .collect();
+        let places: Vec<_> = limits
+            .iter()
+            .map(|l| l.acquire_blocking().unwrap())
+            .collect();
+        let bell = Arc::<Bell>::default();
+        let turns: Vec<_> = limits
+            .iter()
+            .flat_map(|l| [join(l, &bell), join(l, &bell)])
+            .collect();
+        assert_eq!(clock.pending(), 256);
+        clock.advance_to(start + SHORT);
+        assert_eq!(bell.rung(), 256);
+        assert_eq!(clock.pending(), 0);
+        assert!(limits.iter().all(|l| counts(l) == (1, 0, 0)));
+        drop((turns, places));
+    }
+
+    #[test]
+    fn a_wait_ends_on_time_and_cancellation_disarms_it() {
         let limit = Concurrency::with_queue(1, 2, SHORT);
         for _ in 0..2 {
             let place = limit.acquire_blocking().unwrap();
@@ -703,20 +689,13 @@ mod tests {
             assert_eq!(counts(&limit), (1, 0, 0));
             drop(place);
         }
-        // One that waits for hours goes as soon as nobody else does.
-        let limit = Concurrency::with_queue(1, 1, Duration::from_secs(9999));
+        let clock = ManualQueueClock::new(Instant::now());
+        let limit = Concurrency::with_queue_clock(clock.clone(), 1, 1, Duration::from_secs(9999));
         let place = limit.acquire_blocking().unwrap();
         let turn = join(&limit, &Arc::default());
-        assert!(limit.0.line().kept);
+        assert_eq!(clock.pending(), 1);
         drop(turn);
-        let start = Instant::now();
-        while limit.0.line().kept {
-            assert!(
-                start.elapsed() < straumr_test_support::patience(),
-                "the keeper stays"
-            );
-            thread::yield_now();
-        }
+        assert_eq!(clock.pending(), 0);
         drop(place);
     }
 
@@ -858,9 +837,10 @@ mod tests {
 
     #[test]
     fn without_a_thread_to_keep_the_time_nobody_waits() {
-        let threads = Threads::default();
-        threads.set_barren(true);
-        let limit = Concurrency::on(threads.clone(), 1, 5, straumr_test_support::patience());
+        let clock = ManualQueueClock::new(Instant::now());
+        clock.refuse(true);
+        let limit =
+            Concurrency::with_queue_clock(clock.clone(), 1, 5, straumr_test_support::patience());
         let place = limit.acquire_blocking().unwrap();
         let error = now(&limit).unwrap().unwrap_err();
         let cause = std::error::Error::source(&error).unwrap();
@@ -875,7 +855,7 @@ mod tests {
         ));
         assert_eq!(counts(&limit), (1, 0, 0));
         // The next one finds a keeper again.
-        threads.set_barren(false);
+        clock.refuse(false);
         let turn = join(&limit, &Arc::default());
         drop((place, turn));
         assert_eq!(counts(&limit), (0, 0, 0));
@@ -922,7 +902,7 @@ mod tests {
         let _a = join(&limit, &bad);
         let _b = join(&limit, &good);
         let start = Instant::now();
-        while good.rung() == 0 || limit.0.line().kept {
+        while good.rung() == 0 || bad.rung() == 0 {
             assert!(
                 start.elapsed() < straumr_test_support::patience(),
                 "nobody keeps the time"

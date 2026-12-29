@@ -1,0 +1,113 @@
+//! Timer callbacks run without a scheduler lock. A queue may sample its clock
+//! under its own lock since both clock implementations are internal.
+use super::*;
+use crate::locks::QueueTimeLock;
+use std::task::{Wake, Waker};
+
+pub(super) type Registration = Box<dyn Send>;
+
+/// A queue clock driven explicitly, shared by all limits given a clone.
+/// Advancing it settles due waits even if their tasks have stopped polling.
+#[derive(Clone)]
+pub struct ManualQueueClock(Arc<QueueTimeLock<Manual>>);
+struct Manual {
+    now: Instant,
+    due: BTreeMap<(Instant, u64), Waker>,
+    next: u64,
+    #[cfg(test)]
+    refuse: bool,
+}
+impl ManualQueueClock {
+    pub fn new(now: Instant) -> Self {
+        Self(Arc::new(QueueTimeLock::new(Manual {
+            now,
+            due: BTreeMap::new(),
+            next: 0,
+            #[cfg(test)]
+            refuse: false,
+        })))
+    }
+
+    /// Move forward to an instant. Earlier readings have no effect.
+    pub fn advance_to(&self, at: Instant) {
+        let mut clock = self.0.lock();
+        clock.now = clock.now.max(at);
+        let mut wakes = Vec::new();
+        while clock
+            .due
+            .first_key_value()
+            .is_some_and(|(k, _)| k.0 <= clock.now)
+        {
+            if let Some((_, waker)) = clock.due.pop_first() {
+                wakes.push(waker);
+            }
+        }
+        drop(clock);
+        wake_all(wakes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn refuse(&self, on: bool) {
+        self.0.lock().refuse = on;
+    }
+    /// The number of timers currently registered across all attached limits.
+    pub fn pending(&self) -> usize {
+        self.0.lock().due.len()
+    }
+}
+struct Cancel(ManualQueueClock, (Instant, u64));
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        let old = self.0.0.lock().due.remove(&self.1);
+        drop(old);
+    }
+}
+
+struct Due(std::sync::Weak<Shared>, u64);
+impl Wake for Due {
+    fn wake(self: Arc<Self>) {
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        let mut line = shared.line();
+        let mut wakes = Vec::new();
+        line.expire(shared.now(), &mut wakes);
+        // System timers also wake on keeper exit. A waiter left over
+        // after expiry then has no timer and must not wait indefinitely.
+        if let Some(waiter) = line.waiting.remove(&self.1) {
+            let _settled = waiter.outcome.set(Outcome::Stopped);
+            wakes.push(waiter.waker);
+            line.retired.extend(waiter.timer);
+        }
+        shared.tell(line, wakes);
+    }
+}
+impl Shared {
+    pub(super) fn now(&self) -> Instant {
+        match &self.clock {
+            Some(clock) => clock.0.lock().now,
+            // real-time: shared queue deadlines run on the system timer service.
+            None => Instant::now(),
+        }
+    }
+    pub(super) fn register(self: &Arc<Self>, id: u64, at: Instant) -> io::Result<Registration> {
+        let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
+        let Some(clock) = &self.clock else {
+            return straumr_time::SystemClock::register(at, wake);
+        };
+        let mut state = clock.0.lock();
+        #[cfg(test)]
+        if state.refuse {
+            return Err(io::Error::other("timer refused"));
+        }
+        if state.now >= at {
+            drop(state);
+            wake.wake();
+            return Ok(Box::new(()));
+        }
+        state.next += 1;
+        let key = (at, state.next);
+        state.due.insert(key, wake);
+        Ok(Box::new(Cancel(clock.clone(), key)))
+    }
+}

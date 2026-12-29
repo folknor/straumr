@@ -46,11 +46,5 @@ place is said in the hygiene accounts.
 
 # Threads and processes
 
-## WAIT-051 - Every limit with a queue has a thread and a clock of its own
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**One keeper thread per active timed limit and a hidden clock.** `Concurrency::with_queue` picks `Threads::shared`. Each distinct limit with a timed queue can reserve a keeper, outside the app worker limit. `Line::expire`, `Turn::poll` and `Shared::watch` use system time and a condition variable. The reason for independence from any one server clock is sound. It does not require a private timer thread and an unselectable clock per limit. Give the limit its own timer service, shared by default, with an explicit clock and scheduler for tests. Keep time ordering under the line lock without invoking application clocks there, for example by having the timer owner serialize joins and expiry. Check thread count across many active limits, FIFO ties, failed timer admission and expiry with no repoll. Today unit tests edit waiter deadlines under the lock or wait out SHORT, and `tests/concurrency.rs::a_wait_that_takes_too_long_is_a_503` waits 150 ms. The existing real-clock lint permits these annotated reads.
-
 # Queues without a bound
 

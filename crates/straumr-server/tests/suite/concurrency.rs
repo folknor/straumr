@@ -156,19 +156,22 @@ impl Over for Request {
 
 #[test]
 fn a_wait_that_takes_too_long_is_a_503() {
-    let limit = Concurrency::with_queue(1, 9, SHORT);
+    let start = Instant::now();
+    let clock = straumr_server::web::ManualQueueClock::new(start);
+    let limit = Concurrency::with_queue_clock(clock.clone(), 1, 9, SHORT);
     let place = limit.acquire_blocking().unwrap();
     let mut app = App::default();
     app.sync_route(Method::GET, "/", BodyLimit(0), &limit, |_| {
         Response::new(FinalStatus::NO_CONTENT)
     });
     let server = Running::start(Server::new(app));
-    let start = Instant::now();
     let mut peers = [server.send(get("/")), server.send(get("/"))];
+    eventually("both queue timers", || clock.pending() == 2);
+    clock.advance_to(start + SHORT);
     for peer in &mut peers {
         status(peer, 503);
     }
-    assert!(start.elapsed() >= SHORT);
+    assert_eq!(clock.pending(), 0);
     drop(place);
     status(&mut server.send(get("/")), 204);
     server.finish();

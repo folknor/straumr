@@ -80,7 +80,7 @@ pub use app::{App, Next, RewriteError};
 pub use body::{BlockingBody, Body, BodyWatch};
 use body::{Demand, Incoming, Packet, Piece};
 pub use build::RequestBuilder;
-pub use concurrency::{Concurrency, NoPlace, Place};
+pub use concurrency::{Concurrency, ManualQueueClock, NoPlace, Place};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
 pub use refusal::Refusal;
