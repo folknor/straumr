@@ -481,11 +481,9 @@ mod policy_tests {
 mod tests {
     use crate::*;
     use futures_lite::future;
-    use std::{
-        sync::Arc,
-        task::Poll,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
+    #[cfg(feature = "high-level-client")]
+    use std::{sync::Arc, task::Poll};
     fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
         future::block_on(target.connect(connector))
     }

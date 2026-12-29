@@ -345,7 +345,7 @@ mod tests {
     fn a_lost_producer_wakes_a_registered_waiter() {
         let (send, receive) = channel::<()>();
         let ended = Arc::new(AtomicBool::new(false));
-        let done = ended.clone();
+        let done = Arc::clone(&ended);
         inside(async move {
             assert_eq!(
                 receive.take().await.unwrap_err().kind(),

@@ -432,13 +432,13 @@ mod tests {
         };
         let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
         let gate = Arc::new(Barrier::new(2));
-        let worker = gate.clone();
+        let worker = Arc::clone(&gate);
         let observer = DialWaitObserver::new(move |_| {
             worker.wait();
             worker.wait();
         });
         let called = Arc::new(AtomicBool::new(false));
-        let record = called.clone();
+        let record = Arc::clone(&called);
         let mut request = Box::pin(DnsPool::ask(
             pool.0.try_take().unwrap(),
             observer,

@@ -536,7 +536,7 @@ mod tests {
                     ))));
                 }
                 assert!(live.fetch_add(1, Ordering::Relaxed) < LIVE);
-                let hold = Held(live.clone());
+                let hold = Held(Arc::clone(&live));
                 Box::pin(async move {
                     let _held = hold;
                     pending().await
