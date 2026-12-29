@@ -836,7 +836,14 @@ impl Client {
                 .flatten();
             // The pool gave out a connection on the same time as `total`.
             let started = reserve
-                .start(admitted.request, admitted.host, connect_end, total.end())
+                .start(
+                    admitted.request,
+                    admitted.host,
+                    session::Deadlines {
+                        connect: connect_end,
+                        total: total.end(),
+                    },
+                )
                 .await;
             let (mut head, reader) = match started {
                 Ok(answer) => answer,

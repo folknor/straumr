@@ -46,7 +46,7 @@ impl H2Engine {
         self.connection
     }
     fn tick_at(&mut self, now: Instant) -> Result<Deadline> {
-        self.tick(now, now)
+        self.tick(PollInterval::at(now))
     }
 }
 
@@ -318,7 +318,7 @@ impl Engine for H2Engine {
         self.conn.awaiting_ping() && self.ping_end.is_some_and(|end| end.passed(now))
     }
 
-    fn tick(&mut self, asked: Instant, now: Instant) -> Result<Deadline> {
+    fn tick(&mut self, PollInterval { asked, now }: PollInterval) -> Result<Deadline> {
         if !self.conn.awaiting_ping() {
             self.ping_end = None;
         }

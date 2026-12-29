@@ -22,7 +22,7 @@ fn a_failed_connection_is_retired_before_its_exchange_is_released() {
     let mut call = w.sent(first, Body::empty());
     assert!(w.released_first(&mut call, |w| {
         let late = w.now + w.work.session.cfg.head_timeout;
-        assert!(w.work.session.judge(late, late).unwrap().acted);
+        assert!(w.work.session.judge(PollInterval::at(late)).unwrap().acted);
     }));
     assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
     assert!(w.entry.reserve().is_none());
@@ -124,8 +124,14 @@ fn a_lost_pump_answers_every_queued_request() {
     let request = Request::get("http://example.test/").unwrap();
     let host = OriginHost::from_url(request.url.clone()).unwrap();
     let pipe = first.pipe();
-    let mut late: Sending =
-        Box::pin(first.start(request, host, Deadline::at(now), Deadline::at(now)));
+    let mut late: Sending = Box::pin(first.start(
+        request,
+        host,
+        Deadlines {
+            connect: Deadline::at(now),
+            total: Deadline::at(now),
+        },
+    ));
     let Poll::Ready(Err(error)) = poll(&mut late) else {
         panic!("an answer")
     };
@@ -318,7 +324,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         };
         let mut now = start;
         while now < start + limit {
-            assert!(!s.judge(now, now).unwrap().acted);
+            assert!(!s.judge(PollInterval::at(now)).unwrap().acted);
             assert!(!s.take(now));
             now = (now + step).min(start + limit);
             s.received(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0], now)
@@ -328,7 +334,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
             }
         }
         assert!(s.wire.output().len() >= OUTPUT_HIGH_WATER);
-        assert!(s.judge(now, now).unwrap().acted);
+        assert!(s.judge(PollInterval::at(now)).unwrap().acted);
         assert!(s.take(now));
         let error = call.answer().err().expect("an error");
         assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
@@ -365,7 +371,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
     let late = start + s.cfg.idle_timeout;
     s.received(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'a'], late)
         .unwrap();
-    assert!(s.judge(late, late).unwrap().acted);
+    assert!(s.judge(PollInterval::at(late)).unwrap().acted);
     assert!(s.cap.drained());
     assert_eq!(s.active.len(), 1);
 
@@ -384,7 +390,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
     assert!(!s.take(start));
     let late = start + s.cfg.idle_timeout;
     s.written(s.wire.output().len(), late);
-    s.judge(late, late).unwrap();
+    s.judge(PollInterval::at(late)).unwrap();
     assert!(!s.cap.drained());
 }
 
@@ -527,8 +533,10 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let mut send = std::pin::pin!(reservation.start(
         Request::get("http://example.test/").unwrap(),
         OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
-        Deadline::NEVER,
-        Deadline::at(late + timeout),
+        Deadlines {
+            connect: Deadline::NEVER,
+            total: Deadline::at(late + timeout)
+        },
     ));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(send.as_mut().poll(&mut cx).is_pending());

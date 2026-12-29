@@ -144,7 +144,14 @@ fn queued_as(r: Reservation, end: Deadline, body: Body, expect: bool) -> Call {
     request.expect_continue = expect;
     let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
     let (pipe, place) = (r.pipe(), r.place());
-    let mut sending: Sending = Box::pin(r.start(request, host, end, end));
+    let mut sending: Sending = Box::pin(r.start(
+        request,
+        host,
+        Deadlines {
+            connect: end,
+            total: end,
+        },
+    ));
     assert!(poll(&mut sending).is_pending());
     Call {
         pipe,

@@ -292,7 +292,7 @@ fn an_upload_goes_on_until_its_last_byte_is_written() {
     };
     let (mut w, mut call) = stuck();
     let late = w.now + w.work.session.cfg.idle_timeout;
-    assert!(w.work.session.judge(late, late).unwrap().acted);
+    assert!(w.work.session.judge(PollInterval::at(late)).unwrap().acted);
     assert_eq!(call.refusal(), ErrorKind::IdleTimeout);
 
     let (mut w, mut call) = stuck();
@@ -459,7 +459,7 @@ fn h2_partial_data_keeps_only_its_own_exchange_alive() {
     for bytes in [&[0, 0, 1, b'a'][..], b"b", b"c"] {
         now += step;
         s.received(bytes, now).unwrap();
-        s.judge(now, now).unwrap();
+        s.judge(PollInterval::at(now)).unwrap();
     }
     assert_eq!(
         s.active.keys().map(|id| id.value()).collect::<Vec<_>>(),
@@ -487,14 +487,14 @@ fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
         now += idle;
         s.written(n, now);
         let x = s.active.values().next().unwrap();
-        assert_eq!(x.patience().0, Deadline::after(now, idle));
+        assert_eq!(x.patience().end, Deadline::after(now, idle));
         assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
     }
     // The next write, of a PING acknowledgement, buys no more time.
     now += idle;
     s.received(&PING, now).unwrap();
     s.written(s.wire.output().len(), now);
-    assert!(s.judge(now, now).unwrap().acted);
+    assert!(s.judge(PollInterval::at(now)).unwrap().acted);
     assert_eq!(call.refusal(), ErrorKind::IdleTimeout);
 }
 
@@ -524,10 +524,10 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     x.head_end = Deadline::NEVER;
     x.span.ahead = 0;
     let idle = s.cfg.idle_timeout;
-    assert_eq!(x.patience().0, Deadline::after(w.now, idle));
+    assert_eq!(x.patience().end, Deadline::after(w.now, idle));
     let later = Deadline::after(w.now, idle * 2);
     x.written(12, later);
-    assert_eq!(x.patience().0, later, "the write is progress");
+    assert_eq!(x.patience().end, later, "the write is progress");
     assert!(!progress.upload_complete());
     assert!(x.span.end.is_some());
     x.written(1, Deadline::NEVER);

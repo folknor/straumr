@@ -309,18 +309,24 @@ impl<Upload: Copy> Exchange<Upload> {
         }
     }
     /// How long the exchange may go on without progress.
-    fn patience(&self) -> (Deadline, ErrorKind) {
-        let mut t = (Deadline::NEVER, ErrorKind::HeadTimeout);
-        if !self.answered {
-            t.0 = self.head_end;
+    fn patience(&self) -> Timed {
+        let head = Timed {
+            end: if self.answered {
+                Deadline::NEVER
+            } else {
+                self.head_end
+            },
+            kind: ErrorKind::HeadTimeout,
+        };
+        // Credit since the last tick starts the idle time again there.
+        if (self.answered || self.uploading()) && self.job.pipe().idle_eligible() {
+            head.earlier(Timed {
+                end: self.idle_end,
+                kind: ErrorKind::IdleTimeout,
+            })
+        } else {
+            head
         }
-        // The reader counts what it took before it shows that nothing is
-        // left. What it took since the last tick starts the time again there.
-        let pipe = self.job.pipe();
-        if (self.answered || self.uploading()) && self.idle_end < t.0 && pipe.idle_eligible() {
-            t = (self.idle_end, ErrorKind::IdleTimeout);
-        }
-        t
     }
 }
 
@@ -334,6 +340,33 @@ struct Backlog {
     byte: Deadline,
     /// There has to be room by then, however steadily it takes a little.
     room: Deadline,
+}
+
+#[derive(Clone, Copy)]
+struct PollInterval {
+    asked: Instant,
+    now: Instant,
+}
+#[cfg(test)]
+impl PollInterval {
+    fn at(now: Instant) -> Self {
+        Self { asked: now, now }
+    }
+}
+
+pub(crate) struct Deadlines {
+    pub connect: Deadline,
+    pub total: Deadline,
+}
+
+struct Timed {
+    end: Deadline,
+    kind: ErrorKind,
+}
+impl Timed {
+    fn earlier(self, other: Self) -> Self {
+        if self.end <= other.end { self } else { other }
+    }
 }
 
 /// What came of [`Session::judge`].
@@ -449,7 +482,7 @@ trait Engine: Send + 'static {
         Ok(None)
     }
     /// As [`Session::judge`].
-    fn tick(&mut self, _asked: Instant, _now: Instant) -> Result<Deadline> {
+    fn tick(&mut self, _interval: PollInterval) -> Result<Deadline> {
         Ok(Deadline::NEVER)
     }
     /// The peer owes a sign of life, and is about to be given up without it.
@@ -872,21 +905,26 @@ impl<E: Engine> Session<E> {
     /// After a failed write the time for the answer is up here too. What has failed then is the
     /// write, whichever limit comes first. That time is the peer's: it does not run while
     /// the pump cannot read because the caller does not.
-    fn judge(&mut self, asked: Instant, now: Instant) -> Result<Verdict> {
+    fn judge(&mut self, interval: PollInterval) -> Result<Verdict> {
+        let asked = interval.asked;
         let queued = self.wire.output().len();
         // No ping can go out on a dead connection, and none be answered.
         let mut next = match self.dead {
             Some(_) => Deadline::NEVER,
-            None => self.wire.tick(asked, now)?,
+            None => self.wire.tick(interval)?,
         };
         let mut failed = Vec::new();
         for (&key, x) in &self.active {
-            let (mut end, kind) = x.patience();
-            if !self.held {
-                end = end.min(x.last_wait);
-            }
+            let timed = x.patience();
+            let end = if self.held {
+                timed.end
+            } else {
+                timed.end.min(x.last_wait)
+            };
             if end.passed(asked) {
-                failed.push((key, kind));
+                // A dead writer owns any expiry while waiting for its last response.
+                let error = self.dead.clone().unwrap_or_else(|| Error::new(timed.kind));
+                failed.push((key, error));
             } else {
                 next = next.min(end);
             }
@@ -906,13 +944,15 @@ impl<E: Engine> Session<E> {
         if self.dead.is_none()
             && let Some(backlog) = &mut self.backlog
         {
-            let end = backlog.byte.min(backlog.room);
+            let Timed { end, kind } = Timed {
+                end: backlog.byte,
+                kind: ErrorKind::IdleTimeout,
+            }
+            .earlier(Timed {
+                end: backlog.room,
+                kind: ErrorKind::HeadTimeout,
+            });
             if end.passed(asked) {
-                let kind = if backlog.byte <= backlog.room {
-                    ErrorKind::IdleTimeout
-                } else {
-                    ErrorKind::HeadTimeout
-                };
                 // Once is enough: the connection takes no more requests.
                 *backlog = Backlog {
                     byte: Deadline::NEVER,
@@ -926,8 +966,7 @@ impl<E: Engine> Session<E> {
                 next = next.min(end);
             }
         }
-        for (key, kind) in failed {
-            let error = self.dead.clone().unwrap_or_else(|| Error::new(kind));
+        for (key, error) in failed {
             self.end(key, None, Err(error));
         }
         Ok(Verdict {
@@ -1472,7 +1511,10 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             if !again || due {
                 unjudged = 0;
                 let verdict = s
-                    .judge(begun, straumr_time::now(clock.as_ref()))
+                    .judge(PollInterval {
+                        asked: begun,
+                        now: straumr_time::now(clock.as_ref()),
+                    })
                     .inspect_err(|_| fault = true)?;
                 if again || verdict.acted {
                     continue;

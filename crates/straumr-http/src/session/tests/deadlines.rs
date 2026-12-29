@@ -44,15 +44,21 @@ fn a_read_during_a_step_starts_the_idle_time_again() {
     let late = w.now + idle * 2;
     let s = &mut w.work.session;
     s.tick(late).unwrap();
-    assert!(!s.judge(late, late).unwrap().acted, "not read yet");
+    assert!(
+        !s.judge(PollInterval::at(late)).unwrap().acted,
+        "not read yet"
+    );
     assert_eq!(take(&mut reader, 1).unwrap(), b"a");
-    assert!(!s.judge(late, late).unwrap().acted, "read just now");
+    assert!(
+        !s.judge(PollInterval::at(late)).unwrap().acted,
+        "read just now"
+    );
     s.tick(late).unwrap();
-    let verdict = s.judge(late, late).unwrap();
+    let verdict = s.judge(PollInterval::at(late)).unwrap();
     assert_eq!(verdict.next, Deadline::after(late, idle));
     assert!(!verdict.acted);
     let late = late + idle;
-    assert!(s.judge(late, late).unwrap().acted);
+    assert!(s.judge(PollInterval::at(late)).unwrap().acted);
     let error = take(&mut reader, 1).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::IdleTimeout);
 }

@@ -955,8 +955,10 @@ impl Reservation {
         self,
         req: Request,
         host: OriginHost,
-        connect_end: Deadline,
-        end: Deadline,
+        Deadlines {
+            connect: connect_end,
+            total: end,
+        }: Deadlines,
     ) -> Result<(Head, Reader)> {
         let Self { hold, last_word } = self;
         let place = Arc::clone(&hold.0);

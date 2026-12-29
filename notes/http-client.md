@@ -142,12 +142,6 @@ Have a queued claim resolve into a granted slot, with only the latter able to se
 
 A `Slot` can be queued, granted, or serving. `wait` returns a detached future with no lifetime tie to the slot. `serve` silently does nothing if the slot is absent from `held`. Split a pending claim from a granted slot, and require a grant for launch. Account for the concurrent dial owner that needs a separately pollable wait handle. A cancelled claim should have a terminal outcome for that handle. I found no production caller that deliberately serves a queued slot.
 
-## CLI-043 - Two instants and two deadlines can be swapped
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Reservation::start` takes adjacent connect and total deadlines. `Engine::tick` takes adjacent instants sampled before and after work. Give the former named fields and pass the latter as one poll interval. `Session::judge` uses the earlier sample to judge the peer and H2 uses the later one to grant a new ping its full time. Swapping them compiles. Make a timed cause carry its deadline through selection instead of minimizing a deadline separately from its reason.
-
 ## CLI-044 - A caller cannot tell why the source of a body failed
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

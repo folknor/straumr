@@ -358,8 +358,10 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
         let mut receive = Box::pin(r.start(
             request,
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
-            Deadline::NEVER,
-            Deadline::after(now, Duration::from_secs(1)),
+            Deadlines {
+                connect: Deadline::NEVER,
+                total: Deadline::after(now, Duration::from_secs(1)),
+            },
         ));
         assert!(receive.as_mut().poll(&mut cx).is_pending());
         readers.push(receive);
