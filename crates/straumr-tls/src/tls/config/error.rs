@@ -258,16 +258,16 @@ impl core::fmt::Display for ConfigError {
                 return write!(
                     f,
                     "record_size_limit must be {} to {} bytes",
-                    super::MIN_RECORD_SIZE_LIMIT,
-                    super::MAX_RECORD_SIZE_LIMIT
+                    crate::tls::limits::MIN_RECORD_SIZE_LIMIT,
+                    crate::tls::limits::MAX_RECORD_SIZE_LIMIT
                 );
             }
             ConfigError::CertificateMessageLimit => {
                 return write!(
                     f,
                     "max_certificate_message must be {} to {} bytes",
-                    super::MIN_CERTIFICATE_MESSAGE,
-                    super::MAX_CERTIFICATE_MESSAGE
+                    crate::tls::limits::MIN_CERTIFICATE_MESSAGE,
+                    crate::tls::limits::MAX_CERTIFICATE_MESSAGE
                 );
             }
             ConfigError::ClientAuthRequired => {
