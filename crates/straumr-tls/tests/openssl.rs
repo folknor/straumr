@@ -503,7 +503,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if case == Case::Legacy {
             assert!(
                 tls.connection()
-                    .tls_exporter(b"test", &[], &mut [0; 16])
+                    .tls_exporter(b"test", None, &mut [0; 16])
                     .is_err()
             );
         }

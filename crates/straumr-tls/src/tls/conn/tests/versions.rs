@@ -363,8 +363,13 @@ fn tls12_no_ems_carries_data_and_exports_nothing() {
     drive_pair(&mut client, &mut server);
     assert!(!client.extended_master_secret().unwrap() && !server.extended_master_secret().unwrap());
     let mut out = [0; 32];
-    assert!(client.tls_exporter(b"test", b"", &mut out).is_err());
-    assert!(server.tls_exporter(b"test", b"", &mut out).is_err());
+    assert_eq!(
+        client.tls_exporter(b"test", None, &mut out),
+        Err(crate::tls::Error::Exporter(
+            crate::tls::ExporterFault::NoExtendedMasterSecret
+        ))
+    );
+    assert!(server.tls_exporter(b"test", None, &mut out).is_err());
     client.send_application_data(b"hello").unwrap();
     server.read_tls(&client.write_tls());
     server.process_new_packets().unwrap();

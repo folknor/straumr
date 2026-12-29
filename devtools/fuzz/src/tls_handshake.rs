@@ -107,7 +107,7 @@ impl Engine {
 
 fn exported(end: &Connection) -> Option<[u8; 32]> {
     let mut out = [0; 32];
-    end.tls_exporter(b"EXPORTER-fuzz", b"", &mut out).ok()?;
+    end.tls_exporter(b"EXPORTER-fuzz", None, &mut out).ok()?;
     Some(out)
 }
 

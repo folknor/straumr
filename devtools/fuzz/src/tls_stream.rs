@@ -577,7 +577,7 @@ impl Run<'_> {
         let world = self.world.borrow();
         let secret = |conn: &Connection| {
             let mut secret = [0; 32];
-            conn.tls_exporter(b"EXPORTER-fuzz", b"", &mut secret)
+            conn.tls_exporter(b"EXPORTER-fuzz", None, &mut secret)
                 .map(|()| secret)
         };
         let own = secret(conn).expect("a new session exports");
@@ -596,8 +596,12 @@ impl Run<'_> {
         if over && self.output.as_ref().is_some_and(|end| *end != Verdict::End) {
             let exported = stream
                 .connection()
-                .tls_exporter(b"EXPORTER-fuzz", b"", &mut [0; 32]);
-            assert_eq!(exported, Err(Error::InappropriateState), "secrets are left");
+                .tls_exporter(b"EXPORTER-fuzz", None, &mut [0; 32]);
+            assert_eq!(
+                exported,
+                Err(Error::Exporter(straumr_tls::tls::ExporterFault::Ended)),
+                "secrets are left"
+            );
         }
         let world = self.world.borrow();
         let spoiled = world.lost.is_some() || world.panicked || world.wire.cut_off();

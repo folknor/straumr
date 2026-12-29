@@ -366,10 +366,19 @@ impl<S: Side> Engine<S> {
     pub(crate) fn tls_exporter(
         &self,
         label: &[u8],
-        context: &[u8],
+        context: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<(), Error> {
-        let established = self.established().ok_or(Error::InappropriateState)?;
+        let established = self.established().ok_or_else(|| {
+            use crate::tls::ExporterFault;
+            Error::Exporter(
+                if matches!(self.phase, Phase::Handshaking(_) | Phase::HandedOff(_)) {
+                    ExporterFault::Handshaking
+                } else {
+                    ExporterFault::Ended
+                },
+            )
+        })?;
         established.export(label, context, out)
     }
 

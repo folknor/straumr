@@ -428,8 +428,14 @@ impl Drop for Brittle {
 fn remembers<S>(stream: &TlsStream<S>) -> bool {
     let exported = stream
         .connection()
-        .tls_exporter(b"EXPORTER-test", b"", &mut [0; 16]);
-    assert!(matches!(exported, Ok(()) | Err(Error::InappropriateState)));
+        .tls_exporter(b"EXPORTER-test", None, &mut [0; 16]);
+    assert!(matches!(
+        exported,
+        Ok(())
+            | Err(Error::Exporter(
+                crate::tls::ExporterFault::Ended | crate::tls::ExporterFault::Handshaking
+            ))
+    ));
     exported.is_ok()
 }
 

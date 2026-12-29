@@ -14,14 +14,17 @@ fn versions() -> [(ClientConfig, ServerConfig); 3] {
 }
 
 fn exports(conn: &Connection) -> Result<(), Error> {
-    conn.tls_exporter(b"EXPORTER-test", b"", &mut [0; 16])
+    conn.tls_exporter(b"EXPORTER-test", None, &mut [0; 16])
 }
 
 /// There is no engine any more, and so none of its secrets. Nothing brings one back.
 fn is_over(conn: &mut Connection) {
     let refused = Err(Error::InappropriateState);
     assert!(!conn.session.is_live());
-    assert_eq!(exports(conn), refused);
+    assert_eq!(
+        exports(conn),
+        Err(Error::Exporter(crate::tls::ExporterFault::Ended))
+    );
     assert_eq!(conn.send(b"x"), refused);
     assert_eq!(conn.request_key_update(), refused);
     assert_eq!(conn.provide_signature(vec![0; 64]), refused);

@@ -602,8 +602,8 @@ impl Connection {
     /// Exports keying material bound to this connection (RFC 8446 §7.5 for
     /// TLS 1.3, RFC 5705 for TLS 1.2). `label` and `context` namespace
     /// the output; `out` is filled with `out.len()` bytes derived from the
-    /// connection's master/exporter secret. An empty `context` means no
-    /// context on TLS 1.2, matching TLS 1.3, which always carries one.
+    /// connection's master/exporter secret. TLS 1.2 distinguishes `None` from
+    /// `Some(&[])`. TLS 1.3 treats both as an empty context.
     /// Returns an error before handshake completion, and once the connection has
     /// failed or was aborted, for its secrets are gone then (RFC 8446 §6). A
     /// [`TlsStream`](crate::TlsStream) that failed and is over gives them up as well. After a
@@ -613,9 +613,17 @@ impl Connection {
     /// handshake, such as `key expansion`, and a context past 65,535 bytes.
     /// [`Error::Exporter`] identifies the invalid argument. It leaves `out`
     /// untouched and the connection usable. Whether anything can be exported is asked first, and
-    /// if not that is [`Error::InappropriateState`], whatever the arguments are.
-    pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.session.live()?.exporter(label, context, out)
+    /// [`crate::tls::ExporterFault`] distinguishes a pending handshake, an ended session and missing EMS.
+    pub fn tls_exporter(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        self.session
+            .live()
+            .map_err(|_| Error::Exporter(crate::tls::ExporterFault::Ended))?
+            .exporter(label, context, out)
     }
 
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /

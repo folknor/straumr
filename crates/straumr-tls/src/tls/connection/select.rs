@@ -219,8 +219,18 @@ impl SessionEngine for ServerSelector {
         // Only a selector that can still build an engine can take input.
         self.pending.is_some()
     }
-    fn exporter(&self, _label: &[u8], _context: &[u8], _out: &mut [u8]) -> Result<(), Error> {
-        Err(Error::InappropriateState)
+    fn exporter(
+        &self,
+        _label: &[u8],
+        _context: Option<&[u8]>,
+        _out: &mut [u8],
+    ) -> Result<(), Error> {
+        use crate::tls::ExporterFault;
+        Err(Error::Exporter(if self.pending.is_some() {
+            ExporterFault::Handshaking
+        } else {
+            ExporterFault::Ended
+        }))
     }
     fn resolve(mut self: Box<Self>) -> Box<dyn SessionEngine> {
         match self.resolved.take() {
@@ -384,7 +394,7 @@ impl SessionEngine for ClientSelector {
     fn is_handshaking(&self) -> bool {
         self.live().is_handshaking()
     }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    fn exporter(&self, label: &[u8], context: Option<&[u8]>, out: &mut [u8]) -> Result<(), Error> {
         self.live().exporter(label, context, out)
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {

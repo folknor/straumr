@@ -92,9 +92,13 @@ impl Keys12 {
         verify_finished(suite, self.master.bytes(), label, hash.as_slice(), body)
     }
 
-    /// RFC 5705 §4. An empty context is none, which that RFC tells apart and RFC 8446 does not.
-    pub(super) fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        let context = (!context.is_empty()).then_some(context);
+    /// RFC 5705 §4. A present empty context includes its two-byte length.
+    pub(super) fn export(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
         tls12_exporter(
             self.hello.suite.hash,
             self.master.bytes(),

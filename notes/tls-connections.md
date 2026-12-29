@@ -328,14 +328,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `ServerCertificates`, `Stapled` and `completion::Shown` rely on positional correspondence between a chain and a separate OCSP vector. TLS 1.3 builds one slot per entry, TLS 1.2 builds zero or one, and missing trailing slots mean absence. Make a presented chain own that relationship from `codec/certificate.rs::CertificateList` onward. Provide iterators and indexed views for PKI and reporting. Keep the CRL attached to the leaf and preserve the distinction between an empty client answer, a missing required certificate and an empty server list.
 
-## HND-057 - The exporter gives one error for several causes, and takes an empty context for none
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The protocol faults already have useful structured fields. The largest remaining loss I saw is state compressed to `Error::InappropriateState`. In `connection/mod.rs::tls_exporter`, `connection/session.rs::live`, `conn/engine.rs::tls_exporter` and `conn/completion.rs::Established::export`, an ended session, an unfinished handshake and completed TLS 1.2 without EMS all reach the same result. Only the unfinished case might become exportable by driving the handshake. Return a typed unavailability reason while preserving availability-before-argument precedence and untouched output. Likewise distinguish unsupported TLS 1.2 key updates from a closed writer and a pending handshake. Preserve the existing typed argument and limit errors.
-
-There is a separate API loss in `Keys12::export`. It converts an empty slice to absence. `prf::ExporterInput` already distinguishes absent from present-empty and `tls12_exporter_branches_and_determinism` exercises the distinction. The public API documents its convention, so this is an expressiveness gap. Expose an explicit context choice and define its TLS 1.3 projection once.
-
 ## HND-058 - The nonce layout of a TLS 1.2 suite is decided twice
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

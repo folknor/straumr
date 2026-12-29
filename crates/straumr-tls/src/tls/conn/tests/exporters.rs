@@ -14,8 +14,10 @@ fn tls_exporter_refused_before_handshake_complete() {
     let mut server = ServerConnection::new(server_config, srng);
     let mut out = [0u8; 32];
     assert_eq!(
-        client.tls_exporter(b"EXPORTER-test", b"", &mut out),
-        Err(crate::tls::Error::InappropriateState)
+        client.tls_exporter(b"EXPORTER-test", None, &mut out),
+        Err(crate::tls::Error::Exporter(
+            crate::tls::ExporterFault::Handshaking
+        ))
     );
 
     server.read_tls(&client.write_tls());
@@ -25,27 +27,31 @@ fn tls_exporter_refused_before_handshake_complete() {
     assert!(server.is_handshaking());
     assert!(!server.is_handshake_complete());
     assert_eq!(
-        server.tls_exporter(b"EXPORTER-test", b"", &mut out),
-        Err(crate::tls::Error::InappropriateState)
+        server.tls_exporter(b"EXPORTER-test", None, &mut out),
+        Err(crate::tls::Error::Exporter(
+            crate::tls::ExporterFault::Handshaking
+        ))
     );
 
     client.read_tls(&server.write_tls());
     client.process_new_packets().unwrap();
     assert!(client.is_handshake_complete());
     client
-        .tls_exporter(b"EXPORTER-test", b"", &mut out)
+        .tls_exporter(b"EXPORTER-test", None, &mut out)
         .unwrap();
     // Still refused server-side until the client's Finished arrives.
     assert_eq!(
-        server.tls_exporter(b"EXPORTER-test", b"", &mut out),
-        Err(crate::tls::Error::InappropriateState)
+        server.tls_exporter(b"EXPORTER-test", None, &mut out),
+        Err(crate::tls::Error::Exporter(
+            crate::tls::ExporterFault::Handshaking
+        ))
     );
     server.read_tls(&client.write_tls());
     server.process_new_packets().unwrap();
     assert!(server.is_handshake_complete());
     let mut s_out = [0u8; 32];
     server
-        .tls_exporter(b"EXPORTER-test", b"", &mut s_out)
+        .tls_exporter(b"EXPORTER-test", None, &mut s_out)
         .unwrap();
     assert_eq!(out, s_out);
 }
@@ -68,17 +74,17 @@ fn tls_exporter_agrees_both_sides() {
     let mut c_out = [0u8; 64];
     let mut s_out = [0u8; 64];
     client
-        .tls_exporter(b"EXPORTER-test", b"some context", &mut c_out)
+        .tls_exporter(b"EXPORTER-test", Some(b"some context"), &mut c_out)
         .unwrap();
     server
-        .tls_exporter(b"EXPORTER-test", b"some context", &mut s_out)
+        .tls_exporter(b"EXPORTER-test", Some(b"some context"), &mut s_out)
         .unwrap();
     assert_eq!(c_out, s_out);
 
     // A different context yields a different output (sanity).
     let mut c_out2 = [0u8; 64];
     client
-        .tls_exporter(b"EXPORTER-test", b"other context", &mut c_out2)
+        .tls_exporter(b"EXPORTER-test", Some(b"other context"), &mut c_out2)
         .unwrap();
     assert_ne!(c_out, c_out2);
 }
@@ -108,10 +114,10 @@ fn tls12_exporter_agrees_both_sides() {
     let mut c_out = [0u8; 48];
     let mut s_out = [0u8; 48];
     client
-        .tls_exporter(b"EXPERIMENTAL-test", b"", &mut c_out)
+        .tls_exporter(b"EXPERIMENTAL-test", None, &mut c_out)
         .unwrap();
     server
-        .tls_exporter(b"EXPERIMENTAL-test", b"", &mut s_out)
+        .tls_exporter(b"EXPERIMENTAL-test", None, &mut s_out)
         .unwrap();
     assert_eq!(c_out, s_out);
 
@@ -119,10 +125,10 @@ fn tls12_exporter_agrees_both_sides() {
     let mut c_ctx = [0u8; 48];
     let mut s_ctx = [0u8; 48];
     client
-        .tls_exporter(b"EXPERIMENTAL-test", b"binding", &mut c_ctx)
+        .tls_exporter(b"EXPERIMENTAL-test", Some(b"binding"), &mut c_ctx)
         .unwrap();
     server
-        .tls_exporter(b"EXPERIMENTAL-test", b"binding", &mut s_ctx)
+        .tls_exporter(b"EXPERIMENTAL-test", Some(b"binding"), &mut s_ctx)
         .unwrap();
     assert_eq!(c_ctx, s_ctx);
 
@@ -133,21 +139,21 @@ fn tls12_exporter_agrees_both_sides() {
     let mut c_max = [0u8; 48];
     let mut s_max = [0u8; 48];
     client
-        .tls_exporter(b"EXPERIMENTAL-test", &max_ctx, &mut c_max)
+        .tls_exporter(b"EXPERIMENTAL-test", Some(&max_ctx), &mut c_max)
         .unwrap();
     server
-        .tls_exporter(b"EXPERIMENTAL-test", &max_ctx, &mut s_max)
+        .tls_exporter(b"EXPERIMENTAL-test", Some(&max_ctx), &mut s_max)
         .unwrap();
     assert_eq!(c_max, s_max);
     let too_long = alloc::vec![0x5au8; u16::MAX as usize + 1];
     assert!(matches!(
-        client.tls_exporter(b"EXPERIMENTAL-test", &too_long, &mut c_max),
+        client.tls_exporter(b"EXPERIMENTAL-test", Some(&too_long), &mut c_max),
         Err(crate::tls::Error::Exporter(
             crate::tls::ExporterFault::ContextLength
         ))
     ));
     assert!(matches!(
-        server.tls_exporter(b"EXPERIMENTAL-test", &too_long, &mut s_max),
+        server.tls_exporter(b"EXPERIMENTAL-test", Some(&too_long), &mut s_max),
         Err(crate::tls::Error::Exporter(
             crate::tls::ExporterFault::ContextLength
         ))
@@ -167,8 +173,8 @@ fn tls12_exporter_agrees_both_sides() {
             let refused = Err(crate::tls::Error::Exporter(
                 crate::tls::ExporterFault::ReservedLabel,
             ));
-            assert_eq!(client.tls_exporter(label, context, &mut out), refused);
-            assert_eq!(server.tls_exporter(label, context, &mut out), refused);
+            assert_eq!(client.tls_exporter(label, Some(context), &mut out), refused);
+            assert_eq!(server.tls_exporter(label, Some(context), &mut out), refused);
             assert_eq!(out, [0; 48]);
         }
     }

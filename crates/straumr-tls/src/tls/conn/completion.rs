@@ -201,11 +201,20 @@ impl Established {
     }
 
     /// See [`Engine::tls_exporter`](super::engine::Engine::tls_exporter).
-    pub(super) fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    pub(super) fn export(
+        &self,
+        label: &[u8],
+        context: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
         match &self.exporter {
-            Exporter::Tls13(secret) => tls_exporter(secret, label, context, out),
+            Exporter::Tls13(secret) => {
+                tls_exporter(secret, label, context.unwrap_or_default(), out)
+            }
             Exporter::Tls12(keys) => keys.export(label, context, out),
-            Exporter::Unbound => Err(Error::InappropriateState),
+            Exporter::Unbound => Err(Error::Exporter(
+                crate::tls::ExporterFault::NoExtendedMasterSecret,
+            )),
         }
     }
 }

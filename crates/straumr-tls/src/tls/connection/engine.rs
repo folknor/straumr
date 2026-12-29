@@ -84,8 +84,8 @@ pub(super) trait SessionEngine: Observed {
     fn abort(&mut self, description: AlertDescription);
     fn is_handshaking(&self) -> bool;
     /// RFC 8446 §7.5 / RFC 5705 keying material. The latter tells no context from an empty one,
-    /// and an empty `context` is none there.
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error>;
+    /// and TLS 1.3 treats both as empty.
+    fn exporter(&self, label: &[u8], context: Option<&[u8]>, out: &mut [u8]) -> Result<(), Error>;
 
     /// The external `CertificateVerify` the engine is parked on: scheme and
     /// signature input.
@@ -205,7 +205,7 @@ where
     fn is_handshaking(&self) -> bool {
         Engine::is_handshaking(self)
     }
-    fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    fn exporter(&self, label: &[u8], context: Option<&[u8]>, out: &mut [u8]) -> Result<(), Error> {
         self.tls_exporter(label, context, out)
     }
     fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {

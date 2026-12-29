@@ -417,10 +417,16 @@ impl core::fmt::Display for TlsLimit {
     }
 }
 
-/// An argument to the TLS exporter was invalid.
+/// Why exporting key material is unavailable or an argument was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExporterFault {
+    /// The handshake can still complete.
+    Handshaking,
+    /// The connection ended or its handshake was cancelled.
+    Ended,
+    /// The TLS 1.2 handshake omitted extended master secret.
+    NoExtendedMasterSecret,
     /// TLS 1.2 reserves this exporter label for the handshake.
     ReservedLabel,
     /// The TLS 1.2 exporter context exceeds 65535 bytes.
@@ -464,6 +470,9 @@ impl core::fmt::Display for InternalFault {
 impl core::fmt::Display for ExporterFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Handshaking => "the handshake has not completed",
+            Self::Ended => "the TLS session ended before export",
+            Self::NoExtendedMasterSecret => "TLS 1.2 did not negotiate extended master secret",
             Self::ReservedLabel => "TLS 1.2 reserves this exporter label for the handshake",
             Self::ContextLength => "the TLS 1.2 exporter context exceeds 65535 bytes",
             Self::OutputLength => "the TLS 1.3 exporter output exceeds 255 hash outputs",
@@ -478,7 +487,7 @@ impl core::fmt::Display for ExporterFault {
 pub enum Error {
     /// A TLS engine invariant failed locally.
     Internal(InternalFault),
-    /// The exporter's arguments were refused. No alert is queued.
+    /// The exporter is unavailable or its arguments were refused. No alert is queued.
     Exporter(ExporterFault),
     /// Our RSA signer failed before it could produce a signature.
     RsaSigning(straumr_crypto::rsa::Error),
