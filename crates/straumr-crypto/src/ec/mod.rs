@@ -37,9 +37,16 @@ pub use x25519::{X25519Error, X25519PrivateKey, X25519PublicKey};
 pub enum Error {
     /// The coordinates of a public key are no point of its curve.
     InvalidPoint,
-    /// The scalar of a private key is zero or not below the order of the curve, or a
-    /// public key beside it in the file is not its own.
+    /// The private scalar is zero or outside the curve order.
     InvalidKey,
+    /// The embedded public point disagrees with the private scalar.
+    PublicKeyMismatch,
+    /// SEC 1 requires version 1.
+    Sec1Version,
+    /// Neither the outer container nor the SEC 1 key names a curve.
+    MissingCurve,
+    /// Inner and outer curve identifiers disagree.
+    ConflictingCurves,
     /// The two keys of an agreement are on different curves.
     CurveMismatch,
     /// A signature failed verification.
@@ -65,6 +72,12 @@ impl core::fmt::Display for Error {
         match self {
             Error::InvalidPoint => f.write_str("the point is not on the elliptic curve"),
             Error::InvalidKey => f.write_str("invalid elliptic-curve private key"),
+            Error::PublicKeyMismatch => {
+                f.write_str("embedded EC public key does not match the private scalar")
+            }
+            Error::Sec1Version => f.write_str("SEC 1 private key version must be 1"),
+            Error::MissingCurve => f.write_str("EC private key has no curve parameters"),
+            Error::ConflictingCurves => f.write_str("SEC 1 and PKCS#8 name different curves"),
             Error::CurveMismatch => f.write_str("the keys are on different elliptic curves"),
             Error::Der(_) => f.write_str("the elliptic-curve key or signature cannot be read"),
             Error::Verification => f.write_str("ECDSA signature verification failed"),
@@ -88,6 +101,10 @@ where
             Self::Decryption(cause) => Some(cause),
             Self::InvalidPoint
             | Self::InvalidKey
+            | Self::Sec1Version
+            | Self::MissingCurve
+            | Self::ConflictingCurves
+            | Self::PublicKeyMismatch
             | Self::CurveMismatch
             | Self::Verification
             | Self::Malformed

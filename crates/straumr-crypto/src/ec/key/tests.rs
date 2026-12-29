@@ -332,18 +332,18 @@ fn ec_private_key_optional_fields_are_validated() {
     };
     refused(
         EcdsaPrivateKey::from_sec1_der(&mismatched),
-        Error::InvalidKey,
+        Error::PublicKeyMismatch,
     );
     refused(
         EcdsaPrivateKey::from_pkcs8_der(&pkcs8(mismatched.clone())),
-        Error::InvalidKey,
+        Error::PublicKeyMismatch,
     );
 
     // An inner [0] naming a different curve than the PKCS#8 parameter.
     let wrong_curve = sec1(Some(CurveId::P384), Some(&sk));
     refused(
         EcdsaPrivateKey::from_pkcs8_der(&pkcs8(wrong_curve)),
-        Error::Malformed,
+        Error::ConflictingCurves,
     );
 
     // Trailing data after either structure.
@@ -408,7 +408,7 @@ fn a_refused_key_says_why() {
     let refused = key(encode_integer(&[7]), &[curve()]);
     assert_eq!(refused.err(), Some(Error::Der(tag_of_the_scalar)));
     // Sound DER that does not say which curve it is.
-    assert_eq!(key(scalar(), &[]).err(), Some(Error::Malformed));
+    assert_eq!(key(scalar(), &[]).err(), Some(Error::MissingCurve));
     // Another scalar's point, none at all, one off the curve, and an unknown form.
     let mut off_curve = public.clone();
     off_curve[64] ^= 1;
@@ -418,7 +418,11 @@ fn a_refused_key_says_why() {
     other_root[0] ^= 1;
     for octets in [&other_root[..], &[], &off_curve, &hybrid] {
         let refused = key(scalar(), &[curve(), point(octets)]);
-        assert_eq!(refused.err(), Some(Error::InvalidKey), "{octets:02x?}");
+        assert_eq!(
+            refused.err(),
+            Some(Error::PublicKeyMismatch),
+            "{octets:02x?}"
+        );
     }
 }
 
@@ -645,7 +649,7 @@ fn private_key_parsers_check_the_version() {
         bad[4] = v;
         assert_eq!(
             EcdsaPrivateKey::from_sec1_der(&bad).err(),
-            Some(Error::Malformed),
+            Some(Error::Sec1Version),
             "SEC1 version {v}"
         );
     }
@@ -672,7 +676,7 @@ fn private_key_parsers_check_the_version() {
     assert!(EcdsaPrivateKey::from_pkcs8_der(&with_public(0, &public)).is_err());
     assert_eq!(
         EcdsaPrivateKey::from_pkcs8_der(&with_public(1, &wrong)).err(),
-        Some(Error::InvalidKey)
+        Some(Error::PublicKeyMismatch)
     );
     for v in [2u8, 0x7f] {
         let mut bad = p8.to_vec();
@@ -691,7 +695,7 @@ fn private_key_parsers_check_the_version() {
     bad[at] = 0;
     assert_eq!(
         EcdsaPrivateKey::from_pkcs8_der(&bad).err(),
-        Some(Error::Malformed)
+        Some(Error::Sec1Version)
     );
 }
 

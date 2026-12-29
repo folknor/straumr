@@ -89,8 +89,8 @@ impl Kind {
     fn not_its_own(self) -> PrivateKeyError {
         match self {
             Self::Rsa => rsa::Error::InvalidKey.into(),
-            Self::Ec => PrivateKeyError::Ec(ec::Error::InvalidKey),
-            Self::X25519 => X25519Error::InvalidKey.into(),
+            Self::Ec => PrivateKeyError::Ec(ec::Error::PublicKeyMismatch),
+            Self::X25519 => X25519Error::PublicKeyMismatch.into(),
             Self::MlDsa => mldsa::Error::InvalidKey {
                 set: ParameterSet::MlDsa44,
                 form: mldsa::KeyForm::PrivateEnvelope,
@@ -382,13 +382,16 @@ fn an_x25519_key_has_32_octets() {
     for (private, error) in [
         (
             encode_octet_string(&[7; 31]),
-            X25519Error::InvalidKey.into(),
+            X25519Error::PrivateKeyLength.into(),
         ),
         (
             encode_octet_string(&[7; 33]),
-            X25519Error::InvalidKey.into(),
+            X25519Error::PrivateKeyLength.into(),
         ),
-        (encode_octet_string(&[]), X25519Error::InvalidKey.into()),
+        (
+            encode_octet_string(&[]),
+            X25519Error::PrivateKeyLength.into(),
+        ),
         (whole[..33].to_vec(), encoding(Error::Truncated)),
         ([&whole[..], &[0]].concat(), encoding(Error::TrailingData)),
     ] {

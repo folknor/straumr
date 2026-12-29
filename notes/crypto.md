@@ -60,9 +60,3 @@ Put length, tag and coordinate splitting on a SEC 1 form and field width in cryp
 `ec/ecdsa.rs` owns the common arithmetic trait, both adapters, ECDH, ECDSA and a large test suite. `ec/values.rs` needs that trait for multiplication. `ec/key.rs` combines key operations, public point formatting, signature DER, SEC 1 private keys, PKCS#8, PEM and encrypted envelopes. `ec/x25519.rs` similarly mixes the scalar boundary, portable ladder, public API and key envelopes.
 
 Move the trait to an engine module, implement adapters beside their engines and separate agreement from signing. Keep checked mathematical values in `values`. Move SEC 1 point forms and signature encoding into dedicated codecs. Let key containers call those codecs and the shared DER envelope machinery. Move the portable X25519 ladder beside the IFMA ladder, keeping clamping and the checked agreement boundary shared. This makes an engine substitution independent of container work and lets ECDH use multiplication without importing signing machinery.
-
-## ALG-035 - The errors of EC containers do not say what was wrong
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**EC container errors.** `ec/key.rs::parse_sec1` maps an unexpected version, disagreement between inner and outer curve names and absence of both names to `Malformed`. Its display names only the encoding. `ec/x25519.rs` similarly merges a wrong private field width and a mismatching companion public key into `InvalidKey`. Carry a field and rule for structural import failures, preserving DER causes. Use table tests for each container form and verify that higher-level key readers retain those reasons. Keep verification failures coarse.

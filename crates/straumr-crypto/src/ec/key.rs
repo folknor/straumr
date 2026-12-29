@@ -334,7 +334,7 @@ fn check_public_point(key: &EcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
     if bits == point || bits == compressed(point) {
         Ok(())
     } else {
-        Err(Error::InvalidKey)
+        Err(Error::PublicKeyMismatch)
     }
 }
 
@@ -383,7 +383,7 @@ impl EcdsaPrivateKey {
         outer.finish()?;
         // version: ecPrivkeyVer1 (RFC 5915 §3).
         if seq.read_unsigned_integer()?.body() != [1] {
-            return Err(Error::Malformed);
+            return Err(Error::Sec1Version);
         }
         let priv_bytes = seq.read_octet_string()?;
         let curve = if seq.peek_tag() == Some(tag::context::<0>()) {
@@ -391,11 +391,11 @@ impl EcdsaPrivateKey {
             let inner =
                 CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, params)?;
             if outer_curve.is_some_and(|outer| outer != inner) {
-                return Err(Error::Malformed);
+                return Err(Error::ConflictingCurves);
             }
             inner
         } else {
-            outer_curve.ok_or(Error::Malformed)?
+            outer_curve.ok_or(Error::MissingCurve)?
         };
         // RFC 5915 §3 fixes the OCTET STRING at the order's width, but the
         // width is not checked. OpenSSL dropped leading zero octets until

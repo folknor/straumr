@@ -33,9 +33,10 @@ pub enum X25519Error {
     /// The algorithm that a PKCS#8 structure names is not `id-X25519`. The file can be a
     /// sound key for something else.
     UnexpectedAlgorithm,
-    /// A private key that is not 32 octets long, or a public key beside it that is not
-    /// its own.
-    InvalidKey,
+    /// The inner private OCTET STRING must contain exactly 32 bytes.
+    PrivateKeyLength,
+    /// The public key in the envelope differs from the derived one.
+    PublicKeyMismatch,
 }
 
 impl core::fmt::Display for X25519Error {
@@ -46,7 +47,8 @@ impl core::fmt::Display for X25519Error {
             }
             Self::Der(_) => "the X25519 key cannot be read",
             Self::UnexpectedAlgorithm => "the algorithm of the private key is not id-X25519",
-            Self::InvalidKey => "invalid X25519 private key",
+            Self::PrivateKeyLength => "X25519 private key must contain 32 octets",
+            Self::PublicKeyMismatch => "embedded X25519 public key does not match the private key",
         })
     }
 }
@@ -58,7 +60,10 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
-            Self::SmallOrderPeer | Self::UnexpectedAlgorithm | Self::InvalidKey => None,
+            Self::SmallOrderPeer
+            | Self::UnexpectedAlgorithm
+            | Self::PrivateKeyLength
+            | Self::PublicKeyMismatch => None,
         }
     }
 }
@@ -354,7 +359,7 @@ impl X25519PrivateKey {
         crate::keys::Codec::X25519.check_fixed(info.algorithm())?;
         let mut inner = crate::der::Reader::new(info.private_key());
         let Ok(scalar) = <&[u8; 32]>::try_from(inner.read_octet_string()?) else {
-            return Err(X25519Error::InvalidKey);
+            return Err(X25519Error::PrivateKeyLength);
         };
         inner.finish()?;
         let key = Self::from_bytes(scalar);
@@ -362,7 +367,7 @@ impl X25519PrivateKey {
             .public_key()
             .is_some_and(|bits| bits != key.public_key().as_bytes())
         {
-            return Err(X25519Error::InvalidKey);
+            return Err(X25519Error::PublicKeyMismatch);
         }
         Ok(key)
     }
