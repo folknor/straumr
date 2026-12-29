@@ -16,7 +16,7 @@ use crate::{
 };
 use std::{fmt, sync::Arc};
 
-pub(crate) use attempt::{Attempt, Plan};
+pub(crate) use attempt::{Attempt, Plan, Prepared};
 pub(crate) use challenge::Challenges;
 pub(crate) use credentials::ConfiguredLogins;
 pub use credentials::Credentials;

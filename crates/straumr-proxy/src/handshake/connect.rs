@@ -61,11 +61,15 @@ impl Connect {
             target.port()
         ))
         .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?;
-        let seen = nonces.look();
-        let (login, authorization) = Attempt::initial(
+        let crate::auth::Prepared {
+            login,
+            authorization,
+            seen,
+        } = Attempt::initial(
             proxy,
             provider,
             &nonces,
+            "CONNECT",
             authority.view().as_str(),
             entropy.as_ref(),
         )?;

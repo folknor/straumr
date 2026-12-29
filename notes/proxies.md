@@ -80,20 +80,6 @@ Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadabl
 
 # Logins
 
-## PXY-037 - What goes out with a request and what a 407 means is chosen on each path
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Preemptive authorization is chosen twice.** Compare `auth/attempt.rs::initial` and `forward.rs::Admitted::authorize`. Both choose custom, cached Digest, representable Basic or no header and separately encode what was selected. CONNECT also supports a provider and can rebuild an untouched Basic request after a Digest offer. Forwarding checks `allow_basic` and fails at that point. Preserve those capabilities. Put the common choice, evidence snapshot and header in one result type before the two writers diverge. Cross-test both with the same credential, nonce and custom-header cases, including a changed offer before writing. `LoginVerdict::judge` already supplies the shared reply rule.
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`auth/attempt.rs::Attempt::initial` and `forward.rs::Admitted::authorize` independently choose custom, known Digest, encodable Basic or nothing, and associate the result with different records. CONNECT additionally defers to a selected provider, which excludes forwarding. The shared cases agree in reachable configurations. Forwarding checks the raw authorization field and zips credentials with a nonce answer. CONNECT uses `has_custom_authorization` and expects credentials if it gets an answer. `Used::Header` conflates caller authorization with Basic. Today `logins::remembered` excluding caller authorization is what prevents the Basic check and credential accounting from applying to it.
-
-The reply decision is also split. `Attempt::judge` handles custom and provider replies, then maps `LoginVerdict::judge` and its optional next step into refusal, Digest, Basic or required. `Forwarded::response` has its own no-permit classification and maps the shared result again, including the same Refused-or-Exhausted grouping and the anonymous Basic encoding error. A whole custom request receives rejection on both paths without settling the stored password. An early forwarded reply cannot prove that a header was sent. CONNECT can send a new request, whereas forwarding ends the exchange and may hand the response to the caller. These are useful distinctions to keep.
-
-Have `auth` produce a prepared authorization with its provenance, header and nonce observation together. Give it a single reply operation returning a typed finding about the login and a possible continuation. Let CONNECT consume continuations within its request budget and let forwarding report the result without replay. Keep the final check for a concurrent Digest offer. `Connect::before_write` can rebuild an untouched head, and `Forwarded::before_write` cannot replace one already owned by HTTP. That difference is justified and is exercised by `a_concurrent_digest_challenge_stops_prepared_basic_heads`.
-
 ## PXY-044 - What a login may use is a set of flags
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

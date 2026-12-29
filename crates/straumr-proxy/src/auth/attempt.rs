@@ -29,32 +29,43 @@ pub(crate) enum Plan {
     Basic,
 }
 
+pub(crate) struct Prepared {
+    pub login: Attempt,
+    pub authorization: Option<http::HeaderValue>,
+    pub seen: Seen,
+}
+
 impl Attempt {
     pub fn initial(
         proxy: &Proxy,
         provider: Option<Selected>,
         nonces: &Nonces,
-        authority: &str,
+        method: &str,
+        uri: &str,
         entropy: &dyn EntropySource,
-    ) -> Result<(Self, Option<http::HeaderValue>)> {
-        if proxy.has_custom_authorization() {
-            return Ok((Self::Custom, proxy.authorization.clone()));
-        }
-        if provider.is_some() {
-            return Ok((Self::Anonymous(provider), None));
-        }
-        if let Some(answer) = nonces.unasked() {
-            let value = Self::digest(proxy, &answer, authority, entropy)?;
-            return Ok((Self::Digest(answer), Some(value)));
-        }
-        Ok(match proxy.preemptive_basic() {
-            Some(value) => (Self::Basic, Some(value)),
-            None => (Self::Anonymous(None), None),
+    ) -> Result<Prepared> {
+        let seen = nonces.look();
+        let (login, authorization) = if proxy.has_custom_authorization() {
+            (Self::Custom, proxy.authorization.clone())
+        } else if provider.is_some() {
+            (Self::Anonymous(provider), None)
+        } else if let Some((login, answer)) = proxy.credentials.as_ref().zip(nonces.unasked()) {
+            let value = answer.authorization(login, method, uri, entropy)?;
+            (Self::Digest(answer), Some(value))
+        } else if let Some(value) = proxy.preemptive_basic() {
+            (Self::Basic, Some(value))
+        } else {
+            (Self::Anonymous(None), None)
+        };
+        Ok(Prepared {
+            login,
+            authorization,
+            seen,
         })
     }
 
     /// Of the proxy's credentials.
-    fn sent(&self) -> Sent<'_> {
+    pub(crate) fn sent(&self) -> Sent<'_> {
         match self {
             Self::Digest(answer) => Sent::Digest(answer),
             Self::Basic => Sent::Credentials,

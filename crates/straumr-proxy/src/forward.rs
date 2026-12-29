@@ -2,7 +2,7 @@
 #[cfg(feature = "http-connector")]
 use crate::{
     Error,
-    auth::{Answer, Nonces, Seen},
+    auth::{Attempt, Nonces, Plan, Prepared, Seen},
     logins::Permit,
 };
 use crate::{Proxy, ProxyConnector, Result};
@@ -74,15 +74,6 @@ impl Mode {
     }
 }
 
-/// The login that a request was given, whether or not any of it goes out.
-#[cfg(feature = "http-connector")]
-enum Used {
-    /// There is none, or it waits for the proxy to ask.
-    Nothing(Seen),
-    Header(Seen),
-    Digest(Answer),
-}
-
 /// A proxy that is there for the requests of a connection.
 ///
 /// It has no turn with the login. Nobody knows when the next request comes, or whether, and
@@ -108,7 +99,8 @@ pub(crate) struct Admitted {
 #[cfg(feature = "http-connector")]
 pub(crate) struct Forwarded {
     turn: Admitted,
-    used: Used,
+    used: Attempt,
+    seen: Seen,
 }
 
 /// The stream that forwarded requests are written to, one after the other. It sees for itself
@@ -198,27 +190,33 @@ impl Admitted {
         uri: &str,
         entropy: &dyn straumr_crypto::rng::EntropySource,
     ) -> Result<(Option<http::HeaderValue>, Forwarded)> {
-        let seen = self.nonces.look();
-        let known = || self.proxy.credentials.as_ref().zip(self.nonces.unasked());
-        let (used, header) = if let Some(header) = &self.proxy.authorization {
-            (Used::Header(seen), Some(header.clone()))
-        } else if let Some((login, answer)) = known() {
-            let header = answer.authorization(login, method.as_str(), uri, entropy)?;
-            (Used::Digest(answer), Some(header))
-        } else {
-            match self.proxy.preemptive_basic() {
-                Some(header) => (Used::Header(seen), Some(header)),
-                None => (Used::Nothing(seen), None),
-            }
-        };
-        if !matches!(used, Used::Nothing(_))
+        let Prepared {
+            login: used,
+            authorization: header,
+            seen,
+        } = Attempt::initial(
+            &self.proxy,
+            None,
+            &self.nonces,
+            method.as_str(),
+            uri,
+            entropy,
+        )?;
+        if used.sends_credentials()
             && let Some(permit) = &mut self.permit
         {
             // What went out of the requests before had other turns.
             self.taken.store(false, SeqCst);
             permit.watch(Arc::clone(&self.taken));
         }
-        Ok((header, Forwarded { turn: self, used }))
+        Ok((
+            header,
+            Forwarded {
+                turn: self,
+                used,
+                seen,
+            },
+        ))
     }
 }
 
@@ -232,8 +230,7 @@ pub(crate) struct Assessment {
 impl Forwarded {
     pub fn before_write(&mut self) -> Result<()> {
         if let Some(permit) = &self.turn.permit {
-            // A custom header has no permit. Here Header can only be Basic.
-            if matches!(self.used, Used::Header(_)) {
+            if matches!(self.used, Attempt::Basic) {
                 self.turn.nonces.allow_basic()?;
             }
             permit.check()?;
@@ -262,72 +259,63 @@ impl Forwarded {
             },
             result,
         };
-        use crate::auth::{Challenges, LoginVerdict, Sent};
-        let Self { turn, used } = self;
-        let Admitted {
-            proxy,
-            nonces,
-            permit,
-            ..
-        } = turn;
-        let Some(mut permit) = permit else {
-            let sent = whole && !matches!(used, Used::Nothing(_));
-            // Application-supplied authorization has no cached login.
-            return match (status, sent) {
-                (REQUIRED, true) => assessed(Login::Refused, Err(Error::REFUSED)),
-                (REQUIRED, false) => assessed(Login::Anonymous, Err(Error::AuthenticationRequired)),
-                _ => assessed(Login::Anonymous, Ok(())),
-            };
-        };
-        // With only a part of the request out, whether it had the password is not
-        // known. Then the next attempt has to wait, as after silence.
-        if whole {
+        use crate::auth::{Challenges, LoginVerdict};
+        let Self {
+            mut turn,
+            used,
+            seen,
+        } = self;
+        if whole && let Some(permit) = &mut turn.permit {
             permit.answered();
         }
-        let offers = if status == REQUIRED {
-            Challenges::new(fields.iter().copied())
-        } else {
-            Challenges::default()
-        };
-        // An answer is judged by its own evidence. Cut off, it proves nothing, and
-        // what was known by now is what the challenge may add to.
-        let (sent, seen) = match &used {
-            Used::Digest(answer) if whole => (Sent::Digest(answer), nonces.look()),
-            Used::Digest(_) => (Sent::Anonymous, nonces.look()),
-            Used::Header(seen) if whole => (Sent::Credentials, seen.clone()),
-            Used::Header(seen) | Used::Nothing(seen) => (Sent::Anonymous, seen.clone()),
-        };
-        // The next request answers, with what is known by then.
-        let (verdict, next) = LoginVerdict::judge(status, sent, &offers, &nonces, &seen);
-        permit.record(verdict);
-        match (status, verdict) {
-            (REQUIRED, LoginVerdict::Refused | LoginVerdict::Exhausted) => assessed(
-                if matches!(verdict, LoginVerdict::Exhausted) {
-                    Login::Exhausted
-                } else {
-                    Login::Refused
-                },
-                Err(Error::REFUSED),
-            ),
-            (REQUIRED, _)
-                if next.is_none() && offers.basic() && matches!(used, Used::Nothing(_)) =>
-            {
-                let unusable = proxy.basic_authorization().err();
-                assessed(
-                    Login::Anonymous,
-                    Err(unusable.unwrap_or(Error::AuthenticationRequired)),
-                )
+        if status != REQUIRED {
+            if whole && let Some(permit) = &mut turn.permit {
+                let (verdict, _) = LoginVerdict::judge(
+                    status,
+                    used.sent(),
+                    &Challenges::default(),
+                    &turn.nonces,
+                    &seen,
+                );
+                permit.record(verdict);
             }
-            (REQUIRED, _) => assessed(
-                if matches!(used, Used::Nothing(_)) {
-                    Login::Anonymous
-                } else {
-                    Login::Inconclusive
-                },
-                Err(Error::AuthenticationRequired),
-            ),
-            _ => assessed(Login::Anonymous, Ok(())),
+            return assessed(Login::Anonymous, Ok(()));
         }
+        if !whole && turn.permit.is_none() {
+            return assessed(Login::Anonymous, Err(Error::AuthenticationRequired));
+        }
+        let offers = Challenges::new(fields.iter().copied());
+        // A partial request proves no disclosure. An interrupted Digest request
+        // can still contribute a fresh challenge against the current observation.
+        let seen = if !whole && matches!(used, Attempt::Digest(_)) {
+            turn.nonces.look()
+        } else {
+            seen
+        };
+        let anonymous = Attempt::Anonymous(None);
+        let sent = if whole { &used } else { &anonymous };
+        let (verdict, plan) = sent.judge(&turn.proxy, &offers, &turn.nonces, &seen);
+        if let Some(permit) = &mut turn.permit {
+            permit.record(verdict);
+        }
+        let login = match verdict {
+            LoginVerdict::Exhausted => Login::Exhausted,
+            LoginVerdict::Refused => Login::Refused,
+            _ if matches!(sent, Attempt::Custom) => Login::Refused,
+            _ if matches!(sent, Attempt::Anonymous(_)) => Login::Anonymous,
+            _ => Login::Inconclusive,
+        };
+        // HTTP owns replay. Report whether Basic could have been encoded.
+        let error = match plan {
+            Err(e) => e,
+            Ok(Plan::Basic) => turn
+                .proxy
+                .basic_authorization()
+                .err()
+                .unwrap_or(Error::AuthenticationRequired),
+            Ok(_) => Error::AuthenticationRequired,
+        };
+        assessed(login, Err(error))
     }
 }
 
