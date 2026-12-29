@@ -183,7 +183,7 @@ impl fmt::Debug for Stream {
 }
 
 impl Stream {
-    /// Whose TLS [`Error::tls`] is about for this stream: the server's for
+    /// Whose TLS [`crate::Error::tls`] is about for this stream: the server's for
     /// `wss`, that of the proxy for `ws` through an `https` proxy. `None`
     /// without TLS, or if the connector did not say.
     #[must_use]

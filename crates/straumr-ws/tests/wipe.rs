@@ -86,7 +86,11 @@ fn test_freed_buffers_hold_no_message_bytes() {
             let handshake = ClientHandshake::with_nonce([0; 16])
                 .with_header("authorization", small.as_bytes())
                 .unwrap();
-            let opening = ClientOpening::new(handshake, "example.org", &target).unwrap();
+            let opening = ClientOpening::new(
+                handshake,
+                straumr_ws::Destination::new("example.org", &target).unwrap(),
+            )
+            .unwrap();
             let (parsed, _) = ServerHandshake::from_head(opening.request())
                 .unwrap()
                 .unwrap();
@@ -102,7 +106,11 @@ fn test_freed_buffers_hold_no_message_bytes() {
             use straumr_ws::{ClientHandshake, ClientOpening, Error};
 
             let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-            let mut opening = ClientOpening::new(handshake, "example.org", "/").unwrap();
+            let mut opening = ClientOpening::new(
+                handshake,
+                straumr_ws::Destination::new("example.org", "/").unwrap(),
+            )
+            .unwrap();
             let mut ends = answer.as_bytes()[..len].chunks(1);
             let end = ends.find_map(|byte| opening.feed(byte).transpose());
             match end {

@@ -643,8 +643,13 @@ fn client_opening_terminal_results_and_budget() {
     use straumr_ws::{ClientOpening, ResponseRejected, WsError};
     const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
 
-    let new =
-        || ClientOpening::new(ClientHandshake::with_nonce(*b"the sample nonce"), "x", "/").unwrap();
+    let new = || {
+        ClientOpening::new(
+            ClientHandshake::with_nonce(*b"the sample nonce"),
+            straumr_ws::Destination::new("x", "/").unwrap(),
+        )
+        .unwrap()
+    };
     let mut refused = new();
     assert!(refused.feed(INTERIM).unwrap().is_none());
     assert_refused(refused.feed(REFUSAL).unwrap_err());

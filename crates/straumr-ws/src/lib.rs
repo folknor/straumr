@@ -173,7 +173,7 @@ pub use server::{
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};
 pub use upgrade::{Upgrade, WrongUpgradeState};
-pub use url::{Endpoint, Scheme, Transport, WsUrl};
+pub use url::{Destination, Endpoint, Scheme, Transport, WsUrl};
 
 #[cfg(test)]
 mod tests {

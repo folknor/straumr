@@ -33,12 +33,6 @@ place is said in the hygiene accounts.
 
 **Errors omit useful configuration context.** Empty required list, duplicate, invalid token and excessive client offer all yield InvalidProtocol. Bad host and origin lists lack an entry index. check_extra merges reserved names and rejected syntax. `head::request_error` and response_error collapse byte, start-line and field-line limits into HeadTooLarge while a field-count limit retains the HTTP error. Preserve reason, index, budget and observed length where available, with stable broad classifications for status and diagnostics. Follow InvalidLimit's existing model. Assert classification and printable context without including field contents, tokens or host names.
 
-## WSK-016 - Host and path travel as two strings
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-The host and path pair goes through blocking/handshake, tokio/handshake, opening::connect and ClientOpening as two &str values. Dialer::prepare extracts the corresponding authority and target from WsUrl and hands them on separately from the HTTP origin. Use one validated request destination with named accessors, constructible from a WsUrl or explicit validated parts for a supplied stream. Preserve the wire authority including an explicit port and the exact request target. Keep an address override distinct from identity.
-
 ## WSK-017 - Policy, reading and driving of an opening are mixed
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -128,9 +122,3 @@ Error::Io and DialError::Io still omit the transport operation (read, write, flu
 **Replace ending.rs with a driver module organized around obligations.** Keep the shared sans-IO pump. Give it separate owners for accepted output through flush, delivery of the last message and first owed error, post-loss listening, and transport completion. Ending itself currently only counts late-search bytes. Keep that allowance with receive search. Put the timer epoch and conversion beside conn/timers and keepalive. Make the output state distinguish queued, accepted but unflushed, flushed and abandoned while permitting a dirty prefix and queued suffix together. Keep the parser phase in conn/lifecycle. Its role-sensitive transport_end is already a useful single decision. Feed it actual drain evidence from the driver.
 
 # Dialing
-
-## WSK-059 - Errors are passed as the whole enum where a few can occur
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-dial::opening_error receives the broad Error and has to declare Request and Closed unreachable. Use a client preparation error and a final client response error. Keep repeated feed after completion a separate misuse result. Similarly Driver::give_up accepts any Error and assigns everything except Io and Protocol(WriteTimeout) to GiveUp::CloseTimeout. Its callers know whether the cause is transport loss or expiry. Pass that fact directly and select the outward explanation separately.

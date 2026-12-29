@@ -230,8 +230,7 @@ where
 
 async fn connect_on<S>(
     mut stream: S,
-    host: &str,
-    path: &str,
+    destination: crate::Destination<'_>,
     handshake: &crate::ClientOptions,
     deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
@@ -239,7 +238,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut io = TokioIo(&mut stream, deadline.clone(), crate::tuning::TURN);
-    let (connection, protocol) = opening::connect(&mut io, host, path, handshake).await?;
+    let (connection, protocol) = opening::connect(&mut io, destination, handshake).await?;
     let ws =
         WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
     Ok((ws, protocol))
@@ -265,7 +264,12 @@ pub async fn connect_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let opening = pin!(connect_on(stream, host, path, handshake, deadline));
+    let opening = pin!(connect_on(
+        stream,
+        crate::Destination::new(host, path)?,
+        handshake,
+        deadline
+    ));
     deadline.race(opening, too_late()).await
 }
 

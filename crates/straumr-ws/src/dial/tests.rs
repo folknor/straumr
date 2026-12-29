@@ -174,7 +174,7 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
             let first = straumr_time::ended_by(&error);
             assert_eq!(first.is_some(), kind != BrokenPipe);
             assert_eq!(first.unwrap_or(&error).kind(), kind);
-            assert!(!Error::Io(Arc::new(error)).is_timeout());
+            assert!(!crate::Error::Io(Arc::new(error)).is_timeout());
         }
     }
 }

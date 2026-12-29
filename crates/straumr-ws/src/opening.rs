@@ -325,22 +325,20 @@ async fn goodbye(
     .await
 }
 
+use crate::client::AnswerError;
+
 pub(crate) async fn connect(
     io: &mut impl OpeningIo,
-    host: &str,
-    path: &str,
+    destination: crate::Destination<'_>,
     handshake: &ClientOptions,
 ) -> Result<(Connection, Option<crate::SelectedProtocol>), Error> {
-    drive_client(
-        io,
-        ClientOpening::with_entropy(
-            handshake,
-            host,
-            path,
-            std::sync::Arc::new(straumr_crypto::rng::OsRng),
-        )?,
-    )
-    .await
+    let opening = ClientOpening::numbered(
+        handshake,
+        destination,
+        std::sync::Arc::new(straumr_crypto::rng::OsRng),
+        crate::conn::fresh_id(),
+    )?;
+    drive_client(io, opening).await.map_err(Into::into)
 }
 
 /// Sends the request and reads the answer.
@@ -352,15 +350,15 @@ pub(crate) async fn connect(
 /// stream that ends a read in time.
 ///
 /// If the time of the whole opening is over when nothing was found, that is what is told, and not
-/// the failure. Whoever polls this under a cutoff has the error for it, so then this never ends.
+/// the failure. The adapter maps expiry to its opening timeout.
 pub(crate) async fn drive_client(
     io: &mut impl OpeningIo,
     mut opening: ClientOpening,
-) -> Result<(Connection, Option<crate::SelectedProtocol>), Error> {
+) -> Result<(Connection, Option<crate::SelectedProtocol>), AnswerError> {
     let whole = io.cutoff().cloned();
     let sent = send(io, opening.request()).await;
     let mut parse = |chunk: &[u8]| {
-        let answer = opening.feed(chunk).transpose()?;
+        let answer = opening.answer(chunk).transpose()?;
         Some(answer.map(|mut opened| {
             opened.connection.feed_all(opened.leftover);
             (opened.connection, opened.protocol)
@@ -397,12 +395,7 @@ pub(crate) async fn drive_client(
         return Err(explained);
     }
     if whole.is_some_and(|end| end.expired()) {
-        return poll_fn(|cx| {
-            // The race around this looks at the time before it polls this again.
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
+        return Err(AnswerError::Expired);
     }
     io.in_time()?;
     Err(lost.into())
@@ -410,10 +403,10 @@ pub(crate) async fn drive_client(
 
 /// What an answer says of a failed write. Even a verified 101 cannot make the stream writable
 /// again, and what breaks the rules explains nothing.
-fn refusal<T>(reply: Result<T, Error>) -> Option<Error> {
+fn refusal<T>(reply: Result<T, AnswerError>) -> Option<AnswerError> {
     reply
         .err()
-        .filter(|error| matches!(error, Error::Refused(_)))
+        .filter(|error| matches!(error, AnswerError::Refused(_)))
 }
 
 pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {

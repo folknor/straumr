@@ -5,6 +5,54 @@ use crate::{
     grammar::{Host, HostPort},
 };
 
+/// A validated HTTP opening destination. A socket address override cannot
+/// alter either of the two values sent to the server.
+#[derive(Clone, Copy)]
+pub struct Destination<'a> {
+    authority: &'a str,
+    target: &'a str,
+}
+impl<'a> Destination<'a> {
+    /// Preserve explicit ports and the exact path and query supplied for a stream.
+    ///
+    /// # Errors
+    ///
+    /// Reject malformed authorities and request targets before drawing entropy.
+    pub fn new(authority: &'a str, target: &'a str) -> Result<Self, crate::ConfigError> {
+        HostPort::parse(authority.as_bytes()).ok_or(crate::ConfigError::InvalidHost)?;
+        straumr_http_core::grammar::PathAndQuery::parse(target)
+            .ok_or(crate::ConfigError::InvalidTarget)?;
+        Ok(Self { authority, target })
+    }
+    /// The value of Host.
+    #[must_use]
+    pub fn authority(self) -> &'a str {
+        self.authority
+    }
+    /// The exact origin-form request target.
+    #[must_use]
+    pub fn target(self) -> &'a str {
+        self.target
+    }
+}
+impl core::fmt::Debug for Destination<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Destination")
+            .field("target_bytes", &self.target.len())
+            .finish_non_exhaustive()
+    }
+}
+impl WsUrl {
+    /// Use the validated wire form, independently of the connector's routing URL.
+    #[must_use]
+    pub fn destination(&self) -> Destination<'_> {
+        Destination {
+            authority: self.authority(),
+            target: self.target(),
+        }
+    }
+}
+
 pub use straumr_http_core::Transport;
 use straumr_http_core::WebScheme;
 
@@ -386,4 +434,14 @@ mod tests {
             assert_eq!(WsUrl::parse(bad), Err(error), "{bad:?}");
         }
     }
+}
+
+#[test]
+fn test_stream_destination_keeps_explicit_port_and_target() {
+    let d = Destination::new("Server.example:80", "//room/%2f?key=secret").unwrap();
+    assert_eq!(d.authority(), "Server.example:80");
+    assert_eq!(d.target(), "//room/%2f?key=secret");
+    assert!(!format!("{d:?}").contains("secret"));
+    assert!(Destination::new("bad host", "/").is_err());
+    assert!(Destination::new("a", "/%x").is_err());
 }

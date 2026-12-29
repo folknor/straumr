@@ -103,7 +103,7 @@ impl HeadReader<ResponseRejected> {
 /// use straumr_ws::{ClientHandshake, ClientOpening};
 ///
 /// let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
-/// let mut opening = ClientOpening::new(handshake, "example.com", "/chat")?;
+/// let mut opening = ClientOpening::new(handshake, straumr_ws::Destination::new("example.com", "/chat")?)?;
 /// assert!(opening.request().starts_with(b"GET /chat HTTP/1.1\r\n"));
 /// assert!(opening.feed(b"HTTP/1.1 100 Continue\r\n\r\n")?.is_none());
 /// let reply = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
@@ -159,6 +159,40 @@ impl core::fmt::Debug for Opened<'_> {
     }
 }
 
+pub(crate) enum Preparation {
+    Config(crate::ConfigError),
+    Setup(WsError),
+}
+impl From<Preparation> for Error {
+    fn from(error: Preparation) -> Self {
+        match error {
+            Preparation::Config(e) => Self::Config(e),
+            Preparation::Setup(e) => Self::Protocol(e),
+        }
+    }
+}
+pub(crate) enum AnswerError {
+    Refused(crate::Refusal),
+    Response(ResponseRejected),
+    Io(std::io::Error),
+    Expired,
+}
+impl From<std::io::Error> for AnswerError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<AnswerError> for Error {
+    fn from(e: AnswerError) -> Self {
+        match e {
+            AnswerError::Io(e) => e.into(),
+            AnswerError::Refused(r) => Self::Refused(r),
+            AnswerError::Response(e) => Self::Response(e),
+            AnswerError::Expired => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+        }
+    }
+}
+
 impl ClientOpening {
     /// Prepare the request with the supplied handshake nonce and its mask source.
     ///
@@ -166,8 +200,15 @@ impl ClientOpening {
     ///
     /// Returns [`Error::Config`] for an invalid request
     /// and [`Error::Protocol`] if masking entropy is unavailable.
-    pub fn new(handshake: ClientHandshake, authority: &str, target: &str) -> Result<Self, Error> {
-        Self::prepare(handshake, authority, target, ClientHandshake::connection)
+    pub fn new(
+        handshake: ClientHandshake,
+        destination: crate::Destination<'_>,
+    ) -> Result<Self, Error> {
+        Ok(Self::prepare(
+            handshake,
+            destination,
+            ClientHandshake::connection,
+        )?)
     }
 
     /// Use a template and a caller's cryptographically secure source for
@@ -182,31 +223,38 @@ impl ClientOpening {
         target: &str,
         source: Arc<dyn EntropySource>,
     ) -> Result<Self, Error> {
-        Self::numbered(template, authority, target, source, crate::conn::fresh_id())
+        Ok(Self::numbered(
+            template,
+            crate::Destination::new(authority, target)?,
+            source,
+            crate::conn::fresh_id(),
+        )?)
     }
 
     /// For the connection with this number.
     pub(crate) fn numbered(
         template: &crate::ClientOptions,
-        authority: &str,
-        target: &str,
+        destination: crate::Destination<'_>,
         source: Arc<dyn EntropySource>,
         id: crate::conn::Id,
-    ) -> Result<Self, Error> {
-        template.request_size(authority, target)?;
-        let handshake = template.renewed(source)?;
-        Self::prepare(handshake, authority, target, |h| h.numbered_connection(id))
+    ) -> Result<Self, Preparation> {
+        template
+            .request_size(destination.authority(), destination.target())
+            .map_err(Preparation::Config)?;
+        let handshake = template.renewed(source).map_err(Preparation::Setup)?;
+        Self::prepare(handshake, destination, |h| h.numbered_connection(id))
     }
 
     fn prepare(
         handshake: ClientHandshake,
-        authority: &str,
-        target: &str,
+        destination: crate::Destination<'_>,
         connect: impl FnOnce(&ClientHandshake) -> Result<Connection, WsError>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Preparation> {
         let mut request = Zeroizing::default();
-        handshake.write_request(authority, target, &mut request)?;
-        let connection = Some(connect(&handshake)?);
+        handshake
+            .write_request(destination.authority(), destination.target(), &mut request)
+            .map_err(Preparation::Config)?;
+        let connection = Some(connect(&handshake).map_err(Preparation::Setup)?);
         Ok(Self {
             handshake,
             request,
@@ -234,7 +282,18 @@ impl ClientOpening {
         if self.connection.is_none() {
             return Err(Error::Closed);
         }
-        let read = self.response.feed(&self.handshake, chunk);
+        self.answer(chunk).map_err(Into::into)
+    }
+
+    /// A driver owns one fresh opening and stops on the first final result.
+    pub(crate) fn answer<'a>(
+        &mut self,
+        chunk: &'a [u8],
+    ) -> Result<Option<Opened<'a>>, AnswerError> {
+        let read = self
+            .response
+            .feed(&self.handshake, chunk)
+            .map_err(AnswerError::Response);
         if !matches!(read, Ok(None)) {
             // It is final, and the head can hold a cookie.
             self.response = ResponseBuffer::default();
@@ -242,14 +301,14 @@ impl ClientOpening {
         let Some((answer, leftover)) = read.inspect_err(|_| self.connection = None)? else {
             return Ok(None);
         };
-        let connection = self.connection.take().ok_or(Error::Closed)?;
+        let connection = self.connection.take().expect("first final response");
         match answer {
             OpeningResponse::Opened { protocol } => Ok(Some(Opened {
                 connection,
                 protocol: protocol.map(|s| SelectedProtocol(s.to_owned())),
                 leftover,
             })),
-            OpeningResponse::Refused(reply) => Err(Error::Refused(reply)),
+            OpeningResponse::Refused(reply) => Err(AnswerError::Refused(reply)),
         }
     }
 }

@@ -644,15 +644,16 @@ impl Driver {
         }
     }
 
-    fn give_up(&mut self, now: Duration, error: Error) {
+    fn give_up(&mut self, now: Duration, why: GiveUp, error: Error) {
         self.conn.start_ending(now);
         let error = match self.write_failure() {
             Some(lost) => explanation(error).unwrap_or(lost),
             None => error,
         };
-        self.conn.give_up(match error {
-            Error::Io(_) | Error::Protocol(WsError::WriteTimeout) => GiveUp::Transport,
-            _ => GiveUp::CloseTimeout,
+        self.conn.give_up(if self.write_failure().is_some() {
+            GiveUp::Transport
+        } else {
+            why
         });
         self.abandoned.get_or_insert(Abandoned::Transport);
         self.delivery = Delivery::Ended(Some(error));
@@ -717,7 +718,7 @@ impl Driver {
                     self.cut_short = Some(Arc::new(over(e)));
                 } else {
                     // A blocking timeout is a `Timeout`, so this is the end.
-                    self.give_up(now, over(e).into());
+                    self.give_up(now, GiveUp::Transport, over(e).into());
                 }
             }
             ReadFeedback::Bytes(_) => {
@@ -842,7 +843,7 @@ impl Driver {
                 Ok(Polled::NeedInput) => {
                     let quiet = turn.quiet();
                     if (late && (quiet || self.search.exhausted())) || self.unanswered(now, turn) {
-                        self.give_up(now, WsError::CloseTimeout.into());
+                        self.give_up(now, GiveUp::CloseTimeout, WsError::CloseTimeout.into());
                         break;
                     }
                     if fresh

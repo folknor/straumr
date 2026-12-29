@@ -151,7 +151,11 @@ fn reference(accepts: bool, bytes: &[u8]) -> Reference {
             connection: None,
         };
     }
-    let mut opening = ClientOpening::new(handshake(), HOST, "/").unwrap();
+    let mut opening = ClientOpening::new(
+        handshake(),
+        straumr_ws::Destination::new(HOST, "/").unwrap(),
+    )
+    .unwrap();
     let output = opening.request().to_vec();
     for (at, byte) in bytes.iter().enumerate() {
         let (out, connection) = match opening.feed(&[*byte]) {

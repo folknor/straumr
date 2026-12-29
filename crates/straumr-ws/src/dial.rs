@@ -24,7 +24,7 @@ use straumr_http::{
 use straumr_time::{Clock, Cutoff, over, poll_stream};
 
 use crate::{
-    ClientOpening, Error, Refusal,
+    ClientOpening, Refusal,
     conn::Connection,
     error::{ConfigError, ResponseRejected, UrlError},
     opening::{self, OpeningIo},
@@ -345,13 +345,19 @@ impl Dialer {
         let source = Arc::clone(&self.entropy);
         // One number for the connection and for the WebSocket on it.
         let context = DialContext::new(self.options.clone());
-        let (host, path) = (url.authority(), url.target());
-        let client =
-            ClientOpening::numbered(handshake, host, path, source, context.connection().id)
-                .map_err(|e| DialFailure {
-                    connection: Some(context.connection().id),
-                    reason: opening_error(e),
-                })?;
+        let client = ClientOpening::numbered(
+            handshake,
+            url.destination(),
+            source,
+            context.connection().id,
+        )
+        .map_err(|e| DialFailure {
+            connection: Some(context.connection().id),
+            reason: match e {
+                crate::client::Preparation::Config(e) => DialError::Config(e),
+                crate::client::Preparation::Setup(e) => DialError::ConnectionSetup(e),
+            },
+        })?;
         let target = Target {
             origin,
             address: self.address,
@@ -468,27 +474,19 @@ fn checked_count(result: Poll<io::Result<usize>>, offered: usize) -> Poll<io::Re
 
 /// A server checks our side of a TLS 1.3 handshake only after we are done with it.
 /// So what it says then is a failure of TLS too, unlike an end of the stream.
-fn upgrade_error(peer: Option<TlsPeer>, error: Error) -> DialError {
-    let Error::Io(e) = error else {
-        return opening_error(error);
-    };
-    let error = HttpError::from_stream(peer, e);
-    match error.kind() {
-        ErrorKind::Truncated | ErrorKind::Transport => DialError::Io(error),
-        _ => error.into(),
-    }
-}
-
-fn opening_error(error: Error) -> DialError {
+fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> DialError {
+    use crate::client::AnswerError;
     match error {
-        Error::Io(e) => DialError::Io(HttpError::from_stream(None, e)),
-        Error::Refused(r) => DialError::Refused(r),
-        Error::Response(e) => DialError::Response(e),
-        Error::Protocol(e) => DialError::ConnectionSetup(e),
-        Error::Config(e) => DialError::Config(e),
-        Error::Request(_) | Error::Closed => {
-            unreachable!("a fresh client opening stops at its first final response")
+        AnswerError::Io(e) => {
+            let error = HttpError::from_stream(peer, e);
+            match error.kind() {
+                ErrorKind::Truncated | ErrorKind::Transport => DialError::Io(error),
+                _ => error.into(),
+            }
         }
+        AnswerError::Refused(r) => DialError::Refused(r),
+        AnswerError::Response(e) => DialError::Response(e),
+        AnswerError::Expired => DialError::UpgradeTimeout,
     }
 }
 
@@ -530,7 +528,7 @@ pub enum Stage {
 /// }
 /// ```
 ///
-/// `Debug` quotes no foreign error, see [`Error`].
+/// `Debug` quotes no foreign error, see [`crate::Error`].
 #[non_exhaustive]
 pub enum DialError {
     /// The URL cannot be used. Nothing was dialled.

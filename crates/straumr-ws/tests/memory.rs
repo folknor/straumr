@@ -367,8 +367,11 @@ fn test_memory_per_connection_matches_formula() {
 
     // A preferred doubling can fail while the exact response still fits.
     let open = || {
-        straumr_ws::ClientOpening::new(straumr_ws::ClientHandshake::with_nonce([0; 16]), "a", "/")
-            .unwrap()
+        straumr_ws::ClientOpening::new(
+            straumr_ws::ClientHandshake::with_nonce([0; 16]),
+            straumr_ws::Destination::new("a", "/").unwrap(),
+        )
+        .unwrap()
     };
     let mut opening = open();
     let mut first = b"HTTP/1.1 403 Forbidden\r\nX-Pad: ".to_vec();

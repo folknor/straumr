@@ -1124,7 +1124,11 @@ fn test_driver_opening_debug_omits_wire_values() {
             .unwrap()
     };
     let client = prepared();
-    let mut opening = straumr_ws::ClientOpening::new(prepared(), "private.example", "/").unwrap();
+    let mut opening = straumr_ws::ClientOpening::new(
+        prepared(),
+        straumr_ws::Destination::new("private.example", "/").unwrap(),
+    )
+    .unwrap();
     let policy = AcceptPolicy::new().with_protocols(&["token42"]).unwrap();
     let accepted = straumr_ws::Acceptor::with_policy(policy.clone())
         .accept(opening.request())

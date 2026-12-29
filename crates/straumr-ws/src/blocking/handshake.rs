@@ -395,8 +395,7 @@ pub fn connect_with<S: Punctual>(
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     connect_by(
         stream,
-        host,
-        path,
+        crate::Destination::new(host, path)?,
         handshake,
         by_default(),
         Mode::Punctual(S::bounded),
@@ -422,8 +421,7 @@ pub fn connect_until<S: Punctual>(
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     connect_by(
         stream,
-        host,
-        path,
+        crate::Destination::new(host, path)?,
         handshake,
         deadline,
         Mode::Override(S::bounded),
@@ -473,19 +471,24 @@ pub fn connect_over<S: Read + Write>(
     handshake: &crate::ClientOptions,
     deadline: Deadline,
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
-    connect_by(stream, host, path, handshake, deadline, Mode::BestEffort)
+    connect_by(
+        stream,
+        crate::Destination::new(host, path)?,
+        handshake,
+        deadline,
+        Mode::BestEffort,
+    )
 }
 
 fn connect_by<S: Read + Write>(
     mut stream: S,
-    host: &str,
-    path: &str,
+    destination: crate::Destination<'_>,
     handshake: &crate::ClientOptions,
     end: Deadline,
     mode: Mode<S>,
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     let (connection, protocol) = by(&mut stream, end, &mode, |opening| {
-        complete(opening::connect(opening, host, path, handshake))
+        complete(opening::connect(opening, destination, handshake))
     })?;
     let ws = mode.upgraded(stream, connection);
     Ok((ws, protocol))
@@ -547,8 +550,7 @@ mod tests {
                     let end = Deadline::NEVER;
                     let opened = connect_by(
                         stream,
-                        "a",
-                        "/",
+                        crate::Destination::new("a", "/").unwrap(),
                         &handshake,
                         end,
                         if bounded {
@@ -595,7 +597,13 @@ mod tests {
                 slow,
             };
             let end = Deadline::after(Instant::now(), whole);
-            let opened = connect_by(stream, "a", "/", &handshake, end, Mode::Override(|_| true));
+            let opened = connect_by(
+                stream,
+                crate::Destination::new("a", "/").unwrap(),
+                &handshake,
+                end,
+                Mode::Override(|_| true),
+            );
             let error = opened.map(drop).unwrap_err();
             if whole == SHORT {
                 assert!(error.is_timeout(), "{error:?}");
