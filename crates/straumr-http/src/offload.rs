@@ -13,7 +13,6 @@
 //! at: the result, and the place, which is free or already the next caller's.
 use crate::locks::{LaterLock, PlacesLock};
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -21,7 +20,10 @@ use std::{
     task::{Context, Poll},
     thread,
 };
-use straumr_base::panics::{CallerWaker, Contained, discard, wake_all};
+use straumr_base::{
+    panics::{Contained, discard},
+    wakers::{CallerWaker, Together, handoff},
+};
 use straumr_diagnostics::{Event, NamedThread, gather, pass_on};
 
 /// Runs `work` on a thread of its own, and a panic of it goes on here. An error is that of the
@@ -74,57 +76,6 @@ fn tell(events: Vec<Event>) {
     }
 }
 
-thread_local! {
-    /// Who is to be woken by this thread, while a [`Together`] is there.
-    static WAKES: RefCell<Option<VecDeque<CallerWaker>>> = const { RefCell::new(None) };
-}
-
-/// While the first one on a thread lasts, wakes are put off. It then wakes them one after the
-/// other, those too that come of a wake. If each were called inside of the last one, a
-/// row of tasks that only pass a place on would go as deep as it is long.
-struct Together {
-    first: bool,
-}
-
-impl Together {
-    fn begin() -> Self {
-        let first = WAKES.try_with(|wakes| {
-            let mut wakes = wakes.borrow_mut();
-            let first = wakes.is_none();
-            wakes.get_or_insert_default();
-            first
-        });
-        Self {
-            first: first.unwrap_or(false),
-        }
-    }
-}
-
-impl Drop for Together {
-    fn drop(&mut self) {
-        if !self.first {
-            return;
-        }
-        let next = || WAKES.with_borrow_mut(|wakes| wakes.as_mut()?.pop_front());
-        while let Some(waker) = next() {
-            wake_all([waker]);
-        }
-        WAKES.set(None);
-    }
-}
-
-fn wake(wakers: Vec<CallerWaker>) {
-    let _all = Together::begin();
-    let mut left = Some(wakers);
-    let _gone = WAKES.try_with(|wakes| {
-        if let Some(wakes) = &mut *wakes.borrow_mut() {
-            wakes.extend(left.take().into_iter().flatten());
-        }
-    });
-    // Only on a thread that is ending, and has no list any more.
-    wake_all(left.into_iter().flatten());
-}
-
 /// A value that is not there yet, for any number of tasks.
 pub(crate) struct Later<T>(LaterLock<Held<T>>);
 
@@ -153,7 +104,7 @@ impl<T> Later<T> {
         held.value = Some(value);
         let waiting = mem::take(&mut held.waiting);
         drop(held);
-        wake(waiting.into_iter().map(|(_, waker)| waker).collect());
+        handoff(waiting.into_iter().map(|(_, waker)| waker));
     }
 
     /// `look` runs under the lock, here and in [`wait`](Self::wait), so it only takes or clones

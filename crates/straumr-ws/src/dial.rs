@@ -13,9 +13,9 @@ use std::{
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
-#[cfg(feature = "tokio")]
-use straumr_base::panics::CallerWaker;
 use straumr_base::panics::{contain, discard};
+#[cfg(feature = "tokio")]
+use straumr_base::wakers::CallerWaker;
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
     ConnectStage, Connector, DialContext, DialOptions, Direct, Driver, Duplex, Error as HttpError,
@@ -516,7 +516,7 @@ impl std::task::Wake for Slot {
         let task = self.0.lock().take();
         // The executor can run other I/O inline. Neither its report of a lost
         // write nor its panic belongs to the stream that woke this dial.
-        straumr_time::apart(|| straumr_base::panics::wake_all(task));
+        straumr_time::apart(|| straumr_base::wakers::wake_all(task));
     }
 }
 

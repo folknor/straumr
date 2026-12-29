@@ -5,7 +5,7 @@ use crate::locks::SlotsLock;
 use std::{collections::VecDeque, future::poll_fn};
 use straumr_base::{
     RankedGuard,
-    panics::{CallerWaker, wake_all},
+    wakers::{CallerWaker, handoff},
 };
 
 /// Every connection holds a slot from its dial until its pump and its socket
@@ -149,7 +149,7 @@ impl Drop for Slot {
         }
         drop(table);
         drop(served);
-        wake_all(next.and_then(|(_, waker)| waker));
+        handoff(next.and_then(|(_, waker)| waker));
     }
 }
 

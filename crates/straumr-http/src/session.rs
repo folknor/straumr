@@ -19,7 +19,10 @@ use std::{
     },
     task::{Context, Poll, Waker},
 };
-use straumr_base::panics::{Contained, discard, to_each, wake};
+use straumr_base::{
+    panics::{Contained, discard, to_each},
+    wakers::wake,
+};
 use straumr_diagnostics::{HttpConnectionEnd, HttpFailure, HttpRetirement as Retirement};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};

@@ -4,7 +4,7 @@
 use super::Wait;
 use crate::locks::AnswerLock;
 use std::{cell::Cell, fmt, marker::PhantomData, mem, sync::Arc, task::Waker};
-use straumr_base::panics::wake;
+use straumr_base::wakers::wake;
 
 enum State<T> {
     /// Nobody has answered. The waker is that of the handler, while it waits.

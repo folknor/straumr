@@ -5,10 +5,8 @@
 //! expects any more. So a payload goes on to somebody, or it is dropped here.
 //!
 //! What is somebody else's can do anything as it runs or is dropped, also come back for a lock.
-//! So nothing is to be cloned, woken or dropped here with a lock held. [`CallerWaker::new`],
-//! [`wake`], [`wake_all`], [`discard`], [`QuietWaker`] and the drop of a [`Contained`] ask
-//! [`nothing_locked`], and [`waker_of`] and [`let_go`] for what keeps its panics. To put something into one of these types, or to clone an `Arc` in one, runs
-//! no code of others.
+//! Never drop such a value under a lock. Task wakers and their clone and
+//! wake checks live in [`crate::wakers`]. Cloning a contained Arc only increments its count.
 //!
 //! Panic hooks run before containment and can print application data.
 use crate::nothing_locked;
@@ -16,9 +14,7 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    pin::pin,
     sync::Arc,
-    task::{Context, Wake, Waker},
     thread,
 };
 
@@ -47,111 +43,11 @@ pub fn discard<T>(value: T) {
     contain(|| drop(value));
 }
 
-/// The waker of whoever polls, to keep. A panic of the clone goes on.
-#[track_caller]
-pub fn waker_of(cx: &Context<'_>) -> Waker {
-    nothing_locked();
-    cx.waker().clone()
-}
-
 /// Drop what is somebody else's where its panic can go on.
 #[track_caller]
 pub fn let_go<T>(value: T) {
     nothing_locked();
     drop(value);
-}
-
-/// The waker of a task of somebody else's, to be kept until there is something to wake it for.
-/// All that can be done with one is the code of others, as cloning it is and dropping it.
-pub struct CallerWaker(Contained<Waker>);
-
-impl CallerWaker {
-    pub fn new(waker: &Waker) -> Self {
-        nothing_locked();
-        waker.clone().into()
-    }
-
-    /// This one compares two pointers, and can be asked with a lock held.
-    pub fn will_wake(&self, waker: &Waker) -> bool {
-        self.0.will_wake(waker)
-    }
-
-    /// Its panic is not for whoever happens to wake it.
-    ///
-    /// `Waker::wake` would drop what it wakes while it unwinds, and if that panics too the process
-    /// ends. So the waker outlives the call, and its drop stays here by itself.
-    pub fn wake(self) {
-        nothing_locked();
-        contain(|| self.0.wake_by_ref());
-    }
-}
-
-impl From<Waker> for CallerWaker {
-    fn from(waker: Waker) -> Self {
-        Self(Contained::new(waker))
-    }
-}
-
-/// As [`CallerWaker::wake`].
-pub fn wake(waker: impl Into<CallerWaker>) {
-    nothing_locked();
-    waker.into().wake();
-}
-
-/// Wake all of them, as [`wake`] does.
-pub fn wake_all(wakers: impl IntoIterator<Item: Into<CallerWaker>>) {
-    nothing_locked();
-    for waker in wakers {
-        wake(waker);
-    }
-}
-
-/// The waker of a task for those who would not outlive its panic: code of others that calls it,
-/// or drops it, in the middle of something. There it is woken as [`wake`] does.
-///
-/// It keeps the one of the last task, so that a poll of the same task has the same waker.
-#[derive(Default)]
-pub struct QuietWaker(Option<(Arc<Quiet>, Waker)>);
-
-struct Quiet(Contained<Waker>);
-
-impl Wake for Quiet {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        nothing_locked();
-        contain(|| self.0.wake_by_ref());
-    }
-}
-
-impl QuietWaker {
-    pub const fn new() -> Self {
-        Self(None)
-    }
-
-    pub fn of(&mut self, waker: &Waker) -> &Waker {
-        nothing_locked();
-        let last = self.0.take();
-        let kept = last.filter(|(of, _)| of.0.will_wake(waker));
-        let (_, quiet) = self.0.insert(kept.unwrap_or_else(|| {
-            let of = Arc::new(Quiet(Contained::new(waker.clone())));
-            let quiet = Arc::clone(&of).into();
-            (of, quiet)
-        }));
-        quiet
-    }
-}
-
-/// Wait for `work`, which gets a [`QuietWaker`].
-pub async fn quietly<F: Future>(work: F) -> F::Output {
-    let mut work = pin!(work);
-    let mut waker = QuietWaker::new();
-    std::future::poll_fn(|cx| {
-        let mut cx = Context::from_waker(waker.of(cx.waker()));
-        work.as_mut().poll(&mut cx)
-    })
-    .await
 }
 
 /// Something of somebody else's that can go anywhere, also among what others need. A panic when
@@ -240,6 +136,8 @@ pub fn to_each<T>(all: impl IntoIterator<Item = T>, mut act: impl FnMut(T)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wakers::*;
+    use std::task::{Context, Wake, Waker};
     use std::{
         cell::Cell,
         panic::panic_any,

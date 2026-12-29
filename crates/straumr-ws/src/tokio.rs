@@ -128,7 +128,8 @@ use std::{
 };
 use straumr_base::{
     RankedGuard, nothing_locked,
-    panics::{CallerWaker, contain, discard, wake_all},
+    panics::{contain, discard},
+    wakers::{CallerWaker, wake_all},
 };
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};

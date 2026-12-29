@@ -12,7 +12,8 @@ use core::task::Poll;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use straumr_base::{
     RankedGuard,
-    panics::{CallerWaker, discard, wake_all},
+    panics::discard,
+    wakers::{CallerWaker, wake_all},
 };
 
 /// What a thread has for a task, or a panic on its way there.

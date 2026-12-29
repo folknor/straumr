@@ -10,6 +10,8 @@ mod line;
 mod lock;
 #[doc(hidden)]
 pub mod panics;
+#[doc(hidden)]
+pub mod wakers;
 mod peer;
 mod shown;
 #[doc(hidden)]

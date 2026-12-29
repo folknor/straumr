@@ -13,10 +13,7 @@ use std::sync::{
     Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
-use straumr_base::{
-    RankedGuard,
-    panics::{discard, wake_all},
-};
+use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
 use straumr_diagnostics::{Event, HttpRetirement as Retirement, report};
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;

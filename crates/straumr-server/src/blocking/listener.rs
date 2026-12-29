@@ -23,7 +23,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::task::Waker;
-use straumr_base::{RankedGuard, Signal, panics::wake_all};
+use straumr_base::{RankedGuard, Signal, wakers::wake_all};
 use straumr_time::{Clock, Timer, Watched};
 
 pub(crate) use crate::admission::Origin;

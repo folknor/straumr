@@ -12,7 +12,8 @@ use std::{
 };
 use straumr_base::{
     nothing_locked,
-    panics::{CallerWaker, Contained, discard, wake_all},
+    panics::{Contained, discard},
+    wakers::{CallerWaker, wake_all},
 };
 use straumr_time::Deadline;
 

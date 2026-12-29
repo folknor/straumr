@@ -1037,13 +1037,13 @@ pattern = '\.\s*wake\s*\(\s*\)|\bWake(?:r)?\s*::\s*wake\b'
 except = ['\b(?:callers|(?:cap|self)\.wake)\.wake\(\)']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/panics.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
+exclude = ["crates/straumr-base/src/wakers.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 multiline = true
 test_code = "skip"
 allow_marker = "// own wake:"
 allow_marker_above = 1
-message = "use wake or wake_all of straumr_base::panics, or say with // own wake: on the line above why this runs no code of others"
+message = "use wake or wake_all of straumr_base::wakers, or say with // own wake: on the line above why this runs no code of others"
 
 # A lock that is poisoned turns one panic into one of everybody who comes after it. `Lock`
 # takes no notice, which is right for what these crates keep in one. The one place where
@@ -1798,7 +1798,7 @@ name = "lock-emergency-output"
 pattern = '\b(?:stderr\s*\(|eprint(?:ln)?!)'
 require_live_paths = true
 paths = ["crates/straumr-base/src/**/*.rs"]
-exclude = ["crates/straumr-base/src/lock.rs"]
+exclude = ["crates/straumr-base/src/lock/order.rs"]
 region = "code"
 test_code = "skip"
 message = "Only the emergency lock diagnostic writes to standard error"

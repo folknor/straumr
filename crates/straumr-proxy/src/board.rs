@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::{ops::ControlFlow, task::Context, task::Waker};
 use straumr_base::{
     Rank, Ranked,
-    panics::{discard, wake_all, waker_of},
+    panics::discard,
+    wakers::{wake_all, waker_of},
 };
 
 /// Its lock is of the class `R`, and `look` and `change` are called with it held.
@@ -100,7 +101,7 @@ impl<T, R: Rank> Watch<'_, T, R> {
             *slot = Some(waker);
         } else {
             drop(posted);
-            straumr_base::panics::wake(waker);
+            straumr_base::wakers::wake(waker);
         }
         found
     }

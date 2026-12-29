@@ -19,7 +19,7 @@ use std::{
 };
 use straumr_base::{
     RankedGuard, Signal,
-    panics::{CallerWaker, wake_all},
+    wakers::{CallerWaker, wake_all},
 };
 
 /// So many at once, and the others wait or are turned away. A clone is the same

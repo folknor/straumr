@@ -17,7 +17,10 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll, Wake, Waker},
 };
-use straumr_base::panics::{Contained, discard, wake_all, waker_of};
+use straumr_base::{
+    panics::{Contained, discard},
+    wakers::{wake_all, waker_of},
+};
 
 type Work<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 

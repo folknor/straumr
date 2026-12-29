@@ -19,10 +19,7 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use straumr_base::{
-    nothing_locked,
-    panics::{discard, wake_all},
-};
+use straumr_base::{nothing_locked, panics::discard, wakers::wake_all};
 use straumr_time::Sleeper;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

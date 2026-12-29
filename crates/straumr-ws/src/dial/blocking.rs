@@ -4,7 +4,7 @@ use std::{
     task::{Wake, ready},
     time::Instant,
 };
-use straumr_base::panics::{CallerWaker, wake_all};
+use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready

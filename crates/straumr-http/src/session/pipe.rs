@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     sync::{Weak, atomic::AtomicUsize},
 };
-use straumr_base::{RankedGuard, panics::CallerWaker};
+use straumr_base::{RankedGuard, wakers::CallerWaker};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum ConnState {

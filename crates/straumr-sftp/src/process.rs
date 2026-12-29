@@ -4,7 +4,7 @@ use std::io;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
 #[cfg(feature = "tokio")]
-use straumr_base::panics::{CallerWaker, wake_all};
+use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_base::{RankedGuard, panics::run_both};
 use straumr_diagnostics::ProcessOwner;
 use straumr_diagnostics::process::{Reaper, is_gone};

@@ -210,20 +210,6 @@ The split WebSocket in `crates/straumr-ws/src/tokio/split.rs` wakes the other ha
 
 Bundle state and signal in a waitable object with a mutation API that releases the guard before notifying. Make beginning a check return a token consumed by sleep. Document the synchronous wake restriction and keep arbitrary callbacks outside the guard. Test wake before and during the transition, two sleepers and a clock waking under its own lock. Ranked checks can catch some violations. No lint can prove a foreign callback never waits for this lock.
 
-## WAIT-028 - Chains of wake-ups use the stack in some queues
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`offload::Together` drains a thread-local queue iteratively. `session/slots.rs` drops a slot by directly waking its successor, and `session/waiting.rs` drops `Calls` by directly waking offered callers. `straumr_base::panics::wake_all` contains a panic but invokes each waker synchronously. An executor that polls inline can give up a just-granted slot inside that wake, granting the next one recursively. An offered waiter that leaves can likewise pass its offer on through `Waiter::leave`, `withdraw` and another `Calls::drop`. The slot queue is bounded by departing connections, the route waiter population has no such structural bound. Stack use follows the chain. The offload test already models this executor.
-
-Move deferred wake draining to the shared waker owner, preserving the offload barrier until settlement, result and permit are visible. Require that path for handoffs. Test long chains on both session queues with an inline executor and a depth counter, including cancellation and a panicking waker.
-
-## WAIT-029 - Wakers and the handling of panics are one module
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-**Put callback discipline beside the callback.** base/src/panics.rs contains general panic disposal, multi-action cleanup, task wakers and a future adapter. Separate wakers from panic disposition. CallerWaker::wake and Quiet::wake_by_ref independently choose a checked, contained wake_by_ref with separate contained disposal. They agree. Have Quiet own CallerWaker and delegate to a borrowed wake method. Keep clone panics distinct from wake and drop panics. The tests exercising both wake and drop panics are important here. Keep run_both and to_each distinct where the latter suppresses propagation during an existing unwind. In base/src/lock.rs isolate the debug order tracker from the monitor API. Preserve the subprocess tests for fatal violations.
-
 ## WAIT-032 - A panic of an observer has another effect by the way it was called
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

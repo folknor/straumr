@@ -2,7 +2,10 @@
 use super::{dial::Driven, pool::DialLease, *};
 use crate::locks::GateLock;
 use std::{collections::BTreeMap, sync::Weak, task::Waker};
-use straumr_base::panics::{CallerWaker, discard, wake_all};
+use straumr_base::{
+    panics::discard,
+    wakers::{CallerWaker, wake_all},
+};
 use straumr_time::Deadline;
 
 /// One caller at a time dials, and the others wait in the order in which they came, to

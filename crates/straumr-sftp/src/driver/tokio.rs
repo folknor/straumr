@@ -25,7 +25,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
-use straumr_base::panics::CallerWaker;
+use straumr_base::wakers::CallerWaker;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};

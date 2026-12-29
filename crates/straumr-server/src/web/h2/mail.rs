@@ -19,7 +19,8 @@ use std::{
 };
 use straumr_base::{
     RankedGuard,
-    panics::{let_go, wake_all, waker_of},
+    panics::let_go,
+    wakers::{wake_all, waker_of},
 };
 use straumr_http_core::h2::conn::ResponseHead;
 use straumr_time::Clock;

@@ -26,7 +26,10 @@ use std::{
     task::{Context, Poll},
 };
 #[cfg(feature = "web")]
-use straumr_base::panics::{CallerWaker, let_go, wake_all};
+use straumr_base::{
+    panics::let_go,
+    wakers::{CallerWaker, wake_all},
+};
 use straumr_http_core::{CloseReason, Persistence};
 use straumr_time::Clock;
 

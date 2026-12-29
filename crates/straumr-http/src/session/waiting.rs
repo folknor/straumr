@@ -5,7 +5,7 @@ use crate::locks::WaitingLock;
 use std::sync::Weak;
 use straumr_base::{
     RankedGuard, nothing_locked,
-    panics::{CallerWaker, wake_all},
+    wakers::{CallerWaker, handoff},
 };
 
 /// Shared by the callers that wait and by the connections of the route, those
@@ -146,7 +146,7 @@ impl Drop for Calls {
     fn drop(&mut self) {
         // Also if there is nobody to wake this time.
         nothing_locked();
-        wake_all(std::mem::take(&mut self.wakers));
+        handoff(std::mem::take(&mut self.wakers));
     }
 }
 

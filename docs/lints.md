@@ -240,8 +240,8 @@ again. `panics::retained_payloads` counts those cases without invoking another c
 The same happens to code of others where a check stands before it. A new place that calls such code
 asks `straumr_base::nothing_locked()` first, unless one of these does so already:
 
-- The waker of a caller is kept as a `CallerWaker`, or cloned with `panics::waker_of` and dropped
-  with `panics::let_go`, and woken with `panics::wake` or `wake_all`. They keep a panic of it to
+- The waker of a caller is kept as a `CallerWaker`, or cloned with `wakers::waker_of` and dropped
+  with `panics::let_go`, and woken with `wakers::wake` or `wake_all`. They keep a panic of it to
   themselves. `Waker::wake` would drop the waker as it unwinds, and the process ends if that panics
   too, so `waker-owner` finds each `.wake()`. A comment `// own wake:` on the line above says why one runs no code of
   others. The asynchronous `TlsStream` of `straumr-tls` lends its wakers and wakes them more than once, so it

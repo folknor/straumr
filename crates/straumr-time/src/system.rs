@@ -13,7 +13,8 @@ use std::{
 };
 use straumr_base::{
     Signal,
-    panics::{discard, let_go, wake_all, waker_of},
+    panics::{discard, let_go},
+    wakers::{wake_all, waker_of},
 };
 
 /// The time of the operating system, monotonic and by the calendar.

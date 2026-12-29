@@ -11,7 +11,7 @@ use std::{
     task::{Context, Poll},
 };
 #[cfg(feature = "blocking")]
-use straumr_base::panics::QuietWaker;
+use straumr_base::wakers::QuietWaker;
 use straumr_base::{nothing_locked, panics::Contained};
 use straumr_crypto::rng::{EntropySource, OsRng};
 
