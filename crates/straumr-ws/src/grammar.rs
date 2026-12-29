@@ -175,6 +175,7 @@ impl Subprotocol {
         Ok(tokens
             .iter()
             .map(|token| Self((*token).to_owned()))
+            // budget: caller
             .collect())
     }
 
@@ -192,8 +193,10 @@ impl Subprotocol {
                 if !seen.insert(token) {
                     return Err(ConfigError::DuplicateProtocol(index));
                 }
+                // budget: caller
                 Ok(Self(token.to_owned()))
             })
+            // budget: caller
             .collect()
     }
 

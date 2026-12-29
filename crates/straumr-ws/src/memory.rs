@@ -167,6 +167,7 @@ pub(crate) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, WsErr
     // budget: caller: bounded by the respective queue, window or message limit
     if fresh.try_reserve_exact(target).is_err() {
         fresh
+            // budget: caller
             .try_reserve_exact(wanted)
             .map_err(|_| WsError::AllocationFailed)?;
     }

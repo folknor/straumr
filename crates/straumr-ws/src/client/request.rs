@@ -344,7 +344,7 @@ impl<K> ClientRequest<K> {
             self.minimum_size()?
                 .saturating_add(fields::ORIGIN.len() + 4 + origin.len()),
         )?;
-        // budget: max_head
+        // budget: caller
         self.origin = Some(ClientOrigin(origin.to_owned()));
         Ok(self)
     }
@@ -380,9 +380,11 @@ impl<K> ClientRequest<K> {
                 .saturating_add(name.len() + 4)
                 .saturating_add(value.len()),
         )?;
-        // budget: max_head
+        // budget: caller
         self.headers.push(ExtraHeader {
+            // budget: caller
             name: name.to_owned(),
+            // budget: caller
             value: value.to_vec().into(),
         });
         Ok(self)
@@ -417,7 +419,7 @@ impl ClientHandshake {
     ) -> Result<(), ConfigError> {
         let key = self.opening.0.bytes();
         let size = self.request_size(host, path)?;
-        // budget: max_head: size checked before copying any credentials
+        // budget: caller: size checked before copying any credentials
         out.reserve_exact(size);
         self.emit_request(host, path, key, out)
     }
@@ -519,6 +521,7 @@ impl<K> ClientRequest<K> {
         id: crate::conn::Id,
     ) -> Result<Connection, crate::WsError> {
         let source = self.source.as_ref().map_or_else(
+            // budget: fixed
             || Arc::new(OsRng) as Arc<dyn EntropySource>,
             |s| s.0.clone(),
         );

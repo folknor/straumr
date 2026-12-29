@@ -362,9 +362,11 @@ impl<S> Access<'_, S> {
             let limit = shared.limits.max_output();
             match &mut item {
                 Message::Text(text) if text.capacity() as u64 > limit => {
+                    // budget: caller
                     *text = core::mem::take(text).into_boxed_str().into_string();
                 }
                 Message::Binary(bytes) if bytes.capacity() as u64 > limit => {
+                    // budget: caller
                     *bytes = core::mem::take(bytes).into_boxed_slice().into_vec();
                 }
 
@@ -418,6 +420,7 @@ impl<S> Access<'_, S> {
                     return Ok(Poll::Pending);
                 };
                 (
+                    // budget: caller
                     checkout.insert(Checkout::new(shared, boxed)).core(),
                     Some(shared),
                     wakers,

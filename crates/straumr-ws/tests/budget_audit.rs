@@ -1,7 +1,5 @@
-//! The budget audit: every place the crate's own code grows the heap names
-//! the budget that bounds it, in a `// budget: <guard>` note earlier in the
-//! same function. A new growth site without a note, or a note naming no
-//! known guard, fails this test, so each one is reviewed when it is added.
+//! Textual review of known growth syntax. Each growth expression needs its own
+//! budget note. Only the allocator and protocol tests check the actual bounds.
 //!
 //! The guards:
 //!
@@ -16,13 +14,9 @@
 //! - `caller`: sized by the caller's own arguments or configuration, never
 //!   by the peer.
 //!
-//! This stays a separate test because the rule covers every allocation in
-//! the crate, including the handshake and drivers. Runtime bounds on frame
-//! buffering and reassembly are exercised in tests/reassembly.rs.
-//!
-//! The scan is textual (the growth calls of `Vec` and `String`, `vec!`,
-//! `format!`, `to_vec`, `to_string`, `collect`) over `src/`, skipping
-//! top-level test items and out-of-line test modules.
+//! Out-of-line test modules are identified from their declarations. As with
+//! inline items, this assumes rustfmt layout. Indirect allocations in arbitrary
+//! methods, macros or trait implementations require separate review.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -63,6 +57,19 @@ const GROWTH: &[&str] = &[
     ".to_string()",
     "Box::new(",
     "Vec::from(",
+    "Arc::new(",
+    "Arc::from(",
+    "Box::from(",
+    "::to_owned",
+    "::to_string",
+    "::to_vec",
+    ".into_boxed_slice()",
+    ".into_boxed_str()",
+    "text.into()",
+    "bytes.into()",
+    "frames.into()",
+    "list.into()",
+    "preference)?.into()",
 ];
 
 /// Whether `line` starts a function.
@@ -91,7 +98,7 @@ fn production_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
             in_test_item = line != "}";
             return false;
         }
-        if line == "#[cfg(test)]" {
+        if matches!(line, "#[cfg(test)]" | "#[test]") {
             test_attribute = true;
             return false;
         }
@@ -127,6 +134,60 @@ fn note(line: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+fn sites(code: &str) -> usize {
+    if code.trim_start().starts_with("//") {
+        return 0;
+    }
+    GROWTH
+        .iter()
+        .map(|pattern| code.matches(pattern).count())
+        .sum()
+}
+
+fn test_module(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    [
+        dir.with_extension("rs"),
+        dir.join("mod.rs"),
+        dir.join("lib.rs"),
+    ]
+    .into_iter()
+    .any(|owner| {
+        fs::read_to_string(owner).is_ok_and(|s| {
+            let declaration = format!("mod {stem};");
+            s.lines().any(|l| l == declaration)
+                && !production_lines(&s).any(|(_, l)| l == declaration)
+        })
+    })
+}
+
+#[test]
+fn growth_syntax_consumes_one_note_per_expression() {
+    for code in [
+        "protocol.map(str::to_owned)",
+        "bytes.into()",
+        "frames.into()",
+        "Box::from(x)",
+        "x.into_boxed_slice()",
+    ] {
+        assert_eq!(sites(code), 1, "{code}");
+    }
+    assert_eq!(sites("v.push(s.to_owned());"), 2);
+    assert_eq!(sites("// v.push(s.to_owned());"), 0);
+    let mut note = Some("caller");
+    let guards: Vec<_> = ["a.push(x);", "b.push(y);"]
+        .into_iter()
+        .flat_map(|line| 0..sites(line))
+        .map(|_| note.take())
+        .collect();
+    assert_eq!(guards, [Some("caller"), None]);
+}
+
 #[test]
 fn test_budget_audit_every_growth_site_names_its_guard() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -139,11 +200,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
             // Out-of-line #[cfg(test)] modules.
             if entry.file_type().unwrap().is_dir() {
                 directories.push(path);
-            } else if path.extension().is_some_and(|x| x == "rs")
-                && path != src.join("conn/tests.rs")
-                && path != src.join("dial/tests.rs")
-                && path != src.join("driver/tests.rs")
-            {
+            } else if path.extension().is_some_and(|x| x == "rs") && !test_module(&path) {
                 files.push(path);
             }
         }
@@ -157,7 +214,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
     let mut missing = Vec::new();
     let mut unknown = Vec::new();
     let mut by_guard: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut sites = 0;
+    let mut total = 0;
     let texts: Vec<_> = files
         .iter()
         .map(|f| {
@@ -169,16 +226,13 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
         .collect();
     for (name, text) in &texts {
         let mut guard: Option<&str> = None;
+        let mut formatting = false;
         for (i, line) in production_lines(text) {
             if starts_fn(line) {
                 // A formatter writes to a destination supplied by its caller.
-                guard = if line.trim_start().starts_with("fn fmt(")
-                    && line.contains("fmt::Formatter")
-                {
-                    Some("caller")
-                } else {
-                    None
-                };
+                formatting =
+                    line.trim_start().starts_with("fn fmt(") && line.contains("fmt::Formatter");
+                guard = None;
             }
             if let Some(g) = note(line) {
                 if GUARDS.contains(&g) {
@@ -192,26 +246,40 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
             if code.starts_with("//") {
                 continue;
             }
-            if matches!(guard, Some("max_message" | "max_output" | "input_buffer"))
-                && ["Vec::with_capacity(", ".to_vec()", ".to_string()"]
-                    .iter()
-                    .any(|site| code.contains(site))
+            if matches!(
+                guard,
+                Some("max_message" | "max_output" | "input_buffer" | "max_head")
+            ) && [
+                "with_capacity(",
+                ".reserve(",
+                ".reserve_exact(",
+                ".to_vec()",
+                ".to_string()",
+                ".to_owned()",
+                "::to_owned",
+                "vec![",
+            ]
+            .iter()
+            .any(|site| code.contains(site))
             {
                 missing.push(format!(
                     "{name}:{}: use fallible buffer growth: {code}",
                     i + 1
                 ));
             }
-            if GROWTH.iter().any(|g| code.contains(g)) {
-                sites += 1;
-                match guard {
+            for _ in 0..sites(code) {
+                total += 1;
+                match guard
+                    .take()
+                    .or_else(|| (formatting && code.contains("write!(")).then_some("caller"))
+                {
                     Some(g) => *by_guard.entry(g).or_default() += 1,
                     None => missing.push(format!("{name}:{}: {}", i + 1, code)),
                 }
             }
         }
     }
-    println!("{sites} growth sites: {by_guard:?}");
+    println!("{total} growth sites: {by_guard:?}");
     assert!(
         unknown.is_empty(),
         "budget notes naming no known guard:\n{}",
@@ -224,7 +292,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
     );
     // The scan itself still finds the sites (a broken pattern would pass
     // vacuously).
-    assert!(sites > 50, "only {sites} growth sites found");
+    assert!(total > 50, "only {total} growth sites found");
     for g in ["max_message", "max_output", "input_buffer", "max_head"] {
         assert!(by_guard.contains_key(g), "no site guarded by {g}");
     }

@@ -153,6 +153,7 @@ impl PreparedMessage {
                 .header(None)
                 .encode(&mut frames)
                 .expect("data frame payload length fits in 63 bits");
+            // budget: capacity
             frames.extend_from_slice(piece.body);
         }
         Ok(Self {

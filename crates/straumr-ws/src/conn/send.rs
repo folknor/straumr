@@ -276,6 +276,7 @@ impl Encoding<'_> {
             .out
             .extend_from_slice(header.get(..n).unwrap_or(&[]));
         let start = self.queue.out.len();
+        // budget: capacity
         self.queue.out.extend_from_slice(payload);
         if let (Some(k), Some(body)) = (frame.mask, self.queue.out.get_mut(start..)) {
             apply_mask(body, k, 0);

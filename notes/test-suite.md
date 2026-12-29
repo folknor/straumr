@@ -188,12 +188,6 @@ The server HTTP/1 conformance matrix already compares dispatch, refusal, phase a
 
 # WebSocket
 
-## TST-108 - The audit of allocations sees less than it claims
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Allocation audit scope is narrower than its claim.** tests/budget_audit.rs carries the last recognized comment forward within a function and matches selected strings. For example `protocol.map(str::to_owned)` in ClientOpening::feed, `bytes.into()` in ControlPayload::new and `frames.into()` in prepared.rs do not match its method-call patterns. It also skips three test modules by exact path. Infallible constructors under max_head are allowed. Use audited buffer constructors, restrict direct allocations in protocol modules and add audit fixtures for conversions, function pointers and multiple unrelated growth sites in one function. A syntax check can enforce the API surface. Only review and allocator tests can establish that the named budget actually covers the allocation. The audit's println is test output.
-
 ## TST-111 - Blocking openings of WebSocket can only be tested in real time
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*

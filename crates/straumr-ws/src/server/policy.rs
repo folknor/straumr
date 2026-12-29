@@ -19,238 +19,11 @@ use crate::{
     url::{Endpoint, Transport},
 };
 
-/// Which `Origin` values may open a connection.
-///
-/// [`Self::any_origin`] accepts every present value, including `null`.
-/// The other rules compare RFC 6454 serialized origins: scheme and host
-/// ASCII case-insensitively, IP literals by value, ports after the scheme's
-/// default (80 for `http`, 443 for `https`) is filled in. Never by prefix,
-/// suffix, or substring: `https://example.com.evil.net` is not
-/// `https://example.com`. The opaque origin `null` never matches, and only
-/// `http` and `https` origins match at all (a web page has one of those).
-///
-/// # Examples
-///
-/// ```
-/// use straumr_ws::OriginPolicy;
-///
-/// let policy = OriginPolicy::allow(&["https://app.example.com"])?;
-/// assert!(policy.permits(Some("HTTPS://APP.EXAMPLE.COM:443"), "ws.example.com"));
-/// assert!(!policy.permits(Some("https://app.example.com.evil.net"), "ws.example.com"));
-/// assert!(!policy.permits(Some("null"), "ws.example.com"));
-///
-/// // The default: the page's authority must be the Host it connects to.
-/// let same = OriginPolicy::same_origin();
-/// assert!(same.permits(Some("https://chat.example.com"), "chat.example.com"));
-/// assert!(!same.permits(Some("https://evil.example"), "chat.example.com"));
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-///
-/// ```compile_fail
-/// use straumr_ws::OriginPolicy;
-/// let policy = OriginPolicy::AllowList { origins: vec!["bad".into()], allow_missing: false };
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OriginPolicy {
-    rule: OriginRule,
-    allow_missing: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum OriginRule {
-    SameOrigin,
-    AllowList(std::sync::Arc<[WebOrigin<Vec<u8>>]>),
-    Any,
-}
-
-impl core::fmt::Debug for OriginRule {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::SameOrigin => f.write_str("SameOrigin"),
-            Self::Any => f.write_str("Any"),
-            Self::AllowList(origins) => f.debug_tuple("AllowList").field(&origins.len()).finish(),
-        }
-    }
-}
-
-impl Default for OriginPolicy {
-    fn default() -> Self {
-        Self::same_origin()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WebOrigin<T> {
-    transport: Transport,
-    host: Host<T>,
-    port: u16,
-}
-
-impl<'a> WebOrigin<&'a [u8]> {
-    fn parse(value: &'a str) -> Option<Self> {
-        let origin = Origin::parse(value.as_bytes())?;
-        use straumr_http_core::WebScheme;
-        let scheme = WebScheme::parse(std::str::from_utf8(origin.scheme).ok()?)?;
-        let transport = match scheme {
-            WebScheme::Http | WebScheme::Https => scheme.transport(),
-            WebScheme::Ws | WebScheme::Wss => return None,
-        };
-        Some(Self {
-            transport,
-            host: origin.host,
-            port: origin.port.unwrap_or(transport.default_port()),
-        })
-    }
-
-    fn into_owned(self) -> WebOrigin<Vec<u8>> {
-        // budget: caller: a configured origin
-        WebOrigin {
-            transport: self.transport,
-            port: self.port,
-            host: self.host.map_name(<[u8]>::to_vec),
-        }
-    }
-
-    fn matches(&self, allowed: &WebOrigin<Vec<u8>>) -> bool {
-        self.transport == allowed.transport
-            && self.port == allowed.port
-            && self.host.eq_ignore_ascii_case(&allowed.host)
-    }
-}
-
-impl OriginPolicy {
-    /// The same-origin rule, accepting a missing `Origin`: the
-    /// default.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::OriginPolicy;
-    ///
-    /// let p = OriginPolicy::same_origin();
-    /// assert!(p.permits(Some("http://127.0.0.1:8080"), "127.0.0.1:8080"));
-    /// assert!(!p.permits(Some("http://127.0.0.1:9090"), "127.0.0.1:8080"));
-    /// assert!(p.permits(None, "127.0.0.1:8080"));
-    /// ```
-    #[must_use]
-    pub const fn same_origin() -> Self {
-        Self {
-            rule: OriginRule::SameOrigin,
-            allow_missing: true,
-        }
-    }
-
-    /// An allowlist of serialized origins, each `http` or `https`, with a
-    /// host and an optional port, and no path, query, userinfo, or trailing
-    /// slash. A missing `Origin` is accepted (see
-    /// [`allow_missing`](Self::allow_missing)).
-    ///
-    /// # Errors
-    ///
-    /// [`ConfigError::OriginEntry`] for an entry that is not such an
-    /// origin; nothing is built.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{ConfigError, OriginPolicy};
-    ///
-    /// assert!(OriginPolicy::allow(&["https://a.example", "http://[::1]:8080"]).is_ok());
-    /// for bad in ["https://a.example/", "a.example", "null", "ftp://a.example", "https://u@a.example"] {
-    ///     assert_eq!(OriginPolicy::allow(&[bad]), Err(ConfigError::OriginEntry(0)), "{bad}");
-    /// }
-    /// ```
-    pub fn allow(origins: &[&str]) -> Result<Self, ConfigError> {
-        // budget: caller
-        let mut list = Vec::with_capacity(origins.len());
-        for (index, entry) in origins.iter().enumerate() {
-            if entry.trim() != *entry {
-                return Err(ConfigError::OriginEntry(index));
-            }
-            list.push(
-                WebOrigin::parse(entry)
-                    .ok_or(ConfigError::OriginEntry(index))?
-                    .into_owned(),
-            );
-        }
-        Ok(Self {
-            rule: OriginRule::AllowList(list.into()),
-            allow_missing: true,
-        })
-    }
-
-    /// Every Origin is accepted. The name is loud on purpose: grep for it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert!(straumr_ws::OriginPolicy::any_origin().permits(Some("https://anyone.example"), "a"));
-    /// ```
-    #[must_use]
-    pub const fn any_origin() -> Self {
-        Self {
-            rule: OriginRule::Any,
-            allow_missing: true,
-        }
-    }
-
-    /// Sets whether a request without `Origin` is accepted under any matching rule.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let strict = straumr_ws::OriginPolicy::same_origin().allow_missing(false);
-    /// assert!(!strict.permits(None, "a.example"));
-    /// ```
-    #[must_use]
-    pub fn allow_missing(mut self, allow: bool) -> Self {
-        self.allow_missing = allow;
-        self
-    }
-
-    /// Whether a request with this `Origin` (or none) to this `Host` may
-    /// connect. An invalid Host or empty port always fails. Only
-    /// [`any_origin`](Self::any_origin) skips parsing the Origin.
-    ///
-    /// # Examples
-    ///
-    /// See [`OriginPolicy`].
-    #[must_use]
-    pub fn permits(&self, origin: Option<&str>, host: &str) -> bool {
-        self.permits_at(origin, host, Endpoint::BehindProxy)
-    }
-
-    /// As [`Self::permits`], with the actual endpoint instead of assuming a proxy.
-    #[must_use]
-    pub fn permits_at(&self, origin: Option<&str>, host: &str, endpoint: Endpoint) -> bool {
-        self.permits_on_transport(origin, HostPort::parse(trim_ows(host.as_bytes())), endpoint)
-    }
-
-    fn permits_on_transport(
-        &self,
-        origin: Option<&str>,
-        host: Option<HostPort<'_>>,
-        endpoint: Endpoint,
-    ) -> bool {
-        let Some(host) = host.filter(|h| !h.empty_port()) else {
-            return false;
-        };
-        let Some(origin) = origin else {
-            return self.allow_missing;
-        };
-        match &self.rule {
-            OriginRule::Any => true,
-            OriginRule::SameOrigin => WebOrigin::parse(origin).is_some_and(|o| {
-                !matches!(endpoint, Endpoint::Known(t) if t != o.transport)
-                    && o.host.eq_ignore_ascii_case(&host.host)
-                    && o.port == host.port().unwrap_or(o.transport.default_port())
-            }),
-            OriginRule::AllowList(origins) => WebOrigin::parse(origin)
-                .is_some_and(|o| origins.iter().any(|allowed| o.matches(allowed))),
-        }
-    }
-}
-
+mod origin;
+mod reply;
+use origin::Authorities;
+pub use origin::OriginPolicy;
+pub use reply::{Decision,ResponseFields};
 /// A server's handshake policy: who may connect, which subprotocol is
 /// spoken, and the limits of the connection that results.
 ///
@@ -279,7 +52,7 @@ pub struct AcceptPolicy {
     max_request_head: usize,
     settings: ConnectionSettings,
     /// Allowed `Host` authorities, validated; empty means any.
-    hosts: std::sync::Arc<[straumr_http_core::grammar::OwnedAuthority]>,
+    hosts:Authorities,
     /// Whether the endpoint is reached over TLS, when known.
     endpoint: Endpoint,
 }
@@ -293,266 +66,9 @@ impl core::fmt::Debug for AcceptPolicy {
             .field("require_protocol", &self.require_protocol)
             .field("max_request_head", &self.max_request_head)
             .field("settings", &self.settings)
-            .field("hosts", &self.hosts.len())
+            .field("hosts", &self.hosts.0.len())
             .field("endpoint", &self.endpoint)
             .finish()
-    }
-}
-
-/// Proof that a particular opening request passed an acceptance policy.
-///
-/// # Examples
-///
-/// See [`AcceptPolicy::check`].
-///
-/// ```compile_fail
-/// use straumr_ws::ServerHandshake;
-///
-/// fn respond(request: &ServerHandshake, out: &mut Vec<u8>) {
-///     request.write_response(None, out);
-/// }
-/// ```
-#[non_exhaustive]
-#[derive(PartialEq, Eq)]
-pub struct Decision<'a> {
-    settings: ConnectionSettings,
-    connection: crate::conn::Id,
-    accept: &'a AcceptKey,
-    protocol: Option<&'a str>,
-}
-
-impl core::fmt::Debug for Decision<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Decision")
-            .field("protocol_bytes", &self.protocol.map(str::len))
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'a> Decision<'a> {
-    /// The server [`Connection`] of a request, with this policy's limits and timeouts: for
-    /// an HTTP server that wrote the `101` itself, after
-    /// [`AcceptPolicy::check`]. It has the [number](ServerHandshake::connection) of the request.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{AcceptPolicy, Limits, ServerHandshake};
-    ///
-    /// let request = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
-    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
-    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
-    /// ])?;
-    /// let policy = AcceptPolicy::new().with_limits(Limits::new().with_max_message(64 * 1024));
-    /// let connection = policy.check(&request)?.into_connection();
-    /// assert_eq!(connection.limits().max_message(), 64 * 1024);
-    /// assert_eq!(connection.id(), request.connection());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    #[must_use]
-    pub fn into_connection(self) -> Connection {
-        let connection = Connection::numbered_server(self.connection);
-        self.settings.apply(connection)
-    }
-
-    /// The first preferred subprotocol the client offered, if any.
-    ///
-    /// See [`AcceptPolicy::check`] for an example.
-    #[must_use]
-    pub fn protocol(&self) -> Option<&'a str> {
-        self.protocol
-    }
-
-    /// Writes the `101` with the negotiated subprotocol and `extra` response
-    /// headers (a `Set-Cookie`, a server name). Extra headers are validated: a token name that is not
-    /// one the handshake writes itself (`upgrade`, `connection`,
-    /// `sec-websocket-*`, ...), and a value with no control bytes and no
-    /// surrounding whitespace.
-    ///
-    /// # Errors
-    ///
-    /// [`ConfigError::InvalidExtraHeader`] for a bad extra header.
-    /// Nothing is written then.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{ConfigError, ServerHandshake};
-    ///
-    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
-    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
-    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
-    /// ])?;
-    /// let decision = straumr_ws::AcceptPolicy::new().check(&h)?;
-    /// let mut out = Vec::new();
-    /// decision.write_response_with(&[("x-served-by", b"edge-1")], &mut out)?;
-    /// assert!(out.ends_with(b"x-served-by: edge-1\r\n\r\n"));
-    /// let bad = decision.write_response_with(&[("Upgrade", b"h2c")], &mut out);
-    /// assert_eq!(bad, Err(ConfigError::ReservedHeader));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn write_response_with(
-        &self,
-        extra: &[(&str, &[u8])],
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConfigError> {
-        for (name, value) in extra {
-            check_extra(name, value)?;
-        }
-        self.write_fields(out, extra);
-        Ok(())
-    }
-
-    /// Append a response of at most `limit` bytes, excluding the existing prefix.
-    ///
-    /// # Errors
-    ///
-    /// Invalid extra fields or [`ConfigError::ResponseTooLarge`] leave `out` unchanged.
-    pub fn write_bounded(
-        &self,
-        extra: &[(&str, &[u8])],
-        limit: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<(), ConfigError> {
-        for (name, value) in extra {
-            check_extra(name, value)?;
-        }
-        let mut size = fields::Size(0);
-        self.write_fields(&mut size, extra);
-        if size.0 > limit {
-            return Err(ConfigError::ResponseTooLarge {
-                bytes: size.0,
-                limit,
-            });
-        }
-        self.write_fields(out, extra);
-        Ok(())
-    }
-
-    fn write_fields(&self, out: &mut impl straumr_http_core::Output, extra: &[(&str, &[u8])]) {
-        // budget: max_head: status, fixed headers, accept and one protocol
-        straumr_http_core::status::write_status_line(
-            out,
-            straumr_http_core::status::SWITCHING_PROTOCOLS,
-        );
-        for (name, value) in self.response_fields() {
-            straumr_http_core::wire::upgrade_field(out, name, value)
-                .expect("validated handshake field");
-        }
-        for (name, value) in extra {
-            // budget: caller: extra fields beyond the fixed handshake
-            straumr_http_core::wire::upgrade_field(out, name, value).expect("checked extra field");
-        }
-        out.put(b"\r\n");
-    }
-
-    /// The `101` response's header fields as `(name, value)` pairs, for an
-    /// HTTP server that writes the status line itself: `upgrade`, `connection`,
-    /// `sec-websocket-accept`, and `sec-websocket-protocol` when one is
-    /// selected. For straumr-server use [`AcceptPolicy::upgrade`], which
-    /// leaves both hop-by-hop fields to the HTTP writer.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{AcceptPolicy, ServerHandshake};
-    ///
-    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
-    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
-    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
-    ///     ("Sec-WebSocket-Protocol", b"chat"), ("Origin", b"http://a"),
-    /// ])?;
-    /// let decision = AcceptPolicy::new().with_protocols(&["chat"])?.check(&h)?;
-    /// let fields: Vec<_> = decision.response_fields().collect();
-    /// assert_eq!(fields, [
-    ///     ("upgrade", &b"websocket"[..]),
-    ///     ("connection", b"upgrade"),
-    ///     ("sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
-    ///     ("sec-websocket-protocol", b"chat"),
-    /// ]);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    #[must_use]
-    pub fn response_fields(&self) -> ResponseFields<'a> {
-        ResponseFields {
-            accept: self.accept.as_bytes(),
-            protocol: self.protocol,
-            next: 0,
-        }
-    }
-
-    pub(crate) fn end_to_end(&self) -> ResponseFields<'a> {
-        ResponseFields {
-            next: 2,
-            ..self.response_fields()
-        }
-    }
-
-    /// Writes the complete `101 Switching Protocols` response, using
-    /// the negotiated subprotocol. No
-    /// extension is ever accepted. An HTTP server that writes the status line
-    /// itself sends [`response_fields`](Self::response_fields) instead.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::ServerHandshake;
-    ///
-    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
-    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
-    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
-    /// ])?;
-    /// let decision = straumr_ws::AcceptPolicy::new().check(&h)?;
-    /// let mut out = Vec::new();
-    /// decision.write_response(&mut out);
-    /// assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
-    ///     connection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn write_response(&self, out: &mut Vec<u8>) {
-        self.write_fields(out, &[]);
-    }
-}
-
-/// The header fields of a `101` response, from
-/// [`Decision::response_fields`].
-///
-/// # Examples
-///
-/// See [`Decision::response_fields`].
-#[derive(Clone)]
-pub struct ResponseFields<'s> {
-    accept: &'s [u8],
-    protocol: Option<&'s str>,
-    next: u8,
-}
-
-impl core::fmt::Debug for ResponseFields<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ResponseFields")
-            .field("protocol_bytes", &self.protocol.map(str::len))
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'s> Iterator for ResponseFields<'s> {
-    type Item = (&'static str, &'s [u8]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let item = match self.next {
-                0 | 1 => Some(fields::SWITCH[usize::from(self.next)]),
-                2 => Some((fields::ACCEPT_FIELD, self.accept)),
-                3 => self
-                    .protocol
-                    .map(|p| (fields::PROTOCOL_FIELD, p.as_bytes())),
-                _ => return None,
-            };
-            self.next += 1;
-            if item.is_some() {
-                return item;
-            }
-        }
     }
 }
 
@@ -645,6 +161,7 @@ impl AcceptPolicy {
     /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(ConfigError::InvalidProtocol(0)));
     /// ```
     pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, ConfigError> {
+        // budget: caller
         self.protocols = Subprotocol::list(preference)?.into();
         self.require_protocol = false;
         Ok(self)
@@ -751,18 +268,7 @@ impl AcceptPolicy {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_hosts(mut self, hosts: &[&str]) -> Result<Self, ConfigError> {
-        if hosts.is_empty() {
-            return Err(ConfigError::InvalidHost);
-        }
-        // budget: caller
-        let mut list = Vec::with_capacity(hosts.len());
-        for (index, entry) in hosts.iter().enumerate() {
-            match straumr_http_core::grammar::OwnedAuthority::parse(entry.to_string()) {
-                Some(host) if !host.view().endpoint().empty_port() => list.push(host),
-                _ => return Err(ConfigError::HostEntry(index)),
-            }
-        }
-        self.hosts = list.into();
+        self.hosts=Authorities::parse(hosts)?;
         Ok(self)
     }
 
@@ -815,26 +321,7 @@ impl AcceptPolicy {
     ///
     /// See [`with_hosts`](Self::with_hosts).
     pub fn hosts(&self) -> impl Iterator<Item = &str> {
-        self.hosts.iter().map(|host| host.view().as_str())
-    }
-
-    /// Whether `host` is allowed by the `Host` list (always, when empty).
-    fn host_allowed(&self, got: HostPort<'_>) -> bool {
-        if self.hosts.is_empty() {
-            return true;
-        }
-        if got.empty_port() {
-            return false;
-        }
-        let default = match self.endpoint {
-            Endpoint::Known(transport) => Some(transport.default_port()),
-            Endpoint::BehindProxy => None,
-        };
-        self.hosts.iter().any(|entry| {
-            let want = entry.view().endpoint();
-            want.host.eq_ignore_ascii_case(&got.host)
-                && want.port().or(default) == got.port().or(default)
-        })
+        self.hosts.0.iter().map(|host| host.view().as_str())
     }
 
     /// The Origin rule.
@@ -897,7 +384,7 @@ impl AcceptPolicy {
 
     fn judge<'h>(&self, handshake: &'h ServerHandshake) -> Result<Decision<'h>, PolicyRefusal> {
         let authority = handshake.authority();
-        if !self.host_allowed(authority) {
+        if !self.hosts.allows(authority,self.endpoint) {
             return Err(PolicyRefusal::Host);
         }
         if !self
@@ -906,7 +393,7 @@ impl AcceptPolicy {
         {
             return Err(PolicyRefusal::Origin);
         }
-        let protocol = handshake.select_protocol(self.protocols.iter().map(Subprotocol::as_str));
+        let protocol = handshake.selection(self.protocols.iter().map(Subprotocol::as_str));
         if protocol.is_none() && self.require_protocol {
             return Err(PolicyRefusal::ProtocolRequired);
         }

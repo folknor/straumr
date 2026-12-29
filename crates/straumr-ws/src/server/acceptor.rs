@@ -34,6 +34,7 @@ pub fn write_refusal(
         straumr_http_core::wire::upgrade_field(out, "retry-after", secs.to_string().as_bytes())
             .expect("decimal retry delay");
     }
+    // budget: capacity
     out.extend_from_slice(b"\r\n");
 }
 
@@ -42,17 +43,17 @@ pub fn write_refusal(
 #[derive(Debug)]
 pub struct Negotiated {
     request: ServerHandshake,
-    selected: Option<usize>,
+    selected: Option<super::request::Span>,
 }
 
 impl Negotiated {
     /// The selected protocol in server preference order, if any.
     #[must_use]
     pub fn selected_protocol(&self) -> Option<&str> {
-        self.request.protocols().nth(self.selected?)
+        Some(self.request.at(self.selected?))
     }
 
-    pub(super) fn new(request: ServerHandshake, selected: Option<usize>) -> Self {
+    pub(super) fn new(request: ServerHandshake, selected: Option<super::request::Span>) -> Self {
         Self { request, selected }
     }
 }
@@ -289,8 +290,7 @@ impl Acceptor {
         let Some((handshake, head_len)) = parsed else {
             return Ok(None);
         };
-        // budget: max_head: the 101 response (`write_response`)
-        let mut response = Vec::with_capacity(crate::tuning::RESPONSE_RESERVE);
+        let mut response = Vec::new();
         let (connection, handshake) = handshake.accept(&self.policy, &mut response)?;
         let rest = bytes.get(head_len..).unwrap_or(&[]);
         Ok(Some(Accepted {

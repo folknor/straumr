@@ -314,7 +314,18 @@ impl ClientOpening {
         match answer {
             OpeningResponse::Opened { protocol } => Ok(Some(Opened {
                 connection,
-                protocol: protocol.map(|s| SelectedProtocol(s.to_owned())),
+                protocol: protocol
+                    .map(|s| {
+                        let mut selected = String::new();
+                        // budget: max_head: a token from the verified upgrade
+                        selected.try_reserve_exact(s.len()).map_err(|_| {
+                            AnswerError::Response(ResponseRejected::AllocationFailed)
+                        })?;
+                        // budget: capacity
+                        selected.push_str(s);
+                        Ok::<_, AnswerError>(SelectedProtocol(selected))
+                    })
+                    .transpose()?,
                 leftover,
             })),
             OpeningResponse::Refused(reply) => Err(AnswerError::Refused(reply)),

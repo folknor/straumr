@@ -126,9 +126,11 @@ impl Dialer {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            // budget: fixed
             connector: Arc::new(Direct::default()),
             custom_connector: false,
             clock: None,
+            // budget: fixed
             entropy: Arc::new(OsRng),
             timeout: Self::DEFAULT_TIMEOUT,
             options: DialOptions::default(),
@@ -195,6 +197,7 @@ impl Dialer {
         policy
             .check_required()
             .map_err(|e| DialError::TlsSetup(HttpError::with_source(ErrorKind::TlsSetup, e)))?;
+        // budget: fixed
         Ok(self.with_connector(Arc::new(Direct(policy))))
     }
 
@@ -740,7 +743,7 @@ fn connector_origin(url: &WsUrl) -> Result<straumr_http::OriginHost, crate::UrlE
         url.authority(),
         url.target(),
     )
-    .ok_or(crate::UrlError::Connector)
+    .map_err(|_| crate::UrlError::Connector)
 }
 
 #[test]

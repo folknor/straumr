@@ -125,6 +125,7 @@ impl Event<'_> {
                 owned
                     .try_reserve_exact(text.len())
                     .map_err(|_| WsError::AllocationFailed)?;
+                // budget: capacity
                 owned.push_str(text);
                 Message::Text(owned)
             }
@@ -134,6 +135,7 @@ impl Event<'_> {
                 bytes
                     .try_reserve_exact(data.len())
                     .map_err(|_| WsError::AllocationFailed)?;
+                // budget: capacity
                 bytes.extend_from_slice(data);
                 Message::Binary(bytes)
             }
@@ -295,6 +297,7 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn try_client() -> Result<Self, WsError> {
+        // budget: fixed
         Self::try_client_with_entropy(Arc::new(OsRng))
     }
 

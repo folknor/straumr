@@ -55,9 +55,6 @@ pub(crate) const DEFAULT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duratio
 pub(crate) const DEFAULT_MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) const OPENING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Reservation for a typical switching-protocols answer. Longer answers grow.
-pub(crate) const RESPONSE_RESERVE: usize = 160;
-
 #[test]
 fn settings_guide() {
     let guide = include_str!("../../../docs/timeouts-and-errors.md");

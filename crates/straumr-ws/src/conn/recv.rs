@@ -278,6 +278,7 @@ impl InputWindow {
                 self.filled = unread;
             }
             self.input.truncate(self.filled);
+            // budget: capacity
             self.input.extend_from_slice(rest);
             self.filled += rest.len();
 
@@ -290,6 +291,7 @@ impl InputWindow {
             return;
         };
         fresh.extend_from_slice(&self.input[self.pos..self.filled]);
+        // budget: capacity
         fresh.extend_from_slice(rest);
         self.input.replace(fresh);
         self.filled = size;
@@ -513,6 +515,7 @@ impl Utf8Stream {
         let cut = incomplete_tail(rest);
         let (body, tail) = rest.split_at(rest.len() - cut);
         let valid = core::str::from_utf8(body).map_err(|_| WsError::InvalidUtf8)?;
+        // budget: capacity
         text.push_str(valid);
         if cut > 0 {
             match core::str::from_utf8(tail) {
@@ -1280,10 +1283,12 @@ impl Connection {
                         .min(budget)
                         .max(data.len());
                     if into.try_reserve_exact(target).is_err() {
+                        // budget: max_message
                         into.try_reserve_exact(data.len())
                             .map_err(|_| WsError::AllocationFailed)?;
                     }
                 }
+                // budget: capacity
                 into.extend_from_slice(data);
                 Ok(kind)
             }

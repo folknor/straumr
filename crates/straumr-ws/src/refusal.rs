@@ -37,14 +37,17 @@ impl Refusal {
         names
             .try_reserve_exact(headers.clone().map(|(name, _)| name.len()).sum())
             .map_err(failed)?;
+        // budget: max_head
         let mut values = WipedVec::from(
             crate::memory::replacement(size, size)
                 .map_err(|_| ResponseRejected::AllocationFailed)?,
         );
         let mut stored = Vec::new();
+        // budget: max_head
         stored.try_reserve_exact(1).map_err(failed)?;
         let mut fields = Vec::new();
         fields
+            // budget: max_head
             .try_reserve_exact(headers.clone().count())
             .map_err(failed)?;
         // budget: max_head: final head only, or fields that HTTP core has held to its ceilings.
@@ -52,9 +55,12 @@ impl Refusal {
             let start_name = names.len();
             let start_value = values.len();
             names.push_str(name);
+            // budget: capacity
             values.extend_from_slice(value);
+            // budget: capacity
             fields.push((start_name..names.len(), start_value..values.len()));
         }
+        // budget: capacity
         stored.push(RefusalHeaders {
             names,
             values,
@@ -63,6 +69,7 @@ impl Refusal {
         Ok(Self {
             status,
             headers: stored
+                // budget: max_head
                 .into_boxed_slice()
                 .try_into()
                 .map_err(|_| ResponseRejected::AllocationFailed)?,

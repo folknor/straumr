@@ -284,6 +284,7 @@ impl TryFrom<CloseFrame<'_>> for OwnedCloseFrame {
         reason
             .try_reserve_exact(frame.reason.len())
             .map_err(|_| crate::WsError::AllocationFailed)?;
+        // budget: capacity
         reason.push_str(frame.reason);
         Ok(Self {
             code: frame.code,

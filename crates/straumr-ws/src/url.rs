@@ -242,7 +242,9 @@ impl WsUrl {
             Host::Name(name) => std::str::from_utf8(name)
                 .map_err(|_| UrlError::InvalidAuthority)?
                 .to_owned(),
+            // budget: caller
             Host::V4(a) => a.to_string(),
+            // budget: caller
             Host::V6(a) => format!("[{a}]"),
         };
         let host_len = name.len();
@@ -250,11 +252,14 @@ impl WsUrl {
         let authority = if port == default {
             name
         } else {
+            // budget: caller
             format!("{name}:{port}")
         };
         let target = if target.starts_with('/') {
+            // budget: caller
             target.to_owned()
         } else {
+            // budget: caller
             format!("/{target}")
         };
         Ok(Self {

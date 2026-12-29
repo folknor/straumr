@@ -91,6 +91,7 @@ impl Message {
     /// ```
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
+        // budget: caller
         Self::Text(text.into())
     }
 

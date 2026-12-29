@@ -237,7 +237,9 @@ impl ControlPayload {
         payload
             .try_reserve_exact(bytes.len())
             .map_err(|_| WsError::AllocationFailed)?;
+        // budget: capacity
         payload.extend_from_slice(bytes);
+        // budget: fixed
         Ok(Self(payload.into_boxed_slice()))
     }
 }

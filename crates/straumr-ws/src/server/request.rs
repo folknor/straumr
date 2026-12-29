@@ -1,5 +1,5 @@
 use crate::fields;
-use std::{fmt, ops::Range};
+use std::fmt;
 use straumr_http_core::{
     BodyFraming, Limits, Method, OwnedRequestHead, Parsed, RequestHead, TargetForm,
 };
@@ -13,6 +13,11 @@ use crate::{
     limits::HeadBudget,
     memory::WipedText,
 };
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct Span {start:usize,end:usize}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) struct Selection<'a>{pub span:Span,pub token:&'a str}
 
 /// A validated opening request, ready to be accepted.
 ///
@@ -52,11 +57,11 @@ pub struct ServerHandshake {
     pub(super) connection: crate::conn::Id,
     accept: AcceptKey,
     buf: WipedText,
-    target: Range<usize>,
-    host: Range<usize>,
-    origin: Option<Range<usize>>,
+    target: Span,
+    host: Span,
+    origin: Option<Span>,
     /// The offered names, each with a comma after it, which no token holds.
-    protocols: Range<usize>,
+    protocols: Span,
 }
 
 /// Whether the same was asked, on whichever connection.
@@ -289,11 +294,11 @@ impl ServerHandshake {
         // budget: max_head: one allocation for all the retained text and a comma per protocol.
         let mut buf = WipedText::with_room(len + protocols.len())
             .map_err(|_| RequestRefusal::AllocationFailed)?;
-        let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
+        let mut push = |bytes: &[u8]| -> Result<Span, RequestRefusal> {
             let start = buf.len();
             let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
             buf.push_str(text);
-            Ok(start..buf.len())
+            Ok(Span{start,end:buf.len()})
         };
         let target = push(target.as_bytes())?;
         let host = push(host)?;
@@ -303,7 +308,7 @@ impl ServerHandshake {
             push(token)?;
             push(b",")?;
         }
-        let offered = start..buf.len();
+        let offered=Span{start,end:buf.len()};
         Ok(Self {
             connection: number.unwrap_or_else(crate::conn::fresh_id),
             accept: accept_key(key.bytes()),
@@ -385,7 +390,7 @@ impl ServerHandshake {
     /// See [`from_request`](Self::from_request).
     #[must_use]
     pub fn target(&self) -> &str {
-        &self.buf[self.target.clone()]
+        self.at(self.target)
     }
 
     /// Whether this server accepts a request target. A general [`crate::WsUrl`]
@@ -405,7 +410,7 @@ impl ServerHandshake {
     /// See [`from_request`](Self::from_request).
     #[must_use]
     pub fn host(&self) -> &str {
-        &self.buf[self.host.clone()]
+        self.at(self.host)
     }
 
     /// The `Origin` field, if the client sent one (browsers always do).
@@ -417,7 +422,7 @@ impl ServerHandshake {
     /// See [`ServerHandshake`].
     #[must_use]
     pub fn origin(&self) -> Option<&str> {
-        self.origin.clone().map(|span| &self.buf[span])
+        self.origin.map(|span|self.at(span))
     }
 
     /// The subprotocols the client offered, in its order of preference.
@@ -426,7 +431,7 @@ impl ServerHandshake {
     ///
     /// See [`ServerHandshake`].
     pub fn protocols(&self) -> impl Iterator<Item = &str> {
-        self.buf[self.protocols.clone()].split_terminator(',')
+        self.at(self.protocols).split_terminator(',')
     }
 
     /// The first protocol of the server's `preference` list that the client
@@ -452,9 +457,19 @@ impl ServerHandshake {
         &self,
         preference: impl IntoIterator<Item = &'p str>,
     ) -> Option<&str> {
-        preference
-            .into_iter()
-            .find_map(|preferred| self.protocols().find(|offered| *offered == preferred))
+        self.selection(preference).map(|selection|selection.token)
+    }
+    pub(super) fn at(&self,span:Span)->&str{ &self.buf[span.start..span.end] }
+    pub(super) fn selection<'p>(&self, preference:impl IntoIterator<Item=&'p str>)->Option<Selection<'_>>{
+        for preferred in preference {
+            let mut start=self.protocols.start;
+            for token in self.protocols(){
+                let end=start+token.len();
+                if token==preferred{return Some(Selection{span:Span{start,end},token});}
+                start=end+1;
+            }
+        }
+        None
     }
 }
 
@@ -490,10 +505,8 @@ impl ServerHandshake {
         out: &mut Vec<u8>,
     ) -> Result<(Connection, crate::Negotiated), RequestRefusal> {
         let decision = policy.check(&self)?;
-        let selected = decision
-            .protocol()
-            .and_then(|name| self.protocols().position(|p| p == name));
-        decision.write_response(out);
+        let selected=decision.selected_span();
+        decision.try_write_response(out)?;
         Ok((
             decision.into_connection(),
             crate::Negotiated::new(self, selected),

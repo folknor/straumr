@@ -350,6 +350,7 @@ pub(crate) async fn connect(
     let opening = ClientOpening::numbered(
         handshake,
         destination,
+        // budget: fixed
         std::sync::Arc::new(straumr_crypto::rng::OsRng),
         crate::conn::fresh_id(),
     )?;
