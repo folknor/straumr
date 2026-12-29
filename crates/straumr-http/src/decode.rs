@@ -363,9 +363,7 @@ impl AsyncRead for Bounded {
             return Poll::Pending;
         }
         s.turns += 1;
-        let max = out
-            .len()
-            .min(usize::try_from(s.left.saturating_add(1)).unwrap_or(usize::MAX));
+        let max = crate::limits::probe_size(s.left, out.len());
         let n = ready!(Pin::new(&mut s.source).poll_read(cx, &mut out[..max]))?;
         s.left = s
             .left

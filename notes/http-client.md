@@ -434,12 +434,6 @@ Group `dead`, `search_end`, per-exchange last waits and the pause on read backpr
 
 Keep wire and delivered-byte accounting at different layers. The exact range can replace the wire bound only for undecoded input and only when no larger than that bound. Keep the one-byte excess probe and range precedence at ties. Put Brotli and Zstd adapters beside gzip, with shared input failure and diagnostic conversion. Move multipart assembly out of `body.rs`. A validated part head and its body belong together, and `finish` should return a body with its matching content type. The current MIME check proves header-value syntax only. An arbitrary header-safe string is accepted as a part type. If media type validity is intended, take a parsed media type or name the weaker contract explicitly.
 
-## CLI-056 - One probe past a limit is computed twice
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Encoded and decoded probes.** `Bounded::poll_read` and `limits::BodyBudget::probe` separately calculate one past the remaining allowance with saturating addition and a platform-sized cap. The latter also handles ranges and `CHUNK`. Share the conversion and one-byte probe primitive. Keep the separate failure precedence for wire, decoded, exact and buffered limits. Test zero, equality, one over and `u64::MAX` with a narrow destination.
-
 # Offloaded work
 
 ## CLI-057 - A result can be put twice, taken twice, or never come

@@ -126,9 +126,7 @@ impl BodyBudget {
     /// One byte past the nearer end, to see that there is none.
     pub(crate) fn probe(&self) -> usize {
         let end = self.limit.min(self.exact.unwrap_or(u64::MAX));
-        usize::try_from((end - self.read).saturating_add(1))
-            .unwrap_or(usize::MAX)
-            .min(CHUNK)
+        probe_size(end - self.read, CHUNK)
     }
 
     pub(crate) fn accept(&mut self, n: usize) -> Result<(), BodyFailure> {
@@ -302,5 +300,26 @@ mod tests {
         assert_eq!(none.probe(), 1);
         none.accept(0).unwrap();
         assert_eq!(none.accept(1), long());
+    }
+}
+
+/// Read one byte past the allowance when the destination has room for it.
+pub(crate) fn probe_size(left: u64, capacity: usize) -> usize {
+    usize::try_from(left.saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(capacity)
+}
+
+#[test]
+fn probe_size_stays_inside_the_destination() {
+    for (left, capacity, expected) in [
+        (0, 0, 0),
+        (0, 1, 1),
+        (2, 2, 2),
+        (2, 3, 3),
+        (u64::MAX, 4, 4),
+        (u64::MAX, usize::MAX, usize::MAX),
+    ] {
+        assert_eq!(probe_size(left, capacity), expected);
     }
 }
