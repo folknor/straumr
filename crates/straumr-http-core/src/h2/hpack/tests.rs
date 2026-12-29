@@ -316,11 +316,15 @@ fn test_encoder_signals_table_size_changes() {
 fn test_header_list_debug_shows_no_value() {
     let mut list = HeaderList::new(4096);
     Decoder::new(4096)
-        .decode(b"\x10\x08password\x06secret", &mut list)
+        .decode(
+            b"\x10\x08password\x06secret\x00\x06public\x06secret",
+            &mut list,
+        )
         .unwrap();
     let shown = format!("{list:?}");
     assert!(!shown.contains("secret"), "{shown}");
-    assert!(shown.contains("password"));
+    assert!(!shown.contains("password"), "{shown}");
+    assert!(shown.contains("public"), "{shown}");
 }
 
 /// Encodes one field, and checks that the peer decodes it alone, to the same

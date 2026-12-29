@@ -312,7 +312,10 @@ mod tests {
     fn test_decode_errors_match_the_connection_grammar() {
         let cases: &[(&[u8], PeerError)] = &[
             (b"x\r\n", PeerError::InvalidChunkSize),
-            (b"00000000000000001\r\n", PeerError::InvalidChunkSize),
+            (
+                b"00000000000000001\r\n",
+                PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS),
+            ),
             (b"5;\r\n", PeerError::InvalidChunkExtension),
             (b"1\r\naX", PeerError::InvalidChunkTerminator),
             (b"5;a=b\nX", PeerError::BareLf),
