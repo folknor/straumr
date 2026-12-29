@@ -18,6 +18,7 @@ mod memcheck;
 mod pkcs1;
 mod private_op;
 mod pss;
+mod work;
 pub use pss::{PssSalt, PssSpec};
 
 pub use key::{RsaPrivateKey, RsaPublicKey};

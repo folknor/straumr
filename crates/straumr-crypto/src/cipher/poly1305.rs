@@ -159,14 +159,13 @@ impl Poly1305 {
         {
             let quad_len = data.len() & !63;
             // Amortize power setup over eight quads or two pairs.
-            const FOUR_STRIPES_MIN: usize = 512;
-            const TWO_STRIPES_MIN: usize = 64;
-            if quad_len >= FOUR_STRIPES_MIN {
+            use crate::tuning::stripes::{FOUR, TWO};
+            if quad_len >= FOUR {
                 self.st.blocks4(&data[..quad_len]);
                 data = &data[quad_len..];
             }
             let pair_len = data.len() & !31;
-            if pair_len >= TWO_STRIPES_MIN {
+            if pair_len >= TWO {
                 self.st.blocks2(&data[..pair_len]);
                 data = &data[pair_len..];
             }
@@ -747,7 +746,7 @@ pub(super) mod ifma {
     /// Below this many bytes the scalar path wins: the power vectors and the
     /// fold cost more than they save (measured on Zen 5: ~1.8 vs 1.5 cycles
     /// per byte at 256 bytes, 1.2 vs 1.4 at 384).
-    pub(super) const MIN_LEN: usize = 384;
+    pub(super) const MIN_LEN: usize = crate::tuning::x86::POLY_IFMA;
 
     /// Accumulators advancing in lockstep (each over every fourth group).
     const CHAINS: usize = 4;
@@ -1108,7 +1107,7 @@ mod simd {
 
     /// Below this many bytes the scalar path wins (power precomputation and
     /// vector setup cost more than they save).
-    pub(super) const MIN_LEN: usize = 256;
+    pub(super) const MIN_LEN: usize = crate::tuning::x86::POLY_AVX2;
 
     const MASK26: u64 = 0x03ff_ffff;
 

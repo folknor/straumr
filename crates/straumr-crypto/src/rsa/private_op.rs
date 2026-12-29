@@ -77,10 +77,7 @@ pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
     Ok(salt)
 }
 
-/// Pairs that the cache of a key hands out for one full derivation (a fresh base and
-/// its inverse): that one, and those it is updated to by squaring and a per-operation
-/// multiplier.
-pub(super) const REFRESH_INTERVAL: u32 = 64;
+use super::work::{BLINDER_ATTEMPTS, REFRESH_INTERVAL};
 
 /// A blinding pair for one operation, in the Montgomery form of the key's modulus.
 #[derive(Clone)]
@@ -440,7 +437,7 @@ pub(super) fn derive_blinder(
 
 // Bound work even for factors that are not prime.
 fn find_blinder<T>(mut candidate: impl FnMut(u32) -> Option<T>) -> Result<T, super::Error> {
-    for attempt in 0..64 {
+    for attempt in 0..BLINDER_ATTEMPTS {
         if let Some(r) = candidate(attempt) {
             return Ok(r);
         }
@@ -644,7 +641,9 @@ fn blinder_search_stops_after_repeated_rejection() {
         calls += 1;
         None::<()>
     });
-    assert_eq!(calls, 64);
+    assert_eq!(calls, BLINDER_ATTEMPTS);
+    let last = BLINDER_ATTEMPTS - 1;
+    assert_eq!(find_blinder(|i| (i == last).then_some(i)).unwrap(), last);
     assert_eq!(
         result.err(),
         Some(super::Error::Entropy(

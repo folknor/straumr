@@ -1832,3 +1832,23 @@ paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector
 region = "code"
 test_code = "skip"
 message = "keep native locations in roots/native, OSStatus codes in macos_decide and budgets in limits.rs"
+
+[[textlint]]
+name = "crypto-kernel-tuning-owner"
+pattern = '\bconst (?:W|WINDOW|MAX_TAIL|MIN_LEN|\w+_STRIPES_MIN|\w+_MIN_BLOCKS): usize = [0-9]|\b(?:len|quad_len|pair_len|blocks) (?:>|>=) [0-9]+'
+except = ['16 \* crate::tuning::GCTR_BLOCKS', 'if len >= 512 \{']
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/cipher/cbc.rs","crates/straumr-crypto/src/cipher/gcm/mod.rs","crates/straumr-crypto/src/cipher/chacha20.rs","crates/straumr-crypto/src/cipher/poly1305.rs","crates/straumr-crypto/src/hash/sha512.rs"]
+region = "code"
+test_code = "skip"
+message = "declare independent dispatch thresholds and scratch windows in tuning.rs"
+
+[[textlint]]
+name = "rsa-work-owner"
+pattern = '\bconst (?:ROUNDS|WINDOWS?|PAIRS|REFRESH_INTERVAL|\w+_(?:LIMIT|ATTEMPTS|BOUND)):\s*(?:u32|u64|usize) = \d|for \w+ in 0\.\.\d+[ \{]'
+except = ['const (?:DRAW_LIMIT|DELTA_LIMIT|TRIAL_DIVISION_BOUND):']
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/rsa/keygen.rs","crates/straumr-crypto/src/rsa/private_op.rs","crates/straumr-crypto/src/bignum/prime.rs"]
+region = "code"
+test_code = "skip"
+message = "keep RSA work limits in rsa/work.rs and shared sampling choices beside the sampler"

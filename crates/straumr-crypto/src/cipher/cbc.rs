@@ -66,9 +66,9 @@ impl Cbc {
         // which each is XORed with the ciphertext block before it. The window
         // keeps a copy of that (public) ciphertext, since decryption is in
         // place.
-        const W: usize = 16;
-        let mut prev = [0u8; 16 * W];
-        for window in data.chunks_mut(16 * W) {
+        use crate::tuning::CBC_BLOCKS;
+        let mut prev = [0u8; 16 * CBC_BLOCKS];
+        for window in data.chunks_mut(16 * CBC_BLOCKS) {
             let n = window.len();
             prev[..16].copy_from_slice(&self.chain);
             prev[16..n].copy_from_slice(&window[..n - 16]);

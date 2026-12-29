@@ -292,6 +292,26 @@ mod tests {
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
 
+    #[test]
+    fn settings_final_draw() {
+        for success in [false, true] {
+            let calls = core::cell::Cell::new(0);
+            let result = draw(8, &mut rng(), |_| {
+                calls.set(calls.get() + 1);
+                (success && calls.get() == DRAW_LIMIT).then_some(())
+            });
+            assert_eq!(calls.get(), DRAW_LIMIT);
+            assert_eq!(
+                result,
+                if success {
+                    Ok(())
+                } else {
+                    Err(RngError::RetryLimitExceeded)
+                }
+            );
+        }
+    }
+
     fn rng() -> HmacDrbg<Sha256> {
         crate::test_util::drbg(b"bignum-prime-test-seed", b"nonce")
     }

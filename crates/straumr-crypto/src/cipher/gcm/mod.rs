@@ -96,7 +96,7 @@ impl Gcm {
     /// identical to the scalar form.
     fn gctr(&self, mut counter: GcmCounter, buf: &mut [u8]) {
         use crate::zeroize::Zeroize;
-        const WINDOW: usize = 1024;
+        const WINDOW: usize = 16 * crate::tuning::GCTR_BLOCKS;
         let mut ks = [0u8; WINDOW];
         for chunk in buf.chunks_mut(WINDOW) {
             let window = &mut ks[..chunk.len().next_multiple_of(16)];

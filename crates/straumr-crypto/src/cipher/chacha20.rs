@@ -353,7 +353,7 @@ impl Interleave for () {
 #[cfg(target_arch = "x86_64")]
 pub(super) mod simd512 {
     /// Maximum scalar tail in bytes. The first longer input enters this kernel.
-    pub(super) const MAX_TAIL: usize = 64;
+    pub(super) const MAX_TAIL: usize = crate::tuning::x86::CHACHA_AVX512;
 
     use super::CONSTANTS;
     use super::Interleave;
@@ -552,7 +552,7 @@ pub(super) mod simd512 {
 #[cfg(target_arch = "x86_64")]
 mod simd {
     /// Maximum scalar tail in bytes. The first longer input enters this kernel.
-    pub(super) const MAX_TAIL: usize = 128;
+    pub(super) const MAX_TAIL: usize = crate::tuning::x86::CHACHA_AVX2;
 
     use super::CONSTANTS;
     use crate::cpu::{self, Avx2};
@@ -740,7 +740,7 @@ mod simd {
 #[cfg(target_arch = "x86_64")]
 mod xmm {
     /// Maximum scalar tail in bytes. The first longer input enters this kernel.
-    pub(super) const MAX_TAIL: usize = 128;
+    pub(super) const MAX_TAIL: usize = crate::tuning::x86::CHACHA_XMM;
 
     use super::CONSTANTS;
     use crate::cpu::{self, Avx, Ssse3};
@@ -973,7 +973,7 @@ fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     /// Maximum scalar tail in bytes. The first longer input enters this kernel.
-    pub(super) const MAX_TAIL: usize = 128;
+    pub(super) const MAX_TAIL: usize = crate::tuning::CHACHA_NEON;
 
     use super::CONSTANTS;
     use crate::cpu::{self, Neon};
