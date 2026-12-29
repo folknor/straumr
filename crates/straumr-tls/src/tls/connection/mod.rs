@@ -220,7 +220,6 @@ impl Connection {
         let rng = ConfigRng::new(&engines.rng);
         // A client is only judged if it is asked for a certificate.
         let verifier = engines.common.peer_verifier.as_ref();
-        let verifier = verifier.filter(|_| engines.common.client_auth.is_some());
         // When the server serves both versions, the engine cannot be
         // chosen from config alone - a 1.2-only client offers no
         // `supported_versions`, so the version is decided from the first

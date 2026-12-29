@@ -224,6 +224,17 @@ pub struct ClientAuth {
 }
 
 impl ClientAuth {
+    /// Whether a client without a certificate is refused.
+    pub fn required(&self) -> bool {
+        self.required
+    }
+
+    /// Changes the anchors while preserving the request mode and message limit.
+    pub fn with_roots(mut self, roots: RootCertStore) -> Result<Self, ConfigError> {
+        self.roots = anchored(roots)?;
+        Ok(self)
+    }
+
     /// Asks clients for a certificate that leads to one of `roots`.
     ///
     /// If `required`, a client without one is refused, with `certificate_required` in

@@ -115,6 +115,10 @@ impl<S: Read + Write> TlsStream<S> {
     ///
     /// Nothing bounds the wait for a signer outside of this process, nor does it end if the
     /// peer gives up: that takes [`new_awaiting`](Self::new_awaiting).
+    ///
+    /// A single read may also contain application data and a fatal error after
+    /// the last handshake message. In that case construction fails and drops
+    /// the data. Only a successfully constructed stream can deliver buffered data.
     pub fn new(io: S, conn: Connection) -> io::Result<Self> {
         Self::new_awaiting(io, conn, |_, signer, _| {
             let signer = match signer {
@@ -149,6 +153,10 @@ impl<S: Read + Write> TlsStream<S> {
     ///
     /// If both are there it can report both. A `wait` that reports one of them should not
     /// prefer a signer whose descriptor is always ready.
+    ///
+    /// A single read may also contain application data and a fatal error after
+    /// the last handshake message. In that case construction fails and drops
+    /// the data. Only a successfully constructed stream can deliver buffered data.
     pub fn new_awaiting(
         io: S,
         conn: Connection,

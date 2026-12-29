@@ -27,18 +27,6 @@ place is said in the hygiene accounts.
 
 # Configuration and policy
 
-## HND-001 - A server accepts a verifier that will never run
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`config.rs` gives both builders the same `certificate_verifier`, `crls` and `verification_time` setters. `ServerSettings::resolve` accepts them without `client_auth`. `connection/translate.rs` even installs the callback in `ServerCommon.core`. But there is no client chain to check. `Connection::server` separately filters the verifier by the presence of client auth before asking whether it blocks. `tests/configs.rs::a_blocking_verifier_is_announced_by_both_roles` explicitly expects this inactive configuration to build. `ServerConfig::client_policy` returns none. Debug can consequently show a configured verifier and CRLs even when neither participates.
-
-Put the server's peer checks on `ClientAuth`, including the callback, so the same optional object governs asking, checking and scheduling. Keep the clock shared where other consumers need it. If flat setters remain, reject orphan settings at build with a named conflict. Test absent, optional and required auth with a counting verifier, including rebuilding through `to_builder`. Optional auth still legitimately skips a client that sends no certificate.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-On the other side, replace `Option<ClientAuth>` plus `required: bool` with disabled, optional and required, with the last two carrying the anchored policy and certificate limit. `conn/peer.rs::Demand` and `CertificateRequested` already model part of this distinction. Bind the additional client verifier to the enabled cases. Today `Connection::server` filters the blocking hint on presence of client auth while the verifier lives elsewhere even when unused.
-
 ## HND-002 - The choice of trust is taken apart on its way to the engine
 
 *Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -52,18 +40,6 @@ Compile one engine trust enum with roots in the built-in case, a mandatory deleg
 `tls/trust.rs` already has the right starting sum type in `ServerAuth`. `connection/translate.rs::ClientEngines::new` flattens it into roots (an empty store when absent), `ChainStatus`, `NameCheck` and an optional verifier in `EngineCommon`. Platform and dangerous both become `Unchecked`. The distinction survives in the installed verifier and the original config. An additional verifier can also be present with dangerous trust. Looking for a callback cannot recover the original choice.
 
 Carry a compiled server verification plan with three variants through `opts.rs` into `conn/peer.rs::server_verdict`. Built-in owns an anchored store and name rule, delegated owns a mandatory verifier and name rule, explicitly unchecked permits an absent name. Keep an additional check only on variants allowing one. Derive the public built-in policy, OCSP request rule, required name, callback blocking hint and evidence of built-in checks from that plan. Preserve the distinction between explicitly exempt names and dangerous trust with no exemption. A subsequent `verify_server_with` cares about it.
-
-## HND-003 - Six conflicts with a platform verifier have one answer
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ClientSettings::check_trust` folds a second verifier, nonempty CRLs, pinned time, a different chain signature policy, an issuer restriction without path visibility and a CRL request with TLS 1.3 into `PlatformVerifierConflict`. Its text says only "other trust settings". The resolved version and the platform's ability to report a path both matter. The same settings can therefore give different answers on different hosts, as described in `docs/tls-trust.md`. A builder without trust cannot check this part yet, quite reasonably.
-
-Return a typed conflict naming the setting and, when relevant, the missing capability or effective version. Have one ordered validator used by check and build. Extend `tests/configs.rs::a_platform_verifier_goes_with_public_chains_only` and the platform tests to pin the reason for each combination and precedence for several conflicts. No host details or certificate contents need printing.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`ClientSettings::check_trust` reduces six reasons to `PlatformVerifierConflict`. Return the incompatible setting or a set of them. The candidates are an extra verifier, CRLs, pinned time, nonpublic chain policy, issuer restrictions without a reported path and a stapled CRL request in a plan containing TLS 1.3. Report against the resolved versions as today.
 
 ## HND-004 - A refused ALPN list does not say what was wrong
 
@@ -92,28 +68,6 @@ Return a typed conflict naming the setting and, when relevant, the missing capab
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
 
 `Requested::versions_for` collapses all identity exclusions into `IdentityNotPermitted`. Preserve a per-version reason such as unavailable signing mode, chain ineligible for TLS 1.2 or no permitted leaf scheme. `chain_member_in_tls12(...).unwrap_or(false)` currently loses even the difference between unreadable evidence and a recognized incompatible algorithm. Keep the certificate index. Preserve the existing first-fault rule for explicit policy narrowing.
-
-## HND-008 - The private profile is written once for each role
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`policy.rs` spells the same pair, `Secp384r1MlKem1024` and `P384`, in both roles' `private()`. A one-sided change would break the default pair. Define it once on `Profile`. Keep the independent exact offer and `private_ends_meet` tests. Public group lists intentionally differ by role.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`ClientPolicy::private` and `ServerPolicy::private` independently choose the same P-384 hybrid and P-384 authentication. Move the pair to `Profile`.
-
-## HND-009 - Whether a profile has RSA is predicted beside the profile
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`Profile::has_rsa` independently predicts the contents of `Profile::signatures`, supplied by `SignaturePolicy::modern` and `PrivateAuthentication::signatures`. They agree today. The prediction gates whether `Requested::min_rsa_bits` even records a floor. Derive RSA membership from permitted operations before size filtering, or record the floor unconditionally while keeping irrelevant settings out of policy equivalence. Do not infer membership from a currently feasible RSA size range. A floor above the supported ceiling intentionally removes RSA.
-
-## HND-010 - The order of the versions is written twice
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`plan.rs::Wanted::suites` enumerates TLS 1.3 then 1.2 and later filters by wanted versions. `config.rs::Versions::each` already owns this order. Even `ServerPlan::of_defaults` in tests uses the latter. Iterate `self.versions.each()` for defaults and leave explicit suite ordering alone. Test default suite order for each version set and retain `the_last_call_orders_the_suites`. Both copies agree today.
 
 ## HND-011 - The client's offer is kept twice
 
@@ -705,12 +659,6 @@ Split `asynchronous.rs` by responsibility. The Tokio and futures-io adapters alr
 
 Give a handshake one signer schedule with an injectable monotonic clock, defaulting to the system clock independently of the application deadline. Use the same schedule for the blocking remaining time and async sleep. Test early input, interruption and exact expiry with `HandClock`. Keep real descriptor tests for the OS boundary. The existing clock rules can confine real-time exceptions to that adapter.
 
-## HND-082 - Two default implementations have no user
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-The private `Load` and `Refusals` in `crew.rs` derive `Default`. `Checks::new` constructs the load explicitly for static initialization and calls `Refusals::new`. The direct timeline test also calls `new`. There is no default construction of either in the module or its tests. Remove the unused derives and let the const constructors own initialization. The feature builds catch a missed caller. Preventing a new unused derive would take review or a semantic lint.
-
 # Key logs
 
 ## HND-083 - Which secret is logged under which name depends on the order of arguments
@@ -733,12 +681,6 @@ Have `tls/crypto/schedule.rs` return named handshake and application bundles fro
 
 `file_keylog` appends and flushes indefinitely. The caller chooses the path, but the convenience sink has no byte allowance, rollover, stop signal or error accessor. With no diagnostics listener a full volume silently loses records. `TlsKeyLogFailed` carries only the I/O kind. A simultaneous write and flush failure reports only the write, and a different error during the same failure streak is suppressed. The rearm test inspects a private flag without asserting emitted events. Make storage policy explicit, support a bounded stop with counters and an opaque sink identifier, and expose status independently of logging. Test the event sequence for flush-only failure, repeated failure, recovery and exhaustion. Keep labels, secrets, paths and foreign error text out of the event. Retention time and ownership of rotated files belong to the application.
 
-## HND-086 - The permissions of a key log file are written several times
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-Unix `open_private` spells mode 0600 at creation and chmod, and `check_private` spells it again alongside an error string. Give the mode one owner and derive the text. Keep independent tests of the actual permission bits. A narrow lint can cover production literals. The existing numeric lint skips inline arguments.
-
 ## HND-087 - A refused key log file is an error of plain text
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -760,12 +702,6 @@ Unix opens or creates and changes an existing file's permissions before the fina
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
 
 The Windows effective token pseudo-handle is a literal -6 with a header reference. The Windows symlink test repeats error 1314 also found in `straumr-server/tests/web/static_files.rs`. Use the binding's privilege error or a shared test helper. Keep a Windows impersonation test for token selection and check a named pseudo-handle against the SDK where available. The current tests depend on icacls, persistent ACLs and hard-link support. A missing symlink privilege takes the explicit skip path, so a test listed as passed can have skipped its core assertion. Require at least one capable Windows job and record the capability.
-
-## HND-090 - The documentation offers stderr as a place for a key log
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-The module lists stderr as a possible writer. That would send raw key material to an ordinary diagnostic stream if copied by an application. Remove that suggestion and show a dedicated private sink. A documentation lint can guard examples, while a generic caller-provided Write can always choose its own destination.
 
 # The ureq connector
 

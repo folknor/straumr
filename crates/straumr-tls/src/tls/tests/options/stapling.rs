@@ -278,6 +278,8 @@ fn staples_are_checked_before_there_is_a_client() {
     platform(tls12).unwrap();
     assert_eq!(
         platform(V13).err(),
-        Some(ConfigError::PlatformVerifierConflict)
+        Some(ConfigError::PlatformVerifierConflict(
+            crate::tls::PlatformConflict::Tls13StapledCrl
+        ))
     );
 }

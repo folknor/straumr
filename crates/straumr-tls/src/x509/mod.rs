@@ -53,7 +53,7 @@ pub use cert::{CaStatus, Certificate, PreparedCertificate};
 pub use crl::{
     CertificateRevocationList, CrlBuilder, CrlError, CrlReason, PreparedCrl, RevokedCertificate,
 };
-pub use csr::{CertificationRequest, VerifiedRequest};
+pub use csr::{CertificationRequest, PreparedRequest, VerifiedRequest};
 pub use extension::{
     ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
     PolicyOid,

@@ -480,11 +480,27 @@ impl ServerIdentity {
         &self.identity
     }
 
-    pub(crate) fn ocsp_response(&self) -> Option<&[u8]> {
+    /// Removes only the stapled OCSP response.
+    #[must_use]
+    pub fn without_ocsp_response(mut self) -> Self {
+        self.ocsp_response = None;
+        self
+    }
+
+    /// DER of the stapled OCSP response, if present.
+    pub fn ocsp_response(&self) -> Option<&[u8]> {
         self.ocsp_response.as_deref()
     }
 
-    pub(crate) fn crl(&self) -> Option<&[u8]> {
+    /// Removes only the stapled CRL.
+    #[must_use]
+    pub fn without_crl(mut self) -> Self {
+        self.crl = None;
+        self
+    }
+
+    /// DER of the stapled CRL, if present.
+    pub fn crl(&self) -> Option<&[u8]> {
         self.crl.as_deref()
     }
 

@@ -445,12 +445,12 @@ fn the_private_profile_has_no_exceptions() {
         ),
         (
             |b| b.trust(Trust::platform_verifier(Arc::new(Anyone))),
-            ConfigError::PlatformVerifierConflict,
+            ConfigError::PlatformVerifierConflict(crate::tls::PlatformConflict::ChainSignatures),
         ),
         #[cfg(feature = "system-trust")]
         (
             |b| b.trust(Trust::delegate(native())),
-            ConfigError::PlatformVerifierConflict,
+            ConfigError::PlatformVerifierConflict(crate::tls::PlatformConflict::ChainSignatures),
         ),
     ] {
         assert_eq!(build(change), Some(expected));
@@ -474,8 +474,25 @@ fn native() -> crate::tls::trust::PlatformVerifier {
 /// with it. What a handshake permits is still up to us.
 #[test]
 fn a_platform_verifier_goes_with_public_chains_only() {
+    use crate::tls::PlatformConflict;
     let public = ClientPolicy::public;
-    let conflict = Some(ConfigError::PlatformVerifierConflict);
+    let base = ClientConfig::builder(public(), Trust::platform_verifier(Arc::new(Anyone)));
+    let lists = base
+        .crls(CaFixture::new(b"trust conflicts").crl_revoking(1))
+        .verification_time(now());
+    assert_eq!(
+        lists.check(),
+        Err(ConfigError::PlatformVerifierConflict(
+            PlatformConflict::Crls
+        ))
+    );
+    let both = lists.certificate_verifier(Arc::new(Anyone));
+    let first = ConfigError::PlatformVerifierConflict(PlatformConflict::AdditionalVerifier);
+    assert_eq!(both.check(), Err(first.clone()));
+    assert_eq!(both.build().err(), Some(first));
+    let conflict = Some(ConfigError::PlatformVerifierConflict(
+        crate::tls::PlatformConflict::ChainSignatures,
+    ));
     #[cfg(feature = "system-trust")]
     let machine = || Some(native());
     #[cfg(not(feature = "system-trust"))]
@@ -501,7 +518,12 @@ fn a_platform_verifier_goes_with_public_chains_only() {
             .build()
             .err()
     };
-    assert_eq!(build(opaque()), conflict);
+    assert_eq!(
+        build(opaque()),
+        Some(ConfigError::PlatformVerifierConflict(
+            crate::tls::PlatformConflict::IssuerPathUnavailable
+        ))
+    );
     assert_eq!(machine().and_then(build), None);
     // Nothing is checked, and what is asked of the leaf still holds.
     for policy in [
@@ -729,19 +751,33 @@ fn what_cannot_be_used_is_no_configuration() {
 /// executor.
 #[test]
 fn a_blocking_verifier_is_announced_by_both_roles() {
-    let server = |asks| {
-        let mut server = ServerConfig::builder(ServerPolicy::public(), ecdsa(CurveId::P384))
-            .certificate_verifier(Arc::new(Anyone));
-        if asks {
-            server = server.client_auth(
-                ClientAuth::new(crate::tls::trust::a_strangers_root(), false).unwrap(),
-            );
-        }
-        Connection::server(&server.build().unwrap()).verifier_blocks()
-    };
-    assert!(server(true));
-    // Nobody is asked about, so nobody waits.
-    assert!(!server(false));
+    let server = || ServerConfig::builder(ServerPolicy::public(), ecdsa(CurveId::P384));
+    let checked = || server().certificate_verifier(Arc::new(Anyone));
+    assert_eq!(
+        checked().build().err(),
+        Some(ConfigError::ClientAuthRequired)
+    );
+    let lists = CaFixture::new(b"client checks").crl_revoking(1);
+    assert_eq!(
+        server().crls(lists).build().err(),
+        Some(ConfigError::ClientAuthRequired)
+    );
+    for required in [false, true] {
+        let auth = ClientAuth::new(crate::tls::trust::a_strangers_root(), required).unwrap();
+        let cfg = checked().client_auth(auth).build().unwrap();
+        let changed = cfg
+            .client_auth()
+            .unwrap()
+            .clone()
+            .with_roots(crate::tls::trust::a_strangers_root())
+            .unwrap();
+        assert_eq!(changed.required(), required);
+        let cfg = cfg.to_builder().client_auth(changed).build().unwrap();
+        assert!(Connection::server(&cfg).verifier_blocks());
+        let off = cfg.to_builder().without_client_auth().build().unwrap();
+        assert!(off.client_auth().is_none());
+        assert!(!Connection::server(&off).verifier_blocks());
+    }
     let client =
         ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger()).server_name(HOST);
     let client = client.certificate_verifier(Arc::new(Anyone)).build();

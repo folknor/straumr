@@ -37,8 +37,8 @@ pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
     CertificateMessageLimit, CertificateVerification, CertificateVerifier, ClientConfig,
-    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, RecordSizeLimit, ServerConfig,
-    ServerConfigBuilder,
+    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PlatformConflict,
+    RecordSizeLimit, ServerConfig, ServerConfigBuilder,
 };
 pub use connection::{Connection, HandshakeInfo, SignatureRequest, Step};
 pub use crypto::SupportedCipherSuite;
@@ -59,7 +59,7 @@ pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
     CertChain, CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, NameForm, OcspRefusal,
-    PathLimit, RootCertStore, StoreError, registry_suffix,
+    PathLimit, PemCrls, RootCertStore, StoreError, registry_suffix,
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};

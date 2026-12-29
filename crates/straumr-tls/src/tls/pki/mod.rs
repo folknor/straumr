@@ -54,8 +54,8 @@ mod store;
 mod test_support;
 mod verify;
 
-pub use crls::CrlStore;
 pub(crate) use crls::StapledCrl;
+pub use crls::{CrlStore, PemCrls};
 pub(crate) use error::Fault;
 pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::registry_suffix;

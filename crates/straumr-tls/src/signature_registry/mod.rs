@@ -322,17 +322,15 @@ mod policy {
             super::operations(id).any(|operation| self.has(usage, operation))
         }
 
+        /// Profile membership before any key size floor is applied.
+        pub(crate) fn has_rsa(&self) -> bool {
+            self.permitted.iter().any(|(op, _)| op.is_rsa())
+        }
+
         /// Whether this very [`Operation`] is permitted with
         /// some key.
         pub(crate) fn has(&self, usage: Use, operation: Operation) -> bool {
-            let possible = match operation {
-                Operation::Pkcs1Sha1
-                | Operation::Pkcs1(_)
-                | Operation::Pss(..)
-                | Operation::PssShake128
-                | Operation::PssShake256 => !self.rsa_sizes().is_empty(),
-                Operation::Ecdsa(..) | Operation::MlDsa(_) => true,
-            };
+            let possible = !operation.is_rsa() || !self.rsa_sizes().is_empty();
             possible && self.contains(usage, operation)
         }
 

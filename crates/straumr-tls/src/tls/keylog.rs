@@ -27,15 +27,15 @@
 //! | `EXPORTER_SECRET` | TLS 1.3 exporter master secret |
 //!
 //! The convenience implementation [`WriterKeyLog`] wraps any
-//! `std::io::Write` (file, stderr, `Vec<u8>` for tests, ...) behind a
+//! `std::io::Write` (a dedicated private file or a test buffer) behind a
 //! `Mutex` so it can be shared across connections from one configuration.
 //!
 //! ```no_run
 //! use std::path::Path;
 //! use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust, file_keylog};
 //!
-//! fn logged(trust: Trust) -> Result<ClientConfig, Box<dyn std::error::Error>> {
-//!     let sink = file_keylog(Path::new("keys.log"))?;
+//! fn logged(trust: Trust, private_dir: &Path) -> Result<ClientConfig, Box<dyn std::error::Error>> {
+//!     let sink = file_keylog(&private_dir.join("keys.log"))?;
 //!     Ok(ClientConfig::builder(ClientPolicy::public(), trust).key_log(sink).build()?)
 //! }
 //! ```
@@ -196,6 +196,8 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
 ///   a file or to a device. Administrators can take ownership of any file.
 /// - On other systems it fails with [`ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported).
 ///
+/// Use a private directory controlled by the application. A failed check after opening
+/// can leave an empty new file or changed Unix permissions. No file is removed on failure.
 /// Nothing here takes a file away from somebody who had it open before.
 ///
 /// For a file of your own making, on any system, there is [`WriterKeyLog::new`], which checks
@@ -224,6 +226,9 @@ fn open_private(_: &std::path::Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
+const PRIVATE_MODE: u32 = 0o600;
+
+#[cfg(unix)]
 fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -233,7 +238,7 @@ fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let f = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .mode(0o600)
+        .mode(PRIVATE_MODE)
         // A FIFO with no reader would block before the handle check.
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
         .open(path)?;
@@ -246,7 +251,7 @@ fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     same_entry(path, &meta)?;
     // Refuse a foreign or multiply linked file before changing its mode.
     check_owner(meta.uid(), uid, meta.nlink())?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.set_permissions(std::fs::Permissions::from_mode(PRIVATE_MODE))?;
     check_private(&f, uid)?;
     Ok(f)
 }
@@ -258,10 +263,10 @@ fn check_private(file: &std::fs::File, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     check_owner(meta.uid(), uid, meta.nlink())?;
-    if meta.mode() & 0o7777 != 0o600 {
-        return Err(std::io::Error::other(
-            "keylog file did not take mode 0600; refusing to write secrets to it",
-        ));
+    if meta.mode() & 0o7777 != PRIVATE_MODE {
+        return Err(std::io::Error::other(alloc::format!(
+            "keylog file did not take mode {PRIVATE_MODE:04o}. Refusing to write secrets to it",
+        )));
     }
     Ok(())
 }

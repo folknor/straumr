@@ -477,6 +477,20 @@ fn server_certificate_verifier_chooses_the_alert() {
     let (client_leaf, client_key) =
         ca.issue(b"srv-verifier-client", "client.example", 3, &validity());
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let optional = Recorder::new(Ok(()));
+        let asking = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
+            .client_auth(crate::tls::ClientAuth::new(ca.roots(), false).unwrap())
+            .verification_time(now())
+            .certificate_verifier(std::sync::Arc::<Recorder>::clone(&optional))
+            .build()
+            .unwrap();
+        let rebuilt = asking.to_builder().build().unwrap();
+        let anonymous = unverifying_client(v, v).build().unwrap();
+        let mut anon = Connection::client(&anonymous).unwrap();
+        run(&mut anon, &mut Connection::server(&rebuilt))
+            .server
+            .unwrap();
+        assert_eq!(optional.calls(), 0);
         let verifier = Recorder::new(Err(AlertDescription::AccessDenied));
         let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
             .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
@@ -489,8 +503,14 @@ fn server_certificate_verifier_chooses_the_alert() {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
+        run(&mut client, &mut Connection::server(&rebuilt))
+            .server
+            .unwrap();
+        assert_eq!(optional.calls(), 1);
+        let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
+        assert_eq!(verifier.calls(), 1);
         assert_eq!(
             out.server,
             Err(by_alert(AlertDescription::AccessDenied)),

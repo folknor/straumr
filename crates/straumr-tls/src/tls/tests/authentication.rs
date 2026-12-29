@@ -179,7 +179,9 @@ fn platform_verifier_requires_a_name() {
         assert_eq!(later.check(), Ok(()));
         let verifier = Trust::platform_verifier(Arc::new(TestPlatform(true)));
         for builder in [pinned(cfg(true)), later.trust(verifier)] {
-            let conflict = ConfigError::PlatformVerifierConflict;
+            let conflict = ConfigError::PlatformVerifierConflict(
+                crate::tls::PlatformConflict::VerificationTime,
+            );
             assert_eq!(builder.check(), Err(conflict.clone()));
             assert_eq!(builder.build().err(), Some(conflict));
         }

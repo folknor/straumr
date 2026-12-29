@@ -64,6 +64,11 @@ enum Profile {
 }
 
 impl Profile {
+    const PRIVATE: Self = Self::Private(
+        PrivateExchange::Secp384r1MlKem1024,
+        PrivateAuthentication::P384,
+    );
+
     const fn is_private(self) -> bool {
         matches!(self, Self::Private(..))
     }
@@ -87,13 +92,6 @@ impl Profile {
     /// Every suite of its versions.
     fn has_suite(self, suite: SupportedCipherSuite) -> bool {
         self.versions().each().contains(&suite.version())
-    }
-
-    const fn has_rsa(self) -> bool {
-        match self {
-            Self::PublicClient | Self::PublicServer => true,
-            Self::Private(..) => false,
-        }
     }
 
     fn signatures(self) -> SignaturePolicy {
@@ -242,7 +240,7 @@ impl Requested {
 
     fn min_rsa_bits(&mut self, bits: u32) {
         // Without RSA there is nothing to take away.
-        if self.profile.has_rsa() {
+        if self.profile.signatures().has_rsa() {
             let floor = &mut self.signatures.min_rsa_bits;
             *floor = bits.max(*floor);
         }
@@ -389,10 +387,7 @@ impl ClientPolicy {
     /// with [`hybrid_only`](Self::hybrid_only). For a server that has X25519MLKEM768 and not this
     /// one, choose [`PrivateExchange::X25519MlKem768`] in [`private_with`](Self::private_with).
     pub fn private() -> Self {
-        Self::private_with(
-            PrivateExchange::Secp384r1MlKem1024,
-            PrivateAuthentication::P384,
-        )
+        Self(Requested::new(Profile::PRIVATE))
     }
 
     /// Starts a TLS 1.3 private profile with one hybrid and an explicit
@@ -569,10 +564,7 @@ impl ServerPolicy {
     /// X25519MLKEM768 and not this one, choose [`PrivateExchange::X25519MlKem768`] in
     /// [`private_with`](Self::private_with).
     pub fn private() -> Self {
-        Self::private_with(
-            PrivateExchange::Secp384r1MlKem1024,
-            PrivateAuthentication::P384,
-        )
+        Self::new(Profile::PRIVATE)
     }
 
     /// Starts a TLS 1.3 private profile with one hybrid and an explicit

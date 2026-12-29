@@ -428,7 +428,12 @@ fn a_configuration_gives_the_policies_it_uses() {
         IssuerPolicy::refuse_p256(),
         IssuerPolicy::only_private_p256([]),
     ] {
-        assert_eq!(opaque(policy), Some(ConfigError::PlatformVerifierConflict));
+        assert_eq!(
+            opaque(policy),
+            Some(ConfigError::PlatformVerifierConflict(
+                crate::tls::PlatformConflict::IssuerPathUnavailable
+            ))
+        );
     }
 }
 

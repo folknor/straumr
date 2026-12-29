@@ -244,6 +244,17 @@ impl AlgorithmId {
 }
 
 impl Operation {
+    pub(super) const fn is_rsa(self) -> bool {
+        match self {
+            Self::Pkcs1Sha1
+            | Self::Pkcs1(_)
+            | Self::Pss(..)
+            | Self::PssShake128
+            | Self::PssShake256 => true,
+            Self::Ecdsa(..) | Self::MlDsa(_) => false,
+        }
+    }
+
     /// Whether a handshake in either supported version can name this operation.
     pub(super) fn in_handshake(self) -> bool {
         use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};

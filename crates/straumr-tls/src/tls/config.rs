@@ -149,19 +149,23 @@ impl ClientSettings {
             return Ok(());
         };
         let common = &self.common;
-        let conflict = common.certificate_verifier.is_some()
-            || !common.crls.is_empty()
-            || common.verification_time.is_some()
-            // It decides about the algorithms of the chain and is not told of others.
-            || !resolved.signatures.has_public_chains()
-            // Where the path is not known, nobody could tell who issued what.
-            || (resolved.issuers.restricts() && !verifier.tells_the_path())
-            // Nor does it look at a stapled CRL, which TLS 1.2 has no place for.
-            || (self.request_stapled_crl && resolved.plan.versions != Versions::Tls12);
-        if conflict {
-            return Err(ConfigError::PlatformVerifierConflict);
-        }
-        Ok(())
+        use PlatformConflict as Conflict;
+        let conflict = if common.certificate_verifier.is_some() {
+            Conflict::AdditionalVerifier
+        } else if !common.crls.is_empty() {
+            Conflict::Crls
+        } else if common.verification_time.is_some() {
+            Conflict::VerificationTime
+        } else if !resolved.signatures.has_public_chains() {
+            Conflict::ChainSignatures
+        } else if resolved.issuers.restricts() && !verifier.tells_the_path() {
+            Conflict::IssuerPathUnavailable
+        } else if self.request_stapled_crl && resolved.plan.versions != Versions::Tls12 {
+            Conflict::Tls13StapledCrl
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::PlatformVerifierConflict(conflict))
     }
 }
 
@@ -190,6 +194,11 @@ impl ServerSettings {
     ) -> Result<(Resolved<ServerPlan>, AlpnList), ConfigError> {
         let resolved = self.policy.resolve(self.identity.identity())?;
         self.common.check(self.policy.is_private())?;
+        if self.client_auth.is_none()
+            && (self.common.certificate_verifier.is_some() || !self.common.crls.is_empty())
+        {
+            return Err(ConfigError::ClientAuthRequired);
+        }
         let alpn = AlpnList::new(protocols)?;
         self.check_staples(resolved.plan.versions)?;
         Ok((resolved, alpn))
@@ -510,6 +519,11 @@ impl ServerConfig {
         })
     }
 
+    /// The configured request for client certificates, including its message limit.
+    pub fn client_auth(&self) -> Option<&ClientAuth> {
+        self.settings.client_auth.as_ref()
+    }
+
     /// What client certificates are checked against, or `None` without
     /// [`ServerConfigBuilder::client_auth`]. It holds no time, and an additional
     /// [`CertificateVerifier`] stays with the configuration.
@@ -825,6 +839,24 @@ impl Versions {
     }
 }
 
+/// The first setting incompatible with delegated trust, in validation order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlatformConflict {
+    /// A second certificate verifier.
+    AdditionalVerifier,
+    /// Locally supplied revocation lists.
+    Crls,
+    /// A pinned verification time.
+    VerificationTime,
+    /// A chain signature policy different from the public profile.
+    ChainSignatures,
+    /// Issuer restrictions require a path the verifier cannot report.
+    IssuerPathUnavailable,
+    /// A request for a stapled CRL with TLS 1.3 enabled.
+    Tls13StapledCrl,
+}
+
 /// A setting or a combination of them that cannot be used, or an [`Identity`] that is
 /// none.
 ///
@@ -878,7 +910,9 @@ pub enum ConfigError {
     /// offered, a request for a stapled CRL. An
     /// [`IssuerPolicy`](super::IssuerPolicy) that refuses anything is
     /// one too, except beside `SystemTrust`, which applies it.
-    PlatformVerifierConflict,
+    PlatformVerifierConflict(PlatformConflict),
+    /// A server configured a certificate verifier or CRLs without asking for certificates.
+    ClientAuthRequired,
     /// [`ServerIdentity::stapled_crl`] is no CRL a client of this crate would
     /// read, and why not.
     StapledCrl(super::StoreError),
@@ -1006,8 +1040,20 @@ impl core::fmt::Display for ConfigError {
                     super::limits::MAX_CERTIFICATE_MESSAGE
                 );
             }
-            ConfigError::PlatformVerifierConflict => {
-                "a platform verifier cannot be combined with other trust settings"
+            ConfigError::ClientAuthRequired => {
+                "a server certificate verifier or CRLs require client authentication"
+            }
+            ConfigError::PlatformVerifierConflict(reason) => {
+                use PlatformConflict::*;
+                let setting = match reason {
+                    AdditionalVerifier => "an additional certificate verifier",
+                    Crls => "local CRLs",
+                    VerificationTime => "a pinned verification time",
+                    ChainSignatures => "a custom chain signature policy",
+                    IssuerPathUnavailable => "issuer restrictions without a reported path",
+                    Tls13StapledCrl => "a stapled CRL request with TLS 1.3 enabled",
+                };
+                return write!(f, "a platform verifier cannot be combined with {setting}");
             }
         };
         f.write_str(text)
@@ -1258,11 +1304,20 @@ impl ServerConfigBuilder {
         self.alpn_protocols = protocols;
         self
     }
-    /// Asks clients for a certificate.
+    /// Asks clients for a certificate. Required when configuring a verifier or CRLs.
     pub fn client_auth(mut self, auth: ClientAuth) -> Self {
         self.settings.client_auth = Some(auth);
         self
     }
+    /// Stops requesting client certificates and removes the associated verifier and CRLs.
+    /// The configured clock is retained.
+    pub fn without_client_auth(mut self) -> Self {
+        self.settings.client_auth = None;
+        self.settings.common.certificate_verifier = None;
+        self.settings.common.crls = CrlStore::new();
+        self
+    }
+
     /// Changes what is stapled.
     #[cfg(test)]
     pub(crate) fn staple(

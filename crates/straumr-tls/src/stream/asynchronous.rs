@@ -762,6 +762,10 @@ mod tokio_io {
         /// with [`Error::VerifierUnavailable`](crate::tls::Error::VerifierUnavailable), whose
         /// source is a [`VerifierLimit`](crate::VerifierLimit). The threads are used again, so a
         /// verifier has to put back whatever it changes for its thread.
+        ///
+        /// A single read may also contain application data and a fatal error after
+        /// the last handshake message. In that case construction fails and drops
+        /// the data. Only a successfully constructed stream can deliver buffered data.
         pub async fn new_async(io: S, conn: Connection) -> io::Result<Self> {
             Self::handshake::<Tokio>(io, conn).await
         }
@@ -811,6 +815,10 @@ mod futures_impl {
         /// one from async-io or smol. The result implements the futures-io
         /// traits, and the handshake behaves the same, a blocking verifier
         /// included.
+        ///
+        /// A single read may also contain application data and a fatal error after
+        /// the last handshake message. In that case construction fails and drops
+        /// the data. Only a successfully constructed stream can deliver buffered data.
         pub async fn new_futures(io: S, conn: Connection) -> io::Result<Self> {
             Self::handshake::<Futures>(io, conn).await
         }

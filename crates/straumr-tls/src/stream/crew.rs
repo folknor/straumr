@@ -123,7 +123,6 @@ struct Checks {
     abandoned: usize,
 }
 
-#[derive(Default)]
 struct Load {
     taken: usize,
     /// Those of them that nobody waits for.
@@ -136,7 +135,6 @@ struct Load {
 /// A warning says so much of the refusals for one limit: that they begin, and then once in a
 /// while how many there were. To tell of them again whenever there was room in between would be
 /// a warning for each check that ends while the process is at its limit.
-#[derive(Default)]
 struct Refusals {
     told: Option<Instant>,
     /// Since then.

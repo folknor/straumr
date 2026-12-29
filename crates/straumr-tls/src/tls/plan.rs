@@ -37,8 +37,11 @@ impl Wanted<'_> {
     fn suites(&self) -> Vec<SuiteParams> {
         let all = match self.suites {
             Some(list) => list.iter().map(|suite| suite.params()).collect(),
-            None => [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2]
-                .into_iter()
+            None => self
+                .versions
+                .each()
+                .iter()
+                .copied()
                 .flat_map(default_suites)
                 .collect::<Vec<_>>(),
         };
@@ -379,6 +382,32 @@ mod tests {
             issuers,
         };
         ClientPlan::new(&wanted, None)
+    }
+
+    #[test]
+    fn default_suite_order_follows_the_versions() {
+        use ProtocolVersion::{TLSv1_2, TLSv1_3};
+        for (versions, order) in [
+            (Versions::Both, &[TLSv1_3, TLSv1_2][..]),
+            (Versions::Tls12, &[TLSv1_2]),
+            (Versions::Tls13, &[TLSv1_3]),
+        ] {
+            let wanted = Wanted {
+                versions,
+                groups: &NamedGroup::CLIENT,
+                suites: None,
+                signatures: &SignaturePolicy::modern(),
+                issuers: &IssuerPolicy::accept_p256(),
+            };
+            let actual: Vec<_> = wanted.suites().iter().map(|p| p.suite).collect();
+            let expected: Vec<_> = order
+                .iter()
+                .copied()
+                .flat_map(default_suites)
+                .map(|p| p.suite)
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 
     /// What it says: the versions, whether there are ECDSA and RSA suites of TLS 1.2,

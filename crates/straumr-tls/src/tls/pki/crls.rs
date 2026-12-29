@@ -162,6 +162,18 @@ impl<'a> Lists<'a> {
     }
 }
 
+/// Outcome of loading a PEM bundle. Check every refusal before relying on coverage.
+#[derive(Debug)]
+#[must_use]
+pub struct PemCrls {
+    /// Readable CRLs including duplicates.
+    pub accepted: usize,
+    /// Distinct new CRLs.
+    pub loaded: usize,
+    /// Zero-based block positions in the whole input and their errors.
+    pub skipped: Vec<(usize, StoreError)>,
+}
+
 impl CrlStore {
     /// An empty store.
     pub fn new() -> Self {
@@ -242,6 +254,38 @@ impl CrlStore {
         Ok(())
     }
 
+    /// Adds each readable `X509 CRL` block. Other identified labels are ignored.
+    /// Damaged boundaries are reported even if the label cannot be determined.
+    /// Returns the report as an error if no CRL was readable, leaving the store unchanged.
+    pub fn add_all_pem(&mut self, pem: &str) -> Result<PemCrls, PemCrls> {
+        use straumr_crypto::der::{self, PemLabel, pem_blocks};
+        let before = self.len();
+        let mut report = PemCrls {
+            accepted: 0,
+            loaded: 0,
+            skipped: Vec::new(),
+        };
+        for (index, block) in pem_blocks(pem).enumerate() {
+            if block.label().is_some() && block.known() != Some(PemLabel::X509Crl) {
+                continue;
+            }
+            let added = block
+                .decode_as(PemLabel::X509Crl)
+                .map_err(|cause| StoreError::Crl(der::Error::from(cause).into()))
+                .and_then(|der| self.add_der(der));
+            match added {
+                Ok(()) => report.accepted += 1,
+                Err(error) => report.skipped.push((index, error)),
+            }
+        }
+        report.loaded = self.len() - before;
+        if report.accepted == 0 {
+            Err(report)
+        } else {
+            Ok(report)
+        }
+    }
+
     /// The number of CRLs held.
     pub fn len(&self) -> usize {
         self.crls.len()
@@ -280,6 +324,21 @@ mod tests {
         store.add_der(crl.to_der().to_vec()).unwrap();
         store.add(crl.clone());
         assert_eq!(store.len(), 1);
+        let mut bundle = CrlStore::new();
+        let bad = "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+        let other = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let pem = crl.to_pem();
+        let report = bundle
+            .add_all_pem(&alloc::format!("{other}{pem}\n{bad}{pem}"))
+            .unwrap();
+        assert_eq!((report.accepted, report.loaded), (2, 1));
+        assert!(matches!(
+            report.skipped.as_slice(),
+            [(2, StoreError::Crl(_))]
+        ));
+        assert_eq!(bundle.add_all_pem(bad).unwrap_err().skipped.len(), 1);
+        assert!(bundle.add_all_pem(other).unwrap_err().skipped.is_empty());
+        assert_eq!(bundle.len(), 1);
         let mut emptied = store.clone();
         emptied.retain(|_| false);
         assert!(emptied.is_empty());

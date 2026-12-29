@@ -124,28 +124,67 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
     encode_context(0, &attr) // [0] IMPLICIT SET OF Attribute
 }
 
-/// Signs whatever it is given, and gives the DER of the request.
+/// A PKCS#10 request ready for the holder of the subject key to sign.
+pub struct PreparedRequest {
+    info: Vec<u8>,
+    algorithm: Vec<u8>,
+}
+
+impl PreparedRequest {
+    fn encode(
+        algorithm: super::SignatureAlgId,
+        subject: &Name,
+        key: &AnyPublicKey,
+        extensions: &[Extension],
+    ) -> Self {
+        let info = encode_sequence(
+            &[
+                encode_integer(&[0]),
+                subject.to_der().to_vec(),
+                key.to_spki_der(),
+                attributes(extensions),
+            ]
+            .concat(),
+        );
+        Self {
+            info,
+            algorithm: algorithm.algorithm_identifier(),
+        }
+    }
+
+    /// DER CertificationRequestInfo, before hashing.
+    pub fn tbs(&self) -> &[u8] {
+        &self.info
+    }
+
+    fn assemble(self, signature: &[u8]) -> Vec<u8> {
+        encode_sequence(&[self.info, self.algorithm, encode_bit_string(signature)].concat())
+    }
+
+    /// Checks the returned signature against the request's public key and algorithm.
+    pub fn finish(self, signature: &[u8]) -> Result<CertificationRequest, Error> {
+        let request = CertificationRequest::from_der(self.assemble(signature))?;
+        request.verify_self_signed()?;
+        Ok(request)
+    }
+}
+
+/// Tests can deliberately sign malformed requests.
+#[cfg(test)]
 fn sign(
     signer: &CertSigner,
     subject: &Name,
     extensions: &[Extension],
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<u8>, Error> {
-    let spki = signer.public_key().to_spki_der();
-    let cri = encode_sequence(
-        &[
-            encode_integer(&[0]), // version v1 (0)
-            subject.to_der().to_vec(),
-            spki,
-            attributes(extensions),
-        ]
-        .concat(),
+    let request = PreparedRequest::encode(
+        signer.algorithm(),
+        subject,
+        &signer.public_key(),
+        extensions,
     );
-    let algid = signer.algorithm_identifier();
-    let sig = signer.sign_with_rng(&cri, rng)?;
-    Ok(encode_sequence(
-        &[cri, algid, encode_bit_string(&sig)].concat(),
-    ))
+    let signature = signer.sign_with_rng(request.tbs(), rng)?;
+    Ok(request.assemble(&signature))
 }
 
 /// Proof of possession for this exact request. The issuer still decides
@@ -229,10 +268,34 @@ impl CertificationRequest {
         extensions: &[Extension],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Self, Error> {
+        let request = Self::prepare(
+            signer.algorithm(),
+            subject,
+            &signer.public_key(),
+            extensions,
+        )?;
+        let signature = signer.sign_with_rng(request.tbs(), rng)?;
+        Self::from_der(request.assemble(&signature))
+    }
+
+    /// Validates the subject and extensions as in [`Self::create_with_extensions`].
+    /// Sign [`PreparedRequest::tbs`] with the private key corresponding to
+    /// `subject_key`, using `sig_alg`, then call [`PreparedRequest::finish`].
+    pub fn prepare(
+        sig_alg: super::SignatureAlgId,
+        subject: &dyn ToName,
+        subject_key: &AnyPublicKey,
+        extensions: &[Extension],
+    ) -> Result<PreparedRequest, Error> {
         let subject = subject.to_field(NameField::Subject)?;
         subject.check_for_signing(NameField::Subject)?;
         check_extensions(ExtensionsField::Request, extensions)?;
-        Self::from_der(sign(signer, &subject, extensions, rng)?)
+        Ok(PreparedRequest::encode(
+            sig_alg,
+            &subject,
+            subject_key,
+            extensions,
+        ))
     }
 
     /// Reads the structure of all of a request, down to what the next paragraph lists. It is
@@ -357,6 +420,30 @@ mod tests {
     fn ec_signer_key() -> EcdsaPrivateKey {
         let mut rng = crate::test_util::drbg(b"csr-test", b"nonce");
         EcdsaPrivateKey::try_generate(straumr_crypto::ec::CurveId::P256, &mut rng).unwrap()
+    }
+
+    #[test]
+    fn csr_external_signature_is_checked() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let prepare = |name| {
+            CertificationRequest::prepare(
+                signer.algorithm(),
+                &DistinguishedName::common_name(name),
+                &signer.public_key(),
+                &[],
+            )
+        };
+        let request = prepare("example.org").unwrap();
+        let signature = signer.sign(request.tbs()).unwrap();
+        request.finish(&signature).unwrap();
+        assert!(
+            prepare("other.example")
+                .unwrap()
+                .finish(&signature)
+                .is_err()
+        );
+        assert!(prepare(" ").is_err());
     }
 
     #[test]

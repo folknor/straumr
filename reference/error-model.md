@@ -253,7 +253,9 @@ and a second `send` can be a second message.
 
 `TlsStream` keeps the first failure of each direction and repeats it. A failed read of the
 transport ends reads only, a failure of TLS both. Data that was authenticated before a
-failure comes first. A reader that has failed never turns into a clean end.
+failure comes first on an open stream. During construction one read may complete the
+handshake, deliver application data and then fail. Construction then returns the error
+and drops the buffered data along with the connection. A reader that has failed never turns into a clean end.
 
 Readers of a body are not streams in this sense, and once failed they stay so. A response
 in straumr-http never says `TimedOut`. The server's request body does, and its payload, a
