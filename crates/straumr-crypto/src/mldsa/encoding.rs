@@ -2,8 +2,9 @@
 #![forbid(clippy::cast_possible_truncation)]
 
 use super::*;
-use crate::der::{self, AlgorithmIdentifier, Oid, Reader, pkcs8::PrivateKeyInfo, tag};
+use crate::der::{self, AlgorithmIdentifier, Oid, Reader, tag};
 use crate::keys::SubjectPublicKeyInfo;
+use crate::keys::{self, pkcs8::PrivateKeyInfo};
 
 impl ParameterSet {
     /// The set that this identifier names, if it is one of them.
@@ -46,7 +47,7 @@ impl PublicKey {
     }
 }
 
-crate::der::pkcs8::pkcs8_writers!(PrivateKey);
+crate::keys::pkcs8::pkcs8_writers!(PrivateKey);
 
 impl PrivateKey {
     /// RFC 9881 seed form when possible, expanded form otherwise.
@@ -55,11 +56,11 @@ impl PrivateKey {
             Some(seed) => crate::der::SecretWriter::tlv(tag::context_primitive(0), seed),
             None => crate::der::SecretWriter::tlv(tag::OCTET_STRING, self.expanded_bytes()),
         };
-        der::pkcs8::encode(&self.parameter_set().algorithm(), &inner)
+        keys::pkcs8::encode(&self.parameter_set().algorithm(), &inner)
     }
 
     /// Imports the seed, the expanded key or both from the PKCS#8 structure of
-    /// RFC 9881 (see [`der::pkcs8`]). The algorithm has no parameters, and any
+    /// RFC 9881 (see [`keys::pkcs8`]). The algorithm has no parameters, and any
     /// other than ML-DSA is [`Error::UnexpectedAlgorithm`]. A public key beside
     /// the private one has to be its own. See [Self::from_expanded_bytes].
     pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, Error> {

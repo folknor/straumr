@@ -152,7 +152,7 @@ fn of_mldsa(error: &mldsa::Error) -> C {
 fn a_verifiers_known_crypto_faults_keep_their_names() {
     use super::CertificateReason;
     use Error::{Ec, MlDsa, Rsa};
-    use straumr_crypto::{der::pkcs8::pbes2, rng::RngError};
+    use straumr_crypto::{keys::pbes2, rng::RngError};
     use straumr_diagnostics::CertificateRejection;
 
     let encrypted = pbes2::Error::Decryption;

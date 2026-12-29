@@ -34,12 +34,12 @@ use super::{
 use crate::common::{Failure, read_fixture};
 use std::collections::BTreeSet;
 use std::path::Path;
-use straumr_crypto::der::pkcs8::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::der::{
     Oid, encode_integer, encode_null, encode_oid, encode_sequence, encode_string, encode_tlv, tag,
 };
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
+use straumr_crypto::keys::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     Certificate, CrlBuilder, CrlReason, DistinguishedName, Extension, GeneralName, KeyUsageBits,

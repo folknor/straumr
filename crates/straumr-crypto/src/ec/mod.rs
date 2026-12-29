@@ -44,7 +44,7 @@ pub enum Error {
     /// A signature failed verification.
     Verification,
     /// A signature or key has invalid DER, or a key has invalid PEM or PKCS#8 (see
-    /// [`der::pkcs8`](crate::der::pkcs8)).
+    /// [`keys::pkcs8`](crate::keys::pkcs8)).
     Der(crate::der::Error),
     /// The structure of a key is valid DER and breaks another rule, or a point has the wrong
     /// length or an unknown form.
@@ -56,7 +56,7 @@ pub enum Error {
     /// a sound key for something else, RSA or X25519, say.
     UnexpectedAlgorithm,
     /// An encrypted PKCS#8 key was not decrypted, for the reason given.
-    Decryption(crate::der::pkcs8::pbes2::Error),
+    Decryption(crate::keys::pbes2::Error),
 }
 
 impl core::fmt::Display for Error {

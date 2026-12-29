@@ -60,7 +60,7 @@ impl RsaPublicKey {
     }
 }
 
-crate::der::pkcs8::pkcs8_writers!(RsaPrivateKey);
+crate::keys::pkcs8::pkcs8_writers!(RsaPrivateKey);
 
 /// PKCS#1 DER/PEM for runtime-sized private keys.
 impl RsaPrivateKey {
@@ -257,11 +257,11 @@ impl RsaPrivateKey {
     /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
     pub fn to_pkcs8_der(&self) -> SecretBytes {
         let algorithm = crate::der::algorithm_identifier(RSA_ENCRYPTION, true);
-        crate::der::pkcs8::encode(&algorithm, &self.to_pkcs1_der())
+        crate::keys::pkcs8::encode(&algorithm, &self.to_pkcs1_der())
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` DER structure (see
-    /// [`der::pkcs8`](crate::der::pkcs8)) for an RSA private key. The
+    /// [`keys::pkcs8`](crate::keys::pkcs8)) for an RSA private key. The
     /// algorithm has to be `rsaEncryption` with explicit `NULL` parameters.
     /// Any other, `id-RSASSA-PSS` among them, is
     /// [`Error::UnexpectedAlgorithm`](super::Error::UnexpectedAlgorithm).
@@ -281,12 +281,12 @@ impl RsaPrivateKey {
         der: &[u8],
         policy: &RsaPolicy,
     ) -> Result<Self, super::Error> {
-        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        let info = crate::keys::pkcs8::PrivateKeyInfo::parse(der)?;
         Self::from_pkcs8_info(&info, policy)
     }
 
     pub(crate) fn from_pkcs8_info(
-        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+        info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
         policy: &RsaPolicy,
     ) -> Result<Self, super::Error> {
         if info.algorithm.oid() != RSA_ENCRYPTION {
@@ -322,7 +322,7 @@ impl RsaPrivateKey {
     /// PKCS#8 RSA private key. An envelope that is not opened is
     /// [`Error::Decryption`](super::Error::Decryption) with the cause. It is
     /// read under
-    /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT);
+    /// [`Pbes2Limits::DEFAULT`](crate::keys::pbes2::Pbes2Limits::DEFAULT);
     /// for other limits use [`AnyPrivateKey`](crate::keys::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, super::Error> {
         Self::from_pkcs8_der_encrypted_with_policy(der, password, &RsaPolicy::DEFAULT)
@@ -334,7 +334,7 @@ impl RsaPrivateKey {
         password: &[u8],
         policy: &RsaPolicy,
     ) -> Result<Self, super::Error> {
-        use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
+        use crate::keys::pbes2::{Pbes2Limits, decrypt_private_key};
         decrypt_private_key(der, password, &Pbes2Limits::DEFAULT, |info, _| {
             Self::from_pkcs8_info(info, policy)
         })

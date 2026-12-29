@@ -322,7 +322,7 @@ impl X25519PublicKey {
     }
 }
 
-crate::der::pkcs8::pkcs8_writers!(X25519PrivateKey);
+crate::keys::pkcs8::pkcs8_writers!(X25519PrivateKey);
 
 /// PKCS#8 v1 (RFC 8410) private-key serialization: the `id-X25519` OID and the
 /// raw 32-byte scalar.
@@ -332,19 +332,19 @@ impl X25519PrivateKey {
         // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
         let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar);
         let algorithm = crate::der::algorithm_identifier(algorithm_oid::ID_X25519, false);
-        crate::der::pkcs8::encode(&algorithm, &key)
+        crate::keys::pkcs8::encode(&algorithm, &key)
     }
 
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure (see
-    /// [`der::pkcs8`](crate::der::pkcs8)). An algorithm other than `id-X25519` is
+    /// [`keys::pkcs8`](crate::keys::pkcs8)). An algorithm other than `id-X25519` is
     /// [`X25519Error::UnexpectedAlgorithm`].
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, X25519Error> {
-        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        let info = crate::keys::pkcs8::PrivateKeyInfo::parse(der)?;
         Self::from_pkcs8_info(&info)
     }
 
     pub(crate) fn from_pkcs8_info(
-        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+        info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, X25519Error> {
         if info.algorithm.oid() != algorithm_oid::ID_X25519 {
             return Err(X25519Error::UnexpectedAlgorithm);

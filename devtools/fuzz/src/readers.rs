@@ -170,7 +170,7 @@ fn is_reader(path: &str, name: &str) -> bool {
         .iter()
         .any(|verb| name.starts_with(verb));
     let encoded = |part| ["der", "pem", "sec1", "sct"].contains(&part);
-    let envelope = path.contains("der/pkcs8") && name.starts_with("decrypt");
+    let envelope = path.contains("keys/pbes2") && name.starts_with("decrypt");
     begins && name.split('_').any(encoded) || envelope
 }
 
@@ -370,7 +370,7 @@ pub fn decrypt() {}
         ]
     };
     assert_eq!(named("src/aead.rs"), expected(false));
-    assert_eq!(named("src/der/pkcs8/pbes2.rs"), expected(true));
+    assert_eq!(named("src/keys/pbes2.rs"), expected(true));
 }
 
 #[test]

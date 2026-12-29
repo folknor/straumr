@@ -6,8 +6,9 @@ use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, 
 use ocsp::OcspCheckError;
 use straumr_crypto::der::{
     encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
-    pem_encode, pkcs8::pbes2,
+    pem_encode,
 };
+use straumr_crypto::keys::pbes2;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 use straumr_crypto::rng::{CryptoRng, RngCore, RngError};

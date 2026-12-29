@@ -15,13 +15,12 @@
 //!   they say, such as a key usage or a certificate, is not enforced, and is gone when the
 //!   key is written again.
 //!
-//! An encrypted key is in the envelope of [`pbes2`].
+//! An encrypted key is in the envelope of [`super::pbes2`].
 //!
 //! A key is written as [`SecretBytes`] or [`SecretPem`](crate::SecretPem), which wipe
 //! themselves, whatever its type.
-pub mod pbes2;
 
-use super::{AlgorithmIdentifier, Error, Reader, encode_integer, tag};
+use crate::der::{AlgorithmIdentifier, Error, Reader, encode_integer, tag};
 use crate::zeroize::SecretBytes;
 
 /// What is in the envelope. The octets of the private key stay in the caller's buffer until
@@ -103,7 +102,7 @@ macro_rules! pkcs8_writers {
             /// [`to_pkcs8_der`](Self::to_pkcs8_der) in it.
             pub fn to_pkcs8_pem(&self) -> $crate::SecretPem {
                 $crate::der::pem_encode_secret(
-                    $crate::der::PrivateFormat::Pkcs8.label(),
+                    $crate::keys::PrivateFormat::Pkcs8.label(),
                     &self.to_pkcs8_der(),
                 )
             }
@@ -111,17 +110,17 @@ macro_rules! pkcs8_writers {
             /// Encrypts [`to_pkcs8_der`](Self::to_pkcs8_der) under PBES2 (RFC 5958 §3 and
             /// RFC 8018 §6.2) with these parameters, and returns the DER of the
             /// `EncryptedPrivateKeyInfo`. Errors as
-            /// [`pbes2::encrypt`]($crate::der::pkcs8::pbes2::encrypt). It is read with
+            /// [`pbes2::encrypt`]($crate::keys::pbes2::encrypt). It is read with
             /// [`AnyPrivateKey`]($crate::keys::AnyPrivateKey).
             pub fn to_pkcs8_der_encrypted(
                 &self,
                 password: &[u8],
-                params: &$crate::der::pkcs8::pbes2::Pbes2Params,
+                params: &$crate::keys::pbes2::Pbes2Params,
                 rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
-            ) -> Result<alloc::vec::Vec<u8>, $crate::der::pkcs8::pbes2::Error> {
-                $crate::der::pkcs8::pbes2::encrypt(
-                    $crate::der::pkcs8::pbes2::Plaintext(&self.to_pkcs8_der()),
-                    $crate::der::pkcs8::pbes2::Password(password),
+            ) -> Result<alloc::vec::Vec<u8>, $crate::keys::pbes2::Error> {
+                $crate::keys::pbes2::encrypt(
+                    $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
+                    $crate::keys::pbes2::Password(password),
                     params,
                     rng,
                 )
@@ -132,12 +131,12 @@ macro_rules! pkcs8_writers {
             pub fn to_pkcs8_pem_encrypted(
                 &self,
                 password: &[u8],
-                params: &$crate::der::pkcs8::pbes2::Pbes2Params,
+                params: &$crate::keys::pbes2::Pbes2Params,
                 rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
-            ) -> Result<alloc::string::String, $crate::der::pkcs8::pbes2::Error> {
-                $crate::der::pkcs8::pbes2::encrypt_pem(
-                    $crate::der::pkcs8::pbes2::Plaintext(&self.to_pkcs8_der()),
-                    $crate::der::pkcs8::pbes2::Password(password),
+            ) -> Result<alloc::string::String, $crate::keys::pbes2::Error> {
+                $crate::keys::pbes2::encrypt_pem(
+                    $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
+                    $crate::keys::pbes2::Password(password),
                     params,
                     rng,
                 )

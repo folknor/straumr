@@ -4,14 +4,14 @@
 
 use super::*;
 use crate::algorithm_oid;
-use crate::der::pkcs8::PrivateKeyInfo;
-use crate::der::pkcs8::pbes2::{self, CipherChoice, Pbes2Params};
 use crate::der::{
     Oid, algorithm_identifier_with, encode_bit_string, encode_context, encode_null,
     encode_octet_string, encode_oid, encode_sequence, encode_tlv, tag,
 };
 use crate::ec::{self, CurveId, EcdsaPrivateKey, X25519Error, X25519PrivateKey};
 use crate::hash::Sha256;
+use crate::keys::pbes2::{self, CipherChoice, Pbes2Params};
+use crate::keys::pkcs8::PrivateKeyInfo;
 use crate::mldsa::{self, ParameterSet};
 use crate::mlkem::{KeyValidationError, MlKem768DecapsKey, MlKem1024DecapsKey};
 use crate::rsa::{self, RsaPrivateKey};
@@ -511,7 +511,7 @@ fn encryption_hides_only_a_broken_envelope() {
                     &mut rng,
                 )
                 .unwrap();
-                use crate::der::pkcs8::PARSES;
+                use crate::keys::pkcs8::PARSES;
                 PARSES.set(0);
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
                 assert_eq!(PARSES.get(), 1);

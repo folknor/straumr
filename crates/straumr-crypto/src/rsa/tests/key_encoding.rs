@@ -195,10 +195,10 @@ fn rsa_private_key_pkcs8_pem_roundtrip() {
 fn rsa_encrypted_pkcs8_pem_roundtrip() {
     let sk = gen_small_key(b"rsa-pkcs8-pem-enc");
     let mut rng = crate::test_util::drbg(b"pbes2-enc", b"nonce");
-    let params = crate::der::pkcs8::pbes2::Pbes2Params::new(
-        crate::der::pkcs8::pbes2::Prf::Sha256,
+    let params = crate::keys::pbes2::Pbes2Params::new(
+        crate::keys::pbes2::Prf::Sha256,
         10_000,
-        crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
+        crate::keys::pbes2::CipherChoice::Aes256Gcm,
         16,
     )
     .unwrap();
@@ -218,9 +218,7 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
 
     assert!(matches!(
         from_pkcs8_pem_encrypted(&pem, b"wrong"),
-        Err(Error::Decryption(
-            crate::der::pkcs8::pbes2::Error::Decryption
-        ))
+        Err(Error::Decryption(crate::keys::pbes2::Error::Decryption))
     ));
 
     // Functional: the round-tripped key still signs and verifies.
@@ -238,10 +236,10 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
 fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
     let sk = gen_small_key(b"rsa-pkcs8-der-cbc");
     let mut rng = crate::test_util::drbg(b"pbes2-cbc", b"nonce");
-    let params = crate::der::pkcs8::pbes2::Pbes2Params::new(
-        crate::der::pkcs8::pbes2::Prf::Sha512,
+    let params = crate::keys::pbes2::Pbes2Params::new(
+        crate::keys::pbes2::Prf::Sha512,
         10_000,
-        crate::der::pkcs8::pbes2::CipherChoice::Aes256Cbc,
+        crate::keys::pbes2::CipherChoice::Aes256Cbc,
         16,
     )
     .unwrap();
@@ -250,7 +248,7 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
         .unwrap();
     let parsed = RsaPrivateKey::from_pkcs8_der_encrypted(&der, b"pass").unwrap();
     assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
-    use crate::der::pkcs8::pbes2;
+    use crate::keys::pbes2;
     assert_eq!(
         RsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
         Some(Error::Decryption(pbes2::Error::Decryption))

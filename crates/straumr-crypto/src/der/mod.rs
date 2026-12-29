@@ -7,18 +7,17 @@
 mod algorithm;
 mod oid;
 mod pem;
-pub mod pkcs8;
 mod writer;
 pub(crate) use writer::SecretWriter;
 pub use writer::encode_unsigned;
 
 pub use algorithm::{AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with};
 pub use oid::{InvalidOidArcs, Oid, OidBuf};
+pub(crate) use pem::private_candidate;
 pub use pem::{
     PemBlock, PemBlocks, PemError, PemLabel, base64_decode, base64_decode_secret, base64_encode,
     pem_blocks, pem_decode, pem_decode_secret, pem_encode, pem_encode_secret,
 };
-pub(crate) use pem::{PrivateFormat, only_private_key};
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
     encode_null, encode_octet_string, encode_oid, encode_sequence, encode_string, encode_tlv,

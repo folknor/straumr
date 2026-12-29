@@ -152,7 +152,7 @@ pbkdf2_tests! {
 // `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. The tests compose
 // `pbkdf2` with the crate-private `Cbc` in both directions. For AES-256
 // with HMAC-SHA-256 or HMAC-SHA-512 they also wrap the parameters and
-// ciphertext in DER and check that the public `der::pkcs8::pbes2::decrypt`
+// ciphertext in DER and check that the public `keys::pbes2::decrypt`
 // parses the envelope, derives the key, decrypts and unpads to `msg`.
 // The plaintext need not be a private key.
 
@@ -215,17 +215,17 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
 }
 
 /// Wraps a case in an `EncryptedPrivateKeyInfo` with the given PBKDF2 PRF
-/// OID and `aes256-CBC-PAD`, and checks that `der::pkcs8::pbes2::decrypt`
+/// OID and `aes256-CBC-PAD`, and checks that `keys::pbes2::decrypt`
 /// decrypts it.
 ///
 /// The OIDs here (PBKDF2, aes256-CBC-PAD, PBES2 and the PRFs passed in) are
-/// spelled out on purpose rather than taken from `der::pkcs8::pbes2`: an oracle
+/// spelled out on purpose rather than taken from `keys::pbes2`: an oracle
 /// that read the decoder's own constants would agree with a wrong one.
 fn pbes2_pkcs8_check(prf_oid: crate::der::Oid<'_>, case: &Fields) {
-    use crate::der::pkcs8::pbes2;
     use crate::der::{
         encode_integer, encode_null, encode_octet_string, encode_oid, encode_sequence,
     };
+    use crate::keys::pbes2;
     let iterations = case.int("iterationCount");
     let prf = encode_sequence(&[encode_oid(prf_oid), encode_null()].concat());
     let pbkdf2_params = encode_sequence(

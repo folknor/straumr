@@ -6,21 +6,19 @@
 //! reads that OID and dispatches to the concrete key type's own parser, so a
 //! caller can load "whatever key is in this file" without knowing its type up
 //! front. What the structure around the key may look like is the same for every
-//! type, see [`der::pkcs8`](crate::der::pkcs8). Encrypted keys (PBES2
+//! type, see [`keys::pkcs8`](crate::keys::pkcs8). Encrypted keys (PBES2
 //! `EncryptedPrivateKeyInfo`) are decrypted transparently when a password is
 //! supplied via [`PrivateKeyReadOptions`]. [`AnyPrivateKey::to_pkcs8_der`] and its
 //! kin write whatever key it is. [`AnyPrivateKey::from_pem`] goes by the label and also reads the
 //! formats that are for one type of key, SEC 1 and PKCS#1.
 
-use crate::algorithm_oid;
-use crate::der::{
-    Reader, only_private_key,
-    pkcs8::{
-        PrivateKeyInfo,
-        pbes2::{self, Pbes2Limits},
-    },
-    tag,
+use super::{
+    only_private_key,
+    pbes2::{self, Pbes2Limits},
+    pkcs8::PrivateKeyInfo,
 };
+use crate::algorithm_oid;
+use crate::der::{Reader, tag};
 use crate::ec::{EcdsaPrivateKey, X25519PrivateKey};
 use crate::rsa::RsaPrivateKey;
 use crate::zeroize::SecretBytes;
@@ -39,7 +37,7 @@ pub enum PrivateKeyError {
         limit: usize,
     },
     /// It is not valid DER or not a PKCS#8 structure (see
-    /// [`der::pkcs8`](crate::der::pkcs8)), or the text does not have exactly one private key in a
+    /// [`keys::pkcs8`](crate::keys::pkcs8)), or the text does not have exactly one private key in a
     /// PEM format that is read here.
     Der(crate::der::Error),
     /// The RSA key is not well formed, or outside the limits that were asked for.
@@ -347,7 +345,7 @@ impl AnyPrivateKey {
     /// password.
     ///
     /// What attributes in the structure say, such as a key usage or a certificate, is
-    /// neither heeded nor kept (see [`der::pkcs8`](crate::der::pkcs8)).
+    /// neither heeded nor kept (see [`keys::pkcs8`](crate::keys::pkcs8)).
     ///
     /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
     /// AES-256 in CBC or GCM mode) within the
@@ -483,7 +481,7 @@ impl PrivateKeyReadOptions<'_> {
 
     /// Read the sole private key in a PEM bundle.
     pub fn read_pem(&self, pem: &str) -> Result<LoadedPrivateKey, PrivateKeyError> {
-        use crate::der::PrivateFormat;
+        use crate::keys::PrivateFormat;
         check_size(pem.len(), self.budget.input)?;
         let der_error = crate::der::Error::from;
         let block = only_private_key(pem).map_err(der_error)?;
@@ -513,7 +511,7 @@ impl PrivateKeyReadOptions<'_> {
     }
 }
 
-crate::der::pkcs8::pkcs8_writers!(AnyPrivateKey);
+crate::keys::pkcs8::pkcs8_writers!(AnyPrivateKey);
 
 impl AnyPrivateKey {
     /// Encodes the key as an unencrypted PKCS#8 DER structure, as the type of key does that
@@ -552,9 +550,9 @@ fn classify(der: &[u8]) -> Result<Envelope<'_>, PrivateKeyError> {
 mod tests {
     use super::*;
     use crate::der::PemLabel;
-    use crate::der::pkcs8::pbes2::CipherChoice;
     use crate::ec::CurveId;
     use crate::hash::Sha256;
+    use crate::keys::pbes2::CipherChoice;
     use crate::test_util::FixtureDrbg;
     use alloc::vec::Vec;
 
@@ -774,7 +772,7 @@ mod tests {
         assert!(matches!(
             AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new().password(b"wrong")),
             Err(PrivateKeyError::Decryption(
-                crate::der::pkcs8::pbes2::Error::Decryption
+                crate::keys::pbes2::Error::Decryption
             ))
         ));
     }
@@ -897,7 +895,7 @@ x2dqVh/sT12MnE=\n\
             Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
         // A well-formed Ed25519 key is one of them.
-        let ed25519 = crate::der::pkcs8::encode(
+        let ed25519 = crate::keys::pkcs8::encode(
             &crate::der::algorithm_identifier(algorithm_oid::ID_ED25519, false),
             &crate::der::encode_octet_string(&[7; 32]),
         );

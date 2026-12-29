@@ -462,10 +462,10 @@ x2dqVh/sT12MnE=\n\
 fn ec_encrypted_pkcs8_roundtrip() {
     let mut rng = crate::test_util::drbg(b"ec-pbes2", b"nonce");
     let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let params = crate::der::pkcs8::pbes2::Pbes2Params::new(
-        crate::der::pkcs8::pbes2::Prf::Sha256,
+    let params = crate::keys::pbes2::Pbes2Params::new(
+        crate::keys::pbes2::Prf::Sha256,
         10_000,
-        crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
+        crate::keys::pbes2::CipherChoice::Aes256Gcm,
         16,
     )
     .unwrap();
@@ -486,9 +486,7 @@ fn ec_encrypted_pkcs8_roundtrip() {
     assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());
     assert_eq!(
         EcdsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
-        Some(Error::Decryption(
-            crate::der::pkcs8::pbes2::Error::Decryption
-        ))
+        Some(Error::Decryption(crate::keys::pbes2::Error::Decryption))
     );
 }
 
@@ -624,7 +622,7 @@ fn sec1_version_encoding_errors_keep_the_der_cause() {
     for body in [&[][..], &[0, 1]] {
         let version = encode_tlv(tag::INTEGER, body);
         let sec1 = encode_sequence(&[&version[..], &scalar, &parameters].concat());
-        let pkcs8 = crate::der::pkcs8::encode(&key_algorithm(curve), &sec1);
+        let pkcs8 = crate::keys::pkcs8::encode(&key_algorithm(curve), &sec1);
         let cause = Some(Error::Der(crate::der::Error::Malformed));
         assert_eq!(EcdsaPrivateKey::from_sec1_der(&sec1).err(), cause);
         assert_eq!(EcdsaPrivateKey::from_pkcs8_der(&pkcs8).err(), cause);

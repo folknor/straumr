@@ -316,7 +316,7 @@ fn check_public_point(key: &EcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
     }
 }
 
-crate::der::pkcs8::pkcs8_writers!(EcdsaPrivateKey);
+crate::keys::pkcs8::pkcs8_writers!(EcdsaPrivateKey);
 
 /// SEC1 `ECPrivateKey` DER/PEM (`EC PRIVATE KEY`), the format OpenSSL emits for
 /// EC keys.
@@ -395,11 +395,11 @@ impl EcdsaPrivateKey {
     /// `id-ecPublicKey` + the curve parameters, wrapping the SEC1
     /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
     pub fn to_pkcs8_der(&self) -> SecretBytes {
-        crate::der::pkcs8::encode(&key_algorithm(self.curve()), &self.to_sec1_der())
+        crate::keys::pkcs8::encode(&key_algorithm(self.curve()), &self.to_sec1_der())
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (see
-    /// [`der::pkcs8`](crate::der::pkcs8)) wrapping a SEC1
+    /// [`keys::pkcs8`](crate::keys::pkcs8)) wrapping a SEC1
     /// EC private key. The curve is taken from the `privateKeyAlgorithm`
     /// parameters (a named curve, or explicit ones - see
     /// [`CurveId::from_ec_parameters_der`]).
@@ -412,12 +412,12 @@ impl EcdsaPrivateKey {
     /// data after either structure is rejected. An algorithm other than
     /// `id-ecPublicKey` is [`Error::UnexpectedAlgorithm`].
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        let info = crate::keys::pkcs8::PrivateKeyInfo::parse(der)?;
         Self::from_pkcs8_info(&info)
     }
 
     pub(crate) fn from_pkcs8_info(
-        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+        info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
     ) -> Result<Self, Error> {
         if info.algorithm.oid() != algorithm_oid::EC_PUBLIC_KEY {
             return Err(Error::UnexpectedAlgorithm);
@@ -442,10 +442,10 @@ impl EcdsaPrivateKey {
     /// Parses an `EncryptedPrivateKeyInfo` DER (PBES2) and decrypts it back to a
     /// PKCS#8 EC private key. An envelope that is not opened is
     /// [`Error::Decryption`] with the cause. It is read under
-    /// [`Pbes2Limits::DEFAULT`](crate::der::pkcs8::pbes2::Pbes2Limits::DEFAULT);
+    /// [`Pbes2Limits::DEFAULT`](crate::keys::pbes2::Pbes2Limits::DEFAULT);
     /// for other limits use [`AnyPrivateKey`](crate::keys::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
-        use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
+        use crate::keys::pbes2::{Pbes2Limits, decrypt_private_key};
         decrypt_private_key(der, password, &Pbes2Limits::DEFAULT, |info, _| {
             Self::from_pkcs8_info(info)
         })

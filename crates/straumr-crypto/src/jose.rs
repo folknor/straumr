@@ -42,10 +42,10 @@ impl Ps256Signer {
     /// `id-RSASSA-PSS`.
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
         let read = |pem| -> Result<_, der::Error> {
-            let block = der::only_private_key(pem)?;
+            let block = crate::keys::only_private_key(pem)?;
             let read = match block.format {
-                crate::der::PrivateFormat::Pkcs8 => RsaPrivateKey::from_pkcs8_der_with_policy,
-                crate::der::PrivateFormat::Pkcs1 => RsaPrivateKey::from_pkcs1_der_with_policy,
+                crate::keys::PrivateFormat::Pkcs8 => RsaPrivateKey::from_pkcs8_der_with_policy,
+                crate::keys::PrivateFormat::Pkcs1 => RsaPrivateKey::from_pkcs1_der_with_policy,
                 _ => return Err(block.unwanted().into()),
             };
             Ok((read, block.decode_secret()?))

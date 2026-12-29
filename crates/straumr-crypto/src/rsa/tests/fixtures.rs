@@ -186,9 +186,8 @@ pub(super) fn raw_private(
 
 /// PEM-wrapped variant of [`RsaPrivateKey::from_pkcs8_der_encrypted`].
 pub(super) fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<RsaPrivateKey, Error> {
-    let inner =
-        crate::der::pkcs8::pbes2::decrypt_pem(pem, crate::der::pkcs8::pbes2::Password(password))
-            .map_err(Error::Decryption)?;
+    let inner = crate::keys::pbes2::decrypt_pem(pem, crate::keys::pbes2::Password(password))
+        .map_err(Error::Decryption)?;
     RsaPrivateKey::from_pkcs8_der(&inner)
 }
 

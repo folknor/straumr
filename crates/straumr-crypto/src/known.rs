@@ -26,7 +26,7 @@ reviewed! {
     crate::der::Error => crate::der::Error::Truncated,
     crate::der::InvalidOidArcs => crate::der::InvalidOidArcs,
     crate::der::PemError => crate::der::PemError::Capacity,
-    crate::der::pkcs8::pbes2::Error => crate::der::pkcs8::pbes2::Error::Capacity,
+    crate::keys::pbes2::Error => crate::keys::pbes2::Error::Capacity,
     crate::ec::Error => crate::ec::Error::InvalidPoint,
     crate::ec::X25519Error => crate::ec::X25519Error::SmallOrderPeer,
     crate::kdf::HkdfError => crate::kdf::HkdfError::OutputTooLong,

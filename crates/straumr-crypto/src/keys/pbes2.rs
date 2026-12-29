@@ -92,194 +92,8 @@ pub enum CipherChoice {
     Aes256Gcm,
 }
 
-/// Caller-supplied envelope parameters.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pbes2Params {
-    /// Choice of key-derivation function and its tuning parameters.
-    kdf: ValidatedKdf,
-    /// Choice of underlying cipher.
-    cipher: CipherChoice,
-    /// Salt length in bytes. RFC 8018 §A.2: 8-byte minimum, 16 is plenty.
-    salt_len: usize,
-}
-
-impl Pbes2Params {
-    /// Default iteration count for both PRFs. The default envelope uses
-    /// HMAC-SHA-256, whose OWASP recommendation sets this count.
-    pub const DEFAULT_ITERATIONS: u32 = 600_000;
-    /// The smallest PBKDF2 iteration count that [`encrypt`] writes. Reading
-    /// has a lower one, [`Pbes2Limits::min_iterations`]: a file that is there
-    /// already gets no weaker by being read.
-    pub const MIN_ITERATIONS: u32 = 10_000;
-    /// The largest PBKDF2 salt length accepted; a longer salt buys nothing
-    /// and only grows the envelope.
-    pub const MAX_SALT_LEN: usize = 1024;
-}
-
-impl Pbes2Params {
-    /// Validate the writer profile before serializing any key or drawing entropy.
-    pub fn new(
-        prf: Prf,
-        iterations: u32,
-        cipher: CipherChoice,
-        salt_len: usize,
-    ) -> Result<Self, Error> {
-        let profile = Pbes2Limits::WRITE;
-        profile.validate_salt_len(salt_len)?;
-        let iterations = profile.validate_iterations(iterations)?;
-        Ok(Self {
-            kdf: ValidatedKdf { prf, iterations },
-            cipher,
-            salt_len,
-        })
-    }
-
-    /// HMAC digest.
-    pub const fn prf(&self) -> Prf {
-        self.kdf.prf
-    }
-    /// PBKDF2 iteration count.
-    pub const fn iterations(&self) -> u32 {
-        self.kdf.iterations.get()
-    }
-    /// Selected cipher.
-    pub const fn cipher(&self) -> CipherChoice {
-        self.cipher
-    }
-    /// Salt bytes generated per envelope.
-    pub const fn salt_len(&self) -> usize {
-        self.salt_len
-    }
-}
-
-impl Default for Pbes2Params {
-    fn default() -> Self {
-        Self::new(
-            Prf::Sha256,
-            Self::DEFAULT_ITERATIONS,
-            CipherChoice::Aes256Gcm,
-            16,
-        )
-        .expect("the default writer fits the write profile")
-    }
-}
-
-/// PBKDF2 parameter limits and the cipher policy for reading envelopes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Pbes2Limits {
-    /// The smallest PBKDF2 salt length accepted, in bytes. Empty salts are always rejected.
-    min_salt_len: usize,
-    /// The smallest PBKDF2 iteration count accepted.
-    min_iterations: u32,
-    /// The largest PBKDF2 iteration count accepted. The count is
-    /// attacker-controlled, so without a cap a crafted blob can demand ~2.1
-    /// billion iterations of CPU work before anything is decrypted.
-    max_iterations: u32,
-    /// Whether unauthenticated `aes256-CBC-PAD` envelopes are opened (see
-    /// the module docs on padding oracles).
-    allow_cbc: bool,
-}
-
-impl Pbes2Limits {
-    /// The limits of [`decrypt`]: an eight-byte salt floor, the iteration
-    /// floor that RFC 8018 §4.2 recommends, which admits the 2048 that OpenSSL
-    /// uses unless told otherwise, a ceiling an order of magnitude above
-    /// [`Pbes2Params::DEFAULT_ITERATIONS`], and CBC allowed for
-    /// interoperability. So few iterations hardly slow down whoever guesses at
-    /// a password: raise the floor to insist on better files.
-    ///
-    /// [`encrypt`] writes nothing that these refuse.
-    pub const DEFAULT: Self = Self {
-        min_salt_len: 8,
-        min_iterations: 1_000,
-        max_iterations: 10_000_000,
-        allow_cbc: true,
-    };
-
-    /// Writer profile. Both supported ciphers may be selected explicitly.
-    pub const WRITE: Self = Self {
-        min_salt_len: 8,
-        min_iterations: Pbes2Params::MIN_ITERATIONS,
-        max_iterations: 10_000_000,
-        allow_cbc: true,
-    };
-
-    /// Construct inclusive bounds. Zero minima, reversed iteration ranges
-    /// and salt minima above the absolute cap are configuration errors.
-    pub const fn new(
-        min_salt_len: usize,
-        min_iterations: u32,
-        max_iterations: u32,
-        allow_cbc: bool,
-    ) -> Result<Self, Error> {
-        if min_salt_len == 0
-            || min_salt_len > Pbes2Params::MAX_SALT_LEN
-            || min_iterations == 0
-            || max_iterations < min_iterations
-        {
-            return Err(Error::InvalidLimits);
-        }
-        Ok(Self {
-            min_salt_len,
-            min_iterations,
-            max_iterations,
-            allow_cbc,
-        })
-    }
-    /// Minimum salt length in bytes.
-    pub const fn min_salt_len(self) -> usize {
-        self.min_salt_len
-    }
-    /// Lower inclusive iteration bound.
-    pub const fn min_iterations(self) -> u32 {
-        self.min_iterations
-    }
-    /// Upper inclusive iteration bound.
-    pub const fn max_iterations(self) -> u32 {
-        self.max_iterations
-    }
-    /// Whether unauthenticated CBC envelopes are accepted.
-    pub const fn allow_cbc(self) -> bool {
-        self.allow_cbc
-    }
-    /// Restrict this reader to authenticated envelopes when decrypting.
-    pub const fn gcm_only(self) -> Self {
-        Self {
-            allow_cbc: false,
-            ..self
-        }
-    }
-
-    fn validate_salt_len(&self, salt_len: usize) -> Result<(), Error> {
-        if !(self.min_salt_len..=Pbes2Params::MAX_SALT_LEN).contains(&salt_len) {
-            return Err(Error::SaltLength {
-                actual: salt_len,
-                min: self.min_salt_len,
-                max: Pbes2Params::MAX_SALT_LEN,
-            });
-        }
-        Ok(())
-    }
-
-    fn validate_iterations(&self, iterations: u32) -> Result<NonZeroU32, Error> {
-        let min = self.min_iterations;
-        let max = self.max_iterations;
-        NonZeroU32::new(iterations)
-            .filter(|count| (min..=max).contains(&count.get()))
-            .ok_or(Error::IterationsOutOfRange {
-                iterations,
-                min,
-                max,
-            })
-    }
-}
-
-impl Default for Pbes2Limits {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
+mod limits;
+pub use limits::{Pbes2Limits, Pbes2Params};
 /// Errors returned by [`encrypt`] and [`decrypt`] and their variants. A reader
 /// of private keys preserves the envelope cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,7 +212,7 @@ where
 }
 
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
-const PEM_LABEL: PemLabel = crate::der::PrivateFormat::Encrypted.label();
+const PEM_LABEL: PemLabel = crate::keys::PrivateFormat::Encrypted.label();
 
 fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut buf = Zeroizing::new(Vec::new());
@@ -590,10 +404,10 @@ pub(crate) fn decrypt_private_key<T>(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-    import: impl FnOnce(&super::PrivateKeyInfo<'_>, CipherChoice) -> T,
+    import: impl FnOnce(&super::pkcs8::PrivateKeyInfo<'_>, CipherChoice) -> T,
 ) -> Result<T, Error> {
     let (plain, cipher) = open_envelope(encrypted_pkcs8_der, password, limits)?;
-    let info = super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
+    let info = super::pkcs8::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
     // Import while the guard owns the plaintext. Only framing errors above
     // are indistinguishable from an incorrect password.
     Ok(import(&info, cipher))
@@ -633,159 +447,8 @@ pub fn decrypt_pem_with_limits(
 
 // ---- Internals ----------------------------------------------------------
 
-/// The parameters of an algorithm that has a SEQUENCE of them.
-fn parameter_sequence<'a>(algorithm: &AlgorithmIdentifier<'a>) -> Result<Reader<'a>, Error> {
-    Ok(algorithm.parameters().read_sequence()?)
-}
-
-/// Decodes the key derivation, returning the chosen KDF + its salt. Enforces
-/// PBKDF2 + a supported PRF + the iteration-count range of `limits`.
-fn parse_kdf<'a>(
-    algorithm: &AlgorithmIdentifier<'a>,
-    limits: &Pbes2Limits,
-) -> Result<(ValidatedKdf, &'a [u8]), Error> {
-    if algorithm.oid() != algorithm_oid::PBKDF2 {
-        return Err(Error::UnsupportedKdf);
-    }
-
-    // PBKDF2-params SEQUENCE { salt OCTET STRING, iterationCount INTEGER,
-    //                         keyLength INTEGER OPTIONAL,
-    //                         prf AlgorithmIdentifier DEFAULT hmacWithSHA1 }
-    let mut p = parameter_sequence(algorithm)?;
-    let salt = p.read_octet_string()?;
-    limits.validate_salt_len(salt.len())?;
-    let iter_bytes = p.read_integer_bytes()?;
-    let iterations = iteration_count_to_u32(iter_bytes)?;
-    let iterations = limits.validate_iterations(iterations)?;
-
-    // Optional keyLength: skip if present (we always derive 32 bytes for
-    // AES-256). If declared, sanity-check it.
-    if let Some(tag) = p.peek_tag()
-        && tag == crate::der::tag::INTEGER
-    {
-        let kl_bytes = p.read_integer_bytes()?;
-        let kl = integer_to_u32(kl_bytes)?;
-        if kl as usize != KEY_LEN {
-            return Err(Error::KeyLength);
-        }
-    }
-
-    if p.is_empty() {
-        // DEFAULT hmacWithSHA1 - too weak for us.
-        return Err(Error::UnsupportedPrf);
-    }
-    let prf = AlgorithmIdentifier::read(&mut p)?;
-    p.finish()?;
-    let kdf = ValidatedKdf {
-        prf: Prf::parse(prf.oid())?,
-        iterations,
-    };
-    // The parameters of these two are NULL per RFC 8018 §B.1.2; accept absent too for
-    // lenient parsing. Another PRF can have some of its own.
-    prf.null_or_nothing()?;
-    Ok((kdf, salt))
-}
-
-enum CipherParams {
-    Aes256Gcm { nonce: Nonce96 },
-    Aes256Cbc { iv: [u8; Cbc::BLOCK_LEN] },
-}
-
-impl CipherChoice {
-    fn oid(self) -> crate::der::Oid<'static> {
-        match self {
-            Self::Aes256Cbc => algorithm_oid::AES256_CBC_PAD,
-            Self::Aes256Gcm => algorithm_oid::AES256_GCM,
-        }
-    }
-}
-
-impl CipherParams {
-    fn generate(choice: CipherChoice, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, Error> {
-        match choice {
-            CipherChoice::Aes256Gcm => {
-                let mut iv = [0u8; Nonce96::LEN];
-                rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
-                Ok(Self::Aes256Gcm { nonce: Nonce96(iv) })
-            }
-            CipherChoice::Aes256Cbc => {
-                let mut iv = [0u8; Cbc::BLOCK_LEN];
-                rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
-                Ok(Self::Aes256Cbc { iv })
-            }
-        }
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Aes256Gcm { nonce } => encode_aes256_gcm_algid(&nonce.0),
-            Self::Aes256Cbc { iv } => encode_aes256_cbc_algid(iv),
-        }
-    }
-
-    fn parse(algorithm: &AlgorithmIdentifier<'_>) -> Result<CipherParams, Error> {
-        let oid = algorithm.oid();
-        if oid == CipherChoice::Aes256Cbc.oid() {
-            let iv = algorithm.parameters().read_octet_string()?;
-            let Ok(iv) = iv.try_into() else {
-                return Err(Error::BadEncoding);
-            };
-            Ok(CipherParams::Aes256Cbc { iv })
-        } else if oid == CipherChoice::Aes256Gcm.oid() {
-            // GCMParameters ::= SEQUENCE { aes-nonce OCTET STRING,
-            //                              aes-ICVlen INTEGER DEFAULT 12 }
-            let mut gcm = parameter_sequence(algorithm)?;
-            let nonce = gcm.read_octet_string()?;
-            // RFC 5084 §3.2: an absent aes-ICVlen means the DEFAULT of 12, not
-            // the 16 we require. Treating absence as "fine" would split a
-            // 12-byte-tag envelope at the wrong offset and misreport a mere
-            // unsupported parameter as a wrong password / tampered blob.
-            let icv = if let Some(tag) = gcm.peek_tag()
-                && tag == crate::der::tag::INTEGER
-            {
-                integer_to_u32(gcm.read_integer_bytes()?)?
-            } else {
-                12
-            };
-            // We only support a 16-byte tag (RFC 5084 strongly recommends 16;
-            // anything else opens us to truncation attacks).
-            if icv as usize != AeadTag::LEN {
-                return Err(Error::TagLength);
-            }
-            gcm.finish()?;
-            let Ok(nonce) = nonce.try_into() else {
-                return Err(Error::BadEncoding);
-            };
-            let nonce = Nonce96(nonce);
-            Ok(CipherParams::Aes256Gcm { nonce })
-        } else {
-            Err(Error::UnsupportedCipher)
-        }
-    }
-}
-
-/// Reads an unsigned DER `INTEGER` body. A value too wide for `u32`
-/// gives [`Error::BadEncoding`].
-///
-/// Used for the fields whose out-of-range value is simply a malformed
-/// envelope (keyLength, GCM ICV length); the iteration count goes through
-/// [`iteration_count_to_u32`] so that an absurd count is reported as a KDF
-/// parameter problem instead.
-fn integer_to_u32(bytes: &[u8]) -> Result<u32, Error> {
-    integer_to_u32_or(bytes, Error::BadEncoding)
-}
-
-/// [`integer_to_u32`] for the PBKDF2 iteration count: a value wider than 32
-/// bits is above any sane ceiling, so it is classified as
-/// [`Error::IterationOverflow`] rather than a bare encoding error.
-fn iteration_count_to_u32(bytes: &[u8]) -> Result<u32, Error> {
-    integer_to_u32_or(bytes, Error::IterationOverflow)
-}
-
-fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
-    crate::der::unsigned_u32(bytes)?.ok_or(too_big)
-}
-
+mod wire;
+use wire::*;
 /// Derives the 32-byte AES-256 key from the password + salt using the
 /// requested PBKDF2 variant, writing it into `out`.
 ///
@@ -799,34 +462,6 @@ fn derive_key(
     out: &mut [u8; KEY_LEN],
 ) -> Result<(), Error> {
     kdf.prf.derive(password, salt, kdf.iterations, out)
-}
-
-/// Encodes PBKDF2 parameters with explicit PRF.
-fn encode_pbkdf2_algid(salt: &[u8], kdf: &ValidatedKdf) -> Vec<u8> {
-    let iterations = kdf.iterations.get();
-    let prf_oid = kdf.prf.oid();
-    // PRF: SEQUENCE { OID hmacWithSHAxxx, NULL parameters }.
-    let prf = algorithm_identifier(prf_oid, true);
-    let iter_be = iterations.to_be_bytes();
-    let params =
-        encode_sequence(&[encode_octet_string(salt), encode_integer(&iter_be), prf].concat());
-    algorithm_identifier_with(algorithm_oid::PBKDF2, &params)
-}
-
-/// Encodes the AES-256-CBC-PAD cipher AlgorithmIdentifier.
-fn encode_aes256_cbc_algid(iv: &[u8; Cbc::BLOCK_LEN]) -> Vec<u8> {
-    algorithm_identifier_with(CipherChoice::Aes256Cbc.oid(), &encode_octet_string(iv))
-}
-
-/// Encodes the AES-256-GCM cipher AlgorithmIdentifier (RFC 5084).
-fn encode_aes256_gcm_algid(nonce: &[u8; Nonce96::LEN]) -> Vec<u8> {
-    // GCMParameters SEQUENCE { nonce OCTET STRING, icvlen INTEGER }.
-    // We always emit icvlen = 16 (omitting the field would mean DEFAULT
-    // 12; explicit 16 is unambiguous and within our supported set).
-    let icvlen_be = AeadTag::LEN.to_be_bytes();
-    let params =
-        encode_sequence(&[encode_octet_string(nonce), encode_integer(&icvlen_be)].concat());
-    algorithm_identifier_with(CipherChoice::Aes256Gcm.oid(), &params)
 }
 
 #[cfg(test)]

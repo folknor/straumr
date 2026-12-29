@@ -142,7 +142,7 @@ pub enum Error {
     /// gone wrong, or a factor of the key is not prime, which nobody tests as a key is read.
     SelfCheck,
     /// An encrypted PKCS#8 key was not decrypted, for the reason given.
-    Decryption(crate::der::pkcs8::pbes2::Error),
+    Decryption(crate::keys::pbes2::Error),
 }
 
 impl core::fmt::Display for Error {

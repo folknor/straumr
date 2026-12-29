@@ -73,14 +73,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 **EC container errors.** `ec/key.rs::parse_sec1` maps an unexpected version, disagreement between inner and outer curve names and absence of both names to `Malformed`. Its display names only the encoding. `ec/x25519.rs` similarly merges a wrong private field width and a mismatching companion public key into `InvalidKey`. Carry a field and rule for structural import failures, preserving DER causes. Use table tests for each container form and verify that higher-level key readers retain those reasons. Keep verification failures coarse.
 
-# Private keys and their envelopes
-
-## ALG-069 - Containers of keys live in the generic DER code
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-**Move key containers above DER.** Today generic DER owns PKCS#8, password protection and a macro adding methods to private keys, while SPKI lives in `keys/mod.rs`. ML-DSA encoding imports SPKI from keys and PKCS#8 from DER. Put both envelopes, private format selection and the algorithm inventory in `keys`. Keep TLV, OID, generic AlgorithmIdentifier and PEM scanning below them. Move password protection into a sibling of the plain private envelope, separating wire parameters, checked limits and cipher operations. Leave mathematical validation and comparison with the embedded public half in the concrete key codecs. Keep the deliberate v2-without-public-key compatibility decision solely in the envelope reader.
-
 # Meaning of keys and DER
 
 ## ALG-070 - PSS parameters have a field with one legal value, and one type for two meanings

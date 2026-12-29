@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use straumr_base::base64;
 
 mod blocks;
-pub(crate) use blocks::only_private_key;
+pub(crate) use blocks::private_candidate;
 use blocks::{BEGIN, DASHES, END, is_label, only_labelled};
 pub use blocks::{PemBlock, PemBlocks, pem_blocks};
 
@@ -55,24 +55,6 @@ labels! {
     OpensshPrivateKey "OPENSSH PRIVATE KEY",
     EcParameters "EC PARAMETERS",
 }
-
-macro_rules! private_formats {
-    ($($format:ident $label:ident),+) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum PrivateFormat { $($format,)+ }
-        impl PrivateFormat {
-            pub(crate) const fn label(self) -> PemLabel {
-                match self { $(Self::$format => PemLabel::$label,)+ }
-            }
-        }
-        impl PemLabel {
-            fn private_format(self) -> Option<PrivateFormat> {
-                match self { $(Self::$label => Some(PrivateFormat::$format),)+ _ => None }
-            }
-        }
-    };
-}
-private_formats!(Pkcs8 PrivateKey, Encrypted EncryptedPrivateKey, Sec1 EcPrivateKey, Pkcs1 RsaPrivateKey);
 
 impl AsRef<str> for PemLabel {
     fn as_ref(&self) -> &str {
@@ -423,22 +405,6 @@ mod tests {
         let bytes = block.decode().unwrap();
         assert_eq!(bytes, [0]);
         assert!(bytes.capacity() < 64);
-    }
-
-    #[test]
-    fn private_formats_have_only_guarded_decoding() {
-        for format in [
-            PrivateFormat::Pkcs8,
-            PrivateFormat::Encrypted,
-            PrivateFormat::Sec1,
-            PrivateFormat::Pkcs1,
-        ] {
-            let text = pem_encode(format.label(), b"key");
-            let block = only_private_key(&text).unwrap();
-            assert_eq!(block.format, format);
-            let bytes: SecretBytes = block.decode_secret().unwrap();
-            assert_eq!(&bytes[..], b"key");
-        }
     }
 
     #[test]

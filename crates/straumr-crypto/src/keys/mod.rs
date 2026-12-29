@@ -7,6 +7,10 @@
 
 #[cfg(test)]
 mod envelope_tests;
+mod formats;
+pub(crate) use formats::{PrivateFormat, only_private_key};
+pub mod pbes2;
+pub mod pkcs8;
 mod private;
 mod pss;
 mod public;
