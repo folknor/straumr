@@ -719,8 +719,7 @@ impl Server {
         // Both constructors validated the immutable listener configuration.
         let (listen, config) = self.into_listener();
         listen.ready()?.serve(move |slot, origin| {
-            let mut driver =
-                Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
+            let driver = Driver::attached(config.clone(), origin.start, slot);
             match Transport::open(
                 &driver.io,
                 slot,
@@ -728,9 +727,7 @@ impl Server {
                 crate::exchange::Protocols::Http1,
             ) {
                 Ok(stream) => {
-                    driver.transport = Some(stream);
-                    let mut stream = driver.transport.as_ref().expect("installed above");
-                    if let Err(failed) = driver.drive(&mut stream, &handler) {
+                    if let Err(failed) = driver.drive_with(&mut &stream, |s| Some(*s), &handler) {
                         slot.failure(failed);
                     }
                 }

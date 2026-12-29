@@ -133,10 +133,9 @@ fn request_deadline_is_rejected_before_reading() {
 fn link(socket: std::net::TcpStream, cfg: &Config) -> Socket<Transport> {
     Socket {
         stream: Transport::Plain(endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain)),
-        io: crate::blocking::transport::Conn::new(
+        io: crate::blocking::transport::Conn::standalone(
             cfg.transport.clone(),
             cfg.transport.clocks.now(),
-            None,
             super::super::Whose::default(),
         ),
         patience: crate::web::quiet::Patience::of(cfg),

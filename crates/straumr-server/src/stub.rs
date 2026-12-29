@@ -34,7 +34,6 @@ use crate::{
         endpoint::Endpoint,
         listener::{Listen, Ready},
     },
-    events::Whose,
     failure::Failed,
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -588,8 +587,7 @@ impl Stub {
             .spawn(move || {
             listener
                 .serve(move |slot, origin| {
-                    let driver =
-                        Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
+                    let driver = Driver::attached(config.clone(), origin.start, slot);
                     let connection = driver.io.connection();
                     let result = driver.drive(&mut slot.socket(), &|head, _| {
                         let head = head.to_owned();

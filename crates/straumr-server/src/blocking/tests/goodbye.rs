@@ -143,7 +143,7 @@ fn only_its_own_time_ends_a_connection_that_discards() {
             events: sink.weak(),
             ..Whose::default()
         };
-        let driver = Driver::new(config, hand::now(), None, whose);
+        let driver = Driver::standalone(config, hand::now(), whose);
         let mut stream = Reads(clock, error);
         driver.io.close(&mut stream, Goodbye::unread(true)).unwrap();
         assert_eq!(events.try_iter().count(), told);
@@ -174,7 +174,7 @@ fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
             },
             ..Config::default()
         };
-        let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
+        let driver = Driver::attached(config.clone(), clock(), &slot);
         let finish = |_| {
             if stop {
                 slot.meet(listener::Fate::Stopped);

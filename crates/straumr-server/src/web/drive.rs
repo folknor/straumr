@@ -431,12 +431,7 @@ impl<S: Stream> Socket<S> {
     pub(crate) fn new(stream: S, cfg: &Config, whose: Whose) -> Self {
         Self {
             stream,
-            io: Conn::new(
-                cfg.transport.clone(),
-                cfg.transport.clocks.now(),
-                None,
-                whose,
-            ),
+            io: Conn::standalone(cfg.transport.clone(), cfg.transport.clocks.now(), whose),
             patience: Patience::of(cfg),
             on_disconnect: cfg.on_disconnect,
             ahead: Ahead::default(),

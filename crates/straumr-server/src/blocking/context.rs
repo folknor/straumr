@@ -21,7 +21,9 @@ pub enum Wait<T> {
 /// between withdrawing an unclaimed job and letting claimed work finish.
 pub struct Context<'a> {
     driver: &'a Driver,
-    monitor: bool,
+    #[cfg(feature = "tls")]
+    transport: Option<&'a Transport>,
+    monitor: Option<&'a Transport>,
     cancelled: Cell<Option<Cancelled>>,
 }
 
@@ -59,10 +61,16 @@ impl<T> Drop for Listed<'_, T> {
 }
 
 impl<'a> Context<'a> {
-    pub(super) fn new(driver: &'a Driver, complete: bool) -> Self {
+    pub(super) fn new(
+        driver: &'a Driver,
+        transport: Option<&'a Transport>,
+        complete: bool,
+    ) -> Self {
         Self {
             driver,
-            monitor: complete && driver.config.cancel_on_disconnect,
+            #[cfg(feature = "tls")]
+            transport,
+            monitor: transport.filter(|_| complete && driver.config.cancel_on_disconnect),
             cancelled: Cell::new(None),
         }
     }
@@ -75,7 +83,7 @@ impl<'a> Context<'a> {
     /// What the TLS handshake settled, or nothing on a plain connection.
     #[cfg(feature = "tls")]
     pub fn tls(&self) -> Option<&crate::tls::Info> {
-        self.driver.transport.as_ref()?.info().map(AsRef::as_ref)
+        self.transport?.info().map(AsRef::as_ref)
     }
 
     /// The time by the clock of the server, for the deadline of a [`wait`](Self::wait).
@@ -110,15 +118,10 @@ impl<'a> Context<'a> {
 
     /// Whether the client may have sent more than this has taken, or is owed something.
     fn probe(&self) -> Result<bool, Cancelled> {
-        if !self.monitor {
+        let Some(stream) = self.monitor else {
             return Ok(false);
-        }
-        let result = self.driver.io.probe(
-            self.driver
-                .transport
-                .as_ref()
-                .expect("monitoring requires a listener"),
-        );
+        };
+        let result = self.driver.io.probe(stream);
         // A shutdown waking the probe is local cancellation, not peer EOF.
         self.live()?;
         result.map_err(|e| {
@@ -146,7 +149,7 @@ impl<'a> Context<'a> {
         }
         let slot = self.driver.io.slot();
         let clock = self.driver.io.clock();
-        let mut rest = match slot.filter(|_| self.monitor) {
+        let mut rest = match slot.filter(|_| self.monitor.is_some()) {
             Some(slot) => Rest::beside(slot, clock),
             None => Rest::alone(clock),
         };
@@ -180,7 +183,8 @@ impl<'a> Context<'a> {
             // sends on and on would keep this thread busy, and so would a socket that is ready
             // for nothing. If there may be more, or this rest does not hear of the client, it is time
             // that brings the next look.
-            let leave = self.monitor && (quiet.more || roused || !rest.hears_the_client());
+            let leave =
+                self.monitor.is_some() && (quiet.more || roused || !rest.hears_the_client());
             let cap = leave.then(|| {
                 let interval = self.driver.config.disconnect_poll_interval.get();
                 // real-time: a clock that stands still must not keep anybody from the socket.

@@ -300,7 +300,7 @@ where
         .validate_for(Mode::Standalone)
         .map_err(|error| Failed::from(error).ended(Phase::Setup))?;
     let start = config.transport.clocks.now();
-    let driver = Driver::new(config, start, None, whose);
+    let driver = Driver::standalone(config, start, whose);
     let served = driver.drive(&mut stream, &|head, _| simple(handler(head)));
     // There is nothing to report any more.
     drop(events);
@@ -333,21 +333,20 @@ impl<S: Stream> Final<S> for Response {
 pub(crate) struct Driver {
     config: Config,
     pub(crate) io: Conn,
-    transport: Option<Transport>,
 }
 
 impl Driver {
-    /// `whose` it is without a slot, which knows that itself.
-    pub(crate) fn new(
-        config: Config,
-        start: Instant,
-        slot: Option<&std::sync::Arc<Slot>>,
-        whose: Whose,
-    ) -> Self {
+    fn standalone(config: Config, start: Instant, whose: Whose) -> Self {
         Self {
-            io: Conn::new(config.transport.clone(), start, slot, whose),
+            io: Conn::standalone(config.transport.clone(), start, whose),
             config,
-            transport: None,
+        }
+    }
+
+    pub(crate) fn attached(config: Config, start: Instant, slot: &std::sync::Arc<Slot>) -> Self {
+        Self {
+            io: Conn::attached(config.transport.clone(), start, slot),
+            config,
         }
     }
 
@@ -508,9 +507,10 @@ impl Driver {
         self.io.close(stream, goodbye)
     }
 
-    fn admitted<F, R>(
+    fn admitted<S: Stream, F, R>(
         &self,
-        stream: &mut impl Stream,
+        stream: &mut S,
+        transport: fn(&S) -> Option<&Transport>,
         conn: &mut ServerConn,
         framing: BodyFraming,
         expect: bool,
@@ -538,7 +538,7 @@ impl Driver {
         }
         let failed = body.is_err();
         self.io.phase(Phase::Completion);
-        let ctx = Context::new(self, !failed);
+        let ctx = Context::new(self, transport(stream), !failed);
         ctx.check()?;
         let response = complete(body, &ctx)?;
         ctx.check()?;
@@ -553,6 +553,23 @@ impl Driver {
     }
 
     pub(crate) fn drive<S, H, F, R>(&self, stream: &mut S, handler: &H) -> Result<(), Failed>
+    where
+        S: Stream,
+        H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
+        F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
+        R: Final<S>,
+    {
+        self.drive_with(stream, |_| None, handler)
+    }
+
+    // The capability is projected from the very stream being driven. A
+    // standalone or scripted stream never grants one.
+    fn drive_with<S, H, F, R>(
+        &self,
+        stream: &mut S,
+        transport: fn(&S) -> Option<&Transport>,
+        handler: &H,
+    ) -> Result<(), Failed>
     where
         S: Stream,
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
@@ -577,7 +594,7 @@ impl Driver {
                         let crate::exchange::Turn::Dispatch(head) = self.decide(Ok(head))? else {
                             return self.close(stream, Goodbye::default());
                         };
-                        let ctx = Context::new(self, false);
+                        let ctx = Context::new(self, transport(stream), false);
                         let decision = if let Some(response) =
                             expectation_refusal(&head, config.exchange.route_unknown_expectations)
                         {
@@ -626,7 +643,7 @@ impl Driver {
                     },
                 ),
                 Decision::ReadBody(complete) => {
-                    self.admitted(stream, &mut conn, framing, expect, complete)?
+                    self.admitted(stream, transport, &mut conn, framing, expect, complete)?
                 }
             };
             let unread = Exchange::before_reply(

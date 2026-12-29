@@ -77,7 +77,7 @@ impl Stream for Script<'_> {
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
 fn driver(config: Config, start: Instant) -> Driver {
-    Driver::new(config, start, None, Whose::default())
+    Driver::standalone(config, start, Whose::default())
 }
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
     Decision::Respond(Response::new(crate::FinalStatus::FORBIDDEN))
@@ -663,12 +663,14 @@ fn a_zero_write_budget_never_counts_as_a_disconnect() {
         },
         ..Config::default()
     };
-    let mut driver = driver(config, Instant::now());
-    driver.transport = Some(Transport::Plain(endpoint::Endpoint::Tcp(
+    let driver = driver(config, Instant::now());
+    let transport = Some(Transport::Plain(endpoint::Endpoint::Tcp(
         std::sync::Arc::new(socket),
         endpoint::Security::Plain,
     )));
-    Context::new(&driver, true).check().unwrap();
+    Context::new(&driver, transport.as_ref(), true)
+        .check()
+        .unwrap();
 }
 
 /// The server ends the read of a head, and the worker comes to that an hour
@@ -741,7 +743,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             let (tx, failures) = sync_channel(4);
             let events = EventSink::new(tx);
             let slot = register(&events);
-            let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
+            let driver = Driver::attached(config.clone(), clock(), &slot);
             let ended = driver.drive(&mut Called(slot, Some(fate), read), &reject);
             assert!(ended.is_ok(), "{fate:?} {at}: {ended:?}");
             assert!(failures.try_recv().is_err(), "{fate:?} {at}");
@@ -749,7 +751,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         // The system says this of a peer that is gone, and of nothing else.
         hand::set(Instant::now());
         let slot = register(&EventSink::default());
-        let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
+        let driver = Driver::attached(config.clone(), clock(), &slot);
         let ended = driver.drive(&mut Called(slot, Some(fate), dead), &reject);
         assert!(ended.unwrap_err().error.raw_os_error().is_some());
 
@@ -762,7 +764,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             let (tx, failures) = sync_channel(4);
             let events = EventSink::new(tx);
             let slot = register(&events);
-            let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
+            let driver = Driver::attached(config.clone(), clock(), &slot);
             slot.meet(fate);
             let mut stream = Called(slot, None, part);
             let ended = driver.head_error(&mut stream, &mut ServerConn::new(), failure);
@@ -773,7 +775,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
     // Without a call it is late, and that is told of the connection.
     hand::set(Instant::now());
     let slot = register(&EventSink::default());
-    let driver = Driver::new(config.clone(), clock(), Some(&slot), Whose::default());
+    let driver = Driver::attached(config.clone(), clock(), &slot);
     let ended = driver.drive(&mut Called(slot, None, |_| Ok(0)), &reject);
     let over = crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline);
     assert_eq!(ended.unwrap_err().cause, over);

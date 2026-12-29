@@ -57,12 +57,6 @@ Extract a connection lifetime value with a clock, total end and a drain source, 
 
 `blocking::waits` is already shared with `runtime::Unfinished::failure` and connection cleanup. Move it onto Phase or the shared lifecycle policy, and match every phase explicitly. A new phase silently becomes active work with the present positive list. Likewise, the distinction between an HTTP/2 result still in progress, a provisionally excused close and a settled result is currently spread across `Conn::{finish,tell,broken,excused}`, `serve`, and Tokio `Line::{report,excuse,release}`. The latter stores both revocable and final success as Some(Ok(())). Make the connection return a named disposition, with the driver deciding only where to deliver it. Preserve a first reported failure across a later close error and an expired outer timer.
 
-## SRV-021 - A driver is made without its transport
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Driver::new` accepts both optional Slot and Whose, then `Conn::new` ignores the supplied Whose for a slot. The driver is born without its transport, installed later by Server, and `Context::probe` has to expect it. `drive` is separately passed the stream. Construct an attached connection with its own transport and observer, or a standalone/fixture driver borrowing a stream. Pass an optional monitoring capability to the successful completion context only. This removes the dummy identities and the possibility of probing one stream while driving another.
-
 ## SRV-023 - A callback can return a body that it cannot send
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

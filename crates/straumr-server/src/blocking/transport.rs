@@ -66,17 +66,20 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    pub(crate) fn new(
-        config: TransportConfig,
-        start: Instant,
-        slot: Option<&std::sync::Arc<Slot>>,
-        whose: Whose,
-    ) -> Self {
+    pub(crate) fn attached(config: TransportConfig, start: Instant, slot: &Arc<Slot>) -> Self {
+        let life = Life::new(&config, start, Some(slot));
+        Self::new(config, life, slot.whose.clone())
+    }
+    pub(crate) fn standalone(config: TransportConfig, start: Instant, whose: Whose) -> Self {
+        let life = Life::new(&config, start, None);
+        Self::new(config, life, whose)
+    }
+    fn new(config: TransportConfig, life: Life, whose: Whose) -> Self {
         Self {
-            life: Life::new(&config, start, slot),
+            life,
             look: config.clocks.look(),
             config,
-            whose: slot.map_or(whose, |slot| slot.whose.clone()),
+            whose,
             phase: Cell::new(Phase::Setup),
             discarded: Cell::new(false),
             ended: Cell::new(false),
@@ -684,7 +687,7 @@ impl Socket<Transport> {
         start: Instant,
         web: &crate::web::Config,
     ) -> Result<Self, Failed> {
-        let io = Conn::new(web.transport.clone(), start, Some(slot), Whose::default());
+        let io = Conn::attached(web.transport.clone(), start, slot);
         let stream = Transport::open(
             &io,
             slot,

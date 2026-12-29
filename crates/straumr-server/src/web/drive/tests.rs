@@ -155,7 +155,7 @@ fn web_driver_a_late_success_is_still_silence() {
     transport.clocks = hand::clocks();
     let mut socket = Socket {
         stream: (),
-        io: Conn::new(transport, hand::now(), None, Whose::default()),
+        io: Conn::standalone(transport, hand::now(), Whose::default()),
         patience: Patience::of(&cfg),
         on_disconnect: OnDisconnect::Ignore,
         ahead: Ahead::default(),
@@ -197,7 +197,7 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
         transport.clocks = hand::clocks();
         let mut socket = Socket {
             stream: (),
-            io: Conn::new(transport, hand::now(), None, Whose::default()),
+            io: Conn::standalone(transport, hand::now(), Whose::default()),
             patience: Patience::of(&cfg),
             on_disconnect: OnDisconnect::Ignore,
             ahead: Ahead::default(),
