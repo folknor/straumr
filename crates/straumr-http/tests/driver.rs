@@ -481,7 +481,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
             let login = Route(std::sync::Arc::<_>::clone(&self.0));
             Box::pin(async move {
                 let mut stream = Tcp.connect(target).await?;
-                stream.route = TransportRoute::Forward(Box::new(login));
+                stream = Transport::forward(stream.into_parts().io, Box::new(login), Hop::Plain);
                 Ok(stream)
             })
         }

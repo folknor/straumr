@@ -198,6 +198,31 @@ impl OriginHost {
     }
 }
 
+/// The next HTTP/1.1 request goes out once a read of this has found nothing, or what lies
+/// there already would pass for its answer. So a `Pending` means that there is nothing. A
+/// stream of your own that ends a read for another reason, to give other tasks a turn, does
+/// it with `straumr_time::come_again`. The sockets and the TLS of this family do, and a
+/// stream that hands each call on to one of them has nothing to add.
+///
+/// Nor may a `Pending` hide that the peer has ended the connection. An asynchronous
+/// [`TlsStream`] does that before TLS 1.3 while its answer finds no room, so each one that
+/// you open yourself, also below another, needs [`TlsStream::end_before_answer`]. Those of
+/// [`TlsPolicy`] have it. The answer is then on
+/// its way when the stream is closed, as the client does with every one that still works.
+///
+/// For a declared plain stream, a read that fails with a bare `ConnectionReset` or
+/// `BrokenPipe` is taken for the end of what the peer sends, as it is from a socket: see
+/// [`Error::connection_ended_without_input`]. A stream of your own that repeats a failed write
+/// to whoever reads gives that error a payload.
+///
+/// After a failed write or flush the client goes on reading for a moment, since the answer can
+/// still come. A stream whose directions fail apart keeps such a read `Pending`, and one that
+/// fails it ends the wait. An asynchronous `TlsStream` that has lost only its output does the
+/// former for this client, also one that you open yourself, and also below a stream of yours that
+/// hands each read on. A stream
+/// that polls another connection in its own `poll_read` does that within
+/// `straumr_time::apart`, or a loss there is taken for one of this connection.
+/// For a forwarder every accepted byte counts towards proxy authorization.
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// The proxy of a connection that carries requests in absolute form, one after the other and all
@@ -270,7 +295,7 @@ pub trait ForwardExchange: Send {
     /// [`Dispatch::MaybeSent`]: anything else. A response to a request that was not
     /// all there says nothing about the credentials in it.
     ///
-    /// Gone is what [`Transport::io`] took. What waits in a buffer in front of that has
+    /// Gone is what [Duplex] took. What waits in a buffer in front of that has
     /// not gone.
     fn response(
         self: Box<Self>,
@@ -279,7 +304,7 @@ pub trait ForwardExchange: Send {
         asked: Dispatch,
     ) -> Result<()>;
 }
-/// Whom [`Transport::io`] leads to, and what is spoken there.
+/// Whom [Duplex] leads to, and what is spoken there.
 pub enum TransportRoute {
     /// To the origin itself, also through a tunnel.
     Origin(Protocol),
@@ -302,43 +327,35 @@ impl TransportRoute {
         }
     }
 }
+/// The stream below an HTTP connection, before any origin handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hop {
+    Plain,
+    ProxyTls,
+    Opaque,
+}
+
+#[derive(Clone, Copy)]
+enum Security {
+    Hop(Hop),
+    Origin(Option<HandshakeInfo>),
+}
+
+/// The stream drops before the forwarder releases its authorization turn.
 pub struct Transport {
-    pub route: TransportRoute,
-    /// The next HTTP/1.1 request goes out once a read of this has found nothing, or what lies
-    /// there already would pass for its answer. So a `Pending` means that there is nothing. A
-    /// stream of your own that ends a read for another reason, to give other tasks a turn, does
-    /// it with `straumr_time::come_again`. The sockets and the TLS of this family do, and a
-    /// stream that hands each call on to one of them has nothing to add.
-    ///
-    /// Nor may a `Pending` hide that the peer has ended the connection. An asynchronous
-    /// [`TlsStream`] does that before TLS 1.3 while its answer finds no room, so each one that
-    /// you open yourself, also below another, needs [`TlsStream::end_before_answer`]. Those of
-    /// [`TlsPolicy`] have it. The answer is then on
-    /// its way when the stream is closed, as the client does with every one that still works.
-    ///
-    /// Without a [`tls_peer`](Self::tls_peer), a read that fails with a bare `ConnectionReset` or
-    /// `BrokenPipe` is taken for the end of what the peer sends, as it is from a socket: see
-    /// [`Error::connection_ended_without_input`]. A stream of your own that repeats a failed write
-    /// to whoever reads gives that error a payload.
-    ///
-    /// After a failed write or flush the client goes on reading for a moment, since the answer can
-    /// still come. A stream whose directions fail apart keeps such a read `Pending`, and one that
-    /// fails it ends the wait. An asynchronous `TlsStream` that has lost only its output does the
-    /// former for this client, also one that you open yourself, and also below a stream of yours that
-    /// hands each read on. A stream
-    /// that polls another connection in its own `poll_read` does that within
-    /// `straumr_time::apart`, or a loss there is taken for one of this connection.
+    io: Box<dyn Duplex>,
+    route: TransportRoute,
+    security: Security,
+}
+
+/// Consuming a transport releases its pieces for a driver. These cannot be
+/// submitted back to the client as an established transport.
+pub struct TransportParts {
     pub io: Box<dyn Duplex>,
-    /// Whose TLS it is that `io` runs itself, so that an error with a
-    /// [`tls::Error`](straumr_tls::tls::Error) as its payload is about that peer:
-    /// the proxy's, if a plain HTTP connection goes through an `https` proxy.
-    /// `None` without TLS, or if it is not known, and then such an error is only
-    /// [`ErrorKind::Transport`].
+    pub route: TransportRoute,
     pub tls_peer: Option<TlsPeer>,
-    /// What the TLS handshake with the origin settled, for
-    /// [`Response::handshake`](crate::Response::handshake). `None` without one, and
-    /// never that with a proxy.
     pub origin_handshake: Option<HandshakeInfo>,
+    pub plain: bool,
 }
 pub type Connect<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
 /// See [`Connector::route`].
@@ -463,11 +480,11 @@ pub struct Tcp;
 impl Connector for Tcp {
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
-            if target.origin.scheme() != Scheme::Http {
+            let OriginPlan::Plain(protocol) = target.plan() else {
                 return Err(Error::invalid(InvalidRequest::Scheme));
-            }
+            };
             let io = target.dial().await?;
-            Ok(Transport::origin(io, target.preferred_protocol))
+            Ok(Transport::origin(io, protocol))
         })
     }
 }
@@ -477,9 +494,7 @@ impl Connector for Tcp {
 pub struct Direct(pub TlsPolicy);
 impl Connector for Direct {
     fn check(&self) -> Result<()> {
-        self.0
-            .check()
-            .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+        check_policy(&self.0)
     }
 
     fn connect(&self, target: Target) -> Connect<'_> {
@@ -528,9 +543,7 @@ impl Unix {
 #[cfg(unix)]
 impl Connector for Unix {
     fn check(&self) -> Result<()> {
-        self.tls
-            .check()
-            .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+        check_policy(&self.tls)
     }
 
     fn connect(&self, target: Target) -> Connect<'_> {
@@ -547,15 +560,68 @@ impl Connector for Unix {
     }
 }
 impl Transport {
-    /// A stream to the origin that says nothing about TLS. One that runs it
-    /// itself comes from [`Target::origin_session`], or has to set
-    /// [`tls_peer`](Self::tls_peer) and [`origin_handshake`](Self::origin_handshake).
+    /// A plain origin stream. Custom streams must follow the [Duplex] contract.
     pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
+        Self::tunnel(io, protocol, Hop::Plain)
+    }
+    /// A fixed protocol over the indicated underlying stream.
+    pub fn tunnel(io: impl Duplex + 'static, protocol: Protocol, hop: Hop) -> Self {
         Self {
-            route: TransportRoute::Origin(protocol),
             io: Box::new(io),
-            tls_peer: None,
-            origin_handshake: None,
+            route: TransportRoute::Origin(protocol),
+            security: Security::Hop(hop),
+        }
+    }
+    /// An authenticated origin stream with its negotiated protocol.
+    pub fn origin_tls(
+        io: impl Duplex + 'static,
+        protocol: Protocol,
+        handshake: Option<HandshakeInfo>,
+    ) -> Self {
+        Self {
+            io: Box::new(io),
+            route: TransportRoute::Origin(protocol),
+            security: Security::Origin(handshake),
+        }
+    }
+    /// A forwarding stream cannot carry an origin handshake.
+    pub fn forward(io: impl Duplex + 'static, proxy: Box<dyn ForwardProxy>, hop: Hop) -> Self {
+        Self {
+            io: Box::new(io),
+            route: TransportRoute::Forward(proxy),
+            security: Security::Hop(hop),
+        }
+    }
+    /// Preserve the route, byte acceptance and TLS attribution when wrapping I/O.
+    pub fn wrap<S: Duplex + 'static>(self, wrap: impl FnOnce(Box<dyn Duplex>) -> S) -> Self {
+        Self {
+            io: Box::new(wrap(self.io)),
+            ..self
+        }
+    }
+    pub fn protocol(&self) -> Protocol {
+        self.route.protocol()
+    }
+    pub fn tls_peer(&self) -> Option<TlsPeer> {
+        match self.security {
+            Security::Origin(_) => Some(TlsPeer::Origin),
+            Security::Hop(Hop::ProxyTls) => Some(TlsPeer::Proxy),
+            Security::Hop(Hop::Plain | Hop::Opaque) => None,
+        }
+    }
+    pub fn origin_handshake(&self) -> Option<HandshakeInfo> {
+        match self.security {
+            Security::Origin(info) => info,
+            Security::Hop(_) => None,
+        }
+    }
+    pub fn into_parts(self) -> TransportParts {
+        TransportParts {
+            tls_peer: self.tls_peer(),
+            origin_handshake: self.origin_handshake(),
+            plain: matches!(self.security, Security::Hop(Hop::Plain)),
+            io: self.io,
+            route: self.route,
         }
     }
 }
@@ -584,7 +650,7 @@ impl Target {
         let deadline = self.deadline.clone();
         let connection = self.context.connection();
         let transport = held_to(&deadline, connector.connect(self)).await?;
-        if let Some(info) = &transport.origin_handshake {
+        if let Some(info) = transport.origin_handshake() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsEstablished {
                 connection,
                 handshake: info.diagnostic(),
@@ -648,52 +714,52 @@ impl Target {
             .await
     }
 
-    /// As [`Self::origin_session`], with its failures told apart.
+    /// Cleartext fixes the first protocol byte. TLS makes an ordered offer.
+    pub fn plan(&self) -> OriginPlan {
+        use straumr_http_core::Transport as Kind;
+        match self.origin.scheme().transport() {
+            Kind::Plain => OriginPlan::Plain(self.preferred_protocol),
+            Kind::Tls => OriginPlan::Tls(TlsOffer {
+                origin: self.origin.clone(),
+                preferred: self.preferred_protocol,
+            }),
+        }
+    }
+
     async fn session(&self, policy: &TlsPolicy) -> Result<OriginSession> {
-        if self.origin.scheme() == Scheme::Http {
-            return Ok(OriginSession {
-                tls: None,
-                protocol: self.preferred_protocol,
-            });
+        match self.plan() {
+            OriginPlan::Plain(protocol) => Ok(OriginSession::Plain(protocol)),
+            OriginPlan::Tls(offer) => {
+                self.phase(ConnectStage::Tls, async {
+                    offer
+                        .prepare(policy)
+                        .await
+                        .map(OriginSession::Tls)
+                        .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+                })
+                .await
+            }
         }
-        self.phase(ConnectStage::Tls, async {
-            let session = self.origin_session(policy).await;
-            session.map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
-        })
-        .await
     }
-
     async fn start(&self, session: OriginSession, io: impl Duplex + 'static) -> Result<Transport> {
-        // The stream is there, and nothing is left that could be late.
-        if session.tls.is_none() {
-            return Ok(Transport::origin(io, session.protocol));
+        match session {
+            OriginSession::Plain(protocol) => Ok(Transport::origin(io, protocol)),
+            OriginSession::Tls(session) => {
+                self.phase(ConnectStage::Tls, async {
+                    session
+                        .open(io)
+                        .await
+                        .map_err(|e| Error::from_tls(TlsPeer::Origin, e))
+                })
+                .await
+            }
         }
-        self.phase(ConnectStage::Tls, async {
-            let open = session.open(io).await;
-            open.map_err(|e| Error::from_tls(TlsPeer::Origin, e))
-        })
-        .await
     }
-
-    /// What an `https` origin is authenticated with, and the ALPN protocols it is
-    /// offered: nothing at all for `http`. The same for a direct and a tunnelled
-    /// stream.
-    ///
-    /// Call it before anything is dialled, since it fails for a policy that
-    /// cannot be used, and reaches nobody. That is
-    /// [`ErrorKind::TlsSetup`], whatever TLS error its cause has. Apply the
-    /// deadline to the whole future.
-    pub async fn origin_session(&self, policy: &TlsPolicy) -> io::Result<OriginSession> {
-        let protocol = self.preferred_protocol;
-        let tls = if self.origin.scheme() == Scheme::Http {
-            None
-        } else {
-            let offer = protocol.alpn_offer();
-            let session = policy.client(self.origin.tls_name(), &offer).await?;
-            Some(Box::new(session))
-        };
-        Ok(OriginSession { tls, protocol })
-    }
+}
+fn check_policy(policy: &TlsPolicy) -> Result<()> {
+    policy
+        .check()
+        .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
 }
 
 /// What a connector works on, until the deadline.
@@ -720,36 +786,40 @@ pub(crate) async fn held_to<T>(
     }
 }
 
-/// The TLS session for one connection to an origin, before its handshake, or
-/// that it needs none. From [`Target::origin_session`].
-pub struct OriginSession {
-    tls: Option<Box<TlsSession>>,
-    protocol: Protocol,
+pub enum OriginPlan {
+    Plain(Protocol),
+    Tls(TlsOffer),
 }
-
-impl std::fmt::Debug for OriginSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OriginSession(..)")
+pub struct TlsOffer {
+    origin: OriginHost,
+    preferred: Protocol,
+}
+impl TlsOffer {
+    /// Validate settings and construct the client before dialling.
+    pub async fn prepare(self, policy: &TlsPolicy) -> io::Result<Negotiation> {
+        let offer = self.preferred.alpn_offer();
+        let session = policy.client(self.origin.tls_name(), &offer).await?;
+        Ok(Negotiation {
+            session: Box::new(session),
+            preferred: self.preferred,
+        })
     }
 }
-
-impl OriginSession {
-    /// Runs the handshake over a stream that reaches the origin. An error is
-    /// about TLS with the origin: see [`Error::from_tls`].
+pub enum OriginSession {
+    Plain(Protocol),
+    Tls(Negotiation),
+}
+pub struct Negotiation {
+    session: Box<TlsSession>,
+    preferred: Protocol,
+}
+impl Negotiation {
+    /// Run the origin handshake. The result owns the negotiated protocol and identity.
     pub async fn open(self, io: impl Duplex + 'static) -> io::Result<Transport> {
-        let Some(session) = self.tls else {
-            return Ok(Transport::origin(io, self.protocol));
-        };
-        let tls = session.open(io).await?;
-        // This would drop an open stream without a `close_notify`, but it does not fail: the
-        // session offers nothing that was not asked for, whoever configured it, and TLS has
-        // refused a server that chose anything else.
-        let protocol = self.protocol.negotiated(tls.protocol())?;
-        Ok(Transport {
-            tls_peer: Some(TlsPeer::Origin),
-            origin_handshake: tls.connection().handshake_info(),
-            ..Transport::origin(tls, protocol)
-        })
+        let tls = self.session.open(io).await?;
+        let protocol = self.preferred.negotiated(tls.protocol())?;
+        let info = tls.connection().handshake_info();
+        Ok(Transport::origin_tls(tls, protocol, info))
     }
 }
 
@@ -887,6 +957,31 @@ mod tests {
             driver: Driver::Blocking,
             deadline: Cutoff::after(Driver::Blocking.clock(), straumr_test_support::patience()),
             requirement: RouteRequirement::Any,
+        }
+    }
+
+    #[test]
+    fn a_plain_plan_never_calls_a_factory_and_wrapping_keeps_tls_ownership() {
+        let policy = TlsPolicy::custom(|_, _| panic!("plain origin"));
+        let plain = target("http://example.test/");
+        assert!(matches!(
+            future::block_on(plain.session(&policy)),
+            Ok(OriginSession::Plain(Protocol::Http1))
+        ));
+        for hop in [Hop::Plain, Hop::Opaque, Hop::ProxyTls] {
+            let transport = Transport::tunnel(
+                futures_lite::io::Cursor::new(Vec::<u8>::new()),
+                Protocol::Http2,
+                hop,
+            )
+            .wrap(|io| io);
+            assert_eq!(transport.protocol(), Protocol::Http2);
+            assert_eq!(
+                transport.tls_peer(),
+                (hop == Hop::ProxyTls).then_some(TlsPeer::Proxy)
+            );
+            assert!(transport.origin_handshake().is_none());
+            assert_eq!(transport.into_parts().plain, hop == Hop::Plain);
         }
     }
 

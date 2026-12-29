@@ -205,7 +205,7 @@ the last of it back. Nor does it know of a task dump, which Tokio has only with 
 `Nothing` if there is budget left. So an HTTP/1.1 connection that is dumped just before its next request can take a response that lay
 there for the answer, over TLS above all, which accepts the request before it has been written. A stream of
 somebody else's that yields without a word, or is read in another task, is taken at its
-`Pending`, as `Transport::io` says. A WebSocket also asks again if such a stream woke its task within the call, which costs it no more than
+`Pending`, as `Duplex` says. A WebSocket also asks again if such a stream woke its task within the call, which costs it no more than
 another look. An end that waits for its own answer is no yield: before TLS 1.3 the `Pending` of an asynchronous
 `TlsStream` does not say that the peer has said goodbye, while the answer to that finds no room. Whoever has to know at once calls
 `end_before_answer`, as `TlsPolicy` of straumr-http does for the connections of the HTTP client, and closes the

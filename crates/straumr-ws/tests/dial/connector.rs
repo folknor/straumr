@@ -9,8 +9,8 @@ impl Connector for Wrong {
         let asked = target.origin.url().to_string();
         self.0.lock().unwrap().insert(asked, target.requirement);
         Box::pin(async move {
-            let mut transport = straumr_http::Tcp.connect(target).await?;
-            transport.route = straumr_http::TransportRoute::Origin(Protocol::Http2);
+            let transport = straumr_http::Tcp.connect(target).await?;
+            let transport = Transport::origin(transport.into_parts().io, Protocol::Http2);
             Ok::<Transport, _>(transport)
         })
     }

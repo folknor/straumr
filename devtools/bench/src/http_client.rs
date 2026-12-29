@@ -587,18 +587,14 @@ impl Connector for Dialer {
                 drop(parking.permits.acquire().await);
                 parking.parked.fetch_sub(1, Relaxed);
             }
-            let mut transport = self.direct.connect(target).await?;
+            let transport = self.direct.connect(target).await?;
             let counts = Arc::<Io>::default();
             let connections = &self.dials.connections;
             connections
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(Arc::clone(&counts));
-            transport.io = Box::new(Counted {
-                io: transport.io,
-                counts,
-            });
-            Ok(transport)
+            Ok(transport.wrap(|io| Counted { io, counts }))
         })
     }
 }

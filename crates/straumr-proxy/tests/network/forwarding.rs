@@ -64,7 +64,9 @@ fn a_forwarded_refusal_without_a_socket() {
 /// soon as the login fails, though the connection is still held.
 #[test]
 fn a_login_that_cannot_be_made_gives_up_its_turn() {
-    use straumr_http::{Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, Transport};
+    use straumr_http::{
+        Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, TransportParts,
+    };
     use straumr_proxy::straumr_crypto::rng::EntropySource;
     let (fake, _) =
         Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
@@ -100,9 +102,10 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
             requirement: straumr_http::RouteRequirement::Any,
         })
     };
-    let Transport { mut route, io, .. } = block_on(poll_once(connect()))
+    let TransportParts { mut route, io, .. } = block_on(poll_once(connect()))
         .expect("it waits for nobody")
-        .unwrap();
+        .unwrap()
+        .into_parts();
     let mut turn = request(&mut route, &clock);
     assert!(has_turn(&mut turn));
     assert_eq!(fake.dialled().len(), 1);
@@ -119,7 +122,7 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     drop(io);
 
     source.0.store(true, SeqCst);
-    let next = request(&mut next.unwrap().route, &clock);
+    let next = request(&mut next.unwrap().into_parts().route, &clock);
     let header = authorize(next).unwrap().header.unwrap();
     let header = header.to_str().unwrap();
     assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
@@ -152,7 +155,7 @@ fn a_failure_before_writing_is_reported_once() {
         }))
         .unwrap()
     };
-    let (mut one, mut other) = (connect(), connect());
+    let (mut one, mut other) = (connect().into_parts(), connect().into_parts());
     let prepare = |route: &mut TransportRoute| authorize(request(route, &clock)).unwrap().exchange;
     // Prove the password so that two requests can have it at once.
     prepare(&mut one.route)
@@ -254,7 +257,10 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
                 requirement: straumr_http::RouteRequirement::Any,
             })
         };
-        let opened = block_on(poll_once(connect())).unwrap().unwrap();
+        let opened = block_on(poll_once(connect()))
+            .unwrap()
+            .unwrap()
+            .into_parts();
         let (mut route, mut io) = (opened.route, opened.io);
         let mut prepared = authorize(request(&mut route, &clock)).unwrap();
         assert_eq!(prepared.header.is_some(), login == basic, "{case}");
@@ -310,7 +316,10 @@ fn each_request_of_a_connection_has_a_doubt_of_its_own() {
             requirement: straumr_http::RouteRequirement::Any,
         })
     };
-    let opened = block_on(poll_once(connect())).unwrap().unwrap();
+    let opened = block_on(poll_once(connect()))
+        .unwrap()
+        .unwrap()
+        .into_parts();
     let (mut route, mut io) = (opened.route, opened.io);
     let mut write = || {
         let written = Pin::new(&mut *io).poll_write(&mut Context::from_waker(Waker::noop()), b"G");

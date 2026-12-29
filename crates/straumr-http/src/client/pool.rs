@@ -366,7 +366,7 @@ impl DialTicket {
                     home,
                 },
         } = self;
-        let protocol = transport.route.protocol();
+        let protocol = transport.protocol();
         let (entry, reservation) = session::spawn(
             slot.grant()?,
             transport,

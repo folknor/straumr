@@ -19,7 +19,7 @@ use futures_lite::future;
 use straumr_fuzz_engine::{Marks, Seed, wire::Way, wire::Wire};
 use straumr_http::{
     Body, Client, ClientLimits, Config, Connect, Connector, ErrorKind, Method, Protocol,
-    ProtocolPolicy, Request, Target, TlsPeer, Transport,
+    ProtocolPolicy, Request, Target, Transport,
 };
 use straumr_time::{Clock, Sleep};
 
@@ -568,9 +568,7 @@ impl Connector for Lines {
                 // It is out of time then.
                 return std::future::pending().await;
             };
-            let mut transport = Transport::origin(line, self.protocol);
-            transport.tls_peer = Some(TlsPeer::Origin);
-            Ok(transport)
+            Ok(Transport::origin_tls(line, self.protocol, None))
         })
     }
 }

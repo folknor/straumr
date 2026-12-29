@@ -69,34 +69,6 @@ Split the interface into a routing mode decided from an origin alone, and a look
 
 `Connector::route` gets a full OriginHost while the remembered key is origin, HomeId and path. The contract excludes query dependence and requires consistent routing mode per origin. Make the routing input a path view without query and put mode selection at origin scope. The full target still belongs to connect. `Way { partition, asked }` allows Shared with an answer and `Asked` carries no origin. Bind an outstanding lookup to origin, home and path, consume it with the routed answer, and distinguish already recorded routes for the Elsewhere loop. Keep the weak route identity and out-of-order answer rules.
 
-## CLI-068 - The parts of a transport can contradict each other
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`Transport` exposes an independent route, stream, optional TLS peer and optional origin handshake. The TlsPeer documentation excludes PacServer for a transport, but the field accepts it. A forward route can carry an origin handshake. `Target::connect` reports any supplied origin handshake, while session setup separately consumes the peer and handshake. The proxy adapter manually merges the origin peer with the proxy peer. This is a representable inconsistency, not evidence of a wrong built-in handshake.
-
-Make transport fields private. Provide route-specific constructors with a transport-specific TLS enum distinguishing unknown, proxy and origin with optional handshake. Derive event and session metadata from that single value. Keep PAC attribution at error translation. Compile-fail tests can exclude impossible combinations. The existing established and TLS error tests can check proxy-only, origin-over-proxy and plain streams. A type cannot prove what a foreign stream actually did.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`Protocol::Http2` in `Target::preferred_protocol` means a fixed first byte protocol over plain HTTP and an offer with fallback over TLS. In `TransportRoute::Origin` it means a settled protocol. The distinction disappears precisely where a custom connector constructs a transport. Make an origin plan with plain fixed protocol and TLS offer variants. Give the offer ownership of the ordered protocols and the no-selection fallback. Keep `Protocol` for what is actually spoken. Application connectors are explicitly allowed to choose a different version by `client.rs`, so preserve that choice as an explicit result.
-
-Replace the public product in `Transport` with private construction of origin and forwarding variants. Bind the forwarding stream to its `ForwardProxy`. An origin can carry plain I/O, proxy TLS underneath plain HTTP, origin TLS with its handshake if available, or an explicitly opaque custom stream. A forwarder can carry plain or proxy TLS or opaque I/O. A PAC server belongs in error attribution only. Today `tls.rs` even documents that no transport declares `TlsPeer::PacServer`, yet the field accepts it. A forwarder can carry an origin handshake and `Target::connect` will report it before any consumer sees the route. `session.rs` copies the handshake and peer independently. Its reset handling consults `tls_peer.is_some()`, so this affects more than logging. Separate knowledge of TLS being present from knowledge of whose error it is. An unknown peer and a known bare socket currently share None.
-
-Make the constructors for a negotiated origin consume the result of `TlsSession::open`. Provide a consuming operation for wrapping I/O without having to rebuild the metadata. Keep explicit obligations for custom I/O. The blanket `Duplex` implementation proves ordinary stream traits only. The meaning of Pending during an idle read, direction of a reported failure, and which writes count as accepted for proxy authorization are additional contracts in the field comments. An explicit adapter for custom streams should declare those semantics. A type alone cannot prove that an implementation tells the truth.
-
-## CLI-069 - Whether an origin needs TLS is decided in several places
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`Target::session` and `origin_session` both construct the cleartext decision, and `Target::start` and `OriginSession::open` both construct the plain transport. The outer branches avoid charging TLS time for plain HTTP. Preserve that property with a single plain-or-TLS plan and a deadline adapter around only the TLS steps. Direct and Unix also repeat the TLS check-to-TlsSetup conversion. Test both with the same stage matrix and a factory that must never run for HTTP.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-HTTP core already has `Scheme::transport` and `Transport::{Plain,Tls}`. `Target::session` special-cases HTTP and constructs the plain session itself. `Target::origin_session` independently constructs that same outcome. `Target::start` branches again on the optional TLS session and `OriginSession::open` separately constructs the plain transport. Proxy `HttpConnector::transport` computes `secure` from the scheme to decide whether both setup and opening need deadline races, while asking the HTTP target to make the session. `Tcp::connect` has its own plain-only admission check. The HTTP scheme is non-exhaustive, so treating everything except Http as TLS silently answers for future cases.
-
-Have the target build one plain or TLS plan using the core transport mapping. Plain carries the fixed protocol and has no asynchronous setup. TLS exposes setup and handshake operations that the direct and proxy drivers wrap with their own deadlines and error annotations. Let Tcp accept only the plain variant. Leave proxy tunnel ownership and late cleanup in the proxy. `held_to` enforcing an outer deadline, including its final poll, serves a different purpose from timing the phases. Keep both.
-
 ## CLI-071 - The connector layer needs the whole client
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*

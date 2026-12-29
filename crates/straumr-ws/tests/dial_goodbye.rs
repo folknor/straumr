@@ -16,7 +16,6 @@ use std::{
 use futures_util::{AsyncRead, AsyncWrite};
 use straumr_http::{
     Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, OriginHost, Protocol, Target, Transport,
-    TransportRoute,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_support::{HandClock, Peer, patience, read_head};
@@ -54,8 +53,8 @@ struct Misled(Direct);
 impl Connector for Misled {
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
-            let mut transport = self.0.connect(target).await?;
-            transport.route = TransportRoute::Origin(Protocol::Http2);
+            let transport = self.0.connect(target).await?;
+            let transport = Transport::origin(transport.into_parts().io, Protocol::Http2);
             Ok(transport)
         })
     }
@@ -67,8 +66,8 @@ struct Impatient(Direct, Arc<HandClock>);
 impl Connector for Impatient {
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
-            let mut transport = self.0.connect(target).await?;
-            transport.io = Box::new(Waits(transport.io, Arc::clone(&self.1)));
+            let transport = self.0.connect(target).await?;
+            let transport = transport.wrap(|io| Waits(io, Arc::clone(&self.1)));
             Ok(transport)
         })
     }
@@ -460,7 +459,11 @@ impl Connector for Lines {
             };
             let mut transport = Transport::origin(line, target.preferred_protocol);
             if self.forwards {
-                transport.route = TransportRoute::Forward(Box::new(Turn(Arc::clone(&self.seen))));
+                transport = Transport::forward(
+                    transport.into_parts().io,
+                    Box::new(Turn(Arc::clone(&self.seen))),
+                    straumr_http::Hop::Plain,
+                );
             }
             Ok(transport)
         })

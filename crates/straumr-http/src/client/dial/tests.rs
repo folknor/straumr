@@ -101,8 +101,11 @@ impl Connector for Steps {
             };
             let mut transport = Transport::origin(io, Protocol::Http2);
             if matches!(ends, Ends::Forwards) {
-                transport.route =
-                    TransportRoute::Forward(crate::testing::forwards(|| Box::new(Prepared)));
+                transport = Transport::forward(
+                    transport.into_parts().io,
+                    crate::testing::forwards(|| Box::new(Prepared)),
+                    Hop::Plain,
+                );
             }
             Ok(transport)
         })

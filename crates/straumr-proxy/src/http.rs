@@ -13,8 +13,9 @@ use crate::{
 };
 use straumr_diagnostics::{Event, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report};
 use straumr_http::{
-    Connect, ConnectStage, Connector, Duplex, Error as HttpError, ErrorKind, LocalKind, OriginHost,
-    OriginSession, RouteId, Routed, Routing, TlsPeer, Transport, TransportRoute, WeakRouteId,
+    Connect, ConnectStage, Connector, Duplex, Error as HttpError, ErrorKind, Hop, LocalKind,
+    Negotiation, OriginHost, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer,
+    Transport, WeakRouteId,
 };
 use straumr_time::Cutoff;
 use straumr_time::Deadline;
@@ -214,21 +215,23 @@ impl HttpConnector {
             shared_out: false,
             mode: Mode::for_request(self.forward, request, target),
         };
-        let secure = request.origin.scheme() != straumr_http_core::h2::conn::Scheme::Http;
-        // Without TLS its two steps do nothing that the time could run out on.
-        let late = |step| plan.timeout(step);
-        let (early, spent) = (late(ConnectStep::OriginTls), late(ConnectStep::OriginTls));
-        // First, so that a policy that cannot be used reaches nobody.
-        let session = async {
-            let session = request.origin_session(&self.routes.origin_tls).await;
-            session.map_err(Error::OriginTlsSetup)
+        let spent = plan.timeout(ConnectStep::OriginTls);
+        let session = match request.plan() {
+            OriginPlan::Plain(protocol) => OriginSession::Plain(protocol),
+            OriginPlan::Tls(offer) => {
+                let prepare = async {
+                    offer
+                        .prepare(&self.routes.origin_tls)
+                        .await
+                        .map_err(Error::OriginTlsSetup)
+                };
+                OriginSession::Tls(
+                    end.race(prepare, plan.timeout(ConnectStep::OriginTls))
+                        .await
+                        .map_err(ConnectError::without_route)?,
+                )
+            }
         };
-        let session = if secure {
-            end.race(session, early).await
-        } else {
-            session.await
-        };
-        let session = session.map_err(ConnectError::without_route)?;
         let means = Means {
             driver: request.driver,
             context: request.context.clone(),
@@ -250,13 +253,15 @@ impl HttpConnector {
         let tunnel = match opened.await? {
             Opened::Target(tunnel) => tunnel,
             Opened::Forward(mut inner, way, login) => {
-                let tls_peer = inner.get_mut().is_tls().then_some(TlsPeer::Proxy);
+                let hop = if inner.get_mut().is_tls() {
+                    Hop::ProxyTls
+                } else {
+                    Hop::Plain
+                };
                 let (io, taken) = Watched::new(inner.into_inner());
-                return Ok(Transport {
-                    io: Box::new(io),
-                    tls_peer,
-                    origin_handshake: None,
-                    route: TransportRoute::Forward(Box::new(Forwarding {
+                return Ok(Transport::forward(
+                    io,
+                    Box::new(Forwarding {
                         login,
                         taken,
                         call: Call {
@@ -265,36 +270,40 @@ impl HttpConnector {
                             way,
                             refusals: self.refusals,
                         },
-                    })),
-                });
+                    }),
+                    hop,
+                ));
             }
         };
         let way = tunnel.way().clone();
-        let tls_peer = tunnel.is_tls().then_some(TlsPeer::Proxy);
-        let transport = if secure {
-            // Outside of the race, which can end before it has begun, and which can turn a
-            // finished handshake down.
-            let mut tunnel = Unclaimed::new(tunnel);
-            let claim = tunnel.claim();
-            let opened = end.race(open(session, tunnel), spent).await;
-            if opened.is_ok() {
-                claim.settle();
+        let transport = match session {
+            OriginSession::Plain(protocol) => {
+                let hop = if tunnel.is_tls() {
+                    Hop::ProxyTls
+                } else {
+                    Hop::Plain
+                };
+                return Ok(Transport::tunnel(tunnel, protocol, hop));
             }
-            opened
-        } else {
-            open(session, tunnel).await
+            OriginSession::Tls(session) => {
+                // Outside of the race, which can end before it has begun, and which can turn a
+                // finished handshake down.
+                let mut tunnel = Unclaimed::new(tunnel);
+                let claim = tunnel.claim();
+                let opened = end.race(open(session, tunnel), spent).await;
+                if opened.is_ok() {
+                    claim.settle();
+                }
+                opened
+            }
         };
         let transport = transport
             .inspect_err(|e| origin_failure(way.place, e))
             .map_err(|e| way.failed(e))?;
-        Ok(Transport {
-            // Without TLS of the origin's own, its errors are the tunnel's.
-            tls_peer: transport.tls_peer.or(tls_peer),
-            ..transport
-        })
+        Ok(transport)
     }
 }
-async fn open(session: OriginSession, io: impl Duplex + 'static) -> crate::Result<Transport> {
+async fn open(session: Negotiation, io: impl Duplex + 'static) -> crate::Result<Transport> {
     session.open(io).await.map_err(Error::OriginTls)
 }
 fn origin_failure(route: ProxyRoute, error: &Error) {

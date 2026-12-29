@@ -364,7 +364,8 @@ fn asked(
     clock: &Arc<HandClock>,
     time: Duration,
 ) -> Forward {
-    let TransportRoute::Forward(mut proxy) = done.expect("it waits").unwrap().route else {
+    let TransportRoute::Forward(mut proxy) = done.expect("it waits").unwrap().into_parts().route
+    else {
         panic!("it leads to the origin");
     };
     let origin = OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap();

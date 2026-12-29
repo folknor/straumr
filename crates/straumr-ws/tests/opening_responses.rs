@@ -1147,9 +1147,7 @@ fn failed_opening_write_preserves_the_diallers_tls_peer() {
         fn connect(&self, _: Target) -> Connect<'_> {
             Box::pin(async {
                 let stream = futures_lite::io::AssertAsync::new(Rejecting);
-                let mut transport = Transport::origin(stream, Protocol::Http1);
-                transport.tls_peer = Some(TlsPeer::Origin);
-                Ok(transport)
+                Ok(Transport::origin_tls(stream, Protocol::Http1, None))
             })
         }
     }

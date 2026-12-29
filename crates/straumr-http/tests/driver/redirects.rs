@@ -312,7 +312,11 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
                     return Err(error);
                 }
                 let mut transport = Tcp.connect(target).await?;
-                transport.route = TransportRoute::Forward(Box::new(Foreign(error, at)));
+                transport = Transport::forward(
+                    transport.into_parts().io,
+                    Box::new(Foreign(error, at)),
+                    Hop::Plain,
+                );
                 Ok(transport)
             })
         }
@@ -636,7 +640,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
                 return Tcp.connect(target);
             }
             let mut transport = Transport::origin(OneByte(*self), Protocol::Http1);
-            transport.route = TransportRoute::Forward(Box::new(*self));
+            transport = Transport::forward(transport.into_parts().io, Box::new(*self), Hop::Plain);
             Box::pin(async move { Ok(transport) })
         }
     }

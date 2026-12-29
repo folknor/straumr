@@ -1140,7 +1140,7 @@ impl Error {
     /// or a proxy on the way, has said something before. Over TLS only an end that the peer has
     /// announced counts, and a connection that breaks does not. Of a connector that does not say in
     /// [`Transport::tls_peer`](crate::Transport::tls_peer) that it runs TLS, or whose stream has other
-    /// errors than a socket, see [`Transport::io`](crate::Transport::io). After a redirect or a lost
+    /// errors than a socket, see [`Duplex`](crate::Duplex). After a redirect or a lost
     /// attempt it is about the last request.
     pub fn connection_ended_without_input(&self) -> bool {
         self.call

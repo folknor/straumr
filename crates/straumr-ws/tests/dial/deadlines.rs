@@ -241,10 +241,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
             let clock = Arc::clone(&self.0);
             Box::pin(async move {
                 let transport = straumr_http::Tcp.connect(target).await?;
-                Ok(Transport::origin(
-                    Late(transport.io, clock),
-                    transport.route.protocol(),
-                ))
+                Ok(transport.wrap(|io| Late(io, clock)))
             })
         }
     }

@@ -16,7 +16,7 @@ use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
     ConnectStage, Connector, DialContext, DialOptions, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, Transport,
+    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TransportParts,
     TransportRoute,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
@@ -423,14 +423,15 @@ impl Dialer {
         let Opening { target, client } = opening;
         let connection = target.context.connection().id;
         let deadline = target.deadline.clone();
-        let Transport {
+        let TransportParts {
             // Declared before the stream, so that it is dropped after it. The route can hold the
             // turn to try a password at a proxy, and nothing may go out once another has that.
             route,
             io,
             tls_peer,
             origin_handshake: handshake,
-        } = target.connect(self.connector.as_ref()).await?;
+            ..
+        } = target.connect(self.connector.as_ref()).await?.into_parts();
         let mut io = DialIo::new(io, deadline.clone(), connection);
         if !matches!(route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(

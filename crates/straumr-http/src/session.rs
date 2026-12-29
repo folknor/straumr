@@ -585,6 +585,7 @@ struct Session<E: Engine> {
     silence_ruled_out: bool,
     /// Whose TLS the errors are that come directly from the transport.
     tls_peer: Option<TlsPeer>,
+    opaque: bool,
     /// That of the origin, which every response here came over.
     handshake: Option<straumr_tls::tls::HandshakeInfo>,
     bin: Arc<Bin>,
@@ -634,6 +635,7 @@ impl<E: Engine> Session<E> {
             broken: false,
             silence_ruled_out: false,
             tls_peer: None,
+            opaque: false,
             handshake: None,
             bin: Arc::default(),
         }
@@ -1195,7 +1197,7 @@ impl<E: Engine> Session<E> {
     /// so does a search for an answer that ends because nothing came in time. TLS gives a failed write
     /// as the error of a read that has reached the end, so over TLS a failure is no end either. That leaves the goodbye of the peer.
     fn input_ended(&self, reset: bool) {
-        if !self.silence_ruled_out && !(reset && self.tls_peer.is_some()) {
+        if !self.silence_ruled_out && !(reset && (self.opaque || self.tls_peer.is_some())) {
             self.cap.ended_without_input();
         }
     }
@@ -1317,7 +1319,9 @@ pub(super) fn spawn(
     clock: Arc<dyn Clock>,
 ) -> Result<(Entry, Reservation)> {
     let single = cfg.idle_pool.is_none().then_some(Retirement::ReuseDisabled);
+    let transport = transport.into_parts();
     let laid = Laid {
+        opaque: !transport.plain && transport.tls_peer.is_none(),
         io: transport.io,
         tls_peer: transport.tls_peer,
         handshake: transport.origin_handshake,
@@ -1346,6 +1350,7 @@ fn connection() -> ClientConnection {
 struct Laid {
     io: Box<dyn Duplex>,
     tls_peer: Option<TlsPeer>,
+    opaque: bool,
     handshake: Option<straumr_tls::tls::HandshakeInfo>,
     /// What it was asked for.
     preferred: Protocol,
@@ -1370,6 +1375,7 @@ fn launch<E: Engine>(
     let slot = slot.serve(entry.capacity());
     let mut session = Session::new(wire, cfg, entry.capacity());
     session.tls_peer = laid.tls_peer;
+    session.opaque = laid.opaque;
     session.handshake = laid.handshake;
     #[cfg(feature = "blocking")]
     let id = slot.connection().id.get();
