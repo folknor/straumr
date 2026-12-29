@@ -230,6 +230,8 @@ pub enum SignProgress {
 pub struct Readiness {
     #[cfg(unix)]
     fd: alloc::sync::Arc<std::os::fd::OwnedFd>,
+    #[cfg(not(unix))]
+    unavailable: core::convert::Infallible,
 }
 
 impl Readiness {
@@ -283,7 +285,7 @@ impl Readiness {
         #[cfg(not(unix))]
         {
             let _ = limit;
-            Ok(true)
+            match self.unavailable {}
         }
     }
 }
@@ -342,24 +344,21 @@ pub struct LocalSigner {
 }
 
 impl LocalSigner {
-    /// Wrap an in-process [`SigningKey`]. Intended for the in-process variants
-    /// (`Rsa`/`Ecdsa`/`MlDsa`); wrapping
-    /// [`SigningKey::External`](super::SigningKey::External) is a
-    /// misuse. It offers no schemes and cannot sign.
-    pub fn new(key: SigningKey) -> Self {
-        LocalSigner { key }
+    /// Wraps an in-process key. A manual signing request has no private key.
+    pub fn new(key: SigningKey) -> Result<Self, super::ConfigError> {
+        match key {
+            SigningKey::External { .. } => Err(super::ConfigError::LocalKeyRequired),
+            SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => Ok(Self { key }),
+        }
     }
 }
 
 impl HandshakeSigner for LocalSigner {
     fn is_local(&self) -> bool {
-        !matches!(self.key, SigningKey::External { .. })
+        true
     }
 
     fn schemes(&self) -> Vec<SignatureScheme> {
-        if !self.is_local() {
-            return Vec::new();
-        }
         self.key.schemes(super::ProtocolVersion::TLSv1_3, None)
     }
 
@@ -380,7 +379,6 @@ impl HandshakeSigner for LocalSigner {
     }
 
     fn public_key_spki(&self) -> Option<Vec<u8>> {
-        // `None` only for the misuse case of wrapping `SigningKey::External`.
         self.key.public_key().map(|pk| pk.to_spki_der())
     }
 }

@@ -887,6 +887,8 @@ pub enum ConfigError {
     /// [`HandshakeSigner`](super::HandshakeSigner), a local one included, cannot sign in
     /// TLS 1.2 at all.
     IdentityNotPermitted,
+    /// A local signer requires an in-process private key.
+    LocalKeyRequired,
     /// The policy leaves no cipher suite for the versions it permits, or for a server none
     /// of the kind that its key needs.
     NoUsableCipherSuites,
@@ -1016,6 +1018,7 @@ impl core::fmt::Display for ConfigError {
             ConfigError::NoUsableSignatureSchemes => {
                 "the policy permits no handshake signature in a usable TLS version"
             }
+            ConfigError::LocalKeyRequired => "a local signer requires an in-process private key",
             ConfigError::IdentityNotPermitted => {
                 "the policy does not let the identity sign in any TLS version it permits"
             }

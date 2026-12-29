@@ -111,7 +111,7 @@ fn a_draw_that_fails_is_told_by_the_connection_that_it_is_for() {
             .unwrap();
         (well, Connection::server(&config))
     };
-    let local = || LocalSigner::new(SigningKey::Rsa(key()));
+    let local = || LocalSigner::new(SigningKey::Rsa(key())).unwrap();
     let unavailable = Error::Entropy(RngError::Unavailable);
 
     // The engine draws by itself.

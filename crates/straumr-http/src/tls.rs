@@ -567,7 +567,7 @@ mod tests {
         let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32));
         let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
         let chain = vec![cert.to_der().to_vec()];
-        let signer = LocalSigner::new(SigningKey::Ecdsa(key.clone()));
+        let signer = LocalSigner::new(SigningKey::Ecdsa(key.clone())).unwrap();
         let manual = SigningKey::External {
             schemes: signer.schemes(),
         };

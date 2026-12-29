@@ -380,7 +380,7 @@ fn a_replaced_identity_starts_from_the_policy() {
     // A signer goes with the identity that it is for.
     let key = crate::test_util::p384_key(b"plugin");
     let leaf = self_signed(&CertSigner::Ecdsa(&key), &validity());
-    let signer = Arc::new(crate::tls::LocalSigner::new(SigningKey::Ecdsa(key)));
+    let signer = Arc::new(crate::tls::LocalSigner::new(SigningKey::Ecdsa(key)).unwrap());
     let plugin = Identity::with_signer(vec![leaf], signer).unwrap();
     let server = server.to_builder().identity(plugin).build().unwrap();
     assert!(server.engines.signer.is_some());

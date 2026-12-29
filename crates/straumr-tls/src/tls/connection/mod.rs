@@ -373,21 +373,24 @@ impl Connection {
     fn drive_signer(&mut self) -> Result<Option<Step>, Error> {
         let mut op = self.active_sign.take();
         let start = if op.is_none() {
-            let Some(request) = self.signature_request() else {
+            if self.session.live()?.pending_signature().is_none() {
                 return Ok(None);
             };
             // Only the absence of a signer means manual signing. A device
             // returning this same error has failed.
             let signer = self.signer.as_ref().ok_or(Error::ManualSignatureRequired)?;
-            Some((signer, request))
+            Some(signer)
         } else {
             None
         };
         let pending = self.session.signing(|engine| {
-            if let Some((signer, request)) = start {
+            if let Some(signer) = start {
+                let (scheme, message) = engine
+                    .pending_signature()
+                    .ok_or(Error::InappropriateState)?;
                 op = Some(
                     signer
-                        .start_sign(request.scheme, &request.message, &self.signer_entropy)
+                        .start_sign(scheme, message, &self.signer_entropy)
                         .map_err(super::SignerFailure::of)?,
                 );
             }
@@ -423,7 +426,10 @@ impl Connection {
         let engine = self.session.live().ok()?;
         engine
             .pending_signature()
-            .map(|(scheme, message)| SignatureRequest { scheme, message })
+            .map(|(scheme, message)| SignatureRequest {
+                scheme,
+                message: message.to_vec(),
+            })
     }
 
     /// Resumes a handshake suspended by [`signature_request`](Self::signature_request),
@@ -439,7 +445,13 @@ impl Connection {
         reason = "The public signing API takes ownership of the signature supplied by the caller"
     )]
     pub fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
-        if self.signature_request().is_none() {
+        if self
+            .session
+            .live()
+            .ok()
+            .and_then(SessionEngine::pending_signature)
+            .is_none()
+        {
             return Err(Error::InappropriateState);
         }
         // A brokered signing operation for this flight has nothing left to

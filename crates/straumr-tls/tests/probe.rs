@@ -128,7 +128,7 @@ fn mldsa87_fragmented_mutual_authentication_after_retry() {
         for external in [false, true] {
             let identity = |party: &Party| {
                 if external {
-                    let signer = std::sync::Arc::new(LocalSigner::new(party.key()));
+                    let signer = std::sync::Arc::new(LocalSigner::new(party.key()).unwrap());
                     Identity::with_signer(chain(party), signer).unwrap()
                 } else {
                     Identity::new(chain(party), party.key()).unwrap()

@@ -1363,14 +1363,19 @@ fn provide_signature_after_failure_does_not_resurrect_connection() {
 fn a_server_goes_on_while_the_client_waits_for_a_signature() {
     let waiting = || {
         let (mut client, mut server) = awaiting_signature(b"half-rtt");
-        let before = client.pending_signature();
+        let before = client
+            .pending_signature()
+            .map(|(scheme, content)| (scheme, content.to_vec()));
         client.read_tls(&server.seal(ContentType::ApplicationData, b"one "));
         client.read_tls(&server.key_update(1));
         client.read_tls(&server.seal(ContentType::ApplicationData, b"two "));
         // Half of another update.
         client.read_tls(&server.seal(ContentType::Handshake, &[24, 0]));
         client.process_new_packets().unwrap();
-        assert_eq!(client.pending_signature(), before);
+        assert_eq!(
+            client.pending_signature(),
+            before.as_ref().map(|(s, bytes)| (*s, bytes.as_slice()))
+        );
         assert!(client.take_received_plaintext().is_empty());
         for early in [
             client.send_application_data(b"x"),

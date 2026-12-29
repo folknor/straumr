@@ -504,7 +504,7 @@ impl Slot {
         let signer: Option<Arc<dyn HandshakeSigner>> = match (setup.signer, party) {
             (Signer::InProcess, _) | (_, None) => None,
             (kind, Some(party)) => Some(Arc::new(Device {
-                key: LocalSigner::new(party.key.clone()),
+                key: LocalSigner::new(party.key.clone()).map_err(|e| e.to_string())?,
                 descriptor: kind == Signer::Descriptor,
                 wait: setup.wait,
                 asked: Arc::clone(&asked),

@@ -581,7 +581,7 @@ fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (
     .unwrap();
     let chain = vec![cert.to_der().to_vec()];
     let good = Identity::new(chain.clone(), SigningKey::Ecdsa(key.clone())).unwrap();
-    let key = LocalSigner::new(SigningKey::Ecdsa(key));
+    let key = LocalSigner::new(SigningKey::Ecdsa(key)).unwrap();
     let bad = if fault == Fault::Manual {
         let schemes = key.schemes();
         Identity::new(chain, SigningKey::External { schemes }).unwrap()

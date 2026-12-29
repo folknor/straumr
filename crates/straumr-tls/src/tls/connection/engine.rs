@@ -87,7 +87,7 @@ pub(super) trait SessionEngine: Observed {
 
     /// The external `CertificateVerify` the engine is parked on: scheme and
     /// signature input.
-    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {
         None
     }
     fn provide_signature(&mut self, _signature: &[u8]) -> Result<(), Error> {
@@ -203,7 +203,7 @@ where
     fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.tls_exporter(label, context, out)
     }
-    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {
         Engine::pending_signature(self)
     }
     fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {

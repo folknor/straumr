@@ -51,7 +51,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     .to_der()
     .to_vec();
     let signer: Arc<dyn HandshakeSigner> =
-        Arc::new(LocalSigner::new(crate::tls::SigningKey::Rsa(boxed)));
+        Arc::new(LocalSigner::new(crate::tls::SigningKey::Rsa(boxed)).unwrap());
     assert_eq!(
         signer.schemes(),
         [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B].map(SignatureScheme::numbered)

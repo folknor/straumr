@@ -187,7 +187,7 @@ fn drive_with_local_signer_completes_without_signer_step() {
         ServerPolicy::public(),
         Identity::with_signer(
             alloc::vec![leaf],
-            Arc::new(LocalSigner::new(crate::tls::SigningKey::Ecdsa(key))),
+            Arc::new(LocalSigner::new(crate::tls::SigningKey::Ecdsa(key)).unwrap()),
         )
         .unwrap(),
     )
@@ -231,13 +231,21 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
             Err(RngError::Unavailable)
         }
     }
-    let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0));
+    let manual = SigningKey::External {
+        schemes: alloc::vec![SignatureScheme::numbered(0x0403)],
+    };
+    assert_eq!(
+        LocalSigner::new(manual).err(),
+        Some(crate::tls::ConfigError::LocalKeyRequired)
+    );
+    let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0)).unwrap();
     let rsa = LocalSigner::new(SigningKey::Rsa(
         straumr_crypto::rsa::RsaPrivateKey::from_pkcs1_der(
             &crate::test_util::rsa_test_key_a().to_pkcs1_der(),
         )
         .unwrap(),
-    ));
+    ))
+    .unwrap();
     for (signer, scheme) in [(&ec, 0x0503), (&ec, 0x0807), (&rsa, 0x0401), (&rsa, 0xffff)] {
         assert_eq!(
             signer

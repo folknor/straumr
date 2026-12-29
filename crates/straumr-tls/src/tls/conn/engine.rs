@@ -480,9 +480,9 @@ impl<S: Side> Engine<S> {
     }
 
     /// If a flight waits for an external signature, the scheme and the bytes to sign.
-    pub(crate) fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
+    pub(crate) fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {
         let unsigned = S::unsigned(self.state()?)?;
-        Some((unsigned.scheme, unsigned.content.clone()))
+        Some((unsigned.scheme, &unsigned.content))
     }
 
     /// The signature that the flight waits for. In any other state - notably after a fatal

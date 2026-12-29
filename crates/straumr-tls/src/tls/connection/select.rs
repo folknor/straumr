@@ -371,7 +371,7 @@ impl SessionEngine for ClientSelector {
     fn exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.live().exporter(label, context, out)
     }
-    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, &[u8])> {
         self.live().pending_signature()
     }
     fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {

@@ -632,7 +632,7 @@ mod tests {
         let leaf = leaf_of(&CertSigner::Ecdsa(&key));
         let others = [b"one", b"two"].map(|seed| leaf_of(&CertSigner::Ecdsa(&p384_key(seed))));
         let device: Arc<dyn HandshakeSigner> =
-            Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
+            Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())).unwrap());
         for above in [&[][..], &others] {
             let chain = [core::slice::from_ref(&leaf), above].concat();
             let before = STRICT_READS.get();
@@ -787,8 +787,9 @@ mod tests {
         let leaf = leaf_of(&CertSigner::Ecdsa(&right));
         let of =
             |signer: Arc<dyn HandshakeSigner>| Identity::with_signer(vec![leaf.clone()], signer);
-        let local =
-            |key: &EcdsaPrivateKey| Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())));
+        let local = |key: &EcdsaPrivateKey| {
+            Arc::new(LocalSigner::new(SigningKey::Ecdsa(key.clone())).unwrap())
+        };
         let manual = Identity::new(
             vec![leaf.clone()],
             SigningKey::External {

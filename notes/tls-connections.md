@@ -181,30 +181,6 @@ That all-pairs work occurs during local identity construction, before the loop i
 
 Normalize external schemes once in preference order against the registry, retaining one of each usable code. Reserve by the supported inventory for suites. Test repeated and unsupported entries, stable first preference, and bounded resulting lengths and capacities. A private validated list type can enforce this for both ways of installing a signer.
 
-## HND-023 - LocalSigner takes a key that it cannot use
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`signer.rs::LocalSigner::new` accepts `SigningKey::External`, documents misuse, reports nonlocal, provides no public key and offers an empty list. A caller can get as far as policy resolution and receive `IdentityNotPermitted`. The constructor already knows the cause. Use an in-process key type or a fallible conversion with a dedicated error. A compile-fail example or constructor test can enforce this. Keep manual signing available through its own path.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/identity.rs` gives `Identity` a `SigningKey` and a separate optional signer. `External { schemes }` can mean a manual request, a device with an operation, or a local key wrapped by `LocalSigner`. The last case returns false from `Identity::is_external` but still excludes TLS 1.2. That is intentional and documented in `ConfigError::IdentityNotPermitted`. Locality, automatic driving and ability to sign synchronously inside an engine are different facts. `LocalSigner::new` even accepts the manual variant, then reports no schemes and cannot sign. The misuse is explicitly documented in `tls/signer.rs`.
-
-* Make a local private key an enum of just the three real keys. Take that in `LocalSigner::new`. Give an identity a signing source with direct, manual and callback variants. Keep the advertised order with the latter two and the callback only with the last. Locality can remain a callback property. A driver requiring automatic signing should take a configuration checked for that capability once.
-
-## HND-024 - Readiness on systems other than Unix always succeeds
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Readiness` has only a Unix constructor and a private descriptor there. On non-Unix the public type has no public constructor, yet `wait_timeout` ignores the duration and returns `Ok(true)`. This is unreachable via normal external construction today. It is no evidence of actual readiness. The documented driver path uses `None` and `SignerPause`. Make the non-Unix representation uninhabited and dispatch by an empty match, keeping the portable API. Check non-Unix compilation and exercise pending signers without a token in the Windows lane. Unix `poll_until_ready` already takes a clock and a poll function and has scripted interruption and deadline tests.
-
-## HND-025 - A request to sign is copied to see whether there is one
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-The engine returns `Option<(SignatureScheme, Vec<u8>)>` and the connection turns it into a `SignatureRequest`. Return a borrowed request from the engine and make an owned copy only for callers taking it away. `Connection::provide_signature` currently materializes the request merely to ask whether it exists. Distinguish waiting for a manual answer from an active device operation in the driving state. Preserve the ability to supply an answer manually after driving. Keep the final check against the engine's own message and leaf.
-
 ## HND-026 - A device that signs reports any TLS error
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

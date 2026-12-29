@@ -8,7 +8,7 @@ fn mldsa_local_and_external_identities_match_the_private_profile() {
         let chain = vec![party.leaf(&party)];
         let local = Identity::new(chain.clone(), party.key()).unwrap();
         let external =
-            Identity::with_signer(chain, Arc::new(LocalSigner::new(party.key()))).unwrap();
+            Identity::with_signer(chain, Arc::new(LocalSigner::new(party.key()).unwrap())).unwrap();
         for (exchange, _) in EXCHANGES {
             for (auth, schemes, _) in PRIVATE_AUTH {
                 for id in [&local, &external] {
@@ -243,6 +243,7 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
     assert_eq!(Connection::server(&s).feed(&c.pop()), Err(error.clone()));
     assert_eq!(
         LocalSigner::new(leaf.key())
+            .unwrap()
             .start_sign(
                 SignatureScheme::MLDSA65,
                 b"m",

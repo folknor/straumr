@@ -8,7 +8,7 @@ fn a_local_signer_serves_every_listener() {
     let validity = straumr_test_tls::validity();
     let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
-    let signer = LocalSigner::new(SigningKey::Ecdsa(key));
+    let signer = LocalSigner::new(SigningKey::Ecdsa(key)).unwrap();
     let own = straumr_tls::tls::Identity::with_signer(
         vec![leaf.to_der().to_vec()],
         std::sync::Arc::new(signer),
@@ -122,7 +122,7 @@ fn device(
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
     let (said, heard) = mpsc::channel();
     let device = Device {
-        key: straumr_tls::tls::LocalSigner::new(SigningKey::Ecdsa(key)),
+        key: straumr_tls::tls::LocalSigner::new(SigningKey::Ecdsa(key)).unwrap(),
         signs,
         descriptor,
         said,

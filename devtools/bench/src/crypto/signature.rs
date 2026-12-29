@@ -139,7 +139,7 @@ struct Signing {
 
 impl Signing {
     fn new(key: SigningKey) -> Result<Self, Failure> {
-        let signer = LocalSigner::new(key);
+        let signer = LocalSigner::new(key).map_err(|e| e.to_string())?;
         let scheme = *signer.schemes().first().ok_or("the key has no scheme")?;
         let mut drbg = HmacDrbg::<Sha256>::new(b"straumr-bench/signature", b"entropy", &[])
             .map_err(|e| format!("entropy: {e}"))?;
