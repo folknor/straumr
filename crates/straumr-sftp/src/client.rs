@@ -1111,7 +1111,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn read_chunk(&self) -> u32 {
-        let most = MAX_PACKET as u64 - OVERHEAD;
+        let most = u64::from(crate::limits::MAX_CHUNK);
         let limit = self
             .limits()
             .read
@@ -1123,7 +1123,9 @@ impl<T: Transport> Client<T> {
 
     pub(crate) fn write_chunk(&self) -> usize {
         let packet = self.limits().packet.unwrap_or(MAX_PACKET as u64);
-        let packet = packet.min(MAX_PACKET as u64).saturating_sub(OVERHEAD);
+        let packet = packet
+            .saturating_sub(OVERHEAD)
+            .min(u64::from(crate::limits::MAX_CHUNK));
         let limit = self
             .limits()
             .write

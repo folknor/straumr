@@ -7,9 +7,13 @@ use std::time::Duration;
 pub(crate) const IO_BUFFER: usize = 64 * 1024;
 pub(crate) const STDERR_BUFFER: usize = 4096;
 
-/// Received bytes held for the caller before the reader stops reading.
+/// Threshold checked after reading, before appending. The shared queue
+/// holds at most RECEIVE_BUFFER - 1 + IO_BUFFER bytes, plus one IO_BUFFER
+/// in the reader so EOF is visible even with a full queue. These are live
+/// byte counts. Vector spare capacity and the protocol session are separate.
 pub(crate) const RECEIVE_BUFFER: usize = 1024 * 1024;
-/// Once this much is held for the writer, the rest stays in the session. A
+/// One swapped batch in the writer and one refilling queue each have this
+/// much room, in addition to the session output. A
 /// default window fits, so a caller that blocks in its own source has left nothing
 /// behind.
 pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
@@ -66,4 +70,69 @@ const _: () = assert!(
     DEFAULT_WINDOW as u64 * (proto::frame_len(DEFAULT_CHUNK as usize) as u64 + OVERHEAD)
         <= SEND_BUFFER as u64
 );
-const _: () = assert!(DEFAULT_WINDOW <= MAX_OUTSTANDING / 2);
+pub(crate) const MAX_WINDOW: usize = MAX_OUTSTANDING / 2;
+pub(crate) const MAX_CHUNK: u32 = (MAX_PACKET as u64 - OVERHEAD) as u32;
+// CLOSE already includes the length, type, request id and counted handle.
+// WRITE adds the offset and the byte count.
+const WRITE_FRAMING: usize = proto::MAX_CLOSE_FRAME + size_of::<u64>() + size_of::<u32>();
+const _: () = assert!(OVERHEAD >= WRITE_FRAMING as u64);
+const _: () = assert!(WRITE_FRAMING + UNSTATED_LIMIT as usize <= 34_000);
+const _: () = assert!(MAX_PACKET <= u32::MAX as usize);
+
+use crate::types::{ChunkSize, SessionTimeout, TransferWindow};
+pub(crate) const CONNECT: SessionTimeout =
+    SessionTimeout::checked(Duration::from_secs(30)).unwrap();
+pub(crate) const IDLE: SessionTimeout = SessionTimeout::checked(Duration::from_secs(60)).unwrap();
+pub(crate) const SHUTDOWN: SessionTimeout =
+    SessionTimeout::checked(Duration::from_secs(5)).unwrap();
+pub(crate) const LAST_WORDS: SessionTimeout =
+    SessionTimeout::checked(Duration::from_secs(2)).unwrap();
+pub(crate) const CHUNK: ChunkSize = ChunkSize::new(DEFAULT_CHUNK).unwrap();
+pub(crate) const WINDOW: TransferWindow = TransferWindow::new(DEFAULT_WINDOW).unwrap();
+pub(crate) const LISTING_BYTES: usize = 256 * 1024 * 1024;
+
+// OpenSSH askpass line, legacy key prompt and DNS presentation bounds.
+pub(crate) const SECRET_BYTES: usize = 1023;
+pub(crate) const PROMPT_BYTES: usize = 100;
+pub(crate) const HOST_BYTES: usize = 253;
+
+// Evidence retained by the codec and the display budgets are independent.
+pub(crate) const CAPTURE: usize = 120;
+pub(crate) const QUOTED_TEXT: usize = 120;
+pub(crate) const EXAMPLES: usize = 3;
+const _: () = assert!(CAPTURE >= proto::PREFIX && QUOTED_TEXT >= 8);
+
+/// Probe unknown lengths with one request before growing the pipeline.
+pub(crate) const FIRST_READS: usize = 1;
+pub(crate) fn ramp(current: usize, maximum: usize) -> usize {
+    (current * 2).min(maximum)
+}
+
+#[test]
+fn settings_session() {
+    let opts = crate::SessionOptions::default();
+    let guide = include_str!("../../../docs/timeouts-and-errors.md");
+    for (field, time) in [
+        ("connect_timeout", opts.connect_timeout),
+        ("idle_timeout", opts.idle_timeout),
+        ("shutdown_timeout", opts.shutdown_timeout),
+        ("last_words_timeout", opts.last_words_timeout),
+    ] {
+        assert!(guide.contains(&format!("| `{field}` | {} s |", time.get().as_secs())));
+    }
+    let mut n = FIRST_READS;
+    for expected in [1, 2, 4, 7, 7] {
+        assert_eq!(n, expected);
+        n = ramp(n, 7);
+    }
+    let mut out = Vec::new();
+    let data = vec![0; MAX_CHUNK as usize];
+    proto::Request::Write {
+        handle: &crate::Handle(vec![0; MAX_HANDLE]),
+        offset: 0,
+        data: &data,
+    }
+    .encode(1, &mut out)
+    .unwrap();
+    assert_eq!(out.len(), WRITE_FRAMING + data.len());
+}

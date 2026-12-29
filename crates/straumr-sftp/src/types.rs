@@ -9,7 +9,7 @@ use straumr_time::Clock;
 use crate::RemotePath;
 use crate::change::{CreationCell, DroppedFile, DroppedFiles};
 use crate::error::{Error, Result, Setting, SettingFault};
-use crate::limits::{DEFAULT_CHUNK, DEFAULT_MAX_ENTRIES, DEFAULT_WINDOW, MAX_TIMEOUT};
+use crate::limits::{self, MAX_TIMEOUT};
 use crate::model::{Attrs, Handle, Mode, OpenOptions, RemoteName};
 
 /// A session timeout, positive and at most one day. One that ends past what the
@@ -20,8 +20,15 @@ pub struct SessionTimeout(Duration);
 impl SessionTimeout {
     /// Validate a configured duration.
     pub fn new(duration: Duration) -> Result<Self> {
-        validate_timeout(duration)?;
-        Ok(Self(duration))
+        Self::checked(duration)
+            .ok_or_else(|| Error::config(Setting::Timeout, SettingFault::OutOfRange))
+    }
+    pub(crate) const fn checked(duration: Duration) -> Option<Self> {
+        if duration.is_zero() || duration.as_nanos() > MAX_TIMEOUT.as_nanos() {
+            None
+        } else {
+            Some(Self(duration))
+        }
     }
 
     /// The duration to apply to this phase.
@@ -41,8 +48,12 @@ macro_rules! transfer_setting {
             pub const MAX: $number = $max;
 
             /// Accept values from one through the maximum, inclusive.
-            pub fn new(value: $number) -> Option<Self> {
-                (1..=Self::MAX).contains(&value).then_some(Self(value))
+            pub const fn new(value: $number) -> Option<Self> {
+                if value > 0 && value <= Self::MAX {
+                    Some(Self(value))
+                } else {
+                    None
+                }
             }
 
             /// Configured upper bound.
@@ -53,11 +64,8 @@ macro_rules! transfer_setting {
     };
 }
 
-transfer_setting!(ChunkSize, u32, 255 * 1024);
-// What a packet has room for.
-const _: () =
-    assert!(ChunkSize::MAX as u64 == crate::proto::MAX_PACKET as u64 - crate::limits::OVERHEAD);
-transfer_setting!(TransferWindow, usize, crate::session::MAX_OUTSTANDING / 2);
+transfer_setting!(ChunkSize, u32, limits::MAX_CHUNK);
+transfer_setting!(TransferWindow, usize, limits::MAX_WINDOW);
 
 /// Ceilings of one transfer, as [`transfer_limits`](crate::Sftp::transfer_limits) gives
 /// them.
@@ -167,14 +175,14 @@ impl Default for SessionOptions {
         Self {
             clock: None,
             entropy: Arc::new(OsRng),
-            connect_timeout: SessionTimeout(Duration::from_secs(30)),
-            idle_timeout: SessionTimeout(Duration::from_secs(60)),
-            shutdown_timeout: SessionTimeout(Duration::from_secs(5)),
-            last_words_timeout: SessionTimeout(Duration::from_secs(2)),
-            chunk_size: ChunkSize::new(DEFAULT_CHUNK).unwrap(),
-            window: TransferWindow::new(DEFAULT_WINDOW).unwrap(),
-            max_entries: DEFAULT_MAX_ENTRIES,
-            max_listing_bytes: 256 * 1024 * 1024,
+            connect_timeout: limits::CONNECT,
+            idle_timeout: limits::IDLE,
+            shutdown_timeout: limits::SHUTDOWN,
+            last_words_timeout: limits::LAST_WORDS,
+            chunk_size: limits::CHUNK,
+            window: limits::WINDOW,
+            max_entries: limits::DEFAULT_MAX_ENTRIES,
+            max_listing_bytes: limits::LISTING_BYTES,
         }
     }
 }
@@ -604,7 +612,7 @@ impl Drop for RemoteFile {
 }
 
 pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
-    if timeout.is_zero() || timeout > MAX_TIMEOUT {
+    if SessionTimeout::checked(timeout).is_none() {
         return Err(Error::config(Setting::Timeout, SettingFault::OutOfRange));
     }
     Ok(())

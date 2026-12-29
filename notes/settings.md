@@ -56,30 +56,6 @@ Give independent tuning choices a crate-private home with units, architecture, r
 
 **Timing and queue knobs have no checked inventory.** D/process.rs owns 1 ms initial polling, doubling, a 1 s ceiling reused for reporter retry, 5 s to warn and 256 messages. The ceiling couples unrelated policies. `cfg!(test)` changes the warning time to 50 ms for every unit test. The queue test also hardcodes 257. Put independent settings in a process policy with a production constant, pass it to the desk and derive test expectations from the injected capacity. Keep real OS waits at the edge, pass the same time source into `stop` and `turn`, and test the actual production thresholds with synthetic instants. The existing closure in `turn` already supports most of this. A dependency on straumr-time would cycle.
 
-## SET-007 - The limits of SFTP leave out the defaults of a session
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The limits file leaves out part of the policy.** `src/limits.rs` owns the maximum timeout, default chunk, window and entry count. `SessionOptions::default` in `src/types.rs` supplies 30, 60, 5 and 2 seconds and 256 MiB directly. It bypasses the timeout constructor and unwraps the two transfer constructors. A change can silently install an invalid timeout or make default construction panic. The timeout values agree with the guide today. The field docs and doctest also repeat the values. `sftp-limits-owner` sees declarations with particular names, so it sees none of these initializers. Make one const-validated set of typed defaults in limits, including the byte budget, and copy from it. Check all ranges there at compile time. Extend the rule to duration constructors and size expressions in production defaults. Keep the doctest as an independent public contract and check the SFTP guide table against the defaults as for the tables added in 75be4664.
-
-## SET-008 - Some choices of SFTP are made where they are first used
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Some choices still live at first use.** The 120-byte excerpt in `src/text.rs` also controls how many bytes the codec captures for `NotSftp`. The codec subtracts `PREFIX` from it. Changing presentation thus changes evidence kept and assumes the excerpt is at least a prefix. The three examples per category in `Error::Unsettled` are independently repeated in two `take` and two `skip` calls in `src/error.rs`. Unknown-length reads start at one and double in `client/transfer/download.rs`. Name the capture and display policies, assert their size relationships, use one split for shown and omitted items, and place the read ramp beside the window policy. Test odd excerpt lengths, split UTF-8, totals shown plus omitted, and the ramp up to a non-power-of-two window. Fixed wire widths and the two dot names need no operator knob.
-
-## SET-009 - The rules for SFTP's limits go by names
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The limits rule is name-dependent.** `sftp-limits-owner` catches MAX_*, MIN_*, MOST_* and certain suffixes. It misses `Secret::checked`'s MAX of 1023, the 253-byte host threshold, the 100-byte passphrase cut repeated in the boundary check, formatter and `SettingFault::CutByPrompt`, and the 3 repeated in both take and skip for Unsettled. `text::QUOTED_TEXT` is 120. `types::SessionOptions::default` owns 30/60/5/2 seconds alongside other defaults imported from limits.rs. Put external format bounds, display budgets and driver defaults in named groups there. Extend the lint to bare MAX and duration constructors, use one summary iterator for displayed and omitted counts, and compare the guide with the defaults as in 75be4664. Keep independent 1023/1024 interop cases and exact wording tests. Those copies check a contract.
-
-## SET-010 - The labels of SFTP's buffers are thresholds and not sizes
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Buffer labels describe thresholds, not total retained bytes.** Blocking `read_loop` reads a whole IO_BUFFER before waiting, checks the previous length against RECEIVE_BUFFER and then appends the whole result. At one byte below the threshold the shared queue can reach RECEIVE_BUFFER + IO_BUFFER - 1, plus another read in the worker. The outgoing vector can refill up to SEND_BUFFER while the writer owns another swapped batch of that size. The session queue is additional. These are finite. Document the aggregate allocation model or enforce byte credits across worker and queue. Test near-full short reads and a held writer. Preserve `a_full_receive_buffer_does_not_delay_the_end_of_input` when changing read-ahead.
-
 ## SET-014 - The rules on TLS limits miss the connector, tables and platform codes
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -95,16 +71,6 @@ The existing limits lints cover declared numeric constants in selected modules. 
 `src/signature_registry/mod.rs` owns `DEFAULT_MIN_RSA_BITS` at 2048 and `SignaturePolicy::MAX_RSA_BITS` at 8192. Neither owner lint in `brokkr.toml` covers this directory. The ceiling repeats `straumr_crypto::rsa::RsaPolicy::GENERATION.max_bits` with a compile-time equality assertion. The direction of dependencies prevents crypto reading the TLS policy. TLS can read the crypto value directly if equality is the contract, or retain the assertion for independently chosen limits. The default floor also matches generation today but governs a separate decision. The CT log floor in `x509/sct.rs` is explicitly independent.
 
 Put chosen verification limits in the trust inventory, keep the public associated constant as its projection, and extend `tls-trust-limits-owner` and the guide checks to the registry. Preserve the generation assertion and size boundary tests. Check the 2048 claims in `policy.rs`, `docs/security.md` and `docs/tls-trust.md` against the public policy. Avoid coupling the log policy to profile tuning.
-
-## SET-019 - Sizes of SFTP that depend on each other are checked unevenly
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Related sizes have different levels of enforcement.** `ChunkSize::MAX` spells 255 KiB independently of `MAX_PACKET - OVERHEAD`, with a good equality assertion. `Client::read_chunk` computes it again. The default window assertion and `TransferWindow::MAX` both use half the outstanding slots. `UNSTATED_LIMIT` and `DEFAULT_CHUNK` are both 32 KiB but answer different questions. Keep them separate. Derive the two maxima once and use those in validation, negotiation and assertions. Tie the 34,000-byte compatibility rationale to an assertion with the actual worst WRITE framing and `MAX_HANDLE`. Check that `OVERHEAD` covers that framing. The existing send-buffer assertion alone cannot establish this. Exercise a maximum handle at the negotiated boundary.
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`types.rs` hardcodes ChunkSize::MAX and asserts equality with MAX_PACKET minus OVERHEAD. `Client::read_chunk/write_chunk` recompute that room, with different peer constraints. `limits.rs` already owns the constants. Derive the maximum there. `api.rs::transfer_limits` correctly delegates to the same calculations as the transfers.
 
 ## SET-029 - The five seconds for revocation lose fractions, and bound less than they seem to
 

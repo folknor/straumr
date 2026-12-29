@@ -1729,8 +1729,8 @@ message = "use the session's fallible entropy source for temporary upload names"
 # numbers consistent. The size of the largest CLOSE follows from the wire format.
 [[textlint]]
 name = "sftp-limits-owner"
-pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const (?:(?:MAX|MIN|MOST)_\w+|\w+_(?:BUFFER|TAIL))\s*:'
-except = ['\bconst MAX_CLOSE_FRAME\b']
+pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const (?:MAX|(?:MAX|MIN|MOST)_\w+|\w+_(?:BUFFER|TAIL))\s*:|\bDuration::from_(?:secs|millis)\(\d|\bmax_listing_bytes: \d'
+except = ['\bconst MAX_CLOSE_FRAME\b','pub const MAX: \$number = \$max;']
 require_live_paths = true
 paths = ["crates/straumr-sftp/src/**/*.rs"]
 exclude = ["crates/straumr-sftp/src/limits.rs"]

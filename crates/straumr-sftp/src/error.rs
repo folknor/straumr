@@ -459,7 +459,13 @@ impl fmt::Display for SettingFault {
             Self::OutOfRange => "is out of range",
             Self::NotUtf8 => "has a path that is not UTF-8",
             Self::UnquotablePath => "has a path with a control character or \"${\"",
-            Self::CutByPrompt => "has a path with a character across byte 100",
+            Self::CutByPrompt => {
+                return write!(
+                    f,
+                    "has a path with a character across byte {}",
+                    crate::limits::PROMPT_BYTES
+                );
+            }
             Self::Unresolved => "has a path that cannot be made absolute",
             Self::Unreadable => "cannot be read",
             Self::NotAFile => "is not a regular file",
@@ -1261,17 +1267,17 @@ impl fmt::Display for Error {
             Error::Unsettled { dropped, .. } => {
                 f.write_str("changes of dropped calls were refused, cut off or not confirmed:")?;
                 let mut separator = " ";
-                let changes = dropped.changes.iter().filter(|change| !change.is_done());
-                let uploads = dropped.uploads.iter().filter(|upload| !upload.is_settled());
-                for change in changes.clone().take(3) {
+                let mut changes = dropped.changes.iter().filter(|change| !change.is_done());
+                let mut uploads = dropped.uploads.iter().filter(|upload| !upload.is_settled());
+                for change in changes.by_ref().take(crate::limits::EXAMPLES) {
                     write!(f, "{separator}{}", change.change)?;
                     separator = ", ";
                 }
-                for upload in uploads.clone().take(3) {
+                for upload in uploads.by_ref().take(crate::limits::EXAMPLES) {
                     write!(f, "{separator}atomic upload of {}", upload.path)?;
                     separator = ", ";
                 }
-                let omitted = changes.skip(3).count() + uploads.skip(3).count();
+                let omitted = changes.count() + uploads.count();
                 if omitted != 0 {
                     write!(f, "{separator}{omitted} more")?;
                     separator = ", ";

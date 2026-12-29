@@ -32,11 +32,11 @@ impl Secret {
     /// OpenSSH readpass.c ssh_askpass reads one line of at most 1023 bytes and drops the rest without
     /// a word, so anything longer would be sent wrong.
     fn checked(&self, setting: Setting) -> Result<&str> {
-        const MAX: usize = 1023;
+        use crate::limits::SECRET_BYTES;
         let fault = if self.0.is_empty() {
             SettingFault::Empty
-        } else if self.0.len() > MAX {
-            SettingFault::TooLong { max: MAX }
+        } else if self.0.len() > SECRET_BYTES {
+            SettingFault::TooLong { max: SECRET_BYTES }
         } else if self.0.contains(['\r', '\n', '\0']) {
             SettingFault::LineBreakOrNul
         } else {
@@ -885,7 +885,7 @@ fn asked_host(host: &str, options: &[(String, String)]) -> std::result::Result<S
 fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
     let path = text(path, Setting::PrivateKey)?;
     let legacy = path
-        .get(..path.len().min(100))
+        .get(..path.len().min(crate::limits::PROMPT_BYTES))
         .ok_or_else(|| Error::config(Setting::PrivateKey, SettingFault::CutByPrompt))?;
     let prompt = |name: &str| format!("Enter passphrase for key '{name}': ");
     let mut prompts = vec![prompt(legacy)];
@@ -1028,7 +1028,7 @@ fn check_host(host: &str) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     } else {
-        host.len() <= 253
+        host.len() <= crate::limits::HOST_BYTES
             && host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             && host
                 .bytes()

@@ -255,3 +255,31 @@ fn a_full_receive_buffer_does_not_delay_the_end_of_input() {
         assert_eq!(state.received.len(), RECEIVE_BUFFER);
     });
 }
+
+#[test]
+fn settings_worker_buffers() {
+    watched(|| {
+        let shared = Shared::default();
+        shared.lock().received.resize(RECEIVE_BUFFER - 1, 1);
+        shared.read_loop(&[2u8; 7][..]);
+        assert_eq!(shared.lock().received.len(), RECEIVE_BUFFER + 6);
+
+        struct Held<'a>(&'a Shared);
+        impl Write for Held<'_> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let mut state = self.0.lock();
+                assert!(state.outgoing.is_empty());
+                assert_eq!(state.writing, data.len());
+                state.outgoing.resize(SEND_BUFFER, 2);
+                state.stop = true;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        shared.lock().outgoing.resize(SEND_BUFFER, 1);
+        shared.write_loop(Held(&shared), None);
+        assert_eq!(shared.lock().outgoing.len(), SEND_BUFFER);
+    });
+}

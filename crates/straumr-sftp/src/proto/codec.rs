@@ -713,7 +713,7 @@ fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
     {
         let text = [
             &prefix,
-            &rest[..rest.len().min(crate::text::QUOTED_TEXT - PREFIX)],
+            &rest[..rest.len().min(crate::limits::CAPTURE - PREFIX)],
         ]
         .concat();
         return Err(protocol(Violation::NotSftp(ForeignText::new(text))));

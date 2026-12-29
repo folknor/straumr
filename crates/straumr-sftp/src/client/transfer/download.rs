@@ -77,7 +77,11 @@ impl<T: Transport> Client<T> {
             slots: VecDeque::new(),
             next: u128::from(checkpoint.offset),
             last: end.map_or(u128::from(limit) + 1, u128::from),
-            window: if end.is_some() { self.window() } else { 1 },
+            window: if end.is_some() {
+                self.window()
+            } else {
+                crate::limits::FIRST_READS
+            },
             maximum_window: self.window(),
             chunk: self.read_chunk(),
         };
@@ -132,7 +136,7 @@ impl<T: Transport> Client<T> {
                 return Err(self.ended().await);
             }
             self.session.recycle(data);
-            reads.window = (reads.window * 2).min(reads.maximum_window);
+            reads.window = crate::limits::ramp(reads.window, reads.maximum_window);
         }
         if end.is_some() && !options.allow_changes {
             self.compare(path, &handle, now, checkpoint, Change::DuringTransfer)

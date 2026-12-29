@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
-/// Maximum input bytes quoted from one foreign field.
-pub(crate) const QUOTED_TEXT: usize = 120;
+use crate::limits::QUOTED_TEXT;
 
 /// Text from the server or from `ssh`.
 ///
@@ -65,14 +64,14 @@ impl PartialEq<&str> for ForeignText {
 pub(crate) struct Line<'a>(pub(crate) &'a [u8]);
 
 impl Line<'_> {
-    fn excerpt(&self) -> Cow<'_, str> {
-        if self.0.len() <= QUOTED_TEXT {
+    fn excerpt(&self, budget: usize) -> Cow<'_, str> {
+        if self.0.len() <= budget {
             return String::from_utf8_lossy(self.0);
         }
-        let end = QUOTED_TEXT / 2;
+        let end = budget / 2;
         let first = boundary_before(self.0, end);
-        let last = self.0.len() - end;
-        let last = (last..last + 4)
+        let last = self.0.len() - (budget - end);
+        let last = (last..=(last + 3).min(self.0.len()))
             .find(|&i| boundary_before(self.0, i) == i)
             .unwrap_or(last);
         Cow::Owned(format!(
@@ -86,13 +85,13 @@ impl Line<'_> {
 
 impl fmt::Debug for Line<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.excerpt(), f)
+        fmt::Debug::fmt(&self.excerpt(QUOTED_TEXT), f)
     }
 }
 
 impl fmt::Display for Line<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        escaped(&self.excerpt(), f)
+        escaped(&self.excerpt(QUOTED_TEXT), f)
     }
 }
 
@@ -198,4 +197,16 @@ mod tests {
         assert_eq!(ForeignText::new(b"\xffx".to_vec()).to_string(), "\u{fffd}x");
         assert_eq!(text.as_bytes()[1..3], *b"\r\n");
     }
+}
+
+#[test]
+fn settings_excerpt() {
+    assert_eq!(
+        Line(b"abcdefghij").excerpt(9),
+        "abcd...[1 bytes omitted]...fghij"
+    );
+    assert_eq!(
+        Line("abc€€€def".as_bytes()).excerpt(9),
+        "abc...[9 bytes omitted]...def"
+    );
 }
