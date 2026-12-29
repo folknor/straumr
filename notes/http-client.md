@@ -67,12 +67,6 @@ Use one call budget with a connect sub-budget and a result classifier taking the
 
 `Error` combines public kind, a possible dynamic cause, `Known::Told` or TLS, optional stage and spent limit, call evidence and a private read bool. Its fluent setters can combine unrelated kinds and metadata. `connector_failure` has to strip another call's evidence. Make connector failures carry only their own cause, stage, diagnostic detail and timeout provenance. Attach the call context once at the client boundary. Preserve the distinction tested by `error/tests.rs` between an arbitrary io::Error containing an HTTP error and one produced by reading a response. Use a private reader payload or a typed conversion marker, with the public downcast contract explicitly decided. Preserve terminal I/O kinds and sticky failures.
 
-## CLI-021 - A few errors still lose their meaning at the boundary
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-Keep the typed reasons in reason.rs and the redacted foreign-error behavior in shown.rs. The real gaps are string-only setting identity, the lost admission cause above, and `transport.rs::Target::dial` converting DialWait::Local to an io::Error sentence about a local permit or worker. The nested DialError::Local identifies locality but the waiting state has been erased. Carry the observed wait kind as a typed detail where available. Do not infer permit versus worker when the observer cannot tell. `retry_after` also collapses absent, multiple, unparsable and unrepresentable dates into None. A typed parse result would let a scheduler distinguish no advice from unusable advice while continuing to use core's RetryAfter parser.
-
 # Settings
 
 ## CLI-025 - A refused setting is a text, and the limits of the core are lost

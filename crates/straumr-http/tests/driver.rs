@@ -250,7 +250,7 @@ fn driver_policy() {
     let mut h = HeaderMap::new();
     h.insert("retry-after", "123".parse().unwrap());
     assert_eq!(
-        retry_after(&h, SystemTime::UNIX_EPOCH),
+        retry_after(&h, SystemTime::UNIX_EPOCH).unwrap(),
         Some(Duration::from_secs(123))
     );
     h.insert(
@@ -258,7 +258,7 @@ fn driver_policy() {
         "Thu, 01 Jan 1970 00:02:03 GMT".parse().unwrap(),
     );
     assert_eq!(
-        retry_after(&h, SystemTime::UNIX_EPOCH),
+        retry_after(&h, SystemTime::UNIX_EPOCH).unwrap(),
         Some(Duration::from_secs(123))
     );
     assert_eq!(
