@@ -91,14 +91,6 @@ Tokio registration in `on_tokio!` calls TCP or Unix `from_std`. The locked Tokio
 
 **Runtime availability is a panic contract.** Tokio's begin uses TokioClock::current by default. Child::spawn calls Handle::current even with a supplied clock. Missing runtime or drivers are documented prerequisites, and registration can happen after launch. Use try_current for a typed refusal where available, make runtime ownership explicit and keep the post-spawn guard. Test no runtime, stopped runtime and missing facilities separately. The existing dead-runtime registration test covers only one case. I found no explicit production process abort on malformed SSH settings.
 
-## WAIT-009 - One interval for looking also limits unrelated setup
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`SAMPLE` drives Windows socket checks, Unix writer probes, the server's default read slice, TLS signer polling and proxy CFNetwork polling. In the Windows wake socket setup in `straumr-server/src/blocking/endpoint.rs` it also limits both loopback connect and the poll for acceptance. Shortening the interval to notice shutdown sooner shortens the time a busy machine has to create its wake channel. The two setup calls each get the full interval.
-
-Separate the setup budget from periodic sampling and decide whether setup has one end or two independent limits. Give each policy an owner and check with a fake setup that consumes part of the budget before the second call. A dependency or text rule can confine the sampling name to periodic waits. Review is needed to decide which waits should track each other.
-
 ## WAIT-010 - The day, the date and the time of day are split in several places
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*

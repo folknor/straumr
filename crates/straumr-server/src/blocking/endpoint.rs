@@ -586,6 +586,18 @@ fn wake_socket_error_names_the_operation_and_keeps_the_system_error() {
     );
 }
 
+#[cfg(any(windows, test))]
+fn wake_setup<T>(
+    now: impl Fn() -> std::time::Instant,
+    connect: impl FnOnce(Duration) -> io::Result<T>,
+    wait: impl FnOnce(Duration) -> io::Result<()>,
+) -> io::Result<T> {
+    let end = crate::time::Deadline::after(now(), crate::tuning::WAKE_SETUP);
+    let writer = connect(crate::time::left(end, now())?)?;
+    wait(crate::time::left(end, now())?)?;
+    Ok(writer)
+}
+
 /// A pair of pollable wake sockets for Winsock. Only the private writer can
 /// enqueue bytes, and the stream retains them until the poller drains them. A handler can make one
 /// while it waits, so nothing in here takes long.
@@ -595,12 +607,21 @@ fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .or_else(|_| TcpListener::bind((Ipv6Addr::LOCALHOST, 0)))?;
-    let writer = TcpStream::connect_timeout(&listener.local_addr()?, SAMPLE)?;
-    // It should be in the queue by now, but nothing here may wait for good.
     listener.set_nonblocking(true)?;
-    let mut fds = [PollFd::new(&listener, PollFlags::IN)];
-    // real-time: both ends are in here.
-    rustix::event::poll(&mut fds, Some(&timespec(SAMPLE)))?;
+    let address = listener.local_addr()?;
+    let writer = wake_setup(
+        // real-time: local setup uses one system deadline across both waits.
+        std::time::Instant::now,
+        |left| TcpStream::connect_timeout(&address, left),
+        |left| {
+            let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+            // real-time: both ends are in here.
+            if rustix::event::poll(&mut fds, Some(&timespec(left)))? == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        },
+    )?;
     let (reader, peer) = listener.accept()?;
     if peer != writer.local_addr()? {
         return Err(io::Error::new(
@@ -622,6 +643,34 @@ mod tests {
         io::{Read, Write},
         time::Instant,
     };
+
+    #[test]
+    fn waiting_for_accept_uses_only_the_remainder() {
+        let now = std::cell::Cell::new(Instant::now());
+        let budget = crate::tuning::WAKE_SETUP;
+        wake_setup(
+            || now.get(),
+            |left| {
+                assert_eq!(left, budget);
+                now.set(now.get() + budget / 2);
+                Ok(())
+            },
+            |left| {
+                assert_eq!(left, budget / 2);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let result = wake_setup(
+            || now.get(),
+            |left| {
+                now.set(now.get() + left);
+                Ok(())
+            },
+            |_| panic!("budget already spent"),
+        );
+        assert!(crate::time::is_expired(&result.unwrap_err()));
+    }
 
     fn pair() -> (TcpStream, Socket) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
