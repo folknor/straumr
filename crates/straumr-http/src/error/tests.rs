@@ -244,7 +244,12 @@ fn a_tls_failure_is_named_by_its_owner() {
             (Proxy, [ErrorKind::ProxyTls, ErrorKind::ProxyCertificate]),
         ] {
             let source = io::Error::new(io::ErrorKind::InvalidData, cause.clone());
+            let wrapped = crate::TlsFailure::new(peer, &source)
+                .with_plain_source(io::Error::from(io::ErrorKind::Other));
             let error = Error::from_tls(peer, source);
+            assert_eq!(wrapped.kind(), error.kind());
+            assert_eq!(wrapped.diagnostic(), error.diagnostic());
+            assert_eq!(wrapped.tls(), error.tls());
             assert_eq!(error.kind(), kind[usize::from(refused)]);
             assert_eq!(error.tls(), Some((peer, &cause)));
             assert!(error.source().unwrap().is::<io::Error>());

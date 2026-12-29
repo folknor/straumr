@@ -29,12 +29,6 @@ place is said in the hygiene accounts.
 
 # Time and errors of a call
 
-## CLI-018 - The peer and the event of a TLS failure are chosen in several places
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`ErrorKind::of_tls`, `Error::from_tls` and `Error::diagnostic` split peer, certificate, extracted TLS detail and event. `straumr-proxy/src/http.rs::http_kind` delegates kind selection, but `http_error` independently reconstructs the proxy/origin event for an underlying I/O failure, and installs TLS detail separately. They agree on those peers today. Provide a single HTTP failure description for a peer and underlying error, which the proxy can attach to its own typed cause. Keep `DialError::diagnostic` as the existing shared dial owner. Keep truncation and total precedence over nested TLS.
-
 # Settings
 
 ## CLI-025 - A refused setting is a text, and the limits of the core are lost

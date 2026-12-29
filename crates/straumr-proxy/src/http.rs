@@ -11,9 +11,7 @@ use crate::{
     proxy::Route,
     unclaimed::Unclaimed,
 };
-use straumr_diagnostics::{
-    Event, HttpFailure, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report,
-};
+use straumr_diagnostics::{Event, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report};
 use straumr_http::{
     Connect, ConnectStage, Connector, Cutoff, Deadline, Duplex, Error as HttpError, ErrorKind,
     LocalKind, OriginHost, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
@@ -376,29 +374,7 @@ fn stage(error: &Error) -> ConnectStage {
 }
 /// A failure on the forward path, where the HTTP client owns the request.
 pub(crate) fn http_error(error: ConnectError) -> HttpError {
-    let kind = http_kind(error.error());
-    let tls = error.tls().map(|(peer, tls)| (peer, tls.clone()));
-    let told = match error.error() {
-        Error::Dial { source, .. } => Some(source.diagnostic()),
-        Error::ProxyTls { source, .. } => Some(HttpFailure::ProxyTls(failure_cause(source))),
-        Error::OriginTls(source) => Some(HttpFailure::OriginTls(failure_cause(source))),
-        _ => None,
-    };
-    // The `Debug` of this crate's errors quotes nobody.
-    let failure = HttpError::with_plain_source(kind, error);
-    let failure = match told {
-        Some(told) => failure.told_as(told),
-        None => failure,
-    };
-    match tls {
-        Some((peer, tls)) => failure.with_tls(peer, tls),
-        None => failure,
-    }
-}
-/// The HTTP kind of a proxy error. The kinds are the HTTP client's; anything
-/// finer is in the typed `straumr_proxy::Error` source.
-fn http_kind(error: &Error) -> ErrorKind {
-    match error {
+    let kind = match error.error() {
         Error::Entropy(_) => ErrorKind::Local(LocalKind::Random),
         Error::Misuse(_) | Error::Internal(_) => ErrorKind::Local(LocalKind::Invariant),
         Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => ErrorKind::TlsSetup,
@@ -409,8 +385,12 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
         | Error::Unsupported(_) => ErrorKind::Invalid,
-        Error::OriginTls(source) => ErrorKind::of_tls(TlsPeer::Origin, source),
-        Error::ProxyTls { source, .. } => ErrorKind::of_tls(TlsPeer::Proxy, source),
+        Error::OriginTls(source) => {
+            return straumr_http::TlsFailure::new(TlsPeer::Origin, source).with_plain_source(error);
+        }
+        Error::ProxyTls { source, .. } => {
+            return straumr_http::TlsFailure::new(TlsPeer::Proxy, source).with_plain_source(error);
+        }
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
         Error::AuthenticationRejected { .. } | Error::LoginDenied(_) => {
             ErrorKind::ProxyAuthenticationRejected
@@ -437,6 +417,21 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::Script(_)
         | Error::PacLookup { .. }
         | Error::MissingEngine => ErrorKind::Proxy,
+    };
+    let tls = error.tls().map(|(peer, tls)| (peer, tls.clone()));
+    let told = match error.error() {
+        Error::Dial { source, .. } => Some(source.diagnostic()),
+        _ => None,
+    };
+    // The `Debug` of this crate's errors quotes nobody.
+    let failure = HttpError::with_plain_source(kind, error);
+    let failure = match told {
+        Some(told) => failure.told_as(told),
+        None => failure,
+    };
+    match tls {
+        Some((peer, tls)) => failure.with_tls(peer, tls),
+        None => failure,
     }
 }
 

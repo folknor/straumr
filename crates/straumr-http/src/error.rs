@@ -334,20 +334,43 @@ impl ErrorKind {
             _ => Self::Connect,
         }
     }
+}
 
-    /// The kind of a TLS stream's `error` in the handshake or later, by whose TLS
-    /// it is. For a connector whose error has another source than this one:
-    /// otherwise [`Error::from_tls`] does it all.
-    pub fn of_tls(peer: TlsPeer, error: &io::Error) -> Self {
-        let certificate = tls::Error::of(error).is_some_and(|e| e.certificate().is_some());
-        match (peer, certificate) {
-            (TlsPeer::Origin, true) => Self::OriginCertificate,
-            (TlsPeer::Origin, false) => Self::OriginTls,
-            (TlsPeer::Proxy, true) => Self::ProxyCertificate,
-            (TlsPeer::Proxy, false) => Self::ProxyTls,
+/// The HTTP classification of a failure reported by a particular TLS stream.
+pub struct TlsFailure {
+    kind: ErrorKind,
+    detail: Known,
+}
+
+impl TlsFailure {
+    /// Capture both classification and diagnostic before wrapping the stream error.
+    pub fn new(peer: TlsPeer, error: &io::Error) -> Self {
+        let tls = tls::Error::of(error);
+        let certificate = tls.is_some_and(|e| e.certificate().is_some());
+        let kind = match (peer, certificate) {
+            (TlsPeer::Origin, true) => ErrorKind::OriginCertificate,
+            (TlsPeer::Origin, false) => ErrorKind::OriginTls,
+            (TlsPeer::Proxy, true) => ErrorKind::ProxyCertificate,
+            (TlsPeer::Proxy, false) => ErrorKind::ProxyTls,
             // To find a proxy is a part of using one.
-            (TlsPeer::PacServer, _) => Self::Proxy,
-        }
+            (TlsPeer::PacServer, _) => ErrorKind::Proxy,
+        };
+        let detail = match tls {
+            Some(error) => Known::Tls(peer, error.clone()),
+            None => Known::Told(tls_event(peer, straumr_tls::failure_cause(error))),
+        };
+        Self { kind, detail }
+    }
+
+    fn attach(self, source: Arc<dyn StdError + Send + Sync>, plain: bool) -> Error {
+        let mut failure = Error::caused(self.kind, source, plain);
+        failure.known = Some(Contained::new(Arc::new(self.detail)));
+        failure
+    }
+
+    /// Retain the connector's cause with the same Debug contract as [Error::with_plain_source].
+    pub fn with_plain_source(self, source: impl StdError + Send + Sync + 'static) -> Error {
+        self.attach(Arc::new(source), true)
     }
 }
 
@@ -658,13 +681,7 @@ impl Error {
     /// another connection.
     pub fn from_tls(peer: TlsPeer, error: impl Into<Arc<io::Error>>) -> Self {
         let error: Arc<io::Error> = error.into();
-        let kind = ErrorKind::of_tls(peer, &error);
-        let known = tls::Error::of(&error).cloned();
-        let failure = Self::caused(kind, error, false);
-        match known {
-            Some(known) => failure.with_tls(peer, known),
-            None => failure,
-        }
+        TlsFailure::new(peer, &error).attach(error, false)
     }
 
     /// The failure of a lookup or a dial, in the phase that it belongs to: a
