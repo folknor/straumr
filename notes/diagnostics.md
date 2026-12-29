@@ -127,22 +127,6 @@ diagnostics/src/tls.rs CertificateFault is an optional static string and another
 
 tls/src/tls/connection/mod.rs diagnostic takes a typed version, suite and group and places three u16s side by side in TlsHandshake. Use distinct wire code types with explicit numeric access, also for the u8 alert used in TlsFailure and TlsPeerRefused. Leave support and negotiation in TLS. Similarly split ProxyRouteFailure::SocksRefusal by protocol version and use an HTTP status type for HttpRefusal. Numeric unknown codes must survive.
 
-## DIAG-025 - Two pairs of enums name the same limits
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Two sets of limit names cross the dependency boundary.** Compare D/tls.rs `TlsFailureLimit` with TLS tls/error.rs `TlsLimit::diagnostic`, and D/http.rs `HttpLimit` with HTTP error.rs `LimitKind::diagnostic`. The drivers own richer behavior and diagnostics cannot depend back on them. The exhaustive matches currently catch an added source variant, but permit swapped names and unused destination variants. Generate the pairs from one declaration or check both variant sets and same-name conversions in family tests. Keep policy and display text with the driver. I found no mismatched pair in those mappings.
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`error.rs::TlsLimit::diagnostic` translates 16 same-named variants to `straumr_diagnostics::TlsFailureLimit`. Diagnostics owns class and level while TLS owns wire alerts and display. Diagnostics cannot depend back on TLS. The exhaustive match protects additions on the TLS side. A wrong same-class target or a diagnostics-only addition need not break that match. The diagnostic test samples ClientHello, while the larger limit test checks kind, alert and text. The current names line up.
-
-Use a shared inventory in the lower crate or a build check comparing both variant sets and every mapping. Keep separate tests for class and wire alert. The analogous independent ordering in `signature_registry/scheme.rs::SCHEMES` already has compile-time coverage, uniqueness and family checks against the algorithm inventory. Preserve those checks because preference order and registry membership serve different purposes.
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Two vocabularies mirror each other.** `error.rs` maps ConnectStage and LimitKind one for one onto HttpDialStage and HttpLimit in `straumr-diagnostics/src/http.rs`. They agree. Diagnostics cannot depend back on the client, and client-specific Display and docs live above it. Move the definitions down if the formatting belongs there, or generate both from one inventory. Current exhaustive matches catch new client variants only. If separate types remain, a workspace check can compare both variant sets and mappings in both directions.
-
 ## DIAG-026 - The model of events, their levels and their delivery are one module
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
