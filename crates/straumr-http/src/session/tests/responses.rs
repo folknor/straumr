@@ -219,7 +219,7 @@ fn small_http1_body_reads_refill_in_blocks() {
             } else {
                 limit - taken
             };
-            assert_eq!(call.pipe.buffered.load(SeqCst), expected);
+            assert_eq!(call.pipe.buffered(), expected);
         }
     }
 }
@@ -238,7 +238,7 @@ fn http1_read_ahead_never_exceeds_the_room_in_the_pipe() {
         p.run();
         let (_, mut reader) = call.answer().unwrap();
         for byte in b"abc" {
-            assert_eq!(call.pipe.buffered.load(SeqCst), 3);
+            assert_eq!(call.pipe.buffered(), 3);
             assert_eq!(take(&mut reader, 1).unwrap(), [*byte]);
             p.run();
         }

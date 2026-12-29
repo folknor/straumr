@@ -1060,6 +1060,8 @@ impl Drop for Reply {
 /// be there beside a head, which then comes first.
 #[derive(Default)]
 struct Buffer {
+    /// Bytes removed by the reader since the last pump tick.
+    released: usize,
     head: Option<Head>,
     bytes: VecDeque<u8>,
     /// Without a head before it, an error here is the answer to the request.
@@ -1229,9 +1231,6 @@ impl Progress {
 
 pub(super) struct Pipe {
     pub(crate) progress: Arc<Progress>,
-    // Updated under data's lock. The pump only reads this as a snapshot.
-    pub(super) buffered: AtomicUsize,
-    pub(super) released: AtomicUsize,
     /// Partial data never passes for a whole body: only [`Delivery::finish`] says that all
     /// is there, and a pump that panics drops the [`Reply`], which says that it is not. No
     /// code of the caller's runs under this lock, and its waker is some.
@@ -1242,12 +1241,25 @@ impl Pipe {
     fn new(connection: ClientConnection) -> Self {
         Self {
             progress: Arc::new(Progress::new(connection)),
-            buffered: AtomicUsize::default(),
-            released: AtomicUsize::default(),
             data: PipeLock::default(),
             cancel: AtomicBool::default(),
         }
     }
+    pub(super) fn buffered(&self) -> usize {
+        self.data.lock().bytes.len()
+    }
+
+    pub(super) fn take_credit(&self) -> usize {
+        std::mem::take(&mut self.data.lock().released)
+    }
+
+    /// Removing the last byte must also publish credit. Until the pump drains
+    /// it and refreshes the idle deadline, the previous deadline cannot win.
+    pub(super) fn idle_eligible(&self) -> bool {
+        let data = self.data.lock();
+        data.bytes.is_empty() && data.released == 0
+    }
+
     /// The pump has something for the caller.
     fn publish(&self, change: impl FnOnce(&mut Buffer)) {
         let mut data = self.data.lock();
@@ -1325,8 +1337,7 @@ impl AsyncRead for Hold {
                 return Some((end.map(|()| 0).map_err(io::Error::from), false));
             }
             let read = io::Read::read(&mut b.bytes, out).inspect(|&n| {
-                p.released.fetch_add(n, SeqCst);
-                p.buffered.store(b.bytes.len(), SeqCst);
+                b.released += n;
             });
             Some((read, b.done.is_none()))
         }));
@@ -1362,7 +1373,6 @@ impl Delivery {
         let pipe = &self.reply.0;
         pipe.publish(|data| {
             data.bytes.extend(bytes);
-            pipe.buffered.store(data.bytes.len(), SeqCst);
         });
     }
 }

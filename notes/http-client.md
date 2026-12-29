@@ -364,32 +364,6 @@ H1 core `write_request`, `ReqWrite::resume`, `ClientConn::send_body`, the finali
 
 Give the prepared upload one Expect decision. Use a common core transition for waiting, continued, started and declined, with the client's timer only granting permission to attempt a send. Alternatively expose the H1 transition as an event and use the same transition type in the H2 adapter. Keep the separate client policy for an unsuccessful final status after sending has begun. The core's refusal of writes after decline is a deliberate check.
 
-## CLI-049 - What counts as an answer is listed twice for each protocol
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`H1Engine::poll` classifies events once for the `seen` callback and again for translation, plus a separate non-UnexpectedEof error path. `H2Engine::poll` lists Response, Informational and Rejected before matching those events again. Both count interim and final heads, including a head whose conversion fails. Their other cases reflect different protocol events. No contradictory outcome found. The H2 control wildcard makes it possible to add an event without deciding its evidence.
-
-Return observation and disposition together from each translation arm, including an observed connection failure. Use a closed client event projection in core if the shared event enum needs to remain extensible. Require an explicit decision for control events. Record observation before any fallible proxy response hook or header conversion can lose it. Keep `receiving` for partial input and retain the core's assurance on resets. This is where the exhaustive pattern of 80782dea buys more than an agreement test.
-
-## CLI-050 - Unknown events and one status are treated differently by the two protocols
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Status and fallback policy.** HTTP/1 produces `h1::status::CONTINUE`, then `Session::drain` compares with literal 100. Use the core constant and lint raw status comparisons in the adapter. HTTP/1 maps an unexpected client event to an invariant while HTTP/2 treats every unlisted event as control, including future variants. Explicitly list ignorable control events and make unknown ones observable. Test both adapters against a shared event matrix. The non-exhaustive dependency boundary still requires a fallback. Similarly retain the original core error in the bare-head `response_end` check where `matches!` currently collapses an error and an unexpected successful event.
-
-## CLI-051 - The pipe publishes one observation in two atomics
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Hold::poll_read` removes bytes under the pipe lock, adds to `released`, then stores the new `buffered`. `Session::tick` swaps out released credit and `Exchange::patience` checks both independently. The order matters when the last buffered byte is taken at the idle deadline. A zero buffered count must come with either pending credit or a refreshed timer. Sequential consistency orders the operations but does not encode that obligation. The fields are writable from the whole session module. Buffer length is also copied on `Delivery::data`.
-
-Give the pipe exclusive ownership of its counters and expose a drain operation and one coherent idle observation, preferably using the already locked buffer for the snapshot. Keep engine calls and wakes outside the lock. Model interleavings of final read, tick, delivery and judgement and assert conservation of credit and absence of a premature idle failure. Retain the existing deadline and small-read tests.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-Move the byte queue, waker registration, credit and terminal publication behind producer and consumer halves. Expose a credit drain and an idle-eligibility query instead of raw atomics to the session. Preserve the ordering in `Hold::poll_read` that credits bytes before exposing an empty buffer, and in `Delivery::finish` that releases the lease before waking the reader. Group `Progress`, its snapshots and the write tracker under evidence. Keep disposal of caller-owned objects outside locks and after the slot can be reused.
-
 ## CLI-052 - Stages, leases and teardown rely on an order spread over several types
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

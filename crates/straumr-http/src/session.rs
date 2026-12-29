@@ -312,11 +312,7 @@ impl<Upload: Copy> Exchange<Upload> {
         // The reader counts what it took before it shows that nothing is
         // left. What it took since the last tick starts the time again there.
         let pipe = self.job.pipe();
-        if (self.answered || self.uploading())
-            && self.idle_end < t.0
-            && pipe.buffered.load(SeqCst) == 0
-            && pipe.released.load(SeqCst) == 0
-        {
+        if (self.answered || self.uploading()) && self.idle_end < t.0 && pipe.idle_eligible() {
             t = (self.idle_end, ErrorKind::IdleTimeout);
         }
         t
@@ -753,7 +749,7 @@ impl<E: Engine> Session<E> {
             x.heard(now, self.cfg.idle_timeout, self.dead.is_some());
             let head = match event {
                 ExchangeEvent::Interim(status) => {
-                    if status == 100 {
+                    if status == straumr_http_core::status::CONTINUE {
                         x.expect = Expectation::Released;
                     }
                     continue;
@@ -820,7 +816,7 @@ impl<E: Engine> Session<E> {
         }
         for (&key, x) in &mut self.active {
             let pipe = x.job.pipe();
-            let n = pipe.released.swap(0, SeqCst);
+            let n = pipe.take_credit();
             if n > 0 {
                 self.wire.release(key, n);
                 x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
@@ -1128,7 +1124,7 @@ impl<E: Engine> Session<E> {
         let Some(x) = self.active.get(&key) else {
             return READ_BLOCK;
         };
-        let buffered = x.job.pipe().buffered.load(SeqCst);
+        let buffered = x.job.pipe().buffered();
         let room = limit.saturating_sub(buffered);
         // Small application reads must not turn into equally small socket
         // reads. Wait for half the pipe or a full block, whichever is less.

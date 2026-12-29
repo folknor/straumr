@@ -218,37 +218,34 @@ impl Engine for H2Engine {
         else {
             return Ok(Step::NeedInput);
         };
-        // A section that was refused is a response too.
-        if let Event::Response { stream, .. }
-        | Event::Informational { stream, .. }
-        | Event::Rejected { stream, .. } = &event
-        {
-            seen(*stream);
-        }
         Ok(match event {
             Event::Response {
                 stream,
                 status,
                 fields,
                 end_stream,
-            } => Step::Exchange(
-                stream,
-                match HeaderMap::try_from(fields) {
-                    Ok(headers) => ExchangeEvent::Head {
-                        status: status.status,
-                        headers,
-                        end: end_stream,
+            } => {
+                seen(stream);
+                Step::Exchange(
+                    stream,
+                    match HeaderMap::try_from(fields) {
+                        Ok(headers) => ExchangeEvent::Head {
+                            status: status.status,
+                            headers,
+                            end: end_stream,
+                        },
+                        // The core took it, so the connection is in order. A map
+                        // has limits of its own, on the length of a name and the
+                        // number of them.
+                        Err(e) => ExchangeEvent::Failed {
+                            error: header_error(e),
+                            refused: false,
+                        },
                     },
-                    // The core took it, so the connection is in order. A map
-                    // has limits of its own, on the length of a name and the
-                    // number of them.
-                    Err(e) => ExchangeEvent::Failed {
-                        error: header_error(e),
-                        refused: false,
-                    },
-                },
-            ),
+                )
+            }
             Event::Informational { stream, status, .. } => {
+                seen(stream);
                 Step::Exchange(stream, ExchangeEvent::Interim(status.status))
             }
             Event::Data {
@@ -264,6 +261,8 @@ impl Engine for H2Engine {
             ),
             Event::Trailers { stream, .. } => Step::Exchange(stream, ExchangeEvent::End),
             Event::Rejected { stream, reason } => {
+                // A refused section is a response too.
+                seen(stream);
                 let kind = match reason {
                     conn::Rejection::OverLimit(over) => ErrorKind::Limit(match over.limit() {
                         straumr_http_core::LimitKind::Interim => LimitKind::InterimResponses,
@@ -311,7 +310,8 @@ impl Engine for H2Engine {
             // open go on. If there are none, the connection closes at once, perhaps
             // before the GOAWAY is out, which says nothing that a server needs.
             Event::ResetsSpent => Step::Retire(Retirement::ResetsSpent),
-            _ => Step::Control,
+            Event::Priority { .. } | Event::Writable { .. } => Step::Control,
+            _ => return Err(Error::invariant()),
         })
     }
 

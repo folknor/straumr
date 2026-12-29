@@ -383,25 +383,20 @@ impl Engine for H1Engine {
             }
             Error::with_source(peer_kind(e), e)
         })?;
-        if matches!(
-            event,
-            h1::ClientEvent::Continue
-                | h1::ClientEvent::Informational(_)
-                | h1::ClientEvent::Response(_)
-        ) {
-            seen(());
-        }
         let event = match event {
             h1::ClientEvent::NeedInput => return Ok(Step::NeedInput),
             h1::ClientEvent::Continue => {
+                seen(());
                 self.interim = true;
                 ExchangeEvent::Interim(h1::status::CONTINUE)
             }
             h1::ClientEvent::Informational(r) => {
+                seen(());
                 self.interim = true;
                 ExchangeEvent::Interim(r.status())
             }
             h1::ClientEvent::Response(r) => {
+                seen(());
                 if let Forward::To(through) = &mut self.forward
                     && let Some(exchange) = through.exchange.take()
                 {
@@ -440,7 +435,12 @@ impl Engine for H1Engine {
     fn response_end(&mut self, excess: bool) -> Result<Option<Retirement>> {
         // A head reported as the end leaves the core one event short of it.
         if std::mem::take(&mut self.bare)
-            && !matches!(self.conn.poll(), Ok(h1::ClientEvent::ResponseEnd))
+            && !matches!(
+                self.conn
+                    .poll()
+                    .map_err(|e| Error::with_source(peer_kind(e), e))?,
+                h1::ClientEvent::ResponseEnd
+            )
         {
             return Err(Error::invariant());
         }
