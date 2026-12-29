@@ -75,15 +75,11 @@ Most useful additions would be a table of terminal transitions asserting code, e
 
 ## TST-085 - Tests of the client are arranged by files
 
-Split client/pool/tests by contract. Verify acquisition fixtures in client/dial/tests and separate the typed setting inventory from the rendering and source checks in client/defaults.rs.
+Split client/pool/tests.rs by path learning, scheduling, eviction, runtime isolation and hostile wake/drop behavior.
 
 ## TST-089 - Transport tests are gated by drivers that they do not use
 
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-Several pure tests are under `cfg(all(test, feature = "blocking"))` in transport, socket and TLS. Move origin normalization, ALPN offer and selection, address ordering and policy composition tests outside that gate. Keep real socket and peer tests gated by the reactor they use. Retain the Windows missed-wake test, descriptor exhaustion test, keepalive checks on both drivers, and the real TLS and protocol tests in `tests/established.rs`, `tests/tls_errors.rs` and `tests/protocols.rs`.
-
-The highest-value new cross-crate cases are resolver port choice on the two direct paths, zero-port admission at each boundary, and route recall for identical paths with different queries. Then exercise a plain origin over a TLS proxy, TLS inside proxy TLS and a forwarder with proxy TLS, checking both the owner of a stream failure and the presence of an origin handshake event. Verify the no-selection fallback and a factory that narrows the offer. Make invalid settings tests assert the client field and the underlying bounds. Replace the resolver test's Debug-prefix comparison in `tests/driver.rs::a_resolver_says_whose_failure_it_was` with variant matching. Those are observable contracts that should survive the module moves.
+Run the pure origin normalization and ALPN selection tests in straumr-http/src/transport.rs independently of the blocking reactor.
 
 # Proxies
 

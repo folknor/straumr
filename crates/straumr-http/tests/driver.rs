@@ -563,13 +563,27 @@ fn a_resolver_says_whose_failure_it_was() {
         }
     }
     let socket = ErrorKind::Local(LocalKind::Socket);
+    #[derive(PartialEq, Debug)]
+    enum Failure {
+        Unreachable,
+        Silent,
+        Local,
+    }
     for (answer, kind, whose) in [
-        ((|| Ok(vec![])) as Answer, ErrorKind::Connect, "Unreachable"),
-        (|| Err(DialError::Expired), ErrorKind::Connect, "Silent"),
+        (
+            (|| Ok(vec![])) as Answer,
+            ErrorKind::Connect,
+            Failure::Unreachable,
+        ),
+        (
+            || Err(DialError::Expired),
+            ErrorKind::Connect,
+            Failure::Silent,
+        ),
         (
             || Err(DialError::lookup(io::ErrorKind::PermissionDenied.into())),
             socket,
-            "Local",
+            Failure::Local,
         ),
     ] {
         let client = BlockingClient::try_new(Config {
@@ -586,9 +600,12 @@ fn a_resolver_says_whose_failure_it_was() {
             .unwrap();
         assert_eq!(error.kind(), kind);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
-        assert!(
-            format!("{:?}", dialled(&error)).starts_with(whose),
-            "{error:?}"
-        );
+        let observed = match dialled(&error) {
+            DialError::Unreachable(_) => Failure::Unreachable,
+            DialError::Silent(_) => Failure::Silent,
+            DialError::Local(_) => Failure::Local,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(observed, whose);
     }
 }

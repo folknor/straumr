@@ -290,7 +290,7 @@ impl DialContext {
         super::Addresses::try_from(list).map(super::Addresses::into_vec)
     }
 }
-#[cfg(all(test, feature = "blocking"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -349,6 +349,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "high-level-client")]
+    #[cfg(feature = "blocking")]
     fn queued_lookup_timeout_has_a_local_cause() {
         use crate::{
             BlockingClient, Config, Connect, ConnectStage, Connector, ErrorKind, Request, Target,

@@ -39,6 +39,15 @@ pub(super) struct Connecting {
 }
 
 impl Connecting {
+    pub(super) fn new(origin: url::Origin) -> Self {
+        Self {
+            hop: History::new(origin),
+            stage: None,
+            connects: Arc::default(),
+            dial: None,
+        }
+    }
+
     pub(super) fn stage(&self) -> Option<ConnectStage> {
         match self.stage {
             Some(ConnectStage::Pool) if self.connects.load(SeqCst) => Some(ConnectStage::Connector),
@@ -167,12 +176,7 @@ impl Client {
         req: Request,
         outer: Option<&Cutoff>,
     ) -> Result<Response> {
-        let mut call = Connecting {
-            hop: History::new(req.url.origin()),
-            stage: None,
-            connects: Arc::default(),
-            dial: None,
-        };
+        let mut call = Connecting::new(req.url.origin());
         // Once for the whole request: what it leaves with a connection is
         // judged there, on the same time.
         let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;

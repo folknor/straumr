@@ -406,15 +406,18 @@ fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e)
 }
 
-#[cfg(all(test, feature = "blocking"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "blocking")]
     use std::{net::TcpListener, sync::mpsc, thread, time::Duration};
+    #[cfg(feature = "blocking")]
+    use straumr_tls::tls::{
+        AlertDescription, CertificateVerifier, Error, PeerCertificates, ServerConfig, ServerPolicy,
+        VerifierError,
+    };
     use straumr_tls::{
-        tls::{
-            AlertDescription, CertificateVerifier, Error, Identity, PeerCertificates, ServerConfig,
-            ServerPolicy, SigningKey, VerifierError,
-        },
+        tls::{Identity, SigningKey},
         x509::{Certificate, Time, Validity},
     };
 
@@ -491,15 +494,18 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "blocking")]
     fn refusal(e: &io::Error) -> Option<AlertDescription> {
         Some(Error::of(e)?.certificate()?.alert())
     }
 
     /// Takes as long as it takes the executor to notice.
+    #[cfg(feature = "blocking")]
     struct Slow {
         asked: async_channel::Sender<mpsc::Sender<()>>,
         verdict: Result<(), AlertDescription>,
     }
+    #[cfg(feature = "blocking")]
     impl CertificateVerifier for Slow {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             let (reply, noticed) = mpsc::channel();
@@ -516,6 +522,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "blocking")]
     async fn dial(address: std::net::SocketAddr) -> crate::socket::Socket {
         use crate::{Cutoff, Driver, socket};
         let long = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
@@ -526,6 +533,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "blocking")]
     fn connect(
         policy: &TlsPolicy,
         offer: &[&[u8]],
@@ -661,6 +669,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "blocking")]
     fn blocking_verifier_leaves_the_executor_alone() {
         for verdict in [Ok(()), Err(AlertDescription::UnknownCa)] {
             let (asked, questions) = async_channel::unbounded();
@@ -748,6 +757,7 @@ mod tests {
     /// The rule of the client policy reaches a handshake whomever is trusted, and that of a
     /// factory stays through everything that can be set over it.
     #[test]
+    #[cfg(feature = "blocking")]
     fn issuers_are_judged_by_the_client_policy_alone() {
         use straumr_crypto::{
             ec::{CurveId, EcdsaPrivateKey},
@@ -911,6 +921,7 @@ mod tests {
 
     #[cfg(feature = "system-trust")]
     #[test]
+    #[cfg(feature = "blocking")]
     fn system_trust_refuses_a_stranger() {
         straumr_test_support::on_test_machine(
             "tls::tests::system_trust_refuses_a_stranger",

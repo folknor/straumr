@@ -151,17 +151,7 @@ impl Scene {
             let home = Home::current(Driver::Tokio).unwrap();
             let total = Cutoff::after(home.clock().unwrap(), total);
             let host = OriginHost::from_parts(straumr_http_core::Scheme::Http, host, "/").unwrap();
-            let mut call = Connecting {
-                hop: History {
-                    origin: Arc::new(host.url().origin()),
-                    progress: None,
-                    earlier: Default::default(),
-                    lost: None,
-                },
-                stage: None,
-                connects: Arc::default(),
-                dial: None,
-            };
+            let mut call = Connecting::new(host.url().origin());
             let route = Route::Configured(None);
             client
                 .acquire(&host, &total, &home, route, after, &mut call)

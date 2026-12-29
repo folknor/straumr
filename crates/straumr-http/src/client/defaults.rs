@@ -40,169 +40,23 @@ fn bytes(n: u64) -> String {
     format!("{} bytes", count(n))
 }
 
-/// What the code has. Every field is named, so that a new one is added here.
+mod inventory;
+
 fn actual() -> Vec<Row> {
-    let Config {
-        limits,
-        clock,
-        protocol,
-        connect_timeout,
-        head_timeout,
-        idle_timeout,
-        total_timeout,
-        continue_timeout,
-        dial,
-        ping_interval,
-        ping_timeout,
-        idle_pool,
-        max_connections_per_host,
-        addresses,
-        connector,
-        redirects,
-        replay,
-        scheme_policy,
-        wire_limit,
-        decode,
-        decoded_limit,
-        user_agent,
-    } = Config::default();
-    let ClientLimits {
-        origins: OriginCount(origins),
-        request_fields,
-        url_bytes,
-        request_field_bytes,
-        h1_response_head_bytes,
-        h1_response_fields,
-        interim,
-        h2_response_header_list_size,
-        h1_read_ahead: ReadAheadBytes(h1_read_ahead),
-        h2_streams: StreamCount(h2_streams),
-        h2_stream_window: StreamWindow(h2_stream_window),
-        h2_connection_window: ConnectionWindow(h2_connection_window),
-        buffered_body,
-        connections: ConnectionCount(connections),
-        pending_dials: PendingDialCount(pending_dials),
-    } = limits;
-    let crate::DialOptions {
-        resolver,
-        dns,
-        attempt_delay,
-        keepalive,
-    } = dial;
-    assert_eq!(connector.concrete_type(), std::any::type_name::<Direct>());
-    assert!(dns.shares_with(&crate::socket::DnsPool::default()));
-    assert_eq!(dns.capacity(), crate::socket::tuning::DEFAULT_LOOKUPS);
-    assert_eq!(protocol, ProtocolPolicy::default());
-    assert_eq!(redirects, Redirect::default());
-    assert_eq!(replay, Replay::default());
-    assert_eq!(scheme_policy, SchemePolicy::default());
-    assert!(clock.is_none() && resolver.is_none() && user_agent.is_none());
-    assert!(addresses.is_empty());
-    let protocol = match protocol {
-        ProtocolPolicy::Http1 => "HTTP/1.1",
-        ProtocolPolicy::NegotiateHttp2OverTls => "HTTP/2 by ALPN",
-        ProtocolPolicy::Http2PriorKnowledgeOnHttp => "HTTP/2 by ALPN or prior knowledge",
-    };
-    let redirects = match redirects {
-        Redirect::Manual => "manual",
-        Redirect::SameOrigin(_) => "same origin",
-        Redirect::Follow(_) => "followed",
-    };
-    let replay = match replay {
-        Replay::Never => "never",
-        Replay::StaleConnection => "once",
-    };
-    let scheme_policy = match scheme_policy {
-        SchemePolicy::Any => "any HTTP or HTTPS origin",
-        SchemePolicy::HttpsOnly => "HTTPS",
-        SchemePolicy::HttpsOrLoopback => "HTTPS or loopback",
-    };
-    let idle_pool = idle_pool.map_or_else(
-        || "no reuse".to_owned(),
-        |pool| {
-            format!(
-                "{}, up to {} idle connections per host",
-                time(pool.timeout.get()),
-                pool.max_per_host
-            )
-        },
-    );
-    let per_host = max_connections_per_host;
-    [
-        ("limits", "`ClientLimits::default()`".to_owned()),
-        (
-            "clock",
-            "system clock for blocking, current runtime clock for Tokio".to_owned(),
-        ),
-        ("protocol", protocol.to_owned()),
-        ("connect_timeout", time(connect_timeout.get())),
-        ("head_timeout", time(head_timeout)),
-        ("idle_timeout", time(idle_timeout)),
-        ("total_timeout", time(total_timeout)),
-        ("continue_timeout", time(continue_timeout)),
-        ("dial", "`DialOptions::default()`".to_owned()),
-        ("ping_interval", time(ping_interval.get())),
-        ("ping_timeout", time(ping_timeout.get())),
-        ("idle_pool", idle_pool),
-        (
-            "max_connections_per_host",
-            format!("{per_host} across the {connections} total connections allowed by default"),
-        ),
-        ("addresses", "empty".to_owned()),
-        ("connector", "direct".to_owned()),
-        ("redirects", redirects.to_owned()),
-        ("replay", replay.to_owned()),
-        ("scheme_policy", scheme_policy.to_owned()),
-        ("wire_limit", bytes(wire_limit.0)),
-        (
-            "decode",
-            if decode { "enabled" } else { "disabled" }.to_owned(),
-        ),
-        ("decoded_limit", bytes(decoded_limit.0)),
-        ("user_agent", "none".to_owned()),
-        ("limits.origins", count(origins as u64)),
-        ("limits.request_fields", count(request_fields as u64)),
-        ("limits.url_bytes", bytes(url_bytes as u64)),
-        (
-            "limits.request_field_bytes",
-            bytes(request_field_bytes as u64),
-        ),
-        (
-            "limits.h1_response_head_bytes",
-            bytes(h1_response_head_bytes as u64),
-        ),
-        (
-            "limits.h1_response_fields",
-            count(h1_response_fields as u64),
-        ),
-        ("limits.interim", count(interim.into())),
-        (
-            "limits.h2_response_header_list_size",
-            bytes(h2_response_header_list_size.into()),
-        ),
-        ("limits.h1_read_ahead", bytes(h1_read_ahead as u64)),
-        ("limits.h2_streams", count(h2_streams.into())),
-        ("limits.h2_stream_window", bytes(h2_stream_window.into())),
-        (
-            "limits.h2_connection_window",
-            bytes(h2_connection_window.into()),
-        ),
-        ("limits.buffered_body", bytes(buffered_body.0)),
-        (
-            "limits.connections",
-            format!("{connections} total, with {per_host} per host by default"),
-        ),
-        ("limits.pending_dials", count(pending_dials as u64)),
-        ("dial.resolver", "none".to_owned()),
-        (
-            "dial.dns",
-            format!("the {} that are shared", dns.capacity()),
-        ),
-        ("dial.attempt_delay", time(attempt_delay)),
-        ("dial.keepalive", time(keepalive)),
-    ]
-    .map(|(name, default)| (name.to_owned(), default))
-    .into()
+    use inventory::Value;
+    inventory::settings()
+        .into_iter()
+        .map(|(name, value)| {
+            let rendered = match value {
+                Value::Bytes(n) => bytes(n),
+                Value::Count(n) => count(n),
+                Value::Time(t) => time(t),
+                Value::PositiveTime(t) => time(t.get()),
+                Value::Description(text) => text,
+            };
+            (name.to_owned(), rendered)
+        })
+        .collect()
 }
 
 /// The table under its heading.

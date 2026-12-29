@@ -171,23 +171,25 @@ pub(super) async fn race<T>(
     }
 }
 
-#[cfg(all(test, feature = "blocking"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Clock;
-    use std::{net::TcpListener, sync::Arc};
+    use std::sync::Arc;
 
     fn connection() -> ClientConnection {
         ClientConnection::next(crate::ClientPurpose::Application)
     }
     fn long() -> Cutoff {
-        Cutoff::after(Driver::Blocking.clock(), Duration::from_secs(60))
+        Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(60))
     }
 
     /// A connect that is still under way is not one that succeeded, which
     /// Windows makes easy to confuse.
     #[test]
+    #[cfg(feature = "blocking")]
     fn a_dead_address_gives_way() {
+        use std::net::TcpListener;
         straumr_test_support::watched(straumr_test_support::patience(), || {
             let live = TcpListener::bind("127.0.0.1:0").unwrap();
             let closed = straumr_test_support::ClosedPort::new();
@@ -220,6 +222,10 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn address_families_alternate_in_resolver_order() {
         let a = |s: &str| s.parse().unwrap();
         assert_eq!(
             interleave(vec![
