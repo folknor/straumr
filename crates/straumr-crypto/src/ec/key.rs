@@ -51,6 +51,20 @@ impl core::fmt::Debug for EcdsaSignature {
     }
 }
 
+/// A message digest tagged by the algorithm also used for RFC 6979.
+pub struct Prehash<D: Digest>(D::Output);
+impl<D: Digest> Prehash<D> {
+    /// Computes the digest of a complete message.
+    pub fn digest(message: &[u8]) -> Self {
+        Self(D::digest(message))
+    }
+    /// The caller asserts that this value is the output of D on the intended
+    /// message. Only its width can be established from an external digest.
+    pub fn from_external(output: D::Output) -> Self {
+        Self(output)
+    }
+}
+
 fn read_secret(curve: CurveId, octets: &[u8]) -> Result<SecretOn, Error> {
     Ok(on_curve!(make curve => SecretOn,
         SecretScalar::from_be_bytes(octets).ok_or(Error::InvalidKey)?))
@@ -121,16 +135,23 @@ impl EcPublicKey {
 
     /// Verifies `sig` over `msg`, hashing with `D`.
     pub fn verify<D: Digest>(&self, msg: &[u8], sig: &EcdsaSignature) -> Result<(), Error> {
-        self.verify_prehash(D::digest(msg).as_ref(), sig)
+        self.verify_prehash(&Prehash::<D>::digest(msg), sig)
     }
 
     /// Verifies `sig` over an already-computed message digest `prehash`. Unlike
-    /// signing, verification takes no hash type parameter - it only reduces
+    /// signing, verification only reduces
     /// `prehash` to the curve order's bit length. See
     /// [`EcdsaPrivateKey::sign_prehash`].
-    pub fn verify_prehash(&self, prehash: &[u8], sig: &EcdsaSignature) -> Result<(), Error> {
+    pub fn verify_prehash<D: Digest>(
+        &self,
+        prehash: &Prehash<D>,
+        sig: &EcdsaSignature,
+    ) -> Result<(), Error> {
+        self.verify_digest_bytes(prehash.0.as_ref(), sig)
+    }
+    fn verify_digest_bytes(&self, bytes: &[u8], sig: &EcdsaSignature) -> Result<(), Error> {
         on_curve!(both PointOn(&self.0), SignatureOn(&sig.0),
-            |c, key, sig| ecdsa::verify(c, key, prehash, sig),
+            |c, key, sig| ecdsa::verify(c, key, bytes, sig),
             else Err(Error::Verification))
     }
 }
@@ -180,16 +201,14 @@ impl EcdsaPrivateKey {
 
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
     pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<EcdsaSignature, RngError> {
-        self.sign_prehash::<D>(D::digest(msg).as_ref())
+        self.sign_prehash::<D>(&Prehash::<D>::digest(msg))
     }
 
     /// Signs an already-computed message digest (e.g. a SHA-256 over a TLS
     /// transcript, an X.509 TBS, or a JWS signing input), deriving the nonce
     /// per RFC 6979.
     ///
-    /// `D` is the hash used for the RFC 6979 nonce derivation - pass the same
-    /// hash that produced `prehash` so the deterministic nonce (and thus the
-    /// signature) matches [`sign::<D>`](Self::sign) and the RFC 6979 vectors.
+    /// The same digest D drives RFC 6979 and hashes the message.
     /// `prehash` is reduced to the curve order's bit length internally, so a
     /// digest wider than the order (e.g. SHA-512 on P-256) is truncated per
     /// SEC1 / FIPS 186-5.
@@ -205,13 +224,19 @@ impl EcdsaPrivateKey {
     /// attacker-influenced bytes that are not such a digest can enable forgery
     /// at the application layer. Prefer [`sign`](Self::sign) whenever the full
     /// message is available.
-    pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<EcdsaSignature, RngError> {
+    pub fn sign_prehash<D: Digest>(
+        &self,
+        prehash: &Prehash<D>,
+    ) -> Result<EcdsaSignature, RngError> {
+        self.sign_digest_bytes::<D>(prehash.0.as_ref())
+    }
+    fn sign_digest_bytes<D: Digest>(&self, bytes: &[u8]) -> Result<EcdsaSignature, RngError> {
         // No check, unlike for RSA, and no added randomness, unlike for ML-DSA: a decision,
         // which `docs/security.md` states among the trade-offs. Randomness would be a
         // policy that the caller names, never a consequence of there being a source: the
         // same certificate comes out the same each time.
         Ok(EcdsaSignature(
-            on_curve!(with SecretOn(&self.0) => SignatureOn, |c, d| ecdsa::sign::<D, _, _>(c, d, prehash)?),
+            on_curve!(with SecretOn(&self.0) => SignatureOn, |c, d| ecdsa::sign::<D, _, _>(c, d, bytes)?),
         ))
     }
 }

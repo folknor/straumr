@@ -60,10 +60,10 @@ fn fixed_backends_match_generic() {
         for len in [0usize, 20, 33, 64] {
             let h = rand_bytes(&mut st, len);
             // Raw signature, two nonce hashes.
-            let sig = sk.sign_prehash::<Sha256>(&h).unwrap();
+            let sig = sk.sign_digest_bytes::<Sha256>(&h).unwrap();
             let raw = ecdsa::sign::<Sha256, _, _>(&P256_ENGINE, &scalar, &h).unwrap();
             assert_eq!(halves(&sig), limbs(&raw), "sign len {len}");
-            let sig512 = sk.sign_prehash::<Sha512>(&h).unwrap();
+            let sig512 = sk.sign_digest_bytes::<Sha512>(&h).unwrap();
             let raw = ecdsa::sign::<Sha512, _, _>(&P256_ENGINE, &scalar, &h).unwrap();
             assert_eq!(halves(&sig512), limbs(&raw), "sign/SHA-512 len {len}");
             // Verification verdicts.
@@ -106,13 +106,13 @@ fn fixed_backends_match_generic() {
                     unreachable!()
                 };
                 assert_eq!(
-                    pk.verify_prehash(msg, cand),
+                    pk.verify_digest_bytes(msg, cand),
                     ecdsa::verify(&P256_ENGINE, &point, msg, raw),
                     "verify case {i} len {len}"
                 );
             }
-            assert!(pk.verify_prehash(&h, &sig).is_ok());
-            assert!(pk.verify_prehash(&h, &neg_s).is_ok());
+            assert!(pk.verify_digest_bytes(&h, &sig).is_ok());
+            assert!(pk.verify_digest_bytes(&h, &neg_s).is_ok());
         }
     }
 }

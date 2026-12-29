@@ -90,7 +90,10 @@ fn a_secret_in_the_verification_is_reported() {
             let mut digest = crate::hash::sha256(NOT_THE_KEY);
             hide(&mut digest);
             key.public_key()
-                .verify_prehash(&digest, &signature)
+                .verify_prehash(
+                    &crate::ec::Prehash::<crate::hash::Sha256>::from_external(digest),
+                    &signature,
+                )
                 .unwrap();
         },
     );

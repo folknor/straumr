@@ -27,7 +27,7 @@ mod x25519;
 
 pub(crate) use curve25519::selected_kernel as x25519_selected_kernel;
 pub use curves::CurveId;
-pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature};
+pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature, Prehash};
 pub use parameters::EcParameterFormat;
 pub use x25519::{X25519Error, X25519PrivateKey, X25519PublicKey};
 

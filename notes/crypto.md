@@ -45,12 +45,6 @@ Use one declaration per curve with marker, limb count, parameter data, OID, natu
 
 The fixed-width side has the same representation issue. `ec/values.rs` distinguishes `Scalar<C,L>`, `Affine<C,L>`, `Product<C,L>` and `Signature<C,L>`. At `ec/ecdsa.rs::CurveArith` this becomes `Uint<L>`, pairs of them, and five same-typed arguments to `double_mul_x_eq_vartime`. Both P-256 modules alias `Fe` to `Uint<4>`, including for order arithmetic. The generic engine's `Point<L>` carries width alone. Carry curve, field versus order and plain versus Montgomery form through the engine interface. Keep a residue that may be zero distinct from a checked nonzero scalar. The double multiplication should take public verification inputs and an affine point. Keep the raw words inside the specialization.
 
-## ALG-030 - A prehash does not say which digest made it
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ec/key.rs::{sign_prehash,verify_prehash}` take arbitrary byte slices. Signing separately names the digest used for nonce derivation. `sign<D>` immediately erases the type of `D::digest(msg)`. Use `Prehash<D>` wrapping `D::Output` with constructors from a digest computation and an explicitly asserted external digest. The marker matters even for equal output widths. An external constructor can establish width and record the caller's assertion, never prove how the bytes were obtained. Preserve intentional arbitrary-width tests in `ec/key/tests.rs` against the inner conversion primitive. If independent nonce and message digests remain a supported operation, make both choices explicit.
-
 ## ALG-032 - The form of a SEC 1 point is worked out in many places
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

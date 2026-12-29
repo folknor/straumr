@@ -61,26 +61,25 @@ fn rfc6979_p256_sample() {
 // (digest wider than the order, truncated per FIPS 186-5).
 #[test]
 fn sign_prehash_matches_message_signing() {
-    use crate::hash::Digest;
     let mut rng = crate::test_util::drbg(b"prehash-ec", b"n");
     for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
         let sk = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let msg = b"prehash equivalence";
         let from_msg = sk.sign::<Sha256>(msg).unwrap();
         let from_hash = sk
-            .sign_prehash::<Sha256>(Sha256::digest(msg).as_ref())
+            .sign_prehash::<Sha256>(&crate::ec::Prehash::<Sha256>::digest(msg))
             .unwrap();
         assert_eq!(from_msg.r_bytes(), from_hash.r_bytes());
         assert_eq!(from_msg.s_bytes(), from_hash.s_bytes());
         // verify_prehash accepts a signature made over the message, and the
         // message-hashing verify accepts a signature made over the prehash.
         let pk = sk.public_key();
-        pk.verify_prehash(Sha256::digest(msg).as_ref(), &from_msg)
+        pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(msg), &from_msg)
             .unwrap();
         pk.verify::<Sha256>(msg, &from_hash).unwrap();
         // A different prehash must not verify.
         assert!(
-            pk.verify_prehash(Sha256::digest(b"other").as_ref(), &from_msg)
+            pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(b"other"), &from_msg)
                 .is_err()
         );
     }
@@ -88,7 +87,7 @@ fn sign_prehash_matches_message_signing() {
     let d = from_hex_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &d).unwrap();
     let sig = sk
-        .sign_prehash::<Sha256>(Sha256::digest(b"sample").as_ref())
+        .sign_prehash::<Sha256>(&crate::ec::Prehash::<Sha256>::digest(b"sample"))
         .unwrap();
     assert_eq!(
         sig.r_bytes(),
@@ -221,7 +220,7 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
     };
     for &curve in CurveId::ALL {
         let params = curve.to_ec_parameters_der();
-        let alg = key_algorithm(curve);
+        let alg = crate::keys::Codec::ec(curve);
         let width = curve.order_len();
         let public = |scalar: u8| {
             EcdsaPrivateKey::from_bytes(curve, &[scalar])
@@ -305,7 +304,7 @@ fn ec_private_key_optional_fields_are_validated() {
         encode_sequence(&body)
     };
     let pkcs8 = |inner: Vec<u8>| {
-        let algid = key_algorithm(CurveId::P256);
+        let algid = crate::keys::Codec::ec(CurveId::P256);
         encode_sequence(&[encode_integer(&[0]), algid, encode_octet_string(&inner)].concat())
     };
 
@@ -622,7 +621,7 @@ fn sec1_version_encoding_errors_keep_the_der_cause() {
     for body in [&[][..], &[0, 1]] {
         let version = encode_tlv(tag::INTEGER, body);
         let sec1 = encode_sequence(&[&version[..], &scalar, &parameters].concat());
-        let pkcs8 = crate::keys::pkcs8::encode(&key_algorithm(curve), &sec1);
+        let pkcs8 = crate::keys::pkcs8::encode(&crate::keys::Codec::ec(curve), &sec1);
         let cause = Some(Error::Der(crate::der::Error::Malformed));
         assert_eq!(EcdsaPrivateKey::from_sec1_der(&sec1).err(), cause);
         assert_eq!(EcdsaPrivateKey::from_pkcs8_der(&pkcs8).err(), cause);

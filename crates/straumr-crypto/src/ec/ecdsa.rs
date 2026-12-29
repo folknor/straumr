@@ -272,13 +272,12 @@ mod tests {
 
     #[test]
     fn sign_prehash_matches_message() {
-        use crate::hash::Digest;
         // sign_prehash::<Sha256>(SHA256("sample")) reproduces the RFC 6979
         // vector and equals sign::<Sha256>("sample"); verify_prehash agrees.
         let sk = priv_key();
         let by_msg = sk.sign::<Sha256>(b"sample").unwrap();
         let by_hash = sk
-            .sign_prehash::<Sha256>(Sha256::digest(b"sample").as_ref())
+            .sign_prehash::<Sha256>(&crate::ec::Prehash::<Sha256>::digest(b"sample"))
             .unwrap();
         assert_eq!(by_msg, by_hash);
         assert_eq!(
@@ -286,10 +285,10 @@ mod tests {
             fe_from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
         );
         let pk = sk.public_key();
-        pk.verify_prehash(Sha256::digest(b"sample").as_ref(), &by_msg)
+        pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(b"sample"), &by_msg)
             .unwrap();
         assert!(
-            pk.verify_prehash(Sha256::digest(b"other").as_ref(), &by_msg)
+            pk.verify_prehash(&crate::ec::Prehash::<Sha256>::digest(b"other"), &by_msg)
                 .is_err()
         );
     }
@@ -441,10 +440,17 @@ mod tests {
             let pk = sk.public_key();
             let msg = [i as u8, (i >> 8) as u8, 0xA5, 0x5A];
             let digest = Sha256::digest(&msg);
-            let sig = sk.sign_prehash::<Sha256>(digest.as_ref()).unwrap();
+            let sig = sk
+                .sign_prehash(&crate::ec::Prehash::<Sha256>::from_external(digest))
+                .unwrap();
 
             let agree = |sig: &Signature, digest: &[u8]| {
-                let vt = pk.verify_prehash(digest, sig).is_ok();
+                let vt = pk
+                    .verify_prehash(
+                        &crate::ec::Prehash::<Sha256>::from_external(digest.try_into().unwrap()),
+                        sig,
+                    )
+                    .is_ok();
                 let ct = verify_ct_reference(&pk, digest, sig);
                 assert_eq!(vt, ct, "vartime/ct verdict mismatch (iteration {i})");
                 vt
