@@ -99,20 +99,6 @@ Group `dead`, `search_end`, per-exchange last waits and the pause on read backpr
 
 # Offloaded work
 
-## CLI-057 - A result can be put twice, taken twice, or never come
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Later<T>::put(&self, ...)` has only a debug assertion against replacement. The same type supports many readers of one result and a single taker of an `Option` with `expect("taken only here")` in both `run` and `Places::take`. Generic `peek` and `wait` run their closures under the ranked lock. Today's root callers inspect or clone and the other callers take. The signature permits a second producer, a second taker, or arbitrary work under that lock. Also `run` calls `settle` before fulfilling the promise and outside the catch around `work`. If settlement unwinds, the detached thread ends and the caller still owns a permanently empty promise. Current settlers are a no-op and root publication.
-
-Separate a consuming sender and single receiver from a shared result cell with a cloneable handle. Give sender drop a terminal outcome, including during settlement failure. Move result processing outside the lock. Ownership can enforce the cardinalities. Test a panicking settler and a cancelled root leader with remaining joiners.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`offload::Later<T>` supports both shared observation in `tls/roots.rs` and single-consumer moves in `run` and `Places::take`. The latter add an inner Option and rely on "taken only here". Split the interfaces into a shared completion and a consuming receiver with a unique publisher. Keep the wake batching and iterative return of a permit when its next recipient vanishes. Keep the dedicated thread for DNS and root loading independent of both the socket runtime and the blocking upload adapter.
-
-One latent liveness issue is worth recording. `run` catches the work panic, then calls `settle` before publishing the outcome. Its source contract forbids a settlement panic. If that contract is broken, the waiting side retains the empty cell and has no producer-gone outcome. The current DNS callback is empty and the root callback settles a claim. I found no demonstrated failure in those callers. A publisher drop outcome would make this guarantee local to the primitive. Preserve publication, permit return, wake and diagnostic ordering even on that path.
-
 ## CLI-058 - Loads of roots have a limit with an exception, and nobody sees them wait
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

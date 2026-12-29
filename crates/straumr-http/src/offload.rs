@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     io, mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, Weak},
+    sync::Arc,
     task::{Context, Poll},
     thread,
 };
@@ -32,7 +32,7 @@ use straumr_diagnostics::{NamedThread, gather};
 ///
 /// Once the thread has started the work runs to its end, also if this is dropped. It has the
 /// place until then. `settle` is told what came of it, or nothing after a panic, before
-/// anybody is woken, and must not panic. It is dropped unused if there is no thread.
+/// anybody is woken, and its panic also goes to the caller. It is dropped unused if there is no thread.
 ///
 /// A logger can need what this is for, such as the roots of a policy, and nobody but this thread
 /// can give it to it. So events of the work, or that there is no thread, are told once all of that is done, unless
@@ -42,16 +42,21 @@ pub(crate) async fn run<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     settle: impl FnOnce(Option<&T>) + Send + 'static,
 ) -> io::Result<T> {
-    let done = Arc::new(Later::default());
-    let promise = Arc::clone(&done);
+    let (promise, done) = channel();
     let body = move || {
         // panic: goes to whoever waits. If nobody does, `Contained` drops it.
         let (outcome, events) = gather(|| catch_unwind(AssertUnwindSafe(work)));
         // Whoever gathers has them by the time that it has the outcome.
         let events = events.forward();
         let all = Together::begin();
-        settle(outcome.as_ref().ok());
-        promise.put(Contained::new(Some(outcome)));
+        let outcome = match catch_unwind(AssertUnwindSafe(|| settle(outcome.as_ref().ok()))) {
+            Ok(()) => outcome,
+            Err(panic) => {
+                discard(outcome);
+                Err(panic)
+            }
+        };
+        promise.put(Contained::new(outcome));
         drop(place);
         drop(all);
         events.deliver();
@@ -65,17 +70,70 @@ pub(crate) async fn run<T: Send + 'static>(
     drop(all);
     refusal.deliver();
     started?;
-    let outcome: thread::Result<T> = done
-        .wait(|outcome: &mut Contained<Option<_>>| outcome.take().expect("taken only here"))
-        .await?;
-    // panic: goes on in the task that asked.
+    let mut result: Contained<thread::Result<T>> = done.take().await?;
+    // Leave a harmless payload in the containment guard.
+    let outcome = mem::replace(&mut *result, Err(Box::new(())));
     Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
 }
 
-/// A value that is not there yet.
-pub(crate) struct Later<T>(LaterLock<Held<T>>);
+struct Later<T>(LaterLock<Held<T>>);
+pub(crate) struct Sender<T>(Option<Arc<Later<T>>>);
+struct Receiver<T>(Arc<Later<T>>);
+
+fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    let cell = Arc::new(Later::default());
+    (Sender(Some(cell.clone())), Receiver(cell))
+}
+
+impl<T> Sender<T> {
+    fn publish(mut self, value: T) -> Arc<Later<T>> {
+        let cell = self.0.take().unwrap();
+        cell.complete(Some(value));
+        cell
+    }
+
+    pub(crate) fn put(self, value: T) {
+        self.publish(value);
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0.take() {
+            cell.complete(None);
+        }
+    }
+}
+
+impl<T> Receiver<T> {
+    async fn take(self) -> io::Result<T> {
+        self.0.ready().await?;
+        let value = self.0.0.lock().value.take();
+        value.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+pub(crate) struct Shared<T>(Arc<Later<Arc<T>>>);
+
+pub(crate) fn shared<T>() -> (Sender<Arc<T>>, Arc<Shared<T>>) {
+    let (send, recv) = channel();
+    (send, Arc::new(Shared(recv.0)))
+}
+
+impl<T> Shared<T> {
+    pub(crate) fn peek(&self) -> Option<Option<Arc<T>>> {
+        let held = self.0.0.lock();
+        held.complete.then(|| held.value.clone())
+    }
+
+    pub(crate) async fn wait(&self) -> io::Result<Option<Arc<T>>> {
+        self.0.ready().await?;
+        Ok(self.0.0.lock().value.clone())
+    }
+}
 
 struct Held<T> {
+    complete: bool,
     value: Option<T>,
     /// One for each wait that was polled and is not over, with that of its last poll.
     waiting: BTreeMap<u64, CallerWaker>,
@@ -85,6 +143,7 @@ struct Held<T> {
 impl<T> Default for Later<T> {
     fn default() -> Self {
         Self(LaterLock::new(Held {
+            complete: false,
             value: None,
             waiting: BTreeMap::new(),
             next: 0,
@@ -93,28 +152,21 @@ impl<T> Default for Later<T> {
 }
 
 impl<T> Later<T> {
-    /// To be called once.
-    pub(crate) fn put(&self, value: T) {
+    fn complete(&self, value: Option<T>) {
         let mut held = self.0.lock();
-        debug_assert!(held.value.is_none());
-        held.value = Some(value);
+        held.complete = true;
+        held.value = value;
         let waiting = mem::take(&mut held.waiting);
         drop(held);
         handoff(waiting.into_values());
     }
 
-    /// `look` runs under the lock, here and in [`wait`](Self::wait), so it only takes or clones
-    /// what is there.
-    pub(crate) fn peek<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
-        self.0.lock().value.as_ref().map(look)
-    }
-
-    pub(crate) async fn wait<R>(&self, mut look: impl FnMut(&mut T) -> R) -> io::Result<R> {
+    async fn ready(&self) -> io::Result<()> {
         let mut wait = Waiting {
             later: self,
             id: None,
         };
-        std::future::poll_fn(|cx| wait.poll(cx, &mut look)).await
+        std::future::poll_fn(|cx| wait.poll(cx)).await
     }
 }
 
@@ -124,16 +176,11 @@ struct Waiting<'a, T> {
 }
 
 impl<T> Waiting<'_, T> {
-    fn poll<R>(
-        &mut self,
-        cx: &Context<'_>,
-        look: &mut impl FnMut(&mut T) -> R,
-    ) -> Poll<io::Result<R>> {
+    fn poll(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
         let mut waker = Some(CallerWaker::new(cx.waker()));
         let mut held = self.later.0.lock();
-        let found = held.value.as_mut().map(look);
-        let result = if let Some(value) = found {
-            Poll::Ready(Ok(value))
+        let result = if held.complete {
+            Poll::Ready(Ok(()))
         } else if self.id.is_none() && held.waiting.len() >= WAITERS {
             Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()))
         } else {
@@ -169,7 +216,7 @@ struct Queue {
     free: usize,
     limit: usize,
     next: u64,
-    waiting: BTreeMap<u64, Weak<Later<Option<Place>>>>,
+    waiting: BTreeMap<u64, Sender<Place>>,
 }
 
 /// The right to run. Dropped, it is the next one's.
@@ -207,7 +254,8 @@ impl Places {
         struct Registration<'a>(&'a Places, u64);
         impl Drop for Registration<'_> {
             fn drop(&mut self) {
-                self.0.0.lock().waiting.remove(&self.1);
+                let sender = self.0.0.lock().waiting.remove(&self.1);
+                drop(sender);
             }
         }
         let (mine, _registration) = {
@@ -219,25 +267,22 @@ impl Places {
             if queue.waiting.len() >= queue.limit {
                 return Err(io::ErrorKind::QuotaExceeded.into());
             }
-            let mine = Arc::new(Later::default());
+            let (send, mine) = channel();
             queue.next += 1;
             let id = queue.next;
-            queue.waiting.insert(id, Arc::downgrade(&mine));
+            queue.waiting.insert(id, send);
             (mine, Registration(self, id))
         };
         // Report only after admission and outside the queue lock.
         queued();
-        mine.wait(|place| place.take().expect("taken only here"))
-            .await
+        mine.take().await
     }
 
     /// Who gets a place that is given back. If nobody waits it is free.
-    fn next(&self) -> Option<Arc<Later<Option<Place>>>> {
+    fn next(&self) -> Option<Sender<Place>> {
         let mut queue = self.0.lock();
-        while let Some((_, next)) = queue.waiting.pop_first() {
-            if let Some(next) = next.upgrade() {
-                return Some(next);
-            }
+        if let Some((_, next)) = queue.waiting.pop_first() {
+            return Some(next);
         }
         queue.free += 1;
         None
@@ -248,10 +293,10 @@ impl Drop for Place {
     fn drop(&mut self) {
         while let Some(places) = self.0.take() {
             let Some(next) = places.next() else { return };
-            next.put(Some(Self(Some(places))));
+            let next = next.publish(Self(Some(places)));
             // If that one has given up meanwhile, the place is here again.
             let back = Arc::into_inner(next).and_then(|later| later.0.into_inner().value);
-            self.0 = back.flatten().and_then(|mut place| place.0.take());
+            self.0 = back.and_then(|mut place| place.0.take());
         }
     }
 }
@@ -270,6 +315,26 @@ mod tests {
     };
     use straumr_base::Lock;
     use straumr_test_support::{eventually, patience, watched};
+
+    #[test]
+    fn lost_sender_and_panicking_settler_finish_the_wait() {
+        let (sender, receiver) = channel::<()>();
+        drop(sender);
+        assert_eq!(
+            block_on(receiver.take()).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let places = Places::new(1);
+        let place = places.try_take().unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            block_on(run(place, || (), |_| panic!("settlement")))
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"settlement")
+        );
+        assert!(places.try_take().is_some());
+    }
 
     type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -302,8 +367,8 @@ mod tests {
             let places = Places::new(1);
             let (release, hold) = mpsc::channel::<()>();
             let (tell, told) = mpsc::channel();
-            let settled = Arc::new(Later::default());
-            let own = (Arc::clone(&places), Arc::clone(&settled));
+            let (settle, settled) = channel();
+            let own = (Arc::clone(&places), settled);
             // It waits for what `settle` says, which comes first of the three.
             inside(async move {
                 let (places, settled) = own;
@@ -312,11 +377,11 @@ mod tests {
                     hold.recv().unwrap();
                     assert!(works, "the work");
                 };
-                let settle = Arc::clone(&settled);
+
                 let settle = move |outcome: Option<&()>| settle.put(outcome.is_some());
                 let mut done = Box::pin(run(place, work, settle));
                 assert!(poll_once(&mut done).await.is_none());
-                let settled = settled.wait(|settled| *settled).await.unwrap();
+                let settled = settled.take().await.unwrap();
                 let done = AssertUnwindSafe(poll_once(done));
                 let done = futures_lite::FutureExt::catch_unwind(done).await;
                 let done = done.ok().map(|done| done.unwrap().is_ok());
@@ -353,12 +418,12 @@ mod tests {
     fn cancellation_reclaims_both_queues_with_a_stalled_worker() {
         let places = Places::new(1);
         let _held = places.try_take().unwrap();
-        let load = Later::<()>::default();
+        let (_sender, load) = shared::<()>();
         block_on(async {
             let mut joins = Vec::new();
             let mut waits = Vec::new();
             for _ in 0..WAITERS {
-                let mut join = Box::pin(load.wait(|_| ()));
+                let mut join = Box::pin(load.wait());
                 let mut wait = Box::pin(places.take());
                 assert!(poll_once(&mut join).await.is_none());
                 assert!(poll_once(&mut wait).await.is_none());
@@ -366,13 +431,13 @@ mod tests {
                 waits.push(wait);
             }
             assert_eq!(
-                load.wait(|_| ()).await.unwrap_err().kind(),
+                load.wait().await.unwrap_err().kind(),
                 io::ErrorKind::QuotaExceeded
             );
             assert!(matches!(places.take().await,Err(e) if e.kind()==io::ErrorKind::QuotaExceeded));
         });
         assert!(places.0.lock().waiting.is_empty());
-        assert!(load.0.lock().waiting.is_empty());
+        assert!(load.0.0.lock().waiting.is_empty());
     }
 
     #[test]
@@ -424,17 +489,17 @@ mod tests {
                 panic!("a waker")
             }
         }
-        let later = Arc::new(Later::default());
-        let mut broken = Box::pin(later.wait(|n: &mut u8| *n));
+        let (sender, later) = shared::<u8>();
+        let mut broken = Box::pin(later.wait());
         let waker = Arc::new(Panics).into();
         let poll = broken.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(poll.is_pending());
         let (tell, told) = mpsc::channel();
         let own = Arc::clone(&later);
-        inside(async move { tell.send(own.wait(|n| *n).await.unwrap()).unwrap() });
-        later.put(7);
+        inside(async move { tell.send(*own.wait().await.unwrap().unwrap()).unwrap() });
+        sender.put(Arc::new(7));
         assert_eq!(told.try_recv(), Ok(7));
-        assert_eq!(block_on(broken).unwrap(), 7);
+        assert_eq!(*block_on(broken).unwrap().unwrap(), 7);
     }
 
     /// Only the waker of the last poll is kept, and none once nobody waits.
@@ -446,8 +511,8 @@ mod tests {
                 panic!("nothing to wake for")
             }
         }
-        let later = Later::<()>::default();
-        let mut wait = Box::pin(later.wait(|()| ()));
+        let (_sender, later) = shared::<()>();
+        let mut wait = Box::pin(later.wait());
         let tasks = [(); 2].map(|()| Arc::new(Unasked));
         for task in &tasks {
             let waker = Arc::clone(task).into();

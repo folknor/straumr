@@ -11,7 +11,7 @@
 //! comes of it.
 use crate::{
     locks::RootsLock,
-    offload::{self, Later, Places},
+    offload::{self, Places, Sender, Shared},
 };
 use std::{
     io,
@@ -23,7 +23,7 @@ static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socke
 
 /// One load, for everybody who came before it was over. `None` if nothing came of it, not even
 /// a failure to load: its caller gave up before it began, there was no thread, or it panicked.
-type Attempt = Later<Option<Result<RootCertStore, RootsError>>>;
+type Attempt = Shared<Result<RootCertStore, RootsError>>;
 
 /// Shared by a policy and its clones, and by no other policy: one that is made after the
 /// roots have changed must not get what a load before that has read.
@@ -44,21 +44,7 @@ enum Turn {
 }
 
 /// The duty to say what comes of an attempt.
-struct Claim(Option<Arc<Attempt>>);
-
-impl Claim {
-    fn settle(&mut self, outcome: Option<Result<RootCertStore, RootsError>>) {
-        if let Some(attempt) = self.0.take() {
-            attempt.put(outcome);
-        }
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        self.settle(None);
-    }
-}
+type Claim = Sender<Arc<Result<RootCertStore, RootsError>>>;
 
 impl Configured {
     fn within(places: Arc<Places>) -> Self {
@@ -72,15 +58,16 @@ impl Configured {
         let mut current = self.current.lock();
         if let Some(attempt) = &*current
             && attempt
-                .peek(|outcome| matches!(outcome, Some(Ok(_))))
+                .peek()
+                .map(|outcome| outcome.is_some_and(|o| o.is_ok()))
                 .unwrap_or(true)
         {
             return Turn::Join(Arc::clone(attempt));
         }
-        let attempt = Arc::<Attempt>::default();
+        let (claim, attempt) = offload::shared();
         let before = current.replace(Arc::clone(&attempt));
         // From here on somebody can wait for it, whatever becomes of this caller.
-        let claim = Claim(Some(attempt));
+
         drop(current);
         // Its failure has a cause, which can be anybody's.
         drop(before);
@@ -97,13 +84,17 @@ impl Configured {
         loop {
             match self.turn() {
                 Turn::Join(attempt) => {
-                    if let Some(outcome) = attempt.wait(|outcome| outcome.clone()).await? {
-                        return outcome.map_err(io::Error::from);
+                    if let Some(outcome) = attempt.wait().await? {
+                        return (*outcome).clone().map_err(io::Error::from);
                     }
                 }
-                Turn::Begin(mut claim) => {
+                Turn::Begin(claim) => {
                     let place = self.places.take().await?;
-                    let settle = move |outcome: Option<&_>| claim.settle(outcome.cloned());
+                    let settle = move |outcome: Option<&_>| {
+                        if let Some(result) = outcome.cloned() {
+                            claim.put(Arc::new(result));
+                        }
+                    };
                     let outcome = offload::run(place, load, settle).await?;
                     return outcome.map_err(io::Error::from);
                 }
