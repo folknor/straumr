@@ -390,7 +390,8 @@ impl<S> TlsStream<S> {
             // it still holds, such as the rest of a record that was given up.
             // Dropping it ends the connection.
             s.finish(port)?;
-            if s.ending == Ending::Open {
+            if matches!(s.ending, Ending::Open | Ending::Closing) {
+                s.ending = Ending::Closing;
                 port.alone();
                 s.ending = match port.output(|cx| W::close(&mut s.io, cx)) {
                     Ok(()) => Ending::Closed,

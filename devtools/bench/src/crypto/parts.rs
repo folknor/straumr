@@ -25,6 +25,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let part = args.choice("part", &["chacha20", "poly1305", "both"])?;
     let message_bytes = args.u64("message")?;
     let bytes = args.u64("bytes")?;
+    args.finish()?;
     let messages = whole_units(bytes, message_bytes, "--bytes")?;
     let len = to_usize("message", message_bytes)?;
     let mut phases = Phases::start(markers);

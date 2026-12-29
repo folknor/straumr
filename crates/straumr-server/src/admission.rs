@@ -9,7 +9,7 @@ mod door;
 mod hall;
 #[cfg(all(feature = "tokio", feature = "web"))]
 pub(crate) use door::Position;
-pub(crate) use door::{Admitted, Arrival, Door, ListenerNumbers, Origin, Step};
+pub(crate) use door::{AcceptedSocket, Admitted, Arrival, Door, ListenerNumbers, Origin, Step};
 #[cfg(test)]
 pub(crate) use hall::Stop;
 pub(crate) use hall::{Change, Drain, Driver, Hall, Registry, Seat, Term, Why};

@@ -73,7 +73,7 @@ impl Pool {
             preferred,
             after,
         };
-        let claim = if preferred == Protocol::Http2 && !origin.fell_back(&route) {
+        let claim = if origin.shares(&route) {
             Claim::Newcomer
         } else {
             Claim::Any

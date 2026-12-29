@@ -310,7 +310,14 @@ mod tests {
             (Duration::from_secs(40_000), true),
             (Duration::from_secs(60), true),
         ] {
-            let socket = prepare(addr, Keepalive::new(keepalive)).unwrap();
+            let socket = prepare(addr, Keepalive::new(keepalive));
+            if on && !Keepalive::SUPPORTS_IDLE {
+                let error = socket.unwrap_err();
+                assert_eq!(error.io().unwrap().kind(), io::ErrorKind::Unsupported);
+                assert!(matches!(error, DialError::Local(_)));
+                continue;
+            }
+            let socket = socket.unwrap();
             assert_eq!(socket.keepalive().unwrap(), on, "{keepalive:?}");
         }
     }

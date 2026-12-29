@@ -220,7 +220,9 @@ impl<S> Shared<S> {
         if !matches!(parked.admission, Admission::Vacant) {
             return Err(Error::Protocol(WsError::OutputFull));
         }
-        // A validated Close always fits its reserved headroom.
+        // OwnedCloseFrame already checked the code and reason, in that order,
+        // and fits the Close headroom. Only the writer checks initiation
+        // for this role, so a server's 1010 refusal can still be deferred.
         match message {
             Message::Close(_) => {}
             _ if Item::Message(message).size(self.role, &self.limits) as u64

@@ -151,6 +151,19 @@ impl Drop for Worker {
     }
 }
 
+/// On the deadline wake a completed observation wins. The caller chooses
+/// whether it needs just the process exit or also the end of stderr.
+pub(crate) fn wait_outcome(enough: bool, late: bool) -> Option<crate::transport::Close> {
+    use crate::transport::Close;
+    if enough {
+        Some(Close::Finished)
+    } else if late {
+        Some(Close::Expired)
+    } else {
+        None
+    }
+}
+
 /// Record a read of standard error, and return whether it was the last.
 ///
 /// The observer and the waker are somebody else's code, which can ask here again.
@@ -232,6 +245,8 @@ pub(crate) fn observe(
             }
             known
         }
+        // Yield to the scheduler so cancellation and deadlines still run.
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => known,
         Err(error) => {
             let failure = PipeFailure::untold(PipeOp::Wait, error);
             known.observation = Observation::Failed(failure.clone());
@@ -718,6 +733,42 @@ mod tests {
         let message = state.failure().message;
         assert!(message.as_bytes().starts_with(b"fifteen letters\n"));
         assert_eq!(message.as_bytes().len(), STDERR_TAIL);
+    }
+
+    #[test]
+    fn exit_and_interruption_on_the_deadline_wake() {
+        use crate::transport::Close;
+        let clock = straumr_test_support::HandClock::new();
+        let until = straumr_time::Deadline::after(clock.time(), Duration::from_secs(1));
+        let state = KnownLock::new(ProcessFailure::default());
+        clock.advance(Duration::from_secs(1));
+        let late = until.passed(clock.time());
+        let waiting = observe(&state, || Err(io::ErrorKind::Interrupted.into()));
+        assert!(matches!(
+            wait_outcome(waiting.has_ended(), late),
+            Some(Close::Expired)
+        ));
+        drop(waiting);
+        let exited = observe(&state, || Ok(Some(ExitStatus::default())));
+        assert!(matches!(
+            wait_outcome(exited.has_ended(), late),
+            Some(Close::Finished)
+        ));
+        assert!(matches!(
+            wait_outcome(exited.is_complete(), late),
+            Some(Close::Expired)
+        ));
+    }
+
+    #[test]
+    fn interrupted_observation_is_retried_on_the_next_turn() {
+        let state = KnownLock::new(ProcessFailure::default());
+        assert!(!observe(&state, || Err(io::ErrorKind::Interrupted.into())).has_ended());
+        assert!(observe(&state, || Ok(Some(ExitStatus::default()))).has_ended());
+        let state = KnownLock::new(ProcessFailure::default());
+        assert!(!observe(&state, || Err(io::ErrorKind::Interrupted.into())).has_ended());
+        let _disposition = retire(&state);
+        drop(observe(&state, || unreachable!()));
     }
 
     #[test]

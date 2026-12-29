@@ -105,7 +105,7 @@ pub fn generate(args: &mut Args, report: &mut Report) -> Outcome {
     args.finish()?;
     let written = stage(&out, build)?;
     report.put("files_written", written);
-    report.put("out", out.display());
+    report.text("out", out.display());
     Ok(())
 }
 
@@ -806,4 +806,22 @@ fn peer_fixture_failure_preserves_originals() {
     assert_eq!(std::fs::read(out.join("a")).unwrap(), b"old");
     stage(&out, |dir, _| write(dir, "a", b"new")).unwrap();
     assert_eq!(std::fs::read(out.join("a")).unwrap(), b"new");
+}
+
+#[test]
+fn peer_fixture_usage_preserves_originals() {
+    let root = straumr_test_support::Scratch::new("fixture-usage");
+    let file = root.path().join("existing");
+    std::fs::write(&file, b"original").unwrap();
+    let mut args = Args::parse(&[
+        "--out".into(),
+        root.path().into(),
+        "--typo".into(),
+        "yes".into(),
+    ])
+    .unwrap();
+    assert!(generate(&mut args, &mut Report::default()).is_err());
+    assert_eq!(args.failure_code(), 2.into());
+    assert_eq!(std::fs::read(file).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }

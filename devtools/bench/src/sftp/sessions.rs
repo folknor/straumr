@@ -83,11 +83,12 @@ struct Churn {
 /// Runs `sftp-session`.
 pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
-    let opener = Opener::take(args, report)?;
+    let mut opener = Opener::take(args, report)?;
     let sessions = args.bounded("sessions", 1, u64::from(u32::MAX))?;
     let concurrency = args.bounded("concurrency", 1, 256)?;
     let beside = args.bounded("beside", 0, 256)?;
     let closing = args.choice("beside-as", &["idle", "closing"])? == "closing";
+    args.finish()?;
     if !sessions.is_multiple_of(concurrency) {
         return Err(args.reject("--sessions must be a multiple of --concurrency"));
     }
@@ -96,6 +97,7 @@ pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         Transport::Io if beside == 0 => std::path::PathBuf::new(),
         Transport::Io => return Err(args.reject("--beside is for --transport process")),
     };
+    opener.start_clock()?;
     report.put("sessions", sessions);
     report.put("concurrency", concurrency);
     report.put("beside", beside);
@@ -152,6 +154,7 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let driver = Driver::take(args, report)?;
     let server = sftp_server(args)?;
     let count = args.bounded("sessions", 1, 256)?;
+    args.finish()?;
     let mut holders = Holders::listen(count)?;
     let address = holders.address.clone();
     let command = || stubborn_command(&server, &address);

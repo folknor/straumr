@@ -172,7 +172,8 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
         let config = ureq::Agent::config_builder().timeout_global(Some(patience()));
         let agent = TlsConnector::new(&tls)
             .unwrap()
-            .agent(straumr_tls::UreqRouting::Builder, config);
+            .agent(straumr_tls::UreqRouting::Builder, config)
+            .unwrap();
         let error = agent.get("http://origin.test/").call().unwrap_err();
         assert!(matches!(error, ureq::Error::StatusCode(403)), "{error:?}");
         let error = agent.get("https://origin.test/").call().unwrap_err();

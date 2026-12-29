@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     task::{Context, Poll},
 };
 use straumr_diagnostics::{Event, report};
@@ -42,7 +42,7 @@ impl Call {
 /// A proxy that forwards, for as long as the connection.
 pub(crate) struct Forwarding {
     pub(crate) login: Forward,
-    pub(crate) taken: Arc<AtomicBool>,
+    pub(crate) taken: Arc<super::Writing>,
     /// With the target that the connection was opened for.
     pub(crate) call: Call,
 }

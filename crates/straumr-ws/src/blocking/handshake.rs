@@ -149,7 +149,7 @@ fn before(end: Deadline, clock: &dyn Clock) -> io::Result<()> {
 
 impl<S: Punctual> RefusingIo for By<'_, S> {
     fn goodbye(&mut self) -> io::Result<()> {
-        match self.call(Way::Write, S::say_goodbye) {
+        match self.call(Way::Write, |stream| stream.say_goodbye(false)) {
             Poll::Ready(done) => done,
             Poll::Pending => unreachable!("blocking call"),
         }

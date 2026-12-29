@@ -99,6 +99,7 @@ fn route_failure_cause(fault: RouteFault<'_>) -> ProxyRouteFailure {
             // Not known here, so nobody is blamed.
             (source, _) => Cause::Io(source.io().map_or(io::ErrorKind::Other, io::Error::kind)),
         },
+        R::BlockingSetup(error) => Cause::LocalSocket(error.kind()),
         R::Stream(error) => {
             // What the socket said, before a timeout that ended the stream got
             // another kind for whoever would go on after one.

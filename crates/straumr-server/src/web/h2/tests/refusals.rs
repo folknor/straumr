@@ -18,6 +18,7 @@ fn a_431_also_needs_confirmation() {
     };
     client.send_request(&parts, true).unwrap();
     let mut conn = Conn::new(Start {
+        timed_sources: true,
         app: &app,
         cfg: Config::default(),
         http2: Http2::default().try_max_header_list_size(64).unwrap(),
@@ -142,14 +143,22 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
 fn h2_an_oversized_request_without_a_place_is_refused() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    for full in [true, false] {
-        let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
-        conn.engine = low_list_limit();
+    for (full, declared) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut cfg = clocked();
+        cfg.exchange.limits = cfg.exchange.limits.with_max_body(BodyLimit(1));
+        let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+        if !declared {
+            conn.engine = low_list_limit();
+        }
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let sink = crate::EventSink::new(tx);
         conn.whose.events = sink.weak();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        let stream = client.send_request(&parts(Method::GET), true).unwrap();
+        let request = RequestParts {
+            fields: &[HeaderField::new(b"content-length", b"2")],
+            ..parts(Method::POST)
+        };
+        let stream = client.send_request(&request, false).unwrap();
         conn.input = client.output().to_vec().into();
         client.consume_output(usize::MAX);
         // Synchronous work that goes on for a request that is gone.
@@ -332,4 +341,101 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             assert_eq!(events.try_iter().count(), usize::from(leaves));
         }
     }
+}
+
+#[test]
+fn refusal_head_failure_is_reported_before_reset() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    let sink = crate::EventSink::new(tx);
+    conn.whose.events = sink.weak();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let id = client.send_request(&parts(Method::GET), true).unwrap();
+    conn.engine = low_list_limit();
+    conn.input = client.output().to_vec().into();
+    digest(&mut conn, &mut crate::web::drive::memory_link());
+    let mut stream = conn.streams.remove(&id.value()).unwrap();
+    stream.head = None;
+    stream.block.clear();
+    let invalid = Response::new(FinalStatus::BAD_REQUEST).header("bad name", "value");
+    conn.refusal_head(&mut stream, invalid, Some(&Method::GET));
+    conn.keep(id, stream);
+    assert!(conn.fill());
+    assert_eq!(
+        read(&mut client, conn.engine.output()),
+        [(id.value(), Err(ErrorCode::INTERNAL_ERROR))]
+    );
+    let told: Vec<_> = events.try_iter().collect();
+    let [
+        crate::ListenerEvent::Failure {
+            phase: Phase::Head, ..
+        },
+        crate::ListenerEvent::Failure {
+            phase: Phase::Response,
+            cause: crate::FailureCause::Internal,
+            error,
+            ..
+        },
+    ] = &told[..]
+    else {
+        panic!("{told:?}")
+    };
+    assert!(error.get_ref().unwrap().is::<crate::UsageError>());
+}
+
+#[test]
+fn final_head_supersedes_a_pending_continue() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let id = client.send_request(&parts(Method::POST), false).unwrap();
+    conn.input = client.output().to_vec().into();
+    digest(&mut conn, &mut crate::web::drive::memory_link());
+    let stream = conn.streams.get_mut(&id.value()).unwrap();
+    stream.continue_due = true;
+    stream.head =
+        Some(ResponseHead::new(&Method::POST, &Response::new(FinalStatus::OK), None).unwrap());
+    assert!(conn.fill());
+    assert_eq!(
+        read(&mut client, conn.engine.output()),
+        [
+            (id.value(), Ok(200)),
+            (id.value(), Err(ErrorCode::NO_ERROR))
+        ]
+    );
+}
+
+#[test]
+fn interim_send_failure_retains_the_engine_error() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    let sink = crate::EventSink::new(tx);
+    conn.whose.events = sink.weak();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let id = client.send_request(&parts(Method::POST), false).unwrap();
+    // Inject a disagreement between the driver and engine about the open streams.
+    let mut stream = conn.track(id, BodyFraming::Chunked, PriorityParams::default(), false);
+    stream.continue_due = true;
+    conn.keep(id, stream);
+    assert!(conn.fill());
+    assert!(conn.streams.is_empty());
+    let crate::ListenerEvent::Failure {
+        phase: Phase::Response,
+        cause: crate::FailureCause::Internal,
+        error,
+        ..
+    } = events.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        error.get_ref().unwrap().downcast_ref::<SendError>(),
+        Some(SendError::UnknownStream)
+    ));
+    assert!(events.try_recv().is_err());
 }

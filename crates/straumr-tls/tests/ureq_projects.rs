@@ -51,6 +51,7 @@ fn agent(config: ConfigBuilder<ureq::typestate::AgentScope>, tls: TlsConnector) 
         straumr_tls::UreqRouting::Direct,
         config.ip_family(ureq::config::IpFamily::Ipv4Only),
     )
+    .unwrap()
 }
 
 // Deliberately bypass the named resolver and dial stages and SOCKS.
@@ -987,7 +988,9 @@ fn ureq_projects_errors_and_trust() {
     assert!(matches!(UreqFailure::of(&error), Some(UreqFailure::Io(_))));
 
     // An agent of the connector's own says that it was the connection, or the lookup.
-    let client = trusting_a_stranger().agent(straumr_tls::UreqRouting::Direct, config());
+    let client = trusting_a_stranger()
+        .agent(straumr_tls::UreqRouting::Direct, config())
+        .unwrap();
     let url = format!("https://{addr}/");
     let error = client.get(&url).call().unwrap_err();
     assert!(
@@ -996,7 +999,9 @@ fn ureq_projects_errors_and_trust() {
         "{error:?}"
     );
     let family = config().ip_family(ureq::config::IpFamily::Ipv6Only);
-    let elsewhere = trusting_a_stranger().agent(straumr_tls::UreqRouting::Direct, family);
+    let elsewhere = trusting_a_stranger()
+        .agent(straumr_tls::UreqRouting::Direct, family)
+        .unwrap();
     let error = elsewhere.get(&url).call().unwrap_err();
     assert!(
         matches!(UreqFailure::of(&error), Some(UreqFailure::Lookup(None))),
@@ -1178,3 +1183,46 @@ fn ureq_observer_panic_reaches_the_request() {
 #[path = "ureq_projects/budget.rs"]
 mod budget;
 use budget::measured_connect;
+
+#[test]
+fn zero_buffers_are_refused_before_dial_or_handshake() {
+    use straumr_tls::{UreqBuffer, UreqRouting};
+    use ureq::unversioned::{resolver::Resolver, transport::time};
+    for (input, output, expected) in [(0, 1024, UreqBuffer::Input), (1024, 0, UreqBuffer::Output)] {
+        let check = |error: Error| {
+            assert!(
+                matches!(UreqFailure::of(&error), Some(UreqFailure::ZeroBuffer(b)) if b == expected),
+                "{error:?}"
+            );
+        };
+        let tls = || trusting_a_stranger().on_handshake(|_| panic!("unexpected handshake"));
+        let bad = || config().input_buffer_size(input).output_buffer_size(output);
+        check(tls().agent(UreqRouting::Direct, bad()).unwrap_err());
+        let url = "https://127.0.0.1/";
+        let agent = tls().agent(UreqRouting::Direct, config()).unwrap();
+        check(
+            agent
+                .get(url)
+                .config()
+                .input_buffer_size(input)
+                .output_buffer_size(output)
+                .build()
+                .call()
+                .unwrap_err(),
+        );
+        let resolver = loopback::Loopback;
+        let details = ConnectionDetails {
+            uri: &url.parse().unwrap(),
+            addrs: resolver.empty(),
+            config: &bad().build(),
+            request_level: false,
+            resolver: &resolver,
+            now: time::Instant::now(),
+            timeout: NextTimeout::default(),
+            current_time: Arc::new(time::Instant::now),
+            run_connector: Arc::new(|_| panic!("unexpected dial")),
+            register_shutdown: Arc::new(|_| Ok(())),
+        };
+        check(tls().connect(&details, None::<()>).unwrap_err());
+    }
+}

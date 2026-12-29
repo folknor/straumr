@@ -74,8 +74,8 @@ pub(crate) mod scheduling {
     /// one which is there as a whole can come in one read and need no longer buffer than itself.
     pub(crate) const DRIVER_READ_CHUNK: usize = RECORD_HEADER_LEN + MAX_FRAGMENT;
 
-    /// Plaintext a driver accepts per write call: one record, so a slow peer
-    /// holds the writer back after at most one record of new output.
+    /// Maximum plaintext bytes accepted per driver write after draining prior output.
+    /// The peer's record size limit can split this chunk across many records.
     pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
 
     /// Wire bytes a session may have been fed before a driver that waits for a
@@ -249,6 +249,12 @@ pub(crate) const MAX_RECORD_SIZE_LIMIT: u16 = {
     assert!(limit <= u16::MAX as usize);
     limit as u16
 };
+
+/// Bound the queue and the total work added to one synchronous key log
+/// call, even if each write queues another line.
+pub(super) const KEY_LOG_BATCH_EXTRA: usize = 64;
+/// Interrupted writes retried per line, including a recovery separator.
+pub(super) const KEY_LOG_RETRIES: usize = 8;
 
 /// Received transport bytes a driver allows without any application data
 /// coming out of them. Tickets and key updates cost the peer little and give

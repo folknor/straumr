@@ -48,6 +48,8 @@ pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 pub(crate) const NM_ATTEMPTS: usize = 2;
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) const NM_BATCH: usize = 64;
 pub(crate) const SOCKS_ADDRESSES: usize = 4;
 #[cfg(any(
     all(unix, any(test, not(target_os = "macos"))),

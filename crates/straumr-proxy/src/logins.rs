@@ -93,8 +93,11 @@ struct Entry {
 impl Entry {
     /// The state of the login, unless its credentials are not to be sent.
     fn usable(&self, login: &Login) -> Result<State> {
-        if login.state == State::Refused || self.nonces.is_exhausted() {
+        if login.state == State::Refused {
             return Err(Error::REMEMBERED);
+        }
+        if self.nonces.is_exhausted() {
+            return Err(Error::DigestRenewalExhausted { remembered: true });
         }
         Ok(login.state)
     }
@@ -187,15 +190,13 @@ impl Logins {
         list.push((key, std::sync::Arc::<_>::clone(&entry)));
         Ok(Some(entry))
     }
-    pub fn refused(&self, proxy: &Proxy) -> bool {
-        let Some(credentials) = remembered(proxy) else {
-            return false;
-        };
+    pub fn blocked(&self, proxy: &Proxy) -> Option<Error> {
+        let credentials = remembered(proxy)?;
         self.list
             .lock()
             .iter()
             .find(|(key, _)| &key.address == proxy.address() && &key.login == credentials)
-            .is_some_and(|(_, entry)| entry.check().is_err())
+            .and_then(|(_, entry)| entry.check().err())
     }
     pub fn refusal_count(&self) -> usize {
         self.list
@@ -267,8 +268,7 @@ impl Logins {
                     max_backoff,
                     entry: Arc::clone(&entry),
                     holder,
-                    pending: false,
-                    watched: None,
+                    delivery: Delivery::Local(AtomicBool::new(false)),
                 }
             });
             if self.has(proxy, &entry)? {
@@ -369,12 +369,38 @@ pub(crate) struct Permit {
     entry: Arc<Entry>,
     /// The number of the turn, while nobody else may try this password.
     holder: Option<Holder>,
-    /// The password was sent and nothing has come back yet.
-    pending: bool,
-    /// The same where somebody else writes it: whether the stream can have taken any of
-    /// the request with the password in it.
-    watched: Option<Arc<AtomicBool>>,
+    delivery: Delivery,
 }
+enum Delivery {
+    Local(AtomicBool),
+    #[cfg(feature = "http-connector")]
+    Forward(Arc<AtomicBool>),
+}
+impl Delivery {
+    fn flag(&self) -> &AtomicBool {
+        match self {
+            Self::Local(flag) => flag,
+            #[cfg(feature = "http-connector")]
+            Self::Forward(flag) => flag,
+        }
+    }
+}
+
+/// A layer may take plaintext before failing or unwinding. Only pending
+/// and an explicit zero establish that this poll took nothing. Neither
+/// cancels evidence from a previous poll of the message.
+pub(crate) fn sending<E>(
+    flag: &AtomicBool,
+    write: impl FnOnce() -> Poll<std::result::Result<usize, E>>,
+) -> Poll<std::result::Result<usize, E>> {
+    let previous = flag.swap(true, SeqCst);
+    let written = write();
+    if matches!(written, Poll::Pending | Poll::Ready(Ok(0))) {
+        flag.store(previous, SeqCst);
+    }
+    written
+}
+
 impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
@@ -406,26 +432,24 @@ impl Permit {
         write: impl FnOnce() -> Poll<Result<usize>>,
     ) -> Poll<Result<usize>> {
         self.check()?;
-        // Stay conservative if the write unwinds. A poll that took nothing
-        // cannot undo an earlier short write.
-        let previous = std::mem::replace(&mut self.pending, true);
-        let written = write();
-        if !matches!(written, Poll::Ready(Ok(1..))) {
-            self.pending = previous;
-        }
-        written
+        sending(self.delivery.flag(), write)
     }
-    /// The password goes out on a stream that others write to. It is sent once `taken`
-    /// is set.
+    /// Only this exchange owns the registration. Dropping or answering it
+    /// invalidates the stream's weak reference before another can register.
     #[cfg(feature = "http-connector")]
-    pub fn watch(&mut self, taken: Arc<AtomicBool>) {
-        self.watched = Some(taken);
+    pub fn watch(&mut self, slot: &crate::forward::Writing) -> Result<()> {
+        let mut current = slot.lock();
+        if current.upgrade().is_some() {
+            return Err(Error::Misuse(crate::Misuse::OutOfOrder));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        *current = Arc::downgrade(&flag);
+        self.delivery = Delivery::Forward(flag);
+        Ok(())
     }
-    /// The proxy returned a complete reply. Even a reply which leaves the
-    /// password unknown ends the wait for that particular request.
+    /// A complete reply settles this particular message.
     pub fn answered(&mut self) {
-        self.pending = false;
-        self.watched = None;
+        self.delivery = Delivery::Local(AtomicBool::new(false));
     }
     pub fn record(&mut self, verdict: LoginVerdict) {
         match verdict {
@@ -473,11 +497,11 @@ impl Login {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let taken = self
-            .watched
-            .as_ref()
-            .is_some_and(|taken| taken.load(SeqCst));
-        if !self.pending && !taken {
+        let delivery =
+            std::mem::replace(&mut self.delivery, Delivery::Local(AtomicBool::new(false)));
+        let pending = delivery.flag().load(SeqCst);
+        drop(delivery);
+        if !pending {
             return self.pass_turn();
         }
         // The clock is somebody else's. It is not asked under the lock, and if it panics the
@@ -486,6 +510,10 @@ impl Drop for Permit {
         contain(|| now = Some(straumr_time::now(self.clock.as_ref())));
         let turn = self.leave();
         // In one step with the end of the turn: nobody may find that without the pause.
+        enum Pause {
+            Armed(Duration),
+            NoClock,
+        }
         let paused = self.entry.login.change(|login| {
             // A login that has worked is not in doubt: silence after it is that of a
             // slow origin, and must not hold up every other connection.
@@ -493,16 +521,27 @@ impl Drop for Permit {
                 login.doubts = login.doubts.saturating_add(1);
                 let wait = crate::tuning::login::login_delay(login.doubts, self.max_backoff);
                 login.not_before = now.map(|now| Deadline::after(now, wait));
-                wait
+                // A failed clock releases the turn without a deadline. Keep
+                // the doubt for the next delay if the clock recovers.
+                login
+                    .not_before
+                    .map_or(Pause::NoClock, |_| Pause::Armed(wait))
             });
             login.pass(turn);
             paused
         });
-        if let Some(wait) = paused.filter(|wait| !wait.is_zero()) {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff {
-                route: self.route,
-                wait
-            });
+        use straumr_diagnostics::{Event, report};
+        match paused {
+            Some(Pause::Armed(wait)) if !wait.is_zero() => {
+                report!(Event::ProxyPasswordBackoff {
+                    route: self.route,
+                    wait
+                });
+            }
+            Some(Pause::NoClock) if !self.max_backoff.is_zero() => {
+                report!(Event::ProxyPasswordBackoffSkipped { route: self.route });
+            }
+            _ => {}
         }
     }
 }
@@ -555,8 +594,8 @@ mod tests {
             ));
             held.refused();
             drop(held);
-            assert!(logins.refused(&proxy));
-            assert!(!logins.refused(&custom));
+            assert!(logins.blocked(&proxy).is_some());
+            assert!(logins.blocked(&custom).is_none());
             assert!(logins.ask(&custom).await.unwrap().is_none());
         });
     }
@@ -585,13 +624,16 @@ mod tests {
                 second.await,
                 Err(Error::AuthenticationRejected { remembered: true })
             ));
-            assert!(logins.refused(&proxy) && !logins.refused(&other));
+            assert!(logins.blocked(&proxy).is_some() && logins.blocked(&other).is_none());
 
             logins.clear();
             let before = logins.ask(&proxy).await.unwrap().unwrap();
             logins.clear();
             before.refused();
-            assert!(!logins.refused(&proxy), "the refusal came too late");
+            assert!(
+                logins.blocked(&proxy).is_none(),
+                "the refusal came too late"
+            );
 
             // Whoever waited for its turn from before that is told of what came later.
             let old = logins.ask(&proxy).await.unwrap().unwrap();
@@ -617,7 +659,7 @@ mod tests {
                 Poll::Ready(Err(Error::AuthenticationRejected { remembered: true }))
             ));
             drop((b, c));
-            assert!(logins.refused(&proxy));
+            assert!(logins.blocked(&proxy).is_some());
         });
     }
     #[test]
@@ -699,7 +741,7 @@ mod tests {
             for scheme in ["socks4", "socks4a"] {
                 let proxy = Proxy::parse(&format!("{scheme}://u@p")).unwrap();
                 assert!(logins.ask(&proxy).await.unwrap().is_none());
-                assert!(!logins.refused(&proxy));
+                assert!(logins.blocked(&proxy).is_none());
             }
             let proxy = Proxy::parse("socks5h://u:p@p").unwrap();
             assert!(logins.ask(&proxy).await.unwrap().is_some());
@@ -748,11 +790,7 @@ mod tests {
         let logins = system();
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();
         block_on(async {
-            for result in [
-                Poll::Pending,
-                Poll::Ready(Ok(0)),
-                Poll::Ready(Err(Error::Closed)),
-            ] {
+            for result in [Poll::Pending, Poll::Ready(Ok(0))] {
                 let mut permit = logins.ask(&proxy).await.unwrap().unwrap();
                 let entry = Arc::clone(&permit.entry);
                 assert!(permit.poll_send(|| Poll::Pending).is_pending());
@@ -762,6 +800,54 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn failed_or_unwinding_password_writes_are_in_doubt() {
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        for unwind in [false, true] {
+            let logins = system();
+            let mut permit = block_on(logins.ask(&proxy)).unwrap().unwrap();
+            assert!(permit.poll_send(|| Poll::Pending).is_pending());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                permit.poll_send(|| {
+                    assert!(!unwind, "writer panicked");
+                    Poll::Ready(Err(Error::Closed))
+                })
+            }));
+            assert_eq!(result.is_err(), unwind);
+            drop(permit);
+            assert!(block_on(poll_once(logins.ask(&proxy))).is_none());
+        }
+    }
+
+    #[test]
+    fn clock_failure_releases_the_turn_without_promising_a_pause() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let once = Arc::clone(&fail);
+        let clock = straumr_test_support::HandClock::asked(move |_| {
+            assert!(!once.swap(false, SeqCst), "clock failed");
+        });
+        let logins = Logins::new(clock.handle());
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        let mut permit = block_on(logins.ask(&proxy)).unwrap().unwrap();
+        send_byte(&mut permit);
+        let mut next = straumr_test_support::when_woken(logins.ask(&proxy));
+        assert!(block_on(poll_once(&mut next)).is_none());
+        fail.store(true, SeqCst);
+        let (_, events) = straumr_test_support::observed(|| drop(permit));
+        use straumr_diagnostics::Event;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ProxyPasswordBackoffSkipped { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ProxyPasswordBackoff { .. }))
+        );
+        assert!(matches!(block_on(poll_once(next)), Some(Ok(Some(_)))));
+    }
+
     #[test]
     fn silence_after_a_password_slows_the_next() {
         let logins = system();
@@ -865,7 +951,7 @@ mod tests {
                     Err(Error::LoginCapacity)
                 ));
             }
-            assert!((0..LOGIN_CAPACITY).all(|i| logins.refused(&proxy(i))));
+            assert!((0..LOGIN_CAPACITY).all(|i| logins.blocked(&proxy(i)).is_some()));
             assert_eq!(logins.refusal_count(), LOGIN_CAPACITY);
             let custom = proxy(0)
                 .with_header("Proxy-Authorization", "other")
@@ -876,7 +962,7 @@ mod tests {
             assert!(!logins.clear_refusal(&proxy(0)));
             assert_eq!(logins.refusal_count(), LOGIN_CAPACITY - 1);
             assert!(logins.ask(&proxy(LOGIN_CAPACITY)).await.unwrap().is_some());
-            assert!(logins.refused(&proxy(1)));
+            assert!(logins.blocked(&proxy(1)).is_some());
             logins.clear();
             assert!(logins.ask(&proxy(LOGIN_CAPACITY)).await.unwrap().is_some());
         });
@@ -958,7 +1044,7 @@ mod tests {
             for i in 1..2 * LOGIN_SWEEP {
                 logins.ask(&proxy(i + 2000)).await.unwrap();
             }
-            assert!((0..2 * LOGIN_SWEEP).all(|i| logins.refused(&proxy(i))));
+            assert!((0..2 * LOGIN_SWEEP).all(|i| logins.blocked(&proxy(i)).is_some()));
             let same = proxy(1000);
             let mut again = Box::pin(logins.ask(&same));
             assert!(poll_once(&mut again).await.is_none());

@@ -152,7 +152,7 @@ vocabulary! { Rsa {
     EvenModulus => "Rsa.EvenModulus",
     Exponent => "Rsa.Exponent",
     PrimeCount => "Rsa.PrimeCount",
-    MessageTooLong => "Rsa.MessageTooLong",
+    EncodingCapacity => "Rsa.EncodingCapacity",
     InvalidLength => "Rsa.InvalidLength",
     Verification => "Rsa.Verification",
     InvalidKey => "Rsa.InvalidKey",

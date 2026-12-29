@@ -42,7 +42,7 @@ use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::locks::{KnownLock, PipesLock};
 use crate::process::ProcessFailure;
-use crate::session::{Session, next_id};
+use crate::session::{Arrival, Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
@@ -70,6 +70,10 @@ enum Admission {
 #[derive(Default)]
 struct State {
     received: Vec<u8>,
+    /// End offset and writer position of each run of received bytes.
+    spans: Vec<(usize, Arrival)>,
+    /// Allocated only when a read overlaps an unfinished write.
+    offer: Option<Arc<std::sync::OnceLock<u64>>>,
     /// Nothing more will be received. Bytes already received still count.
     read_ended: bool,
     failure: Option<PipeFailure>,
@@ -93,6 +97,49 @@ struct State {
 }
 
 impl State {
+    fn ended(&self, session: &mut Session) -> bool {
+        if self.write_failed {
+            session.retract_sent(self.position());
+        }
+        self.read_ended || self.write_failed && !session.awaits_reply()
+    }
+
+    fn arrival(&mut self) -> Arrival {
+        Arrival {
+            position: self.position(),
+            offer: (self.writing != 0 && !self.write_failed)
+                .then(|| Arc::clone(self.offer.get_or_insert_with(Default::default))),
+        }
+    }
+
+    fn resolve(&mut self, count: usize) {
+        self.written += count as u64;
+        self.writing = 0;
+        if let Some(offer) = self.offer.take() {
+            let _published = offer.set(self.written);
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8], arrival: Arrival) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.received.extend_from_slice(bytes);
+        let end = self.received.len();
+        if let Some((last, previous)) = self.spans.last_mut()
+            && previous.position.confirmed == arrival.position.confirmed
+            && match (&previous.offer, &arrival.offer) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        {
+            *last = end;
+        } else {
+            self.spans.push((end, arrival));
+        }
+    }
+
     fn position(&self) -> crate::session::WriterPosition {
         crate::session::WriterPosition {
             confirmed: self.written,
@@ -148,16 +195,6 @@ impl Shared {
         state.news = true;
         drop(state);
         self.changed.notify_all();
-    }
-
-    /// Whether the writer has failed. It has counted what it got rid of, and the
-    /// rest of what it was handed went nowhere.
-    fn is_mute(&self, session: &mut Session) -> bool {
-        let state = self.lock();
-        if state.write_failed {
-            session.retract_sent(state.position());
-        }
-        state.write_failed
     }
 
     /// Keep the first failure. An error of the caller's own reader or writer can
@@ -223,6 +260,10 @@ impl Shared {
                     state.read_ended = true;
                     if self.1 == PipeOp::WriteInput {
                         // A panicking write might already have delivered its slice.
+                        // Keep that uncertainty for teardown, without confirming a reply.
+                        if let Some(offer) = state.offer.take() {
+                            let _published = offer.set(state.written);
+                        }
                         state.write_failed = true;
                         state.writer_gone = true;
                         state.end_is_told = false;
@@ -249,6 +290,7 @@ impl Shared {
                     0
                 });
             let mut state = self.lock();
+            let arrival = state.arrival();
             while count != 0 && state.received.len() >= RECEIVE_BUFFER && !state.stop {
                 state = self.wait(state);
             }
@@ -256,7 +298,7 @@ impl Shared {
             drop(state);
             // Nobody else adds to it, so there is still room.
             self.fail(failure, |state| {
-                state.received.extend_from_slice(&buf[..count]);
+                state.append(&buf[..count], arrival);
                 state.read_ended = end;
             });
             if end {
@@ -293,7 +335,7 @@ impl Shared {
             if let Err(failure) = self.write_batch(&mut to, &buffer) {
                 // Before the writer is dropped, which can take a while.
                 self.fail(Some(failure), |state| {
-                    state.writing = 0;
+                    state.resolve(0);
                     state.write_failed = true;
                 });
                 break;
@@ -333,17 +375,14 @@ impl Shared {
             }
             let result = to.write(part);
             if matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
-                self.lock().writing = 0;
+                self.tell(|state| state.resolve(0));
                 continue;
             }
             let count = result
                 .and_then(|n| checked_write(n, part.len()))
                 .map_err(|error| PipeFailure::untold(PipeOp::WriteInput, error))?;
             rest = &rest[count..];
-            self.tell(|state| {
-                state.writing = 0;
-                state.written += count as u64;
-            });
+            self.tell(|state| state.resolve(count));
         }
         self.attempt(
             |state| state.stop || state.admission == Admission::Stopped,
@@ -419,7 +458,42 @@ impl Process {
     }
 }
 
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    spans: Vec<(usize, Arrival)>,
+    offset: usize,
+    index: usize,
+}
+
+impl Batch {
+    fn deliver(&mut self, session: &mut Session) -> std::result::Result<(), TransportEnd> {
+        while let Some((end, arrival)) = self.spans.get(self.index) {
+            let mut part = &self.bytes[self.offset..*end];
+            session.receive_at(&mut part, arrival)?;
+            self.offset = *end - part.len();
+            if session.deferred() {
+                return Ok(());
+            }
+            self.index += 1;
+        }
+        self.bytes.clear();
+        self.spans.clear();
+        self.index = 0;
+        self.offset = 0;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Drive {
+    Step,
+    Pump,
+    Inspect,
+}
+
 struct Pipes {
+    batch: Batch,
     id: crate::session::SessionId,
     /// The caller, who waits for `shared` or on the clock of the session.
     sleeper: Sleeper<Arc<Shared>>,
@@ -444,6 +518,7 @@ impl Pipes {
             changed: Default::default(),
         });
         Self {
+            batch: Batch::default(),
             id: session,
             sleeper: Sleeper::new(
                 Arc::clone(&shared),
@@ -492,12 +567,56 @@ impl Pipes {
         })
     }
 
-    /// Whether nothing more can come that anybody waits for.
-    fn is_over(&self, session: &mut Session) -> bool {
-        let state = self.shared.lock();
-        let ended = state.read_ended && state.received.is_empty();
+    /// Decide under one lock whether to drain a batch, wait or end. Never
+    /// deliver a session event under the lock. A batch paused at a racing
+    /// write keeps its place ahead of everything the reader adds meanwhile.
+    fn drive(
+        &mut self,
+        session: &mut Session,
+        mode: Drive,
+    ) -> std::result::Result<bool, TransportEnd> {
+        let mut state = self.shared.lock();
+        let inspect = matches!(mode, Drive::Inspect);
+        let ended = state.ended(session);
+        if inspect && !ended {
+            return Ok(false);
+        }
+        let mut wrote = false;
+        if !inspect {
+            if matches!(mode, Drive::Step) {
+                state.news = false;
+                wrote = std::mem::replace(&mut self.written, state.written) != state.written;
+            }
+            self.shared.hand_over(&mut state, session);
+        }
+        if self.batch.bytes.is_empty() && state.received.is_empty() {
+            return if ended {
+                Err(TransportEnd::Ended)
+            } else {
+                Ok(wrote)
+            };
+        }
+        if inspect && session.awaits_reply() {
+            return Ok(false);
+        }
+        if self.batch.bytes.is_empty() {
+            std::mem::swap(&mut self.batch.bytes, &mut state.received);
+            std::mem::swap(&mut self.batch.spans, &mut state.spans);
+        }
         drop(state);
-        ended || self.shared.is_mute(session) && !session.awaits_reply()
+        self.shared.changed.notify_all();
+        let before = session.completed();
+        self.batch.deliver(session)?;
+        if session.deferred() {
+            return Ok(wrote || session.completed() != before);
+        }
+        if !matches!(mode, Drive::Step) {
+            let state = self.shared.lock();
+            if state.received.is_empty() && state.ended(session) {
+                return Err(TransportEnd::Ended);
+            }
+        }
+        Ok(true)
     }
 
     /// Wait until a thread or the clock has something new, or `cap` of real
@@ -526,25 +645,7 @@ impl Pipes {
             if deadline.passed(self.now()) {
                 return Err(StepError::Deadline);
             }
-            let mut state = self.shared.lock();
-            state.news = false;
-            self.shared.hand_over(&mut state, session);
-            // Progress made since the last call counts, wherever the caller
-            // was when it happened.
-            let wrote = std::mem::replace(&mut self.written, state.written) != state.written;
-            if !state.received.is_empty() {
-                let bytes = std::mem::take(&mut state.received);
-                drop(state);
-                self.shared.changed.notify_all();
-                return session.receive_input(&bytes).map_err(Into::into);
-            }
-            // With a failed write, replies to earlier requests may still come,
-            // and the end of the other pipe follows.
-            drop(state);
-            if self.is_over(session) {
-                return Err(StepError::End(TransportEnd::Ended));
-            }
-            if wrote {
+            if self.drive(session, Drive::Step).map_err(StepError::End)? {
                 return Ok(());
             }
             self.wait(deadline, None);
@@ -561,11 +662,10 @@ impl Pipes {
             let late = deadline.passed(self.now());
             let mut state = self.shared.lock();
             state.news = false;
-            if state.write_failed {
-                return Err(TransportEnd::Ended);
-            }
-            if late {
-                return Ok(crate::transport::Close::Expired);
+            let failed = state.write_failed || state.read_ended && !session.output().is_empty();
+            if let Some(outcome) = crate::transport::close_output(failed, state.writer_gone, late)?
+            {
+                return Ok(outcome);
             }
             self.shared.hand_over(&mut state, session);
             if session.output().is_empty() && state.admission == Admission::Accepting {
@@ -609,14 +709,13 @@ impl Pipes {
                 return true;
             };
             let known = process.observe();
-            if enough(&known) {
-                return true;
-            }
+            let enough = enough(&known);
             // Then only the end of its standard error is missing, which is always told.
             let ended = known.has_ended();
             drop(known);
-            if deadline.passed(self.now()) {
-                return false;
+            if let Some(outcome) = crate::process::wait_outcome(enough, deadline.passed(self.now()))
+            {
+                return matches!(outcome, crate::transport::Close::Finished);
             }
             self.wait(deadline, (!told && !ended).then(|| backoff.next()));
         }
@@ -689,17 +788,7 @@ impl Transport for Pipes {
         _: &mut Context<'_>,
         session: &mut Session,
     ) -> std::result::Result<(), TransportEnd> {
-        let mut state = self.shared.lock();
-        self.shared.hand_over(&mut state, session);
-        let bytes = std::mem::take(&mut state.received);
-
-        drop(state);
-        self.shared.changed.notify_all();
-        session.receive_input(&bytes)?;
-        if self.is_over(session) {
-            return Err(TransportEnd::Ended);
-        }
-        Ok(())
+        self.drive(session, Drive::Pump).map(drop)
     }
 
     fn poll_deadline(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
@@ -724,20 +813,7 @@ impl Transport for Pipes {
     }
 
     fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
-        let mute = self.shared.is_mute(session);
-        let mut state = self.shared.lock();
-        if state.read_ended && state.received.is_empty() {
-            return Some(TransportEnd::Ended);
-        }
-        if session.awaits_reply() || !state.read_ended && !mute {
-            return None;
-        }
-        // The reader runs ahead: it can have seen the end behind bytes that nobody has
-        // asked for.
-        let bytes = std::mem::take(&mut state.received);
-        drop(state);
-        let result = session.receive_input(&bytes);
-        Some(result.map_or_else(Into::into, |()| TransportEnd::Ended))
+        self.drive(session, Drive::Inspect).err()
     }
 
     fn bytes_written(&self) -> u64 {

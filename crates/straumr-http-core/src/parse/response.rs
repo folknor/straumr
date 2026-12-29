@@ -414,7 +414,9 @@ impl fmt::Debug for ParsedResponse<'_> {
 /// it answers (a response to `HEAD` has no body; a 2xx to `CONNECT` is a
 /// tunnel). For an informational head parse the next head after `len`,
 /// except when [`ResponseHead::persistence`] indicates a protocol switch.
-/// Only CONNECT implies a proxy here, since no target is provided.
+/// With a method alone only CONNECT implies a proxy. Pass
+/// [`ResponseContext::proxy`] for absolute-form requests so Proxy-Connection
+/// affects persistence just as it does on the connection.
 /// No [`ClientLeniency`](crate::ClientLeniency) applies, so obsolete line
 /// folding is always [`PeerError::ObsFold`]. Allocates nothing.
 ///

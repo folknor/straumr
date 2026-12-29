@@ -118,7 +118,6 @@ fn questions(text: &str) -> Result<Vec<Question>, Failure> {
 use straumr_bench::procfs::{peak_kib, reset_peak};
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    isolate::enter(args, None)?;
     let work = args.choice("work", &["load", "evaluate"])?;
     let file = args.path("script")?;
     let count = args.u64("count")?;
@@ -126,6 +125,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--count must be positive"));
     }
 
+    isolate::enter(args, None)?;
     let mut phases = Phases::start(markers);
     let text = String::from_utf8(read_fixture(&file)?).map_err(|e| e.to_string())?;
     let questions = questions(&text)?;

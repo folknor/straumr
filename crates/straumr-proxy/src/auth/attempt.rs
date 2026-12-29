@@ -164,7 +164,10 @@ impl Attempt {
         );
         let plan = match (verdict, next) {
             (_, Some(next)) => Ok(Plan::Digest(next)),
-            (LoginVerdict::Refused | LoginVerdict::Exhausted, None) => Err(Error::REFUSED),
+            (LoginVerdict::Exhausted, None) => {
+                Err(Error::DigestRenewalExhausted { remembered: false })
+            }
+            (LoginVerdict::Refused, None) => Err(Error::REFUSED),
             _ if matches!(self, Self::Anonymous(_)) && offers.basic() => Ok(Plan::Basic),
             _ => Err(Error::AuthenticationRequired),
         };

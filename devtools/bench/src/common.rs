@@ -34,6 +34,27 @@ pub const DISTANT: Duration = Duration::from_hours(24);
 
 pub use crate::command::Args;
 
+/// Budget for the planned payload of exact latency samples. Histograms
+/// have fixed storage and do not need this check.
+pub fn sample_budget<T>(args: &mut Args, rounds: u64, per_round: u64) -> Outcome {
+    const BYTES: u64 = 256 << 20;
+    if rounds
+        .checked_mul(per_round)
+        .is_none_or(|n| n > BYTES / size_of::<T>() as u64)
+    {
+        return Err(args.reject("exact latency samples exceed 256 MiB"));
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_samples_reject_overflow_and_excess_storage() {
+    let mut args = Args::parse(&[]).unwrap();
+    assert!(sample_budget::<u64>(&mut args, 1 << 25, 1).is_ok());
+    assert!(sample_budget::<u64>(&mut args, (1 << 25) + 1, 1).is_err());
+    assert!(sample_budget::<Duration>(&mut args, 2, u64::MAX).is_err());
+}
+
 /// One-based nearest rank in thousandths. An empty sample has no rank.
 pub fn rank(n: u64, per_mille: u64) -> Option<u64> {
     assert!((1..=1000).contains(&per_mille));
@@ -113,20 +134,25 @@ pub fn counters(
 /// A key given twice is a bug in the instrument and fails it.
 #[derive(Default)]
 pub struct Report {
-    lines: Vec<(String, String)>,
+    lines: Vec<(String, String, bool)>,
 }
 
 impl Report {
     /// Keep the original display precision of measured decimal quantities.
     pub fn put(&mut self, key: &str, value: impl std::fmt::Display) {
-        self.lines.push((key.to_owned(), value.to_string()));
+        self.lines.push((key.to_owned(), value.to_string(), false));
+    }
+
+    /// Labels retain their spelling and type even when they look numeric.
+    pub fn text(&mut self, key: &str, value: impl std::fmt::Display) {
+        self.lines.push((key.to_owned(), value.to_string(), true));
     }
 
     fn frame(&self) -> Result<String, Failure> {
         use std::fmt::Write as _;
         let mut seen = std::collections::BTreeSet::new();
         let mut block = String::from("@straumr-v1 begin\n");
-        for (key, value) in &self.lines {
+        for (key, value, label) in &self.lines {
             if key.is_empty()
                 || key.len() > 128
                 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -139,12 +165,10 @@ impl Report {
             if value.contains(['\n', '\r', '\0']) {
                 return Err(format!("invalid value for {key}"));
             }
-            let text = matches!(
-                key.as_str(),
-                "fixture" | "out" | "scheme" | "protocol" | "window_sizes"
-            ) || value
-                .strip_prefix('0')
-                .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            let text = *label
+                || value
+                    .strip_prefix('0')
+                    .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit));
             let tag = match value.parse::<f64>() {
                 _ if text => 's',
                 Ok(n) if n.is_finite() => 'n',
@@ -187,11 +211,12 @@ fn peer_report_rejects_invalid_fields_before_printing() {
     }
     let mut r = Report::default();
     r.put("id", "001");
+    r.text("label", "123");
     r.put("path", "a=b");
     r.put("n", 2);
     assert_eq!(
         r.frame().unwrap(),
-        "@straumr-v1 begin\n@straumr-v1 s id=001\n@straumr-v1 s path=a=b\n@straumr-v1 n n=2\n@straumr-v1 end 3\n"
+        "@straumr-v1 begin\n@straumr-v1 s id=001\n@straumr-v1 s label=123\n@straumr-v1 s path=a=b\n@straumr-v1 n n=2\n@straumr-v1 end 4\n"
     );
     r.put("n", 3);
     assert!(r.frame().is_err());
@@ -338,7 +363,7 @@ impl<'a> Phases<'a> {
             report.put("window_allocated_bytes", allocated.bytes);
             report.put("window_peak_bytes", allocated.peak_bytes);
             report.put("window_retained_bytes", allocated.retained_bytes);
-            report.put("window_sizes", sizes.made());
+            report.text("window_sizes", sizes.made());
         }
     }
 }

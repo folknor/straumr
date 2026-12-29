@@ -1606,6 +1606,7 @@ name = "straumr-fuzz-engine"
 version = "0.0.0"
 dependencies = [
  "straumr-base",
+ "straumr-test-support",
  "straumr-time",
 ]
 
@@ -1617,7 +1618,6 @@ dependencies = [
  "async-compression",
  "async-io",
  "async-net",
- "blocking",
  "bytes",
  "crc32fast",
  "errno",

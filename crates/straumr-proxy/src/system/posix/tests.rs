@@ -109,18 +109,34 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
 #[test]
 fn missing_proxy_sections_do_not_shift_later_methods() {
     let ids = ["port", "vpn", "wifi"];
-    assert_eq!(with_proxy(&ids, "\nauto\n\nnone\n"), ["vpn"]);
-    assert_eq!(with_proxy(&ids, "none\n\n\nauto\n"), ["wifi"]);
-    assert_eq!(with_proxy(&ids, "\n\nauto\n"), ["wifi"]);
-    assert_eq!(with_proxy(&ids, "\n\nauto\n\nnone\n"), ["vpn"]);
+    assert_eq!(with_proxy(&ids, "\nauto\n\nnone\n").unwrap(), ["vpn"]);
+    assert_eq!(with_proxy(&ids, "none\n\n\nauto\n").unwrap(), ["wifi"]);
+    assert_eq!(with_proxy(&ids, "\n\nauto\n").unwrap(), ["wifi"]);
+    assert_eq!(with_proxy(&ids, "\n\nauto\n\nnone\n").unwrap(), ["vpn"]);
 }
 
 #[test]
 fn active_methods_follow_profile_order() {
     let ids = ["bridge", "vpn", "wifi"];
-    assert_eq!(with_proxy(&ids, "none\n\nauto\n\nauto\n"), ["vpn", "wifi"]);
-    assert!(with_proxy(&ids, "\n\n--\n\nnone\n").is_empty());
-    assert_eq!(with_proxy(&ids, "new\n\nauto\n"), ["bridge", "vpn"]);
+    assert_eq!(
+        with_proxy(&ids, "none\n\nauto\n\nauto\n").unwrap(),
+        ["vpn", "wifi"]
+    );
+    assert!(with_proxy(&ids, "\n\n--\n\nnone\n").unwrap().is_empty());
+    assert_eq!(
+        with_proxy(&ids[..2], "new\n\nauto\n").unwrap(),
+        ["bridge", "vpn"]
+    );
+    // Two complete methods for three IDs cannot rule out a missing profile.
+    assert!(with_proxy(&ids, "new\n\nauto\n").is_none());
+    for malformed in [
+        "none\nauto\n",
+        "auto\n\nnone\nextra\n",
+        "auto\n",
+        "auto\n\n",
+    ] {
+        assert!(with_proxy(&ids[..2], malformed).is_none());
+    }
 }
 
 /// What each start of nmcli prints, and what comes of it. None is an exit that means nothing
@@ -149,6 +165,16 @@ fn nmcli_is_started_no_more_than_the_profiles_need() {
             vec![
                 Some("b\nlo\n"),
                 Some("auto\n\nnone\n"),
+                Some("auto\nhttp://b/x\n\n"),
+            ],
+            b,
+        ),
+        (
+            "missing separator",
+            vec![
+                Some("a\nb\n"),
+                Some("none\nauto\n"),
+                Some("none\n"),
                 Some("auto\nhttp://b/x\n\n"),
             ],
             b,
@@ -1022,4 +1048,35 @@ fn ignored_desktop_inputs_keep_only_kind_and_ordinal() {
     assert_eq!(plan.config_dirs[0].0, Root::Shared(1));
     let plan = DesktopEnvironment::from_vars([("XDG_CURRENT_DESKTOP".into(), "unknown".into())]);
     assert_eq!(plan.issues, [Issue::UnknownDesktop]);
+}
+
+#[test]
+fn nmcli_preserves_priority_across_batches() {
+    let mut next = 0;
+    let found = active_proxy(|args| {
+        let output = match args[1] {
+            "UUID" => (0..130).map(|i| format!("{i}\n")).collect(),
+            "proxy.method" => {
+                assert!(args.len() <= 4 + 128);
+                let mut methods = Vec::new();
+                let (pairs, rest) = args[4..].as_chunks::<2>();
+                assert!(rest.is_empty());
+                for pair in pairs {
+                    assert_eq!(pair[1], next.to_string());
+                    methods.push(if next >= 65 { "auto" } else { "none" });
+                    next += 1;
+                }
+                methods.join("\n\n")
+            }
+            _ => {
+                assert_eq!(args.last(), Some(&"65"));
+                "auto\n\n\n".to_owned()
+            }
+        };
+        Ok(Some(Zeroizing::new(output)))
+    })
+    .unwrap()
+    .unwrap();
+    assert!(found.auto_detect);
+    assert_eq!(next, 128);
 }

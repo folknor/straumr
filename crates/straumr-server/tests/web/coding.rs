@@ -183,6 +183,27 @@ fn compression_leaves_what_does_not_gain() {
     }
     // Gain is no permission, so it is not asked where the client insists.
     let insists = head("Accept-Encoding: gzip, identity;q=0\r\n");
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let counted = Compression {
+        worth_compressing: |_| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+        ..Compression::default()
+    };
+    let json = || typed(b"application/json");
+    let plain = head("Accept-Encoding: gzip\r\n");
+    let r = json().compress_with(&plain.view(), &counted);
+    assert_eq!(r.response().header_value("content-encoding"), None);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    let r = json().compress_with(&insists.view(), &counted);
+    assert_eq!(
+        r.response().header_value("content-encoding"),
+        Some(&b"gzip"[..])
+    );
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
     let picky = Compression {
         min_length: u64::MAX,
         worth_compressing: |_| false,

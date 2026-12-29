@@ -39,6 +39,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let replay = args.choice("replay", &["no", "yes"])?;
     let after = args.u64("after")?;
     let requests = args.u64("requests")?;
+    args.finish()?;
+    crate::common::sample_budget::<u64>(args, requests, 1)?;
+    crate::network::own(report)?;
     if after == 0 || requests == 0 {
         return Err(args.reject("--after and --requests must be positive"));
     }

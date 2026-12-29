@@ -531,6 +531,58 @@ fn test_an_http_2_head_has_two_blocks() {
     }
 }
 
+#[test]
+fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
+    use straumr_http_core::h2::{
+        conn::{ClientConn, Config, RequestMarks, RequestParts, RequestTarget, ServerConn},
+        frame::{Frame, encode},
+    };
+    use straumr_http_core::{Authority, OriginForm, Scheme};
+    let mut client = ClientConn::new(Config::default());
+    let preface = client.output().to_vec();
+    client.consume_output(preface.len());
+    let request = RequestParts {
+        method: Method::GET,
+        target: RequestTarget::origin(
+            Scheme::Http,
+            Authority::parse("example.com").unwrap(),
+            OriginForm::parse("/").unwrap(),
+        ),
+        fields: &[],
+        marks: RequestMarks::default(),
+    };
+    let stream = client.send_request(&request, true).unwrap();
+    let mut update = Vec::new();
+    encode(
+        &Frame::PriorityUpdate {
+            prioritized: stream,
+            field: b"u=1",
+        },
+        16384,
+        &mut update,
+    )
+    .unwrap();
+    let retained = |priority: bool| {
+        let mut server = ServerConn::new(Config::default());
+        let (_, m) = measure(|| {
+            for wire in [
+                &preface[..],
+                if priority { &update[..] } else { &[] },
+                client.output(),
+            ] {
+                assert_eq!(server.feed(wire), wire.len());
+                while server.poll().unwrap().is_some() {}
+                server.shrink_idle_above(0);
+            }
+        });
+        (server.priority(stream).unwrap(), m.net_bytes)
+    };
+    let (ordinary, baseline) = retained(false);
+    let (changed, bytes) = retained(true);
+    assert_ne!(ordinary, changed);
+    assert_eq!(bytes, baseline);
+}
+
 /// Nor does sending one take any, once the connection's own buffers are large enough.
 #[test]
 fn test_sending_an_http_2_head_allocates_nothing() {

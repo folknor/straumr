@@ -25,6 +25,7 @@ const MOST_READ: usize = straumr_sftp::proto::MAX_PACKET;
 /// Runs the session arm.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let bytes = args.u64("bytes")?;
+    args.finish()?;
     let mut phases = Phases::start(markers);
 
     let (server_read, client_write) = io::pipe().map_err(|e| format!("pipe: {e}"))?;

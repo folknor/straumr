@@ -20,10 +20,19 @@ const STUCK: Duration = Duration::from_secs(60);
 
 pub fn run(args: &mut Args) -> Outcome {
     let cpus = pin::parse(&args.string("cpus")?)?;
-    pin::to(&cpus)?;
     let target = target(args)?;
     let shape = Shape::parse(args)?;
     let work = args.choice("work", &["standing", "connect", "bodies"])?;
+    let what = Arc::new(Prepared::new(shape, target.tls.is_some()));
+    match work.as_str() {
+        "standing" => standing(args, &cpus, &target, &what),
+        "connect" => connect(args, &cpus, &target, &what),
+        _ => bodies(args, &cpus, &target, &what),
+    }
+}
+
+fn start(cpus: &[usize], target: &Target) -> Result<Runtime, Failure> {
+    pin::to(cpus)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cpus.len())
         .enable_all()
@@ -34,12 +43,7 @@ pub fn run(args: &mut Args) -> Outcome {
         .name("watchdog".into())
         .spawn(move || watch_dog(port))
         .map_err(|e| format!("starting the watchdog: {e}"))?;
-    let what = Arc::new(Prepared::new(shape, target.tls.is_some()));
-    match work.as_str() {
-        "standing" => standing(args, &runtime, &target, &what),
-        "connect" => connect(args, &runtime, &target, &what),
-        _ => bodies(args, &runtime, &target, &what),
-    }
+    Ok(runtime)
 }
 
 fn target(args: &mut Args) -> Result<Target, Failure> {
@@ -225,11 +229,13 @@ async fn close(conns: Vec<Conn>) -> Outcome {
 }
 
 /// The same number of requests on each of the connections.
-fn standing(args: &mut Args, runtime: &Runtime, target: &Target, what: &Arc<Prepared>) -> Outcome {
+fn standing(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>) -> Outcome {
     let connections = args.u64("connections")?;
     let depth = size(args.u64("depth")?)?;
     let quota = args.u64("quota")?;
     let warmup = args.u64("warmup")?;
+    args.finish()?;
+    let runtime = start(cpus, target)?;
     let conns = runtime.block_on(open(target, what, connections, depth, warmup))?;
     say("ready")?;
     hear("go")?;
@@ -437,7 +443,7 @@ impl Watchers {
     }
 }
 
-fn connect(args: &mut Args, runtime: &Runtime, target: &Target, what: &Arc<Prepared>) -> Outcome {
+fn connect(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>) -> Outcome {
     let clients = args.u64("clients")?;
     let connections = args.u64("connections")?;
     let warmup = args.u64("warmup")?;
@@ -452,6 +458,8 @@ fn connect(args: &mut Args, runtime: &Runtime, target: &Target, what: &Arc<Prepa
         "server" => Ends::Server,
         _ => Ends::Evicted,
     };
+    args.finish()?;
+    let runtime = start(cpus, target)?;
     let (held, hold) = mpsc::unbounded_channel();
     let _inside = runtime.enter();
     let mut watchers = Watchers::start(what, hold);
@@ -507,10 +515,12 @@ fn connect(args: &mut Args, runtime: &Runtime, target: &Target, what: &Arc<Prepa
 }
 
 /// One upload from every slot, held back before its last byte.
-fn bodies(args: &mut Args, runtime: &Runtime, target: &Target, what: &Arc<Prepared>) -> Outcome {
+fn bodies(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>) -> Outcome {
     let connections = args.u64("connections")?;
     let depth = size(args.u64("depth")?)?;
     let settle = Duration::from_millis(args.u64("settle-ms")?);
+    args.finish()?;
+    let runtime = start(cpus, target)?;
     let first = Arc::new(Prepared::new(Shape::get(0), target.tls.is_some()));
     let conns = runtime.block_on(async {
         let mut conns = open(target, &first, connections, depth, 1).await?;

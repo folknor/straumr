@@ -1544,6 +1544,7 @@ pub(crate) fn drive<W: Wire>(
             }
         };
         let start = h2::Start {
+            timed_sources: w.patience().is_some(),
             app,
             cfg: cfg.clone(),
             http2,

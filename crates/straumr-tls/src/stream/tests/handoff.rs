@@ -83,3 +83,43 @@ fn handoff_returns_plaintext_before_the_peers_goodbye() {
         assert_eq!(resumed.read(&mut first).unwrap(), 0);
     }
 }
+
+#[test]
+fn changing_transport_preserves_quiet_room_and_plaintext_order() {
+    for short in [0, 1] {
+        for change in [false, true] {
+            let mut s = at_quiet_limit(short);
+            let rest = s.get_mut().inbox.split_off(3);
+            assert_eq!(kind(s.read(&mut [0])), ErrorKind::WouldBlock);
+            if change {
+                s = s.try_map_transport(Ok).unwrap();
+            }
+            s.get_mut().inbox = rest;
+            let mut bytes = [0; 2];
+            let read = s.read_exact(&mut bytes);
+            if short == 0 {
+                read.unwrap();
+                assert_eq!(&bytes, b"ab");
+                assert_eq!(s.quiet.0, 0);
+            } else {
+                assert_eq!(
+                    Error::of(&read.unwrap_err()),
+                    Some(&Error::Limit(crate::tls::TlsLimit::QuietBytes))
+                );
+            }
+        }
+    }
+    for taken in 0..=1 {
+        let mut s = open(TLS13);
+        s.get_mut().say(b"abc");
+        let wire = core::mem::take(&mut s.get_mut().inbox);
+        s.feed(&wire).unwrap();
+        s.quiet.0 = MAX_QUIET.max();
+        s.read_exact(&mut [0; 1][..taken]).unwrap();
+        let mut s = s.try_map_transport(Ok).unwrap();
+        s.get_mut().say(b"d");
+        let mut rest = [0; 4];
+        s.read_exact(&mut rest[taken..]).unwrap();
+        assert_eq!(&rest[taken..], &b"abcd"[taken..]);
+    }
+}

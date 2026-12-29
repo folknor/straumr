@@ -133,6 +133,16 @@ impl Writer {
 }
 
 impl Connection {
+    /// Expiry waiting for EOF is silent. A final shutdown can still fail at
+    /// that deadline, even on a later finish, after the engine has stopped.
+    pub(crate) fn close_timeout(&mut self) -> WsError {
+        if !self.writer.session.close_timeout_reported {
+            self.writer.session.close_timeout_reported = true;
+            crate::reports::Report::CloseTimeout.send(self.id());
+        }
+        WsError::CloseTimeout
+    }
+
     /// No further input will be parsed. Never queue a Close on a broken
     /// stream or past the deadline, and preserve an existing outcome.
     pub(crate) fn give_up(&mut self, why: GiveUp) {
@@ -146,7 +156,7 @@ impl Connection {
         };
         let transport = match why {
             GiveUp::CloseTimeout => {
-                crate::reports::Report::CloseTimeout.send(self.id());
+                self.close_timeout();
                 TransportEnd::TimedOut
             }
             GiveUp::Transport => TransportEnd::Broken,

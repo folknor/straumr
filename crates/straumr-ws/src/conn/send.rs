@@ -411,6 +411,7 @@ pub(super) struct Session {
     pub(super) phase: Phase,
     pub(super) limits: Limits,
     pub(super) allocation_failed: bool,
+    pub(super) close_timeout_reported: bool,
     endpoint: Endpoint,
     connection: super::Id,
 }
@@ -437,6 +438,7 @@ impl Writer {
                 endpoint,
                 connection,
                 allocation_failed: false,
+                close_timeout_reported: false,
             },
             sending: None,
             messages_out: 0,
@@ -563,6 +565,8 @@ impl Writer {
 
     fn close(&mut self, frame: Option<(CloseCode, &str)>) -> Result<(), WsError> {
         self.check_can_send()?;
+        // Use the same validation order as OwnedCloseFrame before the
+        // role check. A peer's echo bypasses initiation via queue_close.
         let frame = frame
             .map(|(code, reason)| crate::CloseFrame::new(code, reason)?.initiate(self.role()))
             .transpose()?;

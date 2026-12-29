@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Trust::roots(RootCertStore::mozilla())?,
     );
     let agent = straumr_tls::TlsConnector::new(&tls.build()?)?
-        .agent(straumr_tls::UreqRouting::Direct, config);
+        .agent(straumr_tls::UreqRouting::Direct, config)?;
     print!("{}", agent.get(url).call()?.body_mut().read_to_string()?);
     Ok(())
 }

@@ -39,6 +39,10 @@
 //!
 //! ## Timeouts
 //!
+//! If all attempts were interrupted or put off, [`straumr_time::is_deferred`]
+//! identifies the error. It carries no timeout. Give control back and use
+//! [`Error::interruption`] to resume on a later turn.
+//!
 //! A read that gives `WouldBlock` or `TimedOut`, and a write or flush that
 //! gives `WouldBlock`, return that error ([`Error::is_timeout`]) and leave the
 //! connection intact, even in the middle of a frame. So a stream with a
@@ -53,12 +57,13 @@
 //!   was accepted, and some or all of it may have been written. To send it
 //!   again can send it twice; to close again is [`Error::Closed`].
 //!
-//! A write that gives `TimedOut` has ended the connection, and so has any other
-//! error. The timeout is then the source of a `ConnectionAborted`. That is what
+//! Apart from deferral, a write error other than `WouldBlock` ends the connection.
+//! This includes `TimedOut`. The timeout is then the source of a `ConnectionAborted`. That is what
 //! a socket on Windows does. There it can fail for good after the timeout of a
 //! read as well, although that looks like one to go on from. Nor do the timeouts of a
 //! socket hold on Linux if signals come more often than they pass: a call that is
 //! interrupted is made again, with the whole timeout, in the opening handshake as well.
+//! On an open WebSocket, a whole turn of interrupted reads returns a deferral.
 //!
 //! So put a socket that has timeouts into a [`TimedSocket`], with a blocking
 //! `straumr_tls::TlsStream` over that if there is one. Its timeouts hold, and it survives
@@ -196,7 +201,7 @@ mod sealed {
 
     pub trait Sealed {
         /// Ends the output of each TLS layer. After a `WouldBlock` it can be called again.
-        fn say_goodbye(&mut self) -> io::Result<()>;
+        fn say_goodbye(&mut self, handshake_done: bool) -> io::Result<()>;
         /// Ends that of the socket.
         fn shut_output(&self) -> io::Result<()>;
         /// Reads from the socket itself, past any TLS, which is of no use after that.
@@ -204,12 +209,12 @@ mod sealed {
     }
 
     impl<S: Socket> Sealed for TimedSocket<S> {
-        fn say_goodbye(&mut self) -> io::Result<()> {
+        fn say_goodbye(&mut self, _: bool) -> io::Result<()> {
             Ok(())
         }
         fn shut_output(&self) -> io::Result<()> {
             match self.shutdown(std::net::Shutdown::Write) {
-                // The peer has closed or reset it already.
+                // A raw socket has no buffered layer left to flush.
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
                 shut => shut,
             }
@@ -221,9 +226,9 @@ mod sealed {
 
     #[cfg(feature = "tls")]
     impl<S: super::Punctual> Sealed for straumr_tls::TlsStream<S> {
-        fn say_goodbye(&mut self) -> io::Result<()> {
+        fn say_goodbye(&mut self, handshake_done: bool) -> io::Result<()> {
             self.close()?;
-            self.get_mut().say_goodbye()
+            self.get_mut().say_goodbye(handshake_done)
         }
         fn shut_output(&self) -> io::Result<()> {
             self.get_ref().shut_output()
@@ -289,6 +294,8 @@ pub struct WebSocket<S> {
 /// The reads and the writes of one call.
 #[derive(Default)]
 struct Operations {
+    /// Consecutive interruptions from a caller-supplied blocking stream.
+    interruptions: usize,
     read: Operation,
     write: Operation,
     /// What the last wait was bounded by.
@@ -390,7 +397,7 @@ impl<S: Read + Write> WebSocket<S> {
         turn: &mut Attempts,
         step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Result<T, Error> {
-        self.pump_to_the_end(turn, step, |_| {
+        self.pump_to_the_end(turn, step, |_, _| {
             unreachable!("only `shutdown` ends the stream")
         })
     }
@@ -400,7 +407,7 @@ impl<S: Read + Write> WebSocket<S> {
         &mut self,
         turn: &mut Attempts,
         mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Suspension<T>,
-        mut end_output: impl FnMut(&mut S) -> io::Result<()>,
+        mut end_output: impl FnMut(&mut S, bool) -> io::Result<()>,
     ) -> Result<T, Error> {
         let mut calls = Operations::default();
         loop {
@@ -412,10 +419,12 @@ impl<S: Read + Write> WebSocket<S> {
                     let result = self.put_out(&mut calls, turn, now, |stream, conn| {
                         stream.write(conn.output())
                     });
+                    let result = resume_output(turn, crate::IoOperation::Write, result)?;
                     self.driver.wrote(self.elapsed(), turn, result);
                 }
                 Step::Need(Request::Output(OutputOp::Flush)) => {
                     let result = self.put_out(&mut calls, turn, now, |stream, _| stream.flush());
+                    let result = resume_output(turn, crate::IoOperation::Flush, result)?;
                     self.driver.flushed(self.elapsed(), turn, result);
                 }
                 Step::Need(Request::Read(plan @ (ReadPlan::Frame | ReadPlan::Search(_)))) => {
@@ -443,9 +452,10 @@ impl<S: Read + Write> WebSocket<S> {
                         write: straumr_time::WritePolicy::FinalAttempt,
                         ..bound
                     });
-                    let result = calls
-                        .write
-                        .within_io(bound, || end_output(&mut self.stream));
+                    let result = calls.write.within_io(bound, || {
+                        end_output(&mut self.stream, self.driver.handshake_done())
+                    });
+                    let result = resume_output(turn, crate::IoOperation::Shutdown, result)?;
                     turn.cut = result.as_ref().is_err_and(|e| calls.write.resume(e));
                     calls.early = turn.cut && self.too_early(&calls);
                     turn.shutdown = Some(Poll::Ready(result));
@@ -464,7 +474,7 @@ impl<S: Read + Write> WebSocket<S> {
         read: ReadFeedback,
     ) -> Result<(), Error> {
         let read = match read {
-            ReadFeedback::Failed(error) if straumr_time::is_recalled(&error) => {
+            ReadFeedback::Failed(error) if read_interrupted(&error) => {
                 return Err(turn.interrupted(crate::IoOperation::Read, error));
             }
             other => other,
@@ -535,6 +545,14 @@ impl<S: Read + Write> WebSocket<S> {
     /// Tells the time of a timer from a timeout of the stream, and has the next read go on with that
     /// if this one was not over.
     fn unless_due(&self, calls: &mut Operations, read: ReadFeedback) -> ReadFeedback {
+        if matches!(&read, ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted) {
+            calls.interruptions += 1;
+            if calls.interruptions == crate::tuning::TURN {
+                return ReadFeedback::Failed(straumr_time::deferred());
+            }
+        } else {
+            calls.interruptions = 0;
+        }
         match read {
             ReadFeedback::Timeout(error) if calls.read.resume(&error) => {
                 calls.early = self.too_early(calls);
@@ -574,7 +592,7 @@ impl<S: Read + Write> WebSocket<S> {
             // the system. To read onto the stack first, as the Tokio driver does, would save the
             // allocation alone: `Read` wants memory that is initialized, and it would have to be
             // wiped as well.
-            ReadFeedback::Failed(ref e) if straumr_time::is_recalled(e) => {
+            ReadFeedback::Failed(ref e) if read_interrupted(e) => {
                 self.driver.conn.release_buffers();
             }
             ReadFeedback::Timeout(_) => {
@@ -583,7 +601,7 @@ impl<S: Read + Write> WebSocket<S> {
             _ => {}
         }
         let failure = match &read {
-            ReadFeedback::Failed(e) if !straumr_time::is_recalled(e) => Some(e),
+            ReadFeedback::Failed(e) if !read_interrupted(e) => Some(e),
             _ => None,
         };
         if let Some(loss) = straumr_time::simultaneous_loss(loss, failure) {
@@ -613,8 +631,10 @@ impl<S: Read + Write> WebSocket<S> {
             .unwrap_or_else(Exchanged::Failed);
         let read = match ended {
             // Nothing is stuck any more, or nothing more is to be sent.
-            Exchanged::Done(None) => return Ok(()),
-            Exchanged::Done(Some(read)) => read,
+            Exchanged::Done(Ok(None)) => return Ok(()),
+            Exchanged::Done(Ok(Some(read))) => read,
+            Exchanged::Done(Err(error)) => return Err(error),
+            Exchanged::Deferred => ReadFeedback::Failed(straumr_time::deferred()),
             Exchanged::NotNow(silence) => self.unless_due(calls, ReadFeedback::Timeout(silence)),
             Exchanged::Failed(error) => ReadFeedback::Failed(error),
             Exchanged::Unable => {
@@ -639,10 +659,14 @@ impl<S: Read + Write> WebSocket<S> {
     /// One operation in each direction. The output comes first, so that a peer that
     /// never stops sending does not keep it back, and the read last, since only that
     /// tells silence.
-    fn both_ways(&mut self, turn: &mut Attempts, last: bool) -> Next<Option<ReadFeedback>> {
+    fn both_ways(
+        &mut self,
+        turn: &mut Attempts,
+        last: bool,
+    ) -> Next<Result<Option<ReadFeedback>, Error>> {
         let mut now = self.elapsed();
         let Some(offer) = self.driver.offer(now) else {
-            return Next::Done(None);
+            return Next::Done(Ok(None));
         };
         let mut moved = false;
         if !last {
@@ -655,6 +679,15 @@ impl<S: Read + Write> WebSocket<S> {
                 self.stream.flush().map(|()| 0)
             } else {
                 self.stream.write(self.driver.conn.output())
+            };
+            let op = if flush {
+                crate::IoOperation::Flush
+            } else {
+                crate::IoOperation::Write
+            };
+            let result = match resume_output(turn, op, result) {
+                Ok(result) => result,
+                Err(error) => return Next::Done(Err(error)),
             };
             moved = !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
             if moved {
@@ -672,17 +705,16 @@ impl<S: Read + Write> WebSocket<S> {
                 self.driver.no_room(now, turn);
             }
             if self.driver.offer(now).is_none() {
-                return Next::Done(None);
+                return Next::Done(Ok(None));
             }
         }
-        turn.asked = now;
         let read = self.take_in(turn, None);
         if matches!(read, ReadFeedback::Timeout(_) | ReadFeedback::News(_))
             && self.driver.write_failure().is_some()
         {
             // It has just come out that there is nothing more to send. The read for the rest is
             // one of its own, with the time that there is for that.
-            return Next::Done(None);
+            return Next::Done(Ok(None));
         }
         match read {
             ReadFeedback::Timeout(_) if moved => Next::Again,
@@ -694,10 +726,10 @@ impl<S: Read + Write> WebSocket<S> {
                 // That can have ended the connection.
                 match self.driver.offer(now) {
                     Some(_) => Next::Interrupted,
-                    None => Next::Done(None),
+                    None => Next::Done(Ok(None)),
                 }
             }
-            read => Next::Done(Some(read)),
+            read => Next::Done(Ok(Some(read))),
         }
     }
 
@@ -715,7 +747,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// [`Error::Protocol`] when the connection failed (its Close frame was
     /// written if it could be) or a timeout of the
     /// [`Keepalive`] passed; [`Error::Io`], after which the
-    /// connection is gone unless [`Error::is_timeout`] says otherwise.
+    /// connection is gone unless [`Error::interruption`] says how to resume.
     ///
     /// # Examples
     ///
@@ -964,7 +996,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// It lasts for the close timeout at most
     /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default),
     /// see [Timers](self#timers). If the stream has a timeout of its own, call this again after
-    /// each [`Error::is_timeout`]. The first other error ends it.
+    /// each [`Error::is_timeout`] or deferral. The first other error ends it.
     ///
     /// Nothing is read before this end's Close is written, or the close
     /// timeout has passed. If the peer may be waiting for room itself, with
@@ -1000,6 +1032,9 @@ impl<S: Read + Write> WebSocket<S> {
     /// its output, of every layer: over TLS with a `close_notify`, and then that of the socket. For
     /// an upgraded stream of `straumr-server` that is its `close`.
     ///
+    /// Even after a failed write, the driver can call `end_output` if there are
+    /// no unflushed bytes. The earlier failure takes precedence.
+    ///
     /// After an [`Interrupted`](io::ErrorKind::Interrupted) `end_output` is called again while
     /// there is time. A [`WouldBlock`](io::ErrorKind::WouldBlock) of the stream's own timeout is
     /// returned, and the next call of this goes on, perhaps with another closure. So the stream has
@@ -1031,9 +1066,11 @@ impl<S: Read + Write> WebSocket<S> {
     /// ```
     pub fn shutdown_with(
         &mut self,
-        end_output: impl FnMut(&mut S) -> io::Result<()>,
+        mut end_output: impl FnMut(&mut S) -> io::Result<()>,
     ) -> Result<(), Error> {
-        self.pump_to_the_end(&mut Attempts::blocking(), Driver::end, end_output)
+        self.pump_to_the_end(&mut Attempts::blocking(), Driver::end, |stream, _| {
+            end_output(stream)
+        })
     }
 
     /// Writes everything queued and flushes the stream.
@@ -1068,7 +1105,7 @@ impl<S: Punctual> WebSocket<S> {
     /// both Closes are through, one that has left and whose system answers with a reset. That says
     /// nothing about whether it had read all: an application that has to know needs an answer in
     /// its own protocol. If the stream has a
-    /// timeout of its own, call this again after each [`Error::is_timeout`]. Any other error is
+    /// timeout of its own, call this again after each [`Error::is_timeout`] or deferral. Any other error is
     /// the end, and is told once, with the output ended if it could be.
     ///
     /// It can follow [`close`](Self::close), [`finish`](Self::finish), and a
@@ -1100,18 +1137,23 @@ impl<S: Punctual> WebSocket<S> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn shutdown(&mut self) -> Result<(), Error> {
-        self.shutdown_with(|stream| {
-            let said = stream.say_goodbye();
-            // It is said again, which the socket has to be open for.
-            if matches!(&said, Err(e) if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            )) {
-                return said;
-            }
-            // Also behind a goodbye that failed: the peer is to hear of the end at least.
-            said.and(stream.shut_output())
-        })
+        self.pump_to_the_end(
+            &mut Attempts::blocking(),
+            Driver::end,
+            |stream, handshake_done| {
+                let said = stream.say_goodbye(handshake_done);
+                // It is said again, which the socket has to be open for.
+                if matches!(&said, Err(e) if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) || straumr_time::is_deferred(e))
+                {
+                    return said;
+                }
+                // Also behind a goodbye that failed: the peer is to hear of the end at least.
+                said.and(stream.shut_output())
+            },
+        )
     }
 }
 
@@ -1177,4 +1219,46 @@ impl<S> WebSocket<S> {
     pub fn into_inner(self) -> S {
         self.stream
     }
+}
+
+fn read_interrupted(error: &io::Error) -> bool {
+    straumr_time::is_recalled(error) || straumr_time::is_deferred(error)
+}
+
+// Let the caller resume before the driver records a failed write.
+fn resume_output<T>(
+    turn: &Attempts,
+    op: crate::IoOperation,
+    result: io::Result<T>,
+) -> Result<io::Result<T>, Error> {
+    match result {
+        Err(e) if straumr_time::is_deferred(&e) => Err(turn.interrupted(op, e)),
+        other => Ok(other),
+    }
+}
+
+#[test]
+fn blocking_read_returns_after_a_turn_of_interruptions() {
+    #[derive(Default)]
+    struct Cuts(usize);
+    impl Read for Cuts {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            assert!(self.0 <= crate::tuning::TURN);
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+    impl Write for Cuts {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("no message")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut ws = WebSocket::from_upgraded(Cuts::default(), &[], Connection::server());
+    let error = ws.read().unwrap_err();
+    assert_eq!(error.interruption(), Some(crate::Interruption::RetryRead));
+    assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
+    assert_eq!(ws.get_ref().0, crate::tuning::TURN);
 }

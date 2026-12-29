@@ -81,6 +81,11 @@ impl Time {
         (year, month, day, time.fields())
     }
 
+    /// Signed seconds from 1970-01-01 UTC, including pre-epoch dates.
+    pub fn unix_seconds(self) -> i128 {
+        self.seconds
+    }
+
     /// Unsigned Unix seconds, or None for a date before 1970.
     pub fn to_unix_checked(&self) -> Option<u64> {
         u64::try_from(self.seconds).ok()

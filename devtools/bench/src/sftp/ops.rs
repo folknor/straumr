@@ -232,6 +232,8 @@ fn go(
     mut phases: Phases<'_>,
 ) -> Outcome {
     let root = args.scratch()?;
+    args.finish()?;
+    opener.start_clock()?;
     let iteration = (!opener.is_io())
         .then(|| crate::common::Iteration::create(root))
         .transpose()?;
@@ -427,4 +429,23 @@ mod blocking {
 
 mod tokio {
     loops!(straumr_sftp::tokio::Sftp, [async], [.await]);
+}
+
+#[test]
+fn peer_operation_ranges_bound_the_work_products() {
+    for (name, max) in [
+        ("entries", 1_000_000),
+        ("held", 512),
+        ("count", u64::from(u32::MAX)),
+        ("batches", u64::from(u32::MAX)),
+    ] {
+        for value in [0, 1, max, max + 1, u64::MAX] {
+            let mut args =
+                Args::parse(&[format!("--{name}").into(), value.to_string().into()]).unwrap();
+            assert_eq!(
+                positive(&mut args, name).is_ok(),
+                (1..=max).contains(&value)
+            );
+        }
+    }
 }

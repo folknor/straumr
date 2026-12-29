@@ -54,7 +54,8 @@ pub type Mutate = fn(&mut Vec<u8>, &[u8], &mut Rng);
 #[derive(Clone, Copy)]
 pub struct Target {
     pub name: &'static str,
-    /// Must not panic, whatever the input.
+    /// Must not panic, whatever the input. All workers, including those of
+    /// transitive executors, must be scoped and joined before returning.
     pub run: fn(&[u8], &mut Marks),
     /// What mutation splices in.
     pub words: &'static [&'static [u8]],
@@ -73,6 +74,17 @@ pub(crate) fn check_targets(targets: &[Target]) -> io::Result<()> {
     }
     let mut names = HashSet::new();
     for target in targets {
+        if matches!(target.name, "" | "minimise" | "replay")
+            || !target
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(io::Error::other(format!(
+                "invalid target name {:?}",
+                target.name
+            )));
+        }
         if !names.insert(target.name) {
             let name = target.name;
             return Err(io::Error::other(format!("duplicate target {name}")));

@@ -18,6 +18,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let huffman = args.choice("huffman", &["yes", "no"])?;
     let index = args.choice("index", &["yes", "no"])?;
     let requests = args.u64("requests")?;
+    args.finish()?;
+    crate::network::own(report)?;
     if requests == 0 || len < 16 {
         return Err(args.reject("--requests must be positive and --value-bytes at least 16"));
     }

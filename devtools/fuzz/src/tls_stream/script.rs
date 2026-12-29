@@ -7,10 +7,7 @@ use straumr_fuzz_engine::{
     Rng,
     wire::{Cue, Side},
 };
-use straumr_tls::tls::AlertDescription;
-
-/// A failure of this kind is a panic of the transport.
-pub const PANIC: ErrorKind = ErrorKind::Unsupported;
+use straumr_tls::tls::{AlertDescription, ProtocolVersion};
 
 /// All that one input can have sent each way.
 const BUDGET: usize = 192 * 1024;
@@ -79,10 +76,16 @@ pub enum Deed {
     Drop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Client,
+    Server,
+}
+
 pub struct Script {
     pub driver: Driver,
-    pub tls13: bool,
-    pub at_server: bool,
+    pub version: ProtocolVersion,
+    pub endpoint: Endpoint,
     /// An asynchronous read gives the end before it has answered it.
     pub end_first: bool,
     /// A blocking transport can be asked not to wait.
@@ -111,19 +114,70 @@ pub const PEER: u8 = 3;
 /// Of a cue: not for the handshake but for what follows.
 pub const OPEN: u8 = 4;
 
+/// Canonical tags for authored scripts. The decoder also accepts aliases.
+pub(super) mod encoding {
+    use super::{APPLICATION, PEER};
+    pub(crate) const BLOCKING: u8 = 0;
+    pub(crate) const FUTURES: u8 = 1;
+    pub(crate) const TOKIO: u8 = 2;
+    pub(crate) const TLS13: u8 = 1 << 2;
+    pub(crate) const SERVER: u8 = 1 << 3;
+    pub(crate) const END_FIRST: u8 = 1 << 4;
+    pub(crate) const WAITS: u8 = 1 << 5;
+    pub(crate) const ONE_TASK: u8 = 1 << 6;
+    pub(crate) const TIMES_OUT: u8 = 1 << 7;
+
+    pub(crate) const FAILS: u8 = 1;
+    pub(crate) const SILENCE: u8 = 2;
+    pub(crate) const STRICT: u8 = 1 << 2;
+    pub(crate) const GONE: u8 = 1 << 3;
+    pub(crate) const NEW_WAKERS: u8 = 1 << 4;
+
+    /// Cues. The scale of a piece or a failure goes on top.
+    pub(crate) const PIECES: u8 = 0;
+    pub(crate) const ALL: u8 = 1 << 3;
+    pub(crate) const NOTHING: u8 = 2 << 3;
+    pub(crate) const PUT_OFF: u8 = 3 << 3;
+    pub(crate) const INTERRUPTED: u8 = 4 << 3;
+    pub(crate) const YIELDED: u8 = 5 << 3;
+    pub(crate) const BREAKS: u8 = 6 << 3;
+    pub(crate) const PANICS: u8 = BREAKS | 3 << 6;
+
+    pub(crate) const READ: u8 = APPLICATION;
+    pub(crate) const READ_PAST_LOSS: u8 = APPLICATION | 1 << 2;
+    pub(crate) const READ_UNTIL_LOSS: u8 = APPLICATION | 2 << 2;
+    pub(crate) const READ_PAST_OUTPUT: u8 = APPLICATION | 3 << 2;
+    pub(crate) const WRITE: u8 = APPLICATION | 4 << 2;
+    pub(crate) const FLUSH: u8 = APPLICATION | 5 << 2;
+    pub(crate) const CLOSE: u8 = APPLICATION | 6 << 2;
+    pub(crate) const UPDATE: u8 = APPLICATION | 7 << 2;
+    /// Gives up after a poll or a few.
+    pub(crate) const BRIEF: u8 = 1 << 7;
+
+    pub(crate) const SAY: u8 = PEER;
+    pub(crate) const SAY_MUCH: u8 = PEER | 1 << 2;
+    pub(crate) const NEW_KEYS: u8 = PEER | 2 << 2;
+    pub(crate) const GOODBYE: u8 = PEER | 3 << 2;
+    pub(crate) const ABORT: u8 = PEER | 4 << 2;
+    pub(crate) const GATE: u8 = PEER | 5 << 2;
+    pub(crate) const FORGE: u8 = PEER | 6 << 2;
+    pub(crate) const BEND: u8 = PEER | 7 << 2;
+    pub(crate) const DROP: u8 = PEER | 7 << 2 | 7 << 5;
+}
+
 fn cue(tag: u8, argument: u8, side: Side, blocking: bool) -> (u16, Cue) {
     let many = 1 + u16::from(argument);
     let scale = usize::from(tag >> 6);
-    match tag >> 3 & 7 {
-        0 => (many, Cue::Take([1, 3, 17, 200][scale])),
-        1 => (many, Cue::Take(usize::MAX)),
-        2 => (1 + u16::from(argument % 4), Cue::Nothing),
-        3 => (many, Cue::PutOff),
-        4 => (many, Cue::Interrupted),
-        5 => (1 + u16::from(argument % 8), Cue::Yielded),
-        6 => {
+    match tag & 0b0011_1000 {
+        encoding::PIECES => (many, Cue::Take([1, 3, 17, 200][scale])),
+        encoding::ALL => (many, Cue::Take(usize::MAX)),
+        encoding::NOTHING => (1 + u16::from(argument % 4), Cue::Nothing),
+        encoding::PUT_OFF => (many, Cue::PutOff),
+        encoding::INTERRUPTED => (many, Cue::Interrupted),
+        encoding::YIELDED => (1 + u16::from(argument % 8), Cue::Yielded),
+        encoding::BREAKS => {
             let kind = match (side, scale) {
-                (_, 3) => PANIC,
+                (_, 3) => return (1, Cue::Throw),
                 // To a blocking read this is no failure.
                 (Side::Input, 1) if !blocking => ErrorKind::TimedOut,
                 (Side::Input, _) => ErrorKind::ConnectionReset,
@@ -138,42 +192,42 @@ fn cue(tag: u8, argument: u8, side: Side, blocking: bool) -> (u16, Cue) {
 
 fn deed(tag: u8, argument: u8) -> Deed {
     let small = usize::from(argument);
-    match tag >> 2 & 7 {
-        0 => Deed::Say(1 + small),
-        1 => Deed::Say((1 + small) * 64),
-        2 => Deed::Update,
-        3 => Deed::Close,
-        4 => Deed::Abort(match argument % 3 {
+    match tag & 0b0001_1111 {
+        encoding::SAY => Deed::Say(1 + small),
+        encoding::SAY_MUCH => Deed::Say((1 + small) * 64),
+        encoding::NEW_KEYS => Deed::Update,
+        encoding::GOODBYE => Deed::Close,
+        encoding::ABORT => Deed::Abort(match argument % 3 {
             0 => AlertDescription::HandshakeFailure,
             1 => AlertDescription::InternalError,
             _ => AlertDescription::DecodeError,
         }),
-        5 => Deed::Gate(small),
-        6 => Deed::Forge(match argument % 5 {
+        encoding::GATE => Deed::Gate(small),
+        encoding::FORGE => Deed::Forge(match argument % 5 {
             0 => Forgery::Goodbye,
             1 => Forgery::Alert,
             2 => Forgery::Data,
             3 => Forgery::Sealed,
             _ => Forgery::Again,
         }),
-        _ if tag >> 5 == 7 => Deed::Drop,
+        _ if tag == encoding::DROP => Deed::Drop,
         _ => Deed::Bend(small, 1 << (tag >> 5)),
     }
 }
 
 fn op(tag: u8, argument: u8) -> (Op, usize) {
     let size = usize::from(argument) * [1, 5, 80, 1][usize::from(tag >> 5 & 3)];
-    let op = match tag >> 2 & 7 {
-        0 => Op::Read(Mode::Plain, size),
-        1 => Op::Read(Mode::PastLoss, size),
-        2 => Op::Read(Mode::UntilLoss, size),
-        3 => Op::Read(Mode::PastOutput, size),
-        4 => Op::Write(size),
-        5 => Op::Flush,
-        6 => Op::Close,
+    let op = match tag & 0b0001_1111 {
+        encoding::READ => Op::Read(Mode::Plain, size),
+        encoding::READ_PAST_LOSS => Op::Read(Mode::PastLoss, size),
+        encoding::READ_UNTIL_LOSS => Op::Read(Mode::UntilLoss, size),
+        encoding::READ_PAST_OUTPUT => Op::Read(Mode::PastOutput, size),
+        encoding::WRITE => Op::Write(size),
+        encoding::FLUSH => Op::Flush,
+        encoding::CLOSE => Op::Close,
         _ => Op::Update,
     };
-    let patience = if tag & 0x80 == 0 {
+    let patience = if tag & encoding::BRIEF == 0 {
         usize::MAX
     } else {
         1 + usize::from(argument % 3)
@@ -191,28 +245,38 @@ impl Script {
     pub fn read(data: &[u8]) -> Option<Self> {
         let (&[first, second, low, high], pairs) = data.split_first_chunk::<4>()?;
         let driver = match first & 3 {
-            0 => Driver::Blocking,
-            1 => Driver::Futures,
+            encoding::BLOCKING => Driver::Blocking,
+            encoding::FUTURES => Driver::Futures,
             _ => Driver::Tokio,
         };
-        let has = |byte: u8, bit: u8| byte & 1 << bit != 0;
+        use encoding::{
+            END_FIRST, GONE, NEW_WAKERS, ONE_TASK, SERVER, STRICT, TIMES_OUT, TLS13, WAITS,
+        };
         let place = usize::from(u16::from_le_bytes([low, high]));
         let mut script = Self {
             driver,
-            tls13: has(first, 2),
-            at_server: has(first, 3),
-            end_first: has(first, 4),
-            waits: has(first, 5),
-            one_task: has(first, 6),
-            times_out: has(first, 7),
+            version: if first & TLS13 != 0 {
+                ProtocolVersion::TLSv1_3
+            } else {
+                ProtocolVersion::TLSv1_2
+            },
+            endpoint: if first & SERVER != 0 {
+                Endpoint::Server
+            } else {
+                Endpoint::Client
+            },
+            end_first: first & END_FIRST != 0,
+            waits: first & WAITS != 0,
+            one_task: first & ONE_TASK != 0,
+            times_out: first & TIMES_OUT != 0,
             finale: match second & 3 {
-                1 => Finale::Fails,
-                2 => Finale::Silence,
+                encoding::FAILS => Finale::Fails,
+                encoding::SILENCE => Finale::Silence,
                 _ => Finale::Over,
             },
-            strict: has(second, 2),
-            gone: has(second, 3),
-            new_wakers: has(second, 4),
+            strict: second & STRICT != 0,
+            gone: second & GONE != 0,
+            new_wakers: second & NEW_WAKERS != 0,
             bend: place.checked_sub(1).map(|at| (at, 1 << (second >> 5))),
             cues: Default::default(),
             ops: Vec::new(),
@@ -292,4 +356,29 @@ pub fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
             _ => drop(input.splice(at..at, [rng.byte(), rng.byte()])),
         }
     }
+}
+
+#[test]
+fn canonical_script_keeps_scale_patience_and_throw_separate() {
+    use encoding::*;
+    let script = Script::read(&[
+        TOKIO | TLS13,
+        STRICT,
+        0,
+        0,
+        WRITE | BRIEF | 2 << 5,
+        5,
+        UPDATE,
+        0,
+        INPUT | OPEN | PANICS,
+        0,
+        OUTPUT | BREAKS,
+        0,
+    ])
+    .unwrap();
+    assert_eq!(script.driver, Driver::Tokio);
+    assert!(script.version == ProtocolVersion::TLSv1_3 && script.strict);
+    assert_eq!(script.ops, [(Op::Write(400), 3), (Op::Update, usize::MAX)]);
+    assert_eq!(script.cues[0][1], [(1, Cue::Throw)]);
+    assert_eq!(script.cues[1][0], [(1, Cue::Fails(ErrorKind::BrokenPipe))]);
 }

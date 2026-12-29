@@ -128,8 +128,19 @@ pub enum Error {
     Search(Search),
     /// The random source failed.
     Entropy(crate::rng::RngError),
-    /// The message (or encoded digest) is too long for the modulus.
-    MessageTooLong,
+    /// PKCS#1 v1.5 encoding capacity and minimum length, in bytes.
+    Pkcs1Capacity { available: usize, required: usize },
+    /// PSS encoding capacity and requested lengths in bytes. The encoding
+    /// also needs two fixed bytes. The sum need not fit in a usize.
+    PssCapacity {
+        available: usize,
+        digest: usize,
+        salt: usize,
+    },
+    #[cfg(test)]
+    RawInputTooWide,
+    #[cfg(test)]
+    RawInputOutOfRange,
     /// A signature length does not match the modulus size.
     InvalidLength,
     /// Signature verification failed.
@@ -152,7 +163,29 @@ impl core::fmt::Display for Error {
             Error::UnexpectedAlgorithm => "the algorithm of the private key is not rsaEncryption",
             Error::Entropy(_) => "no usable randomness for the RSA operation",
             Error::Search(stage) => return write!(f, "RSA search failed at {stage:?}"),
-            Error::MessageTooLong => "message too long for RSA modulus",
+            Error::Pkcs1Capacity {
+                available,
+                required,
+            } => {
+                return write!(
+                    f,
+                    "RSA modulus allows {available} bytes for PKCS#1 v1.5 encoding, need {required}"
+                );
+            }
+            Error::PssCapacity {
+                available,
+                digest,
+                salt,
+            } => {
+                return write!(
+                    f,
+                    "RSA modulus allows {available} bytes for PSS encoding, need a {digest}-byte digest, a {salt}-byte salt and 2 fixed bytes"
+                );
+            }
+            #[cfg(test)]
+            Error::RawInputTooWide => "raw RSA input wider than modulus",
+            #[cfg(test)]
+            Error::RawInputOutOfRange => "raw RSA input outside modulus",
             Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",
             Error::ModulusBits { bits, policy } => {

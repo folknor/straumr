@@ -120,9 +120,10 @@ fn interruptions_do_not_start_the_time_over() {
     let cut = Attempt(1, Err(Interrupted));
     assert_eq!(run(0, true, &[cut, cut, NOT_NOW]).0, Err(WouldBlock));
     assert_eq!(run(0, true, &[cut, cut, Attempt(0, Ok(1))]).0, Ok(1));
-    // If nothing else ever comes, that has to do.
-    let endless = [cut; ATTEMPTS];
-    assert_eq!(run(0, true, &endless).0, Err(WouldBlock));
+    let mut endless = [cut; ATTEMPTS];
+    assert_eq!(run(0, true, &endless).0, Err(ErrorKind::Other));
+    endless[ATTEMPTS - 1] = Attempt(0, Ok(1));
+    assert_eq!(run(0, true, &endless).0, Ok(1));
 }
 
 /// The process can be stopped before, in and after every step. What came by the
@@ -177,7 +178,7 @@ fn suspended_attempts_end_even_if_every_one_is_interrupted() {
     for look_again in [false, true] {
         assert_eq!(
             run_as(1000, look_again, false, &cuts),
-            (Err(WouldBlock), vec![])
+            (Err(ErrorKind::Other), vec![])
         );
     }
 }

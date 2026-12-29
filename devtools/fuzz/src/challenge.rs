@@ -80,6 +80,7 @@ enum End {
     },
     Required,
     Rejected,
+    Exhausted,
     /// Basic cannot say this login.
     Unsendable,
     BadToken,
@@ -195,6 +196,7 @@ fn ended(error: Error) -> End {
     match error {
         Error::AuthenticationRequired => End::Required,
         Error::AuthenticationRejected { remembered: false } => End::Rejected,
+        Error::DigestRenewalExhausted { remembered: false } => End::Exhausted,
         Error::Invalid(InvalidInput::BasicCredentials) => End::Unsendable,
         Error::Protocol(ProxyViolation::Http(HttpViolation::LoginToken)) => End::BadToken,
         other => panic!("{other:?}"),
@@ -636,6 +638,10 @@ fn expected(settings: Settings, replies: &[Vec<&[u8]>], marks: &mut Marks) -> Ve
                 let known = (offer.nonce == nonce).then(|| (*count, cnonce.clone()));
                 (offer, known, true)
             }
+            (Sent::Digest { renewed: true, .. }, Some(offer)) if offer.stale => {
+                log.push(Event::End(End::Exhausted));
+                return log;
+            }
             (Sent::Nothing, None) if has_basic && login == Login::Plain => {
                 sent = Sent::Basic;
                 log.push(Event::Request(basic()));
@@ -703,6 +709,7 @@ fn proxy_challenge(data: &[u8], marks: &mut Marks) {
         Some(Event::End(End::Open { accepted: true })) => marks.reached("accepted"),
         Some(Event::End(End::BadToken)) => marks.reached("bad token"),
         Some(Event::End(End::Rejected)) => marks.reached("rejected"),
+        Some(Event::End(End::Exhausted)) => marks.reached("exhausted"),
         Some(Event::End(End::Unsendable)) => marks.reached("unsendable"),
         _ => {}
     }
@@ -780,7 +787,7 @@ pub const TARGETS: &[Target] = &[Target {
                 b"\x10Digest realm=r, nonce=n, qop=auth, Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256-sess, userhash=true\n\n\
                   Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256-sess, stale=TRUE\n\n\
                   Digest realm=r, nonce=m, qop=auth, stale=true",
-                &["digest", "renewal", "rejected"],
+                &["digest", "renewal", "exhausted"],
             ),
             Seed::new("a login that Basic cannot say", b"\x10Basic", &["unsendable"]),
             // HTTP has no other white space than a space and a tab.

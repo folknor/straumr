@@ -285,6 +285,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     let record_len = to_usize("record-bytes", record_bytes)?;
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
+    args.finish()?;
     let suite = BULK_SUITES
         .iter()
         .find(|(name, _)| *name == suite_name)
@@ -326,7 +327,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
         return Err("the first record arrived changed".to_owned());
     }
     report.put("suite", suite.name());
-    report.put("protocol", format!("{version:?}"));
+    report.text("protocol", format!("{version:?}"));
     report.put("identity", identity.kind);
     report.put("record_bytes", record_bytes);
     put_kernels(report);
@@ -376,6 +377,7 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
+    args.finish()?;
     if identity.kind != "ecdsa" {
         return Err(format!(
             "the ECDHE-ECDSA suites need an ECDSA identity, not {}",
@@ -464,6 +466,7 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
     }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
+    args.finish()?;
     let shares = SHARES
         .iter()
         .find(|(name, _)| *name == shares_name)
@@ -539,6 +542,7 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     )?;
     let chunk_bytes = args.u64("chunk")?;
     let bytes = args.u64("bytes")?;
+    args.finish()?;
     let updates = whole_units(bytes, chunk_bytes, "--bytes")?;
     let mut phases = Phases::start(markers);
     let chunk: Vec<u8> = (0..to_usize("chunk", chunk_bytes)?).map(filler).collect();
@@ -657,7 +661,9 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--count must be positive"));
     }
     // Without --set it is the one that this instrument had before it had two.
-    match args.optional("set")?.as_deref() {
+    let set = args.optional("set")?;
+    args.finish()?;
+    match set.as_deref() {
         None => mlkem_768(&op, count, report, markers),
         Some("1024") => mlkem_1024(&op, count, report, markers),
         Some(other) => Err(args.reject(format!("--set {other:?}: expected 1024 or nothing"))),
@@ -673,6 +679,7 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let len_arg = args.u64("len")?;
     let equal = args.choice("equal", &["yes", "no"])? == "yes";
     let count = args.u64("count")?;
+    args.finish()?;
     if len_arg == 0 || count == 0 {
         return Err(args.reject("--len and --count must be positive"));
     }

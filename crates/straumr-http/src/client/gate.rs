@@ -29,6 +29,9 @@ pub(super) struct Gate(GateLock<State>);
 #[derive(Default)]
 struct State {
     last: u64,
+    /// A negotiated fallback releases the callers already waiting for that
+    /// dial, even if its connection closes before they are polled.
+    fallback: Option<(u64, Stamp)>,
     /// How many callers have a [`Spot`], also those that are in no queue.
     spots: usize,
     /// Those that wait and were polled since they last had the turn, in the order in which
@@ -368,12 +371,18 @@ impl Spot {
         state.all()
     }
 
-    /// Everybody has to look around again: there may be nothing left to wait for.
-    pub fn stir(&self) {
+    pub fn fallback(&self, opened: Stamp) -> Vec<CallerWaker> {
         let mut state = self.gate.0.lock();
-        let wakers: Vec<_> = state.queue.values_mut().filter_map(Option::take).collect();
-        drop(state);
-        wake_all(wakers);
+        state.fallback = Some((state.last, opened));
+        state.queue.values_mut().filter_map(Option::take).collect()
+    }
+
+    pub fn saw_fallback(&self, after: Option<Stamp>) -> bool {
+        self.gate
+            .0
+            .lock()
+            .fallback
+            .is_some_and(|(last, opened)| self.id <= last && opened.newer_than(after))
     }
 
     /// Whoever waits calls this before its poll ends.

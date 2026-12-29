@@ -421,6 +421,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let length = usize::try_from(bytes).map_err(|e| e.to_string())?;
     let header_count = count(args, "headers", 0, 0..=MAX_FIELDS)?;
     let field_count = count(args, "fields", 0, 0..=MAX_FIELDS)?;
+    args.finish()?;
+    crate::network::own(report)?;
     if depth * (field_count + 1) > MAX_BATCH_FIELDS {
         return Err(args.reject(format!(
             "--depth {depth} --fields {field_count}: the requests sent at a time are too long"

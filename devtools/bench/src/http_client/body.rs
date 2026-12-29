@@ -172,6 +172,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let pause = args.u64("pause-us")?;
     let sized = args.choice("length", &["known", "unknown"])? == "known";
     let window = args.u64("peer-window")?;
+    args.finish()?;
+    crate::network::own(report)?;
     if size == 0 || size > MOST || !total.is_multiple_of(size) || total == 0 {
         return Err(args.reject(format!(
             "--total {total} is no positive multiple of --size {size}, at most {MOST}"
@@ -292,6 +294,8 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let plain = args.path("plain")?;
     let read = super::count(args, "read", 1 << 20)?;
     let requests = args.u64("requests")?;
+    args.finish()?;
+    crate::network::own(report)?;
     if requests == 0 {
         return Err(args.reject("--requests must be positive"));
     }

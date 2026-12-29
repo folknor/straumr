@@ -222,12 +222,14 @@ test("typed reports preserve text and reject incomplete frames", function()
         local kind = tonumber(pair[2]) and "n" or "s"
         lines[#lines + 1] = "@straumr-v1 " .. kind .. " " .. pair[1] .. "=" .. pair[2]
     end
+    lines[#lines + 1] = "@straumr-v1 s digits=123"
     lines[#lines + 1] = "@straumr-v1 s label=001"
     lines[#lines + 1] = "@straumr-v1 s note=a=b"
-    lines[#lines + 1] = "@straumr-v1 end " .. (#MESSAGES + 2)
+    lines[#lines + 1] = "@straumr-v1 end " .. (#MESSAGES + 3)
     local frame = table.concat(lines, "\n") .. "\n"
     local r = run_one("ws-messages", MESSAGES_PARAMS, "messages=17\n" .. frame)
     assert(r.outcome == "completed", r.reason)
+    assert(r.record.child.digits == "123")
     assert(r.record.child.label == "001" and r.record.child.note == "a=b")
     for _, bad in ipairs({
         string.sub(frame, 20), string.sub(frame, 1, -6),

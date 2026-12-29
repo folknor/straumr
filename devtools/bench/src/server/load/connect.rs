@@ -84,7 +84,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject(format!("--closer {closer}: not where nobody closes")));
     }
 
+    args.finish()?;
+    crate::network::own(report)?;
     observe(hear)?;
+    super::pin::to(&common.cpus.server)?;
     let tally = Arc::new(Tally::default());
     let helper = Helper::start(Duration::from_micros(wait_us))?;
     let mut app = App::default();

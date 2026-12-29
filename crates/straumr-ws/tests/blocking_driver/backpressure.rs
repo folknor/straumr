@@ -256,9 +256,15 @@ fn test_blocking_message_past_stuck_output_waits_for_no_reply() {
 /// it, and it reaches the caller from wherever the driver was reading.
 #[test]
 fn test_blocking_recall_is_returned_and_is_no_silence() {
+    interrupted_read(false);
+    interrupted_read(true);
+}
+
+fn interrupted_read(deferred: bool) {
     /// Recalls the first read and has the message for the second one. It has no room if `stuck`.
     struct Recalls {
         reads: VecDeque<Vec<u8>>,
+        deferred: bool,
         told: bool,
         stuck: Option<TransportWaits>,
         bare: bool,
@@ -268,7 +274,11 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if !std::mem::replace(&mut self.told, true) {
                 self.clock.advance(Duration::from_secs(60));
-                return Err(straumr_time::recalled());
+                return Err(if self.deferred {
+                    straumr_time::deferred()
+                } else {
+                    straumr_time::recalled()
+                });
             }
             let piece = self.reads.pop_front().unwrap_or_default();
             buf[..piece.len()].copy_from_slice(&piece);
@@ -291,6 +301,7 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         let clock = HandClock::new();
         let stream = Recalls {
             reads: reads.iter().cloned().collect(),
+            deferred,
             told: false,
             stuck: stuck.then(TransportWaits::default),
             bare,
@@ -301,9 +312,13 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle())
     };
     let recalled = |error: Error, resume| {
-        assert!(error.is_timeout());
+        assert_eq!(error.is_timeout(), !deferred);
         assert_eq!(error.interruption(), Some(resume));
-        assert!(matches!(error, Error::Io(e) if straumr_time::is_recalled(&e)));
+        let Error::Io(e) = error else {
+            panic!("missing I/O error")
+        };
+        assert_eq!(straumr_time::is_recalled(&e), !deferred);
+        assert_eq!(straumr_time::is_deferred(&e), deferred);
     };
     let here = client_frame(1, true, b"here");
     // A plain read, one in an exchange, and one where no exchange is possible.
@@ -326,6 +341,41 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         straumr_ws::Interruption::ResumeTeardown,
     );
     ws.shutdown_with(|_| panic!("it has ended")).unwrap();
+}
+
+#[test]
+fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
+    #[derive(Default)]
+    struct Once {
+        sent: Vec<u8>,
+        deferred: bool,
+    }
+    impl Read for Once {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("no input needed")
+        }
+    }
+    impl Write for Once {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.deferred, true) {
+                return Err(straumr_time::deferred());
+            }
+            self.sent.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut ws = WebSocket::from_upgraded(Once::default(), &[], Connection::server());
+    let error = ws.send_text("x").unwrap_err();
+    assert!(!error.is_timeout());
+    assert_eq!(
+        error.interruption(),
+        Some(straumr_ws::Interruption::FlushAccepted)
+    );
+    ws.flush().unwrap();
+    assert_eq!(ws.get_ref().sent, [0x81, 1, b'x']);
 }
 
 /// This WebSocket has sent nothing before, so it is the Pong of a read that finds no room, and
@@ -446,7 +496,7 @@ fn test_blocking_close_deadline_within_a_stuck_write_ends_the_reading() {
     assert_eq!(wire.input.borrow().len(), 1);
 }
 
-/// Interruptions that never stop hold up no timer.
+/// Interruptions return control without resetting the idle deadline.
 #[test]
 fn test_blocking_interrupted_exchange_keeps_the_time() {
     let (ws, wire) = stuck(FOREVER);
@@ -462,6 +512,14 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
         assert!(interrupts.get() < 20, "the time stands still");
         clock.advance(Duration::from_secs(1));
     }));
+    let error = ws.read().unwrap_err();
+    assert_eq!(
+        error.interruption(),
+        Some(straumr_ws::Interruption::RetryRead)
+    );
+    assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
+    assert!(ws.connection().is_open());
+    wire.interrupt.take();
     assert!(matches!(
         ws.read(),
         Err(Error::Protocol(WsError::IdleTimeout))

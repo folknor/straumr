@@ -124,9 +124,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Linux WebSocket server memory, idle and keepalive CPU ticks and five broadcasts"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-29
 changelog = [
+  { version = 3, date = 2026-12-29, note = "Reject mixed idle samples and timestamp each broadcast per connection" },
   { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]

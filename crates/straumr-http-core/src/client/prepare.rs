@@ -128,8 +128,16 @@ impl RequestSetup {
 pub(super) fn write_request(
     request: &Request,
     admission: Admission,
+    authorization: Option<&[u8]>,
     out: &mut Vec<u8>,
 ) -> Result<RequestPlan, UsageError> {
+    let login = authorization
+        .map(|value| {
+            request
+                .check_proxy_authorization(value)
+                .map(|len| (value, len))
+        })
+        .transpose()?;
     let form = request.form.ok_or(UsageError::InvalidTarget)?;
     let (plan, mut encoder) = RequestSetup {
         context: crate::ResponseContext::new(request.method().into(), form == TargetForm::Absolute),
@@ -150,6 +158,11 @@ pub(super) fn write_request(
     push_framing(out, encoder);
     if request.close {
         out.extend_from_slice(crate::wire::CLOSE);
+    }
+    if let Some((value, len)) = login {
+        // A buffered request body always uses fixed length framing.
+        out.reserve(len + 2 + request.body_bytes().map_or(0, <[u8]>::len));
+        write_field(out, crate::fields::PROXY_AUTHORIZATION, value);
     }
     out.extend_from_slice(b"\r\n");
     if let OutBody::Full(b) = &request.body {

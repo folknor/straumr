@@ -180,7 +180,11 @@ fn local_failures_keep_their_alerts() {
         (Error::Exporter(E::OutputLength), 47),
         (Error::Exporter(E::LabelLength), 47),
         (
-            Error::RsaSigning(straumr_crypto::rsa::Error::MessageTooLong),
+            Error::RsaSigning(straumr_crypto::rsa::Error::PssCapacity {
+                available: 64,
+                digest: 32,
+                salt: 32,
+            }),
             40,
         ),
     ] {

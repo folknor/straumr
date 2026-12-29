@@ -134,7 +134,7 @@ impl Run<'_> {
     }
     /// The peer has closed, and before TLS 1.3 that ends our side too.
     fn closed_by_peer(&self) -> bool {
-        !self.script.tls13 && self.witness.closed()
+        self.script.version == ProtocolVersion::TLSv1_2 && self.witness.closed()
     }
     fn may_write(&self) -> bool {
         self.output.is_none() && !self.leaving && !self.closed_by_peer()
@@ -277,7 +277,7 @@ impl Run<'_> {
                 self.input.get_or_insert(Verdict::End);
                 assert_eq!(self.input, Some(Verdict::End));
                 if !self.blocking()
-                    && !self.script.tls13
+                    && self.script.version == ProtocolVersion::TLSv1_2
                     && !self.script.end_first
                     && self.output.is_none()
                 {
@@ -290,7 +290,9 @@ impl Run<'_> {
             Came::Later => {
                 assert_eq!(self.input, None, "it waits after the end");
                 if self.witness.closed() {
-                    let answers = !self.blocking() && !self.script.tls13 && !self.script.end_first;
+                    let answers = !self.blocking()
+                        && self.script.version == ProtocolVersion::TLSv1_2
+                        && !self.script.end_first;
                     assert!(answers && owed, "it waits at the end");
                     self.marks.reached("waits to answer");
                     return;
@@ -558,12 +560,7 @@ impl Run<'_> {
             let mut world = self.world.borrow_mut();
             world.shaking = false;
             assert!(conn.is_handshake_complete());
-            let version = if self.script.tls13 {
-                ProtocolVersion::TLSv1_3
-            } else {
-                ProtocolVersion::TLSv1_2
-            };
-            assert_eq!(conn.negotiated_version(), Some(version));
+            assert_eq!(conn.negotiated_version(), Some(self.script.version));
             assert_eq!(stream.protocol(), Some(&b"one"[..]));
             // Nobody had to look at that byte.
             world.scratched = false;
@@ -656,11 +653,25 @@ fn run(data: &[u8], marks: &mut Marks) {
     let Some(script) = Script::read(data) else {
         return;
     };
-    let peers = if script.tls13 { &*TLS13 } else { &*TLS12 };
+    let peers = if script.version == ProtocolVersion::TLSv1_3 {
+        &*TLS13
+    } else {
+        &*TLS12
+    };
     let client = || Connection::client(&peers.client).unwrap();
     let server = || Connection::server(&peers.server);
-    let own = || if script.at_server { server() } else { client() };
-    let peer = if script.at_server { client() } else { server() };
+    let own = || {
+        if script.endpoint == script::Endpoint::Server {
+            server()
+        } else {
+            client()
+        }
+    };
+    let peer = if script.endpoint == script::Endpoint::Server {
+        client()
+    } else {
+        server()
+    };
 
     let blocking = (script.driver == Driver::Blocking).then(|| Blocking {
         silence: if script.times_out {
@@ -675,7 +686,7 @@ fn run(data: &[u8], marks: &mut Marks) {
     for side in [Side::Input, Side::Output] {
         wire.script(side, script.cues[side as usize][0].iter().copied());
     }
-    let mut world = World::new(wire, peer, script.tls13, blocking);
+    let mut world = World::new(wire, peer, script.version, blocking);
     world.plot.clone_from(&script.deeds);
     world.bend = script.bend;
     world.gone = script.gone;

@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn a_write_is_bounded_in_plaintext_across_record_limits() {
+    let small = crate::tls::RecordSizeLimit::new(64).unwrap();
+    for (limit, expected) in [(None, 1), (Some(small), 261)] {
+        let (client, server) = ends_with_limit(TLS13, Arc::new(Silent), limit);
+        let mut stream = TlsStream::new(Pipe::new(server), client).unwrap();
+        assert_eq!(kind(stream.read(&mut [0])), ErrorKind::WouldBlock);
+        stream.get_mut().room = 0;
+        let data = vec![7; DRIVER_WRITE_CHUNK + 1];
+        assert_eq!(stream.write(&data).unwrap(), DRIVER_WRITE_CHUNK);
+        assert_eq!(kind(stream.write(b"later")), ErrorKind::WouldBlock);
+        let mut wire = stream.wire.pending();
+        let mut count = 0;
+        while !wire.is_empty() {
+            let record = crate::tls::codec::read_record(wire).unwrap().unwrap();
+            assert_eq!(
+                record.content_type,
+                crate::tls::ContentType::ApplicationData
+            );
+            wire = &wire[record.len..];
+            count += 1;
+        }
+        assert_eq!(count, expected);
+        stream.get_mut().room = usize::MAX;
+        stream.flush().unwrap();
+        assert_eq!(stream.get_mut().peer.recv(), &data[..DRIVER_WRITE_CHUNK]);
+    }
+}
+
+#[test]
 fn a_tls_failure_is_repeated_with_its_cause() {
     for (kind, cause) in [
         (ErrorKind::UnexpectedEof, Error::Truncated),

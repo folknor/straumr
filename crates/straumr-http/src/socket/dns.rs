@@ -180,7 +180,7 @@ fn excess() -> DialError {
     DialError::Local(io::ErrorKind::QuotaExceeded.into())
 }
 
-/// A nonempty DNS answer or list supplied to an address-only dial.
+/// A nonempty list of dial endpoints, each with a nonzero port.
 #[derive(Clone, Debug)]
 pub struct Addresses(Vec<SocketAddr>);
 impl TryFrom<Vec<SocketAddr>> for Addresses {
@@ -188,6 +188,9 @@ impl TryFrom<Vec<SocketAddr>> for Addresses {
     fn try_from(mut list: Vec<SocketAddr>) -> Result<Self, DialError> {
         if list.len() > ANSWERS {
             return Err(excess());
+        }
+        if list.iter().any(|addr| addr.port() == 0) {
+            return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
         }
         let mut unique = std::collections::BTreeSet::new();
         list.retain(|addr| unique.insert(*addr));
@@ -210,6 +213,10 @@ pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DialError
 /// A name lookup in place of the system's. It is asked for the name of whatever is
 /// dialled from here: the origin of a direct connection, a proxy, and the origin behind a
 /// SOCKS proxy that takes addresses only. It is not asked about a [known host](known_host).
+///
+/// Each returned address selects a complete local TCP endpoint, including its
+/// nonzero port. This does not change the HTTP authority or TLS name. For a
+/// SOCKS destination only the address is used and the requested port is kept.
 ///
 /// [`DialError::lookup`] makes the error of an I/O error. An empty list is a name that did
 /// not resolve. A resolver does not know the deadline of the request, so
@@ -276,6 +283,9 @@ impl DialContext {
         port: u16,
         observer: &DialWaitObserver,
     ) -> Result<Vec<SocketAddr>, DialError> {
+        if port == 0 {
+            return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
+        }
         if let Some(list) = known_host(host, port) {
             return Ok(list);
         }
@@ -296,6 +306,29 @@ impl DialContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolver_endpoints_require_ports() {
+        struct Zero;
+        impl Resolver for Zero {
+            fn resolve(&self, _: &str, _: u16) -> Resolve {
+                Box::pin(async { Ok(vec![([127, 0, 0, 1], 0).into()]) })
+            }
+        }
+        let context = DialContext::new(DialOptions {
+            resolver: Some(Arc::new(Zero)),
+            ..Default::default()
+        });
+        for (host, port) in [("zero.test", 80), ("localhost", 0)] {
+            let error = futures_lite::future::block_on(context.resolve(
+                host,
+                port,
+                &DialWaitObserver::default(),
+            ))
+            .unwrap_err();
+            assert!(matches!(error,DialError::Local(e) if e.kind()==io::ErrorKind::InvalidInput));
+        }
+    }
+
     #[test]
     fn empty_resolution_has_the_same_failure_as_an_empty_dial() {
         struct Empty;

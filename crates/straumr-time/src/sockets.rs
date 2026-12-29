@@ -81,8 +81,7 @@ pub(crate) const ATTEMPTS: usize = crate::tuning::ATTEMPTS;
 
 /// A call of a non-blocking socket, for whoever waits and keeps the time around it. One that a
 /// signal has cut short says nothing, so it is made again. But not even signals without end may hold
-/// the caller up, so after a number of them this is
-/// [`WouldBlock`](io::ErrorKind::WouldBlock), as if it had to wait.
+/// the caller up, so a full turn of interruptions returns [`crate::deferred`].
 pub fn at_once<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for _ in 0..ATTEMPTS {
         match attempt() {
@@ -90,7 +89,7 @@ pub fn at_once<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
             done => return done,
         }
     }
-    Err(io::ErrorKind::WouldBlock.into())
+    Err(crate::deferred())
 }
 
 #[cfg(test)]
@@ -106,11 +105,10 @@ fn an_attempt_that_is_always_cut_short_ends() {
                 Err(io::ErrorKind::Interrupted.into())
             }
         })
-        .map_err(|error| error.kind())
     };
-    assert_eq!(after(0), Ok(1));
-    assert_eq!(after(ATTEMPTS - 1), Ok(ATTEMPTS));
-    assert_eq!(after(usize::MAX), Err(io::ErrorKind::WouldBlock));
+    assert_eq!(after(0).unwrap(), 1);
+    assert_eq!(after(ATTEMPTS - 1).unwrap(), ATTEMPTS);
+    assert!(crate::is_deferred(&after(usize::MAX).unwrap_err()));
 }
 
 /// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary read takes,

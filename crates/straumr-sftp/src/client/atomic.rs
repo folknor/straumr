@@ -218,7 +218,7 @@ impl<T: Transport> Client<T> {
             from: &temporary,
             to: path,
         });
-        commit.call().check_size()?;
+        commit.call().check_size(&self.connection.session)?;
         let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write().create_new();
         let open = Prepared::open(&temporary, access, &attrs);

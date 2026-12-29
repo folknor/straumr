@@ -7,20 +7,50 @@ use straumr_http_core as h1;
 struct Output {
     bytes: Vec<u8>,
     sent: usize,
+    protected: bool,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+// Body bytes can queue before the head has left. Keep a single contiguous
+// queue for dispatch accounting, wiping the old storage on every growth.
+impl h1::Output for Output {
+    fn put(&mut self, bytes: &[u8]) {
+        if self.protected && bytes.len() > self.bytes.capacity() - self.bytes.len() {
+            let capacity = (self.bytes.len() + bytes.len()).max(self.bytes.capacity() * 2);
+            let mut grown = Vec::with_capacity(capacity);
+            grown.extend_from_slice(&self.bytes);
+            straumr_base::wipe::slice(&mut self.bytes);
+            self.bytes = grown;
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
 }
 
 impl Output {
-    fn consume(&mut self, n: usize) {
+    fn consume(&mut self, n: usize, head_left: usize) {
+        if self.protected {
+            straumr_base::wipe::slice(&mut self.bytes[self.sent..self.sent + n]);
+            self.protected = head_left != 0;
+        }
         self.sent += n;
         if self.sent == self.bytes.len() {
             self.clear();
-        } else if self.sent >= self.bytes.len() - self.sent {
+        } else if !self.protected && self.sent >= self.bytes.len() - self.sent {
             self.bytes.drain(..self.sent);
             self.sent = 0;
         }
     }
 
     fn clear(&mut self) {
+        if self.protected {
+            straumr_base::wipe::slice(&mut self.bytes);
+            self.protected = false;
+        }
         self.bytes.clear();
         self.sent = 0;
     }
@@ -250,7 +280,7 @@ impl Engine for H1Engine {
             };
         }
         self.head_left = self.head_left.saturating_sub(n);
-        self.out.consume(n);
+        self.out.consume(n, self.head_left);
     }
 
     fn write_failed(&mut self) {
@@ -332,12 +362,6 @@ impl Engine for H1Engine {
         // that can undo a partly written head; it was not judged worth that.
         let mut head = h1::Request::new(r.method.clone(), target)
             .generated_header("host", host.authority().as_str());
-        if let Some(value) = prepared.as_ref().and_then(|p| p.header.as_ref()) {
-            head = head.generated_header(
-                straumr_http_core::fields::PROXY_AUTHORIZATION,
-                value.as_bytes(),
-            );
-        }
         for (k, v) in &r.headers {
             head = head.header(k.as_str(), v.as_bytes());
         }
@@ -351,10 +375,18 @@ impl Engine for H1Engine {
                 head = head.expect_continue();
             }
         }
-        let token = self
-            .conn
-            .send_request(&head, &mut self.out.bytes)
-            .map_err(not_begun)?;
+        let token = match prepared.as_ref().and_then(|p| p.header.as_ref()) {
+            Some(value) => {
+                self.out.protected = true;
+                self.conn.send_request_with_proxy_authorization(
+                    &head,
+                    value.as_bytes(),
+                    &mut self.out.bytes,
+                )
+            }
+            None => self.conn.send_request(&head, &mut self.out.bytes),
+        }
+        .map_err(not_begun)?;
         if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
             through.exchange = Some(prepared.exchange);
         }
@@ -371,13 +403,11 @@ impl Engine for H1Engine {
         let upload = |e| Error::invariant_from(e);
         if !bytes.is_empty() {
             self.conn
-                .send_body(token, bytes, &mut self.out.bytes)
+                .send_body(token, bytes, &mut self.out)
                 .map_err(upload)?;
         }
         if last {
-            self.conn
-                .end_body(token, &mut self.out.bytes)
-                .map_err(upload)?;
+            self.conn.end_body(token, &mut self.out).map_err(upload)?;
         }
         Ok(bytes.len())
     }

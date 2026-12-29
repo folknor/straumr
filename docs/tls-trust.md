@@ -213,6 +213,16 @@ a byte allowance to `file_keylog`. Each attempt reserves a whole line, even if w
 When the next line cannot fit, logging stops. Check `WriterKeyLog::status` for dropped lines
 and errors. The application controls rotation and retention.
 
+Share the returned `Arc` for each file. A second writer through `file_keylog` is refused
+while the first holds the file. Unix locking is advisory, so use separate files for
+programs that do not cooperate. Append needs read access to inspect the last byte.
+A missing newline costs one byte of the new allowance before the first new record.
+
+The first caller writes and flushes synchronously. While it drains the batch, up to 64
+more records can join it. Further records count as dropped. Each line allows eight
+retries after interrupted writes, including any separator. A writer that unwinds stops
+the sink and discards pending lines.
+
 `file_keylog` makes one that writes to a file whose permissions are for the effective user
 alone. On Unix it sets the mode of a file that is there already, and refuses one of another
 user. On Windows such a file has to have permissions like that before. Neither takes the file away

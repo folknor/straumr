@@ -276,9 +276,10 @@ impl Entered {
     /// The thread is about to sleep, and nobody gets what else it holds meanwhile.
     #[track_caller]
     fn alone(&self) {
+        let at = std::panic::Location::caller();
         order::HELD.with(|held| {
             if held.bits.get() != self.bit {
-                order::violated("a wait", held);
+                order::violated("a wait", held, at);
             }
         });
     }
@@ -338,8 +339,12 @@ impl Signal {
                 #[cfg(not(debug_assertions))]
                 std::process::abort();
                 #[cfg(debug_assertions)]
-                order::HELD
-                    .with(|held| order::violated("a wait on the signal of another lock", held));
+                {
+                    let at = std::panic::Location::caller();
+                    order::HELD.with(|held| {
+                        order::violated("a wait on the signal of another lock", held, at)
+                    });
+                }
             }
         }
     }
@@ -516,6 +521,8 @@ mod tests {
 
     /// What must not be done, each with what the message says of it.
     #[cfg(debug_assertions)]
+    const FIRST_LOCK: u32 = line!() + 5;
+    #[cfg(debug_assertions)]
     const VIOLATIONS: [(&str, &str, fn()); 13] = [
         ("Outer of straumr-base", "Inner", || {
             let _inner = INNER.lock();
@@ -602,6 +609,12 @@ mod tests {
                 )),
                 "{at}: {err}"
             );
+            if at == 0 {
+                assert!(
+                    err.contains(&format!("at {}:{FIRST_LOCK}:", file!())),
+                    "{err}"
+                );
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;

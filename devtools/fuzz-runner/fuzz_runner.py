@@ -1,12 +1,13 @@
 """Runs the fuzz targets of the package that it is started from, one process at a time: run_all.py [--again] [SECONDS] [SEED] [TARGET...]
 
-SECONDS is for each target: 10 by default. Every target is a
+SECONDS is 1 through 120 per target, 10 by default. Every target is a
 `brokkr run` of its own, so it waits for the brokkr lock, holds it while it
 fuzzes, and lets others in before the next.
 
 Without SEED, or with "-" for it, each target draws a fresh one and prints it as
-`NAME: seed=N`. Give that number, with the same corpus, to repeat a run.
+`NAME: seed=N`. Use --again and that number with the same corpus to repeat a run.
 
+A later failure or indeterminate result blocks reuse of earlier passes.
 Every run gets a line in reference/fuzzes.md, which says when to fuzz at all. A
 target is skipped if it has passed there for at least SECONDS and nothing it is
 built from has changed since. That goes by the whole package, the workspace
@@ -18,11 +19,12 @@ do not start the binary itself to get around the lock. Corpora are kept in
 corpus/ under the package, so short runs add up. Corpus and artifacts are
 local generated data. Save them separately before cleaning untracked files.
 
-Exit status 1 if a target failed; its input is then in artifacts/TARGET.
+Exit status 1 for a failed or incomplete run. Saved failures are in artifacts/TARGET.
 """
 
 from datetime import datetime, timezone
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -35,7 +37,7 @@ LOG = "reference/fuzzes.md"
 # that a pass from before is none any more takes the next number, here and in the file. No
 # number is ever used twice. The file is among the sources of every target, so all runs
 # before are then of other sources. Any other change of this script leaves them as good as they were.
-RULES = 1
+RULES = 2
 RULES_FILE = "devtools/fuzz-runner/rules"
 # Of every target, beside the packages.
 SHARED = (RULES_FILE, "Cargo.toml", "Cargo.lock", ".cargo", "rust-toolchain", "rust-toolchain.toml")
@@ -55,9 +57,11 @@ def manifest(directory):
 
 
 def sources(directory):
-    """What the package in `directory` is built from, as paths in the repository."""
+    """Conservative source inventory. Include even inactive workspace dependencies.
+    Cargo resolves inherited dependencies by workspace key, including renamed packages.
+    """
     shared = manifest(".")["workspace"]["dependencies"]
-    paths = {name: spec["path"] for name, spec in shared.items() if "path" in spec}
+    paths = {name: spec["path"] for name, spec in shared.items() if isinstance(spec, dict) and "path" in spec}
     found, todo = set(), [Path(directory).resolve().relative_to(ROOT).as_posix()]
     while todo:
         path = todo.pop()
@@ -69,7 +73,7 @@ def sources(directory):
         for table in (config, *config.get("target", {}).values()):
             for kind in ("dependencies", "build-dependencies"):
                 for name, spec in table.get(kind, {}).items():
-                    if name in paths:
+                    if isinstance(spec, dict) and spec.get("workspace") and name in paths:
                         todo.append(paths[name])
                     elif isinstance(spec, dict) and "path" in spec:
                         raise SystemExit(f"{path}: take {name} from the workspace's dependencies")
@@ -105,10 +109,20 @@ def same(old, new, paths):
 
 def entries():
     """The runs in the log, the last one first."""
-    for line in reversed((ROOT / LOG).read_text(encoding="utf-8").splitlines()):
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
-        if line.startswith("|") and len(cells) == len(COLUMNS) and cells[3].isdecimal():
-            yield dict(zip(COLUMNS, cells))
+    table = (ROOT / LOG).read_text(encoding="utf-8")
+    header = "| " + " | ".join(name.title() for name in COLUMNS) + " |"
+    rows = table.partition(header + "\n")[2]
+    if not rows.startswith("|" + "---|" * len(COLUMNS) + "\n") or not rows.endswith("\n"):
+        raise SystemExit(f"{LOG}: missing or incomplete table")
+    for line in reversed(rows.splitlines()[1:]):
+        cells = [cell.strip() for cell in line[1:-1].split("|")]
+        if not (line.startswith("|") and line.endswith("|") and len(cells) == len(COLUMNS)
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", cells[0])
+                and cells[1] and cells[2] and re.fullmatch("[0-9]{1,3}", cells[3])
+                and 1 <= int(cells[3]) <= MAX_SECONDS and re.fullmatch("[0-9a-f]{12,40}", cells[4])
+                and cells[5] in ("yes", "no", "unknown") and cells[6] in ("passed", "failed", "no result")):
+            raise SystemExit(f"{LOG}: malformed row {line!r}")
+        yield dict(zip(COLUMNS, cells))
 
 
 def record(*cells):
@@ -117,35 +131,49 @@ def record(*cells):
         file.write(f"| {' | '.join(cells)} |\n")
 
 
-def passed_before(package, name, seconds, paths, now):
+def passed_before(package, name, seconds, paths, now, history):
     """The last run that makes another one of `seconds` needless, with the sources as they are `now`."""
     commit, dirty = now
     if dirty:
         return None
-    for entry in entries():
-        if (entry["package"], entry["target"]) == (package, name) \
-                and (entry["uncommitted"], entry["result"]) == ("no", "passed") \
-                and int(entry["seconds"]) >= seconds and same(entry["commit"], commit, paths):
-            return entry
+    for entry in history:
+        if (entry["package"], entry["target"]) != (package, name):
+            continue
+        # Uncertain provenance cannot rule out a failure on these sources.
+        if entry["uncommitted"] != "no":
+            if entry["result"] != "passed":
+                return None
+            continue
+        if same(entry["commit"], commit, paths):
+            if entry["result"] != "passed":
+                return None
+            if int(entry["seconds"]) >= seconds:
+                return entry
     return None
 
 
 def fuzz(command, name, directory):
-    """The result of a run and what the log says of it. Everything it prints is passed on."""
+    """Accept exactly one terminal record consistent with the process status."""
     child = subprocess.Popen(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, encoding="utf-8", errors="replace")
-    verdict = ""
+    terminal = None
     for line in child.stdout:
-        print(line, end="", flush=True)
-        if line.startswith((f"{name}: passed, ", f"{name}: FAILED ")):
-            verdict = line.removeprefix(f"{name}: ").replace(f"{ROOT}{os.sep}", "")
+        if line.startswith("@fuzz-v1"):
+            terminal = line.rstrip("\n") if terminal is None and len(line) <= 8192 and line.endswith("\n") else ""
+        else:
+            print(line, end="", flush=True)
     status = child.wait()
-    if status == 0 and verdict.startswith("passed, "):
-        return "passed", verdict.removeprefix("passed, ")
-    if status and verdict.startswith("FAILED "):
-        return "failed", verdict.removeprefix("FAILED ")
-    # It was not built, or it was killed, or it died of what the engine cannot catch.
-    return "no result", f"exit status {status}"
+    reason = "missing record" if terminal is None else "invalid or repeated record"
+    match (terminal or "").split("\t"):
+        case ["@fuzz-v1", target, seed, tag, detail] if (target == name and detail
+                and re.fullmatch("[0-9]{1,20}", seed) and int(seed) < 2**64
+                and tag in ("passed", "failed", "expired", "seeds", "error")):
+            if (status == 0) == (tag == "passed"):
+                result = tag if tag in ("passed", "failed") else "no result"
+                detail = detail.replace(f"{ROOT}{os.sep}", "")
+                return result, f"seed={seed} {tag} {detail}"
+            reason = f"inconsistent {tag} record"
+    return "no result", f"{reason}, exit status {status}"
 
 
 def logged(command, package, name, seconds, directory, paths, before):
@@ -154,15 +182,25 @@ def logged(command, package, name, seconds, directory, paths, before):
         result = fuzz(command, name, directory)
     finally:
         # The build comes after the wait for the lock, so the tree may be another one by then.
-        after = state(paths)
-        if before[1] and after[1]:
-            uncommitted = "yes"
-        elif before[1] or after[1] or not same(before[0], after[0], paths):
-            uncommitted = "unknown"
-        else:
-            uncommitted = "no"
-        ended = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        record(ended, package, name, seconds, before[0], uncommitted, *result)
+        original = sys.exception()
+        try:
+            try:
+                after = state(paths)
+                if before[1] and after[1]:
+                    uncommitted = "yes"
+                elif before[1] or after[1] or not same(before[0], after[0], paths):
+                    uncommitted = "unknown"
+                else:
+                    uncommitted = "no"
+            except (OSError, SystemExit) as error:
+                uncommitted = "unknown"
+                result = "no result", f"{result[0]} {result[1]} (git failed: {error})"
+            ended = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            record(ended, package, name, seconds, before[0], uncommitted, *result)
+        except OSError as error:
+            if original is None:
+                raise
+            original.add_note(f"could not log run: {error}")
     return result[0]
 
 
@@ -176,33 +214,65 @@ def targets(package, directory):
         for line in run.stdout.splitlines()
         if line.startswith("target:")
     ]
-    if not names:
-        raise SystemExit(f"{package} --list returned no targets")
+    if run.stdout.splitlines().count(f"max-seconds:{MAX_SECONDS}") != 1:
+        raise SystemExit("unexpected engine time limit")
+    if not names or len(set(names)) != len(names) or any(
+            not re.fullmatch("[A-Za-z0-9_]+", name) or name in ("minimise", "replay") for name in names):
+        raise SystemExit(f"{package} --list returned an invalid inventory")
     return names
+
+
+MAX_SECONDS = 120
+
+
+def number(value, low, high):
+    if not re.fullmatch(r"[+]?[0-9]+", value) or len(value.lstrip("+0")) > 20:
+        raise SystemExit(f"expected an integer from {low} to {high}")
+    n = int(value.lstrip("+0") or "0")
+    if not low <= n <= high:
+        raise SystemExit(f"expected an integer from {low} to {high}")
+    return n
 
 
 def main(argv, package, directory):
     """Run from `directory`, whose .cargo/config.toml turns the coverage on."""
-    if "-h" in argv or "--help" in argv:
+    if argv[1:] in (["-h"], ["--help"]):
         print(__doc__)
         return 0
+    if argv.count("--again") > 1:
+        raise SystemExit("--again given twice")
     again = "--again" in argv
     args = [arg for arg in argv[1:] if arg != "--again"]
-    seconds = int(args[0]) if args else 10
-    seed = [args[1]] if len(args) > 1 and args[1] != "-" else []
+    seconds = number(args[0], 1, MAX_SECONDS) if args else 10
+    seed = [str(number(args[1], 0, 2**64 - 1))] if len(args) > 1 and args[1] != "-" else []
+    inventory = targets(package, directory)
+    requested = args[2:] or inventory
+    for name in requested:
+        if name not in inventory:
+            raise SystemExit(f"unknown target {name!r}")
     failed = []
-    for name in args[2:] or targets(package, directory):
-        # For each anew: with the lock given back in between, all of them can take hours.
-        paths, now = look(directory)
-        before = None if again else passed_before(package, name, seconds, paths, now)
-        if before:
-            print(f"{name}: skipped. It passed {before['seconds']} s at {before['commit']}, ended "
-                  f"{before['ended']} UTC, and nothing it is built from has changed since. "
-                  "--again runs it all the same.", flush=True)
-            continue
-        command = ["brokkr", "run", package, "--", name, str(seconds), *seed]
-        if logged(command, package, name, seconds, directory, paths, now) != "passed":
-            failed.append(name)
+    # Timed coverage runs require Linux. Serialize admission through append,
+    # releasing between targets just like the build lock.
+    import fcntl
+    for name in requested:
+        with (ROOT / LOG).open("r", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            history = list(entries())  # Validate even for forced runs.
+            if not run_target(package, directory, name, seconds, seed, again, history):
+                failed.append(name)
     if failed:
         print("FAILED:", *failed)
     return 1 if failed else 0
+
+
+def run_target(package, directory, name, seconds, seed, again, history):
+    # For each anew: with the lock given back in between, all of them can take hours.
+    paths, now = look(directory)
+    before = None if again else passed_before(package, name, seconds, paths, now, history)
+    if before:
+        print(f"{name}: skipped. It passed {before['seconds']} s at {before['commit']}, ended "
+              f"{before['ended']} UTC, and nothing it is built from has changed since. "
+              "--again runs it all the same.", flush=True)
+        return True
+    command = ["brokkr", "run", package, "--", name, str(seconds), *seed]
+    return logged(command, package, name, seconds, directory, paths, now) == "passed"

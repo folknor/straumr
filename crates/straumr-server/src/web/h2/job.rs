@@ -15,7 +15,7 @@ use crate::{
         sync,
     },
 };
-use futures_lite::FutureExt as _;
+use futures_lite::{AsyncReadExt as _, FutureExt as _};
 use std::{
     convert::Infallible,
     future::poll_fn,
@@ -32,6 +32,7 @@ use straumr_time::Clock;
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
     pub app: A,
+    pub timed_sources: bool,
     /// Until it runs.
     pub req: Option<Request>,
     pub mail: Arc<Mail>,
@@ -72,6 +73,7 @@ impl<A: Deref<Target = App>> Job<A> {
     /// An error is still to be reported, if there is anything to say.
     async fn work(&mut self) -> Result<(), Option<Failed>> {
         let Self {
+            timed_sources,
             app,
             req,
             mail,
@@ -95,7 +97,11 @@ impl<A: Deref<Target = App>> Job<A> {
         reply.answers(&method);
         let mut stage = Stage::default();
         let sent = if mail.begin_reply() {
-            let mut page = Page { mail, cfg };
+            let mut page = Page {
+                mail,
+                cfg,
+                timed_sources: *timed_sources,
+            };
             match answer(&mut page, app, whose, &method, &mut reply, &mut stage).await {
                 // Nobody wants it, and why that is has been said, also to a worker
                 // that writes it. This is asked once: what is told to a worker is
@@ -129,6 +135,7 @@ fn learned(error: Option<&io::Error>, state: &UploadState, mail: &Mail) -> bool 
 
 /// Where the reply to one request is made.
 struct Page<'a> {
+    timed_sources: bool,
     mail: &'a Mail,
     cfg: &'a Config,
 }
@@ -146,6 +153,9 @@ impl Runs for Page<'_> {
     /// Whoever polls this has other requests to see to.
     type Inline = Infallible;
     async fn source(&mut self, source: &mut Reader, out: &mut [u8]) -> Result<usize, Failed> {
+        if !self.timed_sources {
+            return source.read(out).await.map_err(Failed::application);
+        }
         let clock = self.cfg.transport.clocks.clock();
         let mut quiet = Patience::of(self.cfg).read(source, clock);
         poll_fn(|cx: &mut Context<'_>| {
@@ -162,7 +172,8 @@ impl Runs for Page<'_> {
     }
     fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
         let clock = self.cfg.transport.clocks.clock();
-        Some((Patience::of(self.cfg), Arc::clone(clock)))
+        self.timed_sources
+            .then(|| (Patience::of(self.cfg), Arc::clone(clock)))
     }
     fn alive(&self) -> Result<(), Cancelled> {
         if self.mail.is_over() {

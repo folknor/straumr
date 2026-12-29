@@ -14,12 +14,14 @@ pub struct Destination<'a> {
 }
 impl<'a> Destination<'a> {
     /// Preserve explicit ports and the exact path and query supplied for a stream.
+    /// A literal authority ending in a colon lacks the required port digits.
     ///
     /// # Errors
     ///
     /// Reject malformed authorities and request targets before drawing entropy.
     pub fn new(authority: &'a str, target: &'a str) -> Result<Self, crate::ConfigError> {
-        HostPort::parse(authority.as_bytes()).ok_or(crate::ConfigError::InvalidHost)?;
+        crate::grammar::opening_host(authority.as_bytes())
+            .ok_or(crate::ConfigError::InvalidHost)?;
         straumr_http_core::grammar::PathAndQuery::parse(target)
             .ok_or(crate::ConfigError::InvalidTarget)?;
         Ok(Self { authority, target })
@@ -155,7 +157,8 @@ impl std::fmt::Debug for WsUrl {
 }
 
 impl WsUrl {
-    /// Parses `url`.
+    /// Parses `url`. An empty port takes the scheme default, so the
+    /// resulting Host omits the colon.
     ///
     /// Refused: a scheme other than `ws` and `wss`, an empty host, a lone root dot,
     /// multiple trailing dots, userinfo

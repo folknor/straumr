@@ -74,6 +74,7 @@ impl Plan {
         if plan.side == Side::Client && plan.entries > 0 {
             return Err(args.reject("--entries is for a server: a client has no such lists"));
         }
+        crate::common::sample_budget::<Duration>(args, plan.handshakes, 1)?;
         if plan.handshakes == 0 {
             return Err(args.reject("--handshakes must be positive"));
         }
@@ -329,6 +330,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let plan = Plan::parse(args)?;
     let driver = args.choice("driver", &["blocking", "tokio"])?;
     let transport = args.choice("transport", &["tcp", "memory"])?;
+    args.finish()?;
     if transport == "tcp" {
         crate::network::own(report)?;
     }
@@ -516,6 +518,7 @@ impl Work {
 /// `ws-opening-peer`: the other end over TCP.
 pub fn peer(args: &mut Args) -> Outcome {
     let plan = Plan::parse(args)?;
+    args.finish()?;
     let mut socket = peer::accept_one().map_err(|e| format!("the peer: {e}"))?;
     let request = plan.request();
     let total = plan.warmup() + plan.handshakes;

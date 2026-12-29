@@ -139,9 +139,18 @@ mod tests {
         let key = crate::rsa::fixtures::generate_fixture(512, e, &mut rng).unwrap();
         let mut source = Fails(Vec::new());
         let signed = key.sign_pkcs1v15_with_rng::<Sha512, _>(b"m", &mut source);
+        assert!(
+            alloc::format!("{}", signed.as_ref().unwrap_err()).contains("PKCS#1 v1.5 encoding")
+        );
         assert_eq!(
             (signed, &source.0[..]),
-            (Err(Error::MessageTooLong), &[][..])
+            (
+                Err(Error::Pkcs1Capacity {
+                    available: 64,
+                    required: 94
+                }),
+                &[][..]
+            )
         );
         let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut source);
         let failed = Err(Error::Entropy(RngError::Os(5)));

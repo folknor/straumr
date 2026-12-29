@@ -186,6 +186,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let size = args.u64("size")?;
     let late = args.u64("late")?;
     let lag = args.u64("lag")?;
+    args.finish()?;
+    crate::common::sample_budget::<u64>(args, requests, 1)?;
+    crate::network::own(report)?;
     if requests == 0 {
         return Err(args.reject("--requests must be positive"));
     }

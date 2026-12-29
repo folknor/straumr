@@ -321,6 +321,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let (client_root, client_leaf) = (args.path("client-root")?, args.path("client-leaf")?);
     let key = args.path("key")?;
     let server = Identity::load(&args.path("root")?, &args.path("leaf")?, &key)?;
+    args.finish()?;
     // The same key, read again: an RSA key caches what its signatures need, and
     // the two ends share no such cache.
     let client = Identity::load(&client_root, &client_leaf, &key)?;

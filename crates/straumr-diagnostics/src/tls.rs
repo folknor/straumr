@@ -265,6 +265,8 @@ impl TlsFailureLimit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TlsCause {
+    /// A write after local closure.
+    Closed,
     /// TLS itself.
     Tls(TlsFailure),
     /// The connection under it.
@@ -287,7 +289,7 @@ impl TlsCause {
     pub(crate) const fn diagnostic(self) -> (Level, Option<crate::JudgementId>) {
         match self {
             Self::Tls(failure) => (failure.level(), failure.judgement()),
-            Self::Transport(_) | Self::Unknown => (Level::Debug, None),
+            Self::Closed | Self::Transport(_) | Self::Unknown => (Level::Debug, None),
         }
     }
 }

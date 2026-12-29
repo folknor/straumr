@@ -381,6 +381,16 @@ fn guide_http_core_dependent_defaults() {
     let small = c.request_limits(l.try_with_max_header_bytes(200).unwrap());
     let large = c.request_limits(l.try_with_max_header_bytes(1 << 20).unwrap());
     let list = |c: Config| c.get_max_header_list_size();
+    for limits in [
+        l,
+        l.try_with_max_trailer_bytes(16 << 20).unwrap(),
+        Limits::ceilings(),
+    ] {
+        let size = list(c.request_limits(limits));
+        straumr_server::web::Http2::default()
+            .try_max_header_list_size(size)
+            .unwrap();
+    }
     assert!(list(small) < list(c) && list(c) < list(large));
     assert_eq!(
         c.request_limits(l.with_max_interim(1)).get_max_interim(),

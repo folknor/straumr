@@ -13,6 +13,22 @@ use straumr_time::Deadline;
 use crate::error::Failure;
 use crate::session::{ReceiveError, Session};
 
+/// An observed failure wins even on the deadline wake. A finished writer
+/// still gets a last process observation. No new output starts once late.
+pub(crate) fn close_output(
+    failed: bool,
+    finished: bool,
+    late: bool,
+) -> Result<Option<Close>, TransportEnd> {
+    if failed {
+        Err(TransportEnd::Ended)
+    } else if late && !finished {
+        Ok(Some(Close::Expired))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) enum Close {
     Finished,
     Expired,

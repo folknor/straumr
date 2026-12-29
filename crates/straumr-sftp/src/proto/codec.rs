@@ -219,11 +219,16 @@ impl Request<'_> {
     ///
     /// On an error `out` is as it was before.
     pub fn encode(&self, id: u32, out: &mut Vec<u8>) -> Result<()> {
+        self.encode_bounded(id, out, MAX_PACKET)
+    }
+
+    /// The length field counts the body alone.
+    pub(crate) fn encode_bounded(&self, id: u32, out: &mut Vec<u8>, limit: usize) -> Result<()> {
         let start = out.len();
         put_u32(out, 0);
         let mut body = RequestBody {
             out,
-            remaining: MAX_PACKET,
+            remaining: limit.min(MAX_PACKET),
         };
         if let Err(error) = self.encode_body(id, &mut body) {
             out.truncate(start);
@@ -234,6 +239,11 @@ impl Request<'_> {
         let length = u32::try_from(length).unwrap_or(u32::MAX);
         out[start..start + PREFIX].copy_from_slice(&length.to_be_bytes());
         Ok(())
+    }
+
+    // Type, id, handle string, offset and data length.
+    pub(crate) fn write_room(limit: usize, handle_len: usize) -> usize {
+        limit.saturating_sub(1 + 4 + frame_len(handle_len) + 8 + 4)
     }
 
     fn encode_body(&self, id: u32, out: &mut RequestBody<'_>) -> Result<()> {

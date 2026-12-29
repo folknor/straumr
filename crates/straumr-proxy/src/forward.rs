@@ -14,10 +14,7 @@ use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     io,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
+    sync::{Arc, Weak, atomic::AtomicBool},
     task::{Context, Poll},
 };
 
@@ -95,7 +92,7 @@ pub(crate) struct Admitted {
     nonces: Arc<Nonces>,
     permit: Option<Permit>,
     /// That of [`Watched`].
-    taken: Arc<AtomicBool>,
+    taken: Arc<Writing>,
 }
 /// The same once the login for the request is chosen.
 #[cfg(feature = "http-connector")]
@@ -105,13 +102,16 @@ pub(crate) struct Forwarded {
     seen: Seen,
 }
 
+#[cfg(feature = "http-connector")]
+pub(crate) type Writing = crate::locks::WritingLock<Weak<AtomicBool>>;
+
 /// The stream that forwarded requests are written to, one after the other. It sees for itself
 /// whether the last one can have left, whoever writes it and however that ends.
 #[cfg(feature = "http-connector")]
 pub(crate) struct Watched<T> {
     io: T,
     /// Some of what was written of the last request was taken, or may have been.
-    taken: Arc<AtomicBool>,
+    taken: Arc<Writing>,
 }
 #[cfg(feature = "http-connector")]
 impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
@@ -134,14 +134,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
         if buf.is_empty() {
             return Pin::new(&mut this.io).poll_write(cx, buf);
         }
-        // It stays set if the write unwinds or fails: a layer can take the bytes and
-        // then fail to pass them on.
-        let before = this.taken.swap(true, SeqCst);
-        let written = Pin::new(&mut this.io).poll_write(cx, buf);
-        if matches!(written, Poll::Pending | Poll::Ready(Ok(0))) {
-            this.taken.store(before, SeqCst);
+        // Never hold the registration lock over a foreign write.
+        let active = this.taken.lock().upgrade();
+        let mut write = || Pin::new(&mut this.io).poll_write(cx, buf);
+        match active {
+            Some(flag) => crate::logins::sending(&flag, write),
+            None => write(),
         }
-        written
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().io).poll_flush(cx)
@@ -155,8 +154,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
 impl<T> Watched<T> {
     /// The stream for the requests. What it takes counts as sent. The second is for
     /// [`Forward::admit`].
-    pub fn new(io: T) -> (Self, Arc<AtomicBool>) {
-        let taken = Arc::<AtomicBool>::default();
+    pub fn new(io: T) -> (Self, Arc<Writing>) {
+        let taken = Arc::<Writing>::default();
         let of = Arc::clone(&taken);
         (Self { io, taken: of }, taken)
     }
@@ -168,7 +167,7 @@ impl Forward {
         self,
         route: straumr_diagnostics::ProxyRoute,
         routes: ProxyConnector,
-        taken: Arc<AtomicBool>,
+        taken: Arc<Writing>,
     ) -> Result<Admitted> {
         let permit = routes.admit(route, &self.proxy, None).await?;
         let nonces = permit.as_ref().map(Permit::nonces).unwrap_or_default();
@@ -208,8 +207,7 @@ impl Admitted {
             && let Some(permit) = &mut self.permit
         {
             // What went out of the requests before had other turns.
-            self.taken.store(false, SeqCst);
-            permit.watch(Arc::clone(&self.taken));
+            permit.watch(&self.taken)?;
         }
         Ok((
             header,

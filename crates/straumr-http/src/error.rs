@@ -200,6 +200,8 @@ pub enum ErrorKind {
     /// login, or here, because one of them had refused it earlier. The source says
     /// which of the three.
     ProxyAuthenticationRejected,
+    /// A renewed proxy Digest nonce was also stale. The password may still work.
+    ProxyDigestRenewalExhausted,
     /// The proxy answered `CONNECT` with this status.
     ProxyRefused(StatusCode),
     /// The SOCKS proxy refused the connection.
@@ -296,6 +298,7 @@ impl ErrorKind {
             Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None, false),
             Self::Proxy
             | Self::ProxyAuthenticationRequired
+            | Self::ProxyDigestRenewalExhausted
             | Self::ProxyAuthenticationRejected
             | Self::ProxyRefused(_)
             | Self::Socks(_) => (Fallback(F::Proxy), Some(Io::Other), false),
@@ -836,6 +839,7 @@ impl fmt::Display for ErrorKind {
             Self::ProxyTls => "TLS with the proxy failed",
             Self::Proxy => "the proxy failed",
             Self::ProxyAuthenticationRequired => "the proxy requires a login",
+            Self::ProxyDigestRenewalExhausted => "proxy Digest nonce renewal exhausted",
             Self::ProxyAuthenticationRejected => "the login for the proxy was refused",
             Self::ProxyRefused(status) => {
                 return write!(

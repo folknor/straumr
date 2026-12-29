@@ -95,13 +95,14 @@ impl Process {
         &mut self,
         cx: &mut Context<'_>,
         enough: impl FnOnce(&ProcessFailure) -> bool,
-    ) -> Poll<()> {
+        late: bool,
+    ) -> Poll<crate::transport::Close> {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = CallerWaker::new(cx.waker());
         let mut state = crate::process::observe(&self.stderr, || self.child.try_wait());
-        if enough(&state) {
-            return Poll::Ready(());
+        if let Some(outcome) = crate::process::wait_outcome(enough(&state), late) {
+            return Poll::Ready(outcome);
         }
         let runs = !state.has_ended();
         let old = state.waker.replace(waker);
@@ -326,10 +327,8 @@ impl Transport for Pipes {
 
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
         let late = self.poll_deadline(cx, deadline).is_ready();
-        if let Some(process) = &mut self.process
-            && !late
-        {
-            ready!(process.poll_end(cx, ProcessFailure::is_complete));
+        if let Some(process) = &mut self.process {
+            let _outcome = ready!(process.poll_end(cx, ProcessFailure::is_complete, late));
         }
         Poll::Ready(self.known_failure())
     }
@@ -340,8 +339,13 @@ impl Transport for Pipes {
         session: &mut Session,
         deadline: Deadline,
     ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
-        if self.poll_deadline(cx, deadline).is_ready() {
-            return Poll::Ready(Ok(crate::transport::Close::Expired));
+        let late = self.poll_deadline(cx, deadline).is_ready();
+        if let Some(outcome) = crate::transport::close_output(
+            matches!(self.write, Writer::Stopped),
+            matches!(self.write, Writer::Finished),
+            late,
+        )? {
+            return Poll::Ready(Ok(outcome));
         }
         ready!(self.poll_output(cx, session));
         self.write = match std::mem::replace(&mut self.write, Writer::Stopped) {
@@ -362,7 +366,9 @@ impl Transport for Pipes {
             self.write = Writer::Finished;
         }
         if let Some(process) = &mut self.process {
-            ready!(process.poll_end(cx, ProcessFailure::has_ended));
+            return process
+                .poll_end(cx, ProcessFailure::has_ended, late)
+                .map(Ok);
         }
         Poll::Ready(Ok(crate::transport::Close::Finished))
     }
@@ -838,6 +844,44 @@ mod tests {
     use ::tokio::io::AsyncWriteExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use straumr_test_support::HandClock;
+
+    #[::tokio::test]
+    async fn shutdown_observations_at_the_deadline() {
+        use crate::transport::Close;
+        let clock = HandClock::new();
+        let deadline = Deadline::after(clock.time(), Duration::ZERO);
+        let mut session = Session::new();
+        session.take_output();
+        let mut pipes = Pipes {
+            session: session.id(),
+            timer: Timer::new(clock.handle()),
+            read: None,
+            write: Writer::Open {
+                stream: Box::pin(::tokio::io::sink()),
+                dirty: false,
+            },
+            process: None,
+            buf: Vec::new(),
+            written: 0,
+            reported: 0,
+            failure: None,
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            pipes.poll_close(&mut cx, &mut session, deadline),
+            Poll::Ready(Ok(Close::Expired))
+        ));
+        pipes.write = Writer::Finished;
+        assert!(matches!(
+            pipes.poll_close(&mut cx, &mut session, deadline),
+            Poll::Ready(Ok(Close::Finished))
+        ));
+        pipes.write = Writer::Stopped;
+        assert!(matches!(
+            pipes.poll_close(&mut cx, &mut session, deadline),
+            Poll::Ready(Err(TransportEnd::Ended))
+        ));
+    }
 
     #[::tokio::test]
     async fn expired_preparation_does_not_attempt_to_spawn() {

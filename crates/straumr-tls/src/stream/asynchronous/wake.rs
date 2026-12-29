@@ -12,6 +12,7 @@ pub(super) enum Side {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::stream) enum Ending {
     Open,
+    Closing,
     /// It said that it was closed already. If it means lost output of its own
     /// by that, as TLS does, its flush says so too, and is asked from now on.
     Unsure,

@@ -294,6 +294,34 @@ mod tests {
         straumr_time::without_waiting(&waits.no_room(), calls).unwrap();
     }
 
+    #[test]
+    fn deferred_reads_return_without_recording_silence() {
+        let (socket, _peer) = pair();
+        let waits = TransportWaits::default();
+        let call = Taken {
+            waits: &waits,
+            socket,
+            clock: HandClock::new().handle(),
+            slice: HOUR,
+        };
+        let read = || {
+            let error = call
+                .read(
+                    Duration::ZERO,
+                    || Ok(Deadline::NEVER),
+                    || {
+                        straumr_time::sockets::at_once(|| {
+                            Err::<Attempt<()>, _>(ErrorKind::Interrupted.into())
+                        })
+                    },
+                )
+                .unwrap_err();
+            assert!(straumr_time::is_deferred(&error));
+        };
+        read();
+        straumr_time::without_waiting(&waits.no_room(), read).unwrap();
+    }
+
     /// TLS has found out in the attempt that it can send nothing any more, and nothing has come.
     #[test]
     fn a_read_does_not_wait_before_its_caller_has_heard_of_a_loss() {

@@ -72,7 +72,8 @@ transfer_setting!(TransferWindow, usize, limits::MAX_WINDOW);
 pub struct TransferLimits {
     /// Bytes asked for in one read request.
     pub read_bytes: u32,
-    /// Bytes of data in one write request.
+    /// Upper bound on data bytes per WRITE. The actual handle may reduce
+    /// this further. Zero means no positive write fits.
     pub write_bytes: usize,
     /// Requests in flight.
     pub requests: usize,

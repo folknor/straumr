@@ -49,7 +49,7 @@ pub enum Replay {
     ///   [`PingTimeout`](ErrorKind::PingTimeout) or [`GoAway`](ErrorKind::GoAway).
     /// - Nothing had come that is known to belong to an answer to this request, not even
     ///   a part of its head.
-    /// - The method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`),
+    /// - The method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`, `QUERY`),
     ///   or it is certain that nobody acted on the request, which then can be any.
     /// - The body was made with [`Body::bytes`] or [`Body::empty`], as those of
     ///   [`Request::json`] and [`Request::form`] are. One that is read from somewhere,
@@ -203,7 +203,8 @@ pub struct Config {
     /// it up. The host as `Url::host_str` gives it: in lower case, an
     /// international name in its `xn--` form, an IPv6 address in brackets, and
     /// with a final dot only for URLs that have one. No URL has any other, so
-    /// that is an invalid setting.
+    /// that is an invalid setting. The host must pass origin validation and the
+    /// socket address must have a nonzero port.
     /// Default: empty.
     pub addresses: HashMap<String, SocketAddr>,
     /// Its future is polled by the request that needs the connection. If that is not
@@ -308,7 +309,11 @@ impl Config {
             }
         }
         // Silently ignoring an invalid pin would let DNS choose the destination.
-        if let Some(host) = self.addresses.keys().find(|host| !is_url_host(host)) {
+        if let Some((host, _)) = self
+            .addresses
+            .iter()
+            .find(|(host, addr)| addr.port() == 0 || !is_url_host(host))
+        {
             return Err(Error::with_source(
                 ErrorKind::Invalid,
                 InvalidSetting::address(host),
@@ -362,9 +367,9 @@ impl Config {
             h1_response_fields,
             H1ResponseFields
         )?;
-        // The engine derives from the list size how much a field block may take
-        // before it is decoded, in bytes and in frames, so that this refuses
-        // nothing that the setting allows.
+        // The engine derives separate limits on encoded bytes and CONTINUATION
+        // frames from the decoded list size. A block must satisfy all three.
+        // Even a small list can be split across too many frames.
         let h2 = h2::conn::Config::new().max_interim(interim);
         let h2 = apply!(
             h2,
@@ -387,7 +392,8 @@ impl Config {
 
 /// Whether a URL can have this very host, in this spelling.
 fn is_url_host(host: &str) -> bool {
-    Url::parse(&format!("http://{host}/")).is_ok_and(|url| url.host_str() == Some(host))
+    Url::parse(&format!("http://{host}/"))
+        .is_ok_and(|url| url.host_str() == Some(host) && OriginHost::from_url(url).is_ok())
 }
 
 /// A configuration that has been found valid, with the limits of both cores worked

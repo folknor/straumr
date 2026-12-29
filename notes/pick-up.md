@@ -1,25 +1,38 @@
-# Where the work of 26 to 28 December 2026 stopped, and how to go on
+# Where work stopped on 29 December 2026
 
-Start here. The entries of `notes/` and the tickets were worked in a loop of agents in three sessions, from 914383c on.
-Everything that was begun has landed on main and nothing is half done in the tree. 0.0.2 (b827e24) has the work of the first
-two. What came after it is in no release and had not been pushed when this was written.
+0.0.2 (b827e24) is still the last release. The later work is on main, unreleased and unpushed.
 
-What was decided on the way, item by item, with the commits, so that nobody opens it again without a reason:
+## What happened on 29 December
+
+- The first sweep landed in nine commits, `fbef8cc6..4d88902d`. Start with `bz show 212` for the review still owed,
+  the 15 scopes with partial or missing coverage and the locations of the reports on bygg. Its last comment records the
+  x509-limbo comparison with 0009f313 in the tree. Later changes overlap the ticket, so check its list against main
+  before applying anything from a report.
+- The hygiene and design findings were filed in 2f5eed33. The first evaluation list in `todo.md` covers the findings
+  round. The gate now overlaps waiting tests with crypto (35012e47).
+- A separate group of nine agents then worked through all 70 entries of `bugs.md`. The list was retired. Read the
+  original with `git show 35012e47:notes/bugs.md`. The second evaluation list in `todo.md` records the agents' reports
+  of changes to public APIs and behavior. Check both lists against the code before writing the missing changelog entries.
+  The agents ran narrow tests. After integration fixes, the full local `brokkr check` passed all 20 sweeps with
+  7,360 tests passed, 43 ignored and 1,907 filtered out. An independent review is still outstanding.
+
+## Earlier sessions
+
+The three sessions of 26 to 28 December began at 914383c. The first two are in 0.0.2. These files record the decisions and reviews.
 
 - `swarm-1226/rulings.md` for the first session. Beside it, `review-TLS-027.md` is a review of f790a1d, 60 rules one by one.
 - `briefs/swarm-1227/ledger.md` and `briefs/swarm-1228/ledger.md` for the other two. They are gitignored, so only the checkout
   on bygg has them.
 
-## What nobody else has read
+## Earlier work without a recorded second reader
 
-Nearly all of it was argued over by two models before it landed. Codex wrote these with nobody beside it, and no review of them
-is on record. They are small: c276dd9 (documentation of straumr-http-core), c6ab1ad and 6f057a6 (tests and a lint), which are in
+The earlier handoff listed c276dd9 (documentation of straumr-http-core), c6ab1ad and 6f057a6 (tests and a lint), which are in
 0.0.2, and 08a0dff (one reservation in straumr-ws, two benches and texts), which is not.
 
-## What has never run
+## Checks still due
 
-- Windows, macOS and the oldest Rust we promise passed on b827e24, the release. Nothing after that has run there, and clippy
-  alone has seen it for Windows and macOS. `gh workflow run FILE --ref main` does it, for what has been pushed. The changes that
+- Windows, macOS and the oldest Rust we promise passed on b827e24, the release. Run the workflows again before release. Local cross-target
+  Clippy checks do not exercise either OS. `gh workflow run FILE --ref main` does it, for what has been pushed. The changes that
   lean on it most: 0e7b60a (the wake-up socket of the server, which is another kind on macOS now, and is made by a handler
   while it waits, over TCP on Windows) and dddfe94 (the poller of the blocking server). No workflow covers a BSD.
 - These benches were left over, and none had run on 28 December. The machine is shared, and the lock of brokkr shares it: they
@@ -32,25 +45,10 @@ is on record. They are small: c276dd9 (documentation of straumr-http-core), c6ab
   - `ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed` and `ws-messages --content ping
     --size 8 --driver tokio,tokio-split`, around fe10543.
   - `tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, around 344a6fb.
-- Before a release, a fuzz run of what changed: `python3 run_all.py 10` in `devtools/fuzz` and in `devtools/fuzz-ws`, which
-  runs every target that has not passed since its code changed. All that there were passed for 0.0.2. These matter most:
-  - `x509` and `path` for 48d2e763 (how roots and revocation lists are held), and with `csr`, `crl`, `der`, `ocsp` and
-    `http_date` for 0dd83ef2 (the reader of extensions and dates);
-  - `crl` for b54374c1 too (how the serial numbers are sorted);
-  - `http1_server` and `reference_diff` for 0de45465 (the parser's buffer);
-  - `form`, which is new and has never had a run;
-  - `server_connection` for 0de45465 (uploads), 8258ffcd (joined pieces, turns of the streams, the input buffer) and 8ee59983
-    (when a connection lets go of its buffers, and the block that HTTP/2 reads into), and since the target itself now
-    joins pieces and lets the time of the connection run out;
-  - `hpack`, `h2_client` and `h2_server` for 47747698 (Huffman strings, the adaptive window) and 8258ffcd (heads of responses),
-    and `h2_server` for 8ee59983 (what the engine frees while it is quiet);
-  - `gzip`, `huffman` and `accept_encoding` for c0c648b3 (the encoder flushes, and small replies are encoded ahead of the head);
-  - `http_pump` in `devtools/fuzz-ws` for dc496be6 (the session of a connection that is used again);
-  - `tls_stream`, `tls13_client`, `tls13_server`, `tls12_client` and `tls12_server` for e92c9d43 (record buffers) and
-    fad2fa89 (the ALPN list of a server goes with its handshake);
-  - `private_keys` for aa65e6f2 (RSA keys).
-
-  `reference/fuzzes.md` says what ran and when, and `AGENTS.md` that agents do not start such runs by themselves.
+- Before release run `python3 run_all.py 10` once in `devtools/fuzz` and once in `devtools/fuzz-ws`. The runner rules
+  changed from 1 to 2, so every target needs a new pass. Both packages now carry a `milestones.txt`. Gate replay is
+  separate from timed fuzzing. See `reference/fuzzes.md` for the record and `AGENTS.md` for when to start a run.
+- Keep `ws-idle` version 3 results separate from older ones. The idle sample and broadcast timing changed.
 - Nothing has run against OpenSSH 10.7. What a6c69218 says of it is from its source, and it was tested with 10.6p2. On the first
   machine that has 10.7 (`ssh -V`), on Linux, run `brokkr test --debug -p straumr-sftp FILTER` with these filters. Each looks
   for itself at what is installed, and passes on an older version without having shown it:
@@ -63,12 +61,13 @@ is on record. They are small: c276dd9 (documentation of straumr-http-core), c6ab
 
 ## The queue
 
-What is left in `bz` waits for something from outside: another machine, a push, a newer brokkr, a release of ureq or a date.
-`bz ls` has it, and each ticket says what it waits for.
-
-Of the entries of `notes/`, these can be worked at once: PERF-186, PERF-187, HTTP-194 and TOOL-046, none of them scouted. Many
-of the others can only be settled on a Mac, on Windows or on a real Sandy Bridge and say so. Compare an entry with the code
-before you build on it.
+- Look at both 29 December sections of `todo.md` for owner decisions, including the TCP keepalive default on OpenBSD,
+  Haiku and Vita and whether to supervise fuzz inputs from another process.
+- `bz ls` includes the sweep review (#212), a per-reply server write timeout (#213) and pre-test script locking (#211).
+  The platform and release tickets are still there too.
+- The remaining findings are in `performance.md`, `structural.md`, `hygiene-shared.md`, `hygiene-tooling.md` and
+  `tooling.md`. Compare them with the code before starting. In particular, check the fuzz coverage reports against
+  the new milestones and replay checks.
 
 ## How the loop runs
 

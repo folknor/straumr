@@ -30,11 +30,11 @@ fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
 /// representative `< n` (RFC 8017 §5.1.1 / §5.1.2 step 1).
 pub(super) fn raw_input(k: usize, n: &BoxedUint, input: &[u8]) -> Result<BoxedUint, Error> {
     if input.len() > k {
-        return Err(Error::InvalidLength);
+        return Err(Error::RawInputTooWide);
     }
     let value = BoxedUint::from_be_bytes(input);
     if !value.ct_lt(n).declassify() {
-        return Err(Error::MessageTooLong);
+        return Err(Error::RawInputOutOfRange);
     }
     Ok(value)
 }
@@ -168,8 +168,8 @@ pub(super) fn three_prime_key(seed: &[u8]) -> RsaPrivateKey {
 /// only to implement a padding scheme or interoperate with one.
 ///
 /// # Errors
-/// * [`Error::InvalidLength`] - `input` is longer than `k` octets.
-/// * [`Error::MessageTooLong`] - the value is `≥ n` (RFC 8017
+/// * [`Error::RawInputTooWide`] - `input` is longer than `k` octets.
+/// * [`Error::RawInputOutOfRange`] - the value is `≥ n` (RFC 8017
 ///   "ciphertext / message representative out of range").
 /// * [`Error::SelfCheck`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
@@ -195,7 +195,7 @@ pub(super) fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Rsa
 /// [`RsaPrivateKey::try_generate`] makes only what is fit for use.
 ///
 /// # Errors
-/// * [`Error::InvalidLength`] - another size.
+/// * [`Error::ModulusBits`] - another size.
 /// * [`Error::InvalidKey`] - `e < 3`, `e` even, `e ≥ 2^256`, or
 ///   `e ≥ 2^(bits − 1)`.
 /// * [`Error::Entropy`] - as for a key for use.
@@ -209,7 +209,10 @@ pub(crate) fn generate_fixture<R: RngCore + CryptoRng>(
     rng: &mut R,
 ) -> Result<RsaPrivateKey, Error> {
     if !(MIN_RSA_KEYGEN_BITS..=RsaPolicy::LEGACY.max_bits).contains(&bits) {
-        return Err(Error::InvalidLength);
+        return Err(Error::ModulusBits {
+            bits,
+            policy: RsaPolicy::LEGACY,
+        });
     }
     if !keygen_exponent_ok(bits, &e) {
         return Err(Error::InvalidKey);

@@ -23,6 +23,8 @@ mod teardown;
 #[cfg(test)]
 use crate::keepalive::Epoch;
 use receive::Search;
+#[cfg(any(feature = "dial", feature = "tokio"))]
+pub(crate) use teardown::OutputEnd;
 
 impl Connection {
     /// Driver admission samples the start before encoding, including a slow mask refill.
@@ -175,8 +177,6 @@ pub(crate) struct Attempts {
     pub(crate) stuck: Option<io::Error>,
     wrote: bool,
     read: Option<ReadFeedback>,
-    /// When the last read was asked for.
-    pub(crate) asked: Duration,
     /// When the last write or flush was begun.
     pub(crate) begun: Duration,
     /// A timer ended the wait of the last write or flush, and not the stream.

@@ -66,6 +66,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $git = (Get-Command git.exe).Source
           $gitTools = Join-Path (Split-Path (Split-Path $git)) 'usr\bin'
+          foreach ($tool in 'openssl', 'gzip') {
+            Get-Item "$gitTools\$tool.exe" -ErrorAction Stop | Out-Null
+          }
           $gitTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           # Keep Git's MSYS ssh out of the native client tests. The server
           # runs on pipes for one handshake and needs no listening service.
@@ -86,6 +89,7 @@ jobs:
               Tee-Object windows-logs/peers.txt -Append
           }
           node --version | Tee-Object windows-logs/peers.txt -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           openssl version | Tee-Object windows-logs/peers.txt -Append
           exit $LASTEXITCODE
       - name: Build the workspace and its tests

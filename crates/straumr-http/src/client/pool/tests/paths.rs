@@ -72,6 +72,53 @@ impl Ways {
     }
 }
 
+#[tokio::test]
+async fn a_departed_http1_fallback_allows_a_shared_dial() {
+    let ways = Ways::new(Config {
+        max_connections_per_host: 1,
+        ..Config::default()
+    });
+    let way = RouteId::new();
+    let asked = ways.ask("/a");
+    ways.open(&way).await;
+    ways.learn(asked, &way);
+    // The empty cursor gives the idle pump EOF.
+    straumr_test_support::eventually_async("idle HTTP/1 EOF", async || {
+        ways.pool.lock()[&ways.key].connections[0].entry.leaving()
+    })
+    .await;
+    assert!(matches!(
+        ways.pool
+            .recall(
+                &ways.key,
+                Protocol::Http2,
+                "/a".into(),
+                &ways.home,
+                None,
+                &ways.end
+            )
+            .unwrap(),
+        Recalled::Ask(_)
+    ));
+    let checkout = || {
+        ways.pool.test_checkout(
+            &ways.key,
+            Protocol::Http2,
+            Chosen(way.clone()),
+            &ways.home,
+            None,
+            &ways.end,
+        )
+    };
+    let Checkout::Dial(ticket) = checkout().await.unwrap() else {
+        panic!()
+    };
+    let mut waiter = std::pin::pin!(checkout());
+    assert!(poll_once(&mut waiter).await.is_none());
+    ticket.failed(Error::new(ErrorKind::Connect));
+    assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
+}
+
 /// The paths that go the same way have their connections in common.
 #[tokio::test]
 async fn a_path_goes_the_way_that_was_found_for_it() {

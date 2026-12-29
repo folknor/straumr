@@ -396,13 +396,15 @@ impl Attrs {
 /// The server's limits. Zero on the wire means "not stated".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
-    /// The longest message it accepts.
+    /// Maximum request body bytes, excluding the length prefix. The drivers
+    /// enforce this after negotiation. It does not constrain server replies.
     pub packet: Option<PacketLimit>,
     /// The longest read it answers in full.
     pub read: Option<PayloadLimit>,
     /// The longest write it accepts.
     pub write: Option<PayloadLimit>,
-    /// How many handles may be open at once.
+    /// Reported handle allowance. Advisory, since only the server knows
+    /// which opens and closes succeeded and what other users count against it.
     pub handles: Option<HandleLimit>,
 }
 

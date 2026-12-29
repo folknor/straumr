@@ -73,20 +73,22 @@ impl Aging {
 }
 
 /// Both ends belong to it, as for whoever verifies it.
-fn stage(validity: &Validity, now: u64) -> Option<(Warning, u64, u64)> {
-    let not_before = validity.not_before.to_unix_checked().unwrap_or(0);
-    let not_after = validity.not_after.to_unix_checked().unwrap_or(0);
-    let left = not_after.saturating_sub(now);
-    let stage = if now > not_after {
-        Warning::Expired
-    } else if now < not_before {
-        Warning::Early
-    } else if u128::from(left) * crate::tuning::certificate::WARNING_DIVISOR
-        < u128::from(not_after - not_before)
-    {
-        Warning::Ending
-    } else {
-        return None;
+fn stage(validity: &Validity, now: u64) -> Option<(Warning, i128, i128)> {
+    use straumr_tls::x509::{Time, ValidityError};
+    let not_before = validity.not_before.unix_seconds();
+    let not_after = validity.not_after.unix_seconds();
+    let stage = match validity.check(&Time::from_unix(now)) {
+        Err(ValidityError::Expired) => Warning::Expired,
+        Err(ValidityError::NotYetValid) => Warning::Early,
+        Ok(()) => {
+            // Only an ordered interval can contain now.
+            let left = not_after.abs_diff(i128::from(now));
+            if left * crate::tuning::certificate::WARNING_DIVISOR >= not_after.abs_diff(not_before)
+            {
+                return None;
+            }
+            Warning::Ending
+        }
     };
     Some((stage, not_before, not_after))
 }
@@ -151,6 +153,24 @@ mod tests {
         let late = aging(1000, 2000);
         assert_ne!(year.generation, late.generation);
         assert_eq!(stages(&late, &[2001, 2001]), [over, None]);
+    }
+
+    #[test]
+    fn pre_epoch_dates_count_towards_the_whole_interval() {
+        let start = Time::utc_checked(1969, 12, 31, 23, 58, 20).unwrap();
+        let end = Time::utc_checked(1969, 12, 31, 23, 59, 59).unwrap();
+        let past = Aging::of(Validity::new(start, end));
+        assert!(matches!(
+            past.news(0),
+            Some(Event::ServerIdentityAges {
+                stage: Stage::Expired,
+                not_before: -100,
+                not_after: -1,
+                ..
+            })
+        ));
+        let across = Aging::of(Validity::new(start, Time::from_unix(100)));
+        assert_eq!(stages(&across, &[80, 85]), [None, Some(Stage::Ending)]);
     }
 
     #[test]

@@ -2143,6 +2143,18 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     conn.shrink_idle_above(0);
     assert_eq!(conn.out.bytes.capacity(), 0);
     assert_eq!(conn.list.allocations(), [0; 2]);
+    for _ in 0..128 {
+        conn.events.push_back(Queued::ResetsSpent);
+    }
+    conn.pending_priority.insert(7, PriorityParams::default());
+    conn.shrink_idle_above(0);
+    assert_eq!(conn.events.len(), 128);
+    assert!(conn.pending_priority.remove(&7).is_some());
+    conn.events.clear();
+    conn.shrink_idle_above(usize::MAX);
+    assert!(conn.events.capacity() >= 128);
+    conn.shrink_idle_above(0);
+    assert_eq!(conn.events.capacity(), 0);
 }
 
 #[test]

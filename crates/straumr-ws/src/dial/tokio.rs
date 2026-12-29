@@ -209,3 +209,100 @@ impl std::task::Wake for Slot {
         straumr_time::apart(|| straumr_base::wakers::wake_all(task));
     }
 }
+
+/// Both pumps see the same interrupted flush after disconnection. Only a
+/// completed handshake excuses a flush that still has no answer.
+#[cfg(test)]
+#[::tokio::test(crate = "::tokio", start_paused = true)]
+async fn close_after_disconnect_checks_the_buffered_stream() {
+    use io::ErrorKind::{Interrupted, NotConnected, PermissionDenied};
+
+    #[derive(Default)]
+    struct Disconnected {
+        closed: bool,
+        interrupted: bool,
+        failed: bool,
+    }
+    impl AsyncRead for Disconnected {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+    }
+    impl AsyncWrite for Disconnected {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            assert!(!self.closed);
+            self.closed = true;
+            Poll::Ready(Err(NotConnected.into()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if !self.closed {
+                return Poll::Ready(Ok(()));
+            }
+            if !self.interrupted {
+                self.interrupted = true;
+                return Poll::Ready(Err(Interrupted.into()));
+            }
+            if self.failed {
+                return Poll::Ready(Err(PermissionDenied.into()));
+            }
+            Poll::Pending
+        }
+    }
+
+    let close = &[0x88, 0x80, 0, 0, 0, 0][..];
+    let violation = &[0x81, 0][..];
+    for (input, failed) in [(close, false), (close, true), (violation, false)] {
+        let io = || Disconnected {
+            failed,
+            ..Disconnected::default()
+        };
+        let stream = Stream {
+            // budget: fixed: one scripted stream
+            connected: Connected {
+                io: Box::new(io()),
+                tls_peer: None,
+                handshake: None,
+            },
+        };
+        let mut polled = WebSocket::from_upgraded(stream, input, Connection::server());
+        let mut ws = crate::blocking::WebSocket::from_upgraded(
+            super::blocking::stream(io()),
+            input,
+            Connection::server(),
+        );
+        let start = ::tokio::time::Instant::now();
+        if input == violation {
+            for result in [ws.read(), polled.recv().await.unwrap()] {
+                assert!(matches!(
+                    result,
+                    Err(crate::Error::Protocol(crate::WsError::UnmaskedFrame))
+                ));
+            }
+            // A zero write timeout on the blocking stream lets the caller
+            // resume. The pollable stream waits until the close deadline.
+            assert!(ws.shutdown().unwrap_err().is_timeout());
+            assert_eq!(start.elapsed(), crate::Keepalive::DEFAULT_CLOSE_TIMEOUT);
+            continue;
+        }
+        let polled = polled.finish().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        for result in [polled, ws.shutdown()] {
+            if failed {
+                assert!(matches!(result, Err(crate::Error::Io(e)) if e.kind() == PermissionDenied));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}

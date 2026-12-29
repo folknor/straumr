@@ -96,6 +96,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let stalled = args.choice("dial", &["free", "stalled"])? == "stalled";
     let size = args.u64("size")?;
     let requests = args.u64("requests")?;
+    args.finish()?;
+    crate::common::sample_budget::<u64>(args, requests, 1)?;
+    crate::network::own(report)?;
     if requests == 0 {
         return Err(args.reject("--requests must be positive"));
     }
@@ -241,6 +244,9 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let idle = count(args, "idle", MOST)?;
     let bursts = args.u64("bursts")?;
     let pause = args.u64("pause-ms")?;
+    args.finish()?;
+    crate::common::sample_budget::<u64>(args, bursts, callers as u64 + 1)?;
+    crate::network::own(report)?;
     if bursts == 0 {
         return Err(args.reject("--bursts must be positive"));
     }

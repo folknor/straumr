@@ -1,8 +1,6 @@
 pub(crate) mod budget;
 use super::*;
 use crate::error::Unbuilt;
-#[cfg(feature = "blocking")]
-use crate::locks::ReadLock;
 use futures_lite::{AsyncRead, AsyncReadExt, io::Cursor};
 #[cfg(feature = "blocking")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -15,10 +13,12 @@ use std::{
 use straumr_base::wakers::QuietWaker;
 use straumr_base::{nothing_locked, panics::Contained};
 use straumr_crypto::rng::{EntropySource, OsRng};
+#[cfg(feature = "blocking")]
+use straumr_diagnostics::{NamedThread, ThreadRole};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 
-/// Bounded admission to the process blocking executor. Clones share both limits.
+/// Bounded admission to dedicated reader threads. Clones share both limits.
 #[cfg(feature = "blocking")]
 #[derive(Clone)]
 pub struct ReaderService(Arc<crate::offload::Places>);
@@ -173,22 +173,24 @@ impl Body {
         reader: impl io::Read + Send + 'static,
         length: Option<u64>,
     ) -> Self {
-        let reader = Contained::new(reader);
+        Self::reader_thread(service, reader, length, NamedThread::new(ThreadRole::Read))
+    }
+
+    #[cfg(feature = "blocking")]
+    fn reader_thread(
+        service: ReaderService,
+        reader: impl io::Read + Send + 'static,
+        length: Option<u64>,
+        thread: NamedThread,
+    ) -> Self {
+        let reader: BlockingSource = Contained::new(Box::new(reader));
         let start = Box::pin(async move {
             let place = service.0.take_reporting(|| {}).await?;
-            let reader = Apart {
-                reader,
-                ended: false,
-                _place: Some(place),
-            };
-            Ok(blocking::Unblock::with_capacity(
-                crate::limits::BLOCKING_READER_BUFFER,
-                reader,
-            ))
+            Pipe::start(thread, reader, place)
         });
         Self::stream(
             Blocking {
-                source: Pipe::Waiting(start),
+                source: Startup::Waiting(start),
                 waker: QuietWaker::new(),
             },
             length,
@@ -263,116 +265,150 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
     }
 }
 
-/// The caller's reader on the thread that it blocks. A read that is under way has the reader
-/// itself, and if nobody waits for it any more, drops all there is where it ends: the reader, its
-/// error, or what it panicked with. A panic there would end the process.
 #[cfg(feature = "blocking")]
-struct Apart<R> {
-    _place: Option<crate::offload::Place>,
-    reader: Contained<R>,
-    ended: bool,
+type BlockingSource = Contained<Box<dyn io::Read + Send>>;
+
+#[cfg(feature = "blocking")]
+struct Fill {
+    bytes: Vec<u8>,
+    // A cancelled read may leave an error or panic with a panicking destructor.
+    outcome: Contained<Option<std::thread::Result<io::Result<usize>>>>,
+    finished: Option<BlockingSource>,
 }
+
 #[cfg(feature = "blocking")]
-impl<R: io::Read> io::Read for Apart<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        nothing_locked();
-        // The pipe can ask again after a fill that saw both data and EOF.
-        // A growing file might have more by then. A full pipe can also
-        // offer no space, which tells us nothing about EOF.
-        if self.ended || buf.is_empty() {
-            return Ok(0);
-        }
-        // panic: goes on in `Blocking`, where the read is waited for.
-        let failed = match catch_unwind(AssertUnwindSafe(|| self.reader.read(buf))) {
-            Ok(Ok(n)) if straumr_base::Transfer::Read.check(buf.len(), n).is_ok() => {
-                self.ended = n == 0;
-                return Ok(n);
+struct Pipe {
+    request: std::sync::mpsc::SyncSender<Vec<u8>>,
+    reply: Pin<Box<async_channel::Receiver<Fill>>>,
+    buffer: Option<Vec<u8>>,
+    available: std::ops::Range<usize>,
+    finished: Option<BlockingSource>,
+}
+
+#[cfg(feature = "blocking")]
+impl Pipe {
+    fn start(
+        thread: NamedThread,
+        mut reader: BlockingSource,
+        place: crate::offload::Place,
+    ) -> io::Result<Self> {
+        // One buffer moves back and forth. Only the next poll can ask for
+        // another read, so cancellation cannot start speculative work.
+        let (request, work) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (send, reply) = async_channel::bounded(1);
+        thread.spawn(move || {
+            let _place = place;
+            while let Ok(mut bytes) = work.recv() {
+                // panic: resume in the waiting task, or contain on cancellation.
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let n = reader.read(&mut bytes)?;
+                    straumr_base::Transfer::Read
+                        .check(bytes.len(), n)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, ImpossibleCount))?;
+                    Ok::<_, io::Error>(n)
+                }));
+                let more = match &outcome {
+                    Ok(Ok(n)) => *n != 0,
+                    Ok(Err(e)) => e.kind() == io::ErrorKind::Interrupted,
+                    Err(_) => false,
+                };
+                let mut fill = Fill {
+                    bytes,
+                    outcome: Contained::new(Some(outcome)),
+                    finished: None,
+                };
+                if !more {
+                    fill.finished = Some(reader);
+                    let _sent = send.try_send(fill);
+                    break;
+                }
+                if send.try_send(fill).is_err() {
+                    break;
+                }
             }
-            Ok(Ok(_)) => Ok(io::Error::new(io::ErrorKind::InvalidData, ImpossibleCount)),
-            Ok(Err(error)) => Ok(error),
-            Err(panic) => Err(panic),
-        };
-        let failed = Contained::new(Some(failed));
-        Err(io::Error::other(ReadFailed(ReadLock::new(failed))))
+        })?;
+        Ok(Self {
+            request,
+            reply: Box::pin(reply),
+            buffer: Some(vec![0; crate::limits::BLOCKING_READER_BUFFER]),
+            available: 0..0,
+            finished: None,
+        })
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        use futures_lite::Stream;
+        if self.finished.is_some() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.available.is_empty() {
+            if let Some(bytes) = self.buffer.take() {
+                self.request
+                    .try_send(bytes)
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            let mut fill = std::task::ready!(self.reply.as_mut().poll_next(cx))
+                .ok_or(io::ErrorKind::BrokenPipe)?;
+            self.finished = fill.finished;
+            self.buffer = Some(fill.bytes);
+            let result = fill
+                .outcome
+                .take()
+                .expect("one receiver")
+                // panic: resume the reader panic in the task waiting for this read.
+                .unwrap_or_else(|panic| resume_unwind(panic));
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    straumr_time::discard_foreign(error);
+                    return straumr_time::come_again(cx);
+                }
+                result => self.available = 0..result?,
+            }
+        }
+        let n = buf.len().min(self.available.len());
+        let start = self.available.start;
+        self.available.start += n;
+        buf[..n].copy_from_slice(&self.buffer.as_ref().expect("filled buffer")[start..start + n]);
+        Poll::Ready(Ok(n))
     }
 }
 
-/// How the read of an [`Apart`] failed: its error, or its panic. Only [`Blocking`] sees it. The
-/// lock is there since the payload of a panic cannot be shared.
 #[cfg(feature = "blocking")]
-struct ReadFailed(ReadLock<Contained<Option<std::thread::Result<io::Error>>>>);
-#[cfg(feature = "blocking")]
-impl std::fmt::Debug for ReadFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ReadFailed")
-    }
-}
-#[cfg(feature = "blocking")]
-impl std::fmt::Display for ReadFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the reader failed")
-    }
-}
-#[cfg(feature = "blocking")]
-impl std::error::Error for ReadFailed where Self: Send + Sync + 'static {}
-
-#[cfg(feature = "blocking")]
-type StartReader<R> = Pin<Box<dyn Future<Output = io::Result<blocking::Unblock<Apart<R>>>> + Send>>;
-
-/// The other end of an [`Apart`].
-#[cfg(feature = "blocking")]
-enum Pipe<R> {
-    Waiting(StartReader<R>),
-    Running(blocking::Unblock<Apart<R>>),
+enum Startup {
+    Waiting(Pin<Box<dyn Future<Output = io::Result<Pipe>> + Send>>),
+    Running(Pipe),
     Refused,
 }
 #[cfg(feature = "blocking")]
-struct Blocking<R> {
-    source: Pipe<R>,
-    /// The thread wakes the task where a panic would end the process.
+struct Blocking {
+    source: Startup,
     waker: QuietWaker,
 }
 #[cfg(feature = "blocking")]
-impl<R: io::Read + Send + 'static> AsyncRead for Blocking<R> {
+impl AsyncRead for Blocking {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let Self { source, waker } = self.get_mut();
         let mut cx = Context::from_waker(waker.of(cx.waker()));
-        if let Pipe::Waiting(start) = source {
+        if let Startup::Waiting(start) = source {
             match std::task::ready!(start.as_mut().poll(&mut cx)) {
-                Ok(pipe) => *source = Pipe::Running(pipe),
+                Ok(pipe) => *source = Startup::Running(pipe),
                 Err(error) => {
-                    *source = Pipe::Refused;
+                    *source = Startup::Refused;
                     return Poll::Ready(Err(error));
                 }
             }
         }
-        let Pipe::Running(source) = source else {
-            return Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()));
-        };
-        let read = Pin::new(source).poll_read(&mut cx, buf);
-        let read = read.map_err(|error| match error.downcast::<ReadFailed>() {
-            Ok(failed) => {
-                let failed = failed.0.into_inner().take().expect("taken only here");
-                // panic: goes on in the task that reads.
-                failed.unwrap_or_else(|panic| resume_unwind(panic))
-            }
-            Err(error) => error,
-        });
-        // Unblock has returned the reader to idle. Retry there on the next
-        // poll so repeated interruptions still allow cancellation.
-        let read = read.map_err(|error| {
-            if error.kind() == io::ErrorKind::Interrupted {
-                straumr_time::discard_foreign(error);
-                io::ErrorKind::Interrupted.into()
-            } else {
-                error
-            }
-        });
-        straumr_time::poll_again(read, &cx)
+        match source {
+            Startup::Running(pipe) => pipe.poll(&mut cx, buf),
+            _ => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
     }
 }
 
@@ -691,6 +727,26 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn a_blocking_upload_reuses_the_buffer_across_partial_reads() {
+        let bytes: Vec<_> = (0..=255)
+            .cycle()
+            .take(2 * crate::limits::BLOCKING_READER_BUFFER + 7)
+            .collect();
+        let mut reader =
+            Body::reader(io::Cursor::new(bytes.clone()), Some(bytes.len() as u64)).open();
+        let mut chunk = [0; 997];
+        let mut got = Vec::new();
+        loop {
+            let n = block_on(reader.read(&mut chunk)).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(got, bytes);
+    }
+
+    #[test]
     fn a_blocking_upload_stops_at_the_first_eof() {
         struct Growing(u8);
         impl io::Read for Growing {
@@ -743,13 +799,36 @@ mod tests {
                 Ok(buf.len() + 1)
             }
         }
-        let mut reader = Apart {
-            reader: Contained::new(TooMany),
-            _place: None,
-            ended: false,
-        };
-        assert_eq!(io::Read::read(&mut reader, &mut []).unwrap(), 0);
-        assert!(io::Read::read(&mut reader, &mut [0]).is_err());
+        let mut reader = Body::reader(TooMany, None).open();
+        assert_eq!(block_on(reader.read(&mut [])).unwrap(), 0);
+        assert_eq!(
+            block_on(reader.read(&mut [0])).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn reader_start_refusal_releases_admission_and_reports_once() {
+        let one = std::num::NonZeroUsize::MIN;
+        let service = ReaderService::new(one, one);
+        for _ in 0..2 {
+            let thread = NamedThread::new(ThreadRole::Read).with_stack_size(1 << 60);
+            let mut reader =
+                Body::reader_thread(service.clone(), io::empty(), Some(0), thread).open();
+            let (read, events) = straumr_diagnostics::gather(|| block_on(reader.read(&mut [0])));
+            let error = read.unwrap_err();
+            assert!(error.raw_os_error().is_some());
+            assert_eq!(
+                events,
+                [straumr_diagnostics::Event::ThreadStartFailed {
+                    role: ThreadRole::Read,
+                    kind: error.kind()
+                }]
+            );
+            let mut next = Body::reader_on(service.clone(), io::empty(), None).open();
+            assert_eq!(block_on(next.read(&mut [0])).unwrap(), 0);
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -843,8 +922,6 @@ mod tests {
         if !child::enter(NAME, "") {
             return;
         }
-        // The one thread takes the next work when it is done with all of the last.
-        blocking::set_max_blocking_threads(std::num::NonZeroUsize::MIN);
         for (ends, drops) in [(Ends::Reads, 1), (Ends::Fails, 2), (Ends::Panics, 2)] {
             let (held, reading, release, dropped) = Held::new(ends);
             let mut reader = Body::reader(held, None).open();
@@ -855,7 +932,7 @@ mod tests {
                 .unwrap();
             drop(reader);
             release.send(()).unwrap();
-            block_on(blocking::unblock(|| ()));
+            straumr_test_support::eventually("cancelled reader drops", || dropped.count() == drops);
             assert_eq!(dropped.count(), drops, "{ends:?}");
         }
         child::complete(NAME, "");

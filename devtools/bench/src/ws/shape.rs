@@ -84,6 +84,9 @@ impl Plan {
             messages,
         )
         .map_err(|e| args.reject(e))?;
+        if flow == Flow::Echo {
+            crate::common::sample_budget::<std::time::Duration>(args, messages / depth as u64, 1)?;
+        }
         Ok(Self {
             side,
             flow,

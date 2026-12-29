@@ -355,6 +355,7 @@ pub(super) struct Shared {
 
 /// What the driver knows as HTTP/2 begins.
 pub(crate) struct Start<'a> {
+    pub timed_sources: bool,
     pub app: &'a App,
     pub cfg: Config,
     pub http2: Http2,
@@ -488,6 +489,7 @@ struct Stream<'a> {
     received: u64,
     /// It wants to be told to send its body.
     expects: bool,
+    continue_due: bool,
     urgency: Urgency,
     head: Option<ResponseHead>,
     block: Vec<u8>,
@@ -643,6 +645,7 @@ impl Input {
 }
 
 struct Conn<'a> {
+    timed_sources: bool,
     app: &'a App,
     #[cfg(feature = "tokio")]
     shared: Option<Shared>,
@@ -720,6 +723,7 @@ impl Drop for Conn<'_> {
 impl<'a> Conn<'a> {
     fn new(start: Start<'a>) -> Self {
         let Start {
+            timed_sources,
             app,
             cfg,
             http2,
@@ -741,6 +745,7 @@ impl<'a> Conn<'a> {
             #[cfg(feature = "tokio")]
             shared: None,
             cfg,
+            timed_sources,
             max_streams: limits.get_max_concurrent_streams() as usize,
             adaptive_window: http2.adaptive_window,
             info,
@@ -942,10 +947,9 @@ impl<'a> Conn<'a> {
                 if let Some(on) = look.parks {
                     self.engine.set_parked(stream.id, on);
                 }
-                if look.wanted && std::mem::take(&mut stream.expects) && stream.head.is_none() {
-                    // The engine refuses it once there is a final head.
-                    let status = straumr_http_core::status::CONTINUE;
-                    let _told = self.engine.send_headers(stream.id, status, &[], false);
+                if look.wanted && std::mem::take(&mut stream.expects) {
+                    // Use the same output budget and error reporting as final heads.
+                    stream.continue_due = true;
                 }
             }
             if look.due
@@ -1005,12 +1009,9 @@ impl<'a> Conn<'a> {
                         end_stream,
                     } => {
                         let on = (&mut *link, &mut *cx);
-                        match request
-                            .map(straumr_http_core::h2::conn::ReceivedRequest::into_projection)
-                        {
-                            Ok(head) => self.request(on, stream, head, priority, end_stream),
-                            Err(head) => self.oversized(on, stream, &head, priority, end_stream),
-                        }
+                        let head = request
+                            .map(straumr_http_core::h2::conn::ReceivedRequest::into_projection);
+                        self.request(on, stream, head, priority, end_stream);
                     }
                     Event::Data {
                         stream,
@@ -1125,70 +1126,67 @@ impl<'a> Conn<'a> {
         &mut self,
         on: (&mut L, &mut Context<'_>),
         stream: StreamId,
-        head: OwnedRequestHead,
+        head: Result<OwnedRequestHead, OversizedHead>,
         priority: PriorityParams,
         complete: bool,
     ) {
-        let framing = head.view().framing();
+        // Both a declared excess and a rejected field section are known at
+        // the head. Only lack of stream capacity replaces that report.
         let limit = self.cfg.exchange.limits.max_body();
-        let too_large = matches!(framing, BodyFraming::Length(n) if n > limit.0);
-        let phase = if too_large {
+        let decision = match head {
+            Ok(head) if matches!(head.view().framing(), BodyFraming::Length(n) if n > limit.0) => {
+                let error = limit.exceeded();
+                Err((
+                    error,
+                    Some(head.view().method()),
+                    HeadFailure::Parse(error).failed(),
+                ))
+            }
+            Ok(head) => Ok(head),
+            Err(head) => Err((
+                head.error(),
+                head.method().cloned(),
+                Http2Error::Request(head.reason()).into(),
+            )),
+        };
+        let phase = if decision.is_err() {
             Phase::Response
         } else {
             Phase::Handler
         };
-        let Room::Yes = self.admit(on, stream, phase) else {
-            return;
+        let room = self.admit(on, stream, phase);
+        let known = match (room, decision) {
+            (Room::Full, _) | (Room::Gone, Ok(_)) => return,
+            (room, Err((error, method, reason))) => {
+                self.whose
+                    .on_stream(stream.value())
+                    .failure(Phase::Head, reason);
+                let Room::Yes = room else { return };
+                let framing = if complete {
+                    BodyFraming::None
+                } else {
+                    BodyFraming::Chunked
+                };
+                let mut known = self.track(stream, framing, priority, complete);
+                self.refuse(&mut known, error, method.as_ref());
+                known
+            }
+            (Room::Yes, Ok(head)) => {
+                let framing = head.view().framing();
+                let mut known = self.track(stream, framing, priority, complete);
+                known.expects = head.view().expects_continue();
+                let mail = Arc::clone(&known.mail);
+                let state = Arc::clone(&mail.state);
+                let body = if framing == BodyFraming::None {
+                    Body::empty(state)
+                } else {
+                    Body::new(Box::new(Incoming(Arc::clone(&mail))), state)
+                };
+                let req = self.connection().prepare(head, &known.whose).attach(body);
+                known.work = Some(self.start(req, mail, known.whose.clone()));
+                known
+            }
         };
-        let mut known = self.track(stream, framing, priority, complete);
-        known.expects = head.view().expects_continue();
-        if too_large {
-            // The engine of HTTP/1.1 refuses such a head itself.
-            let error = limit.exceeded();
-            known
-                .whose
-                .failure(Phase::Head, HeadFailure::Parse(error).failed());
-            self.refuse(&mut known, error, Some(&head.view().method()));
-        } else {
-            let mail = Arc::clone(&known.mail);
-            let state = Arc::clone(&mail.state);
-            let body = if framing == BodyFraming::None {
-                Body::empty(state)
-            } else {
-                Body::new(Box::new(Incoming(Arc::clone(&mail))), state)
-            };
-            let req = self.connection().prepare(head, &known.whose).attach(body);
-            known.work = Some(self.start(req, mail, known.whose.clone()));
-        }
-        self.keep(stream, known);
-    }
-    /// Answer a request whose head is over a limit, of which nobody knows more than
-    /// that. HTTP/1.1 tells of such a head also where it is not answered any more.
-    fn oversized<L: Link>(
-        &mut self,
-        on: (&mut L, &mut Context<'_>),
-        stream: StreamId,
-        head: &OversizedHead,
-        priority: PriorityParams,
-        complete: bool,
-    ) {
-        let room = self.admit(on, stream, Phase::Response);
-        if !matches!(room, Room::Full) {
-            let reason = Http2Error::Request(head.reason());
-            self.whose
-                .on_stream(stream.value())
-                .failure(Phase::Head, reason.into());
-        }
-        let Room::Yes = room else {
-            return;
-        };
-        let framing = if complete {
-            BodyFraming::None
-        } else {
-            BodyFraming::Chunked
-        };
-        let mut known = self.track(stream, framing, priority, complete);
-        self.refuse(&mut known, head.error(), head.method());
         self.keep(stream, known);
     }
     fn keep(&mut self, stream: StreamId, known: Box<Stream<'a>>) {
@@ -1241,6 +1239,7 @@ impl<'a> Conn<'a> {
             complete,
             received: 0,
             expects: false,
+            continue_due: false,
             urgency: priority.urgency,
             head: None,
             block: Vec::new(),
@@ -1262,6 +1261,7 @@ impl<'a> Conn<'a> {
             }
             let mut task = Task {
                 job: Job {
+                    timed_sources: self.timed_sources,
                     app,
                     req: Some(req),
                     mail,
@@ -1280,6 +1280,7 @@ impl<'a> Conn<'a> {
         // The first poll comes with the ring.
         mail.call();
         let mut job = Job {
+            timed_sources: self.timed_sources,
             app,
             req: Some(req),
             mail,
@@ -1297,7 +1298,16 @@ impl<'a> Conn<'a> {
         stream.mail.let_go();
         let _started = stream.mail.begin_reply();
         let response = self.cfg.exchange.head_errors.refusal(error);
-        let mut response = self.app.decorate(response.into()).response;
+        let response = self.app.decorate(response.into()).response;
+        self.refusal_head(stream, response, method);
+    }
+
+    fn refusal_head(
+        &self,
+        stream: &mut Stream<'_>,
+        mut response: crate::Response,
+        method: Option<&Method>,
+    ) {
         let date = self.cfg.transport.clocks.date();
         let head = match method {
             Some(method) => ResponseHead::new(method, &response, date.as_ref()),
@@ -1311,7 +1321,13 @@ impl<'a> Conn<'a> {
                 stream.head = Some(head);
                 stream.end = Some(End::Whole(None));
             }
-            Err(_) => stream.end = Some(End::Broken),
+            Err(error) => {
+                let error = io::Error::new(io::ErrorKind::InvalidInput, error);
+                stream
+                    .whose
+                    .failure(Phase::Response, Failed::internal(error));
+                stream.end = Some(End::Broken);
+            }
         }
     }
 
@@ -1959,7 +1975,7 @@ impl Stream<'_> {
     /// Whether it has something that can go out now.
     fn is_ready(&self, engine: &ServerConn) -> bool {
         self.open
-            && if self.head.is_some() {
+            && if self.head.is_some() || self.continue_due {
                 true
             } else if self.pending() > 0 {
                 engine.connection_send_window() > 0 && engine.stream_send_window(self.id) > 0
@@ -1980,12 +1996,21 @@ impl Stream<'_> {
         }
         // It has begun by itself.
         self.expects = false;
+        self.continue_due = false;
         self.mail.deliver(data, last)
     }
     /// The next block, or whatever else is due. Whether that ends the stream. An
     /// error without a cause has been told.
     fn send(&mut self, engine: &mut ServerConn) -> Result<bool, Option<SendError>> {
         let stream = self.id;
+        // A final reply or a failed job supersedes an unsent 100.
+        if std::mem::take(&mut self.continue_due) && self.head.is_none() && self.end.is_none() {
+            let plan = engine
+                .send_headers(stream, straumr_http_core::status::CONTINUE, &[], false)
+                .map_err(Some)?;
+            debug_assert_eq!(plan, ResponsePlan::Interim);
+            return Ok(false);
+        }
         if let Some(head) = self.head.take() {
             self.expects = false;
             if head.send(engine, stream).map_err(Some)? == ResponsePlan::Ended {

@@ -221,6 +221,7 @@ impl Connection {
 pub(super) fn peer(args: &mut Args) -> Outcome {
     let address = args.string("address")?;
     let plan = Plan::parse(args)?;
+    args.finish()?;
     let ordinary: Vec<u8> = (0..ORDINARY).map(pattern).collect();
     let expected: Vec<u8> = if plan.state == State::Stalled {
         (0..STALLED).map(pattern).collect()

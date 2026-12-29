@@ -16,10 +16,10 @@ use std::{
 
 use straumr_fuzz_engine::wire::{Answer, End, Side, Wire};
 use straumr_time::TransportWaits;
-use straumr_tls::tls::{AlertDescription, Connection, Error};
+use straumr_tls::tls::{AlertDescription, Connection, Error, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::script::{Deed, Finale, Forgery, PANIC};
+use super::script::{Deed, Finale, Forgery};
 
 /// Interruptions that one poll, or one step of a handshake, takes in each direction before it
 /// puts the caller off, and how often it reads.
@@ -117,7 +117,7 @@ pub struct World {
     pub alert: Option<AlertDescription>,
     /// The application data that it got.
     pub heard: usize,
-    tls13: bool,
+    version: ProtocolVersion,
 
     /// Bytes on their way to the stream, and those that it took.
     pub sent: usize,
@@ -186,14 +186,19 @@ pub struct Blocking {
 pub struct Lent(pub Rc<RefCell<World>>);
 
 impl World {
-    pub fn new(wire: Wire, peer: Connection, tls13: bool, blocking: Option<Blocking>) -> Self {
+    pub fn new(
+        wire: Wire,
+        peer: Connection,
+        version: ProtocolVersion,
+        blocking: Option<Blocking>,
+    ) -> Self {
         Self {
             wire,
             peer,
             alive: true,
             alert: None,
             heard: 0,
-            tls13,
+            version,
             sent: 0,
             given: 0,
             together: Vec::new(),
@@ -335,7 +340,8 @@ impl World {
                     .collect();
                 if let Err(error) = self.peer.send(&data) {
                     // The answer to our goodbye is all that is left to say then.
-                    let ended = !self.tls13 && self.peer.received_close_notify();
+                    let ended = self.version == ProtocolVersion::TLSv1_2
+                        && self.peer.received_close_notify();
                     assert!(ended, "the peer cannot send: {error}");
                     self.plot.clear();
                     return;
@@ -349,7 +355,7 @@ impl World {
             }
             Deed::Update => {
                 // Far from the limit of those in a row.
-                if self.tls13 && self.updates < 40 {
+                if self.version == ProtocolVersion::TLSv1_3 && self.updates < 40 {
                     self.updates += 1;
                     self.peer.request_key_update().unwrap();
                     self.flight();
@@ -486,7 +492,7 @@ impl World {
                 self.search[1] += usize::from(searches && given_up);
                 Look::Interrupted
             }
-            Answer::Failed(error) if error.kind() == PANIC => self.throw(),
+            Answer::Throw => self.throw(),
             Answer::Failed(error) => {
                 self.told = Some(Told::Failed(error.kind()));
                 Look::Over
@@ -510,7 +516,7 @@ impl World {
         assert_eq!(self.wire.after_loss(), 0, "output after it was lost");
         match &answer {
             Answer::Ready(_) => {}
-            Answer::Failed(error) if error.kind() == PANIC => self.throw(),
+            Answer::Throw => self.throw(),
             Answer::Failed(error) => self.lose(error.kind()),
             Answer::Interrupted => {
                 self.call.output_vain += 1;

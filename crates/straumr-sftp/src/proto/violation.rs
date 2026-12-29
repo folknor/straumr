@@ -40,6 +40,8 @@ pub enum Violation {
     HandleTooLong,
     /// Another protocol version than 3.
     Version(u32),
+    /// VERSION began before INIT had been sent.
+    EarlyVersion,
     /// A second version message.
     SecondVersion,
     /// A reply with the number of no open request.
@@ -70,6 +72,7 @@ impl fmt::Display for Violation {
                 "the server speaks SFTP version {version}, not {}",
                 crate::proto::kinds::PROTOCOL_VERSION
             ),
+            Self::EarlyVersion => f.write_str("VERSION before INIT was sent"),
             Self::SecondVersion => f.write_str("a second version message"),
             Self::UnknownReply(id) => write!(f, "a reply to unknown request {id}"),
             Self::EarlyReply(op) => {

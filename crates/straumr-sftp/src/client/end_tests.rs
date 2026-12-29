@@ -183,3 +183,25 @@ fn an_opening_that_is_given_up_has_an_end() {
         assert_eq!(told, (false, vec![end]));
     }
 }
+
+#[test]
+fn invalid_path_ends_the_session_once_as_a_protocol_error() {
+    // One NAME with an empty filename, empty longname and empty attributes.
+    const EMPTY: &[u8] = &[
+        0, 0, 0, 21, 104, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let script = Script {
+        input: [VERSION, EMPTY].into(),
+        ..Script::default()
+    };
+    let told = told(|| {
+        let mut client = open(script, None).unwrap().unwrap();
+        let path = RemotePath::new(".").unwrap();
+        let result = pin!(client.real_path(&path)).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(result, Poll::Ready(Err(fault)) if matches!(fault.error,Error::Protocol{violation:crate::Violation::BadPath(_),..}))
+        );
+        assert!(!client.is_usable());
+    });
+    assert_eq!(told, (true, vec![SftpEnd::Protocol]));
+}

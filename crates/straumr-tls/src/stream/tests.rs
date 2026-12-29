@@ -114,6 +114,7 @@ enum Cue {
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     Go,
     Interrupted,
+    Deferred,
     /// There is no input, no room, or the transport is not closed yet.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     Nothing,
@@ -228,6 +229,7 @@ impl Pipe {
         match cue {
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             Cue::Go => Ok(()),
+            Cue::Deferred => Err(straumr_time::deferred()),
             Cue::Interrupted => {
                 self.interrupted[way] += 1;
                 assert!(self.interrupted[way] < 100_000, "one poll never ends");
@@ -373,24 +375,34 @@ fn open(version: ProtocolVersion) -> TlsStream<Pipe> {
 }
 /// A client and a server that have said nothing yet. The client is the only one that keeps `log`.
 fn ends(version: ProtocolVersion, log: Arc<dyn KeyLog>) -> (Connection, Connection) {
+    ends_with_limit(version, log, None)
+}
+
+fn ends_with_limit(
+    version: ProtocolVersion,
+    log: Arc<dyn KeyLog>,
+    limit: Option<crate::tls::RecordSizeLimit>,
+) -> (Connection, Connection) {
     let valid = validity();
     let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
     let server = ServerConfig::builder(
         ServerPolicy::public(),
         Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
     )
-    .policy(|p| p.between(version, version))
-    .build()
-    .unwrap();
+    .policy(|p| p.between(version, version));
     let client = ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
     )
     .policy(|p| p.between(version, version))
     .server_name("localhost")
-    .key_log(log)
-    .build()
-    .unwrap();
+    .key_log(log);
+    let (client, server) = match limit {
+        Some(n) => (client.record_size_limit(n), server.record_size_limit(n)),
+        None => (client, server),
+    };
+    let client = client.build().unwrap();
+    let server = server.build().unwrap();
     (
         Connection::client(&client).unwrap(),
         Connection::server(&server),

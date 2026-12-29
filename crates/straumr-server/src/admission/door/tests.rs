@@ -57,6 +57,40 @@ struct Server {
     events: Receiver<ListenerEvent>,
     closed: Rc<Cell<u32>>,
 }
+impl AcceptedSocket for &str {
+    fn no_linger(&self) -> io::Result<()> {
+        match *self {
+            "read linger" => Err(broken()),
+            "set linger" => Err(refused()),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn linger_failure_precedes_queueing_and_does_not_retire_the_listener() {
+    let clock = HandClock::new();
+    let (server, mut door) = server(clock.handle(), 1, (1, 1));
+    let busy = door.accepted(Position(0), Ok(("busy", PEER))).unwrap();
+    for (operation, error) in [("read linger", broken()), ("set linger", refused())] {
+        assert!(door.accepted(Position(0), Ok((operation, PEER))).is_none());
+        let ListenerEvent::Failure {
+            phase: crate::Phase::Setup,
+            listener: 7,
+            error: seen,
+            ..
+        } = server.events.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(seen.kind(), error.kind());
+        assert_eq!(seen.raw_os_error(), error.raw_os_error());
+        assert!(wait(&mut door).retry.is_none());
+    }
+    drop(busy);
+    assert!(door.accepted(Position(0), Ok(("next", PEER))).is_some());
+}
+
 type Doors = Door<Closes, &'static str, Nobody>;
 
 /// Two seconds in the queue, and one of grace. The first listener is number 7.

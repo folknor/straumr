@@ -16,16 +16,10 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    async fn name(&mut self, path: &RemotePath, request: Call<'_, Vec<u8>>) -> Res<RemotePath> {
+    async fn name<R>(&mut self, path: &RemotePath, request: Call<'_, R>) -> Res<R> {
         self.settle().await?;
         match self.call(request).await? {
-            (op, Ok(name)) => {
-                let session = Some(self.connection.session.id());
-                RemotePath::from_server(name).map_err(|_| {
-                    let violation = Violation::BadPath(op);
-                    Error::Protocol { violation, session }.into()
-                })
-            }
+            (_, Ok(name)) => Ok(name),
             (op, Err(status)) => Err(refused(op, status, path)),
         }
     }
@@ -51,9 +45,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) async fn read_link(&mut self, path: &RemotePath) -> Res<SymlinkTarget> {
-        self.name(path, calls::read_link(path))
-            .await
-            .map(SymlinkTarget::from_path)
+        self.name(path, calls::read_link(path)).await
     }
 
     pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &AttrPatch) -> Res<()> {
@@ -187,8 +179,9 @@ impl<T: Transport> Client<T> {
     async fn read_dir_inner(&mut self, path: &RemotePath) -> Res<Vec<DirEntry>> {
         let handle = self.open_directory(path).await?;
         let mut entries = Vec::new();
-        // Counted with `.` and `..`, or a server could send those for ever.
-        let mut seen = 0_usize;
+        // Dot entries retain no bytes. Bound them independently even when
+        // the caller allows usize::MAX ordinary entries.
+        let mut dots = 2_usize;
         let limit = self.options.max_listing_bytes;
         let mut remaining = limit;
         loop {
@@ -197,12 +190,11 @@ impl<T: Transport> Client<T> {
                 (_, Ok(None)) => return Ok(entries),
                 (op, Err(status)) => return Err(refused(op, status, path)),
             };
-            seen = seen.saturating_add(names.len());
-            if seen > self.options.max_entries.saturating_add(2) {
-                return Err(self.too_many_entries(path));
-            }
             for name in names {
                 if name.filename == b"." || name.filename == b".." {
+                    dots = dots
+                        .checked_sub(1)
+                        .ok_or_else(|| self.too_many_entries(path))?;
                     continue;
                 }
                 let entry = DirEntry {

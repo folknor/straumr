@@ -90,6 +90,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let shared = args.choice("client", &["shared", "fresh"])? == "shared";
     let callers = count(args, "callers", 256)?;
     let connections = args.u64("connections")?;
+    args.finish()?;
+    crate::common::sample_budget::<u64>(args, connections, 1)?;
+    crate::network::own(report)?;
     if connections == 0 {
         return Err(args.reject("--connections must be positive"));
     }
@@ -171,6 +174,7 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let driver = Driver::parse(args)?;
     let trust = args.choice("trust", &["default", "mozilla", "unchecked"])?;
     let clients = args.u64("clients")?;
+    args.finish()?;
     if clients == 0 {
         return Err(args.reject("--clients must be positive"));
     }

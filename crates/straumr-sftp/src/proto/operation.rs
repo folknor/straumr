@@ -57,8 +57,8 @@ macro_rules! operations {
             Rmdir { path } => Status, "rmdir", Standard(RMDIR);
 
         /// Build the real path operation.
-        fn real_path<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
-            RealPath { path } => OneName, "realpath", Standard(REALPATH);
+        fn real_path<'a>(path: &'a RemotePath) -> Call<'a, RemotePath>;
+            RealPath { path } => RealPath, "realpath", Standard(REALPATH);
 
         /// Build the stat operation.
         fn stat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
@@ -69,8 +69,8 @@ macro_rules! operations {
             Rename(paths) => Status, "rename", Standard(RENAME);
 
         /// Build the read link operation.
-        fn read_link<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
-            ReadLink { path } => OneName, "readlink", Standard(READLINK);
+        fn read_link<'a>(path: &'a RemotePath) -> Call<'a, SymlinkTarget>;
+            ReadLink { path } => ReadLink, "readlink", Standard(READLINK);
 
         /// Build the symlink operation.
         fn symlink<'a>(target: &'a SymlinkTarget, link: &'a RemotePath) -> Call<'a, ()>;

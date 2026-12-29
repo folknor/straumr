@@ -2,6 +2,10 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Mail {
+    pub(super) refused: Option<io::ErrorKind>,
+    pub(super) earlier: usize,
+    pub(super) late: usize,
+    pub(super) failed: usize,
     pub(super) untold: VecDeque<Event>,
     /// Whether a thread is there that tells them.
     pub(super) telling: bool,
@@ -12,7 +16,12 @@ pub(super) struct Mail {
 impl Mail {
     fn push(&mut self, event: Event, capacity: usize) {
         if self.untold.len() == capacity {
-            self.untold.pop_front();
+            let lost = match self.untold.pop_front() {
+                Some(Event::ProcessOutlivesKill { .. }) => &mut self.late,
+                Some(Event::ProcessStopFailed { .. }) => &mut self.failed,
+                _ => unreachable!("only process observations enter the mailbox"),
+            };
+            *lost = lost.saturating_add(1);
         }
         self.untold.push_back(event);
     }
@@ -50,7 +59,9 @@ impl<P: Process + Send + 'static> Desk<P> {
             };
             mail = self.mail.lock();
             mail.telling = false;
-            mail.push(REPORTER.refusal(&error), self.policy.capacity);
+            if mail.refused.replace(error.kind()).is_some() {
+                mail.earlier = mail.earlier.saturating_add(1);
+            }
             mail.again = Some(now + self.policy.reporter_retry);
         }
         mail.again
@@ -64,8 +75,25 @@ impl<P: Process + Send + 'static> Desk<P> {
                 mail.telling = false;
                 return;
             };
+            // Take one observation too, so even continuous overflow cannot
+            // keep the reporter busy with its own accounting.
+            let refused = mail.refused.take();
+            let lost = (mail.earlier, mail.late, mail.failed);
+            (mail.earlier, mail.late, mail.failed) = (0, 0, 0);
             drop(mail);
             contain(|| crate::emit(event));
+            if let Some(kind) = refused {
+                contain(|| crate::emit(REPORTER.refusal(&kind.into())));
+            }
+            if lost != (0, 0, 0) {
+                contain(|| {
+                    crate::emit(Event::ProcessReportsDropped {
+                        reporter_refusals: lost.0,
+                        outlives_kill: lost.1,
+                        stop_failed: lost.2,
+                    });
+                });
+            }
         }
     }
 }

@@ -688,6 +688,39 @@ pub trait BoundedIo: io::Read + io::Write {
     fn bounded(&self) -> bool;
 }
 
+#[derive(Debug)]
+pub(crate) struct Deferred;
+
+impl fmt::Display for Deferred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("all attempts were interrupted or deferred")
+    }
+}
+
+impl std::error::Error for Deferred where Self: Send + Sync + 'static {}
+
+/// A bounded series of attempts ended without establishing readiness.
+/// Return control to the caller. It can resume the operation on a later
+/// turn. Using `Other` prevents automatic retries by `read_exact` and friends.
+#[must_use]
+pub fn deferred() -> io::Error {
+    io::Error::other(Deferred)
+}
+
+/// Whether this is the direct result of [`deferred`].
+///
+/// ```
+/// use straumr_time::{deferred, is_deferred};
+/// assert!(is_deferred(&deferred()));
+/// assert!(!is_deferred(&std::io::ErrorKind::Other.into()));
+/// ```
+#[must_use]
+pub fn is_deferred(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Deferred>)
+}
+
 /// The payload of [`recalled`].
 #[derive(Debug)]
 pub(crate) struct Recalled;

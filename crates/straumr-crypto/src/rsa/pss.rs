@@ -65,7 +65,7 @@ impl<S: PssHasher> PssSpec<S> {
     }
 
     /// Whether the modulus is long enough for a signature with this hash and salt.
-    /// Signing with a shorter one is [`Error::MessageTooLong`]. Whether that length
+    /// Signing with a shorter one is [`Error::PssCapacity`]. Whether that length
     /// is safe is another question.
     pub fn fits(&self, key: &RsaPublicKey) -> bool {
         emsa::PssLayout::new::<S>(em_bits(key), emsa::SaltMode::Exact(self.salt_len())).is_some()
@@ -101,7 +101,7 @@ impl<S: PssHasher> PssSpec<S> {
     /// unpredictable, so do not give it what the salt was derived from.
     ///
     /// # Errors
-    /// * [`Error::MessageTooLong`] if the modulus has no room for a salt of this length.
+    /// * [`Error::PssCapacity`] if the modulus has no room for a salt of this length.
     ///   Nothing is drawn then.
     /// * [`Error::Entropy`] if `rng` fails, or no usable value to blind with was found.
     /// * [`Error::SelfCheck`] if the result fails its check with the public key, and so
@@ -264,7 +264,11 @@ mod tests {
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(usize::MAX))
                 .sign(&key, b"m", &mut r),
-            Err(Error::MessageTooLong)
+            Err(Error::PssCapacity {
+                available: 256,
+                digest: 64,
+                salt: usize::MAX
+            })
         );
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(usize::MAX))
@@ -434,7 +438,16 @@ mod tests {
         let key = rsa_test_key_a();
         let failed = Err(Error::Entropy(RngError::Os(5)));
         for (salt, fails_at, asked, expected) in [
-            (223, 0, &[][..], Err(Error::MessageTooLong)),
+            (
+                223,
+                0,
+                &[][..],
+                Err(Error::PssCapacity {
+                    available: 256,
+                    digest: 32,
+                    salt: 223,
+                }),
+            ),
             (222, 1, &[222], failed),
             (222, 2, &[222, 16], failed),
             (222, 0, &[222, 16], Ok(256)),
@@ -465,7 +478,17 @@ mod tests {
             let mut rng = crate::test_util::drbg(b"rsa-pss-given", b"nonce");
             let signed = Scheme::sign_with_salt(&key, b"m", &salt, &mut rng);
             if len > 222 {
-                assert_eq!(signed, Err(Error::MessageTooLong));
+                assert!(
+                    alloc::format!("{}", signed.as_ref().unwrap_err()).contains("PSS encoding")
+                );
+                assert_eq!(
+                    signed,
+                    Err(Error::PssCapacity {
+                        available: 256,
+                        digest: 32,
+                        salt: len
+                    })
+                );
                 continue;
             }
             let signature = signed.unwrap();
@@ -575,7 +598,11 @@ mod tests {
         for &slen in &[usize::MAX, usize::MAX - 1, usize::MAX / 2, 1 << 40, 300] {
             assert_eq!(
                 PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen)).sign(&key, b"m", &mut r),
-                Err(Error::MessageTooLong),
+                Err(Error::PssCapacity {
+                    available: 256,
+                    digest: 32,
+                    salt: slen
+                }),
                 "sign with sLen={slen}"
             );
             assert_eq!(

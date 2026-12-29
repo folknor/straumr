@@ -438,7 +438,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
             let e = why(c.connect_blocking(&target));
             let expected = matches!(
                 e,
-                Error::AuthenticationRejected { remembered: r } if r == remembered
+                Error::DigestRenewalExhausted { remembered: r } if r == remembered
             );
             assert!(expected, "{own} {e:?}");
         }

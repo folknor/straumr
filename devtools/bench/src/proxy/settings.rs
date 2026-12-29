@@ -197,7 +197,6 @@ fn is_expected(answer: &str, profiles: u64, target: &Target, read: &SystemSettin
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let scratch = isolate::enter(args, Some(HELPERS))?;
     let answer = args.choice("answer", &["gnome", "first", "last", "none", "idle"])?;
     let profiles = args.u64("profiles")?;
     if !(1..=MAX_PROFILES).contains(&profiles) {
@@ -213,6 +212,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
 
     let mut phases = Phases::start(markers);
+    let scratch = isolate::enter(args, Some(HELPERS))?;
+    let shell = args.string("helper-shell")?;
+    let sleep = args.string("helper-sleep")?;
+    args.finish()?;
     let dir = scratch.join(HELPERS);
     let log = scratch.join(STARTS);
     crate::common::write_new(&log, b"").map_err(|e| format!("{}: {e}", log.display()))?;
@@ -221,8 +224,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .ok_or("non-Unicode helper log path")?
         .to_owned();
     let fakes = Fakes {
-        shell: args.string("helper-shell")?,
-        sleep: args.string("helper-sleep")?,
+        shell,
+        sleep,
         answer: &answer,
         profiles: if answer == "idle" { 0 } else { profiles },
         linger: Duration::from_millis(linger),

@@ -309,6 +309,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     let pem = args.raw("pem");
     let threads = args.u64("threads")?;
     let count = args.u64("count")?;
+    args.finish()?;
     if threads == 0 || count == 0 || !count.is_multiple_of(threads) {
         return Err(args.reject(format!(
             "--count {count} is not a positive multiple of --threads {threads}"
@@ -345,7 +346,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     }
     report.put("op", op.as_str());
     report.put("key", name.as_str());
-    report.put("scheme", format!("x{:04x}", signing.scheme.codepoint()));
+    report.text("scheme", format!("x{:04x}", signing.scheme.codepoint()));
     report.put("signature_bytes", first.len());
     report.put("threads", threads);
     put_kernels(report);
@@ -423,6 +424,7 @@ type Agree = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, Failure>>;
 pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let group = args.choice("group", &["x25519", "p256", "p384"])?;
     let count = args.u64("count")?;
+    args.finish()?;
     if count == 0 {
         return Err(args.reject("--count must be positive"));
     }

@@ -15,6 +15,8 @@ use straumr_diagnostics::TlsFailureClass;
 pub(super) enum Failure {
     /// The host in the URL is no name or address that a certificate can be checked for.
     ServerName,
+    /// Buffer sizes must be positive.
+    ZeroBuffer(super::UreqBuffer),
     Lookup(io::Error),
     Dial(io::Error),
     /// As the [`TlsStream`](crate::TlsStream) returned it.
@@ -35,6 +37,8 @@ pub enum UreqRole {
 /// Where an error was observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UreqStage {
+    /// Checking transport settings.
+    Configuration,
     /// Checking the host name.
     Name,
     /// Resolving a name.
@@ -99,6 +103,7 @@ impl Failure {
 impl From<Failure> for ureq::Error {
     fn from(failure: Failure) -> Self {
         let stage = match failure {
+            Failure::ZeroBuffer(_) => UreqStage::Configuration,
             Failure::ServerName => UreqStage::Name,
             Failure::Dial(_) => UreqStage::Dial,
             Failure::Lookup(_) => UreqStage::Lookup,
@@ -117,7 +122,7 @@ impl Failure {
     /// Somebody else's error goes no further than `source()`: it may quote anything.
     fn cause(&self) -> Option<&io::Error> {
         match self {
-            Self::ServerName => None,
+            Self::ZeroBuffer(_) | Self::ServerName => None,
             Self::Lookup(error) | Self::Dial(error) => Some(error),
             Self::Stream(error) => Some(transport_error(error).unwrap_or(error)),
         }
@@ -173,6 +178,7 @@ impl<'a> UreqReport<'a> {
                     stage = Some(mark.stage);
                     cause = mark.failure.cause();
                     match &mark.failure {
+                        Failure::ZeroBuffer(buffer) => break UreqFailure::ZeroBuffer(*buffer),
                         Failure::ServerName => break UreqFailure::ServerName,
                         Failure::Lookup(error) => break UreqFailure::Lookup(Some(error)),
                         Failure::Dial(error) => break UreqFailure::Connection(error),
@@ -219,6 +225,12 @@ fn below(said: &io::Error) -> UreqFailure<'_> {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ZeroBuffer(super::UreqBuffer::Input) => {
+                f.write_str("zero ureq input buffer size")
+            }
+            Self::ZeroBuffer(super::UreqBuffer::Output) => {
+                f.write_str("zero ureq output buffer size")
+            }
             Self::ServerName => f.write_str("invalid TLS server name"),
             Self::Lookup(_) => f.write_str("the lookup of the host failed"),
             Self::Dial(_) => f.write_str("the connection could not be set up"),
@@ -291,6 +303,8 @@ pub enum UreqFailure<'a> {
     Timeout(ureq::Timeout),
     /// The host is no name or address that a certificate can be checked for.
     ServerName,
+    /// Buffer sizes must be positive.
+    ZeroBuffer(super::UreqBuffer),
     /// The host was not found, or has no address of the family that ureq is to use, which is
     /// `None`. An error of the lookup itself is here with an agent from
     /// [`TlsConnector::agent`](crate::TlsConnector::agent), and is [`Io`](Self::Io) in a chain
@@ -351,6 +365,7 @@ impl fmt::Debug for UreqFailure<'_> {
         let shown = |error| Shown::new(error, crate::known);
         match self {
             Self::Timeout(reason) => f.debug_tuple("Timeout").field(reason).finish(),
+            Self::ZeroBuffer(buffer) => f.debug_tuple("ZeroBuffer").field(buffer).finish(),
             Self::ServerName => f.write_str("ServerName"),
             Self::Lookup(error) => f
                 .debug_tuple("Lookup")
@@ -403,7 +418,11 @@ mod tests {
                 false,
             ),
             (
-                Error::RsaSigning(straumr_crypto::rsa::Error::MessageTooLong),
+                Error::RsaSigning(straumr_crypto::rsa::Error::PssCapacity {
+                    available: 64,
+                    digest: 32,
+                    salt: 32,
+                }),
                 false,
             ),
             (Error::BadRecordMac, true),

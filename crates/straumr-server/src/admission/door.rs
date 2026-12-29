@@ -18,6 +18,12 @@ use std::{
 use straumr_base::panics::contain;
 use straumr_diagnostics::AdmissionRejection as Reason;
 
+/// Even a socket that never gets a place must be safe to close. A connection
+/// may already have inherited linger before the server got the listener.
+pub(crate) trait AcceptedSocket {
+    fn no_linger(&self) -> io::Result<()>;
+}
+
 /// Where a connection came from.
 pub(crate) struct Origin {
     /// Its number, which need not be its place among those of the server.
@@ -118,8 +124,8 @@ pub(crate) struct Door<L, S, D: Driver> {
     /// Whose turn it is.
     cursor: usize,
     queue: AdmissionQueue<Arrival<S>>,
-    /// Here while clocks and observers run, which can panic. Every peer that has come is let in
-    /// or counted as rejected.
+    /// Here while clocks and observers run, which can panic. Every peer that passes socket setup
+    /// is let in or counted as rejected.
     fresh: Option<Fresh<S>>,
     /// The last listener has failed with this.
     failed: Option<io::Error>,
@@ -187,7 +193,10 @@ impl<L, S, D: Driver> Door<L, S, D> {
         &mut self,
         Position(index): Position,
         result: io::Result<(S, Peer)>,
-    ) -> Option<Admitted<S, D>> {
+    ) -> Option<Admitted<S, D>>
+    where
+        S: AcceptedSocket,
+    {
         // One peer from each in turn, so none starves another.
         self.cursor = (index + 1) % self.listeners.len();
         let number = self.numbers.0[index];
@@ -218,8 +227,26 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let recovered = listener
             .accepts
             .succeeded_at(Streak::Accept { listener: number }, self.host.host_time());
+        let id = next_connection_id();
+        if let Err(error) = socket.no_linger() {
+            // The accept succeeded. No listener backoff, even for a persistent option error.
+            drop(socket);
+            if let Some(event) = recovered {
+                self.sink.emit(event);
+            }
+            self.sink.emit(ListenerEvent::Failure {
+                id,
+                listener: number,
+                peer,
+                stream: None,
+                phase: crate::Phase::Setup,
+                cause: crate::FailureCause::wire(&error),
+                error,
+            });
+            return None;
+        }
         self.fresh = Some(Fresh {
-            id: next_connection_id(),
+            id,
             socket,
             listener: number,
             peer,

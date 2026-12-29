@@ -74,6 +74,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let kind = optional("type", &["json", "png"])?;
     let source = optional("reply", &["buffered", "stream", "writer"])?;
+    args.finish()?;
 
     let mut phases = Phases::start(markers);
     let mut data = read_fixture(&path)?;

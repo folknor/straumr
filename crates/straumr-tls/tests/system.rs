@@ -143,7 +143,7 @@ mod http {
             .ip_family(ureq::config::IpFamily::Ipv4Only)
             .timeout_global(Some(system_limit()));
         connector
-            .agent(straumr_tls::UreqRouting::Direct, config)
+            .agent(straumr_tls::UreqRouting::Direct, config)?
             .get(url)
             .call()?
             .body_mut()
@@ -245,6 +245,7 @@ mod http {
             let config = Agent::config_builder().timeout_global(Some(system_limit()));
             let body = connector(trusting(&trust))
                 .agent(straumr_tls::UreqRouting::Direct, config)
+                .unwrap()
                 .get(format!("https://{host}/"))
                 .call()
                 .and_then(|mut response| response.body_mut().read_to_string());

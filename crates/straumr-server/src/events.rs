@@ -649,7 +649,8 @@ impl ServerStats {
     pub fn sampled_waits(&self) -> u64 {
         self.0.sampled.load(Ordering::Relaxed)
     }
-    /// Accepted sockets that got no place, with those that still waited for one at a stop.
+    /// Sockets turned away by admission, including those still waiting at a stop.
+    /// Setup failures before admission are reported separately as [`ListenerEvent::Failure`].
     pub fn rejected(&self) -> u64 {
         self.0.rejected.load(Ordering::Relaxed)
     }

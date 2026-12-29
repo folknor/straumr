@@ -193,8 +193,8 @@ events! {
     /// system whose server is away. Told once for each, and it is still waited for.
     ///
     /// This comes from a thread for what is found out about killed processes, as some
-    /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it, including failures to start the reporter. One
-    /// more, and the oldest is left out.
+    /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it, including delayed reap failures.
+    /// Overflow drops the oldest. Reporter refusals are counted separately.
     ProcessOutlivesKill {
         /// The kill was refused with this error, if any.
         refused: Option<std::io::ErrorKind>,
@@ -204,6 +204,15 @@ events! {
         /// So many are waited for that were seen to outlive their kill, of every owner and this one
         /// included. No event says that one of them has ended after all.
         count: usize,
+    },
+    /// Reports omitted since the last delivery. Counts saturate at usize::MAX.
+    ProcessReportsDropped {
+        /// Earlier refusals. The latest is delivered as a thread start failure.
+        reporter_refusals: usize,
+        /// Evicted reports of processes still running after a kill.
+        outlives_kill: usize,
+        /// Evicted reports of failures to stop or reap processes.
+        stop_failed: usize,
     },
     /// Ending a process failed. After a refused kill it can go on for as long as it likes. After
     /// a failed `Reap` nobody may know what became of it. One that fails long after the kill is
@@ -315,6 +324,8 @@ events! {
     ProxyPacWorkerQuarantined {
         wait: std::time::Duration,
     },
+    /// The supplied clock panicked. The next login may proceed immediately.
+    ProxyPasswordBackoffSkipped { route: ProxyRoute, },
     /// A password got no verdict, and is not sent again for this long.
     ProxyPasswordBackoff {
         route: ProxyRoute,
@@ -431,9 +442,9 @@ events! {
     ServerIdentityAges {
         generation: std::num::NonZeroU64,
         stage: ServerIdentityStage,
-        /// In seconds since 1970, as is the other. Zero if it is earlier.
-        not_before: u64,
-        not_after: u64,
+        /// Both endpoints are signed seconds from 1970-01-01 UTC.
+        not_before: i128,
+        not_after: i128,
     },
     /// A server is ready to accept on this listener. There is one for each that it has.
     ServerListening {

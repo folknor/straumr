@@ -256,7 +256,7 @@ fn told(not_after: u64) -> Vec<Stage> {
             stage,
             not_after: at,
             ..
-        } if at == not_after => Some(stage),
+        } if at == i128::from(not_after) => Some(stage),
         _ => None,
     })
 }

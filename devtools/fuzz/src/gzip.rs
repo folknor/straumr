@@ -32,8 +32,6 @@ const MAX_BYTES: usize = 256 * 1024;
 const MAX_BODIES: usize = 8;
 /// Keeps an input well inside [the time limit](straumr_fuzz_engine::INPUT_LIMIT).
 const MAX_PIECES: usize = 20_000;
-/// The most that one block of the encoder holds.
-const BLOCK: usize = 65_535;
 
 #[derive(Default)]
 struct Body {
@@ -287,7 +285,7 @@ fn gzip(data: &[u8], marks: &mut Marks) {
         // Each cuts a block in two and has an empty one of its own. The last one of all may
         // be empty as well.
         let cuts = if flushes == 0 { 0 } else { 2 * flushes + 1 };
-        let blocks = bytes.len().div_ceil(BLOCK).max(1) + cuts;
+        let blocks = bytes.len().div_ceil(deflate::BLOCK).max(1) + cuts;
         assert!(out.len() <= 18 + bytes.len() + 5 * blocks);
 
         // The last flush is that of `write_to`.

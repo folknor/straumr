@@ -1,36 +1,48 @@
 use super::*;
-/// The profiles that have proxy settings, in the order of `ids`.
-pub(super) fn with_proxy<'a>(ids: &[&'a str], methods: &str) -> Vec<&'a str> {
-    // nmcli prints a blank separator between profiles. If a profile
-    // lacks the proxy setting altogether (e.g. a bridge port), it prints
-    // no field line for it. The separator alone accounts for that ID.
-    // Also accept a full set of fields with explicit empty values.
-    let mut lines = methods.lines();
-    let full = lines.clone().count() == ids.len().saturating_mul(2).saturating_sub(1);
-    let mut candidates = Vec::new();
-    for &id in ids {
-        let Some(method) = lines.next() else {
-            break;
-        };
-        if !matches!(method.trim(), "" | "--" | "none") {
-            candidates.push(id);
-        }
-        if full || !method.is_empty() {
-            lines.next();
+enum Method {
+    Inactive,
+    Auto,
+    Unknown,
+}
+impl Method {
+    fn read(line: &str) -> Self {
+        match line.trim() {
+            "" | "--" | "none" => Self::Inactive,
+            "auto" => Self::Auto,
+            _ => Self::Unknown,
         }
     }
-    candidates
+}
+
+/// In the compact layout an absent section contributes only its separator.
+/// In the full layout even an empty method has its own line. Require a
+/// complete match before trusting any association with a UUID.
+pub(super) fn with_proxy<'a>(ids: &[&'a str], methods: &str) -> Option<Vec<&'a str>> {
+    let decode = |full: bool| {
+        let mut lines = methods.lines();
+        let mut candidates = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            let method = lines.next()?;
+            if !matches!(Method::read(method), Method::Inactive) {
+                candidates.push(id);
+            }
+            if index + 1 < ids.len() && (full || !method.is_empty()) && !lines.next()?.is_empty() {
+                return None;
+            }
+        }
+        lines.next().is_none().then_some(candidates)
+    };
+    decode(true).or_else(|| decode(false))
 }
 
 /// The three lines of `nmcli -g proxy.method,proxy.pac-url,proxy.pac-script`.
 /// Only `auto` is a choice. `none` is what every connection starts with.
 pub(super) fn network_manager(output: &str) -> Option<SystemSettings> {
     let mut lines = output.splitn(3, '\n');
-    match lines.next()?.trim() {
-        "auto" => {}
-        // A connection that is part of another one has no proxy settings.
-        "" | "--" | "none" => return None,
-        _ => return Some(SystemSettings::unreadable(Origin::NetworkManager)),
+    match Method::read(lines.next()?) {
+        Method::Auto => {}
+        Method::Inactive => return None,
+        Method::Unknown => return Some(SystemSettings::unreadable(Origin::NetworkManager)),
     }
     let unescape = |value: &str| {
         let text = crate::system::nmcli::unescape(value.trim());
@@ -74,28 +86,33 @@ pub(super) fn active_proxy(
         // but an inline script can contain nmcli's blank record separator and what
         // looks like the next record, and the scripts of all the others would count
         // for the limit of the output.
-        let candidates = if ids.len() > 1 {
-            let mut args = vec!["-g", "proxy.method", "connection", "show"];
-            for &id in &ids {
-                args.extend(["uuid", id]);
-            }
-            let Some(methods) = query(&args)? else {
-                return Ok(None);
+        // Each UUID and its selector take 42 bytes plus two argv pointers.
+        // Keep the argument list small even on hosts with many profiles.
+        for ids in ids.chunks(crate::tuning::NM_BATCH) {
+            let candidates = if ids.len() > 1 {
+                let mut args = vec!["-g", "proxy.method", "connection", "show"];
+                for &id in ids {
+                    args.extend(["uuid", id]);
+                }
+                let Some(methods) = query(&args)? else {
+                    return Ok(None);
+                };
+                // Recheck every profile individually on incomplete framing.
+                with_proxy(ids, &methods).unwrap_or_else(|| ids.to_vec())
+            } else {
+                ids.to_vec()
             };
-            with_proxy(&ids, &methods)
-        } else {
-            ids
-        };
-        for id in candidates {
-            let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
-            let args = ["-g", fields, "connection", "show", "uuid", id];
-            let Some(out) = query(&args)? else {
-                return Ok(None);
-            };
-            // One that has lost its settings since leaves it to the next. One that
-            // cannot be read still wins.
-            if let Some(settings) = network_manager(&out) {
-                return Ok(Some(settings));
+            for id in candidates {
+                let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
+                let args = ["-g", fields, "connection", "show", "uuid", id];
+                let Some(out) = query(&args)? else {
+                    return Ok(None);
+                };
+                // One that has lost its settings since leaves it to the next. One that
+                // cannot be read still wins.
+                if let Some(settings) = network_manager(&out) {
+                    return Ok(Some(settings));
+                }
             }
         }
         Ok(None)

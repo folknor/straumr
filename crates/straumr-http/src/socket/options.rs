@@ -23,6 +23,8 @@ pub struct DialOptions {
     /// system as it is. Any other time is rounded up to a positive whole second on Unix or
     /// millisecond on Windows, and down to 32767 seconds.
     /// Default: 60 s.
+    /// A finite setting fails as unsupported on OpenBSD, Haiku and Vita.
+    /// An OS error setting the idle time can leave probes enabled.
     pub keepalive: Duration,
 }
 impl Default for DialOptions {

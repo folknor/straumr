@@ -58,7 +58,7 @@ pub struct Compression {
     pub gzip_mtime: u32,
     /// Gzip operating system byte. The default, 255, indicates an unknown OS.
     pub gzip_os: u8,
-    /// The shortest body to compress, where the length is known, 256 bytes by default.
+    /// The shortest known length to compress when identity is acceptable. Defaults to 256 bytes.
     /// This saves work and not bytes: whatever the length, an encoder takes a few
     /// microseconds, and there is less and less to gain for them. JSON of 256 bytes gets
     /// about 60 shorter, with the header for the coding counted in. A buffered body that
@@ -67,8 +67,8 @@ pub struct Compression {
     pub min_length: u64,
     /// Whether a body of this media type gets smaller, by default
     /// [`worth_compressing`]. It is given what `content-type` says ahead of
-    /// any parameters, in lower case. A reply that has none, or none that is
-    /// text, is compressed.
+    /// any parameters, in lower case. Skipped when the client refuses identity.
+    /// A missing or unreadable type passes this check.
     ///
     /// ```
     /// use straumr_server::web::{Compression, worth_compressing};
@@ -238,22 +238,18 @@ impl Reply {
             ]
             .iter()
             .all(|k| r.header_value(k).is_none())
-            && media_type.as_deref() != Some("text/event-stream")
+            && media_type.as_deref() != Some(super::sse::MEDIA_TYPE)
             && !r
                 .header_list("cache-control")
                 .any(|s| s.eq_ignore_ascii_case(b"no-transform"));
         if !allowed {
             return self;
         }
-        if !r
-            .header_list("vary")
-            .any(|item| item == b"*" || item.eq_ignore_ascii_case(b"accept-encoding"))
+        self.response = super::app::vary(self.response, "Accept-Encoding");
+        if accepts.accept(ContentCoding::Identity)
+            && (self.length().is_some_and(|n| n < options.min_length)
+                || media_type.is_some_and(|kind| !(options.worth_compressing)(&kind)))
         {
-            self.response = self.response.header("vary", "Accept-Encoding");
-        }
-        let gains = self.length().is_none_or(|n| n >= options.min_length)
-            && media_type.is_none_or(|kind| (options.worth_compressing)(&kind));
-        if !gains && accepts.accept(ContentCoding::Identity) {
             return self;
         }
         let setup = match accepts.ranked().find_map(|coding| options.offer(coding)) {

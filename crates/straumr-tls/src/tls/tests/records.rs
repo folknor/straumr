@@ -35,6 +35,14 @@ fn send_without_pop_is_bounded() {
         read += server.recv().len();
     }
     assert_eq!(read, accepted);
+
+    let large = alloc::vec![0; crate::tls::limits::MAX_PENDING_OUTPUT];
+    client.send(b"x").unwrap();
+    let before = client.pending_output();
+    assert_eq!(client.send(&large), Err(Error::OutputBufferFull));
+    assert_eq!(client.pop().len(), before);
+    client.send(&large).unwrap();
+    assert!(client.pop().len() > large.len());
 }
 
 #[test]

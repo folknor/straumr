@@ -6,6 +6,12 @@ pub(crate) use straumr_http_core::grammar::{
     Host, HostPort, Origin, is_protocol, is_scheme, is_token, list_elements, trim_ows,
 };
 
+/// URLs omit the default port before reaching the wire. A literal Host
+/// must either omit the colon too or supply a port after it.
+pub(crate) fn opening_host(value: &[u8]) -> Option<HostPort<'_>> {
+    HostPort::parse(value).filter(|host| !host.empty_port())
+}
+
 /// One member looked for in the `#rule` lists of every field of a name. A
 /// member that is not well formed spoils them all (fail closed).
 #[derive(Default)]

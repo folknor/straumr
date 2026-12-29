@@ -193,10 +193,15 @@ impl Origin {
 
     /// The peer chose HTTP/1, whose connections serve one caller each, so there
     /// is no dial worth waiting for. What it chose on a different route says
-    /// nothing about ours. Ask before `prune`: a connection that is leaving
-    /// tells as much as any other.
+    /// nothing about ours. Once the last such entry is leaving, the next
+    /// dial can be shared again, even before the pool prunes it.
     fn fell_back(&self, route: &Wanted) -> bool {
-        self.of(route).any(|c| c.protocol == Protocol::Http1)
+        self.of(route)
+            .any(|c| c.protocol == Protocol::Http1 && !c.entry.leaving())
+    }
+
+    fn shares(&self, route: &Wanted) -> bool {
+        route.preferred == Protocol::Http2 && !self.fell_back(route)
     }
 
     fn of(&self, route: &Wanted) -> impl Iterator<Item = &Connection> {
@@ -388,11 +393,13 @@ impl DialTicket {
         drop(pending);
         // Whoever gets the gate next can start another dial at once. As many of
         // the rest as there are places have to see the new connection as well.
+        let released = spot
+            .as_ref()
+            .filter(|_| protocol == Protocol::Http1)
+            .map(|spot| spot.fallback(opened))
+            .unwrap_or_default();
         drop(origins);
-        if let Some(spot) = spot.as_ref().filter(|_| protocol == Protocol::Http1) {
-            // Nobody has to wait any more, and not for one another either.
-            spot.stir();
-        }
+        wake_all(released);
         reservation.share();
         drop(spot);
         Ok(reservation)
@@ -524,12 +531,10 @@ impl Pool {
             if let (Some(asked), RoutePartition::Chosen(way)) = (asked, &route.key.0) {
                 self.learn(origin, asked, way, number, now);
             }
-            let fell_back = origin.fell_back(&route);
             origin.prune();
             // Only a dial for HTTP/2 is worth waiting for: its connection can take the
             // requests of several callers.
-            let shares =
-                self.idle_time.is_some() && route.preferred == Protocol::Http2 && !fell_back;
+            let shares = self.idle_time.is_some() && origin.shares(&route);
             let claim = if shares { Claim::Newcomer } else { Claim::Any };
             // A place can have come free since somebody had to dial for want of one.
             // Whoever can have it neither waits for that dial nor shares its failure.
@@ -640,7 +645,7 @@ impl Pool {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
                 }
                 // After a fallback nobody waits for anybody.
-                if origin.fell_back(route) {
+                if own.saw_fallback(route.after) || origin.fell_back(route) {
                     if waiter.resign() {
                         return Poll::Ready(self.take(key, route, home, None, now, origins));
                     }

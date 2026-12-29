@@ -78,7 +78,6 @@ fn warmed(now: &Reading, earlier: &Reading, route: &str) -> Result<u64, crate::c
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    isolate::enter(args, None)?;
     let route = args.choice(
         "route",
         &["direct", "connect", "forward", "socks4", "socks5"],
@@ -94,6 +93,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--requests has to be at least twice --paths"));
     }
 
+    isolate::enter(args, None)?;
     let mut phases = Phases::start(markers);
     let mut peer = Peer::start(Duration::ZERO)?;
     let ports = peer.ports;

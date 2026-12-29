@@ -99,7 +99,9 @@ pub enum Auth {
     Default,
     /// The `password` method, and only that. Needs a user name.
     Password(AnswerSource),
-    /// One private key file, and only that. The agent is not asked.
+    /// Use public-key authentication without the agent. The named key is
+    /// supplied before any additional IdentityFile options. Those options
+    /// and the selected SSH configuration may add other identities.
     Key {
         /// The private key file.
         path: PathBuf,
@@ -642,6 +644,7 @@ impl SshConfig {
             args.extend(["-l", user].map(OsString::from));
         }
         let mut set = |name: &'static str, value: &str| {
+            // IdentityFile accumulates even with Auth::Key.
             if name != "IdentityFile" {
                 fixed.push(name);
             }

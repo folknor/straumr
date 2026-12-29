@@ -94,6 +94,7 @@ pub(super) struct Opener {
     pub transport: Transport,
     pub options: SessionOptions,
     pub plan: Plan,
+    use_tokio_clock: bool,
     clock: Option<SharedClock>,
 }
 
@@ -137,15 +138,25 @@ impl Opener {
             }
             Transport::Process(sftp_server(args)?)
         };
-        let mut options = SessionOptions::default();
         let clock = args.choice("clock", &["own", "tokio"])?;
         report.put("clock", clock.as_str());
-        let clock = if clock == "own" {
-            None
-        } else {
-            if driver == Driver::Tokio {
-                return Err(args.reject("--clock tokio is for the blocking driver"));
-            }
+        let use_tokio_clock = clock == "tokio";
+        if use_tokio_clock && driver == Driver::Tokio {
+            return Err(args.reject("--clock tokio is for the blocking driver"));
+        }
+        Ok(Self {
+            driver,
+            transport,
+            options: SessionOptions::default(),
+            plan: Plan::new(Duration::from_millis(rtt)),
+            use_tokio_clock,
+            clock: None,
+        })
+    }
+
+    /// Only start the timer thread once the whole command is valid.
+    pub fn start_clock(&mut self) -> Result<(), Failure> {
+        if self.use_tokio_clock {
             let runtime = Builder::new_multi_thread()
                 .worker_threads(1)
                 .thread_name("bench-clock")
@@ -156,19 +167,13 @@ impl Opener {
                 clock: TokioClock::from(runtime.handle().clone()),
                 armed: AtomicU64::new(0),
             });
-            options.clock = Some(Arc::<Counted>::clone(&armed));
-            Some(SharedClock {
+            self.options.clock = Some(Arc::<Counted>::clone(&armed));
+            self.clock = Some(SharedClock {
                 armed,
                 _runtime: runtime,
-            })
-        };
-        Ok(Self {
-            driver,
-            transport,
-            options,
-            plan: Plan::new(Duration::from_millis(rtt)),
-            clock,
-        })
+            });
+        }
+        Ok(())
     }
 
     /// Takes `--chunk` (bytes) and `--window` too.

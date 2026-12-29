@@ -52,7 +52,9 @@ The `stream` feature adds the shared stream protocol. Every adapter uses the sam
 thread-local poll observations and blocking bounds, including across forwarding layers.
 
 A blocking stream signals "try again" with `WouldBlock`, or `TimedOut` from a
-read. A stream that a timeout has ended must not: `over` wraps `TimedOut` and
+read. If a whole turn was interrupted or put off, `is_deferred` recognizes the
+`Other` error from `deferred()`. Give control back and retry on a later turn.
+A stream that a timeout has ended must not signal a retry: `over` wraps `TimedOut` and
 `WouldBlock` as `ConnectionAborted` with the original error as its source, and
 `ended_by` recovers that original timeout.
 

@@ -257,8 +257,10 @@ impl ProxyConnector {
     /// itself.
     ///
     /// Where the trust is a bundle of roots, this reads it, and fails if there is none. The
-    /// first bundle that could be read is kept for the process. Concurrent callers wait for that read. After a failure the next call
-    /// tries again. To read it again, keeping what is known of the proxies:
+    /// first bundle that could be read is kept for the process. Concurrent callers
+    /// wait for that read. After a failure the next caller retries just the trust
+    /// load. The environment snapshot survives the failure. Call this at startup
+    /// to initialize both eagerly. To read it again, keeping what is known of the proxies:
     ///
     /// ```no_run
     /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::{SystemTrust, tls::Trust}};
@@ -366,10 +368,17 @@ impl ProxyConnector {
         self.timeout = timeout;
         self
     }
-    /// Idle time before TCP probes the peer, 60 seconds by default. `None` and
-    /// [`Duration::MAX`] leave it to the system. Any other time is rounded and
+    /// Idle time before TCP probes the peer, 60 seconds by default.
+    /// [`Duration::MAX`] leaves it to the system. Any other time is rounded and
     /// capped as in `Config::dial.keepalive` of straumr-http.
     /// An HTTP client's own setting takes precedence.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use straumr_proxy::{ProxyConnector, Resolver};
+    ///
+    /// let connector = ProxyConnector::new(Resolver::direct()).with_keepalive(Duration::MAX);
+    /// ```
     pub fn with_keepalive(mut self, keepalive: Duration) -> Self {
         self.keepalive = keepalive;
         self
@@ -498,8 +507,8 @@ impl ProxyConnector {
         self.shared.logins.clear_refusal(proxy)
     }
 
-    /// Fail if [`Self::connect`] would end with a proxy that has refused the credentials
-    /// before, by what is known of the routes for this target. Nothing is sent, and only the
+    /// Fail if [`Self::connect`] would end with a login blocked by a refusal or
+    /// exhausted Digest renewal. Nothing is sent to the target or its proxies. Only the
     /// routes are looked up: a proxy can also fail before its login matters. A later connection
     /// looks its route up again and checks for itself. If a `LoginProvider` logs in
     /// as somebody else there, only the proxy can say whether they are needed, and
@@ -517,25 +526,21 @@ impl ProxyConnector {
         let mut refused = None;
         for i in order {
             // As in `open`, a refusal leaves those that come before in the list.
-            if refused.is_some_and(|last| i > last) {
+            if refused.as_ref().is_some_and(|(last, _)| i > *last) {
                 continue;
             }
-            match &routes[i] {
-                Route::Proxy(p)
-                    if self.shared.logins.refused(p)
-                        && needs_password_gate(
-                            crate::auth::provider_for(p, self.provider.clone()).as_ref(),
-                        ) =>
-                {
-                    refused = Some(i);
-                }
-                _ => return Ok(()),
+            if let Route::Proxy(p) = &routes[i]
+                && let Some(error) = self.shared.logins.blocked(p)
+                && needs_password_gate(crate::auth::provider_for(p, self.provider.clone()).as_ref())
+            {
+                refused = Some((i, error));
+            } else {
+                return Ok(());
             }
         }
-        let Some(refused) = refused else {
+        let Some((refused, error)) = refused else {
             return Ok(());
         };
-        let error = Error::REMEMBERED;
         let route = RouteTaken::from(&routes[refused]);
         Err(ConnectError::new(error, Some(route), Arc::default()))
     }
@@ -626,7 +631,7 @@ impl ProxyConnector {
         let tunnel = tunnel?;
         let way = tunnel.way.clone();
         let blocking = tunnel.into_blocking();
-        self.report(target, blocking.map_err(|e| way.failed(Error::Io(e))))
+        self.report(target, way.blocking(blocking))
     }
 
     pub(crate) fn report<T>(&self, target: &Target, result: Connected<T>) -> Connected<T> {
@@ -764,6 +769,30 @@ impl ProxyConnector {
 mod tests {
     #[cfg(feature = "system-trust")]
     #[test]
+    fn first_trust_serializes_competing_loaders() {
+        use std::sync::Barrier;
+        let shared = FirstTrust::new();
+        let entered = Barrier::new(2);
+        let ready = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                shared.get(|| {
+                    entered.wait();
+                    ready.wait();
+                    Ok(17)
+                })
+            });
+            entered.wait();
+            ready.wait();
+            let second = shared
+                .get(|| Err(std::io::ErrorKind::NotFound.into()))
+                .unwrap();
+            assert!(std::ptr::eq(first.join().unwrap().unwrap(), second));
+        });
+    }
+
+    #[cfg(feature = "system-trust")]
+    #[test]
     fn first_trust_retries_failure_and_shares_success() {
         let shared = super::FirstTrust::new();
         assert!(
@@ -774,6 +803,42 @@ mod tests {
         let first = shared.get(|| Ok(17)).unwrap();
         let again = shared.get(|| panic!("already initialized")).unwrap();
         assert!(std::ptr::eq(first, again));
+    }
+
+    #[test]
+    fn blocking_setup_preserves_route_and_local_cause() {
+        use std::{error::Error as _, io};
+        for route in [
+            RouteTaken::Direct,
+            RouteTaken::Proxy(Proxy::parse("p.test").unwrap().address().clone()),
+        ] {
+            let way = crate::route::Way {
+                route: route.clone(),
+                #[cfg(feature = "http-connector")]
+                place: crate::logins::test_route(),
+                others: Arc::default(),
+            };
+            let error = way
+                .blocking(Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap_err();
+            assert_eq!(error.route(), Some(&route));
+            assert_eq!(error.error().step(), None);
+            assert!(error.error().to_string().contains("blocking I/O"));
+            assert_eq!(
+                error
+                    .error()
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                io::Error::from(error).kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]

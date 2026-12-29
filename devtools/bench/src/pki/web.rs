@@ -41,7 +41,8 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
         _ => Some(read_fixture(&args.path("ocsp")?)?),
     };
     let revoked = read_fixture(&args.path("revoked")?)?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
 
     let issuer = Certificate::parse_der(&intermediate).map_err(|e| format!("issuer: {e:?}"))?;
     let issuer_key = issuer

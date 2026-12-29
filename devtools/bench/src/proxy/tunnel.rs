@@ -318,7 +318,6 @@ impl Way {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    isolate::enter(args, None)?;
     let path = args.choice(
         "path",
         &["socket", "direct", "connect", "memory", "memory-tunnel"],
@@ -339,6 +338,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err("a blocking tunnel takes sockets only".to_owned());
     }
 
+    isolate::enter(args, None)?;
     let mut phases = Phases::start(markers);
     let mut peer = Peer::start(Duration::ZERO)?;
     let before = peer.counts()?;

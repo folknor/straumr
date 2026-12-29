@@ -59,8 +59,8 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         (
             "limits.h2_response_header_list_size",
             |c, n| c.limits.h2_response_header_list_size = narrow(n),
-            &[0, 41, (16 << 20) + 1],
-            &[42, 16 << 20],
+            &[0, 41, 54_526_209],
+            &[42, 16 << 20, 54_526_208],
         ),
         (
             "limits.h2_streams",
@@ -120,10 +120,16 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             .and_then(|e| e.downcast_ref::<InvalidSetting>())
             .map(straumr_http::InvalidSetting::setting)
     };
+    let mut zero = setup();
+    zero.addresses
+        .insert("a.test".into(), "127.0.0.1:0".parse().unwrap());
+    assert_eq!(name(&zero), Some("addresses"));
     // A pin that no URL can ask for would not be noticed.
     for (host, valid) in [
         ("a.test", true),
         ("a.test.", true),
+        ("a.test..", false),
+        (".", false),
         ("[::1]", true),
         ("xn--bcher-kva.test", true),
         ("A.test", false),

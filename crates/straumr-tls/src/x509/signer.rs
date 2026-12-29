@@ -424,7 +424,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             CertSigner::RsaPss(&key, HashId::Sha256).sign(b"certificate"),
-            Err(Error::Rsa(straumr_crypto::rsa::Error::MessageTooLong))
+            Err(Error::Rsa(straumr_crypto::rsa::Error::PssCapacity {
+                available: 64,
+                digest: 32,
+                salt: 32
+            }))
         );
     }
 

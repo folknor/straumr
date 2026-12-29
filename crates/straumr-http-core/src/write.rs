@@ -425,6 +425,42 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_fields_match_on_owned_and_borrowed_heads() {
+        let request =
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+        for (response, protocols) in [
+            (Response::switching_protocols("websocket"), "websocket"),
+            (
+                Response::upgrade_required("websocket, foo/2"),
+                "websocket, foo/2",
+            ),
+        ] {
+            let response = response.header("x", "1");
+            let mut owned = Vec::new();
+            conn_after(request).respond(&response, &mut owned).unwrap();
+            let mut head =
+                ResponseHeadRef::new(response.status(), &[("x", b"1")], OutgoingBody::Empty);
+            head.upgrade = Some(protocols);
+            let mut borrowed = Vec::new();
+            conn_after(request)
+                .write_head(&head, None, &mut borrowed)
+                .unwrap();
+            assert_eq!(owned, borrowed);
+            for field in ["upgrade", "connection"] {
+                let incomplete = response.clone().without_header(field);
+                let mut out = Vec::new();
+                assert_eq!(
+                    conn_after(request).respond(&incomplete, &mut out),
+                    Err(UsageError::InvalidState(
+                        crate::InvalidState::MissingUpgrade
+                    ))
+                );
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn test_write_head_upgrade_rules() {
         let upgrade_req =
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";

@@ -27,7 +27,8 @@ pub fn parse(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let names: Vec<_> = CASES.iter().map(|(name, _)| *name).collect();
     let case = args.choice("case", &names)?;
     let input = read_fixture(&args.path("input")?)?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
     let reader = CASES
         .iter()
         .find(|(name, _)| *name == case)

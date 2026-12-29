@@ -50,7 +50,4 @@ straumr_base::lock_classes! {
     /// One dial under way.
     #[cfg(feature = "high-level-client")]
     Dial: DialLock under [];
-    /// How a read of a blocking reader failed. It is only taken apart.
-    #[cfg(all(feature = "high-level-client", feature = "blocking"))]
-    Read: ReadLock under [];
 }

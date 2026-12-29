@@ -713,7 +713,8 @@ fn start_flight<R: RngCore + CryptoRng>(
     let inbound_limit = inbound_limit.filter(|_| cx.records.record_size_limits().0.is_some());
     cx.records
         .install_handshake_read(Message::ClientHello, client.crypter(), inbound_limit)?;
-    // Unless it went out behind the HelloRetryRequest.
+    // Send one dummy CCS after ServerHello unless we already sent it
+    // after HelloRetryRequest for a nonempty legacy session ID.
     if !retried || ch.session_id.is_empty() {
         cx.records.emit_ccs()?;
     }

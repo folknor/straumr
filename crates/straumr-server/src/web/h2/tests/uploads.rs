@@ -357,6 +357,7 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     for on in [false, true] {
         let mut conn = Conn::new(Start {
+            timed_sources: true,
             app: &app,
             cfg: clocked(),
             http2: Http2::default()

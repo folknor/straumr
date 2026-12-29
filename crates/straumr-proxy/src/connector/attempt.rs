@@ -303,7 +303,11 @@ impl Attempt {
             network.lookup(ask).await
         };
         let list = match found {
-            Ok(Found::Addresses(list)) => Addresses::new(list, port).map(Some),
+            Ok(Found::Addresses(list)) => Addresses::new(list, Some(port)).map(Some),
+            Ok(Found::Endpoints(list)) => {
+                let fixed = (purpose == LookupPurpose::SocksDestination).then_some(port);
+                Addresses::new(list, fixed).map(Some)
+            }
             Ok(Found::ByName) => Ok(None),
             Err(error) => Err(error),
         };

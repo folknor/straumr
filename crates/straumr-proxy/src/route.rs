@@ -37,6 +37,12 @@ pub(crate) struct Way {
     pub others: Arc<Vec<FailedRoute>>,
 }
 impl Way {
+    pub fn blocking(
+        self,
+        result: io::Result<crate::BlockingTunnel>,
+    ) -> Result<crate::BlockingTunnel, ConnectError> {
+        result.map_err(|error| self.failed(Error::BlockingSetup(error)))
+    }
     pub fn failed(self, error: Error) -> ConnectError {
         ConnectError::new(error, Some(self.route), self.others)
     }

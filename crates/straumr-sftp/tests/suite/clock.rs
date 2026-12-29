@@ -273,7 +273,7 @@ fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
 }
 
 /// Takes the first message, and then blocks until it is let go.
-struct Stuck(mpsc::Receiver<()>);
+struct Stuck(mpsc::Receiver<()>, io::PipeWriter);
 
 impl Write for Stuck {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -281,6 +281,7 @@ impl Write for Stuck {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.1.write_all(&version(&[]))?;
         // An error too: the test is over then.
         let _released = self.0.recv();
         Ok(())
@@ -291,11 +292,16 @@ impl Write for Stuck {
 fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
     straumr_test_support::watched(straumr_test_support::patience(), || {
         let clock = HandClock::new();
-        let (client_read, mut server_write) = io::pipe().unwrap();
-        server_write.write_all(&version(&[])).unwrap();
+        let (client_read, server_write) = io::pipe().unwrap();
         let (release, stuck) = mpsc::channel();
         let interrupt = Box::new(move || drop(release));
-        let sftp = Sftp::from_io(client_read, Stuck(stuck), Some(interrupt), on(&clock)).unwrap();
+        let sftp = Sftp::from_io(
+            client_read,
+            Stuck(stuck, server_write),
+            Some(interrupt),
+            on(&clock),
+        )
+        .unwrap();
         let (started, begun) = (Instant::now(), clock.time());
         clock.run_out(5 * SECOND, || true);
         sftp.close().unwrap();

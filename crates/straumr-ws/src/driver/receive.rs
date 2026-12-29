@@ -84,16 +84,9 @@ impl Driver {
                 self.transport.read_done = true;
                 self.conn.feed_eof();
             }
-            // A pollable stream has the timers beside it. A blocking one is asked
-            // again, and signals that come often enough would put them off for
-            // ever. The peer was silent when the read began. It is not known to
-            // be now: the process may have been stopped since, and what came
-            // meanwhile lies there unread.
+            // Even the start of an interrupted read may have had input waiting.
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
                 self.unheard(now);
-                if turn.is_blocking() {
-                    self.silent(turn.asked);
-                }
             }
             ReadFeedback::Failed(e) => {
                 self.transport.read_done = true;
@@ -264,15 +257,14 @@ impl Driver {
                         break;
                     }
                     let request = self.input(now, late, turn);
-                    if matches!(request, Request::Read(_))
-                        || (matches!(request, Request::Wait(_))
-                            && turn.is_blocking()
-                            && turn.read.is_none())
+                    if !fresh
+                        && !late
+                        && (matches!(request, Request::Read(_))
+                            || (matches!(request, Request::Wait(_))
+                                && turn.is_blocking()
+                                && turn.read.is_none()))
                     {
-                        turn.asked = now;
-                        if !fresh && !late {
-                            self.conn.before_read(now);
-                        }
+                        self.conn.before_read(now);
                     }
                     if turn.is_blocking()
                         && matches!(request, Request::Wait(_))

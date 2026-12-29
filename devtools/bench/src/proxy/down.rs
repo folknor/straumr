@@ -33,7 +33,6 @@ const MAX_DEADLINE_MS: u64 = 8900;
 const MAX_FOLLOWING: u64 = 100_000;
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    isolate::enter(args, None)?;
     let silence = args.choice("silence", &["connect", "reply"])?;
     let deadline = args.u64("deadline-ms")?;
     if !(100..=MAX_DEADLINE_MS).contains(&deadline) {
@@ -46,6 +45,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject(format!("--following {following}: 1 to {MAX_FOLLOWING}")));
     }
 
+    isolate::enter(args, None)?;
     let mut phases = Phases::start(markers);
     let mut peer = Peer::start(Duration::ZERO)?;
     let ports = peer.ports;

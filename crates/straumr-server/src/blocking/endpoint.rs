@@ -21,7 +21,7 @@ use std::{
 pub(crate) use straumr_time::sockets::PACE;
 #[cfg(any(feature = "tls", feature = "web", windows))]
 pub(crate) use straumr_time::sockets::SAMPLE;
-pub(crate) use straumr_time::sockets::{READABLE, at_once, first, no_linger, timespec, wait};
+pub(crate) use straumr_time::sockets::{READABLE, at_once, first, timespec, wait};
 
 /// Do `op` on a non-blocking socket, and once more after a [`wait`] if it has
 /// to. [`WouldBlock`](io::ErrorKind::WouldBlock) can come back early too.
@@ -311,6 +311,16 @@ impl Endpoint {
     }
 }
 
+impl crate::admission::AcceptedSocket for Endpoint {
+    fn no_linger(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket, _) => straumr_time::sockets::no_linger(&**socket),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+        }
+    }
+}
+
 impl Stream for &Endpoint {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
         each!(self, s => read(s, buf, wait))
@@ -373,10 +383,6 @@ impl Source {
     pub(super) fn accept(&self) -> io::Result<(Endpoint, Peer)> {
         match self {
             Self::Tcp(listener, security) => listener.accept().map(|(s, peer)| {
-                // It came with the listener's setting, perhaps before this
-                // server had the listener. Whatever goes wrong with one
-                // connection is no failure of the listener.
-                drop(no_linger(&s));
                 (
                     Endpoint::Tcp(Arc::new(s), security.clone()),
                     Peer::Tcp(peer),
@@ -819,6 +825,7 @@ mod tests {
         let source = Source::Tcp(listener, Security::Plain);
         source.prepare().unwrap();
         let (socket, _) = source.accept().unwrap();
+        crate::admission::AcceptedSocket::no_linger(&socket).unwrap();
         let linger = each!(&socket, s => socket2::SockRef::from(s).linger()).unwrap();
         assert_eq!(linger, None);
     }

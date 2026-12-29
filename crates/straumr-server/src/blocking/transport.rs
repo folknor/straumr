@@ -597,14 +597,14 @@ impl Transport {
         }
     }
 
-    /// Whether TLS still has something for the peer. If it can never send that, a read tells.
-    fn owes(&self) -> bool {
+    /// Offer pending TLS output and return whether any still needs room.
+    fn offer(&self) -> io::Result<bool> {
         match self {
-            Self::Plain(_) => false,
+            Self::Plain(_) => Ok(false),
             #[cfg(feature = "web")]
-            Self::Queued(..) => false,
+            Self::Queued(..) => Ok(false),
             #[cfg(feature = "tls")]
-            Self::Tls(stream, _) => stream.borrow_mut().offer().unwrap_or(true),
+            Self::Tls(stream, _) => stream.borrow_mut().offer(),
         }
     }
 
@@ -641,13 +641,12 @@ impl Conn {
                 Ok(Some(0)) => return Err(Cancelled::InputEnded.into()),
                 Ok(Some(_)) => self.discarded.set(true),
                 // TLS says the same once it is out of reads.
-                Ok(None) => return Ok(reads == 0 || stream.owes()),
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // Match Failed::departure for TLS without close_notify.
-                    return Err(
-                        Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted).into(),
-                    );
-                }
+                Ok(None) if reads == 0 => return Ok(true),
+                Ok(None) => match stream.offer() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => return result,
+                },
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -755,11 +754,7 @@ impl Socket<Transport> {
     /// Send what TLS owes the peer, as far as there is room. Whether to come back
     /// once there is more.
     pub fn offer(&self) -> io::Result<bool> {
-        self.at_once(|stream| match stream {
-            Transport::Plain(_) | Transport::Queued(..) => Ok(false),
-            #[cfg(feature = "tls")]
-            Transport::Tls(stream, _) => stream.borrow_mut().offer(),
-        })
+        self.at_once(Transport::offer)
     }
     /// Read what is there, in any number of reads of the socket. Whether TLS has
     /// output then that needs room.

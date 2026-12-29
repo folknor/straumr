@@ -61,8 +61,20 @@ impl Source {
 pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let name = args.choice("source", &["bundled", "pem", "directory", "again"])?;
-    let manifest = Manifest::read(&args.path("manifest")?)?;
-    let count = args.u64("count")?;
+    let manifest = args.path("manifest")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    let bundle = if name == "bundled" {
+        None
+    } else {
+        Some(args.path("bundle")?)
+    };
+    let scratch = if name == "directory" {
+        Some(args.scratch()?)
+    } else {
+        None
+    };
+    args.finish()?;
+    let manifest = Manifest::read(&manifest)?;
     let (expected, digest) = match (name.as_str(), manifest) {
         ("bundled", Manifest::Bundled { roots, sha256 }) => (roots, Some(sha256)),
         ("pem" | "directory" | "again", Manifest::Roots { roots }) => (roots, None),
@@ -80,15 +92,15 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             }
             Source::Bundled
         }
-        "pem" => Source::Pem(args.path("bundle")?),
+        "pem" => Source::Pem(bundle.unwrap()),
         "again" => {
-            let file = args.path("bundle")?;
+            let file = bundle.unwrap();
             let (held, _) = Source::Pem(file.clone()).load()?;
             Source::Again { file, held }
         }
         _ => {
-            iteration = crate::common::Iteration::create(args.scratch()?)?;
-            split_bundle(&args.path("bundle")?, iteration.0.clone())?
+            iteration = crate::common::Iteration::create(scratch.unwrap())?;
+            split_bundle(&bundle.unwrap(), iteration.0.clone())?
         }
     };
     let (store, skipped) = source.load()?;
@@ -142,7 +154,8 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let plain = args.path("plain")?;
     let encrypted = args.path("encrypted")?;
     let form = args.choice("form", &["plain", "encrypted"])?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
     let options = || match form.as_str() {
         "plain" => PrivateKeyReadOptions::new(),
         _ => PrivateKeyReadOptions::new().password(PASSWORD.as_bytes()),
@@ -180,7 +193,8 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let template = read_fixture(&args.path("template")?)?;
     let key = load_key(&args.path("key")?)?;
     let work = args.choice("work", &["issue", "prepare"])?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
 
     let read = |e| format!("template: {e:?}");
     let template = Certificate::parse_der(&template).map_err(read)?;

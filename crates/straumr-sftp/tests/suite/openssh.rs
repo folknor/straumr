@@ -438,6 +438,15 @@ fn refused(error: &Error) -> (Setting, Fault) {
 }
 
 #[test]
+fn an_additional_identity_can_authenticate_after_the_named_key_fails() {
+    let world = World::new();
+    let config = world
+        .config(world.key("stranger", None))
+        .option("IdentityFile", directive(&world.dir.path("key")));
+    connect(&config).unwrap().close().unwrap();
+}
+
+#[test]
 fn a_key_opens_a_working_session() {
     let world = World::new();
     let mut sftp = connect(&world.config(world.key("key", None))).unwrap();

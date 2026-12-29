@@ -30,7 +30,11 @@ use core::marker::PhantomData;
 /// Whether `k` octets have room for the encoding: the DigestInfo, eight octets of
 /// padding at least and three fixed ones (RFC 8017 §9.2).
 pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
-    k >= D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
+    k >= pkcs1_required::<D>()
+}
+
+fn pkcs1_required<D: Pkcs1Digest>() -> usize {
+    D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +74,10 @@ impl PssLayout {
 /// `0x00 || 0x01 || PS(0xff...) || 0x00 || DigestInfo`.
 pub(super) fn pkcs1_encode<D: Pkcs1Digest>(msg: &[u8], k: usize) -> Result<Vec<u8>, Error> {
     if !pkcs1_fits::<D>(k) {
-        return Err(Error::MessageTooLong);
+        return Err(Error::Pkcs1Capacity {
+            available: k,
+            required: pkcs1_required::<D>(),
+        });
     }
     let digest = D::digest(msg);
     let (prefix, digest) = (D::DIGEST_INFO_PREFIX, digest.as_ref());
@@ -243,9 +250,13 @@ pub(super) fn pss_encode<S: PssHasher>(
     salt_len: usize,
     fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
 ) -> Result<Vec<u8>, Error> {
-    let layout =
-        PssLayout::new::<S>(em_bits, SaltMode::Exact(salt_len)).ok_or(Error::MessageTooLong)?;
-    let salt = layout.salt.ok_or(Error::MessageTooLong)?;
+    let capacity = Error::PssCapacity {
+        available: em_bits.div_ceil(8),
+        digest: S::H_LEN,
+        salt: salt_len,
+    };
+    let layout = PssLayout::new::<S>(em_bits, SaltMode::Exact(salt_len)).ok_or(capacity)?;
+    let salt = layout.salt.ok_or(capacity)?;
     let mut em = vec![0; layout.width];
     let m_hash = S::digest(msg);
     let db_len = layout.digest.start;

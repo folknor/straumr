@@ -304,6 +304,56 @@ fn limits_preserve_the_reason_for_fallback() {
 }
 
 #[test]
+fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
+    for (packet, len) in [(1024_usize, 1_usize), (1024, 128), (22, 1), (21, 1)] {
+        let room = packet.saturating_sub(21 + len);
+        let mut sftp = answering(quick(), &[Extension::LIMITS], move |r| {
+            if r.kind != EXTENDED {
+                assert!(r.body.len() + 5 <= packet);
+            }
+            Some(match r.kind {
+                EXTENDED => fields()
+                    .u32(r.id)
+                    .u64(packet as u64)
+                    .u64(0)
+                    .u64(0)
+                    .u64(1)
+                    .message(kind::EXTENDED_REPLY),
+                OPEN => handle(r.id, &vec![1; len]),
+                WRITE => {
+                    assert_eq!(r.written().len(), room);
+                    status(r.id, StatusCode::Ok)
+                }
+                CLOSE => status(r.id, StatusCode::Ok),
+                _ => panic!("unexpected {r:?}"),
+            })
+        });
+        assert_eq!(sftp.transfer_limits().read_bytes, 32768);
+        assert!(matches!(
+            sftp.stat(RemotePath::new(vec![1; packet]).unwrap()),
+            Err(Error::LimitExceeded(Limit::RequestTooLong))
+        ));
+        let file = sftp
+            .open(
+                remote("p"),
+                straumr_sftp::OpenOptions::write(),
+                &AttrPatch::default(),
+            )
+            .unwrap();
+        let result = sftp.write_at(&file, 0, &vec![1; room.max(1)]);
+        if room == 0 {
+            assert!(matches!(
+                result,
+                Err(Error::LimitExceeded(Limit::RequestTooLong))
+            ));
+        } else {
+            result.unwrap();
+        }
+        sftp.close_file(file).unwrap();
+    }
+}
+
+#[test]
 fn transfer_limits_without_an_extension() {
     let options = SessionOptions {
         chunk_size: straumr_sftp::ChunkSize::new(128 * 1024).unwrap(),
@@ -414,4 +464,39 @@ fn a_blocking_session_respects_the_last_byte_offered_to_the_writer() {
         }
         assert_eq!(written.iter().count(), 2);
     }
+}
+
+#[test]
+fn reported_handle_limit_leaves_admission_to_the_server() {
+    let mut sftp = answering(quick(), &[Extension::LIMITS], |r| {
+        Some(match r.kind {
+            EXTENDED => fields()
+                .u32(r.id)
+                .u64(0)
+                .u64(0)
+                .u64(0)
+                .u64(1)
+                .message(kind::EXTENDED_REPLY),
+            OPEN if r.field().0 == b"first" => handle(r.id, b"h"),
+            OPEN => status(r.id, StatusCode::Failure),
+            CLOSE => status(r.id, StatusCode::Ok),
+            _ => panic!("unexpected {r:?}"),
+        })
+    });
+    let first = sftp
+        .open(
+            remote("first"),
+            straumr_sftp::OpenOptions::read(),
+            &AttrPatch::default(),
+        )
+        .unwrap();
+    let error = sftp
+        .open(
+            remote("second"),
+            straumr_sftp::OpenOptions::read(),
+            &AttrPatch::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.status(), Some(StatusCode::Failure));
+    sftp.close_file(first).unwrap();
 }

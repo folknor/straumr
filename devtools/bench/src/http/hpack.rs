@@ -45,6 +45,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let text = args.choice("text", &["ascii", "high"])?;
     let (fields, len) = (args.u64("fields")?, args.u64("value-bytes")?);
     let blocks = args.u64("blocks")?;
+    args.finish()?;
     if !(1..=100).contains(&fields) || !(1..=100).contains(&len) || blocks == 0 {
         return Err(args.reject("--fields and --value-bytes go from 1 to 100, --blocks from 1"));
     }

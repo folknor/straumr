@@ -121,6 +121,9 @@ family!(UnixStream, SAMPLE, |_: &UnixStream| Ok(()));
 /// the time that it was stopped may not count. A connection that the system has given
 /// up is [`ConnectionAborted`](ErrorKind::ConnectionAborted), see [`over`].
 ///
+/// If every attempt after the deadline or while suspended is interrupted,
+/// the call returns [`crate::deferred`]. Retry on a later turn.
+///
 /// A write that found no room says so in a way that lets a stream above look for input
 /// all the same. Whoever puts a stream of their own in between and passes that error on
 /// makes a promise with it: see [`without_waiting`](crate::without_waiting). In there no call
@@ -439,7 +442,7 @@ fn complete<T>(
                 if turn == crate::Opportunity::AttemptOnly {
                     cuts += 1;
                     if cuts == ATTEMPTS {
-                        return not_now();
+                        return Err(crate::deferred());
                     }
                 }
                 continue;

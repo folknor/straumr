@@ -73,7 +73,7 @@ impl OriginHost {
 
     /// Bind the authority to this immutable URL before routing. All sessions
     /// and connector attempts for this hop share the same parsed endpoint.
-    /// Returns an error for schemes other than HTTP and HTTPS or invalid hosts.
+    /// Returns an error for schemes other than HTTP and HTTPS or invalid hosts, including port zero.
     pub fn from_url(mut url: Url) -> std::result::Result<Self, InvalidOrigin> {
         Self::sanitize(&mut url)?;
         let scheme = http_scheme(&url).ok_or(InvalidOrigin::Scheme)?;
@@ -81,7 +81,7 @@ impl OriginHost {
         let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())
             .ok_or(InvalidOrigin::Authority)?;
-        if !authority.view().endpoint().host.is_web_host() {
+        if port == 0 || !authority.view().endpoint().host.is_web_host() {
             return Err(InvalidOrigin::Authority);
         }
         Ok(Self(Arc::new(Endpoint {

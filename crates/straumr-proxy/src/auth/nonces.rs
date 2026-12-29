@@ -17,14 +17,16 @@ pub(crate) struct Nonces(NoncesLock<Known>);
 #[derive(Default)]
 struct Known {
     current: Option<Arc<Session>>,
-    /// The one renewal between two successes was made.
-    spent: bool,
-    /// The renewed nonce was called stale as well. Whether the password is right is
-    /// not known, but only a success that is under way can make it worth another
-    /// try.
-    exhausted: bool,
+    renewal: Renewal,
     /// The number of successes.
     generation: u64,
+}
+#[derive(Default, PartialEq, Eq)]
+enum Renewal {
+    #[default]
+    Available,
+    Renewed,
+    Exhausted,
 }
 impl Known {
     fn is_current(&self, session: &Arc<Session>) -> bool {
@@ -41,7 +43,7 @@ impl Known {
         Some(Answer {
             session: self.current.clone()?,
             generation: self.generation,
-            renewed: self.spent,
+            renewed: self.renewal != Renewal::Available,
         })
     }
 }
@@ -107,10 +109,10 @@ impl Nonces {
     }
     /// The renewal is used up without a success. Forgetting that would allow another.
     pub fn is_spent(&self) -> bool {
-        self.lock().spent
+        self.lock().renewal != Renewal::Available
     }
     pub fn is_exhausted(&self) -> bool {
-        self.lock().exhausted
+        self.lock().renewal == Renewal::Exhausted
     }
     pub fn look(&self) -> Seen {
         let known = self.lock();
@@ -160,10 +162,13 @@ impl Nonces {
         // An answer from before the last success is about none of what came after.
         if answer.generation == known.generation {
             if answer.renewed {
-                known.exhausted = true;
+                known.renewal = Renewal::Exhausted;
                 return Stale::Exhausted;
             }
-            known.spent = true;
+            // A late challenge to the original nonce cannot lift exhaustion.
+            if known.renewal == Renewal::Available {
+                known.renewal = Renewal::Renewed;
+            }
         }
         if known.current.is_none() || known.is_current(&answer.session) {
             known.publish(offer.counting_with(&answer.session));
@@ -174,8 +179,7 @@ impl Nonces {
         let mut known = self.lock();
         answer.session.prove();
         known.generation += 1;
-        known.spent = false;
-        known.exhausted = false;
+        known.renewal = Renewal::Available;
     }
 }
 
@@ -228,6 +232,8 @@ mod tests {
         let second = nonces.answer(next).unwrap();
         uses(&second, "c", 1);
         assert!(matches!(stale(&nonces, &second, "d"), Stale::Exhausted));
+        assert!(nonces.is_exhausted());
+        assert!(matches!(stale(&nonces, &first, "e"), Stale::Again));
         assert!(nonces.is_exhausted());
     }
 

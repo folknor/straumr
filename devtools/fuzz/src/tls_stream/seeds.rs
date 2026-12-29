@@ -2,54 +2,7 @@
 
 use straumr_fuzz_engine::Seed;
 
-use super::script::{APPLICATION, INPUT, OPEN, OUTPUT, PEER};
-
-const BLOCKING: u8 = 0;
-const FUTURES: u8 = 1;
-const TOKIO: u8 = 2;
-const TLS13: u8 = 1 << 2;
-const SERVER: u8 = 1 << 3;
-const END_FIRST: u8 = 1 << 4;
-const WAITS: u8 = 1 << 5;
-const ONE_TASK: u8 = 1 << 6;
-const TIMES_OUT: u8 = 1 << 7;
-
-const FAILS: u8 = 1;
-const SILENCE: u8 = 2;
-const STRICT: u8 = 1 << 2;
-const GONE: u8 = 1 << 3;
-const NEW_WAKERS: u8 = 1 << 4;
-
-/// Cues. The scale of a piece or a failure goes on top.
-const PIECES: u8 = 0;
-const ALL: u8 = 1 << 3;
-const NOTHING: u8 = 2 << 3;
-const PUT_OFF: u8 = 3 << 3;
-const INTERRUPTED: u8 = 4 << 3;
-const YIELDED: u8 = 5 << 3;
-const BREAKS: u8 = 6 << 3;
-const PANICS: u8 = BREAKS | 3 << 6;
-
-const READ: u8 = APPLICATION;
-const READ_PAST_LOSS: u8 = APPLICATION | 1 << 2;
-const READ_UNTIL_LOSS: u8 = APPLICATION | 2 << 2;
-const READ_PAST_OUTPUT: u8 = APPLICATION | 3 << 2;
-const WRITE: u8 = APPLICATION | 4 << 2;
-const FLUSH: u8 = APPLICATION | 5 << 2;
-const CLOSE: u8 = APPLICATION | 6 << 2;
-const UPDATE: u8 = APPLICATION | 7 << 2;
-/// Gives up after a poll or a few.
-const BRIEF: u8 = 1 << 7;
-
-const SAY: u8 = PEER;
-const SAY_MUCH: u8 = PEER | 1 << 2;
-const NEW_KEYS: u8 = PEER | 2 << 2;
-const GOODBYE: u8 = PEER | 3 << 2;
-const ABORT: u8 = PEER | 4 << 2;
-const GATE: u8 = PEER | 5 << 2;
-const FORGE: u8 = PEER | 6 << 2;
-const BEND: u8 = PEER | 7 << 2;
-const DROP: u8 = PEER | 7 << 2 | 7 << 5;
+use super::script::{INPUT, OPEN, OUTPUT, encoding::*};
 
 fn seed(
     name: &'static str,

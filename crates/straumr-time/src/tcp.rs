@@ -44,21 +44,44 @@ impl Keepalive {
         }))
     }
 
+    /// socket2 0.6.7 skips the idle setter on these three targets. QNX
+    /// has a separate timeval setter. Windows takes milliseconds and an
+    /// explicit probe interval. Recheck both sys implementations on updates.
+    pub const SUPPORTS_IDLE: bool = !cfg!(any(
+        target_os = "openbsd",
+        target_os = "haiku",
+        target_os = "vita"
+    ));
+
+    /// A failed setter may already have enabled probes. Keep the OS error
+    /// intact for the caller that names the option and handles a closed socket.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller handles local option failures"
+    )]
     pub fn apply(self, socket: &Socket) -> io::Result<()> {
+        self.apply_with(Self::SUPPORTS_IDLE, |options| {
+            socket.set_tcp_keepalive(options)
+        })
+    }
+
+    fn apply_with(
+        self,
+        supported: bool,
+        set: impl FnOnce(&TcpKeepalive) -> io::Result<()>,
+    ) -> io::Result<()> {
         let Self::Set(Idle(idle)) = self else {
             return Ok(());
         };
+        if !supported {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let options = TcpKeepalive::new().with_time(idle);
         // Windows takes both fields together. Leaving the interval at zero
         // can exhaust the probes before the first reply arrives.
         #[cfg(windows)]
         let options = options.with_interval(crate::tuning::PROBE_INTERVAL);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the caller handles local option failures"
-        )]
-        socket.set_tcp_keepalive(&options)?;
-        Ok(())
+        set(&options)
     }
 }
 
@@ -105,6 +128,41 @@ mod tests {
         }
         assert!(exhausted(&io::ErrorKind::OutOfMemory.into()));
         assert!(!exhausted(&io::ErrorKind::NotFound.into()));
+    }
+
+    #[test]
+    fn keepalive_without_an_idle_setter_leaves_the_socket_alone() {
+        Keepalive::Inherit
+            .apply_with(false, |_| unreachable!())
+            .unwrap();
+        let error = Keepalive::new(Duration::ZERO)
+            .apply_with(false, |_| unreachable!())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(feature = "socket")]
+    #[test]
+    fn keepalive_failure_after_enable_keeps_the_option_and_cause() {
+        use crate::sockets::{OptionName, SetupError, Stage, set_option};
+        let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let result = Keepalive::new(Duration::ZERO).apply_with(true, |_| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "simulate socket2 enabling probes before idle fails"
+            )]
+            socket.set_keepalive(true)?;
+            Err(io::Error::from_raw_os_error(EXHAUSTED[0]))
+        });
+        let error = set_option(OptionName::Keepalive, result).unwrap_err();
+        let setup = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<SetupError>()
+            .unwrap();
+        assert_eq!(setup.stage, Stage::Set(OptionName::Keepalive));
+        assert_eq!(setup.cause.raw_os_error(), Some(EXHAUSTED[0]));
+        assert!(socket.keepalive().unwrap());
     }
 
     #[test]

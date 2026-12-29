@@ -24,6 +24,7 @@ fn the_blocking_driver_tells_the_same() {
 /// Takes what it is given, and its first flush lasts until it is let go. Then
 /// that fails.
 struct Clogged {
+    server: io::PipeWriter,
     flushing: std::sync::mpsc::Sender<()>,
     released: std::sync::mpsc::Receiver<()>,
 }
@@ -33,6 +34,7 @@ impl io::Write for Clogged {
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        io::Write::write_all(&mut self.server, &common::version(&[]))?;
         // Errors too: the test is over then.
         let _heard = self.flushing.send(());
         let _released = self.released.recv();
@@ -53,17 +55,17 @@ impl Drop for Clogged {
 fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
     let begun = std::time::Instant::now();
     for close in [false, true] {
-        let (read, mut server) = io::pipe().unwrap();
-        io::Write::write_all(&mut server, &common::version(&[])).unwrap();
+        let (read, server) = io::pipe().unwrap();
         let (flushing, in_flush) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
         let held = release.clone();
         let interrupt = Box::new(move || drop(held));
-        let writer = Clogged { flushing, released };
+        let writer = Clogged {
+            server,
+            flushing,
+            released,
+        };
         let mut sftp = straumr_sftp::Sftp::from_io(read, writer, Some(interrupt), quick()).unwrap();
-        // The server's first message is there from the start, so the session can
-        // be ready before the writer has begun. It would then take the request
-        // together with the opening message, and that is a request sent.
         in_flush.recv().unwrap();
         let _releases = common::Peer::start(move || {
             #[expect(
@@ -79,7 +81,6 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
             sftp.remove_file(remote("/a"))
         };
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
-        drop(server);
     }
     assert!(begun.elapsed() < Duration::from_secs(4), "a time limit");
 }
@@ -88,17 +89,15 @@ fn a_blocking_writer_that_fails_says_what_it_did_not_send() {
 /// The server may have it, so its answer is waited for, and counts.
 #[test]
 fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
-    /// The flush fails that has a request behind it, with the opening message in
-    /// the same write or in one before.
-    struct Written(usize, std::sync::mpsc::Sender<()>);
+    /// The first flush returns VERSION. The flush following the request fails.
+    struct Written(Option<io::PipeWriter>, std::sync::mpsc::Sender<()>);
     impl io::Write for Written {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0 += buf.len();
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            if self.0 <= straumr_sftp::proto::init().len() {
-                return Ok(());
+            if let Some(mut server) = self.0.take() {
+                return io::Write::write_all(&mut server, &common::version(&[]));
             }
             Err(io::ErrorKind::BrokenPipe.into())
         }
@@ -110,7 +109,7 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
         }
     }
     let (read, mut server) = io::pipe().unwrap();
-    io::Write::write_all(&mut server, &common::version(&[])).unwrap();
+    let first = server.try_clone().unwrap();
     let (failing, failed) = std::sync::mpsc::channel();
     // joined: below, where it gives the pipe back.
     let answer = std::thread::spawn(move || {
@@ -118,7 +117,8 @@ fn a_blocking_session_waits_for_the_answer_to_what_was_written() {
         io::Write::write_all(&mut server, &status(0, StatusCode::Ok)).unwrap();
         server
     });
-    let mut sftp = straumr_sftp::Sftp::from_io(read, Written(0, failing), None, quick()).unwrap();
+    let mut sftp =
+        straumr_sftp::Sftp::from_io(read, Written(Some(first), failing), None, quick()).unwrap();
     sftp.remove_file(remote("/a")).unwrap();
     let _server = answer.join().unwrap();
     let result = sftp.close();
@@ -147,22 +147,31 @@ impl<R> Drop for TellsEnd<R> {
 #[test]
 fn a_blocking_session_is_not_usable_behind_a_known_end() {
     let (reader, gone) = std::sync::mpsc::channel();
-    // Its first reading is made before the reader begins, and the next one lasts until the
-    // reader is gone.
-    let (begun, gone) = (AtomicBool::new(false), Mutex::new(Some(gone)));
-    let late = straumr_test_support::HandClock::asked(move |_| {
-        if begun.swap(true, Ordering::SeqCst)
-            && let Some(gone) = gone.lock().unwrap().take()
-        {
-            gone.recv_timeout(straumr_test_support::patience()).unwrap();
+    // Hold the write result until the reader has published both VERSION
+    // and EOF. The reply can only be accepted once the write completes.
+    struct Opening(Option<io::PipeWriter>, std::sync::mpsc::Receiver<()>);
+    impl io::Write for Opening {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            io::Write::write_all(
+                &mut self.0.take().ok_or(io::ErrorKind::BrokenPipe)?,
+                &common::version(&[]),
+            )?;
+            self.1
+                .recv_timeout(straumr_test_support::patience())
+                .map_err(io::Error::other)?;
+            Ok(buf.len())
         }
-    });
-    let options = SessionOptions {
-        clock: Some(late.handle()),
-        ..quick()
-    };
-    let read = TellsEnd(io::Cursor::new(common::version(&[])), reader);
-    let result = straumr_sftp::Sftp::from_io(read, io::sink(), None, options);
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let (read, server) = io::pipe().unwrap();
+    let result = straumr_sftp::Sftp::from_io(
+        TellsEnd(read, reader),
+        Opening(Some(server), gone),
+        None,
+        quick(),
+    );
     assert!(matches!(result, Err(Error::Connect(_))), "{result:?}");
 }
 

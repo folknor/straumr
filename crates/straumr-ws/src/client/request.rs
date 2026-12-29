@@ -402,7 +402,7 @@ impl ClientHandshake {
     }
 
     /// Writes the opening request for `path` on `host` (the `Host` value,
-    /// with the port if it is not the default).
+    /// with the port if it is not the default). A trailing colon without a port is invalid.
     ///
     /// # Errors
     ///
@@ -434,7 +434,7 @@ impl<K> ClientRequest<K> {
     pub(crate) fn request_size(&self, host: &str, path: &str) -> Result<usize, ConfigError> {
         // The nonce always encodes to exactly 24 visible bytes.
         let key = b"AAAAAAAAAAAAAAAAAAAAAA==";
-        if grammar::HostPort::parse(host.as_bytes()).is_none() {
+        if grammar::opening_host(host.as_bytes()).is_none() {
             return Err(ConfigError::InvalidHost);
         }
         // The same code counts and writes, so the two cannot differ, and the second pass fails for

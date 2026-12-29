@@ -45,7 +45,6 @@ mod upload;
 mod wire;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
-use crate::network;
 use std::path::PathBuf;
 
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
@@ -58,7 +57,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "server-client" => return Some(client::run(args)),
         _ => return None,
     };
-    Some(network::own(report).and_then(|()| bench(args, report, markers)))
+    Some(bench(args, report, markers))
 }
 
 /// The most synchronous work an application has at once by default, less what
@@ -90,13 +89,11 @@ struct Common {
 }
 
 impl Common {
-    /// Read it, and take the server's CPUs. Before any thread is started, which would
-    /// keep all of them, and the bench's own do count as the server's.
+    /// Plan the split. Apply it only once all workload options have been validated.
     fn enter(args: &mut Args) -> Result<Self, Failure> {
         let driver = args.choice("driver", &["blocking", "tokio", "tokio-multi"])?;
         let cores = size(args.bounded("cores", 1, 1024)?)?;
         let cpus = pin::Split::new(cores)?;
-        pin::to(&cpus.server)?;
         Ok(Self {
             cpus,
             driver: match driver.as_str() {
@@ -120,7 +117,7 @@ impl Common {
         };
         report.put("driver", driver);
         report.put("cores", self.cores);
-        report.put("protocol", if self.h2 { "h2" } else { "h1" });
+        report.text("protocol", if self.h2 { "h2" } else { "h1" });
         report.put("tls", if self.tls { "yes" } else { "no" });
     }
 }

@@ -91,7 +91,7 @@ pub(crate) const FRAME: (u64, u64) = (
 pub(crate) const TABLE: (u64, u64) = (0, hpack::MAX_TABLE_SIZE as u64);
 pub(crate) const LIST: (u64, u64) = (
     HeaderField::new(b":status", b"200").size() as u64,
-    crate::tuning::HARD_CAP as u64,
+    Limits::ceilings().field_list_size() as u64,
 );
 pub(crate) const OUTPUT: (u64, u64) = (
     frame::HEADER_LEN as u64 + 1,

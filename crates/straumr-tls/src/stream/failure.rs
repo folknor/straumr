@@ -122,9 +122,11 @@ pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
 #[doc(hidden)]
 pub fn failure_cause(error: &io::Error) -> straumr_diagnostics::TlsCause {
     use straumr_diagnostics::TlsCause;
-    match Error::of(error) {
-        Some(error) => TlsCause::Tls(error.diagnostic()),
-        None => TlsCause::Transport(transport_error(error).unwrap_or(error).kind()),
+    match StreamFailure::of(error) {
+        StreamFailure::Tls(error) => TlsCause::Tls(error.diagnostic()),
+        StreamFailure::Transport(error) => TlsCause::Transport(error.kind()),
+        StreamFailure::EarlierPanic => TlsCause::Unknown,
+        StreamFailure::Closed => TlsCause::Closed,
     }
 }
 
@@ -250,6 +252,21 @@ mod tests {
             assert!(inner.contains("TransportError"), "{shown}");
             assert_eq!(shown.contains("BadRecordMac"), ours, "{shown}");
             assert!(shown.contains("TimedOut") && !shown.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn local_markers_belong_only_to_the_stream_that_created_them() {
+        use straumr_diagnostics::TlsCause;
+        assert_eq!(failure_cause(&Failure::Panicked.error()), TlsCause::Unknown);
+        assert_eq!(failure_cause(&closed()), TlsCause::Closed);
+        for error in [
+            Failure::Panicked.error(),
+            closed(),
+            io::Error::other("transport"),
+        ] {
+            let expected = TlsCause::Transport(error.kind());
+            assert_eq!(failure_cause(&Failure::input(error).error()), expected);
         }
     }
 

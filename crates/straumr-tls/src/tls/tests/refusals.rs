@@ -231,6 +231,40 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
     }
 }
 
+#[test]
+fn client_external_signing_with_disjoint_schemes_sends_no_certificate() {
+    let v = ProtocolVersion::TLSv1_3;
+    let (_, leaf) = super::ecdsa_identity(b"external client", "client.example");
+    let identity = Identity::new(
+        vec![leaf.clone()],
+        SigningKey::External {
+            schemes: vec![SignatureScheme::ECDSA_SECP256R1_SHA256],
+        },
+    )
+    .unwrap();
+    let key = crate::test_util::p384_key(b"server");
+    let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
+    for required in [false, true] {
+        let client = unverifying_client(v, v).identity(identity.clone());
+        let server = server_builder(v, v, vec![own.clone()], SigningKey::Ecdsa(key.clone()))
+            .client_auth(ClientAuth::new(roots_of(&leaf), required).unwrap())
+            .policy(|p| {
+                p.with_signatures(SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384))
+            });
+        let mut server = Connection::server(&server.build().unwrap());
+        let mut client = Connection::client(&client.build().unwrap()).unwrap();
+        let out = run(&mut client, &mut server);
+        assert!(client.signature_request().is_none());
+        assert!(server.peer_certificates().is_none());
+        if required {
+            assert_eq!(out.server, Err(Error::CertificateRequired));
+        } else {
+            assert_eq!((out.client, out.server), (Ok(()), Ok(())));
+            assert!(client.is_handshake_complete() && server.is_handshake_complete());
+        }
+    }
+}
+
 /// A list of signature schemes cannot be empty (RFC 8446 section 4.2.3). Where the
 /// policy leaves a version none, that version is off.
 #[test]

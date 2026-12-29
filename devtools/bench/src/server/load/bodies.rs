@@ -32,6 +32,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject("--depth: an upload on HTTP/1.1 has its connection for itself"));
     }
 
+    args.finish()?;
+    crate::network::own(report)?;
+    super::pin::to(&common.cpus.server)?;
     let tally = Arc::new(Tally::default());
     let parallel = app::places(places, queue)?;
     let mut app = App::default();

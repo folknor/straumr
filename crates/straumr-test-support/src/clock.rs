@@ -91,8 +91,8 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
     }
 }
 
-/// A clock that is moved by hand, and its calendar with it. It wakes under its own lock, as a
-/// clock may. One that nobody moves stands still.
+/// A clock that is moved by hand, and its calendar with it. Waker callbacks run outside
+/// the lock. One that nobody moves stands still.
 pub struct HandClock {
     hand: Arc<Mutex<Hand>>,
     asked: Option<Asked>,
@@ -105,13 +105,14 @@ struct Hand {
     now: Instant,
     /// The time since 1970, if it knows.
     unix: Option<Duration>,
-    sleeps: HashMap<usize, (Instant, Waker)>,
+    sleeps: HashMap<usize, (Instant, Arc<Waker>)>,
     readings: usize,
     /// What passes before each reading.
     step: Duration,
     leaps: bool,
     /// How far ahead the end of each sleep was as it was made.
     armed: Vec<Duration>,
+    made: usize,
     /// Why nobody can go by it any more.
     failed: Option<String>,
 }
@@ -132,6 +133,7 @@ impl HandClock {
                 step: Duration::ZERO,
                 leaps: false,
                 armed: Vec::new(),
+                made: 0,
                 failed: None,
             })),
             asked,
@@ -196,18 +198,18 @@ impl HandClock {
     pub fn set(&self, now: Instant) {
         let mut hand = self.hand.lock().unwrap();
         if let Some(by) = now.checked_duration_since(hand.now) {
-            hand.advance(by);
+            Hand::advance(hand, by);
         } else {
             let back = hand.now.duration_since(now);
             hand.unix = hand.unix.and_then(|unix| unix.checked_sub(back));
             hand.now = now;
-            hand.advance(Duration::ZERO);
+            Hand::advance(hand, Duration::ZERO);
         }
     }
 
     /// Move the time, and wake whoever waits for one that has come.
     pub fn advance(&self, by: Duration) {
-        self.hand.lock().unwrap().advance(by);
+        Hand::advance(self.hand.lock().unwrap(), by);
     }
 
     /// Advance without waking anybody.
@@ -238,14 +240,14 @@ impl HandClock {
         ends
     }
 
-    /// How far ahead the end of every sleep was as it was made, waited for or not.
+    /// How far ahead the first 4096 sleeps were armed, waited for or not.
     pub fn armed(&self) -> Vec<Duration> {
         self.hand.lock().unwrap().armed.clone()
     }
 
     /// How many sleeps were ever made, waited for or not.
     pub fn made(&self) -> usize {
-        self.hand.lock().unwrap().armed.len()
+        self.hand.lock().unwrap().made
     }
 
     /// Whether somebody waits for a time that is `left` away. That tells which
@@ -307,10 +309,10 @@ impl HandClock {
                 let late = end.is_some_and(|end| Instant::now() >= end);
                 match catch_unwind(AssertUnwindSafe(&ready)) {
                     Ok(true) => {
-                        let mut hand = hand.lock().unwrap();
+                        let hand = hand.lock().unwrap();
                         if hand.waits(left) {
                             done.store(true, SeqCst);
-                            hand.advance(left);
+                            Hand::advance(hand, left);
                         }
                     }
                     Ok(false) => {}
@@ -351,10 +353,12 @@ fn fail(hand: &Mutex<Hand>, why: String) {
     let wakers: Vec<_> = hand
         .sleeps
         .values()
-        .map(|(_, waker)| waker.clone())
+        .map(|(_, waker)| Arc::clone(waker))
         .collect();
     drop(hand);
-    wakers.into_iter().for_each(Waker::wake);
+    for waker in wakers {
+        waker.wake_by_ref();
+    }
 }
 
 /// The lock is free again before the panic, since the sleeps that unwind take it.
@@ -409,13 +413,21 @@ impl Hand {
         self.unix = self.unix.and_then(|unix| unix.checked_add(by));
     }
 
-    fn advance(&mut self, by: Duration) {
-        self.pass(by);
-        for (end, waker) in self.sleeps.values() {
-            if *end <= self.now {
-                waker.wake_by_ref();
-            }
+    fn advance(mut hand: MutexGuard<'_, Self>, by: Duration) -> Instant {
+        hand.pass(by);
+        let now = hand.now;
+        // Even cloning a raw waker can call back into this clock.
+        let due: Vec<_> = hand
+            .sleeps
+            .values()
+            .filter(|(end, _)| *end <= now)
+            .map(|(_, waker)| Arc::clone(waker))
+            .collect();
+        drop(hand);
+        for waker in due {
+            waker.wake_by_ref();
         }
+        now
     }
 }
 
@@ -428,7 +440,7 @@ impl Clock for HandClock {
         hand.readings += 1;
         let step = hand.step;
         if !step.is_zero() {
-            hand.advance(step);
+            return Hand::advance(hand, step);
         }
         hand.now
     }
@@ -436,13 +448,16 @@ impl Clock for HandClock {
     fn sleep_until(&self, at: Instant) -> Sleep {
         let mut hand = self.hand.lock().unwrap();
         let ahead = at.saturating_duration_since(hand.now);
-        hand.armed.push(ahead);
+        hand.made += 1;
+        if hand.armed.len() < 4096 {
+            hand.armed.push(ahead);
+        }
         if hand.leaps {
             hand.pass(ahead);
         }
         Box::pin(HandSleep {
             clock: Arc::clone(&self.hand),
-            id: hand.armed.len(),
+            id: hand.made,
             at,
         })
     }
@@ -464,19 +479,22 @@ impl Future for HandSleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let waker = Arc::new(cx.waker().clone());
         let mut hand = working(self.clock.lock().unwrap());
-        if hand.now >= self.at {
-            hand.sleeps.remove(&self.id);
-            return Poll::Ready(());
-        }
-        hand.sleeps.insert(self.id, (self.at, cx.waker().clone()));
-        Poll::Pending
+        let (old, result) = if hand.now >= self.at {
+            (hand.sleeps.remove(&self.id), Poll::Ready(()))
+        } else {
+            (hand.sleeps.insert(self.id, (self.at, waker)), Poll::Pending)
+        };
+        drop(hand);
+        drop(old);
+        result
     }
 }
 
 impl Drop for HandSleep {
     fn drop(&mut self) {
-        self.clock.lock().unwrap().sleeps.remove(&self.id);
+        let _old = self.clock.lock().unwrap().sleeps.remove(&self.id);
     }
 }
 
@@ -486,6 +504,39 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
     const SHORT: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn waker_callbacks_can_read_the_hand() {
+        struct Reader(Arc<HandClock>);
+        impl std::task::Wake for Reader {
+            fn wake(self: Arc<Self>) {
+                assert!(self.0.hand.try_lock().is_ok());
+            }
+        }
+        impl Drop for Reader {
+            fn drop(&mut self) {
+                assert!(self.0.hand.try_lock().is_ok());
+            }
+        }
+        let clock = HandClock::new();
+        let mut sleep = clock.sleep_until(clock.time() + SECOND);
+        for _ in 0..2 {
+            let waker = Waker::from(Arc::new(Reader(Arc::clone(&clock))));
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        clock.advance(SECOND);
+        drop(sleep);
+        for _ in 0..5000 {
+            drop(clock.sleep_until(clock.time()));
+        }
+        assert_eq!(clock.made(), 5001);
+        assert_eq!(clock.armed().len(), 4096);
+    }
 
     fn failure(test: impl FnOnce()) -> String {
         let payload = catch_unwind(AssertUnwindSafe(test)).unwrap_err();

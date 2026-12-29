@@ -797,6 +797,19 @@ fn an_exchange_keeps_the_first_mark_across_equal_observations() {
 }
 
 #[test]
+fn an_interrupted_exchange_without_a_clock_returns_control() {
+    let waits = TransportWaits::default();
+    let mut calls = 0;
+    let result = exchange(&waits.no_room(), |_| {
+        calls += 1;
+        assert!(calls <= crate::tuning::ATTEMPTS);
+        Step::<()>::Interrupted
+    });
+    assert_eq!(calls, crate::tuning::ATTEMPTS);
+    assert!(matches!(result, Exchanged::Deferred));
+}
+
+#[test]
 fn an_exchange_cannot_defer_an_expired_bound_forever() {
     for interrupted in [true, false] {
         let waits = TransportWaits::default();
@@ -815,10 +828,7 @@ fn an_exchange_cannot_defer_an_expired_bound_forever() {
                 })
             })
             .unwrap();
-        let Exchanged::NotNow(error) = result else {
-            panic!("no timeout")
-        };
-        assert!(operation.resume(&error));
+        assert!(matches!(result, Exchanged::Deferred));
         assert_eq!(looks, [false, true, true]);
     }
 }

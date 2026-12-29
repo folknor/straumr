@@ -369,6 +369,7 @@ impl<S> TlsStream<S> {
         }
     }
 
+    /// Accept at most `DRIVER_WRITE_CHUNK` plaintext bytes.
     /// Once the engine has accepted the bytes they are written, and the count is returned:
     /// never a reason to offer them again, and never the error of pushing their records out,
     /// since the peer may hold them already. That error is latched, and reported by the next

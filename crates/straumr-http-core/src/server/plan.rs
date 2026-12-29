@@ -465,8 +465,9 @@ impl HeadSource for ResponseHeadRef<'_> {
         if let Some(protocol) = self.upgrade {
             // The same lines, in the same place, as
             // Response::switching_protocols and upgrade_required write.
-            write_field(out, "connection", b"upgrade");
-            write_field(out, "upgrade", protocol.as_bytes());
+            for (name, value) in crate::headers::upgrade_fields(protocol) {
+                write_field(out, name, value);
+            }
         }
         for &(name, value) in self.fields {
             write_field(out, name, value);

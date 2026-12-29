@@ -60,7 +60,11 @@ fn read(path: &str) -> Result<String, Failure> {
 /// is then the whole `PATH`.
 pub fn enter(args: &mut Args, helpers: Option<&str>) -> Result<PathBuf, Failure> {
     let scratch = args.scratch()?;
-    match args.optional("inside")? {
+    let inside = args.optional("inside")?;
+    if helpers.is_none() || inside.is_none() {
+        args.finish()?;
+    }
+    match inside {
         Some(outside) => check(&outside).map(|()| scratch.join("instrument")),
         None => {
             let root = isolated_root(&scratch)?;

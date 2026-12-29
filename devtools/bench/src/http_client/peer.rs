@@ -388,6 +388,7 @@ pub fn run(args: &mut Args) -> Outcome {
         None => None,
     };
     let script = Script::from_args(args)?;
+    args.finish()?;
     let tls = tls
         .map(|own| {
             let alpn: &[u8] = if script.h2 {

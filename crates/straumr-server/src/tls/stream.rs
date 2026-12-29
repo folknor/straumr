@@ -491,6 +491,7 @@ impl Channel {
         }
         let said = match self.at_once(TlsStream::close) {
             Ok((None, _)) => return Ok(None),
+            Err(e) if straumr_time::is_deferred(&e) => return Err(e),
             said => said.map(drop),
         };
         self.end_socket(said).map(Some)

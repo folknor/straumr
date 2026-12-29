@@ -119,14 +119,15 @@ fn ways(peer: SocketAddr) -> Vec<Way> {
 /// To whom the SOCKS proxy is asked to connect.
 const SOCKS: &str = "127.0.0.1 by SOCKS";
 /// Greeting and request, and the answers to both.
-fn socks(stream: &mut (impl Read + Write)) -> std::io::Result<()> {
+fn socks(stream: &mut (impl Read + Write)) -> std::io::Result<u16> {
     let (mut greeting, mut request) = ([0; 2], [0; 10]);
     stream.read_exact(&mut greeting)?;
     stream.read_exact(&mut vec![0; greeting[1].into()])?;
     stream.write_all(&[5, 0])?;
     stream.read_exact(&mut request)?;
     assert_eq!(request[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
-    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    Ok(u16::from_be_bytes([request[8], request[9]]))
 }
 
 fn head(stream: &mut impl Read) -> String {
@@ -142,7 +143,7 @@ fn peer(count: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>, Served) {
         socket.peek(&mut first)?;
         let is_socks = first == [5];
         if is_socks {
-            socks(&mut socket)?;
+            assert_eq!(socks(&mut socket)?, socket.local_addr()?.port());
         }
         let mut asked = head(&mut socket);
         let line = asked.lines().next().unwrap_or_default();
@@ -157,6 +158,57 @@ fn peer(count: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>, Served) {
         socket.write_all(b"HTTP/1.1 204 Empty\r\nConnection: close\r\n\r\n")
     });
     (address, lines, task)
+}
+
+#[test]
+fn resolver_endpoints_change_only_the_local_dial() {
+    struct Endpoint(SocketAddr);
+    impl straumr_http::Resolver for Endpoint {
+        fn resolve(&self, _: &str, _: u16) -> Resolve {
+            let address = self.0;
+            Box::pin(async move { Ok(vec![address]) })
+        }
+    }
+    let (address, task) = serve(3, |mut socket| {
+        let mut first = [0];
+        socket.peek(&mut first)?;
+        if first == [5] {
+            assert_eq!(socks(&mut socket)?, 81);
+        }
+        assert!(
+            head(&mut socket)
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: origin.test:81"))
+        );
+        socket.write_all(b"HTTP/1.1 204 Empty\r\nConnection: close\r\n\r\n")
+    });
+    let proxy = Proxy::parse("socks5://proxy.test:1080").unwrap();
+    let through = |route| HttpConnector::new(ProxyConnector::new(Resolver::routes(vec![route])));
+    let connectors: [Arc<dyn Connector>; 3] = [
+        Arc::new(Direct(TlsPolicy::default())),
+        Arc::new(through(Route::Direct)),
+        Arc::new(through(Route::Proxy(proxy))),
+    ];
+    for connector in connectors {
+        let client = BlockingClient::try_new(Config {
+            connector,
+            dial: DialOptions {
+                resolver: Some(Arc::new(Endpoint(address))),
+                ..Default::default()
+            },
+            total_timeout: patience(),
+            ..Config::default()
+        })
+        .unwrap();
+        assert_eq!(
+            client
+                .send(Request::get("http://origin.test:81/").unwrap())
+                .unwrap()
+                .status,
+            204
+        );
+    }
+    task.finish().unwrap();
 }
 
 #[test]

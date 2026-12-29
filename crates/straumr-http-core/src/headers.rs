@@ -8,6 +8,10 @@ use crate::{
 };
 use std::{fmt, slice};
 
+pub(crate) fn upgrade_fields(protocol: &str) -> [(&'static str, &[u8]); 2] {
+    [("connection", b"upgrade"), ("upgrade", protocol.as_bytes())]
+}
+
 /// A complete head with a start line and final CRLF. Its offsets are
 /// relative to the beginning of the start line.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -72,8 +76,9 @@ impl FieldLines {
 
     fn upgrade_with_limit(&mut self, protocol: &str, limit: usize) -> Result<(), UsageError> {
         let (bytes, fields) = (self.bytes.len(), self.fields.len());
-        self.push_with_limit("connection", b"upgrade", limit)?;
-        self.push_with_limit("upgrade", protocol.as_bytes(), limit)
+        upgrade_fields(protocol)
+            .into_iter()
+            .try_for_each(|(name, value)| self.push_with_limit(name, value, limit))
             .inspect_err(|_| {
                 self.bytes.truncate(bytes);
                 self.fields.truncate(fields);

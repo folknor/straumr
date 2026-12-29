@@ -1,7 +1,7 @@
 -- Linux only. Raise the descriptor limit above the connection count.
 -- The window covers ten idle seconds and thirty with keepalive. The
 -- client runs separately. Broadcast times span first to last delivery
--- sampled by the client, with zero when all arrive in one sample.
+-- timestamped by each receiving task. Slow setups that could mix pings into idle fail.
 local result = require("result")
 
 function bench(params)

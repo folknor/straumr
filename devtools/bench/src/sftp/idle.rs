@@ -52,6 +52,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("sessions", sessions);
     if case == "idle" {
         let seconds = args.bounded("seconds", 1, 3600)?;
+        args.finish()?;
         match driver {
             Driver::Blocking => idle(&server, sessions, seconds, report, markers),
             Driver::Tokio => {
@@ -60,6 +61,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
     } else {
         let hold = args.bounded("hold", 1, 600)?;
+        args.finish()?;
         match driver {
             Driver::Blocking => stop_to_join(&server, sessions, hold, report, markers),
             Driver::Tokio => {
@@ -198,6 +200,7 @@ pub(super) fn holder(args: &mut Args) -> Outcome {
         None => false, // The sessions workload starts its holder after stdin closes.
         Some(_) => return Err("unknown holder start mode".to_owned()),
     };
+    args.finish()?;
     let mut socket = TcpStream::connect(address).map_err(|e| e.to_string())?;
     if barrier {
         // Setup ends when the instrument has every holder. Its exit also

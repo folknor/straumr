@@ -14,7 +14,10 @@ fn what_came_before_a_known_end_is_looked_at() {
         session.take_output();
         assert!(session.receive_input(VERSION).is_ok());
         let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
-        pipes.shared.lock().received = rest.to_vec();
+        pipes
+            .shared
+            .lock()
+            .append(rest, Arrival::known(VERSION.len() as u64));
         assert!(pipes.take_end(&mut session).is_none());
         pipes.shared.lock().read_ended = true;
         pipes.shared.lock().write_failed = mute;
@@ -27,10 +30,12 @@ fn what_came_before_a_known_end_is_looked_at() {
     }
 }
 
-/// Blocks in every call but a first read, and when it is dropped, until the
+/// Blocks after the opening read and write, and when dropped, until the
 /// other end of `free` is gone.
 struct Stuck {
     first: &'static [u8],
+    init: Option<mpsc::Receiver<()>>,
+    sent: Option<mpsc::Sender<()>>,
     blocked: mpsc::Sender<()>,
     free: mpsc::Receiver<()>,
 }
@@ -45,6 +50,9 @@ impl Stuck {
 
 impl Read for Stuck {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(init) = self.init.take() {
+            init.recv().map_err(io::Error::other)?;
+        }
         if self.first.is_empty() {
             self.block();
         }
@@ -53,12 +61,17 @@ impl Read for Stuck {
 }
 
 impl Write for Stuck {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        self.block();
-        Err(io::ErrorKind::BrokenPipe.into())
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.sent
+            .take()
+            .ok_or(io::ErrorKind::BrokenPipe)?
+            .send(())
+            .map_err(io::Error::other)?;
+        Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.block();
+        Err(io::ErrorKind::BrokenPipe.into())
     }
 }
 
@@ -88,15 +101,20 @@ fn ends() -> Ends {
         call.send(()).unwrap();
         drop(std::mem::ManuallyDrop::into_inner(held));
     };
+    let (sent, init) = mpsc::channel();
     Ends {
         read: Stuck {
             // The server's opening message.
             first: crate::driver::VERSION,
+            init: Some(init),
+            sent: None,
             blocked: blocks.clone(),
             free: first,
         },
         write: Stuck {
             first: &[],
+            init: None,
+            sent: Some(sent),
             blocked: blocks,
             free: second,
         },
@@ -304,4 +322,120 @@ fn settings_worker_buffers() {
         shared.write_loop(Held(&shared), None);
         assert_eq!(shared.lock().outgoing.len(), SEND_BUFFER);
     });
+}
+
+#[test]
+fn opening_arrival_is_bound_to_the_original_write() {
+    use crate::driver::VERSION;
+    for count in [0, VERSION.len() - 1, VERSION.len()] {
+        let mut session = Session::new();
+        let mut pipes = Pipes::new(Arc::new(SystemClock), session.id());
+        let mut state = pipes.shared.lock();
+        pipes.shared.hand_over(&mut state, &mut session);
+        state.writing = state.outgoing.len();
+        let arrival = state.arrival();
+        state.append(VERSION, arrival);
+        drop(state);
+        assert!(matches!(pipes.drive(&mut session, Drive::Step), Ok(false)));
+        assert!(!session.is_ready());
+        let mut state = pipes.shared.lock();
+        state.resolve(count);
+        // A retry completes the rest before the caller gets another turn.
+        state.written = VERSION.len() as u64;
+        drop(state);
+        let result = pipes.drive(&mut session, Drive::Step);
+        if count == VERSION.len() {
+            assert!(matches!(result, Ok(true)));
+            assert!(session.is_ready());
+        } else {
+            assert!(matches!(result, Err(TransportEnd::Session(_))));
+        }
+    }
+}
+
+#[test]
+fn queued_request_cannot_confirm_a_change_even_after_the_writer_catches_up() {
+    use crate::driver::VERSION;
+    let mut session = Session::new();
+    let init = session.take_output().len();
+    session.receive(VERSION).unwrap();
+    let path = crate::RemotePath::new("p").unwrap();
+    session
+        .request(crate::session::calls::remove(&path))
+        .unwrap();
+    let mut pipes = Pipes::new(Arc::new(SystemClock), session.id());
+    let mut state = pipes.shared.lock();
+    state.written = init as u64;
+    pipes.shared.hand_over(&mut state, &mut session);
+    let reply = [
+        0, 0, 0, 17, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let first = state.arrival();
+    state.append(&reply[..1], first);
+    state.written += state.outgoing.len() as u64;
+    let rest = state.arrival();
+    state.append(&reply[1..], rest);
+    drop(state);
+    let Err(StepError::End(TransportEnd::Session(error))) =
+        pipes.step(&mut session, Deadline::NEVER)
+    else {
+        panic!("expected protocol error");
+    };
+    assert!(matches!(
+        error.into_error(),
+        Error::Protocol {
+            violation: crate::Violation::EarlyReply(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn final_input_precedes_a_failed_writer_in_every_driver_entry() {
+    use crate::driver::VERSION;
+    for mode in [Drive::Pump, Drive::Inspect, Drive::Step] {
+        let mut session = Session::new();
+        let init = session.take_output().len();
+        session.receive(VERSION).unwrap();
+        let mut pipes = Pipes::new(Arc::new(SystemClock), session.id());
+        let mut state = pipes.shared.lock();
+        state.written = init as u64;
+        state.write_failed = true;
+        state.append(VERSION, Arrival::known(init as u64));
+        drop(state);
+        assert!(matches!(
+            pipes.drive(&mut session, mode),
+            Err(TransportEnd::Session(_))
+        ));
+    }
+}
+
+#[test]
+fn shutdown_observations_at_the_deadline() {
+    use crate::transport::Close;
+    let clock = straumr_test_support::HandClock::new();
+    let deadline = Deadline::after(clock.time(), Duration::ZERO);
+    for (failed, gone, read_ended) in [
+        (true, true, false),
+        (false, true, false),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let mut session = Session::new();
+        if !read_ended {
+            session.take_output();
+        }
+        let mut pipes = Pipes::new(clock.handle(), session.id());
+        let mut state = pipes.shared.lock();
+        state.write_failed = failed;
+        state.writer_gone = gone;
+        state.read_ended = read_ended;
+        drop(state);
+        match pipes.close(&mut session, deadline) {
+            Err(TransportEnd::Ended) => assert!(failed || read_ended),
+            Ok(Close::Finished) => assert!(gone && !failed),
+            Ok(Close::Expired) => assert!(!gone && !failed && !read_ended),
+            _ => panic!("unexpected close"),
+        }
+    }
 }

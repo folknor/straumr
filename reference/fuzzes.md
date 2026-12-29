@@ -13,7 +13,11 @@ since: its package, the workspace crates that this depends on, the manifest and 
 workspace. The rules by which the script calls a run passed have a number, in `devtools/fuzz-runner/rules`,
 which counts as such a source: with a new number every target runs again. The script has the same number in it
 and says when to take the next one. Any other change of it leaves the passes as they are.
-`--again` runs a target all the same. The table has to stay the last thing in this file. Commit the
+Reuse is for source coverage. The comparison includes inactive workspace dependencies and
+whole tracked package directories. It excludes compiler, local corpus and seed. The two Git
+observations cannot detect an edit undone between them. Use `--again` to repeat a particular run.
+A later failure or missing result on equivalent or uncertain sources blocks all older passes.
+The runner locks the table from that decision through append, one target at a time. The table has to stay the last thing in this file. Commit the
 new lines. Whoever finds out what a failure was adds that to its notes.
 
 - **Ended** is in UTC.
@@ -22,7 +26,7 @@ new lines. Whoever finds out what a failure was adds that to its notes.
   It is `unknown` if that changed between the target's turn in the script and the end of the run, as it can
   while it waits for the lock. Only a run with `no` is a reason to skip a later one.
 - **Result** is `passed`, `failed` if an input broke the target, or `no result` if it was not
-  built, was stopped, or died without a word.
+  built, was stopped, expired during replay, failed its seed checks or lacked a valid terminal record.
 
 The lines up to 2026-12-26 20:38:15 were added afterwards, from brokkr's history, git's reflog and the
 output of the runs. Their commit is the one that was checked out when brokkr began to build. `yes` and `no`

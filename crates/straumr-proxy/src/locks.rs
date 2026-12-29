@@ -13,6 +13,9 @@ straumr_base::lock_classes! {
     Owned: OwnedLock under [Admission];
     /// What came of work on a thread of its own.
     Outcome: OutcomeLock under [];
+    /// The forwarded request whose head can go out on a stream.
+    #[cfg(feature = "http-connector")]
+    Writing: WritingLock under [];
     /// All logins.
     Logins: LoginsLock under [];
     /// One of them.

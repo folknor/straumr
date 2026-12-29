@@ -205,18 +205,16 @@ impl OriginPolicy {
     /// As [`Self::permits`], with the actual endpoint instead of assuming a proxy.
     #[must_use]
     pub fn permits_at(&self, origin: Option<&str>, host: &str, endpoint: Endpoint) -> bool {
-        self.permits_on_transport(origin, HostPort::parse(trim_ows(host.as_bytes())), endpoint)
+        crate::grammar::opening_host(trim_ows(host.as_bytes()))
+            .is_some_and(|host| self.permits_on_transport(origin, host, endpoint))
     }
 
     pub(super) fn permits_on_transport(
         &self,
         origin: Option<&str>,
-        host: Option<HostPort<'_>>,
+        host: HostPort<'_>,
         endpoint: Endpoint,
     ) -> bool {
-        let Some(host) = host.filter(|h| !h.empty_port()) else {
-            return false;
-        };
         let Some(origin) = origin else {
             return self.allow_missing;
         };
@@ -255,13 +253,13 @@ impl Authorities {
         // budget: caller
         Ok(Self(list.into()))
     }
-    /// Whether `host` is allowed by the `Host` list (always, when empty).
+    /// Reject an empty port even with no list, before checking Origin.
     pub(super) fn allows(&self, got: HostPort<'_>, endpoint: Endpoint) -> bool {
-        if self.0.is_empty() {
-            return true;
-        }
         if got.empty_port() {
             return false;
+        }
+        if self.0.is_empty() {
+            return true;
         }
         let default = match endpoint {
             Endpoint::Known(transport) => Some(transport.default_port()),

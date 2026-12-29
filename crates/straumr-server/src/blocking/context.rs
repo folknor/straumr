@@ -25,6 +25,7 @@ pub struct Context<'a> {
     transport: Option<&'a Transport>,
     monitor: Option<&'a Transport>,
     cancelled: Cell<Option<Cancelled>>,
+    probe_failure: Cell<Option<Failed>>,
 }
 
 /// What a look has found at a wait that is not over.
@@ -72,6 +73,7 @@ impl<'a> Context<'a> {
             transport,
             monitor: transport.filter(|_| complete && driver.config.cancel_on_disconnect),
             cancelled: Cell::new(None),
+            probe_failure: Cell::new(None),
         }
     }
 
@@ -124,9 +126,27 @@ impl<'a> Context<'a> {
         let result = self.driver.io.probe(stream);
         // A shutdown waking the probe is local cancellation, not peer EOF.
         self.live()?;
-        result.map_err(|e| {
-            self.cancel(crate::time::cancelled(&e).unwrap_or(Cancelled::PeerDisconnected(e.kind())))
-        })
+        result.map_err(|error| self.probe_error(error))
+    }
+
+    fn probe_error(&self, error: io::Error) -> Cancelled {
+        let failed = crate::failure::departed(error);
+        let reason = match failed.cause {
+            crate::FailureCause::Cancelled(reason) => reason,
+            _ => Cancelled::ProbeFailed(failed.error.kind()),
+        };
+        self.probe_failure.set(Some(failed));
+        self.cancel(reason)
+    }
+
+    /// The callback may propagate cancellation or ignore it. Either way the
+    /// original probe failure goes back to the driver.
+    pub(super) fn finish<T>(&self, result: Result<T, Cancelled>) -> Result<T, Failed> {
+        let result = result.and_then(|value| self.check().map(|()| value));
+        match self.probe_failure.take() {
+            Some(failed) => Err(failed),
+            None => result.map_err(Failed::from),
+        }
     }
 
     /// Wait for a worker until an absolute application deadline. Keep the
@@ -227,4 +247,29 @@ impl<'a> Context<'a> {
         let until = deadline.min(end);
         Ok(Err(Quiet { until, more }))
     }
+}
+
+#[test]
+fn probe_failure_survives_callback_cancellation() {
+    let driver = Driver::standalone(
+        Config::default(),
+        Instant::now(),
+        crate::events::Whose::default(),
+    );
+    for ignored in [true, false] {
+        let ctx = Context::new(&driver, None, true);
+        let reason = ctx.probe_error(io::Error::other("probe"));
+        assert_eq!(reason, Cancelled::ProbeFailed(io::ErrorKind::Other));
+        assert_eq!(ctx.check(), Err(reason));
+        let failed = ctx
+            .finish(if ignored { Ok(()) } else { Err(reason) })
+            .unwrap_err();
+        assert_eq!(failed.cause, crate::FailureCause::Transport);
+        assert_eq!(failed.error.to_string(), "probe");
+    }
+    let ctx = Context::new(&driver, None, true);
+    assert_eq!(
+        ctx.probe_error(io::ErrorKind::UnexpectedEof.into()),
+        Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted)
+    );
 }

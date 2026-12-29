@@ -390,6 +390,7 @@ impl Inner {
             Answer::Ready(done) => done.came(),
             Answer::Nothing => Came::Nothing,
             Answer::PutOff | Answer::Yielded | Answer::Interrupted => Came::Off,
+            Answer::Throw => unreachable!("no scripted throws in WebSocket cues"),
             Answer::Failed(error) => Came::Failed(error.kind()),
         };
         let failed = matches!(came, Came::Failed(_));

@@ -49,7 +49,7 @@ or `Client::try_tokio`). Set a timeout to `Duration::MAX` to turn it off.
 | `continue_timeout` | 1 s | With `Request::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
 | `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
 | `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Duration::MAX` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most one second to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
-| `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Any other time works in every crate: it is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. |
+| `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Finite settings fail as unsupported on OpenBSD, Haiku and Vita. Elsewhere the idle time is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. Windows also sets a one-second probe interval. A failed idle setter can leave probes enabled. |
 | `dial.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Duration::MAX` the next attempt waits for a failure. |
 
 While the body reader has buffered bytes to take, the idle limit does not
@@ -199,7 +199,7 @@ These are the sizes and counts.
 | `web::multipart::Limits::header` | 8 KiB | The headers of one part. |
 | `web::multipart::Limits::part` | 50 MiB | One part. |
 | `web::multipart::Limits::total` | 52 MiB | The whole form as it is sent. The `BodyLimit` of the route holds as well. |
-| `web::Compression::min_length` | 256 B | Shorter bodies of a known length are not compressed. Of the others a buffered one of up to 16 KiB is sent as it is if it gets no shorter. |
+| `web::Compression::min_length` | 256 B | When the client accepts identity, shorter bodies of known length stay plain, as do buffered bodies up to 16 KiB that do not shrink. If identity is excluded, neither check prevents compression. |
 | `stub::DEFAULT_RETAINED_CALLS` | 64 | Calls that a stub keeps to be looked at. |
 
 ### `straumr-tls`
@@ -241,7 +241,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Empty records | 32 | A nonempty application record or a handshake fragment resets this count. Only nonempty application data resets the quiet-message count. |
 | Key updates | 64 | Key updates of the peer in a row. |
 | Unread plaintext | 4 MiB | Received data that nobody has taken from the `Connection`. |
-| Pending output | 4 MiB | Output that nobody has taken. `Connection::send` returns `Error::OutputBufferFull`, and can be called again. |
+| Pending output | 4 MiB | Sealed bytes after `Connection::send` adds to a nonempty queue. On `Error::OutputBufferFull` nothing was accepted. Drain and retry the whole write. An empty queue accepts one larger write. This limit does not apply to handshake output. |
 | Input during a signature | 512 KiB | After so much a driver that waits for a signer reads no more until it is done. No error. |
 | Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by an eighth up to 10 ms. |
 | Skipped early data | 32 KiB | Early data that a server has declined. |
@@ -335,6 +335,9 @@ opening:
   a buffer. The engine tries to queue it at the end of that poll. A Close starts
   its deadline on successful queueing under the rules then in force. A refusal
   reaches the next sending operation, even after reunion. Flush to check the result.
+  `OwnedCloseFrame::new` checks the wire code before the 123-byte reason limit,
+  so neither error can be deferred by contention. The engine checks the role
+  when queueing, so a server's refusal to initiate Close with code 1010 can be deferred.
 
 ### `straumr-proxy`
 
@@ -496,6 +499,10 @@ Wrap the socket in `straumr_time::TimedSocket` (enable `straumr-time` with
 - When a timeout passes, it returns `WouldBlock` and leaves the socket usable on
   every OS. On reads, it checks for input after the deadline passes before
   reporting `WouldBlock`.
+- If every attempt after the deadline or while waiting is suspended is interrupted,
+  `straumr_time::is_deferred` identifies the resulting `Other` error. Return control
+  and retry on a later turn. The blocking WebSocket dial stream does the same for
+  repeated yields. Use `Error::interruption()` to resume a WebSocket operation.
 - When the OS itself reports that the connection timed out and died,
   `TimedSocket` turns it into `ConnectionAborted` (via `straumr_time::over`), so
   callers do not mistake a dead socket for a recoverable timeout.
@@ -548,8 +555,9 @@ fn report(error: &straumr_http::Error) {
 ```
 
 `WithCauses` takes any error and writes `{}` of it and of each `source()`, separated by
-`: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. Every straumr crate with
-errors of its own has the same type at its root. It is `straumr_base::WithCauses`. What is not a cause is not in the text: the origin of an
+`: `. For a `Box<dyn Error>`, write `WithCauses(&*boxed)`. The crypto, TLS, HTTP core,
+HTTP client, server, WebSocket, proxy and SFTP crates all re-export
+`straumr_base::WithCauses` at their roots. What is not a cause is not in the text: the origin of an
 HTTP request (`origin()`), other attempts and routes (`lost_attempts()`,
 `others()`). SFTP has no structured host field in the error, but SSH messages
 can name the account, host and key files. Use `error.metadata()` for a log without this text.
@@ -781,8 +789,11 @@ How each crate separates its own time limits from a broken connection:
   expiries are terminal `Error::Protocol(WsError::IdleTimeout | CloseTimeout |
   MessageTimeout | WriteTimeout)`. Dial timeouts are `DialError::ConnectorTimeout` or `DialError::UpgradeTimeout`.
 - **`straumr-server`:** `FailureCause::Timeout` marks a timeout;
-  `FailureCause::Transport`, `Cancelled::InputEnded`, `Cancelled::PeerReset(_)` and `Cancelled::PeerDisconnected(_)`
-  mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
+  `Cancelled::InputEnded`, `Cancelled::PeerReset(_)` and `Cancelled::PeerDisconnected(_)`
+  mark a lost client. A transport failure alone need not mean the client left.
+  When a callback's disconnect check fails without establishing departure, the callback
+  gets `Cancelled::ProbeFailed(kind)` and the listener gets the underlying failure.
+  `Cancelled::ConnectionDeadline` marks `connection_timeout`.
   The server sends `408 Request Timeout` only for its own head and body budgets,
   never for an OS timeout on a dead socket, nor for a timeout that a stream of
   yours returns, whichever connection it came from. On HTTP/2 a client that sends no
@@ -848,9 +859,12 @@ setting that asks.
   dropped `send` may have queued it already. So do not put a timeout around `send`:
   `with_write_timeout` ends the connection instead, and leaves nothing in doubt but what the
   peer has read.
-- **`straumr-sftp`:** If the session ends after a mutating request was sent and
-  before its reply arrived, the error is `Error::Unconfirmed` (or
-  `Error::CommitUnknown` if the rename in `upload_atomic` was in flight).
+- **`straumr-sftp`:** If the session ends before a sent change is answered,
+  look for `Error::Unconfirmed` in the error chain. Upload data and operations
+  on an atomic upload's temporary file are exceptions. With `upload_with`,
+  `UploadCheckpoint::offset()` gives the acknowledged prefix. More may have
+  reached the server. Plain `upload` discards its checkpoint. An unanswered
+  final rename in `upload_atomic` gives `Error::CommitUnknown`.
   `CommitUnknown` can also come from a session that is still usable: the server
   refused the rename, but then had no temporary file to remove. Check
   `interrupted_upload()` for leftover temporary files, and keep
@@ -1074,7 +1088,9 @@ The event says nothing about whether a reply reached the client.
 returns an earlier write error. It gives the local `role` and the `cause`. A buffer allocation
 that ends the connection is a warning. A refused send that leaves the connection usable gives
 no such event. `WsCloseTimeout` and `WsWriteTimeout` report separate deadlines, so a connection
-can have both a failure and a timeout while draining. The Tokio driver collects engine and policy
+can have both a failure and a timeout while draining. A failed final shutdown at the
+deadline counts toward the single `WsCloseTimeout` for that connection. Expiry while
+waiting only for peer EOF is silent. The Tokio driver collects engine and policy
 events during a poll and delivers them after the outermost poll returns the connection, in no guaranteed order.
 
 Every event of a WebSocket has the number of its connection, which `straumr_ws::Connection::id()` gives
@@ -1134,6 +1150,8 @@ Some events say what no error does:
   cannot be read of a [bypass list](proxy-discovery.md#checking-startup-settings).
 - `ProxyPasswordBackoff` and `ProxyPacWorkerQuarantined`: a password or a PAC script is not used
   again for so long (`wait`).
+- `ProxyPasswordBackoffSkipped` means the login clock panicked while setting
+  a delay. The next attempt can proceed immediately.
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
   refused it.
 - `ProxyHelperMissing` and `ProxyHelperFailed`: `gsettings` or `nmcli` was not found, or ended
@@ -1170,8 +1188,10 @@ Some events say what no error does:
   effective `timeout`, the shorter of `shutdown_timeout` and the time left under the session
   deadline when that wait began. It logs at Debug since every request had its answer.
 - `ProcessOutlivesKill`, at `Warn`: a process is still there five seconds after its kill. Once for
-  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures and failures to start
-  the reporter. When another arrives, the oldest is left out.
+  each, with its `pid` and the `count` of all that are waited for and were seen to outlive theirs. At most 256 reports wait to be told, including late reap failures. When another arrives, the oldest is left out.
+- `ProcessReportsDropped` at `Warn` counts those omissions by kind and earlier refusals to
+  start the reporter. The latest refusal comes as `ThreadStartFailed`. Refusals take no
+  queue space. Counts saturate and start over when the reporter takes them.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
   the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
   somebody has held the lock for too long, any other kind that there is none to be had in that
@@ -1282,6 +1302,11 @@ lost if there is no room, so it is no substitute for a check that the server ans
 `AcceptFailed` says that a listener is broken and accepts nobody any more. The others go
 on. Only when the last one has failed does the server drain its connections and return the
 error, as a `ListenerError`.
+
+Both drivers check for inherited positive TCP linger before a socket can enter the
+admission queue. If they cannot check or clear it, they drop the socket and report
+`Failure` in `Phase::Setup`. The listener continues accepting. This setup failure
+does not count towards `ServerStats::rejected()`.
 
 `Stopping` says that the server takes nobody any more, and with `forced` that it cuts off whoever is left.
 The second can follow the first, or come alone, as after an `abort()`. `Drained` comes last of what

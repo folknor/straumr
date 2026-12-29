@@ -82,7 +82,7 @@ fn replies_may_come_in_any_order() {
 fn debug_shows_no_file_contents() {
     let secret = b"sent1nel";
     let hidden = decoded(secret);
-    let name = Answer::OneName(secret.to_vec());
+    let name = Answer::RealPath(RemotePath::new(secret).unwrap());
     let extension = straumr_sftp::ExtensionRecord {
         name: secret.to_vec(),
         data: secret.to_vec(),
@@ -242,12 +242,26 @@ fn every_typed_call_takes_its_wire_reply() {
         .unwrap(),
         b"ab"
     );
-    for call in [calls::read_link(&p), calls::real_path(&p)] {
-        assert_eq!(
-            check(&mut seen, &mut session, call, &names(0, &[b"abc"])),
-            b"abc"
-        );
-    }
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::read_link(&p),
+            &names(0, &[b"abc"])
+        )
+        .as_bytes(),
+        b"abc"
+    );
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::real_path(&p),
+            &names(0, &[b"abc"])
+        )
+        .as_bytes(),
+        b"abc"
+    );
     assert_eq!(
         check(
             &mut seen,
@@ -314,10 +328,58 @@ fn unfit_replies_end_the_session() {
 }
 
 #[test]
+fn opening_uses_the_first_fragment_of_version() {
+    let reply = version(&[]);
+    let init = Session::new().output().len();
+    for count in 0..=init {
+        for split in 1..reply.len() {
+            let mut session = Session::new();
+            session.consume_output(count).unwrap();
+            session.receive(&reply[..split]).unwrap();
+            session.take_output();
+            let result = session.receive(&reply[split..]);
+            if count == init {
+                result.unwrap();
+                assert!(session.is_ready());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Protocol {
+                        violation: straumr_sftp::Violation::EarlyVersion,
+                        ..
+                    })
+                ));
+                assert!(!session.is_ready());
+            }
+        }
+    }
+}
+
+#[test]
+fn abandoned_path_replies_are_validated() {
+    let mut session = ready();
+    session
+        .request(calls::read_link(&common::remote("link")))
+        .unwrap();
+    session.take_output();
+    session.abandon_all().unwrap();
+    assert!(matches!(
+        session.receive(&names(0, &[b""])),
+        Err(Error::Protocol {
+            violation: straumr_sftp::Violation::BadPath(_),
+            ..
+        })
+    ));
+}
+
+#[test]
 fn only_version_three_will_do() {
     for other in [0, 2, 4, 6, u32::MAX] {
         let mut session = Session::new();
-        assert!(session.receive(&fields().u32(other).message(2)).is_err());
+        session.take_output();
+        assert!(
+            matches!(session.receive(&fields().u32(other).message(2)), Err(Error::Protocol { violation: straumr_sftp::Violation::Version(n), .. }) if n == other)
+        );
     }
     let mut session = Session::new();
     assert!(

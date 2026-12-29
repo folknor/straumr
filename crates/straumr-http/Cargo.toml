@@ -21,7 +21,7 @@ public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix", "dep:errno"]
+blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:async-channel", "dep:socket2", "dep:rustix", "dep:errno"]
 tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio-socket","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:errno", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
@@ -33,7 +33,7 @@ straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-io = { workspace = true, optional = true }
 async-net = { workspace = true, optional = true }
-blocking = { workspace = true, optional = true }
+async-channel = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true, features = ["std", "io"] }
 bytes = { workspace = true, optional = true }

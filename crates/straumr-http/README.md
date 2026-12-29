@@ -119,15 +119,12 @@ check settings at construction. Invalid settings return an error.
   process. A call that has begun counts until the system returns, also after a timeout:
   nothing can interrupt it, and if all 16 loads hang, no other policy can load. Tokio's
   paused test clock does not stand still for these calls. Set `Config::dial.resolver` in such a test.
-- `Body::reader`, with the `blocking` feature, reads on the thread pool of the `blocking` crate
-  under either driver. By default all clients share 64 active pipes and 1,024 waiting
+- `Body::reader`, with the `blocking` feature, starts a dedicated `straumr-read`
+  thread on first read under either driver. A thread startup failure is returned
+  to the reader. By default all clients share 64 active readers and 1,024 waiting
   registrations. Excess reads fail with `QuotaExceeded`. Use `Body::reader_on` with a
   shared `ReaderService` to set both limits. A read that blocks keeps its thread and
-  its place even after cancellation. The route lookups of
-  `straumr-proxy` do not use that pool. The environment variable
-  `BLOCKING_MAX_THREADS` sets the executor size on first growth, clamped to 1 through
-  10,000. Missing or invalid values select 500. A programmatic setting can override
-  this separately from the reader limits.
+  its place even after cancellation.
 - Each blocking connection runs on a system thread with the default stack,
   including idle pooled connections, and those that stay for a second beyond
   `IdlePool::max_per_host`. With reuse disabled each new connection
@@ -197,7 +194,11 @@ check settings at construction. Invalid settings return an error.
 - **Lookups and dials**: `Config::dial.resolver`, `DialOptions::dns`,
   `DialOptions::attempt_delay` and `Config::dial.keepalive` reach every connector
   in `Target::context`, with the number that the connection has in the diagnostics. The
-  built-in ones and `straumr-proxy`'s go by them.
+  built-in ones and `straumr-proxy`'s go by them. A resolver can select a
+  different TCP port for each local dial candidate, including a proxy server.
+  The HTTP authority and TLS name stay the same. Local SOCKS destination
+  lookups supply only the address for the requested port. Origins, address
+  overrides and resolver endpoints must have nonzero ports.
 - **Custom connectors**: Implement `Connector` to supply a custom `Transport`.
   The client ends it at the connect timeout. One that wraps another passes the
   target on, and with it the context and the deadline.

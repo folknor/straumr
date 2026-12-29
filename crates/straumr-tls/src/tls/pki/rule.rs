@@ -111,10 +111,11 @@ fn of_der(error: &der::Error) -> model::Der {
 fn of_rsa(error: &rsa::Error) -> C {
     use rsa::Error as Rsa;
     C::Rsa(project!(error, Rsa [
-        UnexpectedAlgorithm EvenModulus Exponent MessageTooLong InvalidLength
+        UnexpectedAlgorithm EvenModulus Exponent InvalidLength
         Verification InvalidKey SelfCheck
     ]
         Rsa::Der(error) => return C::Der(of_der(error)),
+        Rsa::Pkcs1Capacity { .. } | Rsa::PssCapacity { .. } => model::Rsa::EncodingCapacity,
         Rsa::PrimeCount { .. } => model::Rsa::PrimeCount,
         Rsa::ModulusBits { .. } => model::Rsa::ModulusBits,
         Rsa::Entropy(_) => model::Rsa::Entropy,
@@ -157,7 +158,14 @@ fn a_verifiers_known_crypto_faults_keep_their_names() {
 
     let encrypted = pbes2::Error::Decryption;
     for (cause, rule) in [
-        (Rsa(rsa::Error::MessageTooLong), "Rsa.MessageTooLong"),
+        (
+            Rsa(rsa::Error::PssCapacity {
+                available: 64,
+                digest: 32,
+                salt: 32,
+            }),
+            "Rsa.EncodingCapacity",
+        ),
         (Rsa(rsa::Error::Verification), "Rsa.Verification"),
         (Rsa(rsa::Error::SelfCheck), "Rsa.SelfCheck"),
         (Rsa(rsa::Error::Entropy(RngError::Os(5))), "Rsa.Entropy"),

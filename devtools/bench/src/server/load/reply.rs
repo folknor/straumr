@@ -69,6 +69,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ));
     }
 
+    args.finish()?;
+    crate::network::own(report)?;
+    super::pin::to(&common.cpus.server)?;
     let tally = Arc::new(Tally::default());
     let helper = Helper::start(Duration::from_micros(wait_us))?;
     let content = app::fill(size(bytes)?);

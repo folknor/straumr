@@ -332,6 +332,7 @@ pub fn is_silent(port: u16) -> Outcome {
 /// Serves until stdin ends.
 pub fn run(args: &mut Args) -> Outcome {
     let dns = Duration::from_millis(args.u64("dns-ms")?);
+    args.finish()?;
     let counts = Arc::new(Counts::default());
     let local = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(io_text("bind"));
     let (proxy, origin, warm, mute) = (local()?, local()?, local()?, local()?);

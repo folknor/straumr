@@ -64,11 +64,10 @@ fn starting_the_driver_does_not_tick_before_the_first_read() {
     assert!(matches!(receive(&mut d, NOW, t), Ok(Err(Error::Closed))));
 }
 
-/// Signals that come before every timeout of the stream hold up no timer. The
-/// time after the read began does not count yet: with the process stopped,
-/// input can have come that nobody has looked for.
+/// After an interruption a look can still find input. Only a quiet look
+/// can trigger the overdue Ping or idle timeout.
 #[test]
-fn an_interrupted_blocking_read_ticks_as_of_its_beginning() {
+fn an_interrupted_blocking_read_needs_a_conclusive_look() {
     let conn = Connection::server().with_keepalive(
         crate::Keepalive::new()
             .with_ping_interval(crate::NonZeroDuration::new(Duration::from_millis(10)).unwrap())
@@ -100,6 +99,16 @@ fn an_interrupted_blocking_read_ticks_as_of_its_beginning() {
     d.read(later(13), t, ReadPlan::Frame, interrupted());
     assert!(matches!(
         receive(&mut d, later(13), t),
+        Err(Request::Read(_))
+    ));
+    d.read(
+        later(13),
+        t,
+        ReadPlan::Frame,
+        ReadFeedback::Due(io::ErrorKind::WouldBlock.into()),
+    );
+    assert!(matches!(
+        receive(&mut d, later(13), t),
         Err(Request::Output(OutputOp::Write))
     ));
     assert_eq!(d.conn.output()[0], 0x89, "a Ping");
@@ -117,6 +126,16 @@ fn an_interrupted_blocking_read_ticks_as_of_its_beginning() {
         ));
         d.read(later(30), t, ReadPlan::Frame, interrupted());
     }
+    assert!(matches!(
+        receive(&mut d, later(30), t),
+        Err(Request::Read(_))
+    ));
+    d.read(
+        later(30),
+        t,
+        ReadPlan::Frame,
+        ReadFeedback::Due(io::ErrorKind::WouldBlock.into()),
+    );
     assert!(matches!(
         receive(&mut d, later(30), t),
         Err(Request::Output(OutputOp::Write))
@@ -1482,4 +1501,123 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
         Some(start + Duration::from_secs(5))
     );
     assert_eq!(epoch.elapsed(start), Duration::from_secs(60));
+}
+
+#[test]
+fn close_timeout_is_reported_once_for_each_stuck_operation() {
+    use crate::reports::Report;
+    for stuck in ["write", "flush", "shutdown"] {
+        let mut d = Driver::new(Connection::server(), CLOSE);
+        let t = &mut Attempts::default();
+        let ((), events) = straumr_test_support::observed(|| {
+            assert!(matches!(
+                receive(&mut d, NOW, t),
+                Err(Request::Output(OutputOp::Write))
+            ));
+            if stuck != "write" {
+                d.wrote(NOW, t, Ok(2));
+                assert!(matches!(
+                    receive(&mut d, NOW, t),
+                    Err(Request::Output(OutputOp::Flush))
+                ));
+            }
+            if stuck == "shutdown" {
+                d.flushed(NOW, t, Ok(()));
+                assert!(matches!(receive(&mut d, NOW, t), Err(Request::Shutdown)));
+                t.shutdown = Some(Poll::Pending);
+            } else {
+                t.latest = LatestWrite::Pending;
+            }
+            assert_eq!(
+                receive(&mut d, LATE, t).unwrap().unwrap(),
+                Message::Close(None)
+            );
+            assert!(matches!(
+                receive(&mut d, LATE, t),
+                Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+            ));
+            if stuck == "shutdown" {
+                assert!(matches!(d.finish(LATE, t), Err(Request::Shutdown)));
+                t.shutdown = refused(io::ErrorKind::Interrupted);
+                assert!(matches!(
+                    d.finish(LATE, t),
+                    Ok(Err(Error::Protocol(WsError::CloseTimeout)))
+                ));
+            }
+        });
+        assert_eq!(events, [Report::CloseTimeout.event(d.conn.id())], "{stuck}");
+    }
+}
+
+#[test]
+fn close_timeout_distinguishes_shutdown_from_waiting_for_eof() {
+    for blocking in [true, false] {
+        for stuck in [true, false] {
+            let (mut d, mut turn) = waiting_client();
+            if !blocking {
+                turn = Attempts::default();
+            }
+            let finish = if blocking {
+                Driver::end
+            } else {
+                Driver::finish
+            };
+            let ((), events) = straumr_test_support::observed(|| {
+                assert!(matches!(
+                    finish(&mut d, LATE, &mut turn),
+                    Err(Request::Shutdown)
+                ));
+                turn.shutdown = if !stuck {
+                    Some(Poll::Ready(Ok(())))
+                } else if blocking {
+                    refused(io::ErrorKind::WouldBlock)
+                } else {
+                    Some(Poll::Pending)
+                };
+                let result = finish(&mut d, LATE, &mut turn).unwrap();
+                if stuck {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Protocol(WsError::CloseTimeout))
+                    ));
+                } else {
+                    result.unwrap();
+                }
+            });
+            if stuck {
+                assert_eq!(
+                    events,
+                    [crate::reports::Report::CloseTimeout.event(d.conn.id())]
+                );
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn close_after_a_failed_first_write_preserves_the_failure() {
+    for blocking in [true, false] {
+        let mut d = broken();
+        let mut turn = if blocking {
+            Attempts::blocking()
+        } else {
+            Attempts::default()
+        };
+        let finish = if blocking {
+            Driver::end
+        } else {
+            Driver::finish
+        };
+        assert!(matches!(
+            finish(&mut d, NOW, &mut turn),
+            Err(Request::Shutdown)
+        ));
+        turn.shutdown = refused(io::ErrorKind::PermissionDenied);
+        assert!(
+            matches!(finish(&mut d, NOW, &mut turn), Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
+        finish(&mut d, NOW, &mut turn).unwrap().unwrap();
+    }
 }

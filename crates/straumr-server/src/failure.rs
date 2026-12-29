@@ -383,7 +383,7 @@ impl From<BodyError> for io::Error {
     }
 }
 
-/// The connection expired, was aborted, or lost its peer. Returning this
+/// The exchange was cancelled, including when a disconnect check failed. Returning this
 /// abandons the exchange without claiming to have answered the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -399,6 +399,9 @@ pub enum Cancelled {
     InputEnded,
     /// A transport operation reported a departure.
     PeerDisconnected(io::ErrorKind),
+    /// The callback's disconnect check failed without establishing departure.
+    /// The listener gets the underlying failure.
+    ProbeFailed(io::ErrorKind),
     #[cfg(feature = "web")]
     PeerReset(straumr_http_core::h2::ErrorCode),
     #[cfg(feature = "web")]
@@ -415,6 +418,7 @@ impl fmt::Display for Cancelled {
             Self::MailboxClosed => "the stream mailbox closed",
             #[cfg(feature = "web")]
             Self::PeerReset(_) => "the client reset the stream",
+            Self::ProbeFailed(_) => "the disconnect check failed",
             Self::InputEnded | Self::PeerDisconnected(_) => "the client has left",
         })
     }
@@ -424,7 +428,7 @@ impl From<Cancelled> for io::Error {
     fn from(reason: Cancelled) -> Self {
         let kind = match reason {
             Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
-            Cancelled::PeerDisconnected(kind) => kind,
+            Cancelled::PeerDisconnected(kind) | Cancelled::ProbeFailed(kind) => kind,
             #[cfg(feature = "web")]
             Cancelled::PeerReset(_) => io::ErrorKind::ConnectionReset,
             #[cfg(feature = "web")]
@@ -919,7 +923,6 @@ pub(crate) fn is_gone(kind: io::ErrorKind) -> bool {
 
 /// What a look at the peer has found, where its end means that it has left. An
 /// error that says anything else keeps its cause.
-#[cfg(feature = "web")]
 pub(crate) fn departed(error: io::Error) -> Failed {
     let failed = Failed::wire(error);
     match failed.departure() {

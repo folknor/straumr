@@ -14,8 +14,9 @@ pub(super) struct H2Engine {
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
     probe_bytes: usize,
-    /// The last `GOAWAY` was one that no peer may send. The core has it in place
-    /// of the one before.
+    /// The peer raised the last stream ID. The core keeps the last valid
+    /// `GOAWAY`. Stop forwarding it after the protocol error so it cannot
+    /// appear as a fresh observation. The pipe keeps any it already saw.
     raised: bool,
     /// For the diagnostics.
     connection: ClientConnection,
@@ -738,7 +739,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::H2UnreadAnswers));
     }
 
-    /// What the list size allows arrives, however many frames it takes.
+    /// A larger list budget also allows a long block split at the default frame size.
     #[test]
     fn a_long_head_within_its_limit_is_taken() {
         let now = Instant::now();

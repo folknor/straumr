@@ -67,8 +67,8 @@ pub use unix::UnixStream;
 #[cfg(feature = "stream")]
 pub use waits::{
     Bound, BoundedIo, Cut, Exchanged, Operation, Opportunity, Step, TransportTimeout,
-    TransportWaits, Until, Watch, Way, WritePolicy, exchange, is_news_of_loss, is_recalled,
-    news_of_loss, recalled, without_waiting,
+    TransportWaits, Until, Watch, Way, WritePolicy, deferred, exchange, is_deferred,
+    is_news_of_loss, is_recalled, news_of_loss, recalled, without_waiting,
 };
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow

@@ -17,6 +17,24 @@ mod failure;
 use failure::Failure;
 pub use failure::{UreqFailure, UreqReport, UreqRole, UreqStage};
 
+/// Which buffer of a ureq transport has zero capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UreqBuffer {
+    Input,
+    Output,
+}
+
+fn check_buffers(config: &ureq::config::Config, role: UreqRole) -> Result<(), Error> {
+    let buffer = if config.input_buffer_size() == 0 {
+        UreqBuffer::Input
+    } else if config.output_buffer_size() == 0 {
+        UreqBuffer::Output
+    } else {
+        return Ok(());
+    };
+    Err(Failure::ZeroBuffer(buffer).at(role, UreqStage::Configuration))
+}
+
 /// Agent-wide routing. A per-request proxy can still override this.
 pub enum UreqRouting {
     /// Override even a proxy already on the builder.
@@ -96,9 +114,9 @@ impl TlsConnector {
     /// let settings = ureq::Agent::config_builder()
     ///     // Bound the handshake too. By default ureq has no global deadline.
     ///     .timeout_global(Some(std::time::Duration::from_secs(10)));
-    /// let agent = TlsConnector::new(&config)?.agent(straumr_tls::UreqRouting::Direct, settings);
+    /// let agent = TlsConnector::new(&config)?.agent(straumr_tls::UreqRouting::Direct, settings)?;
     /// # }
-    /// # Ok::<(), straumr_tls::tls::ConfigError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(config: &ClientConfig) -> Result<Self, ConfigError> {
         if config.settings.identity.is_some() {
@@ -145,17 +163,21 @@ impl TlsConnector {
     /// comes to this connector, and [`UreqFailure`] knows less about a lookup or a dial that
     /// failed. A proxy is used only if the chain has a connector for it: without one, ureq may
     /// go to the server directly.
+    ///
+    /// A zero input or output buffer returns [UreqFailure::ZeroBuffer].
+    /// Custom connectors before this one must check their own buffer sizes.
     pub fn agent(
         mut self,
         routing: UreqRouting,
         builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
-    ) -> Agent {
+    ) -> Result<Agent, Error> {
         let config = match routing {
             UreqRouting::Direct => builder.proxy(None),
             UreqRouting::Proxy(proxy) => builder.proxy(Some(proxy)),
             UreqRouting::Builder => builder,
         }
         .build();
+        check_buffers(&config, UreqRole::Unknown)?;
         // Whichever has a connection first is the way, and the rest pass it on.
         let way =
             ().chain(SocksConnector::default())
@@ -163,11 +185,11 @@ impl TlsConnector {
                 .chain(TcpConnector::default());
         let proxy = Arc::new(NamedHosts(DefaultResolver::default(), UreqRole::Proxy));
         self.proxy_resolver = Some(std::sync::Arc::clone(&proxy));
-        Agent::with_parts(
+        Ok(Agent::with_parts(
             config,
             Dialler(way, proxy).chain(self),
             NamedHosts(DefaultResolver::default(), UreqRole::Origin),
-        )
+        ))
     }
 
     /// Calls `observer` after every handshake that this connector and its later
@@ -257,6 +279,7 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
         previous: Option<In>,
     ) -> Result<Option<Self::Out>, Error> {
         let role = self.1.role(details);
+        check_buffers(details.config, role)?;
         destination(details.uri).map_err(|e| e.at(role, UreqStage::Name))?;
         // The target has already been resolved. CONNECT asks this resolver
         // about the proxy and passes it to the nested connector chain. The
@@ -409,7 +432,9 @@ mod tests {
     #[test]
     fn a_host_that_cannot_be_verified_is_not_looked_up() {
         let connector = TlsConnector::new(&trusting_a_stranger().build().unwrap()).unwrap();
-        let agent = connector.agent(UreqRouting::Direct, Agent::config_builder());
+        let agent = connector
+            .agent(UreqRouting::Direct, Agent::config_builder())
+            .unwrap();
         for url in ["https://1.2.3/", "https://0x7f000001/"] {
             let error = agent.get(url).call();
             let error = error.unwrap_err();

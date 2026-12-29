@@ -338,6 +338,12 @@ mod tests {
 
 #[test]
 fn test_wire_close_construction() {
+    assert_eq!(
+        OwnedCloseFrame::new(CloseCode::ABNORMAL, &"a".repeat(124)),
+        Err(crate::WsError::Refused(
+            crate::CallRefusal::CloseCodeNotSendable
+        ))
+    );
     assert!(OwnedCloseFrame::new(CloseCode::ABNORMAL, "").is_err());
     assert!(OwnedCloseFrame::new(CloseCode::NORMAL, &"a".repeat(124)).is_err());
     assert!(OwnedCloseFrame::new(CloseCode::NORMAL, &"a".repeat(123)).is_ok());

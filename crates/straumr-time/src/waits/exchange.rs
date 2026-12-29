@@ -25,6 +25,9 @@ pub enum Exchanged<T> {
     NotNow(io::Error),
     /// The error is not from a transport that can do this. No step was made.
     Unable,
+    /// A whole turn was interrupted, or the last look and its retry were
+    /// inconclusive. Resume on a later turn.
+    Deferred,
     /// The wait itself failed, for good.
     Failed(io::Error),
 }
@@ -63,7 +66,7 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// had when they found nothing. For reads with one timeout it is that of the first read,
 /// and nothing that moves puts it off. Then comes one more step, the last look, which only
 /// reads, so that nothing that came during a write is missed. A deferred last
-/// look gets one retry before returning [`NotNow`](Exchanged::NotNow).
+/// look gets one retry before returning [`Deferred`](Exchanged::Deferred).
 ///
 /// A step should do a bounded amount of work, since the time is looked at between the
 /// steps. It has to leave the transport where it is.
@@ -106,6 +109,7 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
     };
     let mut last = false;
     let mut retried = false;
+    let mut interruptions = 0;
     let mut outer = None;
     let mut observed = None;
     let mut vain = Vain::new(PACE);
@@ -122,14 +126,24 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
         let mark = outer
             .clone()
             .or_else(|| observed.as_ref().and_then(|s| s.mark.clone()));
+        // Until a read actually finds nothing there may be no clock at
+        // all. Even then an interrupted step cannot monopolize the thread.
+        if !matches!(made, Step::Interrupted) {
+            interruptions = 0;
+        }
         match made {
             Step::Done(done) => return Exchanged::Done(done),
             Step::Again | Step::Interrupted if last && retried => {
-                return Exchanged::NotNow(nothing(mark));
+                return Exchanged::Deferred;
             }
             Step::Again | Step::Interrupted if last => retried = true,
             Step::Again => vain.moved(),
-            Step::Interrupted => {}
+            Step::Interrupted => {
+                interruptions += 1;
+                if interruptions == crate::tuning::ATTEMPTS {
+                    return Exchanged::Deferred;
+                }
+            }
             Step::Blocked if last => return Exchanged::NotNow(nothing(mark)),
             Step::Blocked if !found => return Exchanged::NotNow(nothing(None)),
             Step::Blocked => {

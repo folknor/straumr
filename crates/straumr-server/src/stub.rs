@@ -348,6 +348,48 @@ impl Drop for Delivery {
     }
 }
 
+fn finish_reset(
+    reply: Result<ControlFlow<()>, Failed>,
+    reset: io::Result<()>,
+    report: impl FnOnce(&Failed),
+) -> Result<ControlFlow<()>, Failed> {
+    match (reply, reset.map_err(Failed::wire)) {
+        (Ok(_), reset) => reset.map(|()| ControlFlow::Break(())),
+        (Err(primary), reset) => {
+            if let Err(secondary) = reset {
+                report(&secondary);
+            }
+            Err(primary)
+        }
+    }
+}
+
+#[test]
+fn reset_failure_preserves_reply_failure() {
+    for sent in [false, true] {
+        for reset in [false, true] {
+            let reply = sent
+                .then_some(ControlFlow::Continue(()))
+                .ok_or_else(|| Failed::wire(io::Error::other("reply")));
+            let mut secondary = None;
+            let result = finish_reset(
+                reply,
+                reset.then_some(()).ok_or_else(|| io::Error::other("reset")),
+                |failure| secondary = Some(failure.error.to_string()),
+            );
+            assert_eq!(secondary.as_deref(), (!sent && !reset).then_some("reset"));
+            if sent && reset {
+                assert_eq!(result.unwrap(), ControlFlow::Break(()));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().error.to_string(),
+                    if sent { "reset" } else { "reply" }
+                );
+            }
+        }
+    }
+}
+
 impl Final<&Endpoint> for PendingReply {
     fn send(
         mut self,
@@ -382,10 +424,9 @@ impl Final<&Endpoint> for PendingReply {
         };
         let result = if reset {
             // A normal half-close would turn the intended reset into a FIN.
-            stream
-                .reset_on_close()
-                .map_err(Failed::wire)
-                .and(result.map(|_| ControlFlow::Break(())))
+            finish_reset(result, stream.reset_on_close(), |secondary| {
+                DeliveryFailure::report(driver.io.connection(), crate::Phase::Response, secondary);
+            })
         } else {
             result
         };

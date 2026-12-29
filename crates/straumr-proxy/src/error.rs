@@ -64,6 +64,13 @@ pub enum Error {
     /// The connection broke after it was made. Whatever kind of error that is, it
     /// is the end of this connection.
     Io(io::Error),
+    /// Local socket setup failed after the tunnel was established.
+    BlockingSetup(io::Error),
+    /// The proxy called even the renewed Digest nonce stale. An outstanding
+    /// success can lift this block without clearing the login.
+    DigestRenewalExhausted {
+        remembered: bool,
+    },
     /// The stream given to [`drive`](crate::drive) is not ready, or its own time
     /// limit for one call ran out. Nothing has failed: call `drive` again with the
     /// same stream and handshake. Until then there is no tunnel.
@@ -195,6 +202,7 @@ impl Error {
             ),
             Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
             Self::ProxyTlsSetup(_)
+            | Self::BlockingSetup(_)
             | Self::NotReady(_)
             | Self::Invalid(_)
             | Self::InvalidConnect(_)
@@ -215,6 +223,7 @@ impl Error {
             | Self::Entropy(_)
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_)
+            | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted
             | Self::LookupCapacity
             | Self::LoginCapacity
@@ -381,6 +390,11 @@ impl fmt::Debug for Error {
             Self::SystemRead(e) => one(f, "SystemRead", e),
             Self::SettingsThread(e) => one(f, "SettingsThread", &SafeDebug(e)),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
+            Self::BlockingSetup(e) => one(f, "BlockingSetup", &SafeDebug(e)),
+            Self::DigestRenewalExhausted { remembered } => f
+                .debug_struct("DigestRenewalExhausted")
+                .field("remembered", remembered)
+                .finish(),
             Self::Io(e) => one(f, "Io", &SafeDebug(e)),
             Self::NotReady(e) => one(f, "NotReady", &SafeDebug(e)),
             Self::Timeout {
@@ -471,6 +485,15 @@ impl fmt::Display for Error {
                     variable.variable
                 )
             }
+            Self::BlockingSetup(_) => {
+                f.write_str("could not configure the tunnel for blocking I/O")
+            }
+            Self::DigestRenewalExhausted { remembered: false } => {
+                f.write_str("Digest nonce renewal exhausted")
+            }
+            Self::DigestRenewalExhausted { remembered: true } => {
+                f.write_str("Digest nonce renewal was already exhausted")
+            }
             Self::Io(_) => f.write_str("connection to the proxy broke"),
             Self::NotReady(_) => f.write_str("the stream to the proxy is not ready"),
             Self::Timeout { step, .. } => write!(f, "the time ran out {step}"),
@@ -548,6 +571,7 @@ where
             Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
             Self::Io(e)
+            | Self::BlockingSetup(e)
             | Self::SettingsThread(e)
             | Self::NotReady(e)
             | Self::OriginTls(e)
@@ -561,6 +585,7 @@ where
             | Self::Timeout { .. }
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
+            | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted
             | Self::LookupCapacity
             | Self::LoginCapacity
@@ -580,7 +605,7 @@ impl Error {
             Self::Dial { source, .. } => {
                 source.io().map_or(io::ErrorKind::TimedOut, io::Error::kind)
             }
-            Self::Io(e) | Self::NotReady(e) => e.kind(),
+            Self::Io(e) | Self::BlockingSetup(e) | Self::NotReady(e) => e.kind(),
             Self::Timeout { .. } => io::ErrorKind::TimedOut,
             Self::Closed => io::ErrorKind::UnexpectedEof,
             Self::Invalid(_)
@@ -595,9 +620,10 @@ impl Error {
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_) => io::ErrorKind::PermissionDenied,
             Self::Refused { .. } | Self::Socks(_) => io::ErrorKind::ConnectionRefused,
-            Self::DigestCountExhausted | Self::LookupCapacity | Self::LoginCapacity => {
-                io::ErrorKind::QuotaExceeded
-            }
+            Self::DigestRenewalExhausted { .. }
+            | Self::DigestCountExhausted
+            | Self::LookupCapacity
+            | Self::LoginCapacity => io::ErrorKind::QuotaExceeded,
             // The detail is in the wrapped error; io has no kind for these.
             Self::SettingsProgram { .. }
             | Self::KdeSettings { .. }

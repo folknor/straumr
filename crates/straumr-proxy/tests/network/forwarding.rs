@@ -441,3 +441,81 @@ fn both_routes_remember_a_rejected_basic_login() {
         assert_eq!(wire.matches("proxy-authorization: basic dtpw").count(), 1);
     }
 }
+
+#[test]
+fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
+    use straumr_diagnostics::{Event, ForwardDispatch, ForwardLogin};
+    use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED as REQUIRED};
+    for responses in [false, true] {
+        let (fake, _) = Fake::peers(|| Peer::new(OPEN));
+        let clock = HandClock::new();
+        let routes = through(&["http://u:p@proxy.test"], &fake);
+        let mut connector = HttpConnector::new(routes.clone()).forward_http();
+        if responses {
+            connector = connector.refusals_as_responses();
+        }
+        let connect = || {
+            block_on(connector.connect(straumr_http::Target {
+                origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+                address: None,
+                preferred_protocol: Protocol::Http1,
+                context: straumr_http::DialContext::new(Default::default()),
+                driver: Driver::Blocking,
+                deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+                requirement: straumr_http::RouteRequirement::Any,
+            }))
+            .unwrap()
+            .into_parts()
+        };
+        let mut a = connect();
+        let mut b = connect();
+        let ask = |route: &mut TransportRoute| authorize(request(route, &clock)).unwrap().exchange;
+        let stale = [&b"Digest realm=r, nonce=n, qop=auth, stale=true"[..]];
+        let challenge =
+            |route: &mut TransportRoute| ask(route).response(REQUIRED, &stale, Dispatch::Sent);
+        assert_eq!(challenge(&mut a.route).is_ok(), responses);
+        ask(&mut a.route).response(OK, &[], Dispatch::Sent).unwrap();
+        let pending = ask(&mut b.route);
+        // Even a proven login cannot register two heads on the same stream.
+        assert!(authorize(request(&mut b.route, &clock)).is_err());
+        assert_eq!(challenge(&mut a.route).is_ok(), responses);
+        let (result, events) = straumr_test_support::observed(|| challenge(&mut a.route));
+        if responses {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ProxyDigestRenewalExhausted);
+            assert!(matches!(
+                own(&error),
+                Error::DigestRenewalExhausted { remembered: false }
+            ));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ProxyLoginExhausted { .. }))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ProxyForward407 {
+                dispatch: ForwardDispatch::Sent(ForwardLogin::Exhausted),
+                ..
+            }
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ProxyPasswordRefused { .. }))
+        );
+        let error = block_on(routes.check(&origin())).unwrap_err();
+        assert!(matches!(
+            error.error(),
+            Error::DigestRenewalExhausted { remembered: true }
+        ));
+        pending.response(OK, &[], Dispatch::Sent).unwrap();
+        block_on(routes.check(&origin())).unwrap();
+        assert_eq!(routes.refusal_count(), 0);
+        drop(ask(&mut b.route));
+    }
+}

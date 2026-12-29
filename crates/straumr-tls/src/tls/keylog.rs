@@ -40,6 +40,7 @@
 //! }
 //! ```
 
+use super::limits::{KEY_LOG_BATCH_EXTRA, KEY_LOG_RETRIES};
 use alloc::sync::Arc;
 
 #[cfg(windows)]
@@ -133,12 +134,14 @@ impl dyn KeyLog {
 }
 
 /// A [`KeyLog`] that writes one `SSLKEYLOGFILE` line per call to any
-/// `std::io::Write`. The writer is held behind a `Mutex` so the sink is
-/// `Send + Sync`, and locked as it writes, so the writer must not log through this again. Writes
-/// and flushes are best effort. Failures produce
-/// a `TlsKeyLogFailed` diagnostic when the combination of errors changes.
+/// `std::io::Write`. The first caller writes synchronously, outside the
+/// lock. While it drains, up to 64 more lines can join that batch in FIFO
+/// order. Further calls count as dropped, even if the writer is reentering
+/// on every line. An unwinding writer stops the sink and discards the batch.
+/// There is no background worker. The draining call holds the sink alive.
+/// I/O failures produce a `TlsKeyLogFailed` diagnostic when the errors change.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
-    // unranked: it is held for the writer, which is code of others.
+    // unranked: only bookkeeping is locked, never the writer's code.
     writer: straumr_base::Lock<Output<W>>,
 }
 
@@ -154,34 +157,69 @@ pub struct KeyLogStatus {
     pub flush_error: Option<std::io::ErrorKind>,
 }
 
+type Line = straumr_crypto::Zeroizing<alloc::string::String>;
+
 pub(crate) struct Output<W> {
-    sink: W,
+    sink: Option<W>,
     status: KeyLogStatus,
     partial: bool,
+    pending: alloc::collections::VecDeque<Line>,
+    admitted: usize,
 }
 
-impl<W: std::io::Write> Output<W> {
-    fn write_line(&mut self, mut line: &[u8]) -> std::io::Result<()> {
-        use std::io::ErrorKind;
-        // A short write followed by an error leaves a fragment. Keep it
-        // on a line of its own even if the separator itself fails.
-        if self.partial {
-            self.sink.write_all(b"\n")?;
-            self.partial = false;
-        }
-        while !line.is_empty() {
-            match self.sink.write(line) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(n) => {
-                    line = &line[n..];
-                    self.partial = !line.is_empty();
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+impl<W> Output<W> {
+    fn stop(&mut self) {
+        self.status.stopped = true;
+        self.status.dropped = self
+            .status
+            .dropped
+            .saturating_add(self.pending.len() as u64 + 1);
+        self.pending.clear();
     }
+}
+
+/// An unwind while the writer is out leaves no reliable record boundary.
+/// Stop permanently and wipe any outstanding lines.
+struct Batch<'a, W> {
+    // unranked: borrows the same bookkeeping lock as WriterKeyLog.
+    shared: &'a straumr_base::Lock<Output<W>>,
+    active: bool,
+}
+
+impl<W> Drop for Batch<'_, W> {
+    fn drop(&mut self) {
+        if self.active {
+            self.shared.lock().stop();
+        }
+    }
+}
+
+fn write_line(
+    sink: &mut impl std::io::Write,
+    mut line: &[u8],
+    partial: &mut bool,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let mut retries = KEY_LOG_RETRIES;
+    // Finish any fragment first. The separator shares the line's retry limit.
+    let mut separator = *partial;
+    while !line.is_empty() {
+        let bytes = if separator { &b"\n"[..] } else { line };
+        match sink.write(bytes) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(_) if separator => {
+                separator = false;
+                *partial = false;
+            }
+            Ok(n) => {
+                line = &line[n..];
+                *partial = !line.is_empty();
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted && retries > 0 => retries -= 1,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -189,13 +227,12 @@ impl<W> core::ops::Deref for Output<W> {
     type Target = W;
 
     fn deref(&self) -> &W {
-        &self.sink
+        self.sink.as_ref().unwrap()
     }
 }
 
 impl<W: std::io::Write + Send> WriterKeyLog<W> {
-    /// Wraps `w` in a `Mutex` and returns a [`KeyLog`] that writes one line
-    /// per call.
+    /// Share a writer across connections without a byte allowance.
     pub fn new(w: W) -> Self {
         Self::with_allowance(w, None)
     }
@@ -217,7 +254,9 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
         Self {
             // unranked: as above.
             writer: straumr_base::Lock::new(Output {
-                sink: w,
+                sink: Some(w),
+                admitted: 0,
+                pending: alloc::collections::VecDeque::new(),
                 status: KeyLogStatus {
                     sink: NEXT.fetch_add(1, Ordering::Relaxed),
                     remaining,
@@ -238,53 +277,78 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
 
 impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
     fn log(&self, record: KeyLogRecord<'_>) {
-        let line = keylog_line(record.label(), record.client_random(), record.secret());
-        use straumr_diagnostics::{Event, report};
-        // Key logging stays best effort. Report only local I/O kinds after
-        // releasing the writer lock, without the line, label or destination.
-        let mut writer = self.writer.lock();
-        let mut status = writer.status;
-        let previous = (status.write_error, status.flush_error, status.stopped);
-        if status.stopped {
-            writer.status.dropped = status.dropped.saturating_add(1);
+        let mut line = keylog_line(record.label(), record.client_random(), record.secret());
+        let mut out = self.writer.lock();
+        if out.status.stopped || out.admitted == KEY_LOG_BATCH_EXTRA {
+            out.status.dropped = out.status.dropped.saturating_add(1);
             return;
         }
-        let required = line.len() as u64 + u64::from(writer.partial);
-        let results = if status.remaining.is_some_and(|left| left < required) {
-            status.stopped = true;
-            status.write_error = None;
-            status.flush_error = None;
-            None
-        } else {
-            if let Some(left) = &mut status.remaining {
-                *left -= required;
-            }
-            // Charge before entering caller code, even if the writer panics.
-            writer.status = status;
-            let write = writer.write_line(line.as_bytes());
-            let flush = writer.sink.flush();
-            status.write_error = write.as_ref().err().map(std::io::Error::kind);
-            status.flush_error = flush.as_ref().err().map(std::io::Error::kind);
-            Some((write, flush))
+        let Some(mut sink) = out.sink.take() else {
+            out.admitted += 1;
+            out.pending.push_back(line);
+            return;
         };
-        let current = (status.write_error, status.flush_error, status.stopped);
-        let failed = current != (None, None, false);
-        if failed {
-            status.dropped = status.dropped.saturating_add(1);
-        } else {
-            status.written = status.written.saturating_add(1);
-        }
-        writer.status = status;
-        drop(writer);
-        // Foreign error destructors and observers can reenter the writer.
-        drop(results);
-        if failed && current != previous {
-            report!(Event::TlsKeyLogFailed {
-                sink: status.sink,
-                write: status.write_error,
-                flush: status.flush_error,
-                exhausted: status.stopped
-            });
+        let mut batch = Batch {
+            shared: &self.writer,
+            active: true,
+        };
+        loop {
+            let mut partial = out.partial;
+            let required = line.len() as u64 + u64::from(partial);
+            if let Some(left) = out.status.remaining {
+                let Some(remaining) = left.checked_sub(required) else {
+                    out.status.write_error = None;
+                    out.status.flush_error = None;
+                    let id = out.status.sink;
+                    out.sink = Some(sink);
+                    out.stop();
+                    batch.active = false;
+                    drop(out);
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogFailed {
+                        sink: id,
+                        write: None,
+                        flush: None,
+                        exhausted: true
+                    });
+                    return;
+                };
+                out.status.remaining = Some(remaining);
+            }
+            drop(out);
+            let write = write_line(&mut sink, line.as_bytes(), &mut partial)
+                .err()
+                .map(|e| e.kind());
+            let flush = sink.flush().err().map(|e| e.kind());
+            drop(line);
+            out = self.writer.lock();
+            out.partial = partial;
+            let status = &mut out.status;
+            let changed = (write, flush) != (status.write_error, status.flush_error);
+            status.write_error = write;
+            status.flush_error = flush;
+            if write.is_none() && flush.is_none() {
+                status.written = status.written.saturating_add(1);
+            } else {
+                status.dropped = status.dropped.saturating_add(1);
+                if changed {
+                    let id = status.sink;
+                    drop(out);
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsKeyLogFailed {
+                        sink: id,
+                        write,
+                        flush,
+                        exhausted: false
+                    });
+                    out = self.writer.lock();
+                }
+            }
+            let Some(next) = out.pending.pop_front() else {
+                out.sink = Some(sink);
+                out.admitted = 0;
+                batch.active = false;
+                return;
+            };
+            line = next;
         }
     }
 }
@@ -355,7 +419,10 @@ impl std::error::Error for KeyLogRefusal where Self: Send + Sync + 'static {}
 ///
 /// Use a private directory controlled by the application. A failed check after opening
 /// can leave an empty new file or changed Unix permissions. No file is removed on failure.
-/// Nothing here takes a file away from somebody who had it open before.
+/// Share one returned Arc per destination. Concurrent opens for writing
+/// through this function fail. Unix locks are advisory, so other programs
+/// must cooperate or use separate files. Append requires read access and
+/// charges a separating newline if the previous line was incomplete.
 ///
 /// For a file of your own making, on any system, there is [`WriterKeyLog::new`], which checks
 /// nothing. The allowance bounds new bytes reserved by this sink, including failed attempts.
@@ -370,7 +437,22 @@ pub fn file_keylog(
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other(KeyLogRefusal::SymbolicLink));
     }
-    open_private(path, mode).map(|file| Arc::new(WriterKeyLog::bounded(file, allowance)))
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = open_private(path, mode)?;
+    // Windows denies write sharing at open. Unix locks are advisory.
+    #[cfg(unix)]
+    file.try_lock()?;
+    let partial = if file.metadata()?.len() == 0 {
+        false
+    } else {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        last != *b"\n"
+    };
+    let log = WriterKeyLog::bounded(file, allowance);
+    log.writer.lock().partial = partial;
+    Ok(Arc::new(log))
 }
 
 #[cfg(windows)]
@@ -497,7 +579,7 @@ mod tests {
                 });
             };
             for failed in [true, true, false, true] {
-                sink.writer_lock_for_test().sink.0 = failed;
+                sink.writer_lock_for_test().sink.as_mut().unwrap().0 = failed;
                 log(&sink);
                 assert_eq!(sink.status().write_error.is_some(), failed);
                 assert_eq!(sink.status().flush_error.is_some(), failed);
@@ -563,7 +645,7 @@ mod tests {
             });
             assert!(sink.status().write_error.is_some());
         }
-        sink.writer_lock_for_test().sink.remaining = usize::MAX;
+        sink.writer_lock_for_test().sink.as_mut().unwrap().remaining = usize::MAX;
         sink.log(crate::tls::KeyLogRecord {
             random: &[3; 32],
             value: crate::tls::keylog::Logged::Master(&[4; 48]),
@@ -584,7 +666,7 @@ mod tests {
         use alloc::sync::Weak;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
-        struct Sink(Weak<WriterKeyLog<Sink>>, Arc<AtomicUsize>);
+        struct Sink(Weak<WriterKeyLog<Sink>>, Arc<AtomicUsize>, bool);
 
         #[derive(Debug)]
         struct Again(Weak<WriterKeyLog<Sink>>, Arc<AtomicUsize>);
@@ -613,6 +695,12 @@ mod tests {
 
         impl std::io::Write for Sink {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                if core::mem::take(&mut self.2) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        Again(Weak::clone(&self.0), Arc::clone(&self.1)),
+                    ));
+                }
                 Err(self.refuse())
             }
 
@@ -622,15 +710,155 @@ mod tests {
         }
 
         let dropped = Arc::new(AtomicUsize::new(0));
-        let sink =
-            Arc::new_cyclic(|own| WriterKeyLog::new(Sink(Weak::clone(own), Arc::clone(&dropped))));
-        for _ in 0..2 {
+        let sink = Arc::new_cyclic(|own| {
+            WriterKeyLog::new(Sink(Weak::clone(own), Arc::clone(&dropped), false))
+        });
+        for partial in [false, true] {
+            {
+                let mut out = sink.writer_lock_for_test();
+                out.partial = partial;
+                out.sink.as_mut().unwrap().2 = true;
+            }
             sink.log(crate::tls::KeyLogRecord {
                 random: &[0; 32],
                 value: crate::tls::keylog::Logged::Master(&[0; 48]),
             });
         }
-        assert_eq!(dropped.load(Ordering::Relaxed), 4);
+        assert_eq!(dropped.load(Ordering::Relaxed), 6);
+    }
+
+    fn log_one(log: &dyn KeyLog) {
+        log.log(KeyLogRecord {
+            random: &[0; 32],
+            value: Logged::Master(&[0; 48]),
+        });
+    }
+
+    #[test]
+    fn interruptions_cannot_occupy_the_writer_forever() {
+        struct Interrupted(usize);
+        impl std::io::Write for Interrupted {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                assert!(self.0 <= 9);
+                Err(std::io::ErrorKind::Interrupted.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = WriterKeyLog::new(Interrupted(0));
+        log_one(&log);
+        assert_eq!(
+            log.status().write_error,
+            Some(std::io::ErrorKind::Interrupted)
+        );
+        assert_eq!(log.writer_lock_for_test().0, 9);
+    }
+
+    #[test]
+    fn reentry_is_bounded_even_when_every_line_logs_again() {
+        struct Again(alloc::sync::Weak<WriterKeyLog<Again>>);
+        impl std::io::Write for Again {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let log = self.0.upgrade().unwrap();
+                assert!(log.status().written <= KEY_LOG_BATCH_EXTRA as u64);
+                log_one(&*log);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new_cyclic(|own| WriterKeyLog::new(Again(alloc::sync::Weak::clone(own))));
+        log_one(&*log);
+        assert_eq!(log.status().written, 65);
+        assert_eq!(log.status().dropped, 1);
+    }
+
+    #[test]
+    fn unwinding_stops_the_batch_and_discards_queued_lines() {
+        struct Panics(alloc::sync::Weak<WriterKeyLog<Panics>>);
+        impl std::io::Write for Panics {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                log_one(&*self.0.upgrade().unwrap());
+                panic!("writer failed")
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new_cyclic(|own| WriterKeyLog::new(Panics(alloc::sync::Weak::clone(own))));
+        assert!(std::panic::catch_unwind(|| log_one(&*log)).is_err());
+        assert!(log.status().stopped);
+        log_one(&*log);
+        assert_eq!(log.status().dropped, 3);
+        assert!(log.writer_lock_for_test().pending.is_empty());
+    }
+
+    #[test]
+    fn a_blocked_writer_accepts_only_one_bounded_batch() {
+        use std::sync::mpsc;
+        struct Blocked(Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>);
+        impl std::io::Write for Blocked {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some((begun, resume)) = self.0.take() {
+                    begun.send(()).map_err(std::io::Error::other)?;
+                    resume
+                        .recv_timeout(straumr_test_support::patience())
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(bytes.len().min(3))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (begun, waiting) = mpsc::channel();
+        let (resume, ready) = mpsc::channel();
+        let log = WriterKeyLog::new(Blocked(Some((begun, ready))));
+        std::thread::scope(|scope| {
+            scope.spawn(|| log_one(&log));
+            waiting
+                .recv_timeout(straumr_test_support::patience())
+                .unwrap();
+            for _ in 0..65 {
+                log_one(&log);
+            }
+            assert_eq!(log.status().dropped, 1);
+            resume.send(()).unwrap();
+        });
+        assert_eq!(log.status().written, 65);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn file_keylog_has_one_writer_and_separates_an_unfinished_tail() {
+        use std::io::Write;
+        let scratch = straumr_test_support::Scratch::new("keylog-tail");
+        let path = scratch.path().join("keys");
+        let log = file_keylog(&path, KeyLogMode::CreateNew, 4096).unwrap();
+        assert!(file_keylog(&path, KeyLogMode::Append, 4096).is_err());
+        drop(log);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"fragment")
+            .unwrap();
+        let line = keylog_line("CLIENT_RANDOM", &[0; 32], &[0; 48]);
+        let log = file_keylog(&path, KeyLogMode::Append, line.len() as u64).unwrap();
+        log_one(&*log);
+        assert!(log.status().stopped);
+        drop(log);
+        let log = file_keylog(&path, KeyLogMode::Append, line.len() as u64 + 1).unwrap();
+        log_one(&*log);
+        assert_eq!(log.status().remaining, Some(0));
+        drop(log);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [b"fragment\n".as_slice(), line.as_bytes()].concat()
+        );
     }
 
     /// `WriterKeyLog` produces an NSS-compliant line: `<label> <hex cr> <hex

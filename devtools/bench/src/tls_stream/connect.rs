@@ -78,7 +78,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let verifier = args.choice("verifier", &["built-in", "blocking"])?;
     let wait_us = args.u64("wait-us")?;
     let concurrent = args.u64("concurrent")?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::from(u32::MAX))?;
+    crate::common::sample_budget::<Duration>(args, count, 1)?;
     let abandoned = args.u64("abandoned")?;
     let setup = Setup {
         driver: match driver.as_str() {
@@ -112,6 +113,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
+    args.finish()?;
     if client_auth && identity.client.is_none() {
         return Err(args.reject("--client-auth yes needs the client's identity"));
     }

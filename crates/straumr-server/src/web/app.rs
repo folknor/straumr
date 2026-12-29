@@ -2,6 +2,37 @@ use super::{Params, Reply, Request, Route, Routes, Threads, cors, sync};
 use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
+/// Preserve repeated lines and the spelling of existing list members.
+pub(super) fn vary(response: Response, name: &'static str) -> Response {
+    if response
+        .header_list("vary")
+        .any(|item| item == b"*" || item.eq_ignore_ascii_case(name.as_bytes()))
+    {
+        response
+    } else {
+        response.header("vary", name)
+    }
+}
+
+#[test]
+fn nested_cors_respects_existing_variation() {
+    let mut app = App::default();
+    app.permissive_cors();
+    for existing in ["*", "Accept, oRiGiN", "Accept"] {
+        let response = Response::new(crate::FinalStatus::OK)
+            .header("vary", "Accept-Encoding")
+            .header("Vary", existing);
+        let reply = app.decorate(app.decorate(response.into()));
+        let fields: Vec<_> = reply.response.header_list("vary").collect();
+        let mut expected = vec![b"Accept-Encoding".as_slice()];
+        expected.extend(existing.split(", ").map(str::as_bytes));
+        if existing == "Accept" {
+            expected.push(b"Origin");
+        }
+        assert_eq!(fields, expected);
+    }
+}
+
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
 /// A rejected intermediate path or a request head that could not hold the final path.
@@ -390,7 +421,7 @@ impl App {
     }
     pub(super) fn decorate(&self, mut reply: Reply) -> Reply {
         if self.cors {
-            reply.response = cors::permissive_origin(reply.response).header("vary", "Origin");
+            reply.response = vary(cors::permissive_origin(reply.response), "Origin");
         }
         reply
     }

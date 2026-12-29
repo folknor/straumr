@@ -36,12 +36,12 @@ use crate::change::{
     State, Step as AtomicStep,
 };
 use crate::error::{
-    Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result, Violation,
+    Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result,
 };
-use crate::limits::{MAX_OUTSTANDING, OVERHEAD, UNSTATED_LIMIT};
+use crate::limits::{MAX_OUTSTANDING, UNSTATED_LIMIT};
 use crate::login::Verdict;
 use crate::model::{AttrPatch, Attrs, Handle, Limits, Mode, OpenOptions, StatVfs};
-use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
+use crate::proto::{Extension, Extensions, Status, StatusCode};
 use crate::session::{Answer, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::{
@@ -709,23 +709,24 @@ impl<T: Transport> Client<T> {
         u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX)
     }
 
-    pub(crate) fn write_chunk(&self) -> usize {
-        let packet = self
-            .limits()
-            .packet
-            .map(|value| value.0.get())
-            .unwrap_or(MAX_PACKET as u64);
-        let packet = packet
-            .saturating_sub(u64::from(OVERHEAD))
-            .min(u64::from(crate::limits::MAX_CHUNK));
+    pub(crate) fn write_ceiling(&self, handle_len: usize) -> usize {
         let limit = self
             .limits()
             .write
-            .map(|value| value.0.get())
-            .unwrap_or(u64::from(UNSTATED_LIMIT))
-            .min(packet);
-        usize::try_from(u64::from(self.options.chunk_size.get()).min(limit.max(1)))
-            .unwrap_or(usize::MAX)
+            .map(|n| n.0.get())
+            .unwrap_or(u64::from(UNSTATED_LIMIT));
+        let chunk = limit.min(u64::from(self.options.chunk_size.get()));
+        self.connection
+            .session
+            .write_room(handle_len)
+            .min(usize::try_from(chunk).unwrap_or(usize::MAX))
+    }
+
+    fn write_chunk(&self, handle: &Handle) -> Result<usize> {
+        match self.write_ceiling(handle.as_bytes().len()) {
+            0 => Err(Error::LimitExceeded(Limit::RequestTooLong)),
+            room => Ok(room),
+        }
     }
 
     /// Attributes of an open file, or none if the server cannot tell.

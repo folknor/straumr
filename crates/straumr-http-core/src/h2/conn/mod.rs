@@ -807,6 +807,27 @@ fn published_http2_settings_follow_the_effective_configuration() {
 
 #[cfg(test)]
 #[test]
+fn derived_header_list_limits_round_trip() {
+    for limits in [
+        Limits::new(),
+        Limits::new()
+            .try_with_max_trailer_bytes(crate::tuning::HARD_CAP)
+            .unwrap(),
+        Limits::ceilings(),
+    ] {
+        let cfg = Config::new().request_limits(limits);
+        let size = cfg.get_max_header_list_size();
+        assert_eq!(
+            cfg.try_max_header_list_size(size)
+                .unwrap()
+                .get_max_header_list_size(),
+            size
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn documented_config_defaults() {
     let config = Config::new();
     assert_eq!(config.max_concurrent_streams, 100);
@@ -901,7 +922,7 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
             Config::get_max_header_list_size,
             Setting::HeaderListSize,
             u32::try_from(HeaderField::new(b":status", b"200").size()).unwrap(),
-            1 << 24,
+            54_526_208,
         ),
         (
             Config::try_max_header_block,
@@ -1850,6 +1871,14 @@ impl<R: Role> Connection<R> {
         self.list.shrink_above(retained_bytes);
         if self.streams.is_empty() && ordered::release_roots(retained_bytes) {
             self.streams = BTreeMap::new();
+        }
+        if self.pending_priority.is_empty() && ordered::release_roots(retained_bytes) {
+            self.pending_priority = BTreeMap::new();
+        }
+        if self.events.is_empty()
+            && self.events.capacity().saturating_mul(size_of::<Queued>()) > retained_bytes
+        {
+            self.events.shrink_to_fit();
         }
         self.out.shrink(retained_bytes);
         self.recent_resets.shrink_idle_above(retained_bytes);

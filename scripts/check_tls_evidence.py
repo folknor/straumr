@@ -88,7 +88,10 @@ WORDING = [
     ("MAX_EMPTY_RECORDS", TIMEOUTS, "| Empty records | {plain} |"),
     ("MAX_CONSECUTIVE_KEY_UPDATES", TIMEOUTS, "| Key updates | {plain} |"),
     ("MAX_PENDING_PLAINTEXT", TIMEOUTS, "| Unread plaintext | {size} |"),
-    ("MAX_PENDING_OUTPUT", TIMEOUTS, "| Pending output | {size} |"),
+    ("MAX_PENDING_OUTPUT", TIMEOUTS,
+     "| Pending output | {size} | Sealed bytes after `Connection::send` adds to a nonempty queue. "
+     "On `Error::OutputBufferFull` nothing was accepted. Drain and retry the whole write. "
+     "An empty queue accepts one larger write. This limit does not apply to handshake output. |"),
     ("SIGNER_LISTEN_BYTES", TIMEOUTS, "| Input during a signature | {size} |"),
     ("REJECTED_EARLY_DATA_BUDGET", TIMEOUTS, "| Skipped early data | {size} |"),
     ("VERIFIER_THREADS", TIMEOUTS, "| Verifier threads | {plain} |"),

@@ -45,9 +45,13 @@ fn listing_budget_includes_the_filename() {
 #[test]
 fn an_endless_listing_is_cut_off() {
     const ENTRIES: [[&[u8]; 2]; 2] = [[b"a", b"b"], [b".", b".."]];
-    for entries in &ENTRIES {
+    for (entries, limit) in [
+        (&ENTRIES[0], 1000),
+        (&ENTRIES[1], 1000),
+        (&ENTRIES[1], usize::MAX),
+    ] {
         let options = SessionOptions {
-            max_entries: 1000,
+            max_entries: limit,
             ..quick()
         };
         let mut sftp = answering(options, &[], move |r| {
@@ -61,7 +65,7 @@ fn an_endless_listing_is_cut_off() {
         assert!(
             matches!(
                 error,
-                Error::LimitExceeded(Limit::MaxEntries { limit: 1000, .. })
+                Error::LimitExceeded(Limit::MaxEntries { limit: n, .. }) if n == limit
             ),
             "{error}"
         );
@@ -183,14 +187,30 @@ fn invalid_atomic_destinations_and_server_paths_are_rejected() {
             Err(Error::InvalidPath(PathFault::MissingFileName))
         ));
     }
+    let id = sftp.session();
+    let error = sftp.real_path(common::remote(".")).unwrap_err();
+    assert_eq!(error.session(), Some(id));
     assert!(matches!(
-        sftp.real_path(common::remote(".")),
-        Err(Error::Protocol { .. })
+        error,
+        Error::Protocol {
+            violation: straumr_sftp::Violation::BadPath(_),
+            ..
+        }
     ));
+    assert!(!sftp.is_usable());
+    assert!(matches!(
+        sftp.stat(common::remote(".")),
+        Err(Error::Disconnected)
+    ));
+    let mut sftp = answering(quick(), &[], |r| Some(names(r.id, &[b"a\0b"])));
     assert!(matches!(
         sftp.read_link(common::remote("link")),
-        Err(Error::Protocol { .. })
+        Err(Error::Protocol {
+            violation: straumr_sftp::Violation::BadPath(_),
+            ..
+        })
     ));
+    assert!(!sftp.is_usable());
 }
 
 #[test]

@@ -276,9 +276,7 @@ struct Core<S> {
     stream: S,
     driver: Driver,
     refusal: Option<Error>,
-    /// The stream says that it is shut down: the peer closed first. TLS can
-    /// mean its goodbye by that, and then its flush says so too.
-    shut_already: bool,
+    output_end: crate::driver::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: Option<crate::DriverAborted>,
     clock: Arc<dyn Clock>,
@@ -442,29 +440,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     self.driver.read(now, &mut attempts, plan, result);
                 }
                 Step::Need(Request::Shutdown) => {
-                    let mut stream = Pin::new(&mut self.stream);
-                    let mut result = None;
-                    if !self.shut_already {
+                    use crate::driver::OutputEnd;
+                    loop {
                         ready!(turn.spend());
-                        match stream.as_mut().poll_shutdown(turn.cx) {
-                            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::NotConnected => {
-                                self.shut_already = true;
-                            }
-                            other => result = Some(other),
+                        let stream = Pin::new(&mut self.stream);
+                        let done = self.output_end.poll(
+                            turn.cx,
+                            self.driver.handshake_done(),
+                            |op, cx| match op {
+                                OutputEnd::Shutdown => stream.poll_shutdown(cx),
+                                OutputEnd::Flush => stream.poll_flush(cx),
+                            },
+                        );
+                        if let Some(done) = done {
+                            ready!(turn.active());
+                            attempts.shutdown = Some(done);
+                            break;
                         }
                     }
-                    ready!(turn.active());
-                    if result.is_none() {
-                        ready!(turn.spend());
-                    }
-                    let result = result.unwrap_or_else(|| match stream.poll_flush(turn.cx) {
-                        // Nothing is left to say to the peer, which is not there any more.
-                        Poll::Pending if self.driver.handshake_done() => {
-                            Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
-                        }
-                        flushed => flushed,
-                    });
-                    attempts.shutdown = Some(result);
                 }
                 Step::Need(Request::Wait(at)) => {
                     ready!(self.poll_sleep(at, turn));
@@ -797,7 +790,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
                 driver: Driver::new(connection, leftover),
                 refusal: None,
-                shut_already: false,
+                output_end: crate::driver::OutputEnd::default(),
                 panicked: None,
 
                 clock,

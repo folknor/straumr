@@ -34,7 +34,10 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// `io::Error` of this stream, and [`transport_error`] what the transport said
 /// where it is not the error itself.
 ///
-/// A write, flush or close that can go on gives
+/// Blocking calls can also return [`straumr_time::deferred`] when attempts
+/// were inconclusive. Resume the same call on a later turn.
+///
+/// Otherwise a write, flush or close that can go on gives
 /// [`WouldBlock`](ErrorKind::WouldBlock), if the transport's write or flush
 /// did. Make the same call again. What the transport has not taken yet is kept,
 /// and every later call sends it first. A write that gives `WouldBlock` has
@@ -66,7 +69,7 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// The kind of a TLS error is that of [`tls::Error::into_io`](crate::tls::Error::into_io), which
 /// keeps what this side could not do apart from what did not work out with the peer.
 ///
-/// A blocking read that can be made again gives `WouldBlock` or `TimedOut`, whichever
+/// Apart from deferral, a blocking read that can be made again gives `WouldBlock` or `TimedOut`, whichever
 /// the transport said. An asynchronous one waits instead, so a timeout of its
 /// transport has ended that, and is `ConnectionAborted` as for a write. A read sends what is owed before it waits for input. If a
 /// blocking one finds no room for that in the time that the transport gives a write, it takes
@@ -280,7 +283,9 @@ impl<S> TlsStream<S> {
             Err(failure) => Err(self.fail(failure.error)),
         }
     }
-    /// Count all previous wire input, including any supplied before the driver started.
+    /// Input while waiting for a signature is exempt from the quiet budget.
+    /// Its separate limit counts all previous wire input, including any
+    /// supplied before the driver started.
     fn signer_room(&self) -> usize {
         SIGNER_LISTEN_BYTES
             .saturating_sub(self.conn.wire_received())
@@ -315,16 +320,48 @@ impl<S> TlsStream<S> {
     pub fn into_inner(self) -> S {
         self.io
     }
-    /// The transport, the session and the decrypted bytes nobody has read,
-    /// to carry the session on over another driver, such as a blocking one.
-    /// Fails once the stream has failed in either direction, and while output
-    /// is [owed](Self::output_owed): flush first.
-    pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
+    fn transferable(&self) -> io::Result<()> {
         self.input.check()?;
         self.output.check()?;
         if self.output_owed() {
             return Err(Error::OutputQueued.into_io());
         }
+        Ok(())
+    }
+
+    /// Continue the same stream after converting its transport, for example
+    /// from asynchronous to blocking I/O. Preserves unread data and the quiet
+    /// byte budget. Registrations for the old driver are discarded.
+    /// Flush first. Failed streams and transports whose asynchronous shutdown
+    /// has begun cannot change drivers.
+    pub fn try_map_transport<T>(
+        self,
+        convert: impl FnOnce(S) -> io::Result<T>,
+    ) -> io::Result<TlsStream<T>> {
+        self.transferable()?;
+        #[cfg(any(feature = "tokio", feature = "futures-io"))]
+        if self.ending != asynchronous::Ending::Open {
+            return Err(failure::closed());
+        }
+        let mut next = TlsStream::start(convert(self.io)?, self.conn);
+        next.plain = self.plain;
+        next.offset = self.offset;
+        next.quiet = self.quiet;
+        next.goodbye = self.goodbye;
+        next.read_phase = self.read_phase;
+        next.search = self.search;
+        #[cfg(any(feature = "tokio", feature = "futures-io"))]
+        {
+            next.answer = self.answer;
+        }
+        Ok(next)
+    }
+
+    /// Detach the raw transport, session and unread plaintext. This discards
+    /// driver accounting. Use [Self::try_map_transport] to continue a stream.
+    /// Fails after either direction fails or while output is [owed](Self::output_owed).
+    pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
+        self.transferable()?;
         self.plain.drain(..self.offset);
         // A handshake can take in application data before the first stream read.
         self.conn.recv_into(&mut self.plain);

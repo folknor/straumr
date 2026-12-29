@@ -191,16 +191,16 @@ too and select any extras such as `json` or `gzip`. `TlsConnector::agent`
 builds a complete agent:
 
 ```rust
-use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, ConfigError, RootCertStore, Trust}};
+use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore, Trust}};
 use ureq::Agent;
 
-fn agent() -> Result<Agent, ConfigError> {
+fn agent() -> Result<Agent, Box<dyn std::error::Error>> {
     let trust = Trust::roots(RootCertStore::mozilla())?;
     let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
     let settings = Agent::config_builder()
         // Without a deadline a silent peer can stall the TLS handshake indefinitely.
         .timeout_global(Some(std::time::Duration::from_secs(10)));
-    Ok(TlsConnector::new(&config)?.agent(straumr_tls::UreqRouting::Direct, settings))
+    Ok(TlsConnector::new(&config)?.agent(straumr_tls::UreqRouting::Direct, settings)?)
 }
 ```
 

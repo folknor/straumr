@@ -536,9 +536,7 @@ impl Driver {
         let failed = body.is_err();
         self.io.phase(Phase::Completion);
         let ctx = Context::new(self, transport(stream), !failed);
-        ctx.check()?;
-        let response = complete(body, &ctx)?;
-        ctx.check()?;
+        let response = ctx.finish(ctx.check().and_then(|()| complete(body, &ctx)))?;
         Ok((
             response,
             if failed {

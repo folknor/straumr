@@ -130,7 +130,6 @@ impl Lab {
 type Range = (Duration, Duration);
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    isolate::enter(args, None)?;
     let setting = args.choice("setting", &["resolver", "dns", "delay"])?;
     let connector = args.choice("connector", &["http", "direct", "connect"])?;
     let rounds = args.u64("rounds")?;
@@ -138,6 +137,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(args.reject(format!("--rounds {rounds}: 1 to {MAX_ROUNDS}")));
     }
 
+    isolate::enter(args, None)?;
     let mut phases = Phases::start(markers);
     let mut peer = Peer::start(DNS_DELAY)?;
     let ports = peer.ports;

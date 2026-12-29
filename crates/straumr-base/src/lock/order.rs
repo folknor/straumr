@@ -27,19 +27,21 @@ thread_local! {
 
 #[track_caller]
 pub(super) fn check<R: Rank>() {
+    let at = Location::caller();
     HELD.with(|held| {
         let bits = held.bits.get();
         if bits & !R::UNDER != 0 || bits != 0 && held.of.get().0() != TypeId::of::<R::Of>() {
-            violated(&format!("{} of {}", R::NAME, R::Of::OF), held);
+            violated(&format!("{} of {}", R::NAME, R::Of::OF), held, at);
         }
     });
 }
 
 #[track_caller]
 pub(super) fn nothing() {
+    let at = Location::caller();
     HELD.with(|held| {
         if held.bits.get() != 0 {
-            violated("code of others", held);
+            violated("code of others", held, at);
         }
     });
 }
@@ -47,8 +49,7 @@ pub(super) fn nothing() {
 /// The message is only an attempt. No panic hook, logger or observer is asked, which are code
 /// of others too, but somebody can have standard error locked.
 #[cold]
-#[track_caller]
-pub(super) fn violated(next: &str, held: &Held) -> ! {
+pub(super) fn violated(next: &str, held: &Held, at: &Location<'_>) -> ! {
     let bits = held.bits.get();
     let names = held.names.iter().enumerate();
     let names: Vec<_> = names
@@ -57,10 +58,7 @@ pub(super) fn violated(next: &str, held: &Held) -> ! {
         .collect();
     let (names, of) = (names.join(", "), held.of.get().1);
     // One best-effort write. A backtrace can itself need locks.
-    let message = format!(
-        "straumr: {next} with a lock held: {names} of {of}\nat {}\n",
-        Location::caller()
-    );
+    let message = format!("straumr: {next} with a lock held: {names} of {of}\nat {at}\n");
     end(std::io::stderr(), message.as_bytes())
 }
 

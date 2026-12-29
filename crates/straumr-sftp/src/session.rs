@@ -17,6 +17,36 @@ use crate::proto::{
     self, Decoder, Extension, Extensions, Hidden, Message, Name, Reply, Request, Status, StatusCode,
 };
 use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+/// A read can race the return of a single write. Keep its result independent
+/// of subsequent writes, including retries of the very same bytes.
+#[derive(Clone)]
+pub(crate) struct Arrival {
+    pub(crate) position: WriterPosition,
+    pub(crate) offer: Option<Arc<OnceLock<u64>>>,
+}
+
+impl Arrival {
+    pub(crate) fn known(confirmed: u64) -> Self {
+        Self {
+            position: WriterPosition {
+                confirmed,
+                possible: confirmed,
+            },
+            offer: None,
+        }
+    }
+    fn sent(&self, end: u64) -> Option<u64> {
+        if end > self.position.confirmed
+            && end <= self.position.possible
+            && let Some(result) = &self.offer
+        {
+            return result.get().copied();
+        }
+        Some(self.position.confirmed)
+    }
+}
 
 /// The writer can have handed the peer up to one more slice than it confirmed.
 #[derive(Clone, Copy)]
@@ -67,8 +97,10 @@ pub enum Answer {
     Data(Option<Vec<u8>>),
     /// A directory listing batch, or the end of the directory.
     Name(Option<Vec<Name>>),
-    /// A single pathname returned by realpath or readlink.
-    OneName(Vec<u8>),
+    /// The server's spelling of a path.
+    RealPath(crate::RemotePath),
+    /// Contents of a symbolic link.
+    ReadLink(crate::SymlinkTarget),
     /// File metadata.
     Attrs(Attrs),
     /// Filesystem statistics.
@@ -88,7 +120,14 @@ impl fmt::Debug for Answer {
                 .field(&data.as_ref().map(|bytes| Hidden(bytes.len())))
                 .finish(),
             Self::Name(names) => f.debug_tuple("Name").field(names).finish(),
-            Self::OneName(name) => f.debug_tuple("OneName").field(&Hidden(name.len())).finish(),
+            Self::RealPath(path) => f
+                .debug_tuple("RealPath")
+                .field(&Hidden(path.as_bytes().len()))
+                .finish(),
+            Self::ReadLink(path) => f
+                .debug_tuple("ReadLink")
+                .field(&Hidden(path.as_bytes().len()))
+                .finish(),
             Self::Attrs(attrs) => f.debug_tuple("Attrs").field(attrs).finish(),
             Self::StatVfs(stats) => f.debug_tuple("StatVfs").field(stats).finish(),
             Self::Limits(limits) => f.debug_tuple("Limits").field(limits).finish(),
@@ -112,8 +151,9 @@ impl<R> Clone for Call<'_, R> {
 }
 
 impl<'a, R> Call<'a, R> {
-    pub(crate) fn check_size(&self) -> Result<()> {
-        self.request.encode(0, &mut Vec::new())
+    pub(crate) fn check_size(&self, session: &Session) -> Result<()> {
+        self.request
+            .encode_bounded(0, &mut Vec::new(), session.request_limit)
     }
 
     /// Erase the result type for collections of different operations.
@@ -191,7 +231,8 @@ enum Expect {
     Handle,
     Data(u32),
     Name,
-    OneName,
+    RealPath,
+    ReadLink,
     Attrs,
     StatVfs,
     Limits,
@@ -222,7 +263,9 @@ impl Completion {
             + match &self.outcome {
                 Err(status) => status.message.len(),
                 Ok(Answer::Handle(handle)) => handle.as_bytes().len(),
-                Ok(Answer::Data(Some(data)) | Answer::OneName(data)) => data.len(),
+                Ok(Answer::Data(Some(data))) => data.len(),
+                Ok(Answer::RealPath(path)) => path.storage(),
+                Ok(Answer::ReadLink(path)) => path.as_bytes().len(),
                 Ok(Answer::Name(Some(names))) => names
                     .iter()
                     .map(|n| size_of_val(n) + n.filename.len() + n.attrs.extended_bytes())
@@ -243,8 +286,10 @@ impl Completion {
 pub struct Session {
     id: SessionId,
     decoder: Decoder,
+    request_limit: usize,
     /// Output handed over when the first byte of an unfinished frame arrived.
-    partial_sent: Option<u64>,
+    partial_sent: Option<Arrival>,
+    deferred: Option<Box<Message>>,
     output: Vec<u8>,
     written: usize,
     /// All bytes ever handed to the driver from `output`.
@@ -306,10 +351,12 @@ impl Session {
     pub(crate) fn numbered(id: SessionId) -> Self {
         let output = proto::init();
         Self {
+            request_limit: proto::MAX_PACKET,
             opening: output.len() as u64,
             id,
             decoder: Decoder::default(),
             partial_sent: None,
+            deferred: None,
             output,
             written: 0,
             sent: 0,
@@ -457,6 +504,18 @@ impl Session {
         self.queue(&close.request, close.expect, true).map(drop)
     }
 
+    pub(crate) fn apply_limits(&mut self, limits: Limits) {
+        self.request_limit = limits
+            .packet
+            .and_then(|n| usize::try_from(n.0.get()).ok())
+            .unwrap_or(proto::MAX_PACKET)
+            .min(proto::MAX_PACKET);
+    }
+
+    pub(crate) fn write_room(&self, handle_len: usize) -> usize {
+        Request::write_room(self.request_limit, handle_len)
+    }
+
     fn queue(
         &mut self,
         request: &Request<'_>,
@@ -481,7 +540,7 @@ impl Session {
             self.written = 0;
         }
         let id = self.free_id();
-        request.encode(id.0, &mut self.output)?;
+        request.encode_bounded(id.0, &mut self.output, self.request_limit)?;
         let end = OutputPosition(self.sent + self.output().len() as u64);
         let pending = Pending {
             expect,
@@ -507,32 +566,76 @@ impl Session {
 
     /// Process bytes from the server.
     ///
+    /// INIT or the corresponding request must have been handed over in full
+    /// before the first fragment of a reply.
     /// After an error the two sides no longer agree on the state of the
     /// connection, and the session refuses further input and requests.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<()> {
+    pub fn receive(&mut self, mut bytes: &[u8]) -> Result<()> {
+        self.receive_checked(&mut bytes, &Arrival::known(self.sent))
+    }
+
+    pub(crate) fn receive_at(
+        &mut self,
+        bytes: &mut &[u8],
+        arrival: &Arrival,
+    ) -> std::result::Result<(), ReceiveError> {
+        self.receive_checked(bytes, arrival).map_err(ReceiveError)
+    }
+
+    fn receive_checked(&mut self, bytes: &mut &[u8], arrival: &Arrival) -> Result<()> {
         if self.ended {
             return Err(Error::Disconnected);
         }
         let result = self
-            .receive_inner(bytes)
+            .receive_inner(bytes, arrival)
             .map_err(|error| error.in_session(self.id()));
         self.ended = result.is_err();
         result
     }
 
+    #[cfg(any(test, feature = "tokio"))]
     pub(crate) fn receive_input(&mut self, bytes: &[u8]) -> std::result::Result<(), ReceiveError> {
         self.receive(bytes).map_err(ReceiveError)
     }
 
-    fn receive_inner(&mut self, mut bytes: &[u8]) -> Result<()> {
-        while !bytes.is_empty() {
-            // Sending more between fragments cannot legitimize an early reply.
-            // A driver can also retract output that never reached its writer.
-            let sent = self.partial_sent.take().unwrap_or(self.sent).min(self.sent);
-            let Some(message) = self.decoder.next_message(&mut bytes)? else {
-                self.partial_sent = Some(sent);
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    fn receive_inner(&mut self, bytes: &mut &[u8], arrival: &Arrival) -> Result<()> {
+        if self.deferred.is_some()
+            && self
+                .partial_sent
+                .as_ref()
+                .and_then(|first| first.offer.as_ref())
+                .is_some_and(|offer| offer.get().is_none())
+        {
+            return Ok(());
+        }
+        while self.deferred.is_some() || !bytes.is_empty() {
+            let first = self.partial_sent.take().unwrap_or_else(|| arrival.clone());
+            let message = if let Some(saved) = self.deferred.take() {
+                *saved
+            } else if let Some(message) = self.decoder.next_message(bytes)? {
+                message
+            } else {
+                self.partial_sent = Some(first);
                 break;
             };
+            // A blocked write must not delay answers to earlier requests.
+            let end = match &message {
+                Message::Version { .. } => self.opening,
+                Message::Reply { id, .. } => match self.slots.get(&RequestId(*id)) {
+                    Some(Slot::Awaiting(pending)) => pending.end.0,
+                    _ => return Err(protocol(Violation::UnknownReply(*id))),
+                },
+            };
+            let Some(sent) = first.sent(end) else {
+                self.partial_sent = Some(first);
+                self.deferred = Some(Box::new(message));
+                break;
+            };
+            let sent = sent.min(self.sent);
             self.completed += 1;
             match message {
                 Message::Version {
@@ -541,6 +644,9 @@ impl Session {
                 } => {
                     if self.is_ready() {
                         return Err(protocol(Violation::SecondVersion));
+                    }
+                    if self.opening > sent {
+                        return Err(protocol(Violation::EarlyVersion));
                     }
                     if version != proto::kinds::PROTOCOL_VERSION {
                         return Err(protocol(Violation::Version(version)));
@@ -596,8 +702,16 @@ impl Session {
                     Answer::Name((!names.is_empty()).then_some(names))
                 }
                 (Reply::Attrs(attrs), Expect::Attrs) => Answer::Attrs(attrs),
-                (Reply::Name(mut names), Expect::OneName) if names.len() == 1 => {
-                    Answer::OneName(names.remove(0).filename)
+                (Reply::Name(mut names), Expect::RealPath | Expect::ReadLink)
+                    if names.len() == 1 =>
+                {
+                    let path = crate::RemotePath::from_server(names.remove(0).filename)
+                        .map_err(|_| protocol(Violation::BadPath(operation)))?;
+                    if pending.expect == Expect::ReadLink {
+                        Answer::ReadLink(crate::SymlinkTarget::from_path(path))
+                    } else {
+                        Answer::RealPath(path)
+                    }
                 }
                 (Reply::Extended(payload), Expect::StatVfs) => {
                     Answer::StatVfs(StatVfs::decode(&payload).map_err(extension)?)
@@ -610,7 +724,7 @@ impl Session {
                 {
                     Answer::Data(Some(data))
                 }
-                (Reply::Name(names), Expect::OneName) => {
+                (Reply::Name(names), Expect::RealPath | Expect::ReadLink) => {
                     return Err(mismatch(Mismatch::Names(names.len())));
                 }
                 (Reply::Data(data), Expect::Data(asked)) => {

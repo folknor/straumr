@@ -97,7 +97,7 @@ fn call(run: &mut Run<'_>, stream: &mut Stream, op: Op) -> bool {
             let asked = guarded(|| stream.request_key_update());
             run.settle();
             if let Some(Ok(())) = asked {
-                assert!(run.script.tls13);
+                assert_eq!(run.script.version, ProtocolVersion::TLSv1_3);
                 run.accepts(&before);
                 if run.witness.error.is_none() {
                     run.witness.request_key_update();
@@ -110,7 +110,7 @@ fn call(run: &mut Run<'_>, stream: &mut Stream, op: Op) -> bool {
                 && before.output.is_none()
             {
                 // It is only this call that is refused.
-                assert!(!run.script.tls13 && !before.refuses);
+                assert!(run.script.version == ProtocolVersion::TLSv1_2 && !before.refuses);
                 return false;
             }
             finished(asked, |came| run.output_came(&before, came))

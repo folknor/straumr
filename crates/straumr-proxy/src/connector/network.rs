@@ -87,6 +87,9 @@ pub enum Found {
     /// In order of preference. The port that was asked for replaces those in here. An
     /// empty list is a name that does not resolve.
     Addresses(Vec<SocketAddr>),
+    /// Complete local TCP endpoints in preference order, as supplied by
+    /// the HTTP resolver. SOCKS destinations still use the requested port.
+    Endpoints(Vec<SocketAddr>),
     /// [`Network::connect`] goes by the name. Not for a lookup that
     /// [needs an address](Lookup::purpose), which fails with this.
     ByName,
@@ -117,12 +120,18 @@ pub enum Coverage {
 #[derive(Clone, Debug)]
 pub(crate) struct Addresses(Vec<SocketAddr>);
 impl Addresses {
-    pub(crate) fn new(addresses: Vec<SocketAddr>, port: u16) -> Result<Self, DialError> {
-        let mut addresses = straumr_http::socket::Addresses::try_from(addresses)?.into_vec();
-        for address in &mut addresses {
-            address.set_port(port);
+    pub(crate) fn new(
+        mut addresses: Vec<SocketAddr>,
+        port: Option<u16>,
+    ) -> Result<Self, DialError> {
+        if let Some(port) = port {
+            for address in &mut addresses {
+                address.set_port(port);
+            }
         }
-        Ok(Self(addresses))
+        Ok(Self(
+            straumr_http::socket::Addresses::try_from(addresses)?.into_vec(),
+        ))
     }
     pub fn as_slice(&self) -> &[SocketAddr] {
         &self.0
@@ -419,7 +428,7 @@ impl Network for SystemNetwork {
             let observer = term.observer(ask.cutoff());
             let lookup = ask.context.resolve(ask.host(), ask.port(), &observer);
             let list = lookup.await?;
-            Ok(Found::Addresses(list))
+            Ok(Found::Endpoints(list))
         })
     }
     fn connect(&self, ask: Dial) -> Dialling {

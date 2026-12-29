@@ -121,6 +121,7 @@ pub fn percentiles(name: &str, times: &mut [Duration]) {
 /// `ws-peer`: the plan of `ws-messages`, from the other side.
 pub fn run(args: &mut Args) -> Outcome {
     let plan = Plan::parse(args)?;
+    args.finish()?;
     let mut socket = accept_one().map_err(|e| format!("the peer: {e}"))?;
     let mut answers = plan.answers();
     let checked = match plan.flow {
@@ -158,7 +159,8 @@ fn echo(plan: &Plan, socket: &mut TimedSocket, answers: &mut Answers) -> Result<
     let depth = plan.depth as u64;
     let warmup = plan.warmup() / depth;
     let rounds = plan.total() / depth;
-    let mut times = Vec::with_capacity(usize::try_from(rounds).map_err(|e| e.to_string())?);
+    let mut times =
+        Vec::with_capacity(usize::try_from(rounds - warmup).map_err(|e| e.to_string())?);
     for round in 0..rounds {
         let start = Instant::now();
         write(socket, &batch)?;

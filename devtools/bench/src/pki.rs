@@ -109,7 +109,8 @@ fn key_name(key: &AnyPublicKey) -> String {
 fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let path = args.path("crl")?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
     let der = read_fixture(&path)?;
     let entries = crl_entries(&der, &path)?;
     // One load before the window, so a CRL the store refuses fails here.
@@ -182,7 +183,8 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         "absent" => Case::Absent,
         _ => Case::Revoked,
     };
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
 
     // The leaf must be the one the case names: listed in the CRL exactly
     // when the case is `revoked`.
@@ -277,7 +279,8 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     else {
         return Err("expected chain-v1".into());
     };
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
 
     for (key, found, declared) in [
         ("roots", roots_der.len(), declared_roots),
@@ -316,7 +319,7 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     phases.close_window();
     phases.finish(report);
     report.put("count", count);
-    report.put("fixture", fixture);
+    report.text("fixture", fixture);
     report.put("outcome", "verified");
     report.put("roots", roots_der.len());
     report.put("chain_certs", chain.len());
@@ -337,7 +340,8 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let mut phases = Phases::start(markers);
     let path = args.path("key")?;
     let bits = args.u64("bits")?;
-    let count = args.u64("count")?;
+    let count = args.bounded("count", 1, u64::MAX)?;
+    args.finish()?;
     let pem =
         String::from_utf8(read_fixture(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
     let key = RsaPrivateKey::from_pkcs1_pem(&pem)

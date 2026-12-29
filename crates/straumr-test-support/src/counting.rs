@@ -8,9 +8,12 @@ use std::{
 
 #[derive(Debug, Clone, Copy)]
 pub struct Measured {
+    /// Successful allocations and reallocations on the measured thread.
     pub allocations: usize,
+    /// Largest positive net increase above the starting balance.
     pub peak_bytes: usize,
-    live: usize,
+    /// Signed change from successful operations on this thread, regardless of ownership.
+    pub net_bytes: i128,
     /// By the power of two that a size reaches.
     sizes: [usize; usize::BITS as usize],
 }
@@ -20,7 +23,7 @@ impl Default for Measured {
         Self {
             allocations: 0,
             peak_bytes: 0,
-            live: 0,
+            net_bytes: 0,
             sizes: [0; usize::BITS as usize],
         }
     }
@@ -67,9 +70,15 @@ pub fn measure<T>(work: impl FnOnce() -> T) -> (T, Measured) {
     (value, ACTIVE.get().unwrap())
 }
 
-/// The bytes allocated and not yet freed since the measurement under way began.
+/// Net increase for tests that keep all allocations and frees in scope.
+/// Use Measured::net_bytes when setup or another thread owns some of the bytes.
 pub fn live_bytes() -> usize {
-    ACTIVE.get().expect("no allocation measurement").live
+    ACTIVE
+        .get()
+        .expect("no allocation measurement")
+        .net_bytes
+        .try_into()
+        .expect("negative net allocation balance")
 }
 
 pub fn allocations(work: impl FnOnce()) -> usize {
@@ -85,26 +94,35 @@ fn record(size: usize, old: usize) {
                 *bucket = bucket.saturating_add(1);
             }
             // A test may free buffers it owned before counting started.
-            count.live = count.live.saturating_add(size).saturating_sub(old);
-            count.peak_bytes = count.peak_bytes.max(count.live);
+            count.net_bytes = count.net_bytes.saturating_add(size as i128 - old as i128);
+            count.peak_bytes = count
+                .peak_bytes
+                .max(usize::try_from(count.net_bytes.max(0)).unwrap_or(usize::MAX));
             active.set(Some(count));
         }
     });
+}
+
+fn allocated(result: *mut u8, size: usize, old: usize) -> *mut u8 {
+    if !result.is_null() {
+        record(size, old);
+    }
+    result
 }
 
 // SAFETY: forward each contract unchanged. The const thread-local has no
 // destructor and recording neither allocates nor panics.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size(), 0);
         // SAFETY: forwarded unchanged.
-        unsafe { System.alloc(layout) }
+        let result = unsafe { System.alloc(layout) };
+        allocated(result, layout.size(), 0)
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size(), 0);
         // SAFETY: forwarded unchanged.
-        unsafe { System.alloc_zeroed(layout) }
+        let result = unsafe { System.alloc_zeroed(layout) };
+        allocated(result, layout.size(), 0)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -114,9 +132,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record(size, layout.size());
         // SAFETY: forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, size) }
+        let result = unsafe { System.realloc(ptr, layout, size) };
+        allocated(result, size, layout.size())
     }
 }
 
@@ -147,6 +165,7 @@ impl Heap {
         self.count.load(SeqCst)
     }
 
+    /// Start before spawning workers, while heap activity is quiescent.
     pub fn begin(&self) -> usize {
         let base = self.current();
         self.peak.store(base, SeqCst);
@@ -221,4 +240,33 @@ fn large_allocations_have_distinct_buckets() {
     measured.sizes[rank(1 << 31)] = 1;
     assert_eq!(measured.at_least(1 << 31), 1);
     assert_eq!(measured.at_least(1 << 32), 0);
+}
+
+#[test]
+fn net_change_includes_frees_from_setup() {
+    ACTIVE.set(Some(Measured::default()));
+    record(64, 0);
+    record(0, 128);
+    record(96, 0);
+    let measured = ACTIVE.take().unwrap();
+    assert_eq!(measured.net_bytes, 32);
+    assert_eq!(measured.peak_bytes, 64);
+    assert_eq!(measured.allocations, 2);
+}
+
+#[test]
+fn failed_reallocation_leaves_the_balance_on_the_allocating_thread() {
+    ACTIVE.set(Some(Measured::default()));
+    record(64, 0);
+    assert!(allocated(std::ptr::null_mut(), 128, 64).is_null());
+    let freeing = std::thread::spawn(|| {
+        ACTIVE.set(Some(Measured::default()));
+        record(0, 64);
+        ACTIVE.take().unwrap()
+    })
+    .join()
+    .unwrap();
+    let allocating = ACTIVE.take().unwrap();
+    assert_eq!((allocating.allocations, allocating.net_bytes), (1, 64));
+    assert_eq!((freeing.allocations, freeing.net_bytes), (0, -64));
 }

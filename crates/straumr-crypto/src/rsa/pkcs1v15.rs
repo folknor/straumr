@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 impl RsaPublicKey {
     /// Whether the modulus is long enough for a PKCS#1 v1.5 signature with `D`. Signing
-    /// with a shorter one is [`Error::MessageTooLong`]. Whether that length is safe is
+    /// with a shorter one is [`Error::Pkcs1Capacity`]. Whether that length is safe is
     /// another question.
     pub fn fits_pkcs1v15<D: Pkcs1Digest>(&self) -> bool {
         emsa::pkcs1_fits::<D>(self.k)

@@ -275,7 +275,18 @@ pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> 
             | ErrorKind::GoAway(_)
             | ErrorKind::PingTimeout
     );
-    gone && loss.silent() && (loss.unprocessed() || method.is_idempotent())
+    // New methods recognized by http require a replay policy decision.
+    let repeatable = matches!(
+        *method,
+        Method::GET
+            | Method::HEAD
+            | Method::OPTIONS
+            | Method::TRACE
+            | Method::PUT
+            | Method::DELETE
+            | Method::QUERY
+    );
+    gone && loss.silent() && (loss.unprocessed() || repeatable)
 }
 
 impl Admitted {
@@ -633,10 +644,16 @@ mod tests {
                         Method::TRACE,
                         Method::PUT,
                         Method::DELETE,
+                        Method::QUERY,
                     ] {
                         assert_eq!(repeats(kind, loss, &method), silent);
                     }
-                    for method in [Method::POST, Method::PATCH] {
+                    for method in [
+                        Method::POST,
+                        Method::PATCH,
+                        "query".parse().unwrap(),
+                        "CUSTOM".parse().unwrap(),
+                    ] {
                         assert_eq!(repeats(kind, loss, &method), silent && unprocessed);
                     }
                 }

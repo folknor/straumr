@@ -27,14 +27,15 @@ impl<T: Transport> Connector<T> for TlsConnector {
         d: &ConnectionDetails,
         previous: Option<T>,
     ) -> Result<Option<Self::Out>, Error> {
-        let Some(t) = previous else { return Ok(None) };
-        if t.is_tls() {
-            return Ok(Some(t.boxed()));
-        }
         let role = self
             .proxy_resolver
             .as_ref()
             .map_or(UreqRole::Unknown, |resolver| resolver.role(d));
+        super::check_buffers(d.config, role)?;
+        let Some(t) = previous else { return Ok(None) };
+        if t.is_tls() {
+            return Ok(Some(t.boxed()));
+        }
         let Some((name, port)) = destination(d.uri).map_err(|e| e.at(role, UreqStage::Name))?
         else {
             return Ok(Some(t.boxed()));

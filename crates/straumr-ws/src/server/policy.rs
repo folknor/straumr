@@ -235,6 +235,7 @@ impl AcceptPolicy {
     }
 
     /// Removes the Host restriction, restoring the default of accepting any valid Host.
+    /// A trailing colon without a port still fails the Host check.
     #[must_use]
     pub fn any_host(mut self) -> Self {
         self.hosts = Default::default();
@@ -390,7 +391,7 @@ impl AcceptPolicy {
         }
         if !self
             .origins
-            .permits_on_transport(handshake.origin(), Some(authority), self.endpoint)
+            .permits_on_transport(handshake.origin(), authority, self.endpoint)
         {
             return Err(PolicyRefusal::Origin);
         }
@@ -509,6 +510,40 @@ mod tests {
             fields.push(("Origin", o.as_bytes()));
         }
         ServerHandshake::from_request(&crate::Method::GET, "/", fields).unwrap()
+    }
+
+    #[test]
+    fn empty_port_is_a_host_refusal() {
+        for host in ["chat.example:", "[::1]:"] {
+            let url = crate::WsUrl::parse(&format!("wss://{host}/")).unwrap();
+            assert_eq!(url.authority(), host.trim_end_matches(':'));
+            assert_eq!(url.port(), 443);
+            assert!(matches!(
+                crate::Destination::new(host, "/"),
+                Err(ConfigError::InvalidHost)
+            ));
+            let mut out = vec![1];
+            assert_eq!(
+                crate::ClientHandshake::with_nonce([0; 16]).write_request(host, "/", &mut out),
+                Err(ConfigError::InvalidHost)
+            );
+            assert_eq!(out, [1]);
+            assert_eq!(
+                AcceptPolicy::new().with_hosts(&[host]),
+                Err(ConfigError::HostEntry(0))
+            );
+            let request = handshake(host, None);
+            for policy in [
+                AcceptPolicy::new(),
+                AcceptPolicy::new().with_origins(OriginPolicy::any_origin()),
+                AcceptPolicy::new().with_hosts(&[url.authority()]).unwrap(),
+            ] {
+                assert_eq!(
+                    policy.check(&request),
+                    Err(RequestRefusal::Policy(PolicyRefusal::Host))
+                );
+            }
+        }
     }
 
     #[test]

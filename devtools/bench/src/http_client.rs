@@ -35,7 +35,6 @@ mod stale;
 mod stats;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
-use crate::network;
 use crate::process::{Process as Child, SpawnPeer as _};
 use futures_lite::{AsyncRead, AsyncWrite};
 use stats::{Snapshot, Span};
@@ -72,7 +71,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "http-client-peer" => return Some(peer::run(args)),
         _ => return None,
     };
-    Some(network::own(report).and_then(|()| bench(args, report, markers)))
+    Some(bench(args, report, markers))
 }
 
 /// Longer than any run.
@@ -359,7 +358,7 @@ impl Wire {
     }
 
     fn put(self, report: &mut Report) {
-        report.put("protocol", if self.h2 { "h2" } else { "h1" });
+        report.text("protocol", if self.h2 { "h2" } else { "h1" });
         report.put("tls", if self.tls { "yes" } else { "no" });
     }
 }

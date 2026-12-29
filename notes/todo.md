@@ -303,3 +303,68 @@ and changes that a report did not mention are missing here.
   documented assumptions, not checked in code.
 - [ ] SFTP: the limits of inherited stderr and of SSH's diagnostic wording are
   documented, not solved.
+
+## To evaluate: the round on `bugs.md` of 2026-12-29
+
+From the closing reports of the agents, who were asked for every change of behavior
+or public API. Not checked against the code.
+
+### Decisions for the owner
+
+- [ ] **TCP keepalive on OpenBSD, Haiku and Vita**: the default of 60 s now fails
+  there with `Unsupported`, where it was silently not set before. Turn it off by
+  default on those three?
+- [ ] **KIT-032** (`tooling.md`): a fuzz target that never returns needs a watchdog
+  from outside. The agent recommends a separate supervisor process, since a thread
+  would disturb the coverage counters.
+
+### Policy choices the agents made: agree?
+
+- [ ] Server: a failure to turn off linger is a setup failure, and is not counted in
+  `ServerStats::rejected()`.
+- [ ] SFTP: an invalid REALPATH or READLINK reply ends the session.
+- [ ] SFTP: the server's limit on handles is reported and not enforced.
+- [ ] SFTP: `Auth::Key` still lets more identities be added; now documented.
+- [ ] HTTP: port zero is refused in every `OriginHost`, also in a logical origin
+  used with a Unix socket.
+- [ ] HTTP: one dedicated thread per active blocking body reader, within the
+  existing admission limits.
+- [ ] Proxies: an ambiguous failed write of a password backs off, for forwarding and
+  CONNECT alike.
+- [ ] Proxies: if the clock panics while a back-off is set, the next login is
+  admitted at once.
+- [ ] TLS key log: 64 more records per batch, eight retries of an interrupted write,
+  the overflow is dropped. Appending needs read access; Unix locking is advisory.
+
+### Changes of public API
+
+- [ ] TLS: `TlsConnector::agent` returns `Result`. New `TlsStream::try_map_transport`,
+  `TlsCause::Closed` and `Time::unix_seconds`. `ServerIdentityAges` holds `i128`.
+- [ ] Crypto: `Pkcs1Capacity` and `PssCapacity` in place of misleading length errors.
+- [ ] Time: `deferred()`, `is_deferred()` and `Exchanged::Deferred`.
+- [ ] Diagnostics: `ProcessReportsDropped` and `ProxyPasswordBackoffSkipped`.
+- [ ] HTTP: `ErrorKind::ProxyDigestRenewalExhausted`. HTTP core:
+  `ClientConn::send_request_with_proxy_authorization`, and streamed body writers
+  accept `impl Output`.
+- [ ] Proxies: `Found::Endpoints`, `BlockingSetup` and `DigestRenewalExhausted`.
+- [ ] Server: `Cancelled::ProbeFailed`.
+- [ ] SFTP: typed calls return `RemotePath` and `SymlinkTarget` in place of
+  `Answer::OneName`. New `Violation::EarlyVersion`. `TransferLimits::write_bytes`
+  is an upper bound that can be zero.
+
+### Other changes of behavior
+
+- [ ] HTTP/2: the header-list setting accepts up to 54,526,208 bytes, before 16 MiB.
+- [ ] HTTP: a port that a resolver chose is kept on direct dials through either
+  connector. SOCKS keeps the requested port.
+- [ ] HTTP: a retired HTTP/1 connection no longer stops callers from sharing a dial.
+- [ ] Server: `worth_compressing` is not called when the client refuses identity.
+- [ ] Server: in-memory HTTP/2 exchanges no longer time out a source.
+- [ ] Server: `Vary` is merged, and keeps a wildcard as it is.
+- [ ] WebSocket: a direct authority with an empty port is refused, and the server
+  names `Host` as the reason.
+- [ ] WebSocket: a failed shutdown reports `WsCloseTimeout` exactly once.
+- [ ] SFTP: a listing may hold at most two dot entries; negotiated request-body
+  limits are enforced.
+- [ ] Bench: `ws-idle` is version 3 and rejects idle samples that may be mixed, so
+  older results do not compare.

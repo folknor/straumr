@@ -366,7 +366,11 @@ mod error_tests {
             )?)
         };
         assert_eq!(make().err(), Some(Error::Entropy(RngError::Unavailable)));
-        let short = straumr_crypto::rsa::Error::MessageTooLong;
+        let short = straumr_crypto::rsa::Error::PssCapacity {
+            available: 64,
+            digest: 32,
+            salt: 32,
+        };
         assert_eq!(Error::from(short), Error::Rsa(short));
     }
 

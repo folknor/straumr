@@ -209,7 +209,9 @@ impl Event {
             Self::ProxyPasswordRefused { route } => {
                 parts(Some(Client(route.connection)), (Warn, None))
             }
-            Self::ProxyLoginExhausted { route } | Self::ProxyPasswordBackoff { route, .. } => {
+            Self::ProxyLoginExhausted { route }
+            | Self::ProxyPasswordBackoffSkipped { route }
+            | Self::ProxyPasswordBackoff { route, .. } => {
                 parts(Some(Client(route.connection)), (Debug, None))
             }
             Self::ServerDrained {
@@ -373,6 +375,7 @@ impl Event {
             | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxySspiCleanupFailed { .. }
             | Self::ProxySettingsReadFailed { .. }
+            | Self::ProcessReportsDropped { .. }
             | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
             | Self::TlsInstalledRootsSkipped { .. }

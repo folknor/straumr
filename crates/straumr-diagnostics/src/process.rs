@@ -232,6 +232,10 @@ impl<P> Desk<P> {
             }),
             arrival: Signal::new(),
             mail: MailLock::new(Mail {
+                refused: None,
+                earlier: 0,
+                late: 0,
+                failed: 0,
                 untold: VecDeque::new(),
                 telling: false,
                 again: None,
@@ -704,7 +708,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "observer")]
-    fn reporter_refusals_are_told_in_order_when_it_starts() {
+    fn reporter_refusals_cannot_displace_the_original_report() {
         static DESK: Desk<Script> = Desk::new(PRODUCTION);
         // real-time: only a place to count from.
         let start = Instant::now();
@@ -717,7 +721,10 @@ mod tests {
         let post = || DESK.post(vec![event], start, |_| Err(refused()));
         let (again, immediate) = crate::gather(post);
         assert!(immediate.is_empty());
-        let again = DESK.post(Vec::new(), again.unwrap(), |_| Err(refused()));
+        let mut again = again;
+        for _ in 0..PRODUCTION.capacity {
+            again = DESK.post(Vec::new(), again.unwrap(), |_| Err(refused()));
+        }
         let mut run = None;
         let next = DESK.post(Vec::new(), again.unwrap(), |tell| {
             run = Some(tell);
@@ -729,7 +736,18 @@ mod tests {
             role: crate::ThreadRole::Report,
             kind: io::ErrorKind::PermissionDenied,
         };
-        assert_eq!(told, [event, failure, failure]);
+        assert_eq!(
+            told,
+            [
+                event,
+                failure,
+                Event::ProcessReportsDropped {
+                    reporter_refusals: PRODUCTION.capacity,
+                    outlives_kill: 0,
+                    stop_failed: 0,
+                }
+            ]
+        );
     }
 
     #[test]
@@ -778,9 +796,18 @@ mod tests {
         let many = (1..=DESK.policy.capacity + 1).map(late).collect();
         assert_eq!(DESK.post(many, again, |_| unreachable!()), None);
         let ((), told) = crate::gather(run.unwrap());
-        assert_eq!(told.len(), DESK.policy.capacity);
+        assert_eq!(told.len(), DESK.policy.capacity + 2);
+        assert_eq!(told[1], REPORTER.refusal(&refused()));
         assert_eq!(
-            (told[0], told[DESK.policy.capacity - 1]),
+            told[2],
+            Event::ProcessReportsDropped {
+                reporter_refusals: 0,
+                outlives_kill: 2,
+                stop_failed: 1,
+            }
+        );
+        assert_eq!(
+            (told[0], told[told.len() - 1]),
             (late(2), late(DESK.policy.capacity + 1))
         );
         assert!(!DESK.mail.lock().telling);

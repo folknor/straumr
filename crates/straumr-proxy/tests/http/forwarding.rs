@@ -236,7 +236,14 @@ fn only_success_proves_digest_and_only_one_stale_retry_is_allowed() {
                 }
             }
             for _ in 0..2 {
-                assert_eq!(send(), Err(ErrorKind::ProxyAuthenticationRejected));
+                assert_eq!(
+                    send(),
+                    Err(if replies == STALE {
+                        ErrorKind::ProxyDigestRenewalExhausted
+                    } else {
+                        ErrorKind::ProxyAuthenticationRejected
+                    })
+                );
             }
             assert_eq!(log.lock().unwrap().len(), replies.len());
             assert!(contains(&log, "proxy-authorization: Digest "));

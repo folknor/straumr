@@ -22,6 +22,7 @@ pub(crate) enum Lookup<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum RouteFault<'a> {
     Dial(DialTarget, DialStep, &'a DialError),
+    BlockingSetup(&'a io::Error),
     Stream(&'a io::Error),
     ProxyTls(Option<&'a io::Error>),
     Login,
@@ -66,6 +67,7 @@ impl Error {
                 step,
                 source,
             } => Route(R::Dial(*target, *step, source)),
+            Self::BlockingSetup(e) => Route(R::BlockingSetup(e)),
             Self::Io(e) | Self::NotReady(e) => Route(R::Stream(e)),
             Self::ProxyTls { source, .. } => Route(R::ProxyTls(Some(source))),
             Self::ProxyTlsSetup(_) => Route(R::ProxyTls(None)),
@@ -73,6 +75,7 @@ impl Error {
             | Self::AuthenticationRejected { .. }
             | Self::LoginDenied(_)
             | Self::LoginProvider(_)
+            | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted => Route(R::Login),
             Self::Refused { status } => Route(R::Refused(*status)),
             Self::Socks(reply) => Route(R::Socks(*reply)),
@@ -99,7 +102,7 @@ impl Error {
             Failure::Route(
                 R::Stream(_) | R::Refused(_) | R::Socks(_) | R::Closed | R::Protocol,
             ) => ConnectStep::Handshake,
-            Failure::Route(R::Invalid | R::Unsupported | R::Misuse)
+            Failure::Route(R::BlockingSetup(_) | R::Invalid | R::Unsupported | R::Misuse)
             | Failure::Internal
             | Failure::Invalid(_) => return None,
         })

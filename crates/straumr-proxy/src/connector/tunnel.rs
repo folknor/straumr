@@ -100,14 +100,9 @@ impl Tunnel {
         let stream = match self.inner {
             Inner::Plain(socket) => Blocking::Tcp(TimedSocket::new(socket.into_std()?)?),
             Inner::Tls(tls) => {
-                let (socket, conn, rest) = tls.into_parts()?;
-                Blocking::Tls {
-                    stream: Box::new(straumr_tls::TlsStream::new(
-                        TimedSocket::new(socket.socket.into_std()?)?,
-                        conn,
-                    )?),
-                    rest: io::Cursor::new(rest),
-                }
+                Blocking::Tls(Box::new(tls.try_map_transport(|socket| {
+                    TimedSocket::new(socket.socket.into_std()?)
+                })?))
             }
         };
         Ok(BlockingTunnel {
@@ -208,11 +203,7 @@ impl tokio::io::AsyncWrite for Tunnel {
 
 enum Blocking {
     Tcp(TimedSocket),
-    Tls {
-        stream: Box<straumr_tls::TlsStream<TimedSocket>>,
-        /// Tunnel bytes that were decrypted along with the proxy's reply.
-        rest: io::Cursor<Vec<u8>>,
-    },
+    Tls(Box<straumr_tls::TlsStream<TimedSocket>>),
 }
 /// A `Tunnel` for blocking code.
 ///
@@ -268,14 +259,14 @@ impl BlockingTunnel {
     fn timed(&mut self) -> &mut TimedSocket {
         match &mut self.stream {
             Blocking::Tcp(s) => s,
-            Blocking::Tls { stream, .. } => stream.get_mut(),
+            Blocking::Tls(stream) => stream.get_mut(),
         }
     }
     /// The TCP socket below any TLS.
     pub fn socket(&self) -> &TimedSocket {
         match &self.stream {
             Blocking::Tcp(s) => s,
-            Blocking::Tls { stream, .. } => stream.get_ref(),
+            Blocking::Tls(stream) => stream.get_ref(),
         }
     }
     /// Ends what is sent. An `https` proxy gets the rest of it and a `close_notify` first, and
@@ -292,7 +283,7 @@ impl BlockingTunnel {
             End::Failed(kind) => return Err((*kind).into()),
             End::Open | End::Begun => self.end = End::Begun,
         }
-        if let Blocking::Tls { stream, .. } = &mut self.stream {
+        if let Blocking::Tls(stream) = &mut self.stream {
             // It keeps its failure by itself.
             stream.close()?;
         }
@@ -324,10 +315,7 @@ impl io::Read for BlockingTunnel {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.stream {
             Blocking::Tcp(s) => s.read(buf),
-            Blocking::Tls { stream, rest } => match rest.read(buf)? {
-                0 => stream.read(buf),
-                n => Ok(n),
-            },
+            Blocking::Tls(stream) => stream.read(buf),
         }
     }
 }
@@ -339,13 +327,13 @@ impl io::Write for BlockingTunnel {
                 Err(io::ErrorKind::BrokenPipe.into())
             }
             Blocking::Tcp(s) => s.write(buf),
-            Blocking::Tls { stream, .. } => stream.write(buf),
+            Blocking::Tls(stream) => stream.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.stream {
             Blocking::Tcp(s) => s.flush(),
-            Blocking::Tls { stream, .. } => stream.flush(),
+            Blocking::Tls(stream) => stream.flush(),
         }
     }
 }
@@ -385,10 +373,7 @@ fn a_blocking_close_without_room_goes_on_later() {
         let near = TimedSocket::new(near).unwrap();
         let stream = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
         let mut tunnel = BlockingTunnel {
-            stream: Blocking::Tls {
-                stream: Box::new(stream),
-                rest: io::Cursor::default(),
-            },
+            stream: Blocking::Tls(Box::new(stream)),
             way: Box::new(Way {
                 route: RouteTaken::Direct,
                 #[cfg(feature = "http-connector")]

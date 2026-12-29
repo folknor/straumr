@@ -1,4 +1,4 @@
-use crate::waits::{News, NoRoom, Nothing, Recalled};
+use crate::waits::{Deferred, News, NoRoom, Nothing, Recalled};
 use std::{
     error::Error,
     fmt,
@@ -48,7 +48,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     if let Some(Over(source)) = error.downcast_ref() {
         return Some(Known::Around("Over", source));
     }
-    straumr_base::plain!(error; News, NoRoom, Nothing, Recalled)
+    straumr_base::plain!(error; Deferred, News, NoRoom, Nothing, Recalled)
 }
 
 /// Replacement kind when a timeout ends a stream for good. The wrapper

@@ -154,8 +154,8 @@ impl HttpConnector {
     /// Hand a 407 to the caller as the response, headers and body included, where
     /// it answers a request that was [forwarded](Self::forward_http). Without this
     /// such a request fails, as one always does after a 407 to a CONNECT: with
-    /// `ProxyAuthenticationRequired`, `ProxyAuthenticationRejected`, or what else
-    /// keeps the login from being made.
+    /// `ProxyAuthenticationRequired`, `ProxyAuthenticationRejected`,
+    /// `ProxyDigestRenewalExhausted`, or what else keeps the login from being made.
     ///
     /// The login is judged and a refusal is remembered all the same, and
     /// [`ProxyConnector::on_failure`] hears the error that it would have been. The
@@ -385,6 +385,7 @@ fn stage(error: &Error) -> ConnectStage {
 /// A failure on the forward path, where the HTTP client owns the request.
 pub(crate) fn http_error(error: ConnectError) -> HttpError {
     let kind = match error.error() {
+        Error::BlockingSetup(_) => ErrorKind::Local(LocalKind::Socket),
         Error::Entropy(_) => ErrorKind::Local(LocalKind::Random),
         Error::Misuse(_) | Error::Internal(_) => ErrorKind::Local(LocalKind::Invariant),
         Error::ProxyTlsSetup(_) | Error::OriginTlsSetup(_) => ErrorKind::TlsSetup,
@@ -401,6 +402,7 @@ pub(crate) fn http_error(error: ConnectError) -> HttpError {
         Error::ProxyTls { source, .. } => {
             return straumr_http::TlsFailure::new(TlsPeer::Proxy, source).with_plain_source(error);
         }
+        Error::DigestRenewalExhausted { .. } => ErrorKind::ProxyDigestRenewalExhausted,
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
         Error::AuthenticationRejected { .. } | Error::LoginDenied(_) => {
             ErrorKind::ProxyAuthenticationRejected

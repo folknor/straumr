@@ -36,5 +36,9 @@ fn main() -> io::Result<()> {
 
 #[test]
 fn seeds_and_regressions() -> io::Result<()> {
-    straumr_fuzz_engine::smoke(&targets(), Path::new(env!("CARGO_MANIFEST_DIR")))
+    straumr_fuzz_engine::smoke(
+        &targets(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        include_str!("../milestones.txt"),
+    )
 }

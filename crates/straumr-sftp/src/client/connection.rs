@@ -120,6 +120,7 @@ impl<T: Transport> Client<T> {
         } else {
             LimitNegotiation::Absent
         };
+        self.connection.session.apply_limits(self.limits());
         Ok(())
     }
 

@@ -225,7 +225,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         writes: &mut Writes<'_>,
     ) -> Res<()> {
-        let mut buf = vec![0; self.write_chunk()];
+        let mut buf = vec![0; self.write_chunk(handle)?];
         loop {
             writes.absorb(&mut self.connection.session);
             if writes.can_queue() {

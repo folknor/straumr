@@ -43,6 +43,8 @@ pub enum Cue {
     Interrupted,
     /// This side fails for good, whatever input is still unread.
     Fails(io::ErrorKind),
+    /// The simulated transport unwinds on this call.
+    Throw,
     /// This side is over for good: a read or a write comes to 0 bytes, and a flush or a close
     /// fails with [`WriteZero`](io::ErrorKind::WriteZero).
     Over,
@@ -64,6 +66,7 @@ pub enum Answer<T> {
     Yielded,
     Interrupted,
     Failed(io::Error),
+    Throw,
 }
 
 impl<T> Answer<T> {
@@ -79,6 +82,7 @@ impl<T> Answer<T> {
                 Poll::Pending
             }
             Self::Interrupted => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
+            Self::Throw => panic!("scripted transport panic"),
             Self::Failed(error) => Poll::Ready(Err(error)),
         }
     }
@@ -89,6 +93,7 @@ impl<T> Answer<T> {
             Self::Ready(done) => Ok(done),
             Self::Nothing | Self::PutOff | Self::Yielded => Err(io::ErrorKind::WouldBlock.into()),
             Self::Interrupted => Err(io::ErrorKind::Interrupted.into()),
+            Self::Throw => panic!("scripted transport panic"),
             Self::Failed(error) => Err(error),
         }
     }
@@ -328,6 +333,7 @@ impl Wire {
                 self.counts.interrupted += 1;
                 return Err(Answer::Interrupted);
             }
+            Cue::Throw => return Err(Answer::Throw),
             Cue::Fails(kind) => Some(kind),
             Cue::Over => None,
         };
@@ -505,6 +511,7 @@ mod tests {
             Answer::PutOff => Answer::PutOff,
             Answer::Yielded => Answer::Yielded,
             Answer::Interrupted => Answer::Interrupted,
+            Answer::Throw => Answer::Throw,
             Answer::Failed(error) => Answer::Failed(error),
         }
     }

@@ -173,9 +173,11 @@ impl Reply {
         Self::sse(Chunks::new(stream))
     }
 }
+pub(super) const MEDIA_TYPE: &str = "text/event-stream";
+
 fn event_stream() -> Response {
     Response::new(crate::FinalStatus::OK)
-        .header("content-type", "text/event-stream")
+        .header("content-type", MEDIA_TYPE)
         .header("cache-control", "no-cache, no-transform")
         .header("x-accel-buffering", "no")
 }

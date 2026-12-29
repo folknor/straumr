@@ -17,6 +17,24 @@ extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, end: *mut u8) {
     }
 }
 
+// The coverage CLI runs alone in its process. Registration's mutex cannot
+// stop instrumentation in a detached thread. Refuse counter access if a
+// target or its executor has left another task running.
+fn quiescent() {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let mut threads = std::fs::read_dir("/proc/self/task").expect("read coverage tasks");
+        threads
+            .next()
+            .expect("coverage thread")
+            .expect("read coverage thread");
+        assert!(
+            threads.next().is_none(),
+            "coverage requires all workers joined"
+        );
+    }
+}
+
 fn clear(modules: &[(usize, usize)]) {
     for &(start, len) in modules {
         // SAFETY: LLVM gave this range of writable, static counters. Its increments in this
@@ -78,20 +96,21 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new() -> std::io::Result<Self> {
         let modules = MODULES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        assert!(
-            !modules.is_empty(),
-            "coverage requires x86_64 Linux with glibc: start the run from the fuzz package's own directory"
-        );
+        if modules.is_empty() {
+            return Err(std::io::Error::other(
+                "coverage requires x86_64 Linux with glibc: start the run from the fuzz package's own directory",
+            ));
+        }
         let edges = modules.iter().map(|module| module.1).sum();
-        Self {
+        Ok(Self {
             modules,
             copy: vec![0; edges],
-        }
+        })
     }
 
     pub(crate) fn edges(&self) -> usize {
@@ -105,8 +124,10 @@ impl Counters {
         &mut self,
         run: impl FnOnce() -> Result<T, E>,
     ) -> Result<(T, &[u8]), E> {
+        quiescent();
         clear(&self.modules);
         let result = run()?;
+        quiescent();
         snapshot(&self.modules, &mut self.copy);
         Ok((result, &self.copy))
     }

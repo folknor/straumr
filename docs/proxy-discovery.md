@@ -525,6 +525,9 @@ for every target: settings of two sources are never combined.
     set), variables beginning with `HTTP_` are unavailable to mode `4`.
 - **NetworkManager** (`nmcli` across every active connection, so VPNs are
   checked):
+  - Methods are queried in batches of up to 64 profiles. If the output
+    cannot be matched to the active list, discovery checks those profiles
+    individually in order within the original deadline.
   - If a profile disappears between calls (exit code 10), discovery retries
     once from a fresh active list within the same deadline. A second such
     failure fails the read.
@@ -807,6 +810,9 @@ discovery in the machine's settings or set `SystemSettings::auto_detect` to
 
 `ProxyConnector::connect`, `connect_tokio`, and `connect_blocking` open a
 tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
+If local socket setup fails while making an established tunnel blocking,
+`connect_blocking` reports `Error::BlockingSetup` with the original I/O error
+on both direct and proxied routes.
 
 `ProxyConnector::with_limits` takes `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })`.
 Each tunnel handshake can read 128 KiB by default, including reconnections.
@@ -849,7 +855,10 @@ nothing, and sends a wrong password every time.
   the trust of the machine for proxies, origins and the servers of
   [PAC scripts](#whom-scripts-are-fetched-from). It returns the error of
   `SystemTrust::new()`, and the next call tries again. Where the trust is an installed
-  bundle, the first one that could be read is kept. To read it again, pass a new policy
+  bundle, the first one that could be read is kept. Concurrent callers wait
+  for the current load. A failure leaves the first environment snapshot in
+  place. Call `shared_system()` at startup to initialize both eagerly. To read
+  the trust again, pass a new policy
   to `ProxyConnector::shared().with_tls(policy)`, and with the `pac` feature to
   `with_pac_tls(policy)` as well.
 - `HttpConnector::shared_without_roots()` is that connector without TLS to proxies and
@@ -1075,7 +1084,10 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
 - A nonce can be renewed once (on `stale=true`, or after a previously proven
   nonce is challenged) before a request must succeed, across requests and
   connections. If the renewed nonce is also called stale, the login is marked
-  exhausted/refused unless an in-flight Digest request still succeeds.
+  exhausted until an in-flight Digest request succeeds or the entry is cleared.
+  `Error::DigestRenewalExhausted { remembered }` distinguishes the reply that
+  exhausted the renewal from a later attempt blocked locally. HTTP reports
+  `ErrorKind::ProxyDigestRenewalExhausted` for both.
 - While the connector remembers the Digest challenge, later requests never
   fall back to Basic. Clearing the entry or [evicting it to make room](#remembered-refusals)
   loses that preference.
@@ -1150,7 +1162,7 @@ connector lives, so [share one](#one-connector-for-the-program).
   connection has not failed: the refusal is in `Tunnel::earlier`, and the diagnostic event
   `ProxyPasswordRefused` comes for every password that is remembered as refused.
 - `ProxyConnector::check(&target)` fails early if
-  `connect` would end with a proxy whose credentials are remembered as refused (unless a
+  `connect` would end with a login blocked by refusal or exhausted Digest renewal (unless a
   `LoginProvider` logs in as someone else). It opens no connection to the
   target or its proxies. Route lookup can still run discovery, fetch a PAC
   script and make DNS queries. The resolver's lookup timeout applies.
@@ -1190,7 +1202,7 @@ given `(ProxyAddress, Credentials)`; other connections wait for a turn.
   and do not trigger backoff.
 - If an attempt with an unproven password ends without a complete answer after
   at least one byte of the credential-bearing message was taken by the
-  transport (or a write failed or panicked on a forwarded request, or a
+  transport (or a write failed or panicked, or a
   forwarded request received an early reply after a partial write),
   the next attempt waits longer: 2 s, 4 s, 8 s, ... up to
   `ProxyConnector::with_login_backoff` (default 64 seconds).
@@ -1199,7 +1211,10 @@ given `(ProxyAddress, Credentials)`; other connections wait for a turn.
   out neither proves the password nor records a refusal, even when the
   proxy received the entire head.
 - If the transport is known to have taken no bytes of the credential-bearing
-  message, no backoff is added.
+  message, no backoff is added. Pending and zero-byte writes alone add none.
+  If the login clock panics while setting a delay, the turn is released
+  immediately and `ProxyPasswordBackoffSkipped` reports the missed delay.
+  The attempt still counts toward the next delay.
 - Once proven, connections no longer wait on each other and silence does not
   add backoff. Connections through a SOCKS 5 proxy that chooses no-auth,
   SOCKS 4/4a users, custom `Proxy-Authorization` headers, and providers that do

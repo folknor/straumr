@@ -1,6 +1,6 @@
 //! What the peer counts, and the latencies of the callers.
 
-use crate::common::{Failure, Report, millis};
+use crate::common::{Failure, Report};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,7 @@ impl Span {
     /// The peer shares the measuring process's kernel tick rate.
     pub fn put_cpu(&self, report: &mut Report) -> crate::common::Outcome {
         let seconds = (self.to.at - self.from.at).as_secs_f64();
+        // The peer is a child on the same host, so both processes share AT_CLKTCK.
         let busy = self.get("cpu_ticks") as f64 / straumr_bench::procfs::tick_rate()?;
         report.put("peer_cores", format!("{:.2}", busy / seconds.max(1e-9)));
         Ok(())
@@ -236,10 +237,12 @@ impl Latencies {
     pub fn put(mut self, report: &mut Report, prefix: &str) {
         self.0.sort_unstable();
         for (name, q) in [("p50", 500), ("p99", 990), ("max", 1000)] {
-            let ns = crate::common::quantile(&self.0, q).copied().unwrap_or(0);
+            let Some(ns) = crate::common::quantile(&self.0, q) else {
+                return;
+            };
             report.put(
                 &format!("{prefix}{name}_us"),
-                millis(Duration::from_nanos(ns.saturating_mul(1000))),
+                format!("{}.{:03}", ns / 1000, ns % 1000),
             );
         }
     }

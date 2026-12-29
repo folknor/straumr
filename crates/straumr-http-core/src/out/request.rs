@@ -338,16 +338,28 @@ impl Request {
         self.add_field(crate::FieldSection::Generated, name, value.as_ref())
     }
 
+    fn check_field(&self, name: &str, value: &[u8]) -> Result<bool, UsageError> {
+        let host = check_request_field(name, value, self.has_host)?;
+        if self.method == Method::TRACE && crate::fields::trace_credential(name.as_bytes(), false) {
+            return Err(UsageError::TraceCredential);
+        }
+        Ok(host)
+    }
+
+    pub(crate) fn check_proxy_authorization(&self, value: &[u8]) -> Result<usize, UsageError> {
+        let name = crate::fields::PROXY_AUTHORIZATION;
+        self.check_field(name, value)
+            .and_then(|_| {
+                crate::wire::field_layout(self.fields().len(), name.len(), value.len(), usize::MAX)
+            })
+            .map(|(_, end)| end - self.fields().len())
+            .map_err(|error| error.at(crate::FieldSection::Generated, self.generated as usize))
+    }
+
     fn add_field(mut self, section: crate::FieldSection, name: &str, value: &[u8]) -> Self {
         if self.error.is_none() {
-            match check_request_field(name, value, self.has_host) {
+            match self.check_field(name, value) {
                 Err(e) => self.error = Some(e),
-                Ok(_)
-                    if self.method == Method::TRACE
-                        && crate::fields::trace_credential(name.as_bytes(), false) =>
-                {
-                    self.error = Some(UsageError::TraceCredential);
-                }
                 Ok(host) => {
                     self.error = self.fields.push(name, value).err();
                     self.has_host |= host;
@@ -602,6 +614,36 @@ impl fmt::Debug for Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_proxy_authorization_obeys_generated_field_checks() {
+        use crate::ClientConn;
+        let name = crate::fields::PROXY_AUTHORIZATION;
+        for (method, value) in [(Method::TRACE, "secret"), (Method::GET, "bad\r\nvalue")] {
+            let request = Request::new(method, "http://a/").generated_header("host", "a");
+            let expected = request
+                .clone()
+                .generated_header(name, value)
+                .validate()
+                .unwrap_err();
+            let mut out = Vec::new();
+            let result = ClientConn::new().send_request_with_proxy_authorization(
+                &request,
+                value.as_bytes(),
+                &mut out,
+            );
+            assert_eq!(result, Err(expected));
+            assert!(out.is_empty());
+        }
+        let request = Request::post("http://a/")
+            .header("host", "a")
+            .body(b"abc".to_vec());
+        let mut out = Vec::new();
+        ClientConn::new()
+            .send_request_with_proxy_authorization(&request, b"Basic dTpw", &mut out)
+            .unwrap();
+        assert!(out.ends_with(b"proxy-authorization: Basic dTpw\r\n\r\nabc"));
+    }
 
     #[test]
     fn forwarding_does_not_expand_compact_expectations() {

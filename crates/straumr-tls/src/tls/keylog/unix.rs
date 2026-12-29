@@ -12,6 +12,7 @@ pub(super) fn open_private(
     // Check new and existing files alike on the open handle.
     let uid = rustix::process::geteuid().as_raw();
     let f = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create_new(mode == KeyLogMode::CreateNew)
         .mode(PRIVATE_MODE)

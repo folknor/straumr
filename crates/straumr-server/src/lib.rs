@@ -331,6 +331,8 @@ pub struct TcpOptions {
     /// seconds, a little over nine hours, since Linux takes no more. The
     /// interval between probes is the system default on Unix and one second
     /// on Windows.
+    /// A finite setting fails as unsupported on OpenBSD, Haiku and Vita.
+    /// An OS error setting the idle time can leave probes enabled.
     pub keepalive: Duration,
     /// On Linux and Android, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,

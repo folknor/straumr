@@ -78,6 +78,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let seconds = args.bounded("seconds", 1, 600)?;
     let deadline = args.choice("deadline", &["no", "yes"])? == "yes";
+    args.finish()?;
+    crate::network::own(report)?;
     let observation = Duration::from_secs(seconds);
     // The held request takes one of the opened connections.
     let opened = connections + u64::from(deadline);
@@ -161,7 +163,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     peer.finish()?;
     phases.finish(report);
 
-    report.put("protocol", wire.name());
+    report.text("protocol", wire.name());
     report.put("connections", connections);
     report.put("deadline", if deadline { "yes" } else { "no" });
     report.put("connections_dialed", dialed_total);

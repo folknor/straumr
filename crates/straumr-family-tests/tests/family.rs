@@ -31,7 +31,7 @@ fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
         tls::Trust::roots(roots).unwrap(),
     );
     let tls = TlsConnector::new(&tls.build().unwrap()).unwrap();
-    tls.agent(straumr_tls::UreqRouting::Direct, config)
+    tls.agent(straumr_tls::UreqRouting::Direct, config).unwrap()
 }
 
 fn app() -> App {

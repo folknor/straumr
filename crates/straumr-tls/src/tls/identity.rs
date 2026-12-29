@@ -53,8 +53,10 @@ pub enum SigningKey {
     /// `0x0809` rsa_pss_pss_sha256, `0x0403` ecdsa_secp256r1_sha256), most-preferred
     /// first. What does not fit the key of the leaf is dropped, so an RSA signer may
     /// list both PSS families. The endpoint signs with the first one that its policy
-    /// permits and the peer offered; the handshake fails if there is none. TLS 1.2
-    /// cannot wait for such a signature, so it is off with this key.
+    /// permits and the peer offered. Without a match a server cannot sign and
+    /// fails the handshake. A client sends an empty certificate list, so the
+    /// handshake can still succeed if client authentication is optional.
+    /// TLS 1.2 cannot wait for such a signature, so it is off with this key.
     External {
         /// IANA `SignatureScheme` code points the key can produce, preferred
         /// first.

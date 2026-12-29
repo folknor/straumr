@@ -1,12 +1,10 @@
 //! The command line of a fuzz package, and all that it says on stdout.
 //! `devtools/fuzz-runner/fuzz_runner.py` reads the names of `--list` and the last word on a run.
 
-use std::{
-    collections::hash_map::RandomState, fs, hash::BuildHasher, io, path::Path, time::Duration,
-};
+use std::{collections::hash_map::RandomState, hash::BuildHasher, io, path::Path, time::Duration};
 
 use crate::{
-    corpus::minimise,
+    corpus::{guard, minimise, read},
     execution::{check_seeds, run_other},
     run::{End, Progress, Report, fuzz},
     target::{Target, check_targets},
@@ -29,9 +27,11 @@ fn verdict(name: &str, report: &Report) -> String {
     } = report;
     let status = match end {
         End::Failed { failed, saved } => {
-            return format!(
-                "{name}: FAILED after {runs} runs, the last {failed}, input in {saved}"
-            );
+            let artifact = match saved {
+                Ok(path) => format!("input in {path}"),
+                Err(error) => format!("could not save input: {error}"),
+            };
+            return format!("{name}: FAILED after {runs} runs, the last {failed}, {artifact}");
         }
         End::Passed => "passed".to_owned(),
         End::Expired { left, initial } => {
@@ -49,12 +49,28 @@ fn verdict(name: &str, report: &Report) -> String {
     )
 }
 
+// One bounded record for the runner. Human diagnostics can change independently of the tag.
+fn terminal(name: &str, seed: u64, tag: &str, detail: &str) {
+    let detail: String = detail
+        .chars()
+        .take(4096)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    println!("@fuzz-v1\t{name}\t{seed}\t{tag}\t{detail}");
+}
+
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
 /// `BINARY TARGET SECONDS [SEED]`, `BINARY minimise TARGET`, or
 /// `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
     check_targets(targets)?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| io::Error::other("arguments must be Unicode"))
+        })
+        .collect::<io::Result<_>>()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let find = |name: &str| {
         targets
@@ -65,20 +81,23 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
     let number = |s: &str| s.parse::<u64>().map_err(io::Error::other);
     match args[..] {
         ["--list"] => {
+            println!("max-seconds:{MAX_SECONDS}");
             for target in targets {
                 println!("target:{}", target.name);
             }
             Ok(())
         }
         ["minimise", name] => {
-            let pass = minimise(root, find(name)?)?;
+            let target = find(name)?;
+            let _guard = guard(root)?;
+            let pass = minimise(root, target)?;
             println!("{name}: removed {} of {} inputs", pass.removed, pass.of);
             Ok(())
         }
         ["replay", name, file] => {
             let target = find(name)?;
             let stated = check_seeds(target, &(target.seeds)())?;
-            let ran = run_other(target, &stated, &fs::read(file)?)
+            let ran = run_other(target, &stated, &read(Path::new(file))?)
                 .map_err(|failed| io::Error::other(format!("{name}: {file} {failed}")))?;
             println!("{name}: passed, reached {:?}", ran.marks);
             Ok(())
@@ -97,15 +116,40 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                 None => RandomState::new().hash_one(name),
             };
             eprintln!("{name}: seed={random}");
-            let report = fuzz(root, target, time, random, |progress| {
-                let Progress {
-                    runs,
-                    inputs,
-                    reached,
-                } = progress;
-                println!("{name}: {runs} runs, {inputs} inputs, {reached} edges");
-            })?;
-            println!("{}", verdict(name, &report));
+            let report = guard(root).and_then(|_guard| {
+                fuzz(root, target, time, random, |progress| {
+                    let Progress {
+                        runs,
+                        inputs,
+                        reached,
+                    } = progress;
+                    println!("{name}: {runs} runs, {inputs} inputs, {reached} edges");
+                })
+            });
+            let report = match report {
+                Ok(report) => report,
+                Err(error) => {
+                    terminal(
+                        name,
+                        random,
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            "seeds"
+                        } else {
+                            "error"
+                        },
+                        &error.to_string(),
+                    );
+                    return Err(error);
+                }
+            };
+            let description = verdict(name, &report);
+            println!("{description}");
+            let tag = match report.end {
+                End::Passed => "passed",
+                End::Expired { .. } => "expired",
+                End::Failed { .. } => "failed",
+            };
+            terminal(name, random, tag, &description);
             if !matches!(report.end, End::Passed) {
                 std::process::exit(1);
             }
@@ -130,7 +174,7 @@ mod tests {
     use super::*;
     use crate::execution::{Failed, Failure};
 
-    /// The runner knows a verdict by these words.
+    /// The human description is retained in the log.
     #[test]
     fn a_verdict_says_what_the_runner_reads() {
         let said = |end| {
@@ -171,7 +215,10 @@ mod tests {
             };
             let saved = "artifacts/t/1".to_owned();
             assert_eq!(
-                said(End::Failed { failed, saved }),
+                said(End::Failed {
+                    failed,
+                    saved: Ok(saved)
+                }),
                 format!("t: FAILED after 7 runs, the last {words} (6s), input in artifacts/t/1")
             );
         }

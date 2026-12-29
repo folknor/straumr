@@ -44,6 +44,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let packet = args.string("packet")?;
     let offset = args.choice("offset", &["aligned", "straddle"])?;
     let bytes = args.u64("bytes")?;
+    args.finish()?;
     if !(64..=1024 * 1024).contains(&feed) {
         return Err(args.reject(format!("--feed {feed}: expected 64 to 1048576 bytes")));
     }

@@ -37,6 +37,7 @@ const MAX_CONNECTIONS: usize = 8192;
 pub fn run(args: &mut Args) -> Outcome {
     let wire = Wire::parse(args)?;
     let send_continue = args.choice("continue", &["no", "yes"])? == "yes";
+    args.finish()?;
     let addr = match wire {
         Wire::H1 => h1()?,
         Wire::H2 => h2(send_continue)?,

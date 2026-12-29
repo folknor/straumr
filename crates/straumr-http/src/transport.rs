@@ -408,6 +408,10 @@ mod policy_tests {
         use straumr_http_core::Scheme;
         for (scheme, default) in [(Scheme::Http, 80), (Scheme::Https, 443)] {
             for host in ["example.test", "[::1]"] {
+                let zero = format!("{host}:0");
+                assert!(OriginHost::from_parts(scheme, &zero, "/").is_err());
+                let url = Url::parse(&format!("{}://{zero}/", scheme.as_str())).unwrap();
+                assert!(OriginHost::from_url(url).is_err());
                 for port in [None, Some(default), Some(4444)] {
                     let authority = port.map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
                     let url = Url::parse(&format!("{}://{authority}/", scheme.as_str())).unwrap();

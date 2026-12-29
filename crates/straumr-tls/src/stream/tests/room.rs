@@ -2,6 +2,27 @@
 use super::*;
 use straumr_time::{Bound, Exchanged, Operation, Step, exchange, without_waiting};
 
+#[test]
+fn deferred_calls_leave_both_directions_open() {
+    let mut stream = open(TLS13);
+    stream.get_mut().say(b"answer");
+    stream.get_mut().cues(READ, [(1, Cue::Deferred)]);
+    let mut buf = [0; 6];
+    assert!(straumr_time::is_deferred(
+        &stream.read(&mut buf).unwrap_err()
+    ));
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"answer");
+
+    stream.get_mut().room = 0;
+    assert_eq!(stream.write(b"once").unwrap(), 4);
+    stream.get_mut().room = usize::MAX;
+    stream.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
+    assert!(straumr_time::is_deferred(&stream.flush().unwrap_err()));
+    stream.flush().unwrap();
+    assert_eq!(stream.get_mut().peer.recv(), b"once");
+}
+
 /// Whatever the peer sends, one wait for room is all there is, and none for input.
 #[test]
 fn a_read_without_room_takes_what_is_there_and_does_not_wait() {

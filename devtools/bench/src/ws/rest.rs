@@ -154,6 +154,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let read_timeout = args.u64("read-timeout")?;
     let ping_interval = args.u64("ping-interval")?;
     let seconds = args.bounded("seconds", 2, 600)?;
+    args.finish()?;
+    crate::network::own(report)?;
 
     let mut phases = Phases::start(markers);
     let mut peer = Peer::start("ws-blocking-peer", &quiet.args())?;
@@ -301,6 +303,7 @@ struct Seen {
 /// traffic, the next one ends it, and the end of the input ends the connections.
 pub fn peer(args: &mut Args) -> Outcome {
     let quiet = Quiet::parse(args)?;
+    args.finish()?;
     let (tell, told) = watch::channel(Phase::Waiting);
     let input = std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();

@@ -239,12 +239,12 @@ fn raw_private_roundtrips_against_raw_public() {
     let n_be = key.public.n.to_be_bytes(k).unwrap();
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &n_be),
-        Err(Error::MessageTooLong)
+        Err(Error::RawInputOutOfRange)
     );
-    assert_eq!(raw_public(pk, &n_be), Err(Error::MessageTooLong));
+    assert_eq!(raw_public(pk, &n_be), Err(Error::RawInputOutOfRange));
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &vec![0xff; k]),
-        Err(Error::MessageTooLong)
+        Err(Error::RawInputOutOfRange)
     );
     let n_minus_1 = key
         .public
@@ -259,9 +259,9 @@ fn raw_private_roundtrips_against_raw_public() {
     wide[k] = 1;
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &wide),
-        Err(Error::InvalidLength)
+        Err(Error::RawInputTooWide)
     );
-    assert_eq!(raw_public(pk, &wide), Err(Error::InvalidLength));
+    assert_eq!(raw_public(pk, &wide), Err(Error::RawInputTooWide));
 }
 
 /// A key whose `d` fails the fault check on both paths reports
@@ -413,7 +413,17 @@ fn no_signature_is_made_without_randomness() {
     let failed = Err(Error::Entropy(RngError::Os(5)));
     let mut dry = Dry(0);
     let signed = Pss::sign_with_salt(&key, b"m", &[7; 300], &mut dry);
-    assert_eq!((signed, dry.0), (Err(Error::MessageTooLong), 0));
+    assert_eq!(
+        (signed, dry.0),
+        (
+            Err(Error::PssCapacity {
+                available: 256,
+                digest: 32,
+                salt: 300
+            }),
+            0
+        )
+    );
     let signed = Pss::sign_with_salt(&key, b"m", &[7; 32], &mut dry);
     assert_eq!((signed, dry.0), (failed.clone(), 1));
     let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut dry);

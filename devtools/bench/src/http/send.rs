@@ -111,6 +111,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         _ => BodyKind::None,
     };
     let requests = args.u64("requests")?;
+    args.finish()?;
+    crate::network::own(report)?;
     if requests == 0 {
         return Err(args.reject("--requests must be positive"));
     }
@@ -137,7 +139,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     drop(client);
     peer.finish()?;
     phases.finish(report);
-    report.put("protocol", wire.name());
+    report.text("protocol", wire.name());
     report.put("headers", fields);
     report.put("body", body.name());
     let body_bytes = if body == BodyKind::None {

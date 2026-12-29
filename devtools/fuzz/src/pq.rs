@@ -19,7 +19,7 @@ use straumr_tls::{
         ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
         RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
     },
-    x509::{Certificate, Time, Validity},
+    x509::Certificate,
 };
 
 pub(super) const TARGETS: &[Target] = &[
@@ -111,12 +111,7 @@ struct Fixture {
     containers: [Vec<u8>; 5],
 }
 
-fn validity() -> Validity {
-    Validity::new(
-        Time::utc_checked(2024, 1, 1, 0, 0, 0).expect("valid fixture date"),
-        Time::utc_checked(2044, 1, 1, 0, 0, 0).expect("valid fixture date"),
-    )
-}
+use crate::fixtures::{now, validity};
 
 static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
     use ParameterSet::{MlDsa44, MlDsa65, MlDsa87};
@@ -252,7 +247,7 @@ static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
         Trust::roots(roots).unwrap(),
     )
     .server_name("localhost")
-    .verification_time(Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date"))
+    .verification_time(now())
     .rng(Arc::new(Fixed))
     .build()
     .unwrap();
@@ -260,7 +255,7 @@ static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
         ServerPolicy::private_with(exchange, auth).cipher_suites(&suites),
         id,
     )
-    .verification_time(Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date"))
+    .verification_time(now())
     .rng(Arc::new(Fixed))
     .build()
     .unwrap();

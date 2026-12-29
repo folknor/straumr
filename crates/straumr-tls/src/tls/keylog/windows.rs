@@ -37,9 +37,9 @@ use windows_sys::{
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-            GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
+            FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, GetVolumeInformationByHandleW,
+            OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
         },
         System::SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
@@ -205,9 +205,9 @@ fn open_or_create(path: &VerbatimPath, user: &User, mode: KeyLogMode) -> io::Res
         CreateFileW(
             path.0.as_ptr(),
             // Without FILE_WRITE_DATA every write goes to the end.
-            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-            // As the standard library opens files, for whoever reads the log as it grows.
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_APPEND_DATA | FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            // Allow live readers but exclude other writers and replacement.
+            FILE_SHARE_READ,
             &raw const attributes,
             match mode {
                 KeyLogMode::Append => OPEN_EXISTING,

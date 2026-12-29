@@ -254,6 +254,7 @@ fn read(driver: Driver, tls: &mut Tls, data: &mut [u8]) -> io::Result<()> {
 /// `tls-idle-peer`: the other ends. Uses blocking streams throughout.
 pub fn peer(args: &mut Args) -> Outcome {
     let shared = Shared::take(args)?;
+    args.finish()?;
     let config = shared.end(!shared.client)?;
     let socket = std::io::stdin()
         .as_fd()
@@ -448,6 +449,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             words.push((name, value));
         }
     }
+    args.finish()?;
     let mut phases = Phases::start(markers);
     let shared = Shared::take(&mut Args::parse(
         &words

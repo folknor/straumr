@@ -83,7 +83,7 @@ mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::{
-    Secured, TlsConnector, UreqFailure, UreqReport, UreqRole, UreqRouting, UreqStage,
+    Secured, TlsConnector, UreqBuffer, UreqFailure, UreqReport, UreqRole, UreqRouting, UreqStage,
 };
 pub use roots::{
     CertSha256, InvalidFingerprint, PemRoots, PemRootsError, RootsError, SkippedPem, SpkiSha256,

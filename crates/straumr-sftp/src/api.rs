@@ -42,7 +42,7 @@ macro_rules! shared_methods {
         pub fn transfer_limits(&self) -> crate::TransferLimits {
             crate::TransferLimits {
                 read_bytes: self.client.read_chunk(),
-                write_bytes: self.client.write_chunk(),
+                write_bytes: self.client.write_ceiling(0),
                 requests: self.client.window(),
             }
         }
@@ -116,7 +116,7 @@ macro_rules! shared_methods {
             $run!(self.client, exists(path.borrow()))
         }
 
-        /// The absolute form of a path. `.` gives the starting directory.
+        /// The server's canonical spelling, which may be relative. `.` gives the starting directory.
         pub $($async)? fn real_path(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::RemotePath> {
             $run!(self.client, real_path(path.borrow()))
         }

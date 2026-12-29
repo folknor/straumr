@@ -108,8 +108,8 @@ values can be returned too.
 - `OpenOptions` (`read`, `write`, `read_write`, `create_new`, `truncate`,
   `append`), `Mode::new`, `PathPair`, and `SymlinkTarget` cover file operations
   and links.
-- Transfers are pipelined (`read`, `write`, `download`, `upload`,
-  `upload_atomic`). By default a download with a reported size checks it and
+- `read`, `download`, `upload`, `upload_with` and `upload_atomic` pipeline requests.
+  For an open file, `write_at` waits for each chunk's reply. By default a download with a reported size checks it and
   any reported modification time again at the end. Early EOF or a difference
   gives `Error::Changed`. A required field disappearing gives
   `Error::Unsupported`. Without an initial size, or with `Length::UntilEof`,
@@ -125,10 +125,28 @@ values can be returned too.
 
 ### Unconfirmed changes and dropped futures
 
-Nothing is retried automatically. If the session ends after a mutating request
-was sent and before its reply arrived, the crate returns `Error::Unconfirmed`
-(or `Error::CommitUnknown` if the rename in `upload_atomic` was lost in flight),
-and `interrupted_upload` reports any leftover temporary file. `CommitUnknown` also
+Nothing is retried automatically. If the session ends before a sent change
+such as a `write_at` chunk is answered, look for `Error::Unconfirmed` in the
+error chain. Upload data and operations on an atomic upload's temporary file
+are exceptions.
+
+For upload data, `upload_with` updates the caller's `UploadCheckpoint`.
+Its `offset()` is the acknowledged prefix. More bytes may have reached the
+server. Plain `upload` discards its private checkpoint.
+
+```rust,no_run
+use straumr_sftp::{RemotePath, Result, Sftp, UploadCheckpoint, UploadOptions};
+
+fn send(sftp: &mut Sftp, path: &RemotePath, data: &[u8]) -> Result<u64> {
+    let mut checkpoint = UploadCheckpoint::default();
+    let result = sftp.upload_with(path, data, &UploadOptions::default(), &mut checkpoint);
+    eprintln!("Acknowledged {} bytes", checkpoint.offset());
+    result
+}
+```
+
+For `upload_atomic`, check `interrupted_upload()` for a leftover temporary
+file. An unanswered final rename gives `Error::CommitUnknown`. This error also
 means that the server refused the rename but then had no temporary file to remove,
 so the target may have been replaced all the same.
 

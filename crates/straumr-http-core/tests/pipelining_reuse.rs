@@ -101,6 +101,24 @@ fn test_pipelining_refuses_unsafe_requests() {
     ));
 
     let limits = Limits::new().try_with_pipeline_depth(4).unwrap();
+    for (token, allowed) in [
+        ("QUERY", true),
+        ("query", false),
+        ("QuErY", false),
+        ("CUSTOM", false),
+    ] {
+        let request = Request::new(token.parse().unwrap(), "/").header("host", "a");
+        let ordinary = get("/");
+        for (first, second) in [(&request, &ordinary), (&ordinary, &request)] {
+            let mut conn = ClientConn::with_limits(limits);
+            conn.send_request(first, &mut out).unwrap();
+            assert_eq!(
+                conn.send_request(second, &mut out).is_ok(),
+                allowed,
+                "{token}"
+            );
+        }
+    }
     // A non-idempotent request cannot be pipelined, nor sent behind.
     let mut conn = ClientConn::with_limits(limits);
     conn.send_request(&get("/"), &mut out).unwrap();

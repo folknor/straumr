@@ -14,7 +14,9 @@ use straumr_base::panics::discard;
 
 use crate::target::{Marks, Seed, Target};
 
-/// A target taking longer than this fails the run.
+/// A target taking longer than this fails the run when it returns. This
+/// measures the call itself. It cannot interrupt a stalled target. A watchdog
+/// in this process would also race the compiler's coverage counters.
 pub const INPUT_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]

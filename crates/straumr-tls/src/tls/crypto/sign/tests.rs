@@ -31,7 +31,11 @@ fn rsa_signing_keeps_the_local_cause() {
         rsa_signing_error(Rsa::InvalidKey),
         Error::RsaSigning(Rsa::InvalidKey)
     );
-    let cause = Rsa::MessageTooLong;
+    let cause = Rsa::PssCapacity {
+        available: 64,
+        digest: 32,
+        salt: 32,
+    };
     let error = rsa_signing_error(cause);
     assert_eq!(error, Error::RsaSigning(cause));
     assert_eq!(

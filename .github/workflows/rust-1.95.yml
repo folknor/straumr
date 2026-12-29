@@ -92,6 +92,7 @@ jobs:
           mkdir -p linux-logs
           {
             brew=/home/linuxbrew/.linuxbrew/bin/brew
+            test -x "$brew" || brew="$(command -v brew)"
             "$brew" install openssl@4
             openssl_bin="$("$brew" --prefix openssl@4)/bin"
             printf '%s\n' "$openssl_bin" >> "$GITHUB_PATH"

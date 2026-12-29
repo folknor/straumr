@@ -9,6 +9,7 @@ pub const MAX_INPUT: usize = 4096;
 pub struct Rng(u64);
 
 impl Rng {
+    /// Zero selects the same stream as u64::MAX.
     pub fn from_seed(seed: u64) -> Self {
         // Xorshift has one fewer usable state than there are seeds.
         Self(if seed == 0 { u64::MAX } else { seed })
@@ -120,6 +121,16 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn starred_stream_uses_low_bytes() {
+        let mut rng = Rng::from_seed(1);
+        assert_eq!([rng.byte(), rng.byte(), rng.byte()], [0x1d, 0x1d, 0x57]);
+        assert_eq!(
+            Rng::from_seed(0).next_word(),
+            Rng::from_seed(u64::MAX).next_word()
+        );
+    }
 
     #[test]
     fn consecutive_seeds_give_distinct_nonzero_words() {

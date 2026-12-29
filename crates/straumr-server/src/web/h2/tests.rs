@@ -87,6 +87,53 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
     assert_eq!(body, b"example.com");
 }
 
+#[test]
+fn memory_sources_ignore_silence_on_both_protocols() {
+    struct Delayed(u8);
+    impl futures_lite::AsyncRead for Delayed {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0 += 1;
+            match self.0 {
+                1 => {
+                    later(Duration::from_millis(1));
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                2 => {
+                    buf[0] = b'x';
+                    Poll::Ready(Ok(1))
+                }
+                _ => Poll::Ready(Ok(0)),
+            }
+        }
+    }
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        crate::web::Reply::stream(Response::new(FinalStatus::OK), Some(1), Delayed(0))
+    });
+    let mut cfg = clocked();
+    cfg.silence = Duration::ZERO;
+    cfg.http2 = Some(Http2::default().with_prior_knowledge(true));
+    let wire = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", cfg.clone()))
+        .unwrap();
+    assert!(wire.ends_with(b"\r\n\r\nx"));
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client.send_request(&parts(Method::GET), true).unwrap();
+    let wire = block_on(app.exchange(client.output(), cfg)).unwrap();
+    assert_eq!(client.feed(&wire), wire.len());
+    let mut body = Vec::new();
+    while let Some(event) = client.poll().unwrap() {
+        if let Event::Data { data, .. } = event {
+            body.extend_from_slice(data);
+        }
+    }
+    assert_eq!(body, b"x");
+}
+
 fn conn<'a>(
     app: &'a App,
     cfg: Config,
@@ -95,6 +142,7 @@ fn conn<'a>(
     since: Instant,
 ) -> Conn<'a> {
     Conn::new(Start {
+        timed_sources: true,
         app,
         cfg,
         http2: Http2::default(),

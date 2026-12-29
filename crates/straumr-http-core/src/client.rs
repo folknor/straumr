@@ -593,9 +593,33 @@ impl ClientConn {
         request: &Request,
         out: &mut Vec<u8>,
     ) -> Result<Option<BodyToken>, UsageError> {
+        self.send_with_login(request, None, out)
+    }
+
+    /// As [`Self::send_request`], with a borrowed generated Proxy-Authorization
+    /// field. Its bytes go directly into `out` after the last reservation.
+    /// The caller owns wiping that buffer before it grows or is released.
+    ///
+    /// # Errors
+    /// As for [`Self::send_request`] with the extra generated field.
+    pub fn send_request_with_proxy_authorization(
+        &mut self,
+        request: &Request,
+        authorization: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<BodyToken>, UsageError> {
+        self.send_with_login(request, Some(authorization), out)
+    }
+
+    fn send_with_login(
+        &mut self,
+        request: &Request,
+        authorization: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<BodyToken>, UsageError> {
         request.validate()?;
         let admission = self.admission()?;
-        let plan = write_request(request, admission, out)?;
+        let plan = write_request(request, admission, authorization, out)?;
         let token = match plan.upload {
             ReqWrite::Streaming(token, _, _) => Some(token),
             ReqWrite::Sent => None,
@@ -901,7 +925,7 @@ impl ClientConn {
         &mut self,
         token: BodyToken,
         data: &[u8],
-        out: &mut Vec<u8>,
+        out: &mut impl crate::Output,
     ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         upload.encoder(token)?.write(data, out)?;
@@ -935,7 +959,11 @@ impl ClientConn {
     /// conn.end_body(token, &mut out).unwrap();
     /// assert!(out.ends_with(b"\r\n\r\nok"));
     /// ```
-    pub fn end_body(&mut self, token: BodyToken, out: &mut Vec<u8>) -> Result<(), UsageError> {
+    pub fn end_body(
+        &mut self,
+        token: BodyToken,
+        out: &mut impl crate::Output,
+    ) -> Result<(), UsageError> {
         self.end_body_with_trailers(token, &[], out)
     }
 
@@ -967,7 +995,7 @@ impl ClientConn {
         &mut self,
         token: BodyToken,
         trailers: &[(&str, &[u8])],
-        out: &mut Vec<u8>,
+        out: &mut impl crate::Output,
     ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         let encoder = upload.encoder(token)?;

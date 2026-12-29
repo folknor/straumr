@@ -21,10 +21,15 @@ use straumr_ws::{AcceptPolicy, Keepalive, PreparedMessage, tokio as ws};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::broadcast,
+    task::JoinSet,
     time::sleep,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+const PING: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(90);
+const BROADCASTS: usize = 5;
 
 /// Clients per loopback source address: ephemeral ports run out otherwise.
 const PER_ADDRESS: usize = 10_000;
@@ -40,16 +45,24 @@ fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     }
     let maximum = PER_ADDRESS * usize::from(u8::MAX);
     let count = usize::try_from(args.bounded("connections", 1, maximum as u64)?)?;
+    let addr = if name == "ws-client" {
+        Some(args.string("address")?.parse()?)
+    } else {
+        None
+    };
+    args.finish()?;
+    if addr.is_none() {
+        crate::network::own(report)?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     #[cfg(target_os = "linux")]
     preflight(count)?;
     let workers = runtime.metrics().num_workers();
-    if name == "ws-client" {
+    if let Some(addr) = addr {
         println!("workers={workers}");
-        let addr = args.string("address")?.parse()?;
-        runtime.block_on(client(addr, count))
+        runtime.block_on(async { tokio::time::timeout(TIMEOUT, client(addr, count)).await? })
     } else {
         report.put("server_workers", workers);
         runtime.block_on(server(count, report, markers))
@@ -73,9 +86,14 @@ async fn serve(
         tokio::select! {
             message = ws.recv() => match message {
                 Some(Ok(_)) => {}
-                _ => return Ok(()),
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err("closed before teardown".into()),
             },
-            update = updates.recv() => ws.send_prepared(&update?).await?,
+            update = updates.recv() => match update {
+                Ok(update) => ws.send_prepared(&update).await?,
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            },
         }
     }
 }
@@ -88,18 +106,21 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         .args(["ws-client", "--address", &addr.to_string()])
         .args(["--connections", &count.to_string()])
         .stdout(Stdio::piped())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .spawn_peer()?;
     // Pings, so that the timers are part of the measurement.
     let keepalive = Keepalive::new()
-        .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
-        .with_idle_timeout(Duration::from_secs(90));
+        .with_ping_interval(straumr_ws::NonZeroDuration::new(PING).unwrap())
+        .with_idle_timeout(TIMEOUT);
     let policy = Arc::new(AcceptPolicy::new().with_keepalive(keepalive));
     let (send, _) = broadcast::channel(16);
     let open = Arc::new(AtomicUsize::new(0));
     let before = resident()?;
-    for _ in 0..count {
+    let mut tasks = JoinSet::new();
+    let started = Instant::now();
+    for id in 0..count {
         let (stream, _) = loop {
+            check_idle(started.elapsed())?;
             match tokio::time::timeout(Duration::from_secs(1), listener.accept()).await {
                 Ok(result) => break result?,
                 Err(_) => {
@@ -109,14 +130,23 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
                 }
             }
         };
-        drop(tokio::spawn(serve(
+        let work = serve(
             stream,
             Arc::clone(&policy),
             send.subscribe(),
             Arc::clone(&open),
-        )));
+        );
+        let _task = tasks.spawn(async move {
+            work.await
+                .map_err(|e| format!("server connection {id}: {e}"))
+        });
     }
     while open.load(Ordering::SeqCst) < count {
+        check_idle(started.elapsed())?;
+        if let Some(result) = tasks.try_join_next() {
+            result??;
+            return Err("server ended during setup".into());
+        }
         if let Some(status) = child.try_wait()? {
             return Err(format!("client exited during setup with {status}").into());
         }
@@ -133,16 +163,14 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     let ticks = cpu()?;
     sleep(Duration::from_secs(10)).await;
     report.put("idle_ticks", cpu()?.saturating_sub(ticks));
+    check_idle(started.elapsed())?;
     let ticks = cpu()?;
-    sleep(Duration::from_secs(30)).await;
+    sleep(PING).await;
     report.put("keepalive_ticks", cpu()?.saturating_sub(ticks));
     let _ = phases.close_window();
-    let update = PreparedMessage::text(&format!(
-        r#"{{"type":"entity","pad":"{}"}}"#,
-        "x".repeat(200)
-    ));
-    for _ in 0..5 {
-        if send.send(update.clone())? != count {
+    for sequence in 0..BROADCASTS {
+        let update = PreparedMessage::text(&payload(sequence));
+        if send.send(update)? != count {
             return Err("a connection closed before the broadcast".into());
         }
         sleep(Duration::from_secs(1)).await;
@@ -152,6 +180,10 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         resident()?.saturating_sub(before) * 1024 / count,
     );
     drop(send);
+    while let Some(result) = tasks.join_next().await {
+        result??;
+    }
+    drop(child.stdin.take());
     let samples = child.lines(|_| true)?.rest()?;
     child.finish()?;
     let [workers, timings @ ..] = samples.as_slice() else {
@@ -174,16 +206,43 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         broadcasts += 1;
         report.put(&format!("broadcast_{broadcasts}_ms"), sample);
     }
-    if broadcasts != 5 {
+    if broadcasts != BROADCASTS {
         return Err("missing broadcast timings".into());
     }
     phases.finish(report);
     Ok(())
 }
 
+// No keepalive can have been armed before the first accept. Reject even a
+// possible overlap, including scheduler delays during the ten idle seconds.
+fn check_idle(elapsed: Duration) -> Result<()> {
+    if elapsed >= PING {
+        return Err("setup and idle sample reached the first ping deadline".into());
+    }
+    Ok(())
+}
+
+fn payload(sequence: usize) -> String {
+    format!(
+        r#"{{"type":"entity","pad":"{sequence}{}"}}"#,
+        "x".repeat(199)
+    )
+}
+
+fn spans(arrivals: &[[Instant; BROADCASTS]]) -> [Duration; BROADCASTS] {
+    std::array::from_fn(|i| {
+        let times = arrivals.iter().map(|row| row[i]);
+        times
+            .clone()
+            .max()
+            .unwrap()
+            .duration_since(times.min().unwrap())
+    })
+}
+
 async fn client(addr: SocketAddr, count: usize) -> Result<()> {
-    let received = Arc::new(AtomicUsize::new(0));
-    let mut tasks = Vec::with_capacity(count);
+    let mut tasks = JoinSet::new();
+    let expected = Arc::new(std::array::from_fn::<_, BROADCASTS, _>(payload));
     for i in 0..count {
         let socket = TcpSocket::new_v4()?;
         let source = Ipv4Addr::new(127, 0, 0, u8::try_from(1 + i / PER_ADDRESS)?);
@@ -193,40 +252,60 @@ async fn client(addr: SocketAddr, count: usize) -> Result<()> {
         stream.set_nodelay(true)?;
         let mut ws = ws::connect(stream, &addr.to_string(), "/").await?;
         ws.send("hello").await?;
-        let received = Arc::clone(&received);
-        tasks.push(tokio::spawn(async move {
-            while let Some(Ok(message)) = ws.recv().await {
-                if message.is_data() {
-                    let _ = received.fetch_add(1, Ordering::SeqCst);
+        let expected = Arc::clone(&expected);
+        let _task = tasks.spawn(async move {
+            let mut arrivals = [Instant::now(); BROADCASTS];
+            for (sequence, text) in std::iter::once("hello")
+                .chain(expected.iter().map(String::as_str))
+                .enumerate()
+            {
+                loop {
+                    let message = ws
+                        .recv()
+                        .await
+                        .ok_or_else(|| format!("client {i} closed at batch {sequence}"))?
+                        .map_err(|e| format!("client {i} batch {sequence}: {e}"))?;
+                    let at = Instant::now();
+                    if !message.is_data() {
+                        continue;
+                    }
+                    if message.as_text() != Some(text) {
+                        return Err(format!("client {i} unexpected batch {sequence}"));
+                    }
+                    if sequence != 0 {
+                        arrivals[sequence - 1] = at;
+                    }
+                    break;
                 }
             }
-        }));
+            Ok((arrivals, ws))
+        });
     }
-    // The echoes, then each broadcast: from the first arrival to the last.
-    let mut target = count;
-    let mut first = None;
-    let mut deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for {target} messages").into());
-        }
-        let now = received.load(Ordering::SeqCst);
-        if now >= target {
-            if target > count {
-                let took = first.map(|t: Instant| t.elapsed());
-                println!("broadcast_ms={}", millis(took.unwrap_or_default()));
-            }
-            target += count;
-            deadline = Instant::now() + Duration::from_secs(90);
-            first = None;
-            if target > 6 * count {
-                return Ok(());
-            }
-        } else if now > target - count && first.is_none() {
-            first = Some(Instant::now());
-        }
-        sleep(Duration::from_micros(200)).await;
+    let mut arrivals = Vec::with_capacity(count);
+    let mut sockets = Vec::with_capacity(count);
+    while let Some(result) = tasks.join_next().await {
+        let (times, socket) = result??;
+        arrivals.push(times);
+        sockets.push(socket);
     }
+    for span in spans(&arrivals) {
+        println!("broadcast_ms={}", millis(span));
+    }
+    // Keep the sockets until the server has sampled resident memory.
+    let _bytes = std::io::copy(&mut std::io::stdin(), &mut std::io::sink())?;
+    Ok(())
+}
+
+#[test]
+fn peer_idle_arrivals_between_polls() {
+    assert!(check_idle(PING).is_err());
+    assert!(check_idle(PING - Duration::from_millis(1)).is_ok());
+    let first = Instant::now();
+    let gap = Duration::from_micros(35);
+    assert_eq!(
+        spans(&[[first + gap; BROADCASTS], [first; BROADCASTS]]),
+        [gap; BROADCASTS]
+    );
 }
 
 #[cfg(target_os = "linux")]

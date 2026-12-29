@@ -79,7 +79,14 @@ on.
 
 ## Streams
 
-For a write, a flush or a close only `WouldBlock` means that the same call can be made
+When every attempt while suspended or after the deadline is cut short, blocking sockets
+return `straumr_time::deferred()`. The blocking WebSocket dial stream does the same for
+repeated yields. This is an `Other` error recognized by `is_deferred`. Blocking TLS passes it
+through. Return control and resume on a later turn, since retrying in place could run forever.
+No empty read or lack of room was observed. An exchange whose last look and retry are both
+inconclusive returns `Exchanged::Deferred`. Neither carries a timeout mark.
+
+Otherwise, for a write, a flush or a close only `WouldBlock` means that the same call can be made
 again. A write that gives it has taken nothing of its input, while a flush can have got
 further. Any other failure of the transport is the end of that direction. A
 `TimedOut` that ended a stream is therefore reported as `ConnectionAborted`, with the
@@ -185,8 +192,7 @@ alone, as it does once there is nothing more to read, and an HTTP/1.1 connection
 that found nothing, or what lay there already would pass for the answer. It waits for such a read without a limit
 of its own. Everything else has one. A search for the reason of a failed write has to end by itself. That of
 `TlsStream` counts the reads that said
-nothing, and so does the last look of the
-stream of `dial`, which begins when its time is up. After so many a yield passes for silence. The HTTP client and
+nothing and limits how often it yields during this search. The HTTP client and
 the WebSockets have a time for their search instead, since one turn of a reactor is no promise that the news of an answer has come. A
 WebSocket counts such reads only behind the end of that time. The HTTP client judges its
 peer after so many steps, counted across polls, whatever the reads said, and also after a failed write.

@@ -50,11 +50,7 @@ impl Listen for TcpListener {
         }
     }
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(TcpStream, Peer)>> {
-        self.poll_accept(cx).map_ok(|(s, p)| {
-            // As the blocking listeners do.
-            drop(crate::blocking::endpoint::no_linger(&s));
-            (s, Peer::Tcp(p))
-        })
+        self.poll_accept(cx).map_ok(|(s, p)| (s, Peer::Tcp(p)))
     }
 }
 #[cfg(unix)]
@@ -179,7 +175,30 @@ pub(super) async fn next_accept<L: Listen>(
     .await
 }
 
-pub(super) trait Setup {
+impl crate::admission::AcceptedSocket for Accepted {
+    fn no_linger(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.no_linger(),
+            #[cfg(feature = "tls")]
+            Self::Tls(s, _) => s.no_linger(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.no_linger(),
+        }
+    }
+}
+impl crate::admission::AcceptedSocket for TcpStream {
+    fn no_linger(&self) -> io::Result<()> {
+        straumr_time::sockets::no_linger(self)
+    }
+}
+#[cfg(unix)]
+impl crate::admission::AcceptedSocket for UnixStream {
+    fn no_linger(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) trait Setup: crate::admission::AcceptedSocket {
     fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()>;
 }
 impl Setup for TcpStream {

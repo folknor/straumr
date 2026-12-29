@@ -258,12 +258,12 @@ mod tests {
             let heard = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&heard);
             let observer = DialWaitObserver::new(move |w| log.lock().unwrap().push(w));
-            let list = (0..steps.len())
+            let list = (1..=steps.len())
                 .map(|i| SocketAddr::from(([127, 0, 0, 1], u16::try_from(i).unwrap())))
                 .collect::<Vec<_>>();
             let connect = |addr: SocketAddr, _| -> Attempt<()> {
                 let e = || io::Error::other(addr.to_string());
-                match steps[usize::from(addr.port())] {
+                match steps[usize::from(addr.port()) - 1] {
                     Local => Box::pin(ready(Err(DialError::Local(e())))),
                     NoRoute => Box::pin(ready(Err(DialError::NoRoute(e())))),
                     Refuse => Box::pin(ready(Err(DialError::Unreachable(e())))),
@@ -421,7 +421,7 @@ mod tests {
             let clock = HandClock::leaping();
             let cutoff = Cutoff::after(clock.handle(), Duration::MAX);
             let started = Mutex::new(0);
-            let list = (0..addresses)
+            let list = (1..=addresses)
                 .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
                 .collect::<Vec<_>>();
             let connect = |_, _| -> Attempt<()> {
@@ -460,7 +460,7 @@ mod tests {
     fn completion_bounds_pending_attempts_and_retains_local_failure() {
         use futures_lite::future::{block_on, pending, poll_once, ready};
         for complete in [false, true] {
-            for ports in [&[1][..], &[1, 2], &[0, 1]] {
+            for ports in [&[1][..], &[1, 2], &[3, 1]] {
                 let clock = straumr_test_support::HandClock::new();
                 let delay = Duration::from_secs(1);
                 let end = Cutoff::after(clock.handle(), delay);
@@ -475,7 +475,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 let observer = DialWaitObserver::default();
                 let connect = |addr: SocketAddr, _| -> Attempt<()> {
-                    if addr.port() == 0 {
+                    if addr.port() == 3 {
                         Box::pin(ready(Err(DialError::Local(
                             io::ErrorKind::PermissionDenied.into(),
                         ))))
@@ -496,7 +496,7 @@ mod tests {
                 let done = block_on(poll_once(dial));
                 if !complete {
                     assert!(done.is_none());
-                } else if ports[0] == 0 {
+                } else if ports[0] == 3 {
                     assert!(
                         matches!(done,Some(Err(DialError::Local(e))) if e.kind()==io::ErrorKind::PermissionDenied)
                     );

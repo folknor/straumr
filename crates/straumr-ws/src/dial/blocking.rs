@@ -1,9 +1,6 @@
 use super::*;
 use crate::blocking::{Punctual, Sealed, WebSocket};
-use std::{
-    task::{Wake, ready},
-    time::Instant,
-};
+use std::{task::Wake, time::Instant};
 use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_time::{Asked, BoundedIo, Deadline, TransportWaits, Until, Watch, Way, ask};
 
@@ -57,7 +54,7 @@ pub fn dial(
         clock: Arc::clone(&opened.clock),
         read_timeout: None,
         write_timeout: None,
-        shut_already: false,
+        output_end: crate::driver::OutputEnd::default(),
         waits: TransportWaits::default(),
         wakes: Arc::default(),
         room_awaited: false,
@@ -88,9 +85,7 @@ pub struct Stream {
     clock: Arc<dyn Clock>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
-    /// The stream says that it is shut down: the peer closed first. An
-    /// earlier write that failed so is told of by its flush.
-    shut_already: bool,
+    output_end: crate::driver::OutputEnd,
     waits: TransportWaits,
     wakes: Arc<Wakes>,
     /// Output has pended and not gone on since.
@@ -206,8 +201,8 @@ impl Stream {
     ///
     /// A stream of a [`Connector`] may be interrupted, or pend and wake itself to give others
     /// a turn, though it has input. When the time is up a read looks once more, and again
-    /// each time that happens, but only so often. Input behind more of these turns can be
-    /// taken for silence.
+    /// each time that happens, but only so often. Exhaustion returns
+    /// [`straumr_time::deferred`]. Retry on a later turn.
     ///
     /// # Examples
     ///
@@ -218,8 +213,8 @@ impl Stream {
     }
 
     /// The same for one write or flush, which is then
-    /// [`WouldBlock`](io::ErrorKind::WouldBlock) and took no bytes. Any
-    /// other error of theirs is the end of the stream.
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) and took no bytes. Apart from
+    /// [`straumr_time::deferred`], any other error of theirs is the end of the stream.
     ///
     /// # Examples
     ///
@@ -249,17 +244,24 @@ impl Stream {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn shutdown(&mut self) -> io::Result<()> {
-        let mut shut = self.shut_already;
+        self.end_output(false)
+    }
+
+    fn end_output(&mut self, handshake_done: bool) -> io::Result<()> {
+        use crate::driver::OutputEnd;
+        let mut end = self.output_end;
         let result = self.output(|mut io, cx| {
-            if !shut {
-                match ready!(io.as_mut().poll_close(cx)) {
-                    Err(e) if e.kind() == io::ErrorKind::NotConnected => shut = true,
-                    closed => return Poll::Ready(closed),
+            loop {
+                let done = end.poll(cx, handshake_done, |op, cx| match op {
+                    OutputEnd::Shutdown => io.as_mut().poll_close(cx),
+                    OutputEnd::Flush => io.as_mut().poll_flush(cx),
+                });
+                if let Some(done) = done {
+                    return done;
                 }
             }
-            io.poll_flush(cx)
         });
-        self.shut_already = shut;
+        self.output_end = end;
         result
     }
 
@@ -321,17 +323,17 @@ fn attempt<T>(
     // This has to end even if more input remains behind those turns.
     for _ in 0..crate::tuning::TURN {
         if barred() {
-            break;
+            return None;
         }
         let before = wakes.count();
         match ask(&mut cx, |cx| poll_stream(poll(cx), cx)) {
             Asked::Ready(done) => return Some(done),
             _ if let Some(news) = news() => return Some(Err(news)),
-            Asked::Nothing if wakes.count() == before => break,
+            Asked::Nothing if wakes.count() == before => return None,
             Asked::Nothing | Asked::PutOff => {}
         }
     }
-    None
+    Some(Err(straumr_time::deferred()))
 }
 
 /// Only a poll is ever abandoned. One that was pending took none of the
@@ -388,8 +390,8 @@ impl BoundedIo for Stream {
 impl Punctual for Stream {}
 impl Sealed for Stream {
     /// That of the socket too, which cannot be reached by itself.
-    fn say_goodbye(&mut self) -> io::Result<()> {
-        self.shutdown()
+    fn say_goodbye(&mut self, handshake_done: bool) -> io::Result<()> {
+        self.end_output(handshake_done)
     }
     fn shut_output(&self) -> io::Result<()> {
         Ok(())
@@ -473,9 +475,9 @@ fn only_its_own_time_can_be_waited_out() {
         ),
         (
             Some(ErrorKind::Interrupted),
-            Some(ErrorKind::TimedOut),
-            Some(ErrorKind::WouldBlock),
-            Some(ErrorKind::WouldBlock),
+            Some(ErrorKind::Other),
+            Some(ErrorKind::Other),
+            Some(ErrorKind::Other),
         ),
         (Some(ErrorKind::TimedOut), over, over, over),
         (Some(ErrorKind::WouldBlock), over, over, over),
@@ -497,7 +499,7 @@ fn only_its_own_time_can_be_waited_out() {
             clock: Driver::Blocking.clock(),
             read_timeout: Some(Duration::from_millis(1)),
             write_timeout: Some(Duration::from_millis(1)),
-            shut_already: false,
+            output_end: crate::driver::OutputEnd::default(),
             waits: TransportWaits::default(),
             wakes: Arc::default(),
             room_awaited: false,
@@ -511,7 +513,7 @@ fn only_its_own_time_can_be_waited_out() {
 }
 
 #[cfg(test)]
-fn stream(io: impl Duplex + 'static) -> Stream {
+pub(super) fn stream(io: impl Duplex + 'static) -> Stream {
     Stream {
         // budget: fixed: one stream of a test
         connected: Connected {
@@ -522,7 +524,7 @@ fn stream(io: impl Duplex + 'static) -> Stream {
         clock: Driver::Blocking.clock(),
         read_timeout: None,
         write_timeout: Some(Duration::ZERO),
-        shut_already: false,
+        output_end: crate::driver::OutputEnd::default(),
         waits: TransportWaits::default(),
         wakes: Arc::default(),
         room_awaited: false,
@@ -597,16 +599,21 @@ fn unlimited_waits_have_one_representation() {
 #[test]
 fn a_yield_is_no_silence_and_no_trap() {
     use io::{ErrorKind, Read, Write};
-    for (yields, found) in [(40, true), (usize::MAX, false)] {
+    for (yields, found) in [(crate::tuning::TURN - 1, true), (usize::MAX, false)] {
         let mut stream = stream(Yields(yields, Off::Silent));
         let no_room = stream.write(b"x").unwrap_err();
         let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
-        assert_eq!(read.is_ok(), found, "{read:?}");
+        if found {
+            assert_eq!(read.unwrap(), 1);
+        } else {
+            assert!(straumr_time::is_deferred(&read.unwrap_err()));
+        }
     }
     let mut stream = stream(Says(Some(ErrorKind::Interrupted)));
-    let no_room = stream.write(b"x").unwrap_err();
+    assert!(straumr_time::is_deferred(&stream.write(b"x").unwrap_err()));
+    let no_room = stream.waits.no_room();
     let read = straumr_time::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
-    assert_eq!(read.unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(straumr_time::is_deferred(&read.unwrap_err()));
 }
 
 /// Also if the time is up already. One that says nothing else still has an end.
@@ -614,7 +621,7 @@ fn a_yield_is_no_silence_and_no_trap() {
 fn a_read_that_was_put_off_is_no_silence_at_the_end() {
     use io::{ErrorKind, Read};
     for off in [Off::Silent, Off::Said, Off::Cut] {
-        for (times, found) in [(3, Ok(1)), (usize::MAX, Err(ErrorKind::TimedOut))] {
+        for (times, found) in [(3, Ok(1)), (usize::MAX, Err(ErrorKind::Other))] {
             let mut stream = stream(Yields(times, off));
             stream.set_read_timeout(Some(Duration::ZERO));
             assert_eq!(stream.read(&mut [0]).map_err(|e| e.kind()), found);
@@ -819,7 +826,7 @@ fn ready_io_wins_even_with_zero_time_left() {
         clock: Driver::Blocking.clock(),
         read_timeout: Some(Duration::ZERO),
         write_timeout: Some(Duration::ZERO),
-        shut_already: false,
+        output_end: crate::driver::OutputEnd::default(),
         waits: TransportWaits::default(),
         wakes: Arc::default(),
         room_awaited: false,

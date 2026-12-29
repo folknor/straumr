@@ -530,7 +530,9 @@ fn on_server_hello(
     cx.records
         .install_handshake_read(Message::ServerHello, server.secret.crypter(), None)?;
     cx.records.set_write(client.crypter());
-    cx.records.emit_ccs()?; // middlebox compatibility
+    // Even with our empty legacy session ID, send one dummy CCS for
+    // middleboxes after the final ServerHello, including after a retry.
+    cx.records.emit_ccs()?;
     cx.records.settle_version();
     cx.observed.suite = Some(suite.id);
     let keyed = Keyed {

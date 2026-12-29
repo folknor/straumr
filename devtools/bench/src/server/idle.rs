@@ -207,7 +207,7 @@ impl Plan {
 /// This bench's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
     Some(match name {
-        "server-idle" => crate::network::own(report).and_then(|()| observe(args, report, markers)),
+        "server-idle" => observe(args, report, markers),
         "server-idle-peer" => peer(args),
         _ => return None,
     })
@@ -758,6 +758,8 @@ fn each(kib: usize, baseline: usize, connections: usize) -> Result<i64, Failure>
 fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let plan = Plan::parse(args)?;
     let seconds = args.bounded("seconds", 1, 600)?;
+    args.finish()?;
+    crate::network::own(report)?;
     let observation = Duration::from_secs(seconds);
     let n = plan.connections;
 
@@ -865,7 +867,7 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
     report.put("server", name_of(KINDS, &plan.server));
     report.put("state", name_of(STATES, &plan.state));
-    report.put("protocol", plan.protocol());
+    report.text("protocol", plan.protocol());
     report.put("connections", n);
     report.put("observation_s", seconds);
     report.put(

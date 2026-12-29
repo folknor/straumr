@@ -384,6 +384,12 @@ fn a_login_is_never_freed_unwiped() {
         }
     };
     let known = known();
+    #[cfg(feature = "http-connector")]
+    for partial in [false, true] {
+        let work = || forwarded(partial, false);
+        work();
+        check("forwarded upload", &known, &work);
+    }
     for (name, work) in discoveries() {
         work();
         check(name, &known, &*work);
@@ -393,6 +399,14 @@ fn a_login_is_never_freed_unwiped() {
         let steps = path(End::Open, &mut |bytes| sent.push(bytes.to_vec()));
         let mut markers = known.clone();
         markers.extend(sent_values(&sent));
+        #[cfg(feature = "http-connector")]
+        if name == "Basic" {
+            for partial in [false, true] {
+                let work = || forwarded(partial, true);
+                work();
+                check("forwarded Basic", &markers, &work);
+            }
+        }
         let ends = (0..=steps)
             .flat_map(|at| [End::Dropped(at), End::Closed(at)])
             .chain([End::Open]);
@@ -402,4 +416,100 @@ fn a_login_is_never_freed_unwiped() {
             });
         }
     }
+}
+
+/// Consume the real client's head without making a copy in the peer. A
+/// large upload grows the output queue while the credentials are present.
+#[cfg(feature = "http-connector")]
+fn forwarded(partial: bool, basic: bool) {
+    use futures_lite::{AsyncRead, AsyncWrite};
+    use std::{
+        io,
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Poll},
+    };
+    use straumr_http::{BlockingClient, Body, Config, Method, Request};
+    use straumr_proxy::{
+        Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
+        ProxyConnector,
+    };
+
+    struct Sink {
+        partial: bool,
+        seen: Arc<AtomicBool>,
+    }
+    impl Network for Sink {
+        fn lookup(&self, _: Lookup) -> Looking {
+            Box::pin(async { Ok(Found::ByName) })
+        }
+        fn connect(&self, _: Dial) -> Dialling {
+            let peer = Self {
+                partial: self.partial,
+                seen: Arc::clone(&self.seen),
+            };
+            Box::pin(async { Ok(NetworkStream::new(peer)) })
+        }
+    }
+    impl AsyncRead for Sink {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.seen.load(SeqCst) {
+                Poll::Ready(Ok(0))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    impl AsyncWrite for Sink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.seen.swap(true, SeqCst) {
+                let field = b"proxy-authorization: ";
+                let start = bytes.windows(field.len()).position(|v| v == field).unwrap();
+                cx.waker().wake_by_ref();
+                if self.partial {
+                    return Poll::Ready(Ok(start + field.len() + 3));
+                }
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let seen = Arc::new(AtomicBool::new(false));
+    let proxy = if basic {
+        Proxy::parse(url("http")).unwrap()
+    } else {
+        Proxy::parse("http://p.test")
+            .unwrap()
+            .with_header("Proxy-Authorization", CUSTOM)
+            .unwrap()
+    };
+    let routes = ProxyConnector::new(Resolver::routes(vec![Route::Proxy(proxy)])).with_network(
+        Arc::new(Sink {
+            partial,
+            seen: Arc::clone(&seen),
+        }),
+    );
+    let client = BlockingClient::try_new(Config {
+        connector: Arc::new(HttpConnector::new(routes).forward_http()),
+        ..Config::default()
+    })
+    .unwrap();
+    let request = Request::new(Method::POST, "http://o.test/")
+        .unwrap()
+        .body(Body::bytes(vec![0; 65536]));
+    assert!(client.send(request).is_err());
+    assert!(seen.load(SeqCst));
 }

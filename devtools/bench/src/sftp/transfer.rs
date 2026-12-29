@@ -92,7 +92,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let target = args.choice("target", &["none", "new", "existing"])?;
     let size = args.bounded("size", 1, 1 << 32)?;
     let files = args.bounded("files", 1, u64::MAX)?;
-    let names = args.bounded("names", 1, u64::MAX)?.min(files);
+    let names = args.bounded("names", 1, 256)?.min(files);
     let bytes = size
         .checked_mul(files)
         .ok_or_else(|| args.reject("transfer size overflows"))?;
@@ -118,6 +118,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("bytes", bytes);
 
     let root = args.scratch()?;
+    args.finish()?;
+    let writes = call == Call::DownloadFile || (call.is_upload() && !opener.is_io());
+    if writes == (target == "none") {
+        return Err(
+            args.reject("--target is for transfers that write a file here, and those need it")
+        );
+    }
+    opener.start_clock()?;
     let disk = !opener.is_io() || local == "file";
     let iteration = disk
         .then(|| crate::common::Iteration::create(root))
@@ -148,11 +156,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         _ if opener.is_io() => Vec::new(),
         _ => remote.clone(),
     };
-    if written.is_empty() != (target == "none") {
-        return Err(
-            args.reject("--target is for transfers that write a file here, and those need it")
-        );
-    }
+
     if target == "existing" {
         // None of these contents is right for any transfer.
         for path in &written {

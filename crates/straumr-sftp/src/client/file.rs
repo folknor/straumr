@@ -246,7 +246,10 @@ impl<T: Transport> Client<T> {
         // One entry for the whole call. Between the answer to one chunk and the
         // request for the next nothing waits.
         let mut entry = None;
-        for chunk in data.chunks(self.write_chunk()) {
+        if data.is_empty() {
+            return Ok(());
+        }
+        for chunk in data.chunks(self.write_chunk(&file.handle)?) {
             let confirmed = match entry {
                 None => 0,
                 Some(id) => match self.changes.get(id).map(|entry| &entry.change) {

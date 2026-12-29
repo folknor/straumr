@@ -25,7 +25,7 @@ fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 impl Blocking {
-    /// Only `WouldBlock` lets output go on.
+    /// A deferred call can resume just like a write that found no room.
     fn output<T>(&self, call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<io::Error>> {
         let result = match &self.stuck {
             None => uninterrupted(call),
@@ -37,6 +37,7 @@ impl Blocking {
         };
         result.map_err(|error| match error.kind() {
             ErrorKind::WouldBlock => Stop::Later(unmistaken(error)),
+            _ if straumr_time::is_deferred(&error) => Stop::Later(error),
             _ => Stop::Failed(error),
         })
     }
@@ -62,6 +63,7 @@ impl<S: Read + Write> Port<S> for Blocking {
         };
         result.map_err(|error| match error.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => Stop::Later(unmistaken(error)),
+            _ if straumr_time::is_deferred(&error) => Stop::Later(error),
             _ => Stop::Failed(error),
         })
     }
@@ -84,9 +86,9 @@ impl<S: Read + Write> Port<S> for Blocking {
     fn news_of_loss(&self) -> Option<io::Error> {
         news_of_loss()
     }
-    /// It has waited, or would.
-    fn look_again(&mut self, _: &io::Error, _: &mut Search) -> Option<io::Error> {
-        None
+    // A deferred look gives no reason to end input after output was lost.
+    fn look_again(&mut self, halt: &io::Error, _: &mut Search) -> Option<io::Error> {
+        straumr_time::is_deferred(halt).then(straumr_time::deferred)
     }
     fn last_words(&mut self) {}
 }

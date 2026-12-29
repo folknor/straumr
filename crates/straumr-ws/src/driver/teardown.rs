@@ -1,7 +1,51 @@
 use super::*;
+
+/// A buffered stream can repeat an earlier write error on flush after
+/// shutdown reports NotConnected. Never restart shutdown between attempts.
+#[cfg(any(feature = "dial", feature = "tokio"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) enum OutputEnd {
+    #[default]
+    Shutdown,
+    Flush,
+}
+
+#[cfg(any(feature = "dial", feature = "tokio"))]
+impl OutputEnd {
+    /// None requests the fallback flush immediately. Once both Closes
+    /// are through, check for a ready error but do not wait for a peer
+    /// that has already left. Driver::departed judges the result.
+    pub(crate) fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        handshake_done: bool,
+        attempt: impl FnOnce(Self, &mut std::task::Context<'_>) -> Poll<io::Result<()>>,
+    ) -> Option<Poll<io::Result<()>>> {
+        use straumr_time::{Asked, ask};
+        // A dialled stream maps Interrupted to a yield. It has yet to
+        // check for a stored error, even after both Closes.
+        let result = match ask(cx, |cx| attempt(*self, cx)) {
+            Asked::Ready(result) => Poll::Ready(result),
+            Asked::Nothing => Poll::Pending,
+            Asked::PutOff => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
+        };
+        match (*self, result) {
+            (Self::Shutdown, Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::NotConnected => {
+                *self = Self::Flush;
+                None
+            }
+            (Self::Flush, Poll::Pending) if handshake_done => {
+                Some(Poll::Ready(Err(io::ErrorKind::NotConnected.into())))
+            }
+            (_, result) => Some(result),
+        }
+    }
+}
+
 impl Driver {
     /// A graceful shutdown could flush abandoned bytes. Leave the transport for
-    /// drop in that case.
+    /// drop in that case. A failure before accepting any bytes still
+    /// permits ending output. A panic disables even that attempt via shut.
     pub(super) fn can_shut_down(&self) -> bool {
         let drain = if self.output.abandoned.is_some() {
             Drain::Abandoned
@@ -21,11 +65,11 @@ impl Driver {
         }
         match turn.shutdown.take() {
             None => Err(Request::Shutdown),
-            Some(Poll::Pending) if late => Ok(Err(WsError::CloseTimeout.into())),
+            Some(Poll::Pending) if late => Ok(Err(self.conn.close_timeout().into())),
             Some(Poll::Pending) => Err(Request::Wait(self.conn.close_deadline())),
             Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted => {
                 if late {
-                    Ok(Err(WsError::CloseTimeout.into()))
+                    Ok(Err(self.conn.close_timeout().into()))
                 } else {
                     Err(Request::Shutdown)
                 }
@@ -138,7 +182,9 @@ impl Driver {
         if let Err(e) = self.handshake(now, turn)? {
             return Ok(Err(e));
         }
-        if !self.conn.transport_broken()
+        // A failed read alone ends a blocking stream. After a failed
+        // write both pumps can still end output if it is clean.
+        if (!self.conn.transport_broken() || self.write_failure().is_some())
             && self.can_shut_down()
             && let Err(e) = self.goodbye(now, turn)?
         {
@@ -170,7 +216,7 @@ impl Driver {
         match said {
             Err(e) if matches!(e.kind(), Interrupted | WouldBlock) => {
                 if self.watch(now) {
-                    Ok(Err(WsError::CloseTimeout.into()))
+                    Ok(Err(self.conn.close_timeout().into()))
                 } else if e.kind() == Interrupted || turn.cut {
                     Err(Request::Shutdown)
                 } else {

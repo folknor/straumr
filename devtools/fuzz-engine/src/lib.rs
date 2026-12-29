@@ -8,7 +8,11 @@
 //! C and C++, so this does their part in Rust. [`main`] is the command line
 //! each package's binary hands its targets to. Run `minimise TARGET` with
 //! the same instrumented binary to prune redundant files in corpus/TARGET.
-//! Leave that directory idle during the pass. Only the observed edge buckets
+//! Keep external writers out during the pass. The CLI serializes mutations
+//! and minimisation per package. Stored inputs must be regular files up to
+//! 16 MiB, at most 65,536 per target directory and 256 MiB combined. The
+//! minimiser charges stored hit lists against the same byte budget.
+//! Only the observed edge buckets
 //! of disk inputs count, and all files are replayed before deletion starts.
 //!
 //! A target that refuses every input at the door passes as well as one that reads them, and

@@ -8,6 +8,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let cfg = Config::default();
     let since = Instant::now();
     let mut conn = Conn::new(Start {
+        timed_sources: true,
         app: &app,
         cfg: cfg.clone(),
         http2: Http2::default(),

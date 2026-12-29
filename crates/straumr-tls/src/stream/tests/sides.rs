@@ -1051,3 +1051,19 @@ fn the_quiet_limit_follows_a_partial_read_across_drivers() {
         }
     }
 }
+
+#[test]
+fn handoff_refuses_pending_and_completed_transport_shutdown() {
+    for pending in [true, false] {
+        let mut stream = open(TLS13);
+        if pending {
+            stream.get_mut().closing = ErrorKind::WouldBlock;
+        }
+        assert_eq!(Tasks::new().close(&mut stream).is_pending(), pending);
+        assert!(!stream.output_owed());
+        let error = stream
+            .try_map_transport::<()>(|_| panic!("converted"))
+            .unwrap_err();
+        assert!(matches!(StreamFailure::of(&error), StreamFailure::Closed));
+    }
+}
