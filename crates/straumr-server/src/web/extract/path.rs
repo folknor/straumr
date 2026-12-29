@@ -1,5 +1,6 @@
 //! The captures of a route as a type of the application's.
 use super::{FromRequestParts, Params, Parts, Reply};
+use crate::web::params::Decoded;
 use crate::{ContentError, Format};
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess,
@@ -106,12 +107,9 @@ impl From<PathError> for Reply {
 
 fn read<T: DeserializeOwned>(params: &Params) -> Result<T, PathError> {
     // All of them, whichever `T` looks at, so that it does not matter in what order.
-    let captures: Option<Vec<_>> = params
-        .iter()
-        .map(|(name, value)| Some((name, value.decode()?)))
-        .collect();
-    let captures =
-        captures.ok_or_else(|| PathError::Content(ContentError::malformed(Format::Path)))?;
+    let captures = params
+        .decoded()
+        .ok_or_else(|| PathError::Content(ContentError::malformed(Format::Path)))?;
     T::deserialize(Captures(captures)).map_err(|error| match error {
         Error::Route => PathError::Route(TypeName(type_name::<T>())),
         // By now it is about what was made of the captures.
@@ -173,16 +171,16 @@ impl de::Error for Error {
 }
 
 /// All captures.
-struct Captures<'a>(Vec<(&'a str, String)>);
-impl Captures<'_> {
-    fn one(mut self) -> Result<Capture, Error> {
-        match (self.0.pop(), self.0.pop()) {
-            (Some((_, value)), None) => Ok(Capture(value)),
+struct Captures<'a>(&'a [Decoded]);
+impl<'a> Captures<'a> {
+    fn one(self) -> Result<Capture<'a>, Error> {
+        match self.0 {
+            [only] => Ok(Capture(&only.value)),
             _ => Err(Error::Route),
         }
     }
     fn list<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        let mut values = Values(self.0.into_iter());
+        let mut values = Values(self.0.iter());
         let made = visitor.visit_seq(&mut values).map_err(Error::of_all)?;
         // One that has not looked at all of them has asked for fewer.
         if values.0.len() > 0 {
@@ -192,7 +190,7 @@ impl Captures<'_> {
     }
     fn map<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         let fields = Fields {
-            list: self.0.into_iter(),
+            list: self.0.iter(),
             value: None,
         };
         visitor.visit_map(fields).map_err(Error::of_all)
@@ -291,14 +289,14 @@ impl<'de> Deserializer<'de> for Captures<'_> {
     }
 }
 
-struct Values<'a>(std::vec::IntoIter<(&'a str, String)>);
+struct Values<'a>(std::slice::Iter<'a, Decoded>);
 impl<'de> SeqAccess<'de> for &mut Values<'_> {
     type Error = Error;
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, Error> {
-        let Some((_, value)) = self.0.next() else {
+        let Some(Decoded { value, .. }) = self.0.next() else {
             return Ok(None);
         };
         seed.deserialize(Capture(value))
@@ -310,8 +308,8 @@ impl<'de> SeqAccess<'de> for &mut Values<'_> {
     }
 }
 struct Fields<'a> {
-    list: std::vec::IntoIter<(&'a str, String)>,
-    value: Option<String>,
+    list: std::slice::Iter<'a, Decoded>,
+    value: Option<&'a str>,
 }
 impl<'de> MapAccess<'de> for Fields<'_> {
     type Error = Error;
@@ -319,11 +317,11 @@ impl<'de> MapAccess<'de> for Fields<'_> {
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Error> {
-        let Some((name, value)) = self.list.next() else {
+        let Some(Decoded { name, value }) = self.list.next() else {
             return Ok(None);
         };
         self.value = Some(value);
-        let name: StrDeserializer<'_, Error> = name.into_deserializer();
+        let name: StrDeserializer<'_, Error> = name.as_ref().into_deserializer();
         // The names are the route's, whatever is wrong with one.
         seed.deserialize(name).map(Some).map_err(|_| Error::Route)
     }
@@ -337,7 +335,7 @@ impl<'de> MapAccess<'de> for Fields<'_> {
 }
 
 /// The value of one capture.
-struct Capture(String);
+struct Capture<'a>(&'a str);
 macro_rules! parsed {
     ($($method:ident $visit:ident)*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -348,7 +346,7 @@ macro_rules! parsed {
 macro_rules! text {
     ($($method:ident)*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-            visitor.visit_string(self.0)
+            visitor.visit_str(self.0)
         }
     )*};
 }
@@ -360,7 +358,7 @@ macro_rules! never {
         }
     )*};
 }
-impl<'de> Deserializer<'de> for Capture {
+impl<'de> Deserializer<'de> for Capture<'_> {
     type Error = Error;
     parsed! {
         deserialize_bool visit_bool deserialize_char visit_char
@@ -377,7 +375,7 @@ impl<'de> Deserializer<'de> for Capture {
         deserialize_map() deserialize_struct(&'static str, &'static [&'static str])
     }
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        visitor.visit_byte_buf(self.0.into_bytes())
+        visitor.visit_bytes(self.0.as_bytes())
     }
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         self.deserialize_bytes(visitor)
@@ -404,7 +402,7 @@ impl<'de> Deserializer<'de> for Capture {
         visitor.visit_unit()
     }
 }
-impl<'de> EnumAccess<'de> for Capture {
+impl<'de> EnumAccess<'de> for Capture<'_> {
     type Error = Error;
     type Variant = Bare;
     fn variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<(T::Value, Bare), Error> {

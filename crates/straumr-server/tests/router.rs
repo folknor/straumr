@@ -2,7 +2,7 @@ use straumr_http_core::{ServerConn, ServerEvent};
 use straumr_server::router::{Capture, Router};
 
 fn pairs(captures: Vec<Capture<'_>>) -> Vec<(&str, &str)> {
-    captures.into_iter().map(|c| (c.name, c.raw)).collect()
+    captures.into_iter().map(|c| (c.name(), c.raw)).collect()
 }
 
 #[test]

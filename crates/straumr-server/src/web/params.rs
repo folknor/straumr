@@ -1,35 +1,77 @@
-use std::fmt;
+use crate::router::{Capture, CaptureKind};
+use std::{fmt, sync::Arc};
 use straumr_http_core::{Hidden, grammar::hex_value};
+
+struct OwnedCapture {
+    name: Arc<str>,
+    kind: CaptureKind,
+    raw: String,
+}
+
+#[cfg(feature = "extract")]
+pub(super) struct Decoded {
+    pub name: Arc<str>,
+    pub value: String,
+}
 
 /// Raw path captures by their route parameter names, in the order of the path.
 #[derive(Default)]
-pub struct Params(Vec<(String, String)>);
+pub struct Params {
+    captures: Vec<OwnedCapture>,
+    #[cfg(feature = "extract")]
+    decoded: std::sync::OnceLock<Option<Vec<Decoded>>>,
+}
 
 /// Shows the names and the lengths of the captures.
 impl fmt::Debug for Params {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let captures = self.0.iter().map(|(name, value)| (name, RawPath(value)));
+        let captures = self.captures.iter().map(|c| (&c.name, RawPath(&c.raw)));
         f.debug_map().entries(captures).finish()
     }
 }
 
 impl Params {
-    pub(super) fn from_captures<'a>(
-        captures: impl IntoIterator<Item = crate::router::Capture<'a>>,
-    ) -> Self {
-        // No route has a name twice.
-        let owned =
-            |capture: crate::router::Capture<'_>| (capture.name.to_owned(), capture.raw.to_owned());
-        Self(captures.into_iter().map(owned).collect())
-    }
-    #[cfg(feature = "extract")]
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, RawPath<'_>)> {
-        self.0.iter().map(|(name, value)| (&**name, RawPath(value)))
+    pub(super) fn from_captures<'a>(captures: impl IntoIterator<Item = Capture<'a>>) -> Self {
+        let captures = captures
+            .into_iter()
+            .map(|c| OwnedCapture {
+                name: Arc::clone(c.name),
+                kind: c.kind,
+                raw: c.raw.to_owned(),
+            })
+            .collect();
+        Self {
+            captures,
+            #[cfg(feature = "extract")]
+            decoded: Default::default(),
+        }
     }
 
+    #[cfg(feature = "extract")]
+    pub(super) fn decoded(&self) -> Option<&[Decoded]> {
+        self.decoded
+            .get_or_init(|| {
+                self.captures
+                    .iter()
+                    .map(|c| {
+                        Some(Decoded {
+                            name: Arc::clone(&c.name),
+                            value: RawPath(&c.raw).decode()?,
+                        })
+                    })
+                    .collect()
+            })
+            .as_deref()
+    }
+
+    fn capture(&self, key: &str) -> Option<&OwnedCapture> {
+        self.captures.iter().find(|c| &*c.name == key)
+    }
     pub fn get(&self, key: &str) -> Option<RawPath<'_>> {
-        let mut captures = self.0.iter();
-        captures.find_map(|(name, value)| (name == key).then_some(RawPath(value)))
+        Some(RawPath(&self.capture(key)?.raw))
+    }
+    pub fn kind(&self, key: &str) -> Option<CaptureKind> {
+        Some(self.capture(key)?.kind)
     }
 }
 
@@ -77,9 +119,17 @@ mod tests {
     #[test]
     fn debug_shows_names_and_lengths() {
         let params = Params::from_captures([crate::router::Capture {
-            name: "token",
+            name: &Arc::from("token"),
+            kind: CaptureKind::Rest,
             raw: "s3cret",
         }]);
+        assert_eq!(params.kind("token"), Some(CaptureKind::Rest));
+        #[cfg(feature = "extract")]
+        {
+            let first = params.decoded().unwrap();
+            assert_eq!(first[0].value, "s3cret");
+            assert!(std::ptr::eq(first, params.decoded().unwrap()));
+        }
         assert_eq!(params.get("token").unwrap().as_str(), "s3cret");
         assert_eq!(format!("{params:?}"), r#"{"token": <6 bytes>}"#);
         assert_eq!(format!("{:?}", params.get("token")), "Some(<6 bytes>)");

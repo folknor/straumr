@@ -266,12 +266,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 `Body::take` leaves a source-less body with an unrelated default upload, unlimited budget and unknown length. `refuse` also leaves no source but preserves the upload. Distinguish taken, refused and readable states. Capture initially empty versus unknown versus initially nonempty independently of the remaining byte count. Replace `blocks` in `Body`, `Demand`, `Feed::poll_feed` and `set_blocks` with a read mode. `Multipart::wait` already scopes restoration with a guard. `Body::receive` restores after an await on its normal return path. Its current collected-route caller owns the request, so this is a fragile contract rather than a demonstrated cancellation failure.
 
-## SRV-041 - Captures are sibling strings and decoded for each use
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`router::Matched::params` and `Params` carry name and encoded value as sibling strings. `RawPath` helps only after lookup. Have the router yield named captures with encoded values and preserve the distinction between a segment and a rest capture. `extract/path.rs::read` decodes every value into another vector for each extraction. Store names with the compiled route, retain ranges into a stable matched path or own encoded values, and cache decoded values per match if requested repeatedly. Preserve all-capture validation, order through mounting and hidden values in Debug. Invalidate on redispatch, including misses.
-
 ## SRV-042 - Two drivers put together the context of a request
 
 *Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

@@ -1,6 +1,7 @@
 //! Method and raw path matching, with named segment captures.
 
 use crate::{Method, MethodSet, RequestHead, Response};
+use std::sync::Arc;
 
 /// A route table with literal segments, `:name` captures and terminal `*rest` captures.
 ///
@@ -32,8 +33,8 @@ struct Route<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Segment {
     Literal(String),
-    Param(String),
-    Rest(String),
+    Param(Arc<str>),
+    Rest(Arc<str>),
 }
 
 impl Segment {
@@ -48,7 +49,7 @@ impl Segment {
 
 impl std::fmt::Display for Segment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (mark, text) = match self {
+        let (mark, text): (&str, &str) = match self {
             Self::Literal(text) => ("", text),
             Self::Param(name) => (":", name),
             Self::Rest(name) => ("*", name),
@@ -178,11 +179,24 @@ impl std::fmt::Display for RouteProblem {
     }
 }
 
+/// Whether a capture consumes one segment or the remaining path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureKind {
+    Segment,
+    Rest,
+}
+
 /// A capture with the original percent encoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Capture<'a> {
-    pub name: &'a str,
+    pub(crate) name: &'a Arc<str>,
+    pub kind: CaptureKind,
     pub raw: &'a str,
+}
+impl<'a> Capture<'a> {
+    pub fn name(self) -> &'a str {
+        self.name
+    }
 }
 
 /// A route match with named, percent-encoded parameter values.
@@ -384,7 +398,11 @@ impl<T> Router<T> {
                     return false;
                 }
                 if let Segment::Rest(name) = segment {
-                    params.push(Capture { name, raw: path });
+                    params.push(Capture {
+                        name,
+                        kind: CaptureKind::Rest,
+                        raw: path,
+                    });
                     rank.push(Specificity::Rest);
                     done = true;
                     return true;
@@ -398,7 +416,11 @@ impl<T> Router<T> {
                 };
                 match segment {
                     Segment::Param(name) => {
-                        params.push(Capture { name, raw: value });
+                        params.push(Capture {
+                            name,
+                            kind: CaptureKind::Segment,
+                            raw: value,
+                        });
                         rank.push(Specificity::Parameter);
                         !value.is_empty()
                     }
