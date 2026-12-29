@@ -710,7 +710,7 @@ mod tests {
             cx.waker().wake_by_ref();
             Poll::Pending
         });
-        let (error, phase, _) = future::block_on(attempt.run(work)).unwrap_err();
+        let Judged(error, phase, _) = future::block_on(attempt.run(work)).unwrap_err();
         assert!(matches!(error, Error::Timeout { .. }) && phase == Phase::Network);
         assert_eq!(pieces, 10);
     }
