@@ -157,18 +157,6 @@ Keep the typed reasons in reason.rs and the redacted foreign-error behavior in s
 
 # Settings
 
-## CLI-022 - The errors of validation come from two sources and one is not documented
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**The validation contract differs from the implementation.** `Config::validate` promises `Invalid` with an `InvalidSetting` source. The final `self.connector.check()?` propagates an arbitrary client error. Even the built-in `Direct` and Unix connectors return `TlsSetup` with an I/O source. See `transport::tests::construction_checks_policy_without_calling_the_factory` for the constructor case. Document the two origins of failure, preserve the connector error, and run identical bad settings through validation and both fallible constructors. A common checked settings type could also avoid calling a custom check twice when someone validates and then constructs. A static check cannot promise success of a later factory call or file read.
-
-## CLI-023 - One bad address pin is refused without saying which
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**One bad pin invalidates the map without identifying the entry.** The same `.all` reduces every error to `InvalidSetting("addresses")`. With many entries the caller has to reproduce the private predicate to find the problem. A fallible insertion API could return the rejected key to the caller and a typed reason with a text-free Debug representation. Test several valid entries beside one malformed one and check both retrieval and redaction. HashMap iteration order makes an ordinal alone unsuitable.
-
 ## CLI-024 - Constructors panic on a bad configuration
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -177,17 +165,7 @@ Keep the typed reasons in reason.rs and the redacted foreign-error behavior in s
 
 ## CLI-025 - A refused setting is a text, and the limits of the core are lost
 
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`InvalidSetting(&'static str)` identifies the field only by spelling. `Config::derive` discards the reason supplied by the protocol builders. Give settings typed IDs with stable display paths and retain bounded reason categories. Use NonZeroUsize for origins, connections, per-origin capacity and H1 read-ahead. Keep zero valid for settings that accept it. Make `Settings` contain the validated policies the pool and sessions consume, instead of dereferencing to the unvalidated shape. `tests/driver/settings.rs` already distinguishes the boundaries.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`limits.rs` already distinguishes wire, decoded and buffered bytes. The driver limits still permit a stream count to be exchanged with a receive window, and an origin count with a byte budget. Use nonzero capacities for origins, connections and H1 read-ahead, separate stream and connection window types checked by the core, and an explicit URL budget with the minimum currently in `Config::derive`. Keep zero where it has meaning, including a zero collection allowance. For dials, use `straumr_time::tcp::Keepalive` at the point settings are compiled and a separate stagger setting with sequential and timed choices. Both raw durations accept MAX today with different effects.
-
-The larger loss is in `client.rs::Config::derive`. Its apply macro throws away `straumr_http_core::InvalidLimit`, including setting, supplied, min and max. `reason.rs::InvalidSetting` exposes only a static path. One H1 byte setting drives header, trailer, chunk extension and interim checks. The path cannot say which check failed. Return a closed client setting identifier with a stable path projection and a cause carrying the original core error or a typed local constraint. Retain the outer field even when several core settings derive from it. A caller can then explain or correct a value without reconstructing the validation sequence.
-
-`OriginHost::from_parts` and `from_url` likewise collapse scheme, authority, target, URL parse and changed identity into None. Return a small reason enum with no raw URL. Keep high-level mapping to `InvalidRequest` at admission. For dial reporting, the queued lookup timeout already has typed stage, deadline and Local evidence. Only the reason for that local timeout is prose. Carry a local lookup wait reason if callers need to distinguish it from a local I/O timeout. Do not infer permit versus worker from the current observer, which cannot distinguish them.
+ClientSetting now identifies refused limits and InvalidSetting retains the protocol reason. Driver capacities and window sizes still share primitive integer types. OriginHost constructors still collapse URL and identity failures into None.
 
 ## CLI-026 - The options of a dial are taken apart and put together again
 

@@ -142,7 +142,7 @@ driver_items! {
         ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result,
     };
     pub use reason::{
-        BodyMismatch, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,
+        BodyMismatch, ClientSetting, DecodeError, InvalidJson, InvalidRequest, InvalidSetting, JsonFault, ResumeError,
     };
     pub use request::*;
     use {

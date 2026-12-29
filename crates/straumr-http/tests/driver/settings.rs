@@ -101,6 +101,9 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
                 let source = std::error::Error::source(&error).unwrap();
                 let setting = source.downcast_ref::<InvalidSetting>().unwrap();
                 assert_eq!(setting.setting(), *name);
+                if name.starts_with("limits.h2_") || name.starts_with("limits.h1_response") {
+                    assert_eq!(setting.limit().unwrap().supplied, n as u64);
+                }
             }
             for &n in *accepted {
                 with(n).validate().unwrap();
@@ -314,4 +317,21 @@ fn driver_each_limit_of_a_response_head_has_its_name() {
         let source = std::error::Error::source(&error).unwrap();
         assert!(source.is::<h2::conn::ConnError>());
     }
+}
+
+#[test]
+fn rejected_pin_is_available_only_on_request() {
+    let mut cfg = setup();
+    for host in ["a.test", "b.test", "PRIVATE:80"] {
+        cfg.addresses
+            .insert(host.into(), "127.0.0.1:1".parse().unwrap());
+    }
+    let error = cfg.validate().unwrap_err();
+    let setting = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<InvalidSetting>()
+        .unwrap();
+    assert_eq!(setting.id(), ClientSetting::Addresses);
+    assert_eq!(setting.rejected_host(), Some("PRIVATE:80"));
+    assert!(!format!("{setting} {setting:?} {error:?}").contains("PRIVATE"));
 }

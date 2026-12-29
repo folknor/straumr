@@ -1,5 +1,4 @@
-//! The reasons that this crate gives as the source of its errors. None holds or
-//! prints what was refused: a URL, a value, a body or a parser's text.
+//! The reasons that this crate gives as the source of its errors. None prints what was refused: a URL, a value, a body or a parser's text.
 use std::fmt;
 use straumr_http_core::ContentCoding;
 
@@ -7,25 +6,91 @@ use straumr_http_core::ContentCoding;
 /// [`ErrorKind::Invalid`](crate::ErrorKind::Invalid) that
 /// [`Config::validate`](crate::Config::validate) and the client constructors
 /// give.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidSetting(&'static str);
+#[derive(Clone, PartialEq, Eq)]
+pub struct InvalidSetting {
+    id: ClientSetting,
+    pin: Option<String>,
+    limit: Option<straumr_http_core::InvalidLimit>,
+}
 
-impl InvalidSetting {
-    pub(crate) fn new(path: &'static str) -> Self {
-        Self(path)
+macro_rules! settings {
+    ($($id:ident => $path:literal),+ $(,)?) => {
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        #[non_exhaustive]
+        pub enum ClientSetting { $($id),+ }
+        impl ClientSetting {
+            pub fn path(self)-> &'static str {
+                match self { $(Self::$id => $path),+ }
+            }
+        }
     }
-
-    /// Its path in [`Config`](crate::Config), such as `limits.h2_streams`.
-    pub fn setting(self) -> &'static str {
-        self.0
+}
+settings! {
+    Addresses=>"addresses",
+    MaxConnectionsPerHost=>"max_connections_per_host",
+    Origins=>"limits.origins",
+    Connections=>"limits.connections",
+    UrlBytes=>"limits.url_bytes",
+    H1ReadAhead=>"limits.h1_read_ahead",
+    H1ResponseHeadBytes=>"limits.h1_response_head_bytes",
+    H1ResponseFields=>"limits.h1_response_fields",
+    H2ResponseHeaderListSize=>"limits.h2_response_header_list_size",
+    H2Streams=>"limits.h2_streams",
+    H2StreamWindow=>"limits.h2_stream_window",
+    H2ConnectionWindow=>"limits.h2_connection_window",
+}
+impl InvalidSetting {
+    pub(crate) fn new(id: ClientSetting) -> Self {
+        Self {
+            id,
+            pin: None,
+            limit: None,
+        }
+    }
+    pub(crate) fn address(host: &str) -> Self {
+        Self {
+            pin: Some(host.into()),
+            ..Self::new(ClientSetting::Addresses)
+        }
+    }
+    pub(crate) fn protocol(id: ClientSetting, limit: straumr_http_core::InvalidLimit) -> Self {
+        Self {
+            limit: Some(limit),
+            ..Self::new(id)
+        }
+    }
+    pub fn id(&self) -> ClientSetting {
+        self.id
+    }
+    pub fn setting(&self) -> &'static str {
+        self.id.path()
+    }
+    /// The exact rejected map key. May contain private data.
+    pub fn rejected_host(&self) -> Option<&str> {
+        self.pin.as_deref()
+    }
+    pub fn limit(&self) -> Option<straumr_http_core::InvalidLimit> {
+        self.limit
+    }
+}
+impl fmt::Debug for InvalidSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidSetting")
+            .field("id", &self.id)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
     }
 }
 impl fmt::Display for InvalidSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the client setting {} cannot be used", self.0)
+        write!(f, "the client setting {} cannot be used", self.setting())
     }
 }
-impl std::error::Error for InvalidSetting where Self: Send + Sync + 'static {}
+impl std::error::Error for InvalidSetting {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.limit.as_ref().map(|limit| limit as _)
+    }
+}
 
 /// A list of reasons, each with its sentence.
 macro_rules! reasons {

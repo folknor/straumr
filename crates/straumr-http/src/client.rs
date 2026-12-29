@@ -301,8 +301,12 @@ impl std::fmt::Debug for Config {
     }
 }
 impl Config {
-    /// Check client settings before constructing a client. A refusal is
+    /// Check client settings before constructing a client. A client limit or pin refusal is
     /// [`ErrorKind::Invalid`] and has an [`InvalidSetting`] as its source.
+    ///
+    /// After those checks, any error from [`Connector::check`] is returned
+    /// unchanged, including [`ErrorKind::TlsSetup`]. A successful check
+    /// cannot guarantee that loading roots or running a factory will succeed.
     ///
     /// Each setting has to be usable by itself, for HTTP/1.1 and HTTP/2 alike
     /// and whatever `protocol` asks for, since a connector can return either.
@@ -336,64 +340,91 @@ impl Config {
             buffered_body: _,
             connections: _,
         } = limits;
-        macro_rules! limit_name {
-            ($field:ident) => {
-                concat!("limits.", stringify!($field))
-            };
+        use ClientSetting::*;
+        for (id, valid) in [
+            (Origins, limits.origins > 0),
+            (Connections, limits.connections > 0),
+            (UrlBytes, limits.url_bytes >= "http://a/".len()),
+            (H1ReadAhead, limits.h1_read_ahead > 0),
+            (MaxConnectionsPerHost, self.max_connections_per_host > 0),
+        ] {
+            if !valid {
+                return Err(invalid(id));
+            }
         }
-        macro_rules! check {
-            (limits.$field:ident, $valid:expr) => {
-                let valid = $valid;
-                if !valid(limits.$field) {
-                    return Err(invalid(limit_name!($field)));
-                }
-            };
-            ($field:ident, $valid:expr) => {
-                let valid = $valid;
-                if !valid(&self.$field) {
-                    return Err(invalid(stringify!($field)));
-                }
-            };
-        }
-        check!(limits.origins, |n| n > 0);
-        check!(limits.connections, |n| n > 0);
-        check!(limits.url_bytes, |n| n >= "http://a/".len());
-        check!(limits.h1_read_ahead, |n| n > 0);
-        check!(max_connections_per_host, |n: &usize| *n > 0);
         // Silently ignoring an invalid pin would let DNS choose the destination.
-        check!(addresses, |pins: &HashMap<String, SocketAddr>| {
-            pins.keys().all(|host| is_url_host(host))
-        });
+        if let Some(host) = self.addresses.keys().find(|host| !is_url_host(host)) {
+            return Err(Error::with_source(
+                ErrorKind::Invalid,
+                InvalidSetting::address(host),
+            ));
+        }
         macro_rules! apply {
-            ($builder:expr, $method:ident, $field:ident) => {
-                $builder
-                    .$method(limits.$field)
-                    .map_err(|_| invalid(limit_name!($field)))
+            ($builder:expr, $method:ident, $field:ident,$id:ident) => {
+                $builder.$method(limits.$field).map_err(|why| {
+                    Error::with_source(ErrorKind::Invalid, InvalidSetting::protocol($id, why))
+                })
             };
         }
         let h1 = h1::Limits::new()
             .with_max_body(h1::BodyLimit(u64::MAX))
             .with_max_interim(limits.interim);
-        let h1 = apply!(h1, try_with_max_header_bytes, h1_response_head_bytes)?;
-        let h1 = apply!(h1, try_with_max_headers, h1_response_fields)?;
+        let h1 = apply!(
+            h1,
+            try_with_max_header_bytes,
+            h1_response_head_bytes,
+            H1ResponseHeadBytes
+        )?;
+        let h1 = apply!(
+            h1,
+            try_with_max_headers,
+            h1_response_fields,
+            H1ResponseFields
+        )?;
         // One setting is for all of these, so they also go up with it, which the
         // core would not have them do by itself.
-        let h1 = apply!(h1, try_with_max_trailer_bytes, h1_response_head_bytes)?;
+        let h1 = apply!(
+            h1,
+            try_with_max_trailer_bytes,
+            h1_response_head_bytes,
+            H1ResponseHeadBytes
+        )?;
         let h1 = apply!(
             h1,
             try_with_max_chunk_extension_bytes,
-            h1_response_head_bytes
+            h1_response_head_bytes,
+            H1ResponseHeadBytes
         )?;
-        let h1 = apply!(h1, try_with_max_interim_bytes, h1_response_head_bytes)?;
-        let h1 = apply!(h1, try_with_max_trailer_fields, h1_response_fields)?;
+        let h1 = apply!(
+            h1,
+            try_with_max_interim_bytes,
+            h1_response_head_bytes,
+            H1ResponseHeadBytes
+        )?;
+        let h1 = apply!(
+            h1,
+            try_with_max_trailer_fields,
+            h1_response_fields,
+            H1ResponseFields
+        )?;
         // The engine derives from the list size how much a field block may take
         // before it is decoded, in bytes and in frames, so that this refuses
         // nothing that the setting allows.
         let h2 = h2::conn::Config::new().max_interim(limits.interim);
-        let h2 = apply!(h2, try_max_header_list_size, h2_response_header_list_size)?;
-        let h2 = apply!(h2, try_max_concurrent_streams, h2_streams)?;
-        let h2 = apply!(h2, try_stream_window, h2_stream_window)?;
-        let h2 = apply!(h2, try_connection_window, h2_connection_window)?;
+        let h2 = apply!(
+            h2,
+            try_max_header_list_size,
+            h2_response_header_list_size,
+            H2ResponseHeaderListSize
+        )?;
+        let h2 = apply!(h2, try_max_concurrent_streams, h2_streams, H2Streams)?;
+        let h2 = apply!(h2, try_stream_window, h2_stream_window, H2StreamWindow)?;
+        let h2 = apply!(
+            h2,
+            try_connection_window,
+            h2_connection_window,
+            H2ConnectionWindow
+        )?;
         self.connector.check()?;
         Ok((h1, h2))
     }
