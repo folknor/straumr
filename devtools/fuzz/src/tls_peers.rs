@@ -6,24 +6,30 @@
 use std::sync::{Arc, LazyLock};
 
 use straumr_crypto::{
-    ec::EcdsaPrivateKey,
+    hash::Sha256,
+    mldsa::{ParameterSet, PrivateKey as MlDsaKey},
     rng::{EntropySource, RngError},
+    rsa::RsaPrivateKey,
 };
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
         CertificateMessageLimit, ClientAuth, ClientConfig, ClientPolicy, Identity, KeyLog,
-        NamedGroup, ProtocolVersion, RecordSizeLimit, RootCertStore, ServerConfig, ServerPolicy,
-        SigningKey, SupportedCipherSuite, Trust,
+        NamedGroup, PrivateAuthentication, PrivateExchange, ProtocolVersion, RecordSizeLimit,
+        RootCertStore, ServerConfig, ServerIdentity, ServerPolicy, SigningKey,
+        SupportedCipherSuite, Trust,
     },
     x509::{
-        CertSigner, Certificate, DistinguishedName, KeyUsageBits,
-        extension::{basic_constraints, extended_key_usage, key_usage},
+        CertSigner, Certificate, DeclaredRole, DistinguishedName, Extension, GeneralName,
+        KeyUsageBits,
+        extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         oid,
     },
 };
 
-use crate::fixtures::{CERTIFICATES, KEYS, now, public, validity};
+use crate::fixtures::{CERTIFICATES, KEYS, now, staples, validity};
+use crate::pq::fixture_drbg::FixtureDrbg;
+use crate::tls_wire::Key;
 
 /// The server's certificate is for it.
 pub const SERVER_NAME: &str = "fuzz.example";
@@ -45,34 +51,128 @@ pub static TLS13: LazyLock<Peers> =
 /// One end of a connection, with what it has to show.
 pub struct Party {
     pub certificate: Vec<u8>,
-    pub key: &'static EcdsaPrivateKey,
+    pub key: Key,
 }
 
-pub static SERVER: LazyLock<Party> = LazyLock::new(|| Party {
-    certificate: CERTIFICATES.leaf.to_der().to_vec(),
-    key: &KEYS.leaf,
+/// What the keys of both ends are. The CA of the RSA keys is that of the P-256 ones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keys {
+    P256,
+    Rsa,
+    /// The CA has such a key as well.
+    MlDsa,
+}
+
+/// Both ends, and the CA of both. The certificate of the client is for a client alone.
+pub struct Parties {
+    pub client: Party,
+    pub server: Party,
+    pub ca: Vec<u8>,
+}
+
+impl Parties {
+    pub fn of(&self, client: bool) -> &Party {
+        if client { &self.client } else { &self.server }
+    }
+}
+
+impl Keys {
+    pub fn parties(self) -> &'static Parties {
+        match self {
+            Self::P256 => &P256,
+            Self::Rsa => &RSA,
+            Self::MlDsa => &ML_DSA,
+        }
+    }
+}
+
+static P256: LazyLock<Parties> = LazyLock::new(|| Parties {
+    client: issued(
+        &CertSigner::Ecdsa(&KEYS.ca),
+        true,
+        Key::Ecdsa(KEYS.responder.clone()),
+    ),
+    server: Party {
+        certificate: CERTIFICATES.leaf.to_der().to_vec(),
+        key: Key::Ecdsa(KEYS.leaf.clone()),
+    },
+    ca: CERTIFICATES.ca.to_der().to_vec(),
 });
 
-/// By the CA of the server as well, and for a client alone.
-pub static CLIENT: LazyLock<Party> = LazyLock::new(|| {
-    let certificate = Certificate::issue_with_extensions(
-        &CertSigner::Ecdsa(&KEYS.ca),
-        &CERTIFICATES.ca.subject().unwrap(),
-        &DistinguishedName::common_name("Fuzz client"),
-        &public(&KEYS.responder),
-        &validity(),
-        6,
-        &[
-            basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap(),
-        ],
-    );
-    Party {
-        certificate: certificate.unwrap().to_der().to_vec(),
-        key: &KEYS.responder,
+static RSA: LazyLock<Parties> = LazyLock::new(|| {
+    let other = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_b.pem");
+    let other = RsaPrivateKey::from_pkcs1_pem(other).unwrap();
+    let ca = CertSigner::Ecdsa(&KEYS.ca);
+    Parties {
+        client: issued(&ca, true, Key::Rsa(Box::new(other))),
+        server: issued(&ca, false, Key::Rsa(Box::new(KEYS.rsa2048.clone()))),
+        ca: CERTIFICATES.ca.to_der().to_vec(),
     }
 });
+
+static ML_DSA: LazyLock<Parties> = LazyLock::new(|| {
+    let ca = MlDsaKey::from_seed(ParameterSet::MlDsa44, &[2; 32]);
+    let ca = CertSigner::MlDsa(&ca);
+    let key = |set, seed| Key::MlDsa(MlDsaKey::from_seed(set, &[seed; 32]));
+    let own = &[
+        basic_constraints(DeclaredRole::Ca { path_len: None }),
+        key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
+    ];
+    let name = CERTIFICATES.ca.subject().unwrap();
+    Parties {
+        client: issued(&ca, true, key(ParameterSet::MlDsa44, 3)),
+        server: issued(&ca, false, key(ParameterSet::MlDsa65, 5)),
+        ca: signed(&ca, &name, &ca.public_key(), 1, own),
+    }
+});
+
+/// The subject's certificate by `ca`, whose name is that of the CA of the fixtures.
+fn issued(ca: &CertSigner<'_>, client: bool, key: Key) -> Party {
+    let usage = if client {
+        oid::ID_KP_CLIENT_AUTH
+    } else {
+        oid::ID_KP_SERVER_AUTH
+    };
+    let mut extensions = vec![
+        basic_constraints(DeclaredRole::EndEntity),
+        key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+        extended_key_usage(&[usage]).unwrap(),
+    ];
+    let (name, serial) = if client {
+        ("Fuzz client", 6)
+    } else {
+        extensions.push(subject_alt_name(&[GeneralName::Dns(SERVER_NAME.into())]).unwrap());
+        (SERVER_NAME, 7)
+    };
+    let subject = DistinguishedName::common_name(name);
+    Party {
+        certificate: signed(ca, &subject, &key.public(), serial, &extensions),
+        key,
+    }
+}
+
+/// ML-DSA takes randomness for each signature, which is always the same here.
+fn signed(
+    ca: &CertSigner<'_>,
+    subject: &dyn straumr_tls::x509::ToName,
+    key: &straumr_crypto::keys::AnyPublicKey,
+    serial: u64,
+    extensions: &[Extension],
+) -> Vec<u8> {
+    let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz certificates", b"fixture").unwrap();
+    let issuer = CERTIFICATES.ca.subject().unwrap();
+    let prepared = Certificate::prepare(
+        ca.algorithm(),
+        &issuer,
+        subject,
+        key,
+        &validity(),
+        serial,
+        extensions,
+    );
+    let certificate = prepared.unwrap().sign_with_rng(ca, &mut rng).unwrap();
+    certificate.to_der().to_vec()
+}
 
 impl Party {
     /// With the key, or with one that somebody else has to sign with.
@@ -82,15 +182,19 @@ impl Party {
                 schemes: vec![SignatureScheme::ECDSA_SECP256R1_SHA256],
             }
         } else {
-            SigningKey::Ecdsa(self.key.clone())
+            match &self.key {
+                Key::Ecdsa(key) => SigningKey::Ecdsa(key.clone()),
+                Key::Rsa(key) => SigningKey::Rsa((**key).clone()),
+                Key::MlDsa(key) => SigningKey::MlDsa(key.clone()),
+            }
         };
         Identity::new(vec![self.certificate.clone()], key).unwrap()
     }
 }
 
-fn roots() -> RootCertStore {
+fn roots(ca: &[u8]) -> RootCertStore {
     let mut roots = RootCertStore::new();
-    roots.add_der(CERTIFICATES.ca.to_der()).unwrap();
+    roots.add_der(ca).unwrap();
     roots
 }
 
@@ -103,9 +207,41 @@ impl EntropySource for Fixed {
     }
 }
 
+/// Which key exchange both ends agree on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exchange {
+    /// P-384, or X25519 after a retry.
+    Curve,
+    X25519MlKem768,
+    /// In the private profile, as ML-DSA is.
+    Secp384r1MlKem1024,
+}
+
+/// What the server has to show for its certificate, if the client asks. Only that for P-256 has any.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Staple {
+    Good,
+    Revoked,
+}
+
+impl Staple {
+    pub fn der(self) -> Vec<u8> {
+        let name = match self {
+            Self::Good => "good",
+            Self::Revoked => "revoked",
+        };
+        let found = staples().into_iter().find(|(known, _)| *known == name);
+        found.unwrap().1
+    }
+}
+
 /// What a pair of configurations is made from.
 #[derive(Clone, Copy)]
 pub struct Setup {
+    /// Those of [`Keys::MlDsa`] go with [`Exchange::Secp384r1MlKem1024`] and with nothing else.
+    pub keys: Keys,
+    pub exchange: Exchange,
+    pub staple: Option<Staple>,
     pub client_versions: &'static [ProtocolVersion],
     pub server_versions: &'static [ProtocolVersion],
     /// That the server takes, best first. The client offers all.
@@ -126,6 +262,9 @@ pub struct Setup {
 impl Setup {
     pub const fn of(versions: &'static [ProtocolVersion]) -> Self {
         Self {
+            keys: Keys::P256,
+            exchange: Exchange::Curve,
+            staple: None,
             client_versions: versions,
             server_versions: versions,
             suites: None,
@@ -145,7 +284,8 @@ impl Setup {
 
     /// Both ends log to `keys`.
     pub fn build_with(&self, keys: Option<&Arc<dyn KeyLog>>) -> Peers {
-        use NamedGroup::{Secp256r1, Secp384r1, X25519};
+        use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
+        let parties = self.keys.parties();
         let protocols = || PROTOCOLS.map(<[u8]>::to_vec).to_vec();
         let limit = self.certificate_message;
         let limit = limit.map(|bytes| CertificateMessageLimit::new(bytes).unwrap());
@@ -153,33 +293,53 @@ impl Setup {
         let record = record.map(|bytes| RecordSizeLimit::new(bytes).unwrap());
 
         // P-256 is for the curve of the certificates in TLS 1.2. A first hello has a share for
-        // P-384 alone.
-        let policy = ClientPolicy::public()
-            .versions(self.client_versions)
-            .key_exchange_groups(&[X25519, Secp384r1, Secp256r1]);
-        let mut client = ClientConfig::builder(policy, Trust::roots(roots()).unwrap())
+        // P-384 alone, and for a hybrid if there is one.
+        let private = (
+            PrivateExchange::Secp384r1MlKem1024,
+            PrivateAuthentication::MlDsa,
+        );
+        let (client_policy, server_policy) = match self.exchange {
+            Exchange::Curve => {
+                let group = if self.retry { X25519 } else { Secp384r1 };
+                (
+                    ClientPolicy::public().key_exchange_groups(&[X25519, Secp384r1, Secp256r1]),
+                    ServerPolicy::public().key_exchange_groups(&[group]),
+                )
+            }
+            Exchange::X25519MlKem768 => (
+                ClientPolicy::public(),
+                ServerPolicy::public().key_exchange_groups(&[X25519MlKem768]),
+            ),
+            Exchange::Secp384r1MlKem1024 => (
+                ClientPolicy::private_with(private.0, private.1),
+                ServerPolicy::private_with(private.0, private.1),
+            ),
+        };
+        let policy = client_policy.versions(self.client_versions);
+        let trust = Trust::roots(roots(&parties.ca)).unwrap();
+        let mut client = ClientConfig::builder(policy, trust)
             .server_name(SERVER_NAME)
             .alpn(protocols())
             .verification_time(now())
             .rng(Arc::new(Fixed(0x11)));
         if self.client_shows {
-            client = client.identity(CLIENT.identity(self.client_signs_elsewhere));
+            client = client.identity(parties.client.identity(self.client_signs_elsewhere));
         }
 
-        let group = if self.retry { X25519 } else { Secp384r1 };
-        let mut policy = ServerPolicy::public()
-            .versions(self.server_versions)
-            .key_exchange_groups(&[group]);
+        let mut policy = server_policy.versions(self.server_versions);
         if let Some(suites) = self.suites {
             policy = policy.cipher_suites(suites);
         }
-        let mut server =
-            ServerConfig::builder(policy, SERVER.identity(self.server_signs_elsewhere))
-                .alpn(protocols())
-                .verification_time(now())
-                .rng(Arc::new(Fixed(0x22)));
+        let mut own = ServerIdentity::new(parties.server.identity(self.server_signs_elsewhere));
+        if let Some(staple) = self.staple {
+            own = own.stapled_ocsp_response(staple.der()).unwrap();
+        }
+        let mut server = ServerConfig::builder(policy, own)
+            .alpn(protocols())
+            .verification_time(now())
+            .rng(Arc::new(Fixed(0x22)));
         if let Some(required) = self.client_auth {
-            let mut auth = ClientAuth::new(roots(), required).unwrap();
+            let mut auth = ClientAuth::new(roots(&parties.ca), required).unwrap();
             if let Some(limit) = limit {
                 auth = auth.max_certificate_message(limit);
             }

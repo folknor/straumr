@@ -37,10 +37,12 @@ proxy_url | pac | proxy
 reference_diff | body | request | trailers | upgrade
 sct | duplicate | known | unsupported | valid
 server_connection | HTTP/1.1 | HTTP/1.1 conversation | HTTP/2 | HTTP/2 conversation | answers behind the end | failed upload | handoff | joined pieces | late credit | out of time | read before write | refused
-tls12_client | alert | broken rule | changed | complete | data | declined | limit | mutual | refused | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
-tls12_server | alert | broken rule | changed | complete | data | declined | limit | mutual | no certificate | refused | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
-tls13_client | alert | broken rule | changed | complete | data | key update | limit | mutual | refused | retry | signer | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
-tls13_server | alert | broken rule | changed | complete | data | key update | limit | mutual | no certificate | refused | retry | signer | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
+tls12_client | RSA | alert | broken rule | changed | complete | data | declined | limit | mutual | own data | refused | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
+tls12_server | RSA | alert | broken rule | changed | complete | data | declined | limit | mutual | no certificate | own data | refused | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
+tls13_client | ML-DSA | RSA | alert | broken rule | changed | complete | data | hybrid | key update | limit | mutual | own data | own keys | refused | retry | signer | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
+tls13_server | ML-DSA | RSA | alert | broken rule | changed | complete | data | hybrid | key update | limit | mutual | no certificate | own data | own keys | refused | retry | signer | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
+tls_signer | asked again | given up | left behind the signature | left meanwhile | not signed | signed
 tls_stream | answered | closed | confirmed | data | data before a failure | end | given up | handshake cut off | handshake refused | interference | lost | new keys | news | opened | panic | read failed | read without room | searched | told the peer | truncated | turn | turn of a handshake | turn of a writer | waits past a loss | waits to answer | whole | wrote | wrote behind the rest
+tls_tunnel | closed | cut off | end | new keys | opened | whole
 upgrade_scan | after a call without room | after a longer buffer | after another reading of it | refused for good | request | response
 x509 | anchor | read | rebuilt | scts | verified | vouched

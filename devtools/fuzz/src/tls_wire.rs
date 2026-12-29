@@ -9,10 +9,18 @@ use std::cell::RefCell;
 
 use straumr_crypto::{
     cipher::{Aead, AeadAlgorithm, AeadTag, Nonce96},
-    ec::{CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature},
-    hash::{Digest, HmacKey, HmacSha256, Sha256, Sha384},
+    ec::{CurveId, EcdsaPrivateKey, EcdsaSignature},
+    hash::{Digest, HmacKey, HmacSha256, Sha256, Sha384, Sha512},
+    keys::AnyPublicKey,
+    mldsa,
+    rsa::{DigestPss, RsaPrivateKey},
 };
 use straumr_tls::tls::KeyLog;
+
+use crate::pq::fixture_drbg::FixtureDrbg;
+
+/// The extension with which a client asks for an OCSP response.
+pub const STATUS_REQUEST: u16 = 5;
 
 pub const CHANGE_CIPHER_SPEC: u8 = 20;
 pub const ALERT: u8 = 21;
@@ -171,16 +179,17 @@ pub struct Suite {
 }
 
 impl Suite {
-    /// The ones that go with a certificate for ECDSA.
+    /// All that straumr-tls has.
     pub fn of(codepoint: u16) -> Option<Self> {
         use AeadAlgorithm::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
         let (tls13, hash, aead) = match codepoint {
             0x1301 => (true, Hash::Sha256, Aes128Gcm),
             0x1302 => (true, Hash::Sha384, Aes256Gcm),
             0x1303 => (true, Hash::Sha256, ChaCha20Poly1305),
-            0xC02B => (false, Hash::Sha256, Aes128Gcm),
-            0xC02C => (false, Hash::Sha384, Aes256Gcm),
-            0xCCA9 => (false, Hash::Sha256, ChaCha20Poly1305),
+            // With ECDSA, and with RSA.
+            0xC02B | 0xC02F => (false, Hash::Sha256, Aes128Gcm),
+            0xC02C | 0xC030 => (false, Hash::Sha384, Aes256Gcm),
+            0xCCA9 | 0xCCA8 => (false, Hash::Sha256, ChaCha20Poly1305),
             _ => return None,
         };
         Some(Self { tls13, hash, aead })
@@ -567,6 +576,25 @@ pub fn certificates(raw: &[u8], tls13: bool) -> Option<Vec<&[u8]>> {
     rest.is_empty().then_some(out)
 }
 
+/// The OCSP response for the leaf in a Certificate of TLS 1.3 or a CertificateStatus of TLS 1.2.
+pub fn staple(raw: &[u8], tls13: bool) -> Option<&[u8]> {
+    let mut rest = raw.get(4..)?;
+    let status = match (raw[0], tls13) {
+        (kind::CERTIFICATE, true) => {
+            let _context = vector(&mut rest, 1)?;
+            let mut list = vector(&mut rest, 3)?;
+            let _leaf = vector(&mut list, 3)?;
+            extension(&extensions(vector(&mut list, 2)?)?, STATUS_REQUEST)?
+        }
+        (kind::CERTIFICATE_STATUS, false) => rest,
+        _ => return None,
+    };
+    // The type of an OCSP response, and its length.
+    let mut rest = status.strip_prefix(&[1])?;
+    let response = vector(&mut rest, 3)?;
+    rest.is_empty().then_some(response)
+}
+
 /// A Certificate message without extensions.
 pub fn certificate_message(chain: &[&[u8]], tls13: bool) -> Vec<u8> {
     let mut list = Vec::new();
@@ -613,20 +641,91 @@ pub fn key_exchange_parts(body: &[u8]) -> Option<(&[u8], &[u8])> {
     body.split_at_checked(4 + point)
 }
 
-/// A signature of `content` as ecdsa_secp256r1_sha256 makes it, in a message that says it is by
-/// `scheme`.
-pub fn signed(scheme: [u8; 2], key: &EcdsaPrivateKey, content: &[u8]) -> Vec<u8> {
-    let signature = key.sign_natural(content).unwrap().to_der();
+/// What one end of a connection signs with.
+pub enum Key {
+    /// On P-256.
+    Ecdsa(EcdsaPrivateKey),
+    Rsa(Box<RsaPrivateKey>),
+    MlDsa(mldsa::PrivateKey),
+}
+
+impl Key {
+    pub fn public(&self) -> AnyPublicKey {
+        match self {
+            Self::Ecdsa(key) => AnyPublicKey::Ecdsa(key.public_key()),
+            Self::Rsa(key) => AnyPublicKey::Rsa(key.public_key().clone()),
+            Self::MlDsa(key) => AnyPublicKey::MlDsa(key.public_key().clone()),
+        }
+    }
+
+    /// A signature of `content` by `scheme`, or by one that this key has if that is for others. It is the
+    /// same each time.
+    pub fn sign(&self, scheme: [u8; 2], content: &[u8]) -> Vec<u8> {
+        let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz proofs", b"fixture").unwrap();
+        let rng = &mut rng;
+        match self {
+            Self::Ecdsa(key) => key.sign_natural(content).unwrap().to_der(),
+            Self::Rsa(key) => match scheme {
+                [4, 1] => key.sign_pkcs1v15_with_rng::<Sha256, _>(content, rng),
+                [5, 1] => key.sign_pkcs1v15_with_rng::<Sha384, _>(content, rng),
+                [6, 1] => key.sign_pkcs1v15_with_rng::<Sha512, _>(content, rng),
+                [8, 5] => DigestPss::<Sha384>::SPEC.sign(key, content, rng),
+                [8, 6] => DigestPss::<Sha512>::SPEC.sign(key, content, rng),
+                _ => DigestPss::<Sha256>::SPEC.sign(key, content, rng),
+            }
+            .unwrap(),
+            Self::MlDsa(key) => key.try_sign(rng, content).unwrap().into_bytes(),
+        }
+    }
+
+    /// Whether `signature` is one of `content` by this key and `scheme`, which that version of TLS has
+    /// for such a key (RFC 8446 section 4.2.3, and the ML-DSA draft for TLS).
+    fn has_signed(&self, scheme: [u8; 2], tls13: bool, content: &[u8], signature: &[u8]) -> bool {
+        match (self, scheme) {
+            (Self::Ecdsa(key), [4, 3]) => EcdsaSignature::from_der(signature, CurveId::P256)
+                .is_ok_and(|signature| {
+                    let key = key.public_key();
+                    key.verify::<Sha256>(content, &signature).is_ok()
+                }),
+            (Self::Rsa(key), scheme) => {
+                let key = key.public_key();
+                match scheme {
+                    [4, 1] if !tls13 => key.verify_pkcs1v15::<Sha256>(content, signature),
+                    [5, 1] if !tls13 => key.verify_pkcs1v15::<Sha384>(content, signature),
+                    [6, 1] if !tls13 => key.verify_pkcs1v15::<Sha512>(content, signature),
+                    [8, 4] => DigestPss::<Sha256>::SPEC.verify(key, content, signature),
+                    [8, 5] => DigestPss::<Sha384>::SPEC.verify(key, content, signature),
+                    [8, 6] => DigestPss::<Sha512>::SPEC.verify(key, content, signature),
+                    _ => return false,
+                }
+                .is_ok()
+            }
+            (Self::MlDsa(key), [9, set]) => {
+                use mldsa::ParameterSet::{MlDsa44, MlDsa65, MlDsa87};
+                let own = match key.parameter_set() {
+                    MlDsa44 => 4,
+                    MlDsa65 => 5,
+                    MlDsa87 => 6,
+                };
+                tls13 && set == own && key.public_key().verify(content, signature).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A signature of `content` by `key`, in a message that says it is by `scheme`.
+pub fn signed(scheme: [u8; 2], key: &Key, content: &[u8]) -> Vec<u8> {
+    let signature = key.sign(scheme, content);
     let len = u16::try_from(signature.len()).unwrap().to_be_bytes();
     [&scheme[..], &len, &signature].concat()
 }
 
-/// Whether `signed` is ecdsa_secp256r1_sha256 by `key` over `content`, and nothing else.
-pub fn is_signed(signed: &[u8], key: &EcPublicKey, content: &[u8]) -> bool {
-    let Some(([4, 3, high, low], signature)) = signed.split_first_chunk() else {
+/// Whether `signed` is by `key` over `content`, as it says it is, and nothing else.
+pub fn is_signed(signed: &[u8], key: &Key, tls13: bool, content: &[u8]) -> bool {
+    let Some(([first, second, high, low], signature)) = signed.split_first_chunk() else {
         return false;
     };
     usize::from(u16::from_be_bytes([*high, *low])) == signature.len()
-        && EcdsaSignature::from_der(signature, CurveId::P256)
-            .is_ok_and(|signature| key.verify::<Sha256>(content, &signature).is_ok())
+        && key.has_signed([*first, *second], tls13, content, signature)
 }

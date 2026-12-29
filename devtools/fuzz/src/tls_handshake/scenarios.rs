@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use straumr_tls::tls::{ProtocolVersion, SupportedCipherSuite as Suites};
 
 use super::Recording;
-use crate::tls_peers::Setup;
+use crate::tls_peers::{Exchange, Keys, Setup, Staple};
 
 const V12: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_2];
 const V13: &[ProtocolVersion] = &[ProtocolVersion::TLSv1_3];
@@ -28,12 +28,12 @@ pub(super) struct Engine {
     pub(super) client: bool,
     pub(super) tls13: bool,
     pub(super) scenarios: &'static [Scenario],
-    pub(super) recordings: &'static [OnceLock<Recording>; 8],
+    pub(super) recordings: &'static [OnceLock<Recording>; 16],
 }
 
 /// For the scenarios of each of the [`ENGINES`].
-pub(super) static RECORDINGS: [[OnceLock<Recording>; 8]; 4] =
-    [const { [const { OnceLock::new() }; 8] }; 4];
+pub(super) static RECORDINGS: [[OnceLock<Recording>; 16]; 4] =
+    [const { [const { OnceLock::new() }; 16] }; 4];
 
 pub(super) static CLIENT13: Engine = Engine {
     client: true,
@@ -105,6 +105,63 @@ pub(super) static CLIENT13: Engine = Engine {
             },
             completes: true,
             reaches: &["complete", "data", "key update"],
+        },
+        Scenario {
+            name: "with RSA keys",
+            setup: Setup {
+                keys: Keys::Rsa,
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual", "RSA"],
+        },
+        Scenario {
+            name: "with a staple",
+            setup: Setup {
+                staple: Some(Staple::Good),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "stapled"],
+        },
+        Scenario {
+            name: "with a staple that revokes",
+            setup: Setup {
+                staple: Some(Staple::Revoked),
+                ..Setup::of(V13)
+            },
+            completes: false,
+            reaches: &["wrong certificate"],
+        },
+        Scenario {
+            name: "with a hybrid",
+            setup: Setup {
+                exchange: Exchange::X25519MlKem768,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "hybrid"],
+        },
+        Scenario {
+            name: "with ML-DSA keys",
+            setup: Setup {
+                keys: Keys::MlDsa,
+                exchange: Exchange::Secp384r1MlKem1024,
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &[
+                "complete",
+                "data",
+                "key update",
+                "mutual",
+                "hybrid",
+                "ML-DSA",
+            ],
         },
     ],
 };
@@ -194,6 +251,54 @@ pub(super) static SERVER13: Engine = Engine {
             completes: true,
             reaches: &["complete", "data", "key update", "mutual"],
         },
+        Scenario {
+            name: "with RSA keys",
+            setup: Setup {
+                keys: Keys::Rsa,
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "mutual", "RSA"],
+        },
+        Scenario {
+            name: "with a staple",
+            setup: Setup {
+                staple: Some(Staple::Good),
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "stapled"],
+        },
+        Scenario {
+            name: "with a hybrid",
+            setup: Setup {
+                exchange: Exchange::X25519MlKem768,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &["complete", "data", "key update", "hybrid"],
+        },
+        Scenario {
+            name: "with ML-DSA keys",
+            setup: Setup {
+                keys: Keys::MlDsa,
+                exchange: Exchange::Secp384r1MlKem1024,
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V13)
+            },
+            completes: true,
+            reaches: &[
+                "complete",
+                "data",
+                "key update",
+                "mutual",
+                "hybrid",
+                "ML-DSA",
+            ],
+        },
     ],
 };
 
@@ -247,6 +352,35 @@ pub(super) static CLIENT12: Engine = Engine {
             },
             completes: true,
             reaches: &["complete", "data"],
+        },
+        Scenario {
+            name: "with RSA keys",
+            setup: Setup {
+                keys: Keys::Rsa,
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "mutual", "RSA"],
+        },
+        Scenario {
+            name: "with a staple",
+            setup: Setup {
+                staple: Some(Staple::Good),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "stapled"],
+        },
+        Scenario {
+            name: "with a staple that revokes",
+            setup: Setup {
+                staple: Some(Staple::Revoked),
+                ..Setup::of(V12)
+            },
+            completes: false,
+            reaches: &["wrong certificate"],
         },
     ],
 };
@@ -312,6 +446,26 @@ pub(super) static SERVER12: Engine = Engine {
             },
             completes: true,
             reaches: &["complete", "data", "mutual"],
+        },
+        Scenario {
+            name: "with RSA keys",
+            setup: Setup {
+                keys: Keys::Rsa,
+                client_auth: Some(true),
+                client_shows: true,
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "mutual", "RSA"],
+        },
+        Scenario {
+            name: "with a staple",
+            setup: Setup {
+                staple: Some(Staple::Good),
+                ..Setup::of(V12)
+            },
+            completes: true,
+            reaches: &["complete", "data", "stapled"],
         },
     ],
 };

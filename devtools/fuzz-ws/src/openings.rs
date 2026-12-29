@@ -2,6 +2,12 @@
 //! without room, fails for good and says a loss beside a read. The outcome, its time and what becomes
 //! of the stream have to follow from the bytes and from what the driver has heard, whatever way it
 //! was cut.
+//!
+//! The blocking `connect` and `accept` over a stream that keeps to a time wait by the clock of the
+//! system, which nobody can move or replace. So they are here with input that is there at once,
+//! however it is cut, and what they make of time is for the tests of the driver. It is the forms that take
+//! options: they give the client a fixed nonce and both ends the timers of this target, where the others
+//! fill in the defaults.
 
 use std::{future::poll_fn, io, pin::Pin, sync::Arc};
 
@@ -33,6 +39,18 @@ enum Mode {
     /// Over a stream that keeps to no time.
     Over,
     Accept,
+    /// The blocking ones over a stream that keeps to a time.
+    TimedConnect,
+    TimedAccept,
+}
+
+impl Mode {
+    fn accepts(self) -> bool {
+        matches!(self, Self::Accept | Self::TimedAccept)
+    }
+    fn timed(self) -> bool {
+        matches!(self, Self::TimedConnect | Self::TimedAccept)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,16 +264,19 @@ impl Case {
 
     fn check(mut self, marks: &mut Marks) {
         let bytes = self.parts.bytes();
-        let mut found = reference(self.mode == Mode::Accept, &bytes);
+        let mut found = reference(self.mode.accepts(), &bytes);
         self.no_output_behind_a_loss();
         assert!(found.output.starts_with(&self.done.output));
-        if self.mode == Mode::Accept {
+        if self.mode.accepts() {
             self.accepted(&found, marks);
         } else {
             self.connected(&found, marks);
         }
         if self.done.out == Out::Opened {
             marks.reached("opened");
+            if self.mode.timed() {
+                marks.reached("opened over a stream with a time");
+            }
             let (n, _) = found.settled.unwrap();
             let conn = found.connection.as_mut().unwrap();
             let behind = messages(conn, &bytes[n..]);
@@ -264,7 +285,7 @@ impl Case {
             // What was read together with the head is there, whatever fails later.
             let calls = &self.done.calls;
             let there = read_by(calls, read_of(calls, n).unwrap());
-            let mut with = reference(self.mode == Mode::Accept, &bytes[..n]);
+            let mut with = reference(self.mode.accepts(), &bytes[..n]);
             let with = messages(with.connection.as_mut().unwrap(), &bytes[n..there]);
             assert!(got.len() >= with.len(), "{with:?} came with the head");
             if self.faults.last == Last::Eof
@@ -534,17 +555,25 @@ fn messages(conn: &mut Connection, bytes: &[u8]) -> Vec<Message> {
 
 fn openings(data: &[u8], marks: &mut Marks) {
     let mut input = Input(data);
-    let mode = match input.byte() % 5 {
+    let (mode, how) = (input.byte() % 5, input.byte());
+    let by_time = how & 2 != 0;
+    let mode = match mode {
+        0 if by_time => Mode::TimedConnect,
+        4 if by_time => Mode::TimedAccept,
         0 => Mode::Connect,
         1 => Mode::Dial,
         2 => Mode::BlockingDial,
         3 => Mode::Over,
         _ => Mode::Accept,
     };
-    let deadline = if input.byte() & 1 == 0 { 10_000 } else { 700 };
+    let deadline = if how & 1 == 0 { 10_000 } else { 700 };
     let mut faults = Faults::read(&mut input);
-    let parts = Parts::read(&mut input);
-    let clock = Virtual::new(mode == Mode::BlockingDial);
+    let mut parts = Parts::read(&mut input);
+    if mode.timed() {
+        faults.still();
+        parts.0.iter_mut().for_each(|(at, _)| *at = 0);
+    }
+    let clock = Virtual::new(mode == Mode::BlockingDial || mode.timed());
     let line = faults.line(true, &parts, Arc::<Virtual>::clone(&clock));
     let _story = Story(&line);
     let known = (mode, deadline, faults.clone(), parts.clone());
@@ -552,6 +581,22 @@ fn openings(data: &[u8], marks: &mut Marks) {
     let shared = || Arc::<Virtual>::clone(&clock);
     let cutoff = Cutoff::after(shared(), ms(deadline));
     let result = match mode {
+        Mode::TimedConnect | Mode::TimedAccept => {
+            let stream = drivers::open(line.clone(), shared(), keepalive()).into_inner();
+            // Each has a form with a time of its own and one with the default.
+            let (until, end) = (how & 1 == 0, Deadline::NEVER);
+            let opened = opened(match mode {
+                Mode::TimedConnect if until => {
+                    blocking::connect_until(stream, HOST, "/", &options(), end).map(|(ws, _)| ws)
+                }
+                Mode::TimedConnect => {
+                    blocking::connect_with(stream, HOST, "/", &options()).map(|(ws, _)| ws)
+                }
+                _ if until => blocking::accept_until(stream, &policy(), end).map(|(ws, _)| ws),
+                _ => blocking::accept_with(stream, &policy()).map(|(ws, _)| ws),
+            });
+            futures_lite::future::block_on(done(&line, opened))
+        }
         Mode::BlockingDial | Mode::Over => futures_lite::future::block_on(async {
             if mode == Mode::Over {
                 let stream = Blocking(line.clone());
@@ -737,6 +782,13 @@ fn seeds() -> Vec<Seed> {
         seed(4, 0, cut, &[(9, BAD_REQUEST)]),
         &["refusal lost"],
     );
+    for (how, name) in [(2, "until a time"), (3, "with the default time")] {
+        let opened = &["opened", "opened over a stream with a time", "bytes behind"];
+        add(name, seed(0, how, eof, &[(9, EARLY), (9, SWITCH)]), opened);
+        add(name, seed(4, how, eof, &[(9, REQUEST)]), opened);
+        add(name, seed(0, how, eof, &[(9, REFUSAL)]), &["not opened"]);
+        add(name, seed(4, how, eof, &[(9, BAD_REQUEST)]), &["goodbye"]);
+    }
     add(
         "no request",
         seed(4, 1, silent, &[(9, &REQUEST[..20])]),

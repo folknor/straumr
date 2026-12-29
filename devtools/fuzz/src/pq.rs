@@ -4,7 +4,7 @@
 //! hint of a 4627-byte signature and the end of an expanded private key.
 use std::sync::{Arc, LazyLock};
 #[path = "../../../crates/straumr-crypto/src/fixture_drbg.rs"]
-mod fixture_drbg;
+pub(crate) mod fixture_drbg;
 use fixture_drbg::FixtureDrbg;
 use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},

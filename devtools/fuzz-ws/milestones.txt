@@ -9,8 +9,9 @@ connection_server | answer | message
 differential | message
 frame_header | header
 handshake_key | key
-http_pump | alert behind a loss | answer | answer behind a loss | body cut by a loss | broken off | cut short | head timeout | head timeout behind a loss | held off | idle timeout | no answer behind a loss | no upload | room | room behind a loss | second stream | surplus | total timeout | upload
-openings | answer time | bytes behind | explained | goodbye | loss stays | lost at once | no request | not opened | opened | refusal lost | timeout
+http_pool | another after a while | answer | lost | made again | no place | used again
+http_pump | alert behind a loss | answer | answer behind a loss | body cut by a loss | broken off | cut short | head timeout | head timeout behind a loss | held off | idle timeout | idle timeout told late | no answer behind a loss | no upload | room | room behind a loss | room, and no more | second stream | surplus | total timeout | upload
+openings | answer time | bytes behind | explained | goodbye | loss stays | lost at once | no request | not opened | opened | opened over a stream with a time | refusal lost | timeout
 origin_policy | permitted
 server_head | accepted | request
 url | connector | url

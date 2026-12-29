@@ -16,8 +16,14 @@
 //! in the same read, no stream is made, and the data between the two is not given. So how the
 //! peer is cut makes a difference there, and only there.
 //!
-//! Not here: TLS over TLS, signers and verifiers that take their time, which go by threads and the
-//! real clock, and the limit on bytes without data, which is out of reach of an input.
+//! A blocking handshake cannot be made again. So unless the input is strict about that, its transport
+//! waits where another would refuse. With a strict one the handshake ends with the refusal.
+//!
+//! Not here: TLS over TLS, which is in [`tls_tunnel`](crate::tls_tunnel), since the account of the
+//! calls is that of a single driver. The wait for a signer is in [`tls_signer`](crate::tls_signer).
+//! A verifier that blocks runs on threads of its own, whose order no input decides, and the tests of
+//! the driver have that. So they have the limit on bytes without data, by setting the count: it takes
+//! a megabyte of records without data, and a peer of ours does not make those.
 
 mod asynchronous;
 mod blocking;

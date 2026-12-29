@@ -10,6 +10,7 @@ mod heads;
 mod line;
 mod losses;
 mod openings;
+mod pool;
 mod pump;
 mod url;
 
@@ -25,6 +26,7 @@ fn targets() -> Vec<Target> {
         drivers::TARGETS,
         openings::TARGETS,
         pump::TARGETS,
+        pool::TARGETS,
         losses::TARGETS,
     ]
     .concat()

@@ -40,7 +40,8 @@ pub trait Time: Clock {
 /// Polled tasks are run by [`drive`], which moves it. A blocking driver parks its thread, where
 /// nobody could. So with `parks` each poll of a sleep asks for another, and one that has seen a whole
 /// round of the driver's loop go by without a call that came to anything moves the time. A round that
-/// ended with a call that was put off or interrupted is none.
+/// ended with a call that was put off or interrupted is none. Nor is the first one without any call: a
+/// driver that has used up its turn lets others have theirs before it makes the next.
 #[derive(Clone)]
 pub struct Virtual {
     state: Arc<Mutex<State>>,
@@ -112,6 +113,7 @@ impl Virtual {
             at,
             alarm: alarm && self.parks,
             seen: None,
+            idle: false,
         })
     }
 }
@@ -150,17 +152,23 @@ struct Nap {
     id: u64,
     at: Instant,
     alarm: bool,
-    seen: Option<(u64, Option<u64>)>,
+    /// The moves and the calls there were by the last poll.
+    seen: Option<(u64, u64)>,
+    /// A round without any call has gone by since the last one.
+    idle: bool,
 }
 
 impl Future for Nap {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut state = self.clock.state();
-        // Of a call that was held off this sleep has to know already.
-        let quiet = self.seen.is_some_and(|(moves, off)| {
-            moves == state.moves && (state.off.is_none() || state.off == off)
+        let (still, idle) = self.seen.map_or((false, false), |(moves, calls)| {
+            (moves == state.moves, calls == state.calls)
         });
+        // Whoever has looked and found nothing waits. Behind a call that was held off, or without one,
+        // it takes another round to know.
+        let looked = !idle && state.off.is_none();
+        let quiet = still && (looked || idle && self.idle);
         if state.now < self.at && self.alarm && quiet {
             drop(state);
             assert!(self.clock.advance(), "this sleep is one");
@@ -169,13 +177,14 @@ impl Future for Nap {
         if state.now >= self.at {
             return Poll::Ready(());
         }
-        let seen = (state.moves, state.off);
+        let seen = (state.moves, state.calls);
         let waker = cx.waker().clone();
         let known = state.sleeps.insert(self.id, (self.at, Some(waker)));
         drop(state);
         drop(known);
         if self.alarm {
             self.seen = Some(seen);
+            self.idle = still && idle;
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -708,6 +717,16 @@ impl Faults {
         }
     }
 
+    /// Nothing but cuts and calls that are held off a few times is left, and the input ends. No time
+    /// goes by over that.
+    pub fn still(&mut self) {
+        (self.breaks, self.full, self.run) = (None, None, None);
+        self.last_after = 0;
+        if self.last == Last::Silence {
+            self.last = Last::Eof;
+        }
+    }
+
     /// What the calls that were held off have cost since `from`, and the one that was under way.
     pub fn cost(&self, calls: &[Call], from: u64) -> u64 {
         let off = |call: &&Call| call.came == Came::Off && call.at >= from;
@@ -891,5 +910,28 @@ mod tests {
         let there = outer.race(read(line.clone()), io::ErrorKind::Other.into());
         assert_eq!(futures_lite::future::block_on(there).unwrap(), 1);
         assert_eq!(line.now(), 300);
+    }
+
+    /// A round without a call, behind one that was put off, is a turn for others and no silence.
+    #[test]
+    fn a_turn_for_others_behind_a_call_that_was_put_off_takes_no_time() {
+        let clock = Virtual::new(true);
+        let mut wire = Wire::new(&[25, 255]);
+        wire.push(ms(0), b"x");
+        let mut line = Line::new(wire, Arc::<Virtual>::clone(&clock), Duration::ZERO);
+        let mut round = 0;
+        let read = poll_fn(|cx| {
+            round += 1;
+            if round == 2 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let read = futures_lite::AsyncRead::poll_read(Pin::new(&mut line), cx, &mut [0]);
+            straumr_time::poll_again(read, cx)
+        });
+        let cutoff = Cutoff::after(Arc::<Virtual>::clone(&clock), ms(1000));
+        let read = cutoff.race(read, io::ErrorKind::TimedOut.into());
+        assert_eq!(futures_lite::future::block_on(read).unwrap(), 1);
+        assert_eq!((round, line.now()), (3, 0));
     }
 }

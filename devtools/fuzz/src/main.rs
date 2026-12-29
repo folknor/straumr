@@ -12,7 +12,8 @@
 //! ones are in [`http1`], those for heads that no connection reads in [`heads`], the encoder's in [`gzip`], that for the bodies of the HTTP client in [`bodies`], those for certificates and what is signed
 //! like one in [`x509`], for paths of certificates in [`path`] and for keys in [`keys`]. `readers.rs` has the list of the public
 //! readers of DER and of SCTs, with what shows that a target gets something into each. The four
-//! handshakes of TLS are in [`tls_handshake`], and the stream over them in [`tls_stream`]. A whole
+//! handshakes of TLS are in [`tls_handshake`], and the stream over them in [`tls_stream`], one stream within another in
+//! [`tls_tunnel`], and the wait for a signer in [`tls_signer`]. A whole
 //! connection of the server is in [`server`], and the multipart forms that it reads in [`forms`].
 
 mod accept_encoding;
@@ -40,7 +41,9 @@ mod server;
 mod text;
 mod tls_handshake;
 mod tls_peers;
+mod tls_signer;
 mod tls_stream;
+mod tls_tunnel;
 mod tls_wire;
 mod tree;
 mod x509;
@@ -61,6 +64,8 @@ fn targets() -> Vec<Target> {
         heads::TARGETS,
         pq::TARGETS,
         tls_stream::TARGETS,
+        tls_tunnel::TARGETS,
+        tls_signer::TARGETS,
         tls_handshake::TARGETS,
         gzip::TARGETS,
         server::TARGETS,

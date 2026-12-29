@@ -2,7 +2,7 @@
 
 use super::Level;
 use super::scenarios::ENGINES;
-use crate::tls_peers::{CLIENT, SERVER};
+use crate::tls_peers::Parties;
 use crate::tls_wire::{self as wire, ALERT, HANDSHAKE, kind};
 
 /// How a signature or a Finished is made.
@@ -68,6 +68,15 @@ impl Patch {
     }
 }
 
+/// What the subject does by itself once its handshake is complete.
+#[derive(Clone, Copy)]
+pub(super) enum Own {
+    /// So many bytes of data.
+    Say(usize),
+    /// A new key for what it says, and the wish for one of the peer.
+    Update,
+}
+
 /// Something that the peer says: a message of the handshake, or a record of another kind.
 #[derive(Clone)]
 pub(super) struct Item {
@@ -86,6 +95,8 @@ pub(super) struct Item {
     pub(super) level: Option<Option<Level>>,
     pub(super) padding: usize,
     pub(super) version: [u8; 2],
+    /// What the subject does once it has that.
+    pub(super) own: Vec<Own>,
 }
 
 impl Item {
@@ -101,6 +112,7 @@ impl Item {
             level: None,
             padding: 0,
             version: [3, 3],
+            own: Vec::new(),
         }
     }
 
@@ -110,12 +122,17 @@ impl Item {
             Patch::Insert(_, bytes) => bytes.len(),
             _ => 0,
         };
-        self.raw.len() + self.patches.iter().flatten().map(of).sum::<usize>()
+        let own = self.own.iter().map(|own| match own {
+            Own::Say(len) => *len,
+            Own::Update => 0,
+        });
+        let patches = self.patches.iter().flatten().map(of);
+        self.raw.len() + patches.chain(own).sum::<usize>()
     }
 
     /// Whether it says the same as `recorded`, which is as it was recorded. The cuts, the joins
     /// and the padding are what TLS leaves to whoever sends. Its protection is judged when it is
-    /// sent.
+    /// sent. What the subject does by itself is no change of what it is told.
     fn is_as(&self, recorded: &Self, tls13: bool) -> bool {
         const PROVEN: [u8; 3] = [
             kind::FINISHED,
@@ -173,20 +190,24 @@ pub(super) mod change {
     pub const CHAIN: u8 = 18;
     /// Offers a key from before that nobody has, and says that early data follow.
     pub const RESUME: u8 = 19;
-    pub const KINDS: u8 = 20;
+    /// Has the subject say something by itself.
+    pub const OWN: u8 = 20;
+    pub const KINDS: u8 = 21;
 }
 
 /// The peer's side of a conversation.
 pub(super) struct Script {
     pub(super) items: Vec<Item>,
+    parties: &'static Parties,
     /// How many bytes the changes may still add.
     room: usize,
 }
 
 impl Script {
-    pub(super) fn new(items: &[Item]) -> Self {
+    pub(super) fn new(items: &[Item], parties: &'static Parties) -> Self {
         Self {
             items: items.to_vec(),
+            parties,
             room: super::MOST,
         }
     }
@@ -224,6 +245,7 @@ impl Script {
             change::FILL => fill,
             change::REPEAT => copies * self.items[at].weight(),
             change::CHAIN => place * 8,
+            change::OWN if a & 1 == 0 => place,
             _ => 0,
         };
         if !self.takes(more) {
@@ -235,6 +257,8 @@ impl Script {
         match what {
             change::FRAGMENT => target.fragment = Some(place.max(1)),
             change::JOIN => target.joined = true,
+            change::OWN if a & 1 == 0 => target.own.push(Own::Say(place)),
+            change::OWN => target.own.push(Own::Update),
             change::PAD => target.padding = place % 17_000,
             change::XOR => patch(Patch::Xor(place, a)),
             change::OVERWRITE => patch(Patch::Overwrite(place, rest)),
@@ -297,8 +321,8 @@ impl Script {
             change::RESUME if handshake => resume(&mut target.raw),
             change::CHAIN => {
                 let junk = vec![0x30; place * 8];
-                let (client, server) = (&CLIENT.certificate[..], &SERVER.certificate[..]);
-                let ca = crate::fixtures::CERTIFICATES.ca.to_der();
+                let Parties { client, server, ca } = self.parties;
+                let (client, server) = (&client.certificate[..], &server.certificate[..]);
                 let chain: &[&[u8]] = match a % 7 {
                     0 => &[],
                     1 => &[client],

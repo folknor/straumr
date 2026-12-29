@@ -9,7 +9,8 @@
 //! was recorded. So whatever depends on what was said before is made at the moment it is sent,
 //! unless a change says otherwise: a signature is made again with the key of the peer, a Finished
 //! is computed again, and the records are sealed under the secrets that the subject itself has
-//! logged. Then what refuses a change is the rule that it breaks.
+//! logged. Then what refuses a change is the rule that it breaks. A signature that was recorded and is
+//! still right stays: one with a salt would be another each time.
 //!
 //! What is checked, by a reading of the conversation with code of its own over the primitives of
 //! straumr-crypto (see [`tls_wire`](crate::tls_wire)). Only the alert that goes with a broken rule
@@ -20,11 +21,15 @@
 //!   the right Finished. What the subject reports is what the messages say.
 //! - One in which nothing differs but cuts, joins and padding that TLS allows is complete.
 //! - The same bytes lead to the same end however they are cut, except where a limit goes by the
-//!   reads (see [`run`]).
+//!   reads (see [`run`]), and to the same answers. Only how many KeyUpdates answer several requests
+//!   can depend on the cuts (see [`Conversation::uneven`]).
 //! - The last thing behind a failure is one fatal alert, and behind an alert of the peer there is
 //!   nothing.
 //! - No data and no exporter before the handshake is complete, and no other data than the peer
 //!   sent under its last keys.
+//! - What the subject says by itself, data and new keys, arrives whole under the keys it announced, and
+//!   it says nothing else by itself. It answers a request for new keys before its next data, and asks for
+//!   none while an answer is due (RFC 9846 section 4.7.3).
 //! - What cannot be opened, and what says it is too long, is refused. Only a server that was
 //!   offered early data passes over records that it cannot open, until the handshake goes on.
 
@@ -33,16 +38,12 @@ mod script;
 
 use std::sync::{Arc, LazyLock};
 
-use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
-use straumr_tls::{
-    signature_registry::SignatureScheme,
-    tls::{CertChain, Connection, Error, KeyLog, ProtocolFault, ProtocolVersion},
-};
+use straumr_tls::tls::{CertChain, Connection, Error, KeyLog, ProtocolFault, ProtocolVersion};
 
 use self::scenarios::{CLIENT12, CLIENT13, Engine, SERVER12, SERVER13, Scenario};
-use self::script::{Change, Item, Proof, Script, change};
-use crate::tls_peers::{CLIENT, Party, Peers, SERVER, Setup};
+use self::script::{Change, Item, Own, Proof, Script, change};
+use crate::tls_peers::{Exchange, Keys, Parties, Party, Peers, Setup, Staple};
 use crate::tls_wire::{
     self as wire, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE, Hello, Messages, Randoms,
     RecordKey, Secrets, Suite, kind,
@@ -116,17 +117,15 @@ fn sign(end: &mut Connection, party: &Party) -> bool {
     let Some(request) = end.signature_request() else {
         return false;
     };
-    let signature = party.key.sign_natural(&request.message).unwrap().to_der();
+    let scheme = request.scheme.codepoint().to_be_bytes();
+    let signature = party.key.sign(scheme, &request.message);
     end.provide_signature(signature).unwrap();
     true
 }
 
-fn party(client: bool) -> &'static Party {
-    if client { &CLIENT } else { &SERVER }
-}
-
 fn record(engine: &Engine, scenario: &Scenario) -> Recording {
     Secrets::forget();
+    let parties = scenario.setup.keys.parties();
     let peers = scenario.setup.build_with(Some(&KEY_LOG));
     let mut client = Connection::client(&peers.client).unwrap();
     let mut server = Connection::server(&peers.server);
@@ -143,7 +142,7 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
         if request.is_empty() || server.feed(&request).is_err() {
             break;
         }
-        let _signed = sign(&mut server, &SERVER);
+        let _signed = sign(&mut server, &parties.server);
         let answer = server.pop();
         let heard = said_server.read(&answer, &mut talk);
         if engine.client {
@@ -152,8 +151,11 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
         if answer.is_empty() {
             break;
         }
-        client.feed(&answer).unwrap();
-        let _signed = sign(&mut client, &CLIENT);
+        if let Err(error) = client.feed(&answer) {
+            assert!(!scenario.completes, "{error:?}");
+            break;
+        }
+        let _signed = sign(&mut client, &parties.client);
         flight += 1;
     }
     let peer = if engine.client { &server } else { &client };
@@ -301,6 +303,8 @@ struct Listener {
     /// The secret of the application key.
     secret: Vec<u8>,
     messages: Messages,
+    /// The application data.
+    data: Vec<u8>,
 }
 
 impl Listener {
@@ -310,6 +314,7 @@ impl Listener {
             key: None,
             secret: Vec::new(),
             messages: Messages::default(),
+            data: Vec::new(),
         }
     }
 
@@ -363,6 +368,9 @@ impl Listener {
                         self.key = talk.key(self.client, Level::Handshake);
                     }
                 }
+                if content == APPLICATION_DATA {
+                    self.data.extend_from_slice(&body);
+                }
                 out.push((content, body));
                 continue;
             }
@@ -379,6 +387,7 @@ impl Listener {
     fn message(&mut self, raw: &[u8], talk: &mut Talk) {
         match raw[0] {
             kind::KEY_UPDATE => {
+                assert!(matches!(raw[4..], [0 | 1]), "our own KeyUpdate");
                 let suite = talk.suite.unwrap();
                 self.secret = suite.hash.next_secret(&self.secret);
                 self.key = Some(RecordKey::tls13(suite, &self.secret));
@@ -452,6 +461,46 @@ impl End {
     }
 }
 
+/// What the subject was given in one go, and what it then did by itself.
+#[derive(Default)]
+struct Flight {
+    bytes: Vec<u8>,
+    /// How often it was asked for new keys in there.
+    requests: usize,
+    own: Option<(Own, usize)>,
+}
+
+/// Whether it asks for one, if it is a KeyUpdate.
+fn updates_in((content, raw): &(u8, Vec<u8>)) -> Option<bool> {
+    let update = *content == HANDSHAKE && raw[0] == kind::KEY_UPDATE;
+    update.then(|| match raw[4..] {
+        [0] => false,
+        [1] => true,
+        _ => panic!("our own KeyUpdate"),
+    })
+}
+
+/// The same for each KeyUpdate in there.
+fn updates(said: &[(u8, Vec<u8>)]) -> Vec<bool> {
+    said.iter().filter_map(updates_in).collect()
+}
+
+/// Has `subject` do `what`, behind the first `said` bytes of its data.
+fn perform(subject: &mut Connection, what: Own, said: usize) -> Result<(), Error> {
+    match what {
+        Own::Say(len) => subject.send(&own_data(said, len)),
+        Own::Update => subject.request_key_update(),
+    }
+}
+
+fn own_data(from: usize, len: usize) -> Vec<u8> {
+    let bytes = (from..from + len).map(|at| {
+        let [a, b, c, ..] = at.to_le_bytes();
+        a.wrapping_mul(167) ^ b.wrapping_mul(59) ^ c
+    });
+    bytes.collect()
+}
+
 /// A subject and the peer that is made for it as they talk.
 struct Conversation<'a> {
     engine: &'a Engine,
@@ -475,9 +524,24 @@ struct Conversation<'a> {
     output: Vec<Vec<u8>>,
     alerts: Vec<Vec<u8>>,
     /// The records of each flight, for whoever wants to say the same again.
-    flights: Vec<Vec<u8>>,
+    flights: Vec<Flight>,
+    /// How much the subject has said by itself.
+    said: usize,
     /// In the last of them the subject was asked for a KeyUpdate of its own.
     asked: bool,
+    /// It was asked more than once in a single flight, and has sent no data since.
+    repeated: bool,
+    /// It was asked, and there was no KeyUpdate since that does not ask itself. One that asks is no
+    /// answer.
+    owes: bool,
+    /// It has asked itself, and there was no KeyUpdate of the peer since.
+    waits: bool,
+    /// How many KeyUpdates it has sent.
+    updates: u64,
+    /// From this answer on the cuts can show. The subject answers all requests of one read with one
+    /// KeyUpdate, and any further one with its next data (RFC 9846 section 4.7.3). So how the requests
+    /// come decides whether there is an update before that data, and what follows has other keys.
+    uneven: Option<usize>,
     /// How many bytes it took until the server had said a hello.
     undecided: usize,
     /// A server may pass over records that it cannot open.
@@ -507,7 +571,13 @@ impl<'a> Conversation<'a> {
             output: vec![Vec::new()],
             alerts: Vec::new(),
             flights: Vec::new(),
+            said: 0,
             asked: false,
+            repeated: false,
+            owes: false,
+            waits: false,
+            updates: 0,
+            uneven: None,
             undecided: 0,
             skips: false,
             changed,
@@ -529,15 +599,15 @@ impl<'a> Conversation<'a> {
         while let Some(first) = rest.first() {
             let end = rest.iter().position(|item| item.flight != first.flight);
             let (flight, behind) = rest.split_at(end.unwrap_or(rest.len()));
-            self.flights.push(Vec::new());
-            self.output.push(Vec::new());
-            self.asked = false;
+            self.begin_flight();
             if let Err(error) = self.flight(flight) {
                 return Some(error);
             }
-            if sign(&mut self.subject, party(self.engine.client)) {
+            let party = self.parties().of(self.engine.client);
+            if sign(&mut self.subject, party) {
                 self.signed = true;
-                self.listen();
+                let said = self.listen();
+                self.only_answers(&said);
                 self.judge();
             }
             rest = behind;
@@ -545,11 +615,110 @@ impl<'a> Conversation<'a> {
         None
     }
 
+    fn parties(&self) -> &'static Parties {
+        self.setup.keys.parties()
+    }
+
+    fn begin_flight(&mut self) {
+        self.flights.push(Flight::default());
+        self.output.push(Vec::new());
+        self.asked = false;
+    }
+
+    /// The subject does something by itself, if it can by now. What the peer says next is a flight of
+    /// its own then, so that whoever repeats this does the same at the same place.
+    fn act(&mut self, what: Own) {
+        if !self.completed {
+            return;
+        }
+        let before = self.said;
+        let done = perform(&mut self.subject, what, before);
+        let tls13 = self.talk.is_tls13();
+        match (what, done) {
+            (Own::Say(len), Ok(())) => {
+                self.said += len;
+                if std::mem::take(&mut self.repeated) {
+                    self.uneven.get_or_insert(self.flights.len());
+                }
+            }
+            (Own::Update, Ok(())) => assert!(tls13, "new keys in TLS 1.2"),
+            (Own::Say(_), Err(error)) => {
+                // The goodbye of the peer ends both directions before TLS 1.3.
+                assert_eq!(error, Error::InappropriateState);
+                assert!(!tls13 && self.subject.received_close_notify());
+                return;
+            }
+            (Own::Update, Err(error)) => {
+                assert_eq!(error, Error::InappropriateState);
+                assert!(!tls13, "no new keys");
+                return;
+            }
+        }
+        let flight = self.flights.last_mut().unwrap();
+        flight.own = Some((what, self.said));
+        let said = self.listen();
+        self.is_what_was_asked(what, &said);
+        // What came before was compared before.
+        assert!(
+            self.listener.data[before..] == own_data(before, self.said - before),
+            "other data than was given to it"
+        );
+        assert_eq!(self.subject.sent_key_updates(), self.updates);
+        self.judge();
+        self.begin_flight();
+    }
+
+    /// Behind something that the peer said there is at most the answer to a request for new keys.
+    fn only_answers(&mut self, said: &[(u8, Vec<u8>)]) {
+        let data = said.iter().any(|(content, _)| *content == APPLICATION_DATA);
+        assert!(!data, "data that nobody gave it");
+        let updates = updates(said);
+        assert!(updates.iter().all(|asks| !asks), "it asks by itself");
+        assert!(
+            updates.len() <= usize::from(self.owes),
+            "new keys for nothing"
+        );
+        if !updates.is_empty() {
+            self.owes = false;
+            self.updates += 1;
+        }
+    }
+
+    /// The KeyUpdates that go with `what`. The data themselves are compared elsewhere.
+    fn is_what_was_asked(&mut self, what: Own, said: &[(u8, Vec<u8>)]) {
+        let updates = updates(said);
+        self.updates += u64::try_from(updates.len()).unwrap();
+        match what {
+            Own::Update => {
+                assert_eq!(updates, [!self.waits], "one, which asks if it may");
+                // One that does not ask is an answer as well.
+                self.owes &= !self.waits;
+                self.waits = true;
+            }
+            // Also without data, since that is an empty record.
+            Own::Say(_) => {
+                let data = said.iter().any(|(content, _)| *content == APPLICATION_DATA);
+                assert!(data, "a write without a record");
+                for item in said {
+                    match updates_in(item) {
+                        Some(asks) => {
+                            assert!(!asks, "it asks by itself");
+                            assert!(self.owes, "new keys for nothing");
+                            self.owes = false;
+                        }
+                        None => assert!(!self.owes, "data before the answer"),
+                    }
+                }
+            }
+        }
+    }
+
     fn flight(&mut self, items: &[Item]) -> Result<(), Error> {
         let mut rest = items;
         while let Some((first, mut behind)) = rest.split_first() {
             let mut messages = vec![self.render(&self.talk, first)];
             let mut joined = first.joined;
+            let mut own = first.own.clone();
             // As if the messages before were said already.
             let mut talk = None;
             while joined
@@ -574,9 +743,13 @@ impl<'a> Conversation<'a> {
                 talk.say(self.is_client(), last.clone());
                 messages.push(self.render(talk, next));
                 joined = next.joined;
+                own.extend_from_slice(&next.own);
                 behind = after;
             }
             self.send(first, &messages.concat())?;
+            for what in own {
+                self.act(what);
+            }
             rest = behind;
         }
         Ok(())
@@ -601,12 +774,12 @@ impl<'a> Conversation<'a> {
         raw
     }
 
-    /// `raw` with a new signature or a new sum of what was said, if it is a message with one and
-    /// there is enough to make it from.
+    /// `raw` with a new signature or a new sum of what was said, if it is a message with one,
+    /// there is enough to make it from, and the signature that it has is not right as it is.
     fn prove(&self, talk: &Talk, raw: &[u8], wrong: bool) -> Option<Vec<u8>> {
         let client = self.is_client();
         let body = raw.get(4..)?;
-        let key: &EcdsaPrivateKey = party(client != wrong).key;
+        let key = &self.parties().of(client != wrong).key;
         let body = match raw[0] {
             kind::FINISHED => {
                 let (_, hashed) = talk.transcript(talk.said.len())?;
@@ -619,12 +792,19 @@ impl<'a> Conversation<'a> {
                 } else {
                     bytes
                 };
+                // One with a salt is another each time, and then so is all that comes behind it.
+                if !wrong && wire::is_signed(body, key, talk.is_tls13(), &content) {
+                    return None;
+                }
                 wire::signed(*body.first_chunk()?, key, &content)
             }
             kind::SERVER_KEY_EXCHANGE => {
                 let (parameters, signature) = wire::key_exchange_parts(body)?;
                 let scheme = *signature.first_chunk()?;
                 let content = talk.key_exchange_content(parameters);
+                if !wrong && wire::is_signed(signature, key, false, &content) {
+                    return None;
+                }
                 [parameters, &wire::signed(scheme, key, &content)].concat()
             }
             _ => return None,
@@ -715,7 +895,14 @@ impl<'a> Conversation<'a> {
         };
         self.changed |= level != Some(usual);
         let sealed = self.seal(item, level, body);
-        if self.flights.iter().map(Vec::len).sum::<usize>() + sealed.len() > MOST {
+        if self
+            .flights
+            .iter()
+            .map(|flight| flight.bytes.len())
+            .sum::<usize>()
+            + sealed.len()
+            > MOST
+        {
             // It is left out. If there are more behind it, they come under a number that is wrong.
             self.changed = true;
             return Ok(());
@@ -755,7 +942,8 @@ impl<'a> Conversation<'a> {
         };
 
         let outer_content = outer.content;
-        self.flights.last_mut().unwrap().extend_from_slice(&sealed);
+        let flight = self.flights.last_mut().unwrap();
+        flight.bytes.extend_from_slice(&sealed);
         let fed = self.subject.feed(&sealed);
 
         if fed.is_ok() && !closed {
@@ -872,7 +1060,14 @@ impl<'a> Conversation<'a> {
                     self.secret = Secrets::get(label).unwrap_or_default();
                 }
                 (Some(kind::KEY_UPDATE), Level::Application) => {
-                    self.asked |= heard.raw()[4..] == [1];
+                    self.waits = false;
+                    if heard.raw()[4..] == [1] {
+                        self.asked = true;
+                        self.owes = true;
+                        let flight = self.flights.last_mut().unwrap();
+                        flight.requests += 1;
+                        self.repeated |= flight.requests > 1;
+                    }
                     self.secret = suite.hash.next_secret(&self.secret);
                     self.keys[1] = Some(RecordKey::tls13(suite, &self.secret));
                 }
@@ -889,7 +1084,7 @@ impl<'a> Conversation<'a> {
         for (content, body) in &said {
             match *content {
                 ALERT => self.alerts.push(body.clone()),
-                APPLICATION_DATA => panic!("the subject has nothing to say"),
+                APPLICATION_DATA => assert!(self.completed, "the subject says something too early"),
                 HANDSHAKE => {
                     // Whatever a client says behind its hellos is for a server that it knows.
                     if self.engine.client && body[0] != kind::CLIENT_HELLO {
@@ -905,6 +1100,7 @@ impl<'a> Conversation<'a> {
     fn output(&mut self, error: Option<&Error>) {
         let before = self.alerts.len();
         let said = self.listen();
+        self.only_answers(&said);
         // TLS 1.2 declines to renegotiate, once. That can be in one read with what is refused.
         let declined = |alert: &Vec<u8>| *alert == [1, 100] && !self.talk.is_tls13();
         let mut warnings = &self.alerts[before..];
@@ -1001,7 +1197,8 @@ impl<'a> Conversation<'a> {
         }
         let own = Level::Handshake;
         let mut shown = false;
-        let mut shown_by: &Party = party(self.is_client());
+        let Parties { client, server, .. } = self.parties();
+        let mut shown_by = self.parties().of(self.is_client());
         match (self.engine.client, tls13) {
             (true, true) => {
                 next(Some(kind::SERVER_HELLO), Level::Plain);
@@ -1046,12 +1243,12 @@ impl<'a> Conversation<'a> {
                     shown = !chain.is_empty();
                     assert!(shown || !required, "nobody was shown");
                     if shown {
-                        shown_by = if chain[0] == CLIENT.certificate {
-                            &CLIENT
+                        shown_by = if chain[0] == client.certificate {
+                            client
                         } else {
                             // It is for a client as well.
-                            assert!(chain[0] == SERVER.certificate, "somebody else");
-                            &SERVER
+                            assert!(chain[0] == server.certificate, "somebody else");
+                            server
                         };
                     }
                 }
@@ -1074,6 +1271,7 @@ impl<'a> Conversation<'a> {
         assert_eq!(Some(&finished.raw()[4..]), expected.as_deref(), "Finished");
 
         self.hellos_agree();
+        self.staple_is_right();
         self.report_is_right((shown || self.engine.client).then_some(shown_by));
     }
 
@@ -1101,33 +1299,39 @@ impl<'a> Conversation<'a> {
             assert!(found.next().is_none(), "the server says it twice");
             one
         };
+        let server = &self.parties().server;
         let certificate = find(kind::CERTIFICATE);
         let chain = wire::certificates(certificate.raw(), tls13).unwrap();
-        assert!(chain[0] == SERVER.certificate, "another server");
+        assert!(chain[0] == server.certificate, "another server");
         if tls13 {
             let verify = find(kind::CERTIFICATE_VERIFY);
             assert_eq!(verify.behind, certificate.behind + 1);
-            self.is_signed_by(verify, &SERVER);
+            self.is_signed_by(verify, server);
         } else {
             let exchange = find(kind::SERVER_KEY_EXCHANGE);
             let (parameters, signature) = wire::key_exchange_parts(&exchange.raw()[4..]).unwrap();
             let content = self.talk.key_exchange_content(parameters);
-            let key = SERVER.key.public_key();
-            assert!(wire::is_signed(signature, &key, &content), "no signature");
+            assert!(
+                wire::is_signed(signature, &server.key, false, &content),
+                "no signature"
+            );
         }
     }
 
     /// `verify` is a CertificateVerify by the key of `party`.
     fn is_signed_by(&self, verify: &Heard, party: &Party) {
         let (bytes, hashed) = self.talk.transcript(verify.behind).unwrap();
-        let content = if self.talk.is_tls13() {
+        let tls13 = self.talk.is_tls13();
+        let content = if tls13 {
             wire::verify_content(self.engine.client, &hashed)
         } else {
             bytes
         };
         let signature = &verify.raw()[4..];
-        let key = party.key.public_key();
-        assert!(wire::is_signed(signature, &key, &content), "no signature");
+        assert!(
+            wire::is_signed(signature, &party.key, tls13, &content),
+            "no signature"
+        );
     }
 
     /// The server chose from what the client offered, and the subject says so.
@@ -1167,14 +1371,72 @@ impl<'a> Conversation<'a> {
         assert!(!(offers13 && lowered), "somebody lowered the version");
     }
 
+    /// A server staples only what it was asked for, and a client reports what it was given.
+    fn staple_is_right(&self) {
+        let tls13 = self.talk.is_tls13();
+        let carried = self.staple();
+        if self.engine.client {
+            assert_eq!(self.subject.peer_ocsp_response(0), carried, "the staple");
+            let revoked = Staple::Revoked.der();
+            assert!(carried != Some(&revoked[..]), "a revoked certificate");
+            return;
+        }
+        let mut said = self.talk.said.iter().rev();
+        let hello = said.find(|(client, raw)| *client && raw[0] == kind::CLIENT_HELLO);
+        let asked = wire::extension_of(&hello.unwrap().1, wire::STATUS_REQUEST);
+        match asked {
+            None => assert_eq!(carried, None, "nobody asked"),
+            Some([1, 0, 0, 0, 0]) => {
+                let own = self.setup.staple.map(Staple::der);
+                assert_eq!(carried, own.as_deref(), "the staple, TLS 1.3: {tls13}");
+            }
+            // It names another kind of status, or responders.
+            Some(_) => {}
+        }
+    }
+
+    /// What the server has stapled.
+    fn staple(&self) -> Option<&[u8]> {
+        let tls13 = self.talk.is_tls13();
+        let said = self.talk.said.iter().filter(|(client, _)| !client);
+        said.into_iter()
+            .find_map(|(_, raw)| wire::staple(raw, tls13))
+    }
+
+    /// The scheme that the peer says it has signed by, which the subject has to have offered if it is
+    /// a client.
+    fn scheme(&self) -> u16 {
+        const SIGNATURE_ALGORITHMS: u16 = 13;
+        let by = |kind| {
+            let found = self.heard.iter().find(|heard| heard.is(kind));
+            &found.expect("a signature").raw()[4..]
+        };
+        let signature = if self.engine.client && !self.talk.is_tls13() {
+            wire::key_exchange_parts(by(kind::SERVER_KEY_EXCHANGE))
+                .unwrap()
+                .1
+        } else {
+            by(kind::CERTIFICATE_VERIFY)
+        };
+        let scheme = *signature.first_chunk().unwrap();
+        if self.engine.client {
+            let mut said = self.talk.said.iter();
+            let (_, hello) = said.find(|(client, _)| *client).unwrap();
+            let offered = wire::extension_of(hello, SIGNATURE_ALGORITHMS).unwrap();
+            let (offered, _) = offered[2..].as_chunks::<2>();
+            assert!(offered.contains(&scheme), "a scheme that nobody offered");
+        }
+        u16::from_be_bytes(scheme)
+    }
+
     fn report_is_right(&self, shown: Option<&Party>) {
         let leaf = self.subject.peer_certificates().map(CertChain::leaf);
         let expected = shown.map(|party| &party.certificate[..]);
         assert!(leaf == expected, "another certificate is reported");
         let info = self.subject.handshake_info().unwrap();
-        // Whoever has shown one has signed with this, see `wire::is_signed`.
-        let scheme = shown.map(|_| SignatureScheme::ECDSA_SECP256R1_SHA256);
-        assert_eq!(info.peer_signature_scheme(), scheme);
+        let reported = info.peer_signature_scheme();
+        let reported = reported.map(straumr_tls::signature_registry::SignatureScheme::codepoint);
+        assert_eq!(reported, shown.map(|_| self.scheme()));
 
         const ALPN: u16 = 16;
         const KEY_SHARE: u16 = 51;
@@ -1209,15 +1471,16 @@ fn subject(engine: &Engine, peers: &Peers) -> Connection {
 /// The same bytes to another subject, in the pieces that `cut` gives.
 fn again(
     engine: &Engine,
+    setup: &Setup,
     peers: &Peers,
-    flights: &[Vec<u8>],
+    flights: &[Flight],
     mut cut: impl FnMut(usize) -> usize,
 ) -> End {
     Secrets::forget();
     let mut subject = subject(engine, peers);
     let mut output = vec![subject.pop()];
     for flight in flights {
-        let mut rest = &flight[..];
+        let mut rest = &flight.bytes[..];
         let mut answer = Vec::new();
         while !rest.is_empty() {
             let (piece, behind) = rest.split_at(cut(rest.len()).clamp(1, rest.len()));
@@ -1228,7 +1491,14 @@ fn again(
             }
             rest = behind;
         }
-        let _signed = sign(&mut subject, party(engine.client));
+        let _signed = sign(&mut subject, setup.keys.parties().of(engine.client));
+        if let Some((what, said)) = flight.own {
+            let before = match what {
+                Own::Say(len) => said - len,
+                Own::Update => said,
+            };
+            perform(&mut subject, what, before).unwrap();
+        }
         subject.pop_into(&mut answer);
         output.push(answer);
     }
@@ -1250,7 +1520,7 @@ fn run(engine: &Engine, data: &[u8], marks: &mut Marks) {
     let scenario = usize::from(scenario) % engine.scenarios.len();
     let recording = engine.recording(scenario);
     let scenario = &engine.scenarios[scenario];
-    let mut script = Script::new(&recording.items);
+    let mut script = Script::new(&recording.items, scenario.setup.keys.parties());
     for change in changes {
         script.apply(engine.tls13, change);
     }
@@ -1274,26 +1544,27 @@ fn run(engine: &Engine, data: &[u8], marks: &mut Marks) {
     // of it that a read brings without the end of that.
     let spans = engine.client && scenario.setup.client_versions.len() > 1;
     if !(spans && talk.undecided > LONGEST_HELLO) {
-        let whole = again(engine, peers, &talk.flights, |left| left);
+        let whole = again(engine, &scenario.setup, peers, &talk.flights, |left| left);
         // The answer to a KeyUpdate comes at the end of a read, and a failure comes before that.
         // An alert of the peer drops the answers that nobody has taken yet.
         let loose =
             error.is_some() && talk.asked || error.as_ref().and_then(Error::peer_alert).is_some();
-        same(&first, &whole, loose);
+        same(&first, &whole, loose, &talk);
         let most = [1, 3, 7, 40, 300, 3000, 20_000, 70_000][usize::from(pieces) % 8];
         let mut rng = Rng::from_seed(u64::from(u16::from_le_bytes(seed)));
-        let pieces = again(engine, peers, &talk.flights, |left| {
+        let pieces = again(engine, &scenario.setup, peers, &talk.flights, |left| {
             // Not more than a few thousand of them.
             1 + rng.below(most.max(left / 1000))
         });
-        same(&first, &pieces, loose);
+        same(&first, &pieces, loose, &talk);
     }
     reached(&talk, &first, error.as_ref(), marks);
 }
 
 /// Two subjects that were told the same came to the same end. The answer to the last flight can
-/// differ if `loose`.
-fn same(first: &End, other: &End, loose: bool) {
+/// differ if `loose`. From [`uneven`](Conversation::uneven) on they are under other keys, and what is in
+/// them is the same but for the answers to requests for new keys.
+fn same(first: &End, other: &End, loose: bool, talk: &Conversation<'_>) {
     assert_eq!(first.error, other.error, "the cuts make a difference");
     assert_eq!(first.complete, other.complete);
     assert_eq!(first.closed, other.closed);
@@ -1302,7 +1573,120 @@ fn same(first: &End, other: &End, loose: bool) {
     assert_eq!(first.output.len(), other.output.len());
     let compared = first.output.len() - usize::from(loose);
     let (first, other) = (&first.output[..compared], &other.output[..compared]);
-    assert!(first == other, "other answers");
+    let even = talk.uneven.map_or(compared, |uneven| compared.min(uneven));
+    assert!(first[..even] == other[..even], "other answers");
+    if even == compared {
+        return;
+    }
+    let suite = talk.talk.suite.unwrap();
+    let [first, other] = [first, other].map(|output| contents(suite, talk.engine.client, output));
+    // The first message of the subject is behind no flight.
+    let mut debts = [Debt::default(), Debt::default()];
+    for (at, flight) in (1..compared).zip(&talk.flights) {
+        let first = but_answers(flight, &first[at], &mut debts[0]);
+        let other = but_answers(flight, &other[at], &mut debts[1]);
+        assert!(first == other, "other answers under other keys");
+    }
+}
+
+/// What a subject still has to say to requests for new keys, as far as its answers tell.
+#[derive(Default)]
+struct Debt {
+    /// There was none since the last request.
+    owes: bool,
+    /// So many can still come. One can answer several requests, and that does not show.
+    left: usize,
+}
+
+/// What was said behind `flight` without the answers to requests for new keys, whose number can depend
+/// on the cuts. There are no more of them than requests, and one that is owed comes before any data. The
+/// KeyUpdate that the subject was told to send is no such answer, and stays.
+fn but_answers(flight: &Flight, said: &[(u8, Vec<u8>)], debt: &mut Debt) -> Vec<(u8, Vec<u8>)> {
+    debt.left += flight.requests;
+    debt.owes |= flight.requests > 0;
+    let told = matches!(flight.own, Some((Own::Update, _)));
+    let told = said
+        .iter()
+        .rposition(|item| updates_in(item).is_some())
+        .filter(|_| told);
+    let mut kept: Vec<(u8, Vec<u8>)> = Vec::new();
+    for (at, item) in said.iter().enumerate() {
+        if updates_in(item) == Some(false) {
+            debt.owes = false;
+            if told != Some(at) {
+                assert!(debt.left > 0, "new keys for nothing");
+                debt.left -= 1;
+                continue;
+            }
+            debt.left = 0;
+        }
+        if item.0 == APPLICATION_DATA {
+            assert!(!debt.owes, "data before the answer");
+            debt.left = 0;
+            // Only an answer can have cut them.
+            if let Some((APPLICATION_DATA, data)) = kept.last_mut() {
+                data.extend_from_slice(&item.1);
+                continue;
+            }
+        }
+        kept.push(item.clone());
+    }
+    if let Some((Own::Say(_), _)) = flight.own {
+        let data = kept.iter().any(|(content, _)| *content == APPLICATION_DATA);
+        assert!(data, "a write without a record");
+    }
+    kept
+}
+
+/// What one end says in TLS 1.3, flight by flight, by the secrets that were logged and its own
+/// KeyUpdates: each message, and data that follow each other as one.
+fn contents(suite: Suite, client: bool, output: &[Vec<u8>]) -> Vec<Vec<(u8, Vec<u8>)>> {
+    let talk = Talk {
+        suite: Some(suite),
+        ..Talk::default()
+    };
+    let (mut key, mut secret) = (None, Vec::new());
+    let mut messages = Messages::default();
+    let mut flights = Vec::new();
+    for flight in output {
+        let mut said: Vec<(u8, Vec<u8>)> = Vec::new();
+        for record in wire::records(flight) {
+            if key.is_none() && record.content == APPLICATION_DATA {
+                key = talk.key(client, Level::Handshake);
+            }
+            let sealed = record.content == APPLICATION_DATA;
+            let (content, body) = match &mut key {
+                Some(key) if sealed => key.open(&record).expect("a record under its keys"),
+                _ => (record.content, record.body.to_vec()),
+            };
+            if content != HANDSHAKE {
+                match said.last_mut() {
+                    Some((APPLICATION_DATA, data)) if content == APPLICATION_DATA => {
+                        data.extend(body);
+                    }
+                    _ => said.push((content, body)),
+                }
+                continue;
+            }
+            messages.push(&body);
+            while let Some(raw) = messages.next() {
+                match raw[0] {
+                    kind::FINISHED => {
+                        secret = Secrets::get(application_label(client)).unwrap();
+                        key = Some(RecordKey::tls13(suite, &secret));
+                    }
+                    kind::KEY_UPDATE => {
+                        secret = suite.hash.next_secret(&secret);
+                        key = Some(RecordKey::tls13(suite, &secret));
+                    }
+                    _ => {}
+                }
+                said.push((HANDSHAKE, raw));
+            }
+        }
+        flights.push(said);
+    }
+    flights
 }
 
 fn reached(talk: &Conversation<'_>, end: &End, error: Option<&Error>, marks: &mut Marks) {
@@ -1319,7 +1703,28 @@ fn reached(talk: &Conversation<'_>, end: &End, error: Option<&Error>, marks: &mu
         if talk.talk.said.iter().any(verify) {
             marks.reached("mutual");
         }
+        match talk.setup.keys {
+            Keys::P256 => {}
+            Keys::Rsa => marks.reached("RSA"),
+            Keys::MlDsa => marks.reached("ML-DSA"),
+        }
+        if talk.staple().is_some() {
+            marks.reached("stapled");
+        }
+        if !talk.listener.data.is_empty() {
+            marks.reached("own data");
+        }
+        if talk
+            .flights
+            .iter()
+            .any(|flight| matches!(flight.own, Some((Own::Update, _))))
+        {
+            marks.reached("own keys");
+        }
         if talk.engine.tls13 {
+            if talk.setup.exchange != Exchange::Curve {
+                marks.reached("hybrid");
+            }
             if talk.retried() {
                 marks.reached("retry");
             }
@@ -1406,6 +1811,7 @@ fn seeds(engine: &'static Engine) -> Vec<Seed> {
         kind::CERTIFICATE_VERIFY
     });
     let data = find(APPLICATION_DATA, None);
+    let goodbye = find(ALERT, None);
     let mut add = |name, reaches, changes: &[Change]| {
         let scenario = u8::try_from(MUTUAL).unwrap();
         let input = [&[scenario, 4, 7, 0][..], changes.as_flattened()].concat();
@@ -1558,6 +1964,55 @@ fn seeds(engine: &'static Engine) -> Vec<Seed> {
             "a new handshake and more in one record",
             &["complete", "mutual", "declined", "broken rule"],
             &changes,
+        );
+    }
+    let say = |item, len: u16| {
+        let [low, high] = len.to_le_bytes();
+        [change::OWN, item, low, high, 0, 0, 0, 0]
+    };
+    // The second is more than fits in one record.
+    let mut talks = vec![say(finished, 5), say(data, 20_000), say(data, 7)];
+    // Behind the goodbye of the peer too, which ends both directions in TLS 1.2 alone.
+    talks.push(say(goodbye, 3));
+    for item in [finished, data, goodbye] {
+        talks.push(with(change::OWN, item, [1, 0, 0, 0]));
+        talks.push(say(item, 1));
+    }
+    add(
+        "it speaks by itself",
+        if engine.tls13 {
+            &[
+                "complete",
+                "data",
+                "key update",
+                "mutual",
+                "own data",
+                "own keys",
+            ]
+        } else {
+            &["complete", "data", "mutual", "own data"]
+        },
+        &talks,
+    );
+    if engine.tls13 {
+        // The first request is answered at once, and the second with the next record of data, which an
+        // empty write is too.
+        let update = message(kind::KEY_UPDATE);
+        add(
+            "an answer that goes with an empty write",
+            &[
+                "complete",
+                "data",
+                "key update",
+                "mutual",
+                "own data",
+                "changed",
+            ],
+            &[
+                with(change::REPEAT, update, [0; 4]),
+                say(update + 1, 0),
+                say(update + 1, 5),
+            ],
         );
     }
     if engine.client && !engine.tls13 {

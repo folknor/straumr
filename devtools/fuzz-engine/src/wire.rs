@@ -226,6 +226,17 @@ impl Wire {
         self.cut_off.is_some() || self.there(now).is_some()
     }
 
+    /// How many bytes are left that nobody has read, whatever comes behind them.
+    pub fn unread(&self) -> usize {
+        let parts = self.input.iter().map(|(_, bytes)| bytes.len());
+        parts.sum::<usize>() - self.at
+    }
+
+    /// Whether a read was told of the end of the input, or of its failure.
+    pub fn told_end(&self) -> bool {
+        self.ended
+    }
+
     /// Whether a script has ended the input, and not [`end`](Self::end).
     pub fn cut_off(&self) -> bool {
         self.cut_off.is_some()

@@ -688,8 +688,10 @@ fn check(
             let refused = unknown || wrong || verdict == Verdict::Large;
             match reason {
                 DecodeError::Corrupt(coding) if exact && coding == own => wrong,
+                // The client only finds the end once it has all that was decoded before it. If that is
+                // over the limit, even by the one byte that it asks for more, it has to say so.
                 DecodeError::EndsEarly(coding) if exact && coding == own => {
-                    complete && !wire_over && verdict == Verdict::Short
+                    complete && !wire_over && !over && verdict == Verdict::Short
                 }
                 // One reading can see sooner than the other that there is no way on. There is one
                 // if the content was sound before it was cut.
@@ -1080,6 +1082,12 @@ fn seeds() -> Vec<Seed> {
             &["cut off"],
         ),
         Seed::new("over the limit", input(&[(LIMIT, 9)], &gzip), &["limit"]),
+        // Two bytes are decoded, and then the frame stops.
+        Seed::new(
+            "one byte over the limit and cut off",
+            input(&[zstd_is, (LIMIT, 1)], b"\x28\xb5\x2f\xfd\0\0\x12\0\0a"),
+            &["limit"],
+        ),
         Seed::new(
             "over the limit of the wire",
             input(&[(WIRE_LIMIT, 1)], &gzip),
@@ -1154,6 +1162,18 @@ mod tests {
             assert!(passes([1, 2], &behind, b"", wire));
             bodies(
                 &[&[2, 0, 0, 0, 1, 0, 0, 0, 0], &repeated(count)[..]].concat(),
+                &mut Marks::default(),
+            );
+        }
+        // The same block, and no more of the frame.
+        let early = DecodeError::EndsEarly(ContentCoding::Zstd);
+        let early = Err((ErrorKind::Decode, Some(early)));
+        for (count, may_end, over) in [(1, true, false), (2, false, true), (3, false, true)] {
+            let cut = &repeated(count)[..10];
+            assert_eq!(passes([1, 0], cut, b"", early), may_end);
+            assert_eq!(passes([1, 0], cut, b"", decoded), over);
+            bodies(
+                &[&[2, 0, 0, 0, 1, 0, 0, 0, 0], cut].concat(),
                 &mut Marks::default(),
             );
         }

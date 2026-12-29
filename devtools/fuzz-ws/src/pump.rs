@@ -606,6 +606,7 @@ struct Heard {
     at: u64,
     /// How much there was on the first connection before, and how many calls.
     before: usize,
+    before_calls: usize,
     /// The same when it was over.
     after: usize,
     calls: usize,
@@ -637,6 +638,7 @@ async fn exchange(
         unprocessed: false,
         at: 0,
         before: line.output().len(),
+        before_calls: line.count(),
         after: 0,
         calls: 0,
         ended: (0, 0),
@@ -890,7 +892,7 @@ impl Case<'_> {
             let refused = self.plan.status(x) == 413;
             let pause = if self.plan.slow { self.plan.pause } else { 0 };
             let mut expected = expected(self.script, x, refused, &arrivals, pause);
-            self.has_a_reason(x, heard);
+            self.has_a_reason(x, heard, marks);
             if !self.begun_by(x, heard) {
                 // It had not begun, and nobody makes it again.
                 assert!(heard.end.is_err());
@@ -1013,18 +1015,22 @@ impl Case<'_> {
     /// before that runs, and starts it again. It could end an upload before the head too, but not
     /// one of a [`Plan`]: the body is asked for within 500 ms and [`STEPS`] calls of 31 ms, there is
     /// room by 2550 ms, and writes are held off three times in a row at most.
-    fn stood_still(&self, x: usize, heard: &Heard, calls: &[Call]) -> bool {
+    ///
+    /// Some if so, and whether it was judged behind the end of that time.
+    fn stood_still(&self, x: usize, heard: &Heard, calls: &[Call]) -> Option<bool> {
         let answer = &self.script.exchanges[x];
         let read = self.read(calls);
         let (whole, all) = answer.body(read);
         let since = self.progress(x, calls).into_iter();
         let since = since.chain(self.writes(calls)).chain(heard.taken.clone());
         let until = since.max().unwrap_or(0) + IDLE;
-        heard.status.is_some()
+        let still = heard.status.is_some()
             && answer.complete.is_none_or(|complete| read < complete)
             && heard.body.starts_with(&whole)
             && all.starts_with(&heard.body)
-            && self.out_of_time(calls, until, until)
+            && self.out_of_time(calls, until, until);
+        let judged = calls.iter().rfind(|call| call.way == Way::Read);
+        still.then(|| judged.is_some_and(|call| call.at > until))
     }
 
     /// When all of the head was read.
@@ -1036,7 +1042,7 @@ impl Case<'_> {
 
     /// Whatever goes wrong and however long it takes, all that is given was read before, and an end
     /// was seen or is due.
-    fn has_a_reason(&self, x: usize, heard: &Heard) {
+    fn has_a_reason(&self, x: usize, heard: &Heard, marks: &mut Marks) {
         let answer = &self.script.exchanges[x];
         let all = self.line.calls();
         let calls = &all[..heard.calls];
@@ -1098,7 +1104,11 @@ impl Case<'_> {
             }
             ErrorKind::IdleTimeout => {
                 let mut verdicts = self.verdicts(heard, &all);
-                verdicts.any(|calls| self.stood_still(x, heard, calls))
+                let late = verdicts.find_map(|calls| self.stood_still(x, heard, calls));
+                if late == Some(true) {
+                    marks.reached("idle timeout told late");
+                }
+                late.is_some()
             }
             ErrorKind::OriginTls => ended(&[Last::Alert]),
             ErrorKind::Truncated => ended(&[Last::Eof, eof]),
@@ -1236,19 +1246,39 @@ impl Case<'_> {
     /// meanwhile is given.
     fn read_slowly(&self, x: usize, heard: &Heard, expected: &Expected, marks: &mut Marks) {
         let answer = &self.script.exchanges[x];
-        let (Some(answered), Some(complete)) = (expected.answered, answer.complete) else {
+        let Some(answered) = expected.answered else {
             return;
         };
         let from = self.line.gate_opened().unwrap();
         let resumed = answered + self.plan.pause;
+        let complete = answer
+            .complete
+            .filter(|&complete| self.parts.bytes().len() >= complete);
+        let Some(complete) = complete else {
+            // All that there will ever be has come before the reader begins, and nothing is lost. Then
+            // the end is what it would be with room for it, seen from there on.
+            let last = from + self.parts.last();
+            let silent = self.faults.last == Last::Silence;
+            if silent && last <= resumed && resumed + IDLE < TOTAL && !self.lost_by(heard) {
+                let (_, all) = answer.body(self.parts.bytes().len());
+                assert_eq!(heard.body, all, "less than there was");
+                assert_eq!(heard.end, Err((ErrorKind::IdleTimeout, None)));
+                assert_eq!(
+                    heard.at,
+                    resumed + IDLE,
+                    "its time began before it had room"
+                );
+                marks.reached("room, and no more");
+            }
+            return;
+        };
         let came_with = self
             .parts
             .0
             .iter()
             .take_while(|(at, _)| from + at <= answered);
         let there = came_with.map(|(_, bytes)| bytes.len()).sum();
-        let whole = self.parts.bytes().len() >= complete;
-        let full = whole && answer.body(there).1.len() >= 32;
+        let full = answer.body(there).1.len() >= 32;
         if full && from + self.parts.arrival(complete) <= resumed && resumed < TOTAL {
             assert_eq!(heard.end, Ok(()), "it was all there");
             assert_eq!(heard.at, resumed);
@@ -1311,6 +1341,12 @@ impl Case<'_> {
             self.line.output().len(),
             again.before,
             "sent where nothing can be trusted"
+        );
+        // Nor was that tried, and refused.
+        let since = &self.line.calls()[again.before_calls..again.calls];
+        assert!(
+            !since.iter().any(|call| call.way == Way::Write),
+            "nothing more is to be sent there"
         );
         if again.end == Err((ErrorKind::ConnectionClosed, None)) {
             // It had not begun when the connection went, and nobody makes it again.
@@ -1462,6 +1498,20 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
             &[(5, 200)],
             &["held off"],
         ),
+        // Without a length and without an end. Behind the head each look is held off and costs time, so
+        // it is judged behind the end of the time without progress, but not by more than a turn.
+        (
+            "held off beyond the idle timeout",
+            [
+                &[0x50, 60, 0][..],
+                &[0, 0, 0, 0, 0, 0, 0, 5, 200, 4],
+                &[18, 32, 44, 255, 112, 32, 44, 255, 112],
+                &[0, 0, 0, 0, 0, 0, 4, 32, 46, 255],
+                &[0],
+            ]
+            .concat(),
+            &["idle timeout told late"],
+        ),
         of(
             "a slow reader",
             [0x40, 250],
@@ -1574,6 +1624,14 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Marked)> {
                 &[(60, 38), (250, 0), (60, 0), (60, 200)],
             ),
             &["answer", "upload"],
+        ),
+        // It has filled its room, and the server never sends the rest.
+        of(
+            "a slow reader and a body that stops",
+            [0x40, 100],
+            none,
+            &[(5, 75)],
+            &["room, and no more"],
         ),
         // The time without progress runs again from when the body is taken.
         (

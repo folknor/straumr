@@ -17,7 +17,7 @@ use std::{
 use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_test_ws::client;
 use straumr_ws::{
-    CloseCode, Connection, Error, Keepalive, Message, WsError, blocking,
+    CloseCode, Connection, Error, Interruption, Keepalive, Message, WsError, blocking,
     frame::{FrameHeader, Opcode, apply_mask},
     tokio as ws,
 };
@@ -43,6 +43,9 @@ const WRITE_TIMEOUT: u64 = 10_000;
 const TURN: usize = 64 + 1;
 /// Fewer looks than this do not use up the search for a late Close.
 const SEARCH: usize = 1_000;
+
+/// More turns than any input puts a call off for.
+const MOST_TURNS: usize = 10_000;
 
 fn keepalive() -> Keepalive {
     Keepalive::new()
@@ -202,21 +205,59 @@ impl Socket for Polled<'_> {
 }
 
 struct Dialled(blocking::WebSocket<blocking::Stream>);
+impl Dialled {
+    /// A call that was only ever put off gives control back, and goes on with `again`. That is no
+    /// result, so nobody writes it down.
+    fn resumed<T>(
+        &mut self,
+        how: Interruption,
+        mut result: Result<T, Error>,
+        again: impl Fn(&mut blocking::WebSocket<blocking::Stream>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        // Each has made a whole turn of calls, and a line has only so many.
+        for _ in 0..MOST_TURNS {
+            match &result {
+                Err(error @ Error::Io(e)) if straumr_time::is_deferred(e) => {
+                    assert_eq!(error.interruption(), Some(how));
+                }
+                _ => return result,
+            }
+            result = again(&mut self.0);
+        }
+        panic!("it is put off for ever")
+    }
+}
 impl Socket for Dialled {
     async fn receive(&mut self) -> Result<Option<Message>, Error> {
-        match self.0.read() {
+        let read = self.0.read();
+        match self.resumed(Interruption::RetryRead, read, blocking::WebSocket::read) {
             Err(Error::Closed) => Ok(None),
             read => read.map(Some),
         }
     }
     async fn send(&mut self, message: Message) -> Result<(), Error> {
-        self.0.send(&message)
+        let sent = self.0.send(&message);
+        self.resumed(
+            Interruption::FlushAccepted,
+            sent,
+            blocking::WebSocket::flush,
+        )
     }
     async fn close(&mut self) -> Result<(), Error> {
-        self.0.close(CloseCode::NORMAL, "")
+        let closed = self.0.close(CloseCode::NORMAL, "");
+        self.resumed(
+            Interruption::FlushAccepted,
+            closed,
+            blocking::WebSocket::flush,
+        )
     }
     async fn finish(&mut self) -> Result<(), Error> {
-        self.0.shutdown()
+        let finished = self.0.shutdown();
+        self.resumed(
+            Interruption::ResumeTeardown,
+            finished,
+            blocking::WebSocket::shutdown,
+        )
     }
 }
 
@@ -487,6 +528,9 @@ impl Case {
 
     /// Whether the loss may have come when the driver had given up its output. It does that once the
     /// time to end the connection is over and something is left, and takes no notice of a loss then.
+    ///
+    /// The calls do not tell whether it had: a driver that looks once more before it gives up makes the
+    /// same ones. So the end can be told as the loss or as the time that was over, and either passes.
     fn lost_late(&self, found: &Found) -> bool {
         let Some(loss) = self.loss else { return false };
         let call = &self.calls[loss];

@@ -164,6 +164,66 @@ straumr-tls and straumr-sftp give the reasons. We might want to reconsider each 
   or who are to move to host keys of a new type. It would be a choice of the caller.
   Bench: N/A
 
+## Structural findings
+
+What was left in `structural.md`, from the design hunt. Hunter readings, which may be wrong. A finding
+that is refuted or dropped leaves a comment at the code it names, and in `reference/` or `docs/` where it touches a
+documented contract, so that it is not hunted again. Never cite the IDs in code or durable documents.
+
+### STR-914 - An extra root that the system cannot read fails handshakes and not the constructor
+
+`SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in
+`straumr-tls/src/system/windows.rs` adds every extra root to a store on each handshake, and one that CryptoAPI calls
+malformed is a `PlatformError`, so no server can be reached, those that Windows trusts by itself included. On macOS
+`extra_certificate` (`macos.rs`) does the same for the roots that can matter to the server. It fails closed. It takes a
+certificate on which the two parsers disagree, and none is known. Move: have the system read each root once in the
+constructor, and report it as an `ExtraRootError`. From reading, not run.
+
+Bench: NONE - needs Windows and macOS, and a root on which the two parsers disagree.
+
+*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
+
+A certificate accepted by the common parser can first fail native conversion during a request. The extra-root operation then loses the input index that `ExtraRootError` carries at construction. Windows also discards the malformed status in `Store::add` before converting that case to a platform error.
+
+Validate platform representability at construction where possible, retaining the first original index and operation code.
+
+### STR-795 - Require the event-listener that wakes outside its lock, once there is one
+
+`event-listener`, under async-channel and async-lock, calls `wake()` with the `std::sync::Mutex`
+of its list locked (`with_inner` around `notify` in its `intrusive.rs`, 5.4.2), and `register`
+drops a replaced waker there. An executor that polls right inside `wake` locks up even if the
+poll gets its message, since dropping the listener takes that lock. A waker that panics there
+also leaves the count of notified listeners wrong, but not one that is wrapped by `quietly` or `QuietWaker` of
+`straumr_base::panics`. A payload of such a panic that owns a listener of the same event locks up all the same as
+it is dropped. Tasks of a caller wait on such an event in: straumr-server, for a synchronous handler under `App::call` and for
+`Reply::into_reader` (`web/sync.rs`), and for the `Body` of a request that was moved to another
+executor (`web/body.rs`, `web/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
+`work.rs`). Tokio's scheduler and `block_on` never poll inside `wake`, so it takes another
+executor, such as one inside an entered Tokio runtime. Locks and channels of our own are not
+worth it for that. It is reported there (smol-rs/event-listener issue 168), with a fix in pull
+request 172 that was not merged in December 2026. Once a release has it: check that it finishes
+its list before any wake, also where a listener that is dropped passes its notification on, and
+require that version in the manifests of straumr-server and straumr-proxy, for
+`Cargo.lock` binds nobody else. From reading.
+
+Bench: PARTLY - `brokkr bench server-reply --driver tokio,tokio-multi --handler sync` (server_cpu_us_per_request) for synchronous handlers: what a new version costs. The lock-up needs an executor that polls inside `wake`, which no bench has.
+
+### STR-800 - The wake for the async-io reactor on Windows can go one day
+
+`crates/straumr-http/src/socket/reactor.rs` follows every pending wait with a timer,
+because `polling` 3.12.0 can miss that a socket is waited for (smol-rs/polling issue
+271, with a fix in pull request 272 that was not merged in December 2026). Once a
+release has the fix: require that version in the manifest of straumr-http, for
+`Cargo.lock` binds nobody else, then remove `Rearm`. `AsyncIoStream` and
+`tests/reactor.rs` can stay. An update of async-io or polling before that needs a look
+at whether a new timer still notifies the reactor.
+
+Bench: NONE - needs Windows; http-callers with TCP there would show it.
+
+*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
+
+`Rearm::after` uses system time on Windows intentionally. A paused request clock cannot drive a reactor repair. It depends on async-io timer registration behavior, as the source explains. Cargo.lock still selects async-io 2.7.0 and polling 3.12.0. There is no evidence this workaround is dead. Keep a dependency review check on updates, the isolated Windows reactor test and the real-time exception. Removal needs a dependency floor for downstream builds.
+
 ## Only if somebody needs it
 
 - **WebSocket compression** (permessage-deflate). It saves bandwidth on JSON
@@ -237,6 +297,70 @@ straumr-tls and straumr-sftp give the reasons. We might want to reconsider each 
   OpenSSH speaks.
   Bench: N/A
 
+## To review: left over from the handoff of 2026-12-29
+
+What still held when `pick-up.md` was retired. Compared with git, `bz`, the bench store and
+the CI runs, not with the code. Decide for each: do, file in `bz`, or drop.
+
+### Reviews and changelog
+
+- [ ] **The sweep of 29 December** (`fbef8cc6..4d88902d`) has no second reader, and 15 of its scopes were refused or
+  covered in part. straumr#212 has the list, and in its last comment the x509-limbo comparison with 0009f313 in
+  the tree. Much has landed on top, so compare each point with main first.
+  The reports are in `briefs/sweep-1229/`, gitignored, on bygg only.
+- [ ] **The round on `bugs.md`** (`a252f19c`) has no independent review. The original list:
+  `git show 35012e47:notes/bugs.md`. What the agents changed is in the last section of this file.
+- [ ] **Older commits without a recorded second reader**: c276dd9e, c6ab1ade, 6f057a63 (all in 0.0.2) and 08a0dff6
+  (not in it). Still worth a review, after all that has changed since?
+- [ ] **`CHANGELOG.md`** has not been touched since 6a3ad770, so the findings round after it and the `bugs.md` round
+  are missing. So are the public changes of the sweep, listed in straumr#212. Check both evaluation lists below
+  against the code before writing the entries.
+
+### Checks before the next release
+
+- [ ] **The three workflows** last ran on b827e246, the release 0.0.2. Look above all at 0e7b60ab (the server's
+  wake-up socket, of another kind on macOS and over TCP on Windows) and dddfe94d (the poller of the blocking server).
+  No workflow covers a BSD. Related: straumr#26, straumr#95.
+- [ ] **Fuzzing**: the rules of the runner have changed since the last logged runs, so every target of both packages
+  needs a new pass. The commands are in `reference/releasing.md`.
+- [ ] **OpenSSH 10.7**: nothing has run against it; bygg has 10.6p2. On the first Linux machine that has it, run
+  `brokkr test --debug -p straumr-sftp FILTER` with each of these. On an older version they pass without having shown it:
+  - `a_port_without_a_host_key_goes_by_the_bare_host`: a key that is `@revoked` for the bare host is refused on every port;
+  - `files_without_a_meaningful_size_can_be_read`: `sftp-server` opens `/proc` only with `-O allow-procfs`.
+
+  Run the rest of the crate's tests there too, since `sshd` has new rules for locked and expired accounts. No test makes
+  a real `ssh` write a log line of over 1,024 bytes, as 10.7 can by escaping. Do not compare `sftp-*` benches over
+  `sftp-server` across the upgrade.
+
+### Benches that never ran
+
+The bench store has no runs that compare the revisions around these changes. Is each still worth it? Runs from
+plantasjen do not compare with runs from bygg.
+
+- [ ] The clock that all crates share: `brokkr bench --rounds 6 --commit a74eea2 --commit a755975 http-callers
+  --protocol h1 --callers 64 --idle 64 --driver blocking`.
+- [ ] P-384, around 2d97ee0f: `signature --key ecdsa-p384 --op sign,verify,keygen` and `key-agreement --group p384`.
+- [ ] RSA verification, around 162053d4: `signature --key rsa2048 --op verify`.
+- [ ] Split WebSockets on Tokio, around fe105432: `ws-messages --transport memory --driver tokio,tokio-split
+  --keepalive off,armed` and `ws-messages --content ping --size 8 --driver tokio,tokio-split`.
+- [ ] Blocking certificate checks, around 344a6fbc: `tls-connect --side client --verifier blocking --abandoned 64
+  --concurrent 16 --count 2000`.
+
+### Records and tickets
+
+- [ ] Decisions of the sessions of 26 to 28 December, the last of which is not in 0.0.2: `notes/swarm-1226/rulings.md`
+  in git at a7e91043, and `briefs/swarm-1227/ledger.md` and `briefs/swarm-1228/ledger.md`, gitignored, on bygg only.
+  `review-TLS-027.md`, the review of f790a1d that lay beside the first, is not in this checkout. Still needed?
+- [ ] Open in `bz` besides: a write timeout per reply (straumr#213) and locking of the checks before the tests
+  (straumr#211).
+
+### Lessons for running a swarm: keep them somewhere durable, or drop?
+
+- [ ] `orchestrate resolve swarm` prints the procedure, on top of `orchestrate resolve spar`.
+  Six to ten agents at once on separate files worked well. Give each item a footprint of real files, not folders.
+  Land finished work before launching more. Put shared files (`CHANGELOG.md`, `docs/`, `reference/`, `notes/`) into one
+  commit at the end of a batch. Have another model that has not seen the discussion read the work before it lands.
+
 ## To evaluate: the findings round of 2026-12-29
 
 Taken from the closing reports of the agents that worked through the findings, in
@@ -245,13 +369,19 @@ and changes that a report did not mention are missing here.
 
 ### Decisions for the owner
 
-- [ ] **SHR-051, certificate-expiry warnings** (`hygiene-shared.md`): when should an
-  identity that is not in use warn, and should clones with different clocks share
-  the suppression of repeated warnings?
+- [ ] **SHR-051, nobody hears that a certificate ages unless a server's `Acceptor` serves
+  it.** `Identity::validity()` exposes the checked leaf dates for either role, and the
+  acceptor reports each stage once for as long as it keeps the leaf. Client certificates
+  and bare TLS configurations report nothing. When should a warning be due for a
+  configured certificate that may never be requested, and should clones using different
+  clocks suppress each other's warnings? A check at configuration time would need a clock
+  and observer side effects outside the sans-IO handshake. The alternative is no automatic
+  warning: say at `Identity::validity()` and in `docs/timeouts-and-errors.md` that only
+  `Acceptor` warns, and that others compare the dates on a timer of their own.
 - [x] **KIT-068, runtime baseline of the full gate** (`tooling.md`). Raised
   concurrency and accepted a fresh warm baseline on bygg.
-- [ ] **Open fuzz tooling and coverage findings** (same files): the agent left them
-  alone without saying why. Fix, drop, or give to someone else?
+- [x] **Open fuzz tooling and coverage findings**: resolved in the fuzz targets, which say
+  themselves what they leave to the tests of the drivers.
 
 ### Behavior changes: keep, adjust or revert?
 
