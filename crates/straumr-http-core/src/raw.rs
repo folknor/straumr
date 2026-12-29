@@ -2,10 +2,7 @@
 //! (reusing buffers), owned heads, and the stateless parsers.
 //!
 //! A head is its bytes plus `u32` spans into them, so it can be moved or
-//! copied without re-parsing: [`RequestHead::copy_into`] copies the bytes
-//! and spans into a caller's reused vectors and hands back the interpreted
-//! [`HeadFacts`], and [`OwnedRequestHead::from_parts`] rebuilds a view from
-//! them after checking that their structure is intact. The stateless
+//! copied into reusable storage without re-parsing. The stateless
 //! parsers run the connections' own scanner and interpretation over a
 //! caller's slice, with the field records written into a caller's array:
 //! they allocate nothing.
@@ -155,28 +152,20 @@ impl fmt::Debug for RawHead<'_> {
     }
 }
 
-/// The interpreted facts of a request head (method, version, framing,
-/// keep-alive, upgrade and expectation flags, target form, and the spans of
-/// the host and of the target's parts), so a view can be rebuilt from
-/// copied bytes without parsing them again. Returned by
-/// [`RequestHead::copy_into`], taken by [`OwnedRequestHead::from_parts`].
+/// Empty reusable storage. A copy consumes it until the owned head is recycled.
 ///
-/// # Examples
-///
+/// ```compile_fail
+/// use straumr_http_core::{HeadStorage, RequestHead};
+/// fn replace(head:RequestHead<'_>,storage:HeadStorage){
+///     let owned=head.copy_into(storage);
+///     storage.0.bytes.clear();
+/// }
 /// ```
-/// use straumr_http_core::{OwnedRequestHead, ServerConn, ServerEvent};
-///
-/// let mut conn = ServerConn::new();
-/// let _ = conn.feed(b"GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
-/// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-/// let (mut bytes, mut fields) = (Vec::new(), Vec::new());
-/// let facts = req.copy_into(&mut bytes, &mut fields);
-/// let owned = OwnedRequestHead::from_parts(bytes, fields, facts)?;
-/// assert_eq!(owned.view().path(), "/x");
-/// # Ok::<(), std::io::Error>(())
-/// ```
+#[derive(Default, Debug)]
+pub struct HeadStorage(crate::headers::FieldBlock);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeadFacts {
+struct HeadFacts {
     info: RequestInfo,
 }
 
@@ -217,37 +206,20 @@ impl<'a> RequestHead<'a> {
         }
     }
 
-    /// Copies the head bytes (one copy) and field spans into `bytes` and
-    /// `fields`, which are cleared first, and returns the interpreted facts:
-    /// with them, [`OwnedRequestHead::from_parts`] rebuilds a
-    /// view without parsing again. Once the vectors have grown to the
-    /// largest head seen, the copy allocates nothing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{OwnedRequestHead, ServerConn, ServerEvent};
-    ///
-    /// // A pool's buffers, reused for every request.
-    /// let (mut bytes, mut fields) = (Vec::with_capacity(4096), Vec::with_capacity(64));
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi");
-    /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// let facts = req.copy_into(&mut bytes, &mut fields);
-    /// assert_eq!(bytes, b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n");
-    /// let owned = OwnedRequestHead::from_parts(bytes, fields, facts)?;
-    /// assert_eq!(owned.view().content_length(), Some(2));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    #[must_use = "the facts are needed to rebuild a view from the copied bytes"]
-    pub fn copy_into(&self, bytes: &mut Vec<u8>, fields: &mut Vec<FieldSpan>) -> HeadFacts {
+    /// Copy bytes and offsets together, reusing both allocations.
+    /// Call [`OwnedRequestHead::recycle`] to reclaim them.
+    #[must_use]
+    pub fn copy_into(&self, storage: HeadStorage) -> OwnedRequestHead {
         let raw = self.raw();
-        bytes.clear();
-        bytes.extend_from_slice(raw.bytes);
-        fields.clear();
-        fields.extend_from_slice(raw.fields);
-        HeadFacts {
-            info: *self.parts().2,
+        let mut block = storage.0;
+        block.clear();
+        block.bytes.extend_from_slice(raw.bytes);
+        block.fields.extend_from_slice(raw.fields);
+        OwnedRequestHead {
+            block,
+            facts: HeadFacts {
+                info: *self.parts().2,
+            },
         }
     }
 
@@ -269,28 +241,18 @@ impl<'a> RequestHead<'a> {
     #[must_use]
     #[allow(clippy::wrong_self_convention)]
     pub fn to_owned(&self) -> OwnedRequestHead {
-        let raw = self.raw();
-        OwnedRequestHead {
-            block: crate::headers::FieldBlock {
-                bytes: raw.bytes.to_vec(),
-                fields: raw.fields.to_vec(),
-            },
-            facts: HeadFacts {
-                info: *self.parts().2,
-            },
-        }
+        self.copy_into(HeadStorage::default())
     }
 }
 
 /// A request head that owns its bytes and spans: from
 /// [`RequestHead::to_owned`], made from a method, a target and fields with
-/// [`build`](Self::build), or rebuilt from saved parts with
-/// [`from_parts`](Self::from_parts). `Debug` shows the head the way
+/// [`build`](Self::build). `Debug` shows the head the way
 /// [`RequestHead`] does, without its values.
 ///
 /// # Examples
 ///
-/// See [`RequestHead::to_owned`] and [`HeadFacts`].
+/// See [`RequestHead::to_owned`] and [`HeadStorage`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedRequestHead {
     block: crate::headers::FieldBlock,
@@ -419,7 +381,6 @@ impl OwnedRequestHead {
         if line > ceilings.max_start_line() {
             return Err(UsageError::InvalidRequest(ceilings.over_start_line()));
         }
-        // Only a head out of `from_parts` can be so long.
         if u32::try_from(bytes.len() - old + path.len()).is_err() {
             return Err(UsageError::HeadersTooLarge);
         }
@@ -554,77 +515,22 @@ impl OwnedRequestHead {
         Ok(())
     }
 
-    /// Rebuilds an owned head from copied parts ([`RequestHead::copy_into`]),
-    /// checking first that they still describe one head: every span lies
-    /// inside `bytes`, which starts with the start line; that and every field
-    /// line have the structure the parser accepted (method, target, and version where the
-    /// facts say, each field name a token followed by a colon, each value
-    /// without control bytes or surrounding whitespace, the lines in order
-    /// and back to back, the blank line last). The target form, authority
-    /// and origin boundaries must still match. Any Host must be unique,
-    /// valid and at its recorded span. A pooled buffer whose
-    /// structure was changed is refused, never read. The check is
-    /// structural, not an integrity check: a change that keeps every rule (a
-    /// different target, `Host`, or field value of valid bytes) is accepted,
-    /// so a pooled buffer that crosses a trust boundary needs its own MAC.
-    ///
-    /// The framing facts themselves (body length, keep-alive) are taken as
-    /// given: they come from the same trusted copy, and recomputing them
-    /// would be the parse this is meant to avoid.
+    /// Clear the head and return its allocations to the caller.
+    #[must_use]
+    pub fn recycle(mut self) -> HeadStorage {
+        self.block.clear();
+        HeadStorage(self.block)
+    }
+
+    /// Compare a foreign layout with this head. This checks structural
+    /// offsets only and cannot import or replace a head. To interpret
+    /// edited bytes use [`parse_request_head`] with explicit limits.
     ///
     /// # Errors
     ///
-    /// [`UsageError::InvalidHead`], naming the first rule that failed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{InvalidHead, OwnedRequestHead, ServerConn, ServerEvent, UsageError};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// let (mut bytes, mut fields) = (Vec::new(), Vec::new());
-    /// let facts = req.copy_into(&mut bytes, &mut fields);
-    /// bytes[16] = b' '; // the first field name now starts with a space
-    /// assert!(matches!(
-    ///     OwnedRequestHead::from_parts(bytes, fields, facts),
-    ///     Err(UsageError::InvalidHead(InvalidHead::FieldName))
-    /// ));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn from_parts(
-        bytes: Vec<u8>,
-        fields: Vec<FieldSpan>,
-        facts: HeadFacts,
-    ) -> Result<Self, UsageError> {
-        validate(&bytes, &fields, &facts.info).map_err(UsageError::InvalidHead)?;
-        Ok(Self {
-            block: crate::headers::FieldBlock { bytes, fields },
-            facts,
-        })
-    }
-
-    /// Gives the parts back, so a buffer pool can reuse the vectors for
-    /// the next head without allocating.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{ServerConn, ServerEvent};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// let (mut bytes, mut fields, _facts) = req.to_owned().into_parts();
-    /// let capacity = bytes.capacity();
-    /// bytes.clear();
-    /// fields.clear();
-    /// assert_eq!(bytes.capacity(), capacity);
-    /// ```
-    #[must_use]
-    pub fn into_parts(self) -> (Vec<u8>, Vec<FieldSpan>, HeadFacts) {
-        (self.block.bytes, self.block.fields, self.facts)
+    /// The first discrepancy in a start line, field or terminator.
+    pub fn check_layout(&self, bytes: &[u8], fields: &[FieldSpan]) -> Result<(), InvalidHead> {
+        validate(bytes, fields, &self.facts.info)
     }
 }
 
@@ -634,7 +540,7 @@ impl fmt::Debug for OwnedRequestHead {
     }
 }
 
-/// The checks behind [`OwnedRequestHead::from_parts`].
+/// The checks behind [`OwnedRequestHead::check_layout`].
 fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), InvalidHead> {
     let len = bytes.len();
     let sl = Span {
@@ -787,23 +693,6 @@ impl ParsedRequest<'_> {
     #[must_use]
     pub fn view(&self) -> RequestHead<'_> {
         RequestHead::new(self.bytes, self.fields, &self.info)
-    }
-
-    /// The interpreted facts, as [`RequestHead::copy_into`] returns them.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
-    ///
-    /// let mut fields = [FieldSpan::default(); 4];
-    /// let Parsed::Complete { head, .. } = parse_request_head(b"GET / HTTP/1.0\r\n\r\n", &Limits::new(), &mut fields)? else { panic!() };
-    /// let _facts = head.facts();
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    #[must_use]
-    pub fn facts(&self) -> HeadFacts {
-        HeadFacts { info: self.info }
     }
 }
 

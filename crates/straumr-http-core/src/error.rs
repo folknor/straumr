@@ -361,7 +361,7 @@ impl fmt::Display for InvalidState {
     }
 }
 
-/// The first rule broken by the parts given to [`crate::OwnedRequestHead::from_parts`].
+/// The first rule broken by the parts given to [`crate::OwnedRequestHead::check_layout`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidHead {

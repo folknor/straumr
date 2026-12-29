@@ -314,9 +314,11 @@ fn assert_fields(bytes: &[u8], spans: &[FieldSpan], fields: &[NameValue<'_>]) {
 
 /// The parts of an owned head are ones that make a head.
 fn assert_whole(head: &OwnedRequestHead) {
-    let (bytes, fields, facts) = head.clone().into_parts();
-    let again = OwnedRequestHead::from_parts(bytes, fields, facts);
-    assert_eq!(again.as_ref(), Ok(head));
+    let view = head.view();
+    let raw = view.raw();
+    assert_eq!(head.check_layout(raw.bytes(), raw.fields()), Ok(()));
+    let again = view.copy_into(head.clone().recycle());
+    assert_eq!(&again, head);
 }
 
 /// A request and a response with the same fields, under limits that the first bytes set.

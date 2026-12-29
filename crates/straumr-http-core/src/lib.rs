@@ -106,7 +106,7 @@ pub use parse::{
     scanner::{FieldSpan, Span, UpgradeHeadScan},
 };
 pub use preface::{H2_PREFACE, is_h2_preface};
-pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};
+pub use raw::{HeadStorage, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};
 pub use scheme::{Transport, WebScheme};
 pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};
 pub use status::{FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass};

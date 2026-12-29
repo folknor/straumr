@@ -261,11 +261,7 @@ proptest! {
         let mut conn = ServerConn::new();
         let _feed_result = conn.feed(&input);
         if let Ok(ServerEvent::Request(head)) = conn.poll() {
-            let (mut bytes, mut fields) = (Vec::new(), Vec::new());
-            let facts = head.copy_into(&mut bytes, &mut fields);
-            let owned = straumr_http_core::OwnedRequestHead::from_parts(bytes, fields, facts);
-            prop_assert!(owned.is_ok(), "{:?}", owned);
-            let owned = owned.unwrap();
+            let owned=head.copy_into(Default::default());
             prop_assert_eq!(request_facts(&owned.view()), request_facts(&head));
         }
     }

@@ -79,19 +79,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 
 Make a small copyable `ResponseContext` from the checked request, with method semantics and a named route (direct, absolute-form proxy, CONNECT). Allow explicit construction for parsers without the original request. Give owned construction, stateless scanning, upgrade scanning and the queue the same input. Keep the current request's write progress and negotiated offers in the live exchange. Distinguish an indicated hand-off on a parsed head from an authorized transition of the engine. The stateless parser can legitimately report an indication without knowing anything about the upload. Preserve the distinction between the head's persistence and the connection's cumulative restrictions.
 
-## MSG-015 - The facts of a head can be separated from its bytes and then contradict them
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`raw.rs::RequestHead::copy_into` hands out two mutable vectors and a separate HeadFacts. `OwnedRequestHead::from_parts` validates structure and accepts changed values while preserving the earlier semantic facts, explicitly documented. By contrast `set_headers` rescans and reinterprets. This is a maintenance cost even for trusted pooling. Every change to the scanner's structural rules has another implementation in `raw.rs::validate`.
-
-Move the reusable vectors into an opaque storage object. Let copying seal it with the facts and let clearing consume that state. Route imported or edited bytes through the existing scanner and interpreter. Enforce through ownership and compile-fail tests. Retain the raw span and round-trip tests. No in-tree server use of the detached pair turned up, which alone cannot establish that a published API is dead.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-* `raw.rs` exposes a copyable `HeadFacts`, two independent vectors, and public spans. `OwnedRequestHead::from_parts` checks layout, method kind, target boundaries, version and Host, but explicitly trusts content length, framing, persistence, upgrade and expectation facts. For example, changing one decimal digit of a valid Content-Length in the copy can leave `header("content-length")` and `content_length()` reporting different numbers. `Request::forward_from` uses the cached framing. This is a documented trusted-copy contract, not a finding about the wire parser. The interface gives the same resulting type to an intact copy and to independently mutable parts.
-* Let a pool supply empty storage to a copy operation returning an opaque, indexed head. Moving or recycling the allocation need not expose mutable bytes alongside reusable facts. Consuming it for edits should invalidate the index. Importing arbitrary bytes should scan and interpret them under explicit limits. Keep a separate raw layout checker only if callers actually need diagnostics about foreign offsets. `set_headers` already demonstrates transactional reinterpretation. `set_path` instead carries a list of every offset to shift. Put relocation on the indexed target and field section, or rebuild the index on mutation.
-
 ## MSG-016 - The scanner of upgrades relies on the length of a buffer that it does not own
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*

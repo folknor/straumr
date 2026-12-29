@@ -738,14 +738,13 @@ fn test_copy_into_reused_vectors_allocates_nothing() {
     let mut conn = ServerConn::new();
     let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
-    let mut bytes = Vec::new();
-    let mut fields: Vec<FieldSpan> = Vec::new();
+    let mut storage = straumr_http_core::HeadStorage::default();
     let mut copy_one = |conn: &mut ServerConn, out: &mut Vec<u8>, request: &[u8]| {
         let mut fed = conn.feed(request);
         loop {
             match conn.poll() {
                 Ok(ServerEvent::Request(head)) => {
-                    let _facts = head.copy_into(&mut bytes, &mut fields);
+                    storage = head.copy_into(std::mem::take(&mut storage)).recycle();
                 }
                 Ok(ServerEvent::NeedInput) => fed += conn.feed(&request[fed..]),
                 Ok(ServerEvent::Body(_)) => {}

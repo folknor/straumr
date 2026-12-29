@@ -17,8 +17,8 @@ use straumr_http_core::h2::{
 };
 use straumr_http_core::{
     ClientConn, ClientEvent, FieldSpan, FinalStatus, Limits, Method, OriginForm, OutgoingBody,
-    OwnedRequestHead, Request, Response, ResponseHeadRef, ServerConn, ServerEvent, h2::ErrorCode,
-    parse_request_head, parse_response_head,
+    Request, Response, ResponseHeadRef, ServerConn, ServerEvent, h2::ErrorCode, parse_request_head,
+    parse_response_head,
 };
 
 /// The same letters, so that Huffman coding gives them one length as well.
@@ -80,9 +80,9 @@ fn received_requests_show_no_text() {
                             shown.extend(both(&head.hop_by_hop().into_owned()));
                             let owned = head.to_owned();
                             shown.extend(both(&owned));
-                            let (bytes, fields, facts) = owned.into_parts();
-                            shown.extend(both(&facts));
-                            let again = OwnedRequestHead::from_parts(bytes, fields, facts);
+                            let storage = owned.recycle();
+                            shown.extend(both(&storage));
+                            let again = head.copy_into(storage);
                             shown.extend(both(&again));
                         }
                         ServerEvent::Body(_) | ServerEvent::Trailers(_) => kinds += 1,
