@@ -626,6 +626,18 @@ mod tests {
             let mut b = pt.clone();
             let ta = fused.try_encrypt(Nonce96(*nonce), aad, &mut a).unwrap();
             let tb = plain.try_encrypt(Nonce96(*nonce), aad, &mut b).unwrap();
+            #[cfg(target_arch = "aarch64")]
+            if matches!(len, 0 | 127 | 128 | 129) {
+                let mut partial = pt.clone();
+                let ctr = Gcm::j0_96(Nonce96(*nonce)).payload();
+                let done = fused
+                    .fused_bulk(ctr, aad, &mut partial, Seal)
+                    .map(|(_, progress)| len - progress.tail.len());
+                assert_eq!(done, fused.ghash.pmull().map(|_| len / 128 * 128));
+                let done = done.unwrap_or(0);
+                assert_eq!(partial[..done], b[..done]);
+                assert_eq!(partial[done..], pt[done..]);
+            }
             assert_eq!(a, b, "ciphertext len={len} aad={}", aad.len());
             assert_eq!(ta, tb, "tag len={len} aad={}", aad.len());
 

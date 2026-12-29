@@ -448,6 +448,24 @@ only one tip for the future, sunscreen would be it.",
             let pt: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
             for aad in [&b""[..], &b"thirteen byte"[..]] {
                 let (want_ct, want_tag) = reference(aad, &pt);
+                #[cfg(target_arch = "x86_64")]
+                if [0, PASS_BYTES - 1, PASS_BYTES, PASS_BYTES + 1].contains(&len) {
+                    let mut partial = pt.clone();
+                    let mut mac = aead.mac_with_aad(aead.poly_key(&nonce), aad);
+                    let done = len
+                        - aead
+                            .stitched(&mut mac, &nonce, &mut partial, Seal)
+                            .tail
+                            .len();
+                    let expected = if aead.backend.stitching().is_some() {
+                        len / PASS_BYTES * PASS_BYTES
+                    } else {
+                        0
+                    };
+                    assert_eq!(done, expected);
+                    assert_eq!(partial[..done], want_ct[..done]);
+                    assert_eq!(partial[done..], pt[done..]);
+                }
                 let mut buf = pt.clone();
                 let tag = aead.try_encrypt(Nonce96(nonce), aad, &mut buf).unwrap();
                 assert_eq!(buf, want_ct, "ciphertext len={len} aad={}", aad.len());

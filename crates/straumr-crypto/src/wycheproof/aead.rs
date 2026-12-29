@@ -20,8 +20,10 @@ where
     // rejected regardless of what encryption would produce.
     let mut buf = ct.clone();
     match dec(&iv, &aad, &mut buf, &tag) {
-        None => return Outcome::Rejected,
-        Some(false) => return Outcome::Rejected,
+        None | Some(false) => {
+            assert!(buf == ct, "refused AEAD open changed the ciphertext");
+            return Outcome::Rejected;
+        }
         Some(true) => {}
     }
     if buf != msg {

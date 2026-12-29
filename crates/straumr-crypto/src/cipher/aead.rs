@@ -213,6 +213,10 @@ mod tests {
     /// refused comes back as it was, and opens with the right tag.
     #[test]
     fn each_algorithm_is_its_cipher_and_a_refused_message_is_restored() {
+        crate::cpu::levels::at_every_level("public AEAD", public_mapping);
+    }
+
+    fn public_mapping() {
         type Seal<'a> = &'a dyn Fn(Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>;
         let bytes: [u8; 32] = core::array::from_fn(|i| u8::try_from(i * 7 + 1).unwrap());
         let half = Zeroizing::new(*bytes.first_chunk::<16>().unwrap());
@@ -231,6 +235,16 @@ mod tests {
                 chacha.try_encrypt(n, a, b)
             }),
         ];
+        assert_eq!(cases.len(), AeadAlgorithm::ALL.len());
+        for alg in AeadAlgorithm::ALL {
+            assert_eq!(
+                cases
+                    .iter()
+                    .filter(|(candidate, ..)| candidate == alg)
+                    .count(),
+                1
+            );
+        }
         let nonce = Nonce96([9; 12]);
         let aad = b"header";
         for (algorithm, key_len, reference) in cases {

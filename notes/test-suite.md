@@ -29,15 +29,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-022 - What tests of the symmetric code should pin
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-* Keep the independent primitive vectors and direct kernel comparisons. Run the public AEAD mapping and unchanged-buffer cases through the level harness with keys created inside each run. Today `cipher/aead.rs` uses the active process choice, while the GCM and ChaCha Wycheproof adapters call concrete implementations. In `wycheproof/aead.rs::aead_case`, both refusal branches return before checking that the ciphertext survived. Assert preservation there as well. Retain the separate variable-nonce GCM adapter.
-* Reuse the x86 GCM distinction between entering a function and completing work for stitched ChaCha and Arm GCM. Exercise zero, just below, exactly at and just above a full pass. For each available route check both the transformed extent and the public result. Keep completion observation non-panicking in the interval before rollback is armed.
-* Keep literal known-answer fixtures independent of generated identity rows. Generate coverage obligations for every row, including round trips through OID lookup, and require an independent expected primitive or fixture for each. A self-round-trip alone can preserve a swapped association.
-* For batching, test counts on both sides of four and eight, mixed remainders and repeated squeezes against scalar streams. For KDF boundaries, keep output untouched on rejection and preserve TLS exporter's length-before-label outcome. These are observable properties that should survive the proposed ownership changes.
-
 ## TST-032 - Tests of public keys do not follow the contracts
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
