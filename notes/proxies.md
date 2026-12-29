@@ -179,12 +179,6 @@ Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4
 
 `bypass.rs::{parse_place,network,contains}` and the `isInNetEx` entry in `pac/script.rs` separately decide family widths and mapped-address handling. Both enforce 32 and 128. Bypass canonicalizes mapped targets and converts mapped networks only at widths of at least 96. PAC maps a v4 candidate into v6 for a v6 network. Thus a v4 candidate against `::/0` matches in PAC and misses in bypass. PAC also uses integer parsing directly where bypass requires ASCII digits. Keep distinct input grammars and explicitly select family comparison semantics. Give a checked Prefix ownership of widths, mask construction and membership. The current free `contains` relies on every caller proving the subtraction valid. Legacy `isInNet` takes a mask, which need not be a prefix.
 
-## PXY-014 - A name below localhost gets different answers from a script and from the dialer
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`host.rs::loopback` and `straumr-http/src/socket/options.rs::known_host` already use the shared HTTP-core classifier. `connector/attempt.rs` uses known_host before asking Network. `pac/script/names.rs::resolve` short-circuits only parsed IPs and otherwise goes through Runtime to `names/system.rs`. A name below localhost can therefore receive a deterministic loopback dial list and an OS-dependent PAC answer, or no PAC answer with DNS disabled. Decide explicitly whether PAC models the dialer's knowledge or the machine resolver. For the former, factor a port-free known-address operation out of known_host. For the latter, specify and test the difference. Do not force arbitrary script arguments through URL host normalization.
-
 ## PXY-015 - The identity of a proxy's address is written twice
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
@@ -290,12 +284,6 @@ The macOS adapter treats a wrong-typed enable value as off in `Settings::on`, wh
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
 
 **A resolver cannot supply all the inputs a standalone script can.** `PacScript::with_date_sources` injects civil time and zone. `Cache::new` takes Runtime defaults for these and DNS, even with a custom monotonic clock. `pac/prelude.js` uses Date, which can use UTC when the host zone is unavailable. `own_address` binds UDP sockets and probes 192.0.2.1 and 2001:db8::1 on port 9. A multi-interface machine can choose an unrelated source. No route silently gives loopback or an omitted family, other errors report OwnAddress. The PAC fetch client sets resolver to None independently of application dialing. Provide one portable runtime input object for dates, DNS, route probes, host data and the fetch resolver, with separate defaults where isolation matters. Require it at cache and worker construction and verify it survives restart, refresh and TLS policy replacement. Keep OS integration tests separate. Native engines control their own clock and DNS.
-
-## PXY-028 - A failed lookup without a code counts as a name that does not exist
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**DNS uncertainty is platform dependent.** `pac/script/names/system.rs` maps a non-Unix error without a raw code to Missing, despite having no evidence of absence. Its unit test pins this for an arbitrary Other error. Unix relies partly on residual errno even outside EAI_SYSTEM. `Names::settle` caches Missing as an answered empty list, while ForNow gets a shorter pause, shortage reporting and load reconsideration. Default unclassified failures to uncertainty, preserve native evidence and test cache and diagnostic consequences as well as the code table. A test cannot prove errno behavior on every libc. Retain separate platform tests and the existing resource-exhaustion cases.
 
 ## PXY-029 - A detected script outlives the network that it is from
 

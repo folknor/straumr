@@ -232,8 +232,8 @@ pub(super) fn contradict_the_load() -> bool {
 /// One load, or one call, is told the same of such a name each time. That its own time is up
 /// goes before all of it.
 pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
-    if let Ok(ip) = host.parse() {
-        return Ok(vec![ip]);
+    if let Some(known) = straumr_http::socket::known_addresses(host) {
+        return Ok(known);
     }
     let (deadline, told) =
         spend(|budget| Some((budget.deadline.clone(), budget.told.get(host).copied())))?;

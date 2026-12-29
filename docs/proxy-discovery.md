@@ -566,7 +566,9 @@ TTL applies.
 ### Names that a script asks for
 
 `dnsResolve`, `dnsResolveEx`, `isResolvable`, `isResolvableEx` and `isInNet` ask the
-system's resolver in Boa. A name that it says does not exist, one that it says nothing about within
+system's resolver in Boa, except for literal IP addresses and names at or below
+`localhost`. Those use the same addresses as the dialer even with DNS disabled
+(IPv4 loopback then IPv6 loopback for names). A name that the resolver says does not exist, one that it says nothing about within
 `PacScriptTuning::dns_timeout`, and one that no name server says anything about are the same to the
 script: `null`, `false` or an empty text. If this host could not ask, the function throws. Many scripts ask for a name of the office to find out whether they are in it, and
 say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the proxy.

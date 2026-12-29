@@ -31,15 +31,15 @@ pub(in crate::pac::script) fn lookup(name: &str) -> Found {
 /// Of the standard library where it keeps the code, as on Windows. Without one nothing tells
 /// the reasons apart.
 #[cfg(any(not(unix), test))]
-fn of_error(error: &std::io::Error) -> Unresolved {
+pub(super) fn of_error(error: &std::io::Error) -> Unresolved {
     const WSAHOST_NOT_FOUND: i32 = 11001;
     const WSANO_DATA: i32 = 11004;
     if straumr_time::tcp::exhausted(error) {
         return Unresolved::Local;
     }
     match error.raw_os_error() {
-        None | Some(WSAHOST_NOT_FOUND | WSANO_DATA) => Unresolved::Missing,
-        Some(_) => Unresolved::ForNow,
+        Some(WSAHOST_NOT_FOUND | WSANO_DATA) => Unresolved::Missing,
+        _ => Unresolved::ForNow,
     }
 }
 
@@ -215,7 +215,7 @@ mod tests {
             (io::Error::from_raw_os_error(11003), ForNow),
             (io::Error::from_raw_os_error(11004), Missing),
             (io::ErrorKind::OutOfMemory.into(), Local),
-            (io::Error::other("no such name"), Missing),
+            (io::Error::other("no such name"), ForNow),
         ] {
             assert_eq!(of_error(&error), expected, "{error:?}");
         }

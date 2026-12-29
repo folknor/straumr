@@ -11,7 +11,7 @@ mod unix;
 pub use connect::{DialError, DialWait, DialWaitObserver};
 #[cfg(all(unix, feature = "high-level-client"))]
 pub(crate) use connect::{connect_unix, unix_address};
-pub use options::{DialContext, DialOptions, Resolve, Resolver, known_host};
+pub use options::{DialContext, DialOptions, Resolve, Resolver, known_addresses, known_host};
 #[cfg(feature = "blocking")]
 pub use reactor::AsyncIoStream;
 pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};

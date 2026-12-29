@@ -37,17 +37,23 @@ pub trait Resolver: Send + Sync {
 /// Those names are loopback without asking DNS (RFC 6761 section 6.3), so a resolver or a
 /// network cannot point them elsewhere. Version 4 first: a local server bound only to
 /// 127.0.0.1 is the common case.
-pub fn known_host(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+pub fn known_addresses(host: &str) -> Option<Vec<IpAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(vec![SocketAddr::new(ip, port)]);
+        return Some(vec![ip]);
     }
-    let name = straumr_http_core::grammar::Host::Name(host);
-    name.loopback().map(|_| {
-        vec![
-            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
-            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
-        ]
-    })
+    straumr_http_core::grammar::Host::Name(host)
+        .loopback()
+        .map(|_| vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
+}
+
+/// The [known addresses](known_addresses) with a port for dialing.
+pub fn known_host(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    Some(
+        known_addresses(host)?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
+    )
 }
 
 /// How names are looked up and sockets are opened. A connector is given these with its

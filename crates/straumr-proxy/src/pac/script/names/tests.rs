@@ -636,13 +636,29 @@ const FOR_NOW: Found = Err(Unresolved::ForNow);
 /// It is asked for again after a pause, and the script loaded once more if it was loaded
 /// without knowing. In between nobody asks, and each load and call says what it lacked.
 #[test]
+fn localhost_names_need_no_dns_budget() {
+    let mut runtime = quick(|_| panic!("unexpected system lookup"));
+    runtime.tuning.dns_timeout = Duration::ZERO;
+    let script = PacScript::load_inline(
+        "function FindProxyForURL() { return dnsResolveEx('a.LOCALHOST.'); }",
+        SCRIPT_TIME,
+        runtime,
+    )
+    .unwrap();
+    let answer = ask(&script);
+    assert_eq!(told(&answer), Ok("127.0.0.1;::1"));
+    assert!(causes(&answer).is_empty());
+}
+
+#[test]
 fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
     let lacks = |loading| (loading, Shortage::NameUnavailable);
     let both = format!(
         "{LOADED} var find = FindProxyForURL;
         FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"
     );
-    let resolver = Told::new(&[("office", FOR_NOW)]);
+    let uncertain = system::of_error(&std::io::Error::other("unknown"));
+    let resolver = Told::new(&[("office", Err(uncertain))]);
     let script = PacScript::load_inline(&both, SCRIPT_TIME, resolver.runtime.clone()).unwrap();
     for expected in ["DIRECT; 1false", "DIRECT; 2false"] {
         let answered = ask(&script);
