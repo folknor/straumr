@@ -1,0 +1,174 @@
+//! Failures reading settings from desktop and native providers.
+use super::*;
+/// A program of the system that knows its proxy settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SettingsHelper {
+    Gsettings,
+    Nmcli,
+}
+impl SettingsHelper {
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::Gsettings => "gsettings",
+            Self::Nmcli => "nmcli",
+        }
+    }
+}
+
+impl fmt::Display for SettingsHelper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.command())
+    }
+}
+
+/// Why a system proxy helper did not provide settings.
+#[non_exhaustive]
+pub enum SettingsProgramFailure {
+    Spawn(io::Error),
+    /// That of the thread that ran it, or of one more that it needed. Too many others are
+    /// also programs whose output is not over yet.
+    Worker(WorkerFailure),
+    MissingOutput,
+    /// None if the output thread disappeared before reporting a result.
+    ReadOutput(Option<io::Error>),
+    Wait(io::Error),
+    /// It has ended and nobody can say how, so what it printed is not used. An application
+    /// that ignores `SIGCHLD` never learns it, and one that reaps every child can be faster
+    /// than this crate.
+    Reaped(io::Error),
+    Deadline,
+    OutputLimit,
+    InvalidUtf8,
+    /// It ended with this exit code, or by a signal if there is none.
+    Exit(Option<i32>),
+}
+
+impl SettingsProgramFailure {
+    pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(error)
+            | Self::ReadOutput(Some(error))
+            | Self::Wait(error)
+            | Self::Reaped(error) => Some(error),
+            Self::Worker(why) => why.source(),
+            Self::MissingOutput
+            | Self::ReadOutput(None)
+            | Self::Deadline
+            | Self::OutputLimit
+            | Self::InvalidUtf8
+            | Self::Exit(_) => None,
+        }
+    }
+
+    #[cfg(any(unix, windows, feature = "pac"))]
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            // The thread that read the output is gone, which says nothing of the program.
+            Self::Worker(_) | Self::ReadOutput(None) => Says::Here,
+            Self::Spawn(e) | Self::ReadOutput(Some(e)) if exhausted(e) => Says::Here,
+            Self::Deadline => Says::Time,
+            Self::Spawn(_)
+            | Self::MissingOutput
+            | Self::ReadOutput(Some(_))
+            | Self::Wait(_)
+            // It is a matter of the application, which mostly does the same to the next one.
+            | Self::Reaped(_)
+            | Self::OutputLimit
+            | Self::InvalidUtf8
+            | Self::Exit(_) => Says::Source,
+        }
+    }
+}
+
+impl fmt::Debug for SettingsProgramFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spawn(e) => return f.debug_tuple("Spawn").field(&SafeDebug(e)).finish(),
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
+            Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
+            Self::MissingOutput => "MissingOutput",
+            Self::ReadOutput(Some(e)) => {
+                return f.debug_tuple("ReadOutput").field(&SafeDebug(e)).finish();
+            }
+            Self::ReadOutput(None) => "ReadOutput(None)",
+            Self::Wait(e) => return f.debug_tuple("Wait").field(&SafeDebug(e)).finish(),
+            Self::Reaped(e) => return f.debug_tuple("Reaped").field(&SafeDebug(e)).finish(),
+            Self::Deadline => "Deadline",
+            Self::OutputLimit => "OutputLimit",
+            Self::InvalidUtf8 => "InvalidUtf8",
+        })
+    }
+}
+
+impl fmt::Display for SettingsProgramFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spawn(_) => "could not start",
+            Self::Worker(why) => return why.fmt(f),
+            Self::MissingOutput => "missing standard output pipe",
+            Self::ReadOutput(_) => "could not read output",
+            Self::Wait(_) => "could not wait for exit",
+            Self::Reaped(_) => {
+                "its exit status is lost, as where the application ignores SIGCHLD or reaps every child"
+            }
+            Self::Deadline => "did not finish within the deadline",
+            Self::OutputLimit => "output limit exceeded",
+            Self::InvalidUtf8 => "output is not UTF-8",
+            Self::Exit(Some(code)) => return write!(f, "failed with exit code {code}"),
+            Self::Exit(None) => "was ended by a signal",
+        })
+    }
+}
+
+/// Why a native settings query failed.
+#[non_exhaustive]
+pub enum NativeSettingsFailure {
+    /// They could not be asked for, with the status of `SCError` or WinHTTP.
+    Store(i64),
+    /// What it gave cannot be read.
+    Unreadable,
+    /// The time for the lookup was over.
+    Deadline,
+    /// That of the thread that read them.
+    Worker(WorkerFailure),
+}
+impl NativeSettingsFailure {
+    pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Worker(why) => why.source(),
+            Self::Store(_) | Self::Unreadable | Self::Deadline => None,
+        }
+    }
+
+    #[cfg(any(unix, windows, feature = "pac"))]
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            Self::Worker(_) => Says::Here,
+            Self::Deadline => Says::Time,
+            Self::Store(_) | Self::Unreadable => Says::Source,
+        }
+    }
+}
+impl fmt::Debug for NativeSettingsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Store(code) => return f.debug_tuple("Store").field(code).finish(),
+            Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
+            Self::Unreadable => "Unreadable",
+            Self::Deadline => "Deadline",
+        })
+    }
+}
+impl fmt::Display for NativeSettingsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Store(status) => {
+                return write!(f, "could not be asked for (status {status})");
+            }
+            Self::Unreadable => "cannot be read",
+            Self::Deadline => "were not read within the deadline",
+            Self::Worker(why) => return why.fmt(f),
+        })
+    }
+}

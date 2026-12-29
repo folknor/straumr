@@ -82,6 +82,12 @@ available on `Resolver`. Neither fetches a script, tests a socket or runs login
 or TLS callbacks. PAC locations are checked for URL syntax and supported schemes.
 Native engines decide which locations they can load.
 
+Inspection and lookup use the same `VariableProblem` or `SystemProblem` for
+a bad proxy slot. These include the cause and the selected variable spelling or
+system field. A list index, when known, starts at zero. Whole-source problems
+use `SettingField::Source`. For a failed read, `Error::settings_summary()` gives
+the classification reported to the settings observer.
+
 Review findings per setting. An ignored option or skipped exception may be
 intentional. An empty fixed route list fails every lookup. A zero timeout can
 leave no time for the operation, while a zero cache lifetime disables reuse.
@@ -203,7 +209,7 @@ skipped, `Resolver::skipped_bypass_source()` identifies `NO_PROXY` or
 `ProxyConfig.no_proxy`.
 
 `Resolver::explicit` returns a `ConfigError` for a malformed proxy endpoint.
-Its `field` names the first failing field in order (`http`, `https`, `all`).
+Its `field` is the first failing `RouteSlot` in order (`Http`, `Https`, `Fallback` for `all`).
 Its `source` preserves the parse error.
 
 `ProxyConfig::http`, `https` and `all` are of the type `SecretText`, made with `into()` from a
@@ -674,7 +680,7 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
   not need the policy.
 - Roots that have been loaded are kept by the policy, however often a script is fetched again.
 - On Windows and macOS, and for a resolver that never fetches a script, `validate()` gives
-  `ConfigIssue::Ignored("pac_tls")` for a policy that you gave. It says nothing about that of
+  `ConfigIssue::Ignored(ConfigOption::PacTls)` for a policy that you gave. It says nothing about that of
   `shared_system()`.
 
 ### How the engines differ
@@ -1090,6 +1096,12 @@ with a port, is refused with `InvalidInput::LoginHost`. Plain `http://` proxies 
 qualify). A proxy disallowed by the policy is skipped by the provider alone:
 credentials in its URL are then handled as without a provider (so Basic can
 still be sent preemptively, over plain HTTP too).
+
+A provider selects an identity once per candidate. It can decline, use
+`LoginIdentity::INDEPENDENT`, or return `LoginIdentity::configured(proxy)` when
+that proxy has credentials. Each call to `Exchange::initial` or `Exchange::respond`
+returns a `LoginOutput` with the token and its proof state. A final token in
+a success goes to `Exchange::finish`, which can still reject the exchange.
 
 `LoginError::Denied` becomes `Error::LoginDenied` and is remembered as a
 refusal if `LoginProvider::select` chose the configured credentials. `LoginError::Other`

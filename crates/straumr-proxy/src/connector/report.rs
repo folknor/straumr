@@ -3,68 +3,59 @@ use crate::{ConnectError, DialTarget, Error, FailedRoute, Route, TimeLimit, sock
 use std::{io, sync::Arc};
 use straumr_diagnostics::{ClientConnection, Event, ProxyRoute, report};
 
-pub(super) fn selection_failure(
-    connection: Option<ClientConnection>,
+use crate::error::{Failure, Lookup, RouteFault};
+use straumr_diagnostics::{ProxyLookupFailure, ProxyRouteFailure};
+
+pub(super) struct SelectionFailure {
     error: Error,
-    earlier: Option<Vec<FailedRoute>>,
-) -> ConnectError {
-    use crate::PacFailureCause as Pac;
-    use straumr_diagnostics::ProxyLookupFailure as Cause;
-    report!(Event::ProxyLookupFailed {
-        connection,
-        cause: match &error {
-            Error::Timeout {
-                limit, shared_out, ..
-            } => Cause::Timeout {
-                caller: *limit == TimeLimit::Caller,
-                shared_out: *shared_out,
-                routes_known: earlier.is_some()
+    cause: ProxyLookupFailure,
+    earlier: Vec<FailedRoute>,
+}
+impl SelectionFailure {
+    pub fn lookup(error: Error) -> Self {
+        Self::new(error, None)
+    }
+    pub fn new(error: Error, earlier: Option<Vec<FailedRoute>>) -> Self {
+        use crate::PacFailureCause as Pac;
+        use ProxyLookupFailure as Cause;
+        let cause = match error.failure() {
+            Failure::Timeout(_, limit, shared_out) => Cause::Timeout {
+                caller: limit == TimeLimit::Caller,
+                shared_out,
+                routes_known: earlier.is_some(),
             },
-            Error::InvalidEnvironment(_) => Cause::InvalidEnvironment,
-            Error::InvalidSystemSettings(_) => Cause::InvalidSettings,
-            Error::LookupCapacity => Cause::Capacity,
-            Error::SystemRead(_)
-            | Error::SettingsThread(_)
-            | Error::SettingsProgram { .. }
-            | Error::KdeSettings { .. }
-            | Error::MacOsSettings(_)
-            | Error::WinHttpSettings(_) => Cause::SettingsRead,
-            Error::MissingEngine => Cause::MissingEngine,
-            Error::PacLookup { cause, .. } => match &**cause {
-                Pac::Discovery(_) => Cause::PacDiscovery,
-                Pac::Fetch(_) | Pac::Unreachable(_) => Cause::PacFetch,
-                Pac::Native(_) => Cause::PacNative,
-                Pac::Evaluate(_) => Cause::PacEvaluation,
+            Failure::Invalid(crate::InvalidInput::EmptyRouteList) => Cause::EmptyRoutes,
+            Failure::Invalid(_) => Cause::InvalidTarget,
+            Failure::Internal => Cause::Internal,
+            Failure::Lookup(reason) => match reason {
+                Lookup::Environment => Cause::InvalidEnvironment,
+                Lookup::System => Cause::InvalidSettings,
+                Lookup::Capacity => Cause::Capacity,
+                Lookup::Read => Cause::SettingsRead,
+                Lookup::Missing => Cause::MissingEngine,
+                Lookup::Script => Cause::PacEvaluation,
+                Lookup::Pac(pac) => match pac {
+                    Pac::Discovery(_) => Cause::PacDiscovery,
+                    Pac::Fetch(_) | Pac::Unreachable(_) => Cause::PacFetch,
+                    Pac::Native(_) => Cause::PacNative,
+                    Pac::Evaluate(_) => Cause::PacEvaluation,
+                },
             },
-            Error::Script(_) => Cause::PacEvaluation,
-            Error::Invalid(crate::InvalidInput::EmptyRouteList) => Cause::EmptyRoutes,
-            Error::Invalid(_) => Cause::InvalidTarget,
-            Error::Internal(_) => Cause::Internal,
-            Error::InvalidConnect(_)
-            | Error::InvalidLimit(_)
-            | Error::Unsupported(_)
-            | Error::Dial { .. }
-            | Error::Io(_)
-            | Error::NotReady(_)
-            | Error::ProxyTlsSetup(_)
-            | Error::ProxyTls { .. }
-            | Error::OriginTlsSetup(_)
-            | Error::OriginTls(_)
-            | Error::AuthenticationRequired
-            | Error::Entropy(_)
-            | Error::AuthenticationRejected { .. }
-            | Error::LoginDenied(_)
-            | Error::LoginProvider(_)
-            | Error::DigestCountExhausted
-            | Error::LoginCapacity
-            | Error::Refused { .. }
-            | Error::Socks(_)
-            | Error::Closed
-            | Error::Protocol(_)
-            | Error::Misuse(_) => Cause::Other,
+            Failure::Route(_) | Failure::Origin(_) => Cause::Other,
+        };
+        Self {
+            error,
+            cause,
+            earlier: earlier.unwrap_or_default(),
         }
-    });
-    ConnectError::new(error, None, Arc::new(earlier.unwrap_or_default()))
+    }
+    pub fn report(self, connection: Option<ClientConnection>) -> ConnectError {
+        report!(Event::ProxyLookupFailed {
+            connection,
+            cause: self.cause
+        });
+        ConnectError::new(self.error, None, Arc::new(self.earlier))
+    }
 }
 
 /// How an event names the route at `index`, for this connection.
@@ -81,8 +72,19 @@ pub(super) fn place(connection: ClientConnection, routes: &[Route], index: usize
 
 pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyRouteFailure> {
     use straumr_diagnostics::ProxyRouteFailure as Cause;
-    Some(match error {
-        Error::Dial { target, source, .. } => match (source, target) {
+    match error.failure() {
+        Failure::Route(route) => Some(route_failure_cause(route)),
+        Failure::Invalid(_) => Some(Cause::Invalid),
+        Failure::Internal => Some(Cause::Internal),
+        Failure::Timeout(..) => Some(Cause::Timeout),
+        Failure::Lookup(_) | Failure::Origin(_) => None,
+    }
+}
+fn route_failure_cause(fault: RouteFault<'_>) -> ProxyRouteFailure {
+    use ProxyRouteFailure as Cause;
+    use RouteFault as R;
+    match fault {
+        R::Dial(target, _, source) => match (source, target) {
             (DialError::Expired, _) => Cause::Timeout,
             (DialError::Local(e), _) => source
                 .socket_failure()
@@ -97,52 +99,29 @@ pub(super) fn route_failure(error: &Error) -> Option<straumr_diagnostics::ProxyR
             // Not known here, so nobody is blamed.
             (source, _) => Cause::Io(source.io().map_or(io::ErrorKind::Other, io::Error::kind)),
         },
-        Error::Io(error) | Error::NotReady(error) => {
+        R::Stream(error) => {
             // What the socket said, before a timeout that ended the stream got
             // another kind for whoever would go on after one.
             let error = straumr_tls::transport_error(error).unwrap_or(error);
             Cause::Io(straumr_time::ended_by(error).unwrap_or(error).kind())
         }
-        Error::Timeout { .. } => Cause::Timeout,
-        Error::ProxyTls { source, .. } => Cause::ProxyTls(straumr_tls::failure_cause(source)),
-        Error::ProxyTlsSetup(_) => Cause::Invalid,
-        Error::AuthenticationRequired
-        | Error::DigestCountExhausted
-        | Error::AuthenticationRejected { .. }
-        | Error::LoginDenied(_)
-        | Error::LoginProvider(_) => Cause::Authentication,
-        Error::Refused { status } => {
+        R::ProxyTls(Some(source)) => Cause::ProxyTls(straumr_tls::failure_cause(source)),
+        R::ProxyTls(None) | R::Invalid => Cause::Invalid,
+        R::Login => Cause::Authentication,
+        R::Refused(status) => {
             Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(status.as_u16()))
         }
-        Error::Socks(reply) => match reply {
+        R::Socks(reply) => match reply {
             crate::SocksReply::V4(_) => Cause::Socks4Refusal(reply.code()),
             crate::SocksReply::V5(_) => Cause::Socks5Refusal(reply.code()),
         },
-        Error::Closed => Cause::Closed,
-        Error::Protocol(_) => Cause::Protocol,
-        Error::Invalid(_) | Error::InvalidConnect(_) | Error::InvalidLimit(_) => Cause::Invalid,
-        Error::Unsupported(_) => Cause::Unsupported,
-        Error::LoginCapacity => Cause::LoginCapacity,
-        Error::Entropy(_) => Cause::Entropy,
-        Error::Misuse(_) => Cause::Misuse,
-        Error::Internal(_) => Cause::Internal,
-        // Discovery precedes the first attempt. Only the HTTP connector sets
-        // up origin TLS, after the connector has selected its route.
-        Error::OriginTls(_)
-        | Error::OriginTlsSetup(_)
-        | Error::InvalidEnvironment(_)
-        | Error::InvalidSystemSettings(_)
-        | Error::SettingsProgram { .. }
-        | Error::KdeSettings { .. }
-        | Error::MacOsSettings(_)
-        | Error::SystemRead(_)
-        | Error::LookupCapacity
-        | Error::SettingsThread(_)
-        | Error::WinHttpSettings(_)
-        | Error::Script(_)
-        | Error::PacLookup { .. }
-        | Error::MissingEngine => return None,
-    })
+        R::Closed => Cause::Closed,
+        R::Protocol => Cause::Protocol,
+        R::Unsupported => Cause::Unsupported,
+        R::Capacity => Cause::LoginCapacity,
+        R::Entropy => Cause::Entropy,
+        R::Misuse => Cause::Misuse,
+    }
 }
 
 #[cfg(test)]

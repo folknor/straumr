@@ -277,3 +277,15 @@ fn a_message_does_not_repeat_its_source() {
         }
     }
 }
+
+#[test]
+fn a_provider_failure_keeps_its_own_stage_even_with_a_nested_connection_error() {
+    let origin = Error::OriginTls(io::Error::other("private"));
+    assert_eq!(origin.step(), Some(ConnectStep::OriginTls));
+    let nested = crate::ConnectError::without_route(origin);
+    let provider = Error::LoginProvider(Box::new(nested));
+    assert_eq!(provider.step(), Some(ConnectStep::Login));
+    assert!(provider.tls().is_none());
+    assert!(!format!("{provider:?} {provider}").contains("private"));
+    assert_eq!(Error::MissingEngine.step(), Some(ConnectStep::Routes));
+}

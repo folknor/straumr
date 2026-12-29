@@ -369,22 +369,17 @@ pub(crate) fn connector_error(error: ConnectError, end: Deadline) -> HttpError {
 }
 /// Named as on a direct connection for whatever that has too.
 fn stage(error: &Error) -> ConnectStage {
-    match error {
-        Error::Dial { step, .. }
-        | Error::Timeout {
-            step: ConnectStep::Dial(_, step),
-            ..
-        } => match step {
-            DialStep::Lookup => ConnectStage::Resolve,
-            DialStep::Connect => ConnectStage::Dial,
-        },
-        Error::Timeout {
-            step: ConnectStep::OriginTls,
-            ..
-        }
-        | Error::OriginTls(_)
-        | Error::OriginTlsSetup(_) => ConnectStage::Tls,
-        _ => ConnectStage::Connector,
+    match error.step() {
+        Some(ConnectStep::Dial(_, DialStep::Lookup)) => ConnectStage::Resolve,
+        Some(ConnectStep::Dial(_, DialStep::Connect)) => ConnectStage::Dial,
+        Some(ConnectStep::OriginTls) => ConnectStage::Tls,
+        Some(
+            ConnectStep::Routes
+            | ConnectStep::Login
+            | ConnectStep::ProxyTls
+            | ConnectStep::Handshake,
+        )
+        | None => ConnectStage::Connector,
     }
 }
 /// A failure on the forward path, where the HTTP client owns the request.

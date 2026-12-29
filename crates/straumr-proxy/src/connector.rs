@@ -38,7 +38,7 @@ use attempt::{Attempt, AttemptProgress};
 pub(crate) use attempt::{Plan, WaitSink};
 use leg::negotiate;
 use proxy_tls::{Heard, fault};
-use report::selection_failure;
+use report::SelectionFailure;
 use search::Search;
 use tunnel::Inner;
 pub use tunnel::{BlockingTunnel, Tunnel};
@@ -692,7 +692,7 @@ impl ProxyConnector {
             shared_out: false,
         };
         let routes = end.race(lookup, late).await;
-        routes.map_err(|e| selection_failure(connection, e, None))
+        routes.map_err(|e| SelectionFailure::lookup(e).report(connection))
     }
     /// `routes` are those of [`Self::find`]. `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
@@ -715,9 +715,9 @@ impl ProxyConnector {
         plan: Plan,
     ) -> Connected<Opened> {
         let asked = match address {
-            Some(a) => target
-                .at_address(a)
-                .map_err(|e| selection_failure(Some(means.context.connection()), e, None))?,
+            Some(a) => target.at_address(a).map_err(|e| {
+                SelectionFailure::lookup(e).report(Some(means.context.connection()))
+            })?,
             None => target.clone(),
         };
         let down = &self.shared.down;

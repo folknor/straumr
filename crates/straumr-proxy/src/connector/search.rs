@@ -14,7 +14,7 @@ use super::{
     Connected, Opened, ProxyConnector, Reached, Tunnel,
     attempt::{Attempt, AttemptProgress, Judged, Plan, Share},
     job::{self, Rest},
-    report::{place, route_failure, selection_failure},
+    report::{SelectionFailure, place, route_failure},
     verdict::{Evidence, Phase, Reach, Standing, told},
 };
 use crate::{
@@ -196,11 +196,8 @@ impl<'a> Search<'a> {
                 }
                 // Without time a route is not tried, so it has not failed either.
                 let error = self.plan.timeout(ConnectStep::Routes);
-                return Err(selection_failure(
-                    Some(self.means.context.connection()),
-                    error,
-                    Some(self.policy.failures()),
-                ));
+                return Err(SelectionFailure::new(error, Some(self.policy.failures()))
+                    .report(Some(self.means.context.connection())));
             }
             if self.running.is_empty() {
                 break;
@@ -223,11 +220,8 @@ impl<'a> Search<'a> {
             }
         }
         Err(self.policy.final_failure().unwrap_or_else(|| {
-            selection_failure(
-                Some(self.means.context.connection()),
-                Error::Internal(crate::Invariant::EmptyPlan),
-                None,
-            )
+            SelectionFailure::new(Error::Internal(crate::Invariant::EmptyPlan), None)
+                .report(Some(self.means.context.connection()))
         }))
     }
 
