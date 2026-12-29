@@ -356,12 +356,17 @@ impl Connection<Server> {
         };
         let (request, paid) = match mapped {
             Admission::Accept(mapped) => {
-                s.request_length = mapped.request_length;
                 s.method = mapped.method;
+                if !end_stream {
+                    s.receive = Half::request(s.method, mapped.request_length);
+                }
                 s.role.protocol = mapped.protocol;
                 (Ok((mapped.head, mapped.scheme)), self.ledger.work())
             }
             Admission::Answer(head) => {
+                if !end_stream {
+                    s.receive = Half::Content(None);
+                }
                 let paid = self.pay_for_reset();
                 s.method = head.method.as_ref().map_or(Kind::Other, Kind::from);
                 s.role.refusal = Some(Refusal {
@@ -418,7 +423,7 @@ impl Connection<Server> {
         most: u32,
         end_stream: bool,
     ) -> Result<(), StreamError> {
-        if s.peer_ended {
+        if s.receive == Half::Ended {
             return Err(StreamError::StreamClosed);
         }
         fields::finish_trailers(
@@ -426,8 +431,8 @@ impl Connection<Server> {
             end_stream,
             most,
             Some(limits),
-            s.data_length(true),
-            s.received,
+            s.receive.remaining(),
+            0,
         )
         .map_err(StreamError::Fields)
     }
@@ -446,7 +451,7 @@ impl Connection<Server> {
             .streams
             .get(&stream.value())
             .ok_or(SendError::UnknownStream)?;
-        if s.response.is_some() {
+        if s.answered() {
             return Err(SendError::OutOfOrder);
         }
         // Nobody knows what was asked for, so it is not granted either: no 2xx
@@ -464,7 +469,7 @@ impl Connection<Server> {
             return Ok(ResponsePlan::Interim);
         }
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            s.response = Some(framing);
+            s.answer(framing);
         }
         if end_stream {
             self.end_local(stream);

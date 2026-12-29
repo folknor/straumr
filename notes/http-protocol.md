@@ -107,12 +107,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 # Streams and connections of HTTP/2
 
-## MSG-057 - The state of a stream is a set of flags and options
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`Stream<S>` combines peer_ended, local_ended, request_length, response, sent and received. `data_length(request: bool)` uses None for unmeasured content, a tunnel and an absent response. Callers must first exclude the last case, and pass opposite booleans on read and write. Use independent send and receive halves with phases awaiting head, content with a remaining length or unmeasured, tunnel and ended. Carry the method-dependent response state separately until the final head. Distinguish a pending CONNECT from content of length zero. A successful CONNECT changes the open halves together and must preserve an already ended half. Keep the cases in `client/tests/connect.rs` and `server/tests/extended_connect.rs`, especially the 2xx that already ends the server half.
-
 ## MSG-058 - Sending data returns a number with several meanings
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

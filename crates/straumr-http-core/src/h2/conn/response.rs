@@ -154,7 +154,7 @@ impl ResponseHead {
     /// tunnel.
     pub fn send(&self, conn: &mut ServerConn, stream: StreamId) -> Result<ResponsePlan, SendError> {
         if let Some(s) = conn.streams.get(&stream.value())
-            && s.response.is_none()
+            && !s.answered()
         {
             let actual = response_kind(s.method, self.status);
             if matches!(actual, ResponseKind::HandOff(_))

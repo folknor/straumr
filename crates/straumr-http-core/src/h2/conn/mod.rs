@@ -977,6 +977,10 @@ pub enum SendError {
     /// none (`HEAD`, `204`, `205`, `304`), a 100-continue expectation without
     /// content, or a length mismatch.
     Body,
+    /// The offer exceeds the remaining content length.
+    LengthExceeded,
+    /// The declared length requires more content.
+    PrematureEnd,
     /// The connection is closed.
     Closed,
     /// Client: the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is reached; send
@@ -997,6 +1001,8 @@ impl std::fmt::Display for SendError {
             Self::Ended => "the sending side already ended",
             Self::Status => "status not allowed in HTTP/2",
             Self::Field(_) => "field not allowed in HTTP/2",
+            Self::LengthExceeded => "body exceeds remaining content length",
+            Self::PrematureEnd => "body ends before its declared length",
             Self::Body => "body not allowed or of the wrong length",
             Self::Closed => "the connection is closed",
             Self::Busy => "the peer's stream limit is reached",
@@ -1020,18 +1026,9 @@ where
 #[derive(Debug)]
 struct Stream<S> {
     role: S,
-    /// The peer sent `END_STREAM`.
-    peer_ended: bool,
-    /// This side sent `END_STREAM`.
-    local_ended: bool,
-    /// The request method on the wire.
     method: Kind,
-    /// Request DATA limit until a successful CONNECT changes both directions.
-    request_length: Option<u64>,
-    /// None until the final response head has been sent or received.
-    response: Option<ResponseFraming>,
-    received: u64,
-    sent: u64,
+    send: Half,
+    receive: Half,
     /// Body bytes the peer may still send, and bytes handed out not yet
     /// released.
     recv_window: i64,
@@ -1098,7 +1095,7 @@ impl ReceiveCredit {
         self.parked += held;
         held
     }
-    fn retire(self) -> u32 {
+    fn retire(&self) -> u32 {
         self.held
     }
     /// Up to `n` bytes that were handed out and are done with: how many of them
@@ -1115,17 +1112,69 @@ impl ReceiveCredit {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Half {
+    AwaitingHead,
+    PendingConnect,
+    Content(Option<u64>),
+    Tunnel,
+    Ended,
+}
+impl Half {
+    fn request(method: Kind, length: Option<u64>) -> Self {
+        if method == Kind::Connect {
+            Self::PendingConnect
+        } else {
+            Self::Content(length)
+        }
+    }
+    fn remaining(self) -> Option<u64> {
+        match self {
+            Self::PendingConnect => Some(0),
+            Self::Content(left) => left,
+            Self::AwaitingHead | Self::Ended | Self::Tunnel => None,
+        }
+    }
+    fn check(self, n: usize, end: bool) -> Result<(), StreamError> {
+        if let Some(left) = self.remaining() {
+            if n as u64 > left {
+                return Err(StreamError::LengthExceeded);
+            }
+            if end && n as u64 != left {
+                return Err(StreamError::PrematureEnd);
+            }
+        }
+        Ok(())
+    }
+    fn commit(&mut self, n: usize, end: bool) {
+        if end {
+            *self = Self::Ended;
+        } else if let Self::Content(Some(left)) = self {
+            *left -= n as u64;
+        }
+    }
+}
 impl<S> Stream<S> {
-    fn take_writable(&mut self) -> bool {
-        !self.local_ended && self.send_window > 0 && std::mem::take(&mut self.wants_write)
+    fn answered(&self) -> bool {
+        self.send != Half::AwaitingHead && self.receive != Half::AwaitingHead
+    }
+    fn answer(&mut self, framing: ResponseFraming) {
+        for half in [&mut self.send, &mut self.receive] {
+            if *half == Half::Ended {
+                continue;
+            }
+            if framing == ResponseFraming::Tunnel {
+                *half = Half::Tunnel;
+            } else if *half == Half::AwaitingHead {
+                *half = Half::Content(framing.data_length());
+            } else if *half == Half::PendingConnect {
+                *half = Half::Content(Some(0));
+            }
+        }
     }
 
-    fn data_length(&self, request: bool) -> Option<u64> {
-        if request && self.response != Some(ResponseFraming::Tunnel) {
-            self.request_length
-        } else {
-            self.response.and_then(ResponseFraming::data_length)
-        }
+    fn take_writable(&mut self) -> bool {
+        self.send != Half::Ended && self.send_window > 0 && std::mem::take(&mut self.wants_write)
     }
 }
 
@@ -1652,14 +1701,18 @@ impl<R: Role> Connection<R> {
 
     fn opening_stream(&self, role: R::StreamState, end_stream: bool) -> Stream<R::StreamState> {
         Stream {
-            peer_ended: !R::CLIENT && end_stream,
-            local_ended: R::CLIENT && end_stream,
+            send: if R::CLIENT && end_stream {
+                Half::Ended
+            } else {
+                Half::AwaitingHead
+            },
+            receive: if !R::CLIENT && end_stream {
+                Half::Ended
+            } else {
+                Half::AwaitingHead
+            },
             role,
             method: Kind::Other,
-            response: None,
-            received: 0,
-            request_length: None,
-            sent: 0,
             recv_window: i64::from(self.windows.stream_window),
             credit: ReceiveCredit::default(),
             unreleased: 0,
@@ -2134,12 +2187,12 @@ impl<R: Role> Connection<R> {
     /// Remembers a stream this side gave up, for what the peer can still send
     /// before it learns of that.
     fn remember(&mut self, stream: StreamId, s: &Stream<R::StreamState>) {
-        let answered = s.response.is_some();
+        let answered = s.answered();
         self.remember_late(Late {
             id: stream.value(),
             window: s.recv_window,
             sections: R::sections_due(&s.role, answered, self.config.max_interim),
-            ended: s.peer_ended,
+            ended: s.receive == Half::Ended,
         });
     }
 
@@ -2242,7 +2295,7 @@ impl<R: Role> Connection<R> {
 
     /// A refusal is evidence only before any response, including interim heads.
     fn peer_outcome(s: &Stream<R::StreamState>, cause: ResetCause) -> ResetOutcome {
-        if s.response.is_none() && R::untouched(&s.role) {
+        if !s.answered() && R::untouched(&s.role) {
             match cause {
                 ResetCause::Peer(ErrorCode::REFUSED_STREAM) => return ResetOutcome::Refused,
                 ResetCause::GoAway { code, last_stream } => {
@@ -2278,7 +2331,9 @@ impl<R: Role> Connection<R> {
         let paid = self.charge_reset(stream);
         self.answer(&Frame::RstStream { stream, code })?;
         if let Some(mut s) = self.streams.remove(&stream.value()) {
-            s.peer_ended |= ended;
+            if ended {
+                s.receive = Half::Ended;
+            }
             self.remember(stream, &s);
             self.release_connection(s.credit.retire());
             if !rejection_only {
@@ -2409,9 +2464,9 @@ impl<R: Role> Connection<R> {
                     return Ok((Step::Nothing, paid));
                 };
                 // DATA before the final response head is malformed.
-                let early = R::CLIENT && s.response.is_none();
-                if s.peer_ended || early {
-                    let error = if s.peer_ended {
+                let early = R::CLIENT && !s.answered();
+                if s.receive == Half::Ended || early {
+                    let error = if s.receive == Half::Ended {
                         StreamError::StreamClosed
                     } else {
                         StreamError::DataBeforeResponse
@@ -2424,18 +2479,12 @@ impl<R: Role> Connection<R> {
                 if s.recv_window < 0 {
                     return Err(ConnErrorKind::FlowControl);
                 }
-                s.received += data.len() as u64;
-                s.peer_ended = end_stream;
-                let length_ok = match s.data_length(!R::CLIENT) {
-                    Some(cl) => s.received <= cl && (!end_stream || s.received == cl),
-                    None => true,
-                };
-                if !length_ok {
-                    let handled =
-                        self.reset_for_peer(stream, StreamError::BodyLength, end_stream)?;
+                if let Err(fault) = s.receive.check(data.len(), end_stream) {
+                    let handled = self.reset_for_peer(stream, fault, end_stream)?;
                     self.release_connection(size);
                     return Ok(handled);
                 }
+                s.receive.commit(data.len(), end_stream);
                 let paid = if !data.is_empty() {
                     self.ledger.work()
                 } else if end_stream {
@@ -2547,7 +2596,7 @@ impl<R: Role> Connection<R> {
                     None => self.late_reset(stream)?,
                     // A client paid for the stream with a request of its own, and
                     // the server is done with a request that it has answered.
-                    Some(s) if R::CLIENT || s.local_ended => Paid::by(Bound::Stream),
+                    Some(s) if R::CLIENT || s.send == Half::Ended => Paid::by(Bound::Stream),
                     Some(_) => self.charge_reset(stream),
                 };
                 let Some(s) = self.streams.remove(&stream.value()) else {
@@ -2771,7 +2820,7 @@ impl<R: Role> Connection<R> {
         if self
             .streams
             .get(&stream.value())
-            .is_some_and(|s| !s.peer_ended && s.response == Some(ResponseFraming::Tunnel))
+            .is_some_and(|s| s.receive == Half::Tunnel)
         {
             return self.reset_for_peer(
                 stream,
@@ -2785,7 +2834,7 @@ impl<R: Role> Connection<R> {
     /// The peer ended its side of the stream, and nothing was wrong with it.
     fn end_peer(&mut self, stream: StreamId) {
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            s.peer_ended = true;
+            s.receive = Half::Ended;
         }
         if R::CLIENT {
             self.ledger.completed();
@@ -2804,7 +2853,7 @@ impl<R: Role> Connection<R> {
     fn end_local(&mut self, stream: StreamId) {
         let mut charged = false;
         if let Some(s) = self.streams.get_mut(&stream.value()) {
-            s.local_ended = true;
+            s.send = Half::Ended;
             charged = R::charged(&s.role);
         }
         if !R::CLIENT && !charged {
@@ -2817,7 +2866,7 @@ impl<R: Role> Connection<R> {
         if self
             .streams
             .get(&stream.value())
-            .is_some_and(|s| s.peer_ended && s.local_ended)
+            .is_some_and(|s| s.receive == Half::Ended && s.send == Half::Ended)
             && let Some(s) = self.streams.remove(&stream.value())
         {
             self.release_connection(s.credit.retire());
@@ -2858,7 +2907,7 @@ impl<R: Role> Connection<R> {
         };
         s.unreleased = s.unreleased.saturating_add(n);
         if credit_is_due(s.unreleased, window, s.recv_window)
-            && !s.peer_ended
+            && s.receive != Half::Ended
             && self.state != State::Closed
         {
             let inc = std::mem::take(&mut s.unreleased);
@@ -2919,7 +2968,7 @@ impl<R: Role> Connection<R> {
         let window = self
             .streams
             .get(&stream.value())
-            .filter(|s| !s.local_ended)
+            .filter(|s| s.send != Half::Ended)
             .map(|s| s.send_window);
         usize::try_from(window.unwrap_or(0)).unwrap_or(0)
     }
@@ -3038,17 +3087,23 @@ impl<R: Role> Connection<R> {
             .streams
             .get_mut(&stream.value())
             .ok_or(SendError::UnknownStream)?;
-        if !R::CLIENT && s.response.is_none() {
+        if !R::CLIENT && !s.answered() {
             return Err(SendError::OutOfOrder);
         }
-        if s.local_ended {
+        if s.send == Half::Ended {
             return Err(SendError::Ended);
         }
-        if let Some(len) = s.data_length(R::CLIENT) {
-            let total = s.sent + data.len() as u64;
-            if total > len || (end_stream && total != len) {
-                return Err(SendError::Body);
-            }
+        if let Err(fault) = s.send.check(data.len(), end_stream) {
+            return Err(match fault {
+                StreamError::PrematureEnd => SendError::PrematureEnd,
+                _ if s.send == Half::PendingConnect
+                    || s.method == Kind::Trace
+                    || s.method == Kind::Connect =>
+                {
+                    SendError::Body
+                }
+                _ => SendError::LengthExceeded,
+            });
         }
         let window = usize::try_from(s.send_window.max(0)).unwrap_or(0);
         let n = data.len().min(window).min(conn_window).min(payload);
@@ -3056,7 +3111,7 @@ impl<R: Role> Connection<R> {
         let taken = data.get(..n).unwrap_or_default();
         let debit = i64::try_from(n).map_err(|_| SendError::Body)?;
         s.send_window -= debit;
-        s.sent += n as u64;
+        s.send.commit(n, false);
         if !data.is_empty() {
             s.wants_write = !all;
         }
@@ -3114,18 +3169,17 @@ impl<R: Role> Connection<R> {
             .streams
             .get(&stream.value())
             .ok_or(SendError::UnknownStream)?;
-        if !R::CLIENT && s.response.is_none() {
+        if !R::CLIENT && !s.answered() {
             return Err(SendError::OutOfOrder);
         }
-        if s.local_ended {
+        if s.send == Half::Ended {
             return Err(SendError::Ended);
         }
-        let pending = R::CLIENT && s.method == Kind::Connect && s.response.is_none();
-        if pending || s.response == Some(ResponseFraming::Tunnel) {
+        if matches!(s.send, Half::PendingConnect | Half::Tunnel) {
             return Err(SendError::OutOfOrder);
         }
-        if s.data_length(R::CLIENT).is_some_and(|len| len != s.sent) {
-            return Err(SendError::Body);
+        if s.send.check(0, true).is_err() {
+            return Err(SendError::PrematureEnd);
         }
         let section = Section::trailers(fields, R::CLIENT && s.method == Kind::Trace)?;
         let _ = self.write_section(stream, section)?;

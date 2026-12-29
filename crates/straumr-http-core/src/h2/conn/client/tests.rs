@@ -357,7 +357,10 @@ fn test_request_body_informational_and_trailers() {
     let stream = c.send_request(&head, false).unwrap();
     assert_eq!(c.send_data(stream, b"hel", false), Ok(3));
     // More than the content-length is refused.
-    assert_eq!(c.send_data(stream, b"lo!", true), Err(SendError::Body));
+    assert_eq!(
+        c.send_data(stream, b"lo!", true),
+        Err(SendError::LengthExceeded)
+    );
     assert_eq!(c.send_data(stream, b"lo", true), Ok(2));
     let (_, se) = pump(&mut c, &mut s);
     assert_eq!(
@@ -1029,7 +1032,10 @@ fn test_response_body_rules() {
         &[(b":status", b"204")],
         false,
     );
-    assert_eq!(data(&mut c, b"x", true), [reset(StreamError::BodyLength)]);
+    assert_eq!(
+        data(&mut c, b"x", true),
+        [reset(StreamError::LengthExceeded)]
+    );
     for (method, status) in [("GET", b"204"), ("GET", b"304"), ("HEAD", b"200")] {
         let mut c = client_with_stream(method);
         let got = headers(
@@ -1040,7 +1046,10 @@ fn test_response_body_rules() {
             false,
         );
         assert!(matches!(got.as_slice(), [C::Response { end: false, .. }]));
-        assert_eq!(data(&mut c, b"x", true), [reset(StreamError::BodyLength)]);
+        assert_eq!(
+            data(&mut c, b"x", true),
+            [reset(StreamError::LengthExceeded)]
+        );
     }
     // Tunnel DATA is independent of any Content-Length on a 2xx.
     let mut c = client_with_stream("CONNECT");
@@ -1080,7 +1089,10 @@ fn test_response_body_rules() {
         &[(b":status", b"200"), (b"content-length", b"2")],
         false,
     );
-    assert_eq!(data(&mut c, b"abc", true), [reset(StreamError::BodyLength)]);
+    assert_eq!(
+        data(&mut c, b"abc", true),
+        [reset(StreamError::LengthExceeded)]
+    );
     // A HEAD response's content-length promises nothing on the wire.
     let mut c = client_with_stream("HEAD");
     let mut enc = initial_encoder();

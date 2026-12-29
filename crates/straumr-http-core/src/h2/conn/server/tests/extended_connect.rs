@@ -58,7 +58,7 @@ fn connect_data_requires_a_successful_response() {
                 run(&mut conn, &c.data(1, b"pending", true).take()),
                 [Ev::Reset {
                     stream: 1,
-                    cause: ResetCause::Local(StreamError::BodyLength),
+                    cause: ResetCause::Local(StreamError::LengthExceeded),
                     unprocessed: false,
                 }]
             );

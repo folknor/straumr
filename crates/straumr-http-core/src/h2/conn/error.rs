@@ -455,7 +455,9 @@ pub enum StreamError {
     /// DATA before the final response.
     DataBeforeResponse,
     /// The body did not fit the framing of the message.
-    BodyLength,
+    LengthExceeded,
+    /// The peer ended the body short of its declared length.
+    PrematureEnd,
     /// DATA or HEADERS after the peer ended its side.
     StreamClosed,
     /// A window update would overflow the stream window.
@@ -474,9 +476,10 @@ impl StreamError {
             {
                 ErrorCode::CANCEL
             }
-            Self::Fields(_) | Self::DataBeforeResponse | Self::BodyLength => {
-                ErrorCode::PROTOCOL_ERROR
-            }
+            Self::Fields(_)
+            | Self::DataBeforeResponse
+            | Self::LengthExceeded
+            | Self::PrematureEnd => ErrorCode::PROTOCOL_ERROR,
             Self::StreamClosed => ErrorCode::STREAM_CLOSED,
             Self::FlowControl => ErrorCode::FLOW_CONTROL_ERROR,
         }
@@ -489,7 +492,8 @@ impl fmt::Display for StreamError {
             Self::Frame(_) => "the peer sent an invalid frame on the stream",
             Self::Fields(_) => "a field section was refused",
             Self::DataBeforeResponse => "DATA arrived before the final response",
-            Self::BodyLength => "the body length does not fit the message framing",
+            Self::LengthExceeded => "content exceeds the declared length",
+            Self::PrematureEnd => "content ended before the declared length",
             Self::StreamClosed => "the peer sent more after ending the stream",
             Self::FlowControl => "a window update overflowed the stream window",
         })

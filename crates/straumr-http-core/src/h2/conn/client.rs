@@ -51,21 +51,21 @@ impl Connection<Client> {
             }
             return Err(ConnErrorKind::StreamClosed { stream });
         };
-        if s.peer_ended {
+        if s.receive == Half::Ended {
             return self.reset_for_peer(stream, StreamError::StreamClosed, end_stream);
         }
         let reject = |this: &mut Self, reason: Rejection| -> Handled {
             this.reset_for_peer(stream, StreamError::Fields(reason), end_stream)
         };
         let most = self.config.get_max_header_list_size();
-        if s.response.is_some() {
+        if s.answered() {
             if let Err(reason) = fields::finish_trailers(
                 &mut self.list,
                 end_stream,
                 most,
                 None,
-                s.data_length(false),
-                s.received,
+                s.receive.remaining(),
+                0,
             ) {
                 return reject(self, reason);
             }
@@ -99,7 +99,7 @@ impl Connection<Client> {
             return Ok((step, Paid::by(Bound::Stream)));
         }
         if let Some(s) = self.streams.get_mut(&id) {
-            s.response = Some(framing);
+            s.answer(framing);
         }
         if end_stream {
             self.end_peer(stream);
@@ -179,7 +179,9 @@ impl Connection<Client> {
         self.next_stream = self.next_stream.saturating_add(2);
         let mut s = self.opening_stream(ClientStream::default(), end_stream);
         s.method = Kind::from(&request.method);
-        s.request_length = request_length;
+        if !end_stream {
+            s.send = Half::request(s.method, request_length);
+        }
         let _ = self.streams.insert(stream.value(), s);
         // It pays for the control frames that come of it, even if it is given up
         // before the server answers.

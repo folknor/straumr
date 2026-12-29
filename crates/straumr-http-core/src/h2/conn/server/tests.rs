@@ -657,7 +657,7 @@ fn test_content_length_must_match_the_body() {
             },
             Ev::Reset {
                 stream: 1,
-                cause: ResetCause::Local(StreamError::BodyLength),
+                cause: ResetCause::Local(StreamError::LengthExceeded),
                 unprocessed: false
             }
         ]
@@ -672,7 +672,7 @@ fn test_content_length_must_match_the_body() {
     let evs = run(&mut conn, &c.take());
     assert!(evs.contains(&Ev::Reset {
         stream: 3,
-        cause: ResetCause::Local(StreamError::BodyLength),
+        cause: ResetCause::Local(StreamError::PrematureEnd),
         unprocessed: false
     }));
 }
@@ -1201,8 +1201,14 @@ fn test_send_api_refusals() {
         conn.send_headers(sid(1), crate::status::OK, &[], false),
         Err(SendError::OutOfOrder)
     );
-    assert_eq!(conn.send_data(sid(1), b"abc", true), Err(SendError::Body));
-    assert_eq!(conn.send_data(sid(1), b"a", true), Err(SendError::Body));
+    assert_eq!(
+        conn.send_data(sid(1), b"abc", true),
+        Err(SendError::LengthExceeded)
+    );
+    assert_eq!(
+        conn.send_data(sid(1), b"a", true),
+        Err(SendError::PrematureEnd)
+    );
     assert_eq!(conn.send_data(sid(1), b"ab", true), Ok(2));
     assert_eq!(
         conn.send_headers(sid(7), crate::status::OK, &[], false),
