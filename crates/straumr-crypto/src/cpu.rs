@@ -36,7 +36,7 @@
 //!
 //! Only a test binary, a benchmark build (`straumr_bench`) and a build that
 //! tests look into from outside (`straumr_probe`) can take features away:
-//! through `STRAUMR_TEST_CPU` or, but for the benchmarks, `levels`.
+//! through `STRAUMR_TEST_CPU`, which `process` reads, or, but for the benchmarks, `levels`.
 #![allow(unsafe_code)]
 #![cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -56,6 +56,8 @@ pub(crate) mod levels;
 mod ops_arm;
 #[cfg(target_arch = "x86_64")]
 mod ops_x86;
+#[cfg(any(test, straumr_bench, straumr_probe))]
+pub(crate) mod process;
 
 /// A set of CPU features, one bit per row of [`FEATURES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,18 @@ impl Features {
     #[cfg(any(test, straumr_bench, straumr_probe))]
     const fn intersection(self, other: Self) -> Self {
         Features(self.0 & other.0)
+    }
+
+    #[cfg(any(test, straumr_probe))]
+    const fn without(self, other: Self) -> Self {
+        Features(self.0 & !other.0)
+    }
+
+    /// The names of the features in the set.
+    #[cfg(any(test, straumr_probe))]
+    fn names(self) -> std::vec::Vec<&'static str> {
+        let all = FEATURES.iter().map(|(name, _)| *name);
+        all.filter(|name| self.contains(bit(name))).collect()
     }
 }
 
@@ -175,7 +189,7 @@ macro_rules! features {
         }
 
         /// What this build was compiled to use without asking.
-        #[cfg(all(test, target_arch = "x86_64"))]
+        #[cfg(any(test, straumr_probe))]
         const COMPILED_IN: &[(&str, bool)] = &[$(($name, cfg!(target_feature = $name))),*];
     };
 }
@@ -231,23 +245,46 @@ struct Token {
     granted: fn() -> bool,
 }
 
-/// The level `STRAUMR_TEST_CPU` holds the whole process to.
-#[cfg(any(test, straumr_bench, straumr_probe))]
-fn process_level() -> levels::Level {
-    match std::env::var("STRAUMR_TEST_CPU") {
-        Err(std::env::VarError::NotPresent) => levels::HOST,
-        Ok(name) => levels::named(&name),
-        Err(e) => panic!("STRAUMR_TEST_CPU: {e}"),
+/// What every CPU of the architecture has, and every build for it uses.
+#[cfg(any(test, straumr_probe))]
+const BASELINE: Features = required(if cfg!(target_arch = "x86_64") {
+    &["sse2"]
+} else if cfg!(target_arch = "aarch64") {
+    &["neon"]
+} else {
+    &[]
+});
+
+/// The features beyond `allowed` that this build was compiled to use without asking.
+///
+/// Covers the feature table and, on x86-64, the later features listed here. rustc
+/// gives a program no way to ask for all it was compiled with.
+#[cfg(any(test, straumr_probe))]
+fn compiled_beyond(allowed: Features) -> std::vec::Vec<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! compiled_in {
+        ($($name:tt)+) => { &[$(($name, cfg!(target_feature = $name))),+] };
     }
+    #[cfg(target_arch = "x86_64")]
+    let unprobed: &[(&str, bool)] = compiled_in![
+        "adx" "avx512bitalg" "avx512cd" "avx512dq" "avx512vbmi" "avx512vbmi2" "avx512vnni"
+        "avx512vpopcntdq" "gfni" "lzcnt" "movbe" "rdrand" "rdseed" "xsavec" "xsaves"
+    ];
+    #[cfg(not(target_arch = "x86_64"))]
+    let unprobed: &[(&str, bool)] = &[];
+    COMPILED_IN
+        .iter()
+        .filter(|(name, _)| !allowed.contains(bit(name)))
+        .chain(unprobed)
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect()
 }
 
-/// The level that a child process with these tests is held to, as an environment
-/// variable for it: the one of this process, or else `default`.
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn child_level(default: &str) -> (&'static str, std::ffi::OsString) {
-    const LEVEL: &str = "STRAUMR_TEST_CPU";
-    let level = std::env::var_os(LEVEL).unwrap_or_else(|| default.into());
-    (LEVEL, level)
+/// What this build was compiled to use that a Sandy Bridge lacks.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn compiled_beyond_sandy_bridge() -> std::vec::Vec<&'static str> {
+    compiled_beyond(levels::named("sandybridge").features)
 }
 
 /// The detected features, minus what a test or bench run masks.
@@ -257,7 +294,7 @@ fn host() -> Features {
     *HOST.get_or_init(|| {
         let found = detect();
         #[cfg(any(test, straumr_bench, straumr_probe))]
-        let found = found.intersection(process_level().features);
+        let found = found.intersection(process::settings().cap().features);
         found
     })
 }
@@ -668,25 +705,11 @@ pub(crate) fn report_kernel(what: &str, kernel: &dyn core::fmt::Display, ran: bo
 #[cfg(all(test, target_arch = "aarch64"))]
 pub(crate) fn assert_granted_on_a_mac(needed: Features, granted: bool) {
     assert!(
-        granted || !cfg!(target_os = "macos") || !process_level().features.contains(needed),
+        granted
+            || !cfg!(target_os = "macos")
+            || !process::settings().cap().features.contains(needed),
         "a Mac without {needed:?}"
     );
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-fn switch(name: &str) -> bool {
-    match std::env::var_os(name) {
-        None => false,
-        Some(value) if value == "1" => true,
-        Some(_) => panic!("{name} must be unset or 1"),
-    }
-}
-
-// The manual dispatch check also verifies the build lacks compile-time
-// acceleration, which the per-level coverage checks cannot establish.
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) fn expect_xmm() -> bool {
-    switch("STRAUMR_EXPECT_XMM")
 }
 
 #[cfg(test)]
@@ -700,31 +723,36 @@ mod tests {
     /// Fails such a build unless the run declares itself native
     /// (`STRAUMR_NATIVE_BUILD`), which lets the compiler use the features of
     /// its own CPU everywhere, portable fallbacks included.
-    ///
-    /// Covers the feature table and the later features listed here; rustc
-    /// gives a program no way to ask for all it was compiled with.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn build_stays_within_sandy_bridge() {
-        macro_rules! compiled_in {
-            ($($name:tt)+) => { [$(($name, cfg!(target_feature = $name))),+] };
-        }
-        let unprobed = compiled_in![
-            "adx" "avx512bitalg" "avx512cd" "avx512dq" "avx512vbmi" "avx512vbmi2" "avx512vnni"
-            "avx512vpopcntdq" "gfni" "lzcnt" "movbe" "rdrand" "rdseed" "xsavec" "xsaves"
-        ];
-        let native = switch("STRAUMR_NATIVE_BUILD");
-        let sandy_bridge = levels::named("sandybridge").features;
-        let beyond: Vec<&str> = COMPILED_IN
-            .iter()
-            .filter(|(name, on)| *on && !sandy_bridge.contains(bit(name)))
-            .chain(unprobed.iter().filter(|(_, on)| *on))
-            .map(|(name, _)| *name)
-            .collect();
+        let native = process::settings().native;
+        let beyond = compiled_beyond_sandy_bridge();
         assert!(
             beyond.is_empty() || native,
             "compiled with {beyond:?}, beyond the Sandy Bridge baseline; build for the baseline \
              CPU, or set STRAUMR_NATIVE_BUILD for a build that never leaves this machine"
+        );
+    }
+
+    /// The CPU that this crate is built for, by name and without what rustc implies. The
+    /// check of the build above, a run on the real CPU (`STRAUMR_EXPECT_CPU`) and one
+    /// on a simulated one all go by this row, and would move with it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sandy_bridge_has_what_it_has() {
+        assert_eq!(
+            levels::named("sandybridge").features.names(),
+            [
+                "sse2",
+                "sse3",
+                "ssse3",
+                "sse4.1",
+                "sse4.2",
+                "aes",
+                "pclmulqdq",
+                "avx"
+            ]
         );
     }
 

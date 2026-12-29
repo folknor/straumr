@@ -110,11 +110,11 @@ marks where they should. That does not establish that every secret reached every
 operation that should have used it.
 
 A pass means that Memcheck reported nothing on the paths that these inputs took in this
-optimized build of the unit tests. By default the tests select kernels up to
-`haswell` at run time. Levels that choose the same kernels share a run. This limit
+optimized build of the unit tests. The tests select kernels up to `haswell` at run time, or
+up to a lower level in `STRAUMR_TEST_CPU`. One that has more is refused. Levels that choose the same kernels share a run. This limit
 does not restrict the instructions the compiler emits for the test binary. Build with
 `RUSTFLAGS=-Ctarget-cpu=x86-64` so a native build setting cannot introduce instructions
-that Valgrind cannot execute.
+that Valgrind cannot execute. A build with features beyond Sandy Bridge is refused.
 
 The tests measure no time. Memcheck does not report a conditional move or an instruction that takes longer
 for some operands only because these are marked, and it cannot tell whether a value was
@@ -127,7 +127,8 @@ balanced RSA-6144. RSA-8192 uses the portable path for the full modulus
 and can still use separate IFMA calls for its 4096-bit factors.
 
 `STRAUMR_TEST_CPU` holds a process with the unit tests of this crate to one
-capability level; the level tests above need no mask. The tests of `straumr-tls`
+capability level; the level tests above need no mask. `STRAUMR_EXPECT_CPU` fails them unless the
+CPU has exactly the features of a level, for a run on the real machine. The tests of `straumr-tls`
 link production dispatch, which knows no levels, but for a build with
 `--cfg straumr_probe`. There `src/probe.rs` lets `tests/probe.rs` of `straumr-tls`
 run handshakes and records at a lesser CPU and see which AES-GCM kernel they used. No feature turns that on,

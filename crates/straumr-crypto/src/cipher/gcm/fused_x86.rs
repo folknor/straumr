@@ -474,23 +474,17 @@ pub fn gcm_at_every_level(what: &str, checks: usize, suite: impl Fn(&GcmBlocks))
 /// A message as long as the largest TLS record goes through the stitched kernel
 /// of the tier each capability level has, sealed and opened, whole, and so do
 /// the whole blocks of one that ends within a block.
+///
+/// The observation goes by the tier that the dispatcher chose, and a dispatcher that no
+/// longer chose any would satisfy it with no block at all. So the kernels are also
+/// expected by the name of the level. With `STRAUMR_EXPECT_CPU=sandybridge` the process
+/// has the CPU of one or fails, and then a pass means that the 128-bit kernel sealed
+/// and opened these messages there.
 #[test]
 fn a_long_message_takes_the_stitched_kernel_of_each_level() {
     use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
 
-    // The run on a real Sandy Bridge says so: the host itself must be one, and
-    // the build must not have had the instructions to begin with.
-    if crate::cpu::expect_xmm() {
-        assert!(!core::hint::black_box(cfg!(any(
-            target_feature = "avx",
-            target_feature = "aes",
-            target_feature = "pclmulqdq",
-            target_feature = "ssse3"
-        ))));
-        assert!(matches!(Tier::get(), Some(Tier::Xmm(_))));
-    }
-
-    crate::cpu::levels::at_every_level("stitched gcm", || {
+    let ran = crate::cpu::levels::at_every_level("stitched gcm", || {
         let blocks = GcmBlocks::default();
         for algorithm in [AeadAlgorithm::Aes128Gcm, AeadAlgorithm::Aes256Gcm] {
             for len in [16384, 16385] {
@@ -512,6 +506,10 @@ fn a_long_message_takes_the_stitched_kernel_of_each_level() {
         }
         blocks.assert_checks("stitched gcm", 8);
     });
+    ran.expect("westmere", "fused_x86::xmm::gcm")
+        .expect("sandybridge", "fused_x86::xmm::gcm")
+        .expect("alderlake", "fused_x86::ymm::gcm")
+        .expect("icelake", "fused_x86::zmm::gcm");
 }
 
 #[test]

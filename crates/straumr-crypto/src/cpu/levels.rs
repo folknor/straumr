@@ -8,7 +8,7 @@
 use super::{Features, required};
 
 /// A named CPU and all it has.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Level {
     pub(crate) name: &'static str,
     pub(super) features: Features,
@@ -30,7 +30,7 @@ pub(super) const HOST: Level = Level {
 /// features that usually come together, so that no kernel leans on a
 /// neighbour's.
 #[cfg(target_arch = "x86_64")]
-const LEVELS: &[Level] = &[
+pub(super) const LEVELS: &[Level] = &[
     level("portable", &[]),
     level("aes-only", &["aes"]),
     level("clmul-only", &["pclmulqdq", "ssse3"]),
@@ -91,7 +91,7 @@ const LEVELS: &[Level] = &[
 /// The workspace sweeps and benches use x86 profile names on every
 /// target. Elsewhere those profiles select the portable paths.
 #[cfg(not(target_arch = "x86_64"))]
-const LEVELS: &[Level] = &[
+pub(super) const LEVELS: &[Level] = &[
     level("portable", &[]),
     level("westmere", &[]),
     level("sandybridge", &[]),
@@ -108,14 +108,21 @@ const LEVELS: &[Level] = &[
     HOST,
 ];
 
-pub(super) fn named(name: &str) -> Level {
-    match LEVELS.iter().find(|l| l.name == name) {
-        Some(level) => *level,
-        None => panic!(
+/// The level called `name`.
+pub(super) fn find(name: &str) -> Result<Level, std::string::String> {
+    let level = LEVELS.iter().find(|l| l.name == name);
+    level.copied().ok_or_else(|| {
+        std::format!(
             "no capability level {name:?}, only {:?}",
             LEVELS.iter().map(|l| l.name).collect::<std::vec::Vec<_>>()
-        ),
-    }
+        )
+    })
+}
+
+/// The level called `name`, which the code spells.
+#[cfg(any(test, straumr_probe))]
+pub(crate) fn named(name: &str) -> Level {
+    find(name).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// What a thread sees of the CPU.
@@ -209,7 +216,7 @@ mod probe {
     /// thread. It does not ask `host`, whose answer is what is to be checked.
     fn left(level: Level) -> Features {
         super::super::detect()
-            .intersection(super::super::process_level().features)
+            .intersection(super::super::process::settings().cap().features)
             .intersection(cap())
             .intersection(level.features)
     }
@@ -467,7 +474,7 @@ mod harness {
     /// The process cap reaches the detector.
     #[test]
     fn cpu_profile_tier() {
-        let cap = super::super::process_level();
+        let cap = super::super::process::settings().cap();
         for token in super::super::TOKENS {
             assert_eq!(
                 (token.granted)(),

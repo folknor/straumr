@@ -8,6 +8,15 @@ use alloc::vec::Vec;
 
 pub use crate::cipher::ChaChaPoly1305Parts;
 
+/// Whether the `STRAUMR_TEST_CPU` of this process can be used. An instrument asks before it
+/// measures: one that never needs to know the CPU would otherwise not notice a wrong mask.
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check_environment() -> Result<(), &'static str> {
+    crate::cpu::process::resolved().map(drop)
+}
+
 /// The kernels selected in this process, as (primitive, kernel) pairs, under the active CPU profile and any
 /// `STRAUMR_TEST_CPU` mask. Names describe long inputs except for the explicit
 /// one-block probe. Short inputs may take a scalar tail.

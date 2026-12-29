@@ -13,9 +13,9 @@
 //! way would pass.
 //!
 //! What passes is the machine code of this test build, on the paths that were taken,
-//! with the CPU features there are, up to those of Haswell unless `STRAUMR_TEST_CPU`
-//! says otherwise. Memcheck does not object to a conditional
-//! move or to an instruction whose time depends on its operands.
+//! with the CPU features there are, up to those of Haswell or of the lower level that
+//! `STRAUMR_TEST_CPU` names. A level that has more is refused. Memcheck does not object
+//! to a conditional move or to an instruction whose time depends on its operands.
 use crate::rng::{CryptoRng, RngCore, RngError};
 use core::cell::Cell;
 use std::process::Stdio;
@@ -150,11 +150,17 @@ fn launch<F: Fn()>(suite: F, expected: Option<&str>) {
         .strip_prefix("straumr_crypto::")
         .and_then(|path| path.strip_suffix("::{{closure}}"))
         .unwrap_or_else(|| panic!("{path} is not a closure of a test"));
+    // An instruction that Valgrind does not know can be anywhere in a build for a later CPU.
+    let beyond = crate::cpu::compiled_beyond_sandy_bridge();
+    assert!(
+        beyond.is_empty(),
+        "compiled with {beyond:?}: build with RUSTFLAGS=-Ctarget-cpu=x86-64"
+    );
+    let mut valgrind = straumr_test_support::require_peer("valgrind");
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first
     // such instruction. Up to this level it has all of them.
-    let level = crate::cpu::child_level("haswell");
-    let output = straumr_test_support::require_peer("valgrind")
-        .envs([level])
+    crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::named("haswell"));
+    let output = valgrind
         .args(["--tool=memcheck", "--quiet", "--error-exitcode=97"])
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", test, "--nocapture", CHILD])
