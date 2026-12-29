@@ -387,3 +387,57 @@ pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Resul
     })
     .await
 }
+
+#[test]
+fn settings_refusal_stops_at_the_injected_allowance() {
+    use std::{pin::pin, task::Waker};
+    use straumr_http_core::RefusalDrain;
+
+    #[derive(Default)]
+    struct Peer {
+        caps: Vec<Duration>,
+        ended: bool,
+        discarded: usize,
+    }
+    impl OpeningIo for Peer {
+        fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+            self.caps.push(time);
+            None
+        }
+        fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+            unreachable!()
+        }
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl RefusingIo for Peer {
+        fn poll_end_output(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.ended = true;
+            Poll::Ready(Ok(()))
+        }
+        fn poll_discard(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            assert!(self.ended);
+            let n = buf.len().min(3);
+            self.discarded += n;
+            assert!(self.discarded <= 7);
+            Poll::Ready(Ok(n))
+        }
+    }
+    let mut peer = Peer::default();
+    let drain = RefusalDrain {
+        timeout: Duration::from_millis(31),
+        bytes: 7,
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        pin!(refuse(&mut peer, b"no", crate::conn::fresh_id(), drain))
+            .poll(&mut cx)
+            .is_ready()
+    );
+    assert_eq!(peer.caps, [Duration::MAX, drain.timeout]);
+    assert_eq!(peer.discarded, drain.bytes);
+}
