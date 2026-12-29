@@ -149,7 +149,7 @@ impl std::fmt::Display for GenerationError {
         })
     }
 }
-impl Error for GenerationError {}
+impl Error for GenerationError where Self: Send + Sync + 'static {}
 
 fn identity_input(
     field: IdentityField,

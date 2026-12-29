@@ -20,7 +20,10 @@ impl std::fmt::Display for RewriteError {
         )
     }
 }
-impl std::error::Error for RewriteError {
+impl std::error::Error for RewriteError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }

@@ -150,7 +150,10 @@ impl std::fmt::Display for ResolverShortage {
     }
 }
 #[cfg(unix)]
-impl std::error::Error for ResolverShortage {
+impl std::error::Error for ResolverShortage
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.resolver)
     }

@@ -79,9 +79,9 @@ pub use proxy::{
     ProxySettingsNews, ProxySettingsOrigin, RoutePosition, SspiCleanup,
 };
 pub use server::{
-    AdmissionRejection, DrainReason, HandlerWaitFailure, PathOperation, ServerCause, ServerConnection,
-    ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity, ServerStreak, ServerTransport,
-    ServerWaitsFor, StubPhase,
+    AdmissionRejection, DrainReason, HandlerWaitFailure, PathOperation, ServerCause,
+    ServerConnection, ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity,
+    ServerStreak, ServerTransport, ServerWaitsFor, StubPhase,
 };
 pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]

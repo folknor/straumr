@@ -326,7 +326,7 @@ impl std::fmt::Display for RetryAfterError {
         })
     }
 }
-impl std::error::Error for RetryAfterError {}
+impl std::error::Error for RetryAfterError where Self: Send + Sync + 'static {}
 
 /// The suggested wait, with `Ok(None)` only when no field was supplied.
 pub fn retry_after(

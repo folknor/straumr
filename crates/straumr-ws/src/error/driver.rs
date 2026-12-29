@@ -19,7 +19,7 @@ impl fmt::Display for DriverAborted {
     }
 }
 
-impl std::error::Error for DriverAborted {}
+impl std::error::Error for DriverAborted where Self: Send + Sync + 'static {}
 
 /// Why a driver call ([`blocking`](crate::blocking) or `tokio`) failed.
 ///

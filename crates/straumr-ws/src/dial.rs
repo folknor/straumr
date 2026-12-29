@@ -47,7 +47,10 @@ impl fmt::Display for DialFailure {
         }
     }
 }
-impl std::error::Error for DialFailure {
+impl std::error::Error for DialFailure
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.reason)
     }

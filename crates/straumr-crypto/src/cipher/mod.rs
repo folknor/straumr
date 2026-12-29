@@ -125,7 +125,7 @@ impl core::fmt::Display for AeadLengthError {
     }
 }
 
-impl core::error::Error for AeadLengthError {}
+impl core::error::Error for AeadLengthError where Self: Send + Sync + 'static {}
 
 /// Opening failed before the transform or during authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,10 @@ impl core::fmt::Display for AeadError {
     }
 }
 
-impl core::error::Error for AeadError {
+impl core::error::Error for AeadError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InputTooLong(cause) => Some(cause),

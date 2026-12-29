@@ -70,7 +70,7 @@ impl core::fmt::Display for NotSigningKey {
         f.write_str("a key of this kind cannot sign")
     }
 }
-impl core::error::Error for NotSigningKey {}
+impl core::error::Error for NotSigningKey where Self: Send + Sync + 'static {}
 impl TryFrom<AnyPrivateKey> for SigningKey {
     type Error = NotSigningKey;
     fn try_from(key: AnyPrivateKey) -> Result<Self, Self::Error> {

@@ -37,7 +37,7 @@ impl std::fmt::Display for InvalidField {
         write!(f, "event {field} contains CR, LF or NUL")
     }
 }
-impl std::error::Error for InvalidField {}
+impl std::error::Error for InvalidField where Self: Send + Sync + 'static {}
 impl From<InvalidField> for io::Error {
     fn from(error: InvalidField) -> Self {
         Self::new(io::ErrorKind::InvalidData, error)

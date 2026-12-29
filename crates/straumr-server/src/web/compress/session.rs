@@ -44,7 +44,7 @@ impl std::fmt::Display for ZstdStalled {
         write!(f, "Zstandard encoder stalled during {:?}", self.0)
     }
 }
-impl std::error::Error for ZstdStalled {}
+impl std::error::Error for ZstdStalled where Self: Send + Sync + 'static {}
 
 /// What comes behind the bytes that an encoder is given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

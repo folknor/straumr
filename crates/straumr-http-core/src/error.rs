@@ -312,7 +312,10 @@ impl fmt::Display for FieldFailure {
         write!(f, "{:?} field {} was refused", self.section, self.index)
     }
 }
-impl Error for FieldFailure {
+impl Error for FieldFailure
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.cause)
     }

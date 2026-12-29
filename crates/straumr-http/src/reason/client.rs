@@ -59,7 +59,10 @@ impl fmt::Display for InvalidSetting {
         write!(f, "the client setting {} cannot be used", self.setting())
     }
 }
-impl std::error::Error for InvalidSetting {
+impl std::error::Error for InvalidSetting
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.limit.as_ref().map(|limit| limit as _)
     }

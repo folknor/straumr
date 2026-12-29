@@ -129,7 +129,7 @@ impl std::fmt::Display for AssetError {
         })
     }
 }
-impl std::error::Error for AssetError {}
+impl std::error::Error for AssetError where Self: Send + Sync + 'static {}
 
 /// Immutable representations of one resource. The publisher must change
 /// a tag whenever the bytes it identifies change.

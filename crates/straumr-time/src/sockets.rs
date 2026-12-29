@@ -258,7 +258,10 @@ impl std::fmt::Display for SetupError {
         write!(f, "socket setup failed at {:?}", self.stage)
     }
 }
-impl std::error::Error for SetupError {
+impl std::error::Error for SetupError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }

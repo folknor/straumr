@@ -6,9 +6,9 @@ mod certificate;
 pub(crate) mod extension;
 mod handshake;
 pub(crate) mod handshake12;
-pub(crate) mod offer;
 #[cfg(test)]
 mod hello_tests;
+pub(crate) mod offer;
 mod primitives;
 mod record;
 

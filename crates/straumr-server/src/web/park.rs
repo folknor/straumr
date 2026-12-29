@@ -1070,7 +1070,10 @@ impl std::fmt::Display for WatchError {
         write!(f, "{} failed to {}", sys::NAME, self.operation)
     }
 }
-impl std::error::Error for WatchError {
+impl std::error::Error for WatchError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
     }

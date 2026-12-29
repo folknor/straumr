@@ -44,7 +44,10 @@ impl std::fmt::Display for HeaderMapError {
         }
     }
 }
-impl std::error::Error for HeaderMapError {
+impl std::error::Error for HeaderMapError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Name { source, .. } => Some(source),

@@ -66,9 +66,7 @@ impl Scheme {
     /// Parse an HTTP scheme, excluding WebSocket URL schemes.
     pub fn parse(name: &str) -> Option<Self> {
         match WebScheme::parse(name)? {
-            scheme @ (WebScheme::Http | WebScheme::Https) => {
-                Some(scheme.transport().into())
-            }
+            scheme @ (WebScheme::Http | WebScheme::Https) => Some(scheme.transport().into()),
             WebScheme::Ws | WebScheme::Wss => None,
         }
     }

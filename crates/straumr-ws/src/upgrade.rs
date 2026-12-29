@@ -108,7 +108,7 @@ impl core::fmt::Display for WrongUpgradeState {
     }
 }
 
-impl std::error::Error for WrongUpgradeState {}
+impl std::error::Error for WrongUpgradeState where Self: Send + Sync + 'static {}
 
 impl Upgrade {
     /// The subprotocol authorized by the policy and written into this response.

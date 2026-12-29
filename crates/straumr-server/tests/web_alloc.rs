@@ -217,8 +217,7 @@ mod drive {
     fn an_idle_http2_connection_has_let_go_of_its_buffers() {
         use futures_lite::future::poll_once;
         use straumr_http_core::{
-            Scheme,
-            Authority, OriginForm,
+            Authority, OriginForm, Scheme,
             h2::conn::{ClientConn, Config as Engine, Probe, RequestMarks, RequestParts},
         };
         use straumr_server::{FinalStatus, Method, web::Http2, web::runtime::serve_connection};
@@ -313,8 +312,7 @@ mod drive {
     fn connections_and_requests_of_the_tokio_server_are_small() {
         use crate::{bind::Loopback as _, dial::Dial as _};
         use straumr_http_core::{
-            Scheme,
-            Authority, OriginForm,
+            Authority, OriginForm, Scheme,
             h2::conn::{ClientConn, Config as Engine, RequestMarks, RequestParts},
         };
         use straumr_server::{FinalStatus, Method, web::Http2, web::runtime::Server};

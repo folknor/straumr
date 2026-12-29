@@ -29,7 +29,7 @@ impl core::fmt::Display for KeyLengthError {
     }
 }
 
-impl core::error::Error for KeyLengthError {}
+impl core::error::Error for KeyLengthError where Self: Send + Sync + 'static {}
 
 /// A complete unexpanded key, wiped on drop.
 pub struct AeadKey(KeyBytes);

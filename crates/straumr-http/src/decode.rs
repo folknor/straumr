@@ -205,7 +205,7 @@ impl std::fmt::Display for Failure {
         std::fmt::Debug::fmt(self, f)
     }
 }
-impl std::error::Error for Failure {}
+impl std::error::Error for Failure where Self: Send + Sync + 'static {}
 fn fault(reason: DecodeError) -> io::Error {
     io::Error::other(Failure::Codec(reason))
 }

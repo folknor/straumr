@@ -82,7 +82,7 @@ impl core::fmt::Display for UnknownAlgorithm {
     }
 }
 
-impl core::error::Error for UnknownAlgorithm {}
+impl core::error::Error for UnknownAlgorithm where Self: Send + Sync + 'static {}
 
 macro_rules! registry {
     ($($entry:ident = $name:literal, $kind:ident($($what:tt)+);)+) => {

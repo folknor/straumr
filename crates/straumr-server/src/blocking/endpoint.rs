@@ -598,7 +598,10 @@ impl std::fmt::Display for WakeError {
         write!(f, "could not {} for the server poller", self.operation)
     }
 }
-impl std::error::Error for WakeError {
+impl std::error::Error for WakeError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }

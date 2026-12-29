@@ -61,20 +61,14 @@ mod client;
     any(feature = "blocking", feature = "tokio")
 ))]
 mod decode;
-#[cfg(all(
-    feature = "connector",
-    any(feature = "blocking", feature = "tokio")
-))]
+#[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
 mod error;
 #[cfg(all(
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
 mod limits;
-#[cfg(all(
-    feature = "connector",
-    any(feature = "blocking", feature = "tokio")
-))]
+#[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
 mod reason;
 #[cfg(all(
     feature = "high-level-client",
@@ -97,10 +91,7 @@ mod session;
     any(feature = "blocking", feature = "tokio")
 ))]
 mod testing;
-#[cfg(all(
-    feature = "connector",
-    any(feature = "blocking", feature = "tokio")
-))]
+#[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
 mod transport;
 
 driver_items! {

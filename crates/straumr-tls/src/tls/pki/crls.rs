@@ -201,7 +201,10 @@ impl core::fmt::Display for PemCrlsError {
         }
     }
 }
-impl core::error::Error for PemCrlsError {
+impl core::error::Error for PemCrlsError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.skipped.first()?.1)
     }
@@ -243,7 +246,10 @@ impl core::fmt::Display for CrlRefreshError {
     }
 }
 
-impl core::error::Error for CrlRefreshError {
+impl core::error::Error for CrlRefreshError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::List { cause, .. } => Some(cause),

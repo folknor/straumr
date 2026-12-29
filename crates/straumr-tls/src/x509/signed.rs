@@ -312,7 +312,10 @@ impl core::fmt::Display for Unverified {
     }
 }
 
-impl core::error::Error for Unverified {
+impl core::error::Error for Unverified
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Unchecked(error) | Self::Failed(error) => Some(error),

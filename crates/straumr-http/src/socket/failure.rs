@@ -33,7 +33,10 @@ impl fmt::Display for Step {
         Ok(())
     }
 }
-impl std::error::Error for Step {
+impl std::error::Error for Step
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
     }

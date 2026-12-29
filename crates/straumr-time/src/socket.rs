@@ -196,6 +196,7 @@ impl<S> fmt::Display for HandoffError<S> {
     }
 }
 
+// bounds proved: a busy handoff retains the socket through an Arc.
 impl<S> std::error::Error for HandoffError<S> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -891,3 +892,11 @@ mod tests {
         }
     }
 }
+
+const _: () = {
+    const fn shared<T: Send + Sync + 'static>() {}
+    const fn check<S: Send + Sync + 'static>() {
+        shared::<HandoffError<S>>();
+    }
+    check::<std::net::TcpStream>();
+};

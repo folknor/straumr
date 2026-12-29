@@ -86,7 +86,7 @@ impl std::fmt::Display for FieldError {
         })
     }
 }
-impl std::error::Error for FieldError {}
+impl std::error::Error for FieldError where Self: Send + Sync + 'static {}
 
 /// Formats that can be declared by a body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1020,7 +1020,7 @@ impl fmt::Display for DriverFault {
     }
 }
 #[cfg(feature = "web")]
-impl Error for DriverFault {}
+impl Error for DriverFault where Self: Send + Sync + 'static {}
 
 /// A source of a reply's body that let its budget pass.
 #[cfg(feature = "web")]

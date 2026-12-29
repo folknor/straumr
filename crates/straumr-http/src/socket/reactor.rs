@@ -17,7 +17,7 @@ impl std::fmt::Display for SharedSocket {
         f.write_str("the socket is shared")
     }
 }
-impl std::error::Error for SharedSocket {}
+impl std::error::Error for SharedSocket where Self: Send + Sync + 'static {}
 
 /// Sees to it that the reactor learns of a wait for a socket.
 ///

@@ -23,7 +23,7 @@ impl fmt::Display for BadCount {
         )
     }
 }
-impl std::error::Error for BadCount {}
+impl std::error::Error for BadCount where Self: Send + Sync + 'static {}
 impl From<BadCount> for io::Error {
     fn from(error: BadCount) -> Self {
         Self::new(io::ErrorKind::InvalidInput, error)

@@ -34,7 +34,7 @@ impl std::fmt::Display for InvalidOrigin {
         write!(f, "invalid HTTP origin ({self:?})")
     }
 }
-impl std::error::Error for InvalidOrigin {}
+impl std::error::Error for InvalidOrigin where Self: Send + Sync + 'static {}
 
 impl OriginHost {
     /// Build the connector's URL from an HTTP scheme, a host with optional

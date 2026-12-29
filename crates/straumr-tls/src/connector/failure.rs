@@ -79,7 +79,10 @@ impl fmt::Display for Marked {
         self.failure.fmt(f)
     }
 }
-impl core::error::Error for Marked {
+impl core::error::Error for Marked
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         self.failure.source()
     }

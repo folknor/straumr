@@ -57,7 +57,7 @@ impl fmt::Display for Closed {
         f.write_str("the TLS write side is closed")
     }
 }
-impl core::error::Error for Closed {}
+impl core::error::Error for Closed where Self: Send + Sync + 'static {}
 
 pub(super) fn closed() -> io::Error {
     io::Error::new(ErrorKind::BrokenPipe, Closed)

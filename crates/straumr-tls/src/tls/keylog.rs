@@ -332,7 +332,7 @@ impl core::fmt::Display for KeyLogRefusal {
         })
     }
 }
-impl std::error::Error for KeyLogRefusal {}
+impl std::error::Error for KeyLogRefusal where Self: Send + Sync + 'static {}
 
 /// Creates the file `path`, or appends to it, as a [`WriterKeyLog`] ready to register as the
 /// `key_log` of a configuration. Whoever reads the file can read the traffic, so its

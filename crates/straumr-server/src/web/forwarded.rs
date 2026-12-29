@@ -47,7 +47,7 @@ impl std::fmt::Display for WalkError {
         )
     }
 }
-impl std::error::Error for WalkError {}
+impl std::error::Error for WalkError where Self: Send + Sync + 'static {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {

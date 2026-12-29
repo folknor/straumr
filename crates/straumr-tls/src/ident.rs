@@ -73,7 +73,7 @@ impl core::fmt::Display for ReferenceNameError {
     }
 }
 
-impl core::error::Error for ReferenceNameError {}
+impl core::error::Error for ReferenceNameError where Self: Send + Sync + 'static {}
 
 impl ReferenceName {
     /// Parse a DNS name or unbracketed IP address. Ambiguous numeric

@@ -383,7 +383,7 @@ impl std::fmt::Display for ImpossibleCount {
         f.write_str("request body reader returned more bytes than its buffer holds")
     }
 }
-impl std::error::Error for ImpossibleCount {}
+impl std::error::Error for ImpossibleCount where Self: Send + Sync + 'static {}
 
 /// The source of the error of a request whose reader panicked while the connection read from it.
 #[derive(Debug)]

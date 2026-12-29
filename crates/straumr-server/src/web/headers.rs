@@ -115,7 +115,7 @@ impl std::fmt::Display for CookieError {
         })
     }
 }
-impl std::error::Error for CookieError {}
+impl std::error::Error for CookieError where Self: Send + Sync + 'static {}
 impl From<CookieError> for io::Error {
     fn from(error: CookieError) -> Self {
         Self::new(io::ErrorKind::InvalidData, error)

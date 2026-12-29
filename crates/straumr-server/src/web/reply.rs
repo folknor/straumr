@@ -235,7 +235,7 @@ impl std::fmt::Display for InvalidReply {
         })
     }
 }
-impl std::error::Error for InvalidReply {}
+impl std::error::Error for InvalidReply where Self: Send + Sync + 'static {}
 
 /// What went wrong with a request, beside the reply that came of it.
 #[derive(Default)]
