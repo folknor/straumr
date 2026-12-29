@@ -65,7 +65,7 @@
 //! [`ContextInfo::stop`] and [`ContextInfo::wait_stop`]. What is left then
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
-    App, Body, Config, ContextInfo, OnDisconnect, Reader, Reply, Request, Upgrade, Upgraded,
+    App, Body, Config, ContextInfo, OnDisconnect, Reader, Reply, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
     drive::{Cut, Found, Runs, Wire, drive},
@@ -1047,7 +1047,7 @@ impl Wire for Direct<'_> {
         c: &mut ServerConn,
         app: &App,
         cfg: &Config,
-        mut req: Request,
+        req: super::request::Pending,
         state: Arc<UploadState>,
     ) -> Result<(Self, Reply), Failed> {
         let expect = req.head.view().expects_continue();
@@ -1074,12 +1074,12 @@ impl Wire for Direct<'_> {
         }));
         let borrowed = Borrowed {
             lent: Arc::clone(&lease.0),
-            threads: req.threads.clone().unwrap_or_else(Threads::shared),
+            threads: req.threads.clone(),
             waiting: None,
             yield_every: cfg.upload_yield_every.get(),
             reads: 0,
         };
-        req.body = Body::new(Box::new(borrowed), Arc::clone(&state));
+        let req = req.attach(Body::new(Box::new(borrowed), Arc::clone(&state)));
         let watched = cfg.on_disconnect == OnDisconnect::EndRequest;
         let peer = watched.then_some(Watched::Lent(&lease.0));
         // It goes after the reason is told, and may hold a reader of a reply.

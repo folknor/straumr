@@ -167,7 +167,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             assert!(!panics, "on purpose");
             async { Response::new(FinalStatus::OK) }
         });
-        let mut req = Request::build(Method::POST, "/")
+        let req = crate::web::Request::build(Method::POST, "/")
             .header("host", "a")
             .header("expect", "100-continue")
             .body("x")
@@ -177,7 +177,12 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             Deadline::NEVER,
             cfg.transport.clocks.clock(),
         ));
-        req.info = ContextInfo::default();
+        let req = crate::web::request::Connection {
+            info: &ContextInfo::default(),
+            threads: &Threads::shared(),
+            cfg: &cfg,
+        }
+        .prepare(req.head, &crate::web::Whose::default());
         // The application has it on another thread.
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let cell = ParkCell::default();

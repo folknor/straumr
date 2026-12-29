@@ -244,18 +244,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 `Body::take` leaves a source-less body with an unrelated default upload, unlimited budget and unknown length. `refuse` also leaves no source but preserves the upload. Distinguish taken, refused and readable states. Capture initially empty versus unknown versus initially nonempty independently of the remaining byte count. Replace `blocks` in `Body`, `Demand`, `Feed::poll_feed` and `set_blocks` with a read mode. `Multipart::wait` already scopes restoration with a guard. `Body::receive` restores after an await on its normal return path. Its current collected-route caller owns the request, so this is a fragile contract rather than a demonstrated cancellation failure.
 
-## SRV-042 - Two drivers put together the context of a request
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`drive::request` and `h2::Conn::request` each build an empty request then install expectation policy, context, threads and reporting identity. Both create the upload state and exchange identity, partly in `Conn::track` for HTTP/2. They agree on the common fields. The duplex flag, per-stream busy counter and body feed differ intentionally. Introduce a request factory on a borrowed connection context with explicit upload mode. Have it create the matching request, state and reporting handle together. Keep in-process requests and the layer replacement rules in `app::Next::run` distinct.
-
-## SRV-043 - Dispatch, requests and layers are spread over the module
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-Move `Endpoint`, the layer cursor and matched budget together. Let App own rewrite, expectation handling, preflight, dispatch and outer response policy. Separate request construction from the module root. `drive::request` and `h2.rs` both construct an empty in-process request, install context, threads, diagnostic identity and expectation policy, then install the transport body when needed. HTTP/1 does the latter in the exchange implementations. A request factory taking a transport context and body would remove the temporary held upload and distinguish exchange identity from replaceable body identity. Keep a deliberate no-body fast path.
-
 # Replies and bodies
 
 ## SRV-044 - A reply has no single description of its body

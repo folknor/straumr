@@ -180,19 +180,6 @@ pub struct Parts<'a> {
     /// What layers have attached. What an argument attaches is there for those behind it.
     pub values: &'a mut Values,
 }
-impl Request {
-    /// What an argument of a handler is made from, also for a layer that wants one:
-    /// `Tenant::from_request_parts(&mut req.parts(), &state).await`.
-    pub fn parts(&mut self) -> Parts<'_> {
-        Parts {
-            head: &self.head,
-            info: &self.info,
-            params: &self.params,
-            values: &mut self.values,
-        }
-    }
-}
-
 /// An argument that needs no body. `S` is the state given to [`typed`], and an
 /// argument that needs something of it asks for that with a bound, such as
 /// `S: AsRef<Database> + Sync`.

@@ -40,7 +40,7 @@ use crate::tuning::web::{ENGINE_OUTPUT, KEPT_UPLOADS, OUTPUT, ROUNDS};
 use crate::{
     BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, InvalidLimit, Method, PeerError,
     Phase,
-    exchange::{BLOCK, HeadFailure, UploadState},
+    exchange::{BLOCK, HeadFailure},
     failure::{Failed, departed},
     goodbye::Goodbye,
     pace::Pace,
@@ -1120,15 +1120,13 @@ impl<'a> Conn<'a> {
             self.refuse(&mut known, error, Some(&head.view().method()));
         } else {
             let mail = Arc::clone(&known.mail);
-            let mut req = Request::new(head, Vec::new());
-            if framing != BodyFraming::None {
-                let state = Arc::clone(&mail.state);
-                req.body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
-            }
-            req.route_unknown_expectations = self.cfg.exchange.route_unknown_expectations;
-            req.info = self.info.clone();
-            req.threads = Some(self.threads.clone());
-            req.reporting = (&known.whose).into();
+            let state = Arc::clone(&mail.state);
+            let body = if framing == BodyFraming::None {
+                Body::empty(state)
+            } else {
+                Body::new(Box::new(Incoming(Arc::clone(&mail))), state)
+            };
+            let req = self.connection().prepare(head, &known.whose).attach(body);
             known.work = Some(self.start(req, mail, known.whose.clone()));
         }
         self.keep(stream, known);
@@ -1166,6 +1164,14 @@ impl<'a> Conn<'a> {
             self.drain();
         }
     }
+    fn connection(&self) -> super::request::Connection<'_> {
+        super::request::Connection {
+            info: self.info,
+            threads: self.threads,
+            cfg: &self.cfg,
+        }
+    }
+
     /// What the connection has of a request that nobody works on yet.
     fn track(
         &self,
@@ -1176,8 +1182,12 @@ impl<'a> Conn<'a> {
     ) -> Box<Stream<'a>> {
         let cfg = &self.cfg;
         let clock = cfg.transport.clocks.clock();
-        let total = cfg.budget(cfg.upload_total);
-        let state = Arc::new(UploadState::duplex(framing, total, clock));
+        let busy = Arc::default();
+        let (state, whose) = self.connection().start(
+            framing,
+            super::request::Mode::Duplex(Arc::clone(&busy)),
+            &self.whose,
+        );
         let mail = Mail::new(
             stream.value(),
             Arc::clone(&self.bell),
@@ -1185,12 +1195,6 @@ impl<'a> Conn<'a> {
             Arc::clone(clock),
             cfg.upload_timeout,
         );
-        let busy = Arc::default();
-        let whose = Whose {
-            busy: Some(Arc::clone(&busy)),
-            exchange: Some(state),
-            ..self.whose.clone()
-        };
         Box::new(Stream {
             whose,
             waker: Waker::from(Arc::new(Caller(Arc::clone(&mail)))),

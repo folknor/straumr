@@ -269,12 +269,12 @@ pub(crate) trait Wire: Runs + Sized {
         c: &mut ServerConn,
         app: &App,
         cfg: &Config,
-        mut req: Request,
+        req: request::Pending,
         state: Arc<UploadState>,
     ) -> impl Future<Output = Result<(Self, Reply), Failed>> {
         Box::pin(async move {
             let (upload, body) = Upload::new(cfg, req.head.view().expects_continue(), state);
-            req.body = body;
+            let req = req.attach(body);
             let task = Box::pin(app.call(req));
             let reply = upload.run(&mut self, c, cfg, task).await?;
             Ok((self, reply))
@@ -1887,23 +1887,11 @@ fn request<W: Wire>(
     bufs: &mut Out,
 ) -> impl Future<Output = Result<Done<W>, Failed>> {
     let Site { app, cfg, .. } = site;
-    let clock = cfg.transport.clocks.clock();
-    let mut req = Request::new(head, vec![]);
-    req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
-    req.info = info.clone();
-    req.threads = Some(threads.clone());
-    let framing = req.head.view().framing();
-    let method = req.head.view().method();
-    let state = Arc::new(UploadState::wire(
-        framing,
-        cfg.budget(cfg.upload_total),
-        clock,
-    ));
-    let whose = Whose {
-        exchange: Some(Arc::clone(&state)),
-        ..site.whose.clone()
-    };
-    req.reporting = (&whose).into();
+    let framing = head.view().framing();
+    let method = head.view().method();
+    let connection = request::Connection { info, threads, cfg };
+    let (state, whose) = connection.start(framing, request::Mode::Sequential, site.whose);
+    let req = connection.prepare(head, &whose);
     async move {
         let site = Site {
             whose: &whose,
@@ -1913,6 +1901,7 @@ fn request<W: Wire>(
         // Each guard is dropped before the work of the application, whose end would
         // tell a reader that there is no more, and not why.
         let mut reply = if framing == crate::BodyFraming::None {
+            let req = req.attach(Body::empty(Arc::clone(&state)));
             let mut work = std::pin::pin!(app.serve(req, w.leave()));
             let settle = Settle::new(&state, &whose, cut);
             let reply = w.handle(|_| Some(0), work.as_mut()).await;

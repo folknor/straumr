@@ -188,6 +188,19 @@ impl From<Vec<u8>> for Body {
     }
 }
 impl Body {
+    /// No content was framed. The driver has already marked the exchange read.
+    pub(super) fn empty(state: Arc<UploadState>) -> Self {
+        Self {
+            source: None,
+            budget: BodyBudget::unlimited(),
+            length: Some(0),
+            state,
+            blocks: false,
+            waits: false,
+            watchers: Vec::new(),
+        }
+    }
+
     /// Nothing of it may have been read yet.
     pub(super) fn new(source: Box<dyn Feed>, state: Arc<UploadState>) -> Self {
         Self {
