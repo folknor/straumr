@@ -170,7 +170,7 @@ mod tests {
             (ParameterSet::MlDsa87, Id::MlDsa87),
         ];
 
-        let by_oid = Algorithm::from_oid;
+        let by_oid = |oid| Algorithm::from_oid(oid).unwrap();
         let by_hash = |hash| Algorithm::rsa_pss(PssParams::for_hash(hash));
         // The entry for: an RSA key, one for PSS alone, that pinned to SHA-256, and
         // both ECDSA and X25519. Then which of these the entry does not refuse for
@@ -313,10 +313,10 @@ mod tests {
                 ],
                 [yes, yes, yes, no, no],
             ),
-            // A trailer that is not allowed, the defaults of SHA-1, and identifiers that
+            // A trailer that is not allowed and identifiers that
             // nothing here verifies.
             (pss_sha256(HashId::Sha256, 32, 2), [NONE; 4], nobody),
-            (by_oid(algorithm_oid::ID_RSASSA_PSS), [NONE; 4], nobody),
+            // Bare PSS is refused by the constructor, before resolution.
             (by_oid(oid::ECDSA_WITH_SHA1), [NONE; 4], nobody),
             (by_oid(algorithm_oid::ID_ED25519), [NONE; 4], nobody),
             (by_oid(straumr_crypto::oid!(1, 2, 3)), [NONE; 4], nobody),
@@ -393,7 +393,7 @@ mod tests {
         let long = pss_sha256(HashId::Sha256, 223, 1);
         let demands_long = pss(PssRestriction::Restricted(*long.pss_params().unwrap()));
         let sha256 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha256));
-        let by_oid = Algorithm::from_oid;
+        let by_oid = |oid| Algorithm::from_oid(oid).unwrap();
         for (key, algorithm, by_modern, by_private) in [
             // Another kind of key than the entry is for.
             (&p384, &sha256, OK, ALGORITHM),
