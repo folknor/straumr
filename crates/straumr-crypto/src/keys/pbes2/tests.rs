@@ -105,7 +105,7 @@ fn checked_envelope_profiles() {
         );
     }
     assert!(Pbes2Limits::new(1024, 1, 1, false).is_ok());
-    let docs = include_str!("../../../../../../docs/tls-trust.md");
+    let docs = include_str!("../../../../../docs/tls-trust.md");
     assert!(
         docs.contains(
             "| Default reader | 1,000–10,000,000 | 8–1,024 | AES-256-GCM and AES-256-CBC |"
