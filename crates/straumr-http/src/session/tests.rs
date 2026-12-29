@@ -260,6 +260,7 @@ struct Scripted {
     breaks_as: io::ErrorKind,
     /// Writes take nothing and say so.
     refuses: bool,
+    excess: Option<bool>,
     broke: bool,
     /// What a read gives behind the input, and after the failure above if there
     /// is to be one.
@@ -339,6 +340,9 @@ impl AsyncRead for Script {
             straumr_time::say_loss(|| kind.into());
         }
         s.interrupt(0)?;
+        if s.excess == Some(false) {
+            return Poll::Ready(Ok(out.len() + 1));
+        }
         if let Some(left) = s.put_off_after.take() {
             match left.checked_sub(1) {
                 None => (s.puts_off, s.flushes) = (s.puts_off + 1, false),
@@ -377,6 +381,9 @@ impl AsyncWrite for Script {
         let mut s = self.0.lock().unwrap();
         let stall = std::mem::take(&mut s.stall_write);
         s.now += stall;
+        if s.excess == Some(true) {
+            return Poll::Ready(Ok(usize::MAX));
+        }
         if s.refuses {
             return Poll::Ready(Ok(0));
         }
@@ -513,6 +520,7 @@ fn pump_of<E: Engine>(w: Wired<E>) -> Pumped {
         breaks_with: None,
         breaks_as: io::ErrorKind::BrokenPipe,
         refuses: false,
+        excess: None,
         broke: false,
         ends: None,
         fails: None,
@@ -588,5 +596,20 @@ impl AsyncRead for Gated {
             return Poll::Pending;
         }
         Poll::Ready(io::Read::read(&mut self.1, out))
+    }
+}
+
+#[test]
+fn impossible_transport_counts_end_both_session_pumps() {
+    for writing in [false, true] {
+        for (mut pump, mut call) in [
+            pumped(h1, Duration::MAX, Body::empty()),
+            pumped(h2, Duration::MAX, Body::empty()),
+        ] {
+            pump.script.0.lock().unwrap().excess = Some(writing);
+            pump.search();
+            assert!(call.answer().is_err());
+            assert_ne!(call.pipe.progress.dispatch(), Dispatch::Sent);
+        }
     }
 }
