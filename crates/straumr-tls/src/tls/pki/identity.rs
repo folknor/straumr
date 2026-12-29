@@ -1,10 +1,6 @@
 //! TLS reference identities and SAN matching.
 
 use crate::ident::{DnsName, ReferenceName, strip_trailing_dot};
-#[cfg(test)]
-use crate::tls::Error;
-#[cfg(test)]
-use crate::x509::Certificate;
 use crate::x509::cert::SubjectAltNames;
 
 use super::error::{CertificateReason, Fault};
@@ -12,16 +8,6 @@ use super::error::{CertificateReason, Fault};
 #[path = "public_suffix.rs"]
 mod public_suffix;
 pub use public_suffix::registry_suffix;
-
-/// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
-#[cfg(test)]
-pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
-    let malformed = || Error::from(Fault::from(CertificateReason::Malformed(None)));
-    cert.sans()
-        .map_err(|_| malformed())?
-        .verify_hostname(&ReferenceName::parse(host).map_err(|_| malformed())?)
-        .map_err(Error::from)
-}
 
 impl SubjectAltNames<'_> {
     /// These are the names of the peer's own certificate.
@@ -102,7 +88,7 @@ mod tests {
     use crate::test_util::rsa_test_key_a;
     use crate::tls::pki::name_constraints::cn_is_plausible_dns_name;
     use crate::tls::pki::test_support::*;
-    use crate::tls::refusal::expect::{Reason, why_err};
+    use crate::tls::refusal::expect::Reason;
     use crate::x509::{Certificate, DistinguishedName};
     #[test]
     fn hostname_san_and_cn() {
@@ -118,12 +104,25 @@ mod tests {
             &["example.com", "*.svc.example.com"],
         )
         .unwrap();
-        verify_hostname(&san_cert, "example.com").unwrap();
-        verify_hostname(&san_cert, "api.svc.example.com").unwrap();
-        assert!(verify_hostname(&san_cert, "ignored").is_err()); // CN not consulted
-        assert!(verify_hostname(&san_cert, "other.com").is_err());
-        assert!(verify_hostname(&san_cert, "svc.example.com").is_err()); // wildcard needs a label
-        assert!(verify_hostname(&san_cert, "a.b.svc.example.com").is_err()); // one label only
+        let names = san_cert.sans().unwrap();
+        for host in ["example.com", "api.svc.example.com"] {
+            names
+                .verify_hostname(&ReferenceName::parse(host).unwrap())
+                .unwrap();
+        }
+        // A CN is ignored. A wildcard must consume exactly one label.
+        for host in [
+            "ignored",
+            "other.com",
+            "svc.example.com",
+            "a.b.svc.example.com",
+        ] {
+            assert_eq!(
+                names.verify_hostname(&ReferenceName::parse(host).unwrap()),
+                Err(Fault::at(Reason::NameMismatch, 0)),
+                "{host}"
+            );
+        }
 
         // RFC 9525 never authenticates a common name.
         let cn_cert = Certificate::self_signed(
@@ -134,8 +133,16 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(verify_hostname(&cn_cert, "HOST.example").is_err());
-        assert!(verify_hostname(&cn_cert, "wrong.example").is_err());
+        for host in ["HOST.example", "wrong.example"] {
+            assert_eq!(
+                cn_cert
+                    .sans()
+                    .unwrap()
+                    .verify_hostname(&ReferenceName::parse(host).unwrap()),
+                Err(Fault::at(Reason::NameMismatch, 0)),
+                "{host}"
+            );
+        }
     }
 
     /// A certificate whose subjectAltName carries only `iPAddress`
@@ -168,12 +175,24 @@ mod tests {
         .unwrap();
 
         // The misleading CN must NOT authenticate the hostname.
-        assert!(verify_hostname(&cert, "login.bank.example").is_err());
+        assert!(
+            cert.sans()
+                .unwrap()
+                .verify_hostname(&ReferenceName::parse("login.bank.example").unwrap())
+                .is_err()
+        );
         // The iPAddress SAN still works for the IP-literal reference identifier.
-        verify_hostname(&cert, "203.0.113.5").unwrap();
+        cert.sans()
+            .unwrap()
+            .verify_hostname(&ReferenceName::parse("203.0.113.5").unwrap())
+            .unwrap();
         // The same address as a mapped one is of another family.
         for other in ["203.0.113.6", "::ffff:203.0.113.5"] {
-            let refused = why_err(verify_hostname(&cert, other).unwrap_err());
+            let refused = cert
+                .sans()
+                .unwrap()
+                .verify_hostname(&ReferenceName::parse(other).unwrap())
+                .unwrap_err();
             assert_eq!(refused, Fault::at(Reason::NameMismatch, 0), "{other}");
         }
 
@@ -191,7 +210,13 @@ mod tests {
             &email_exts,
         )
         .unwrap();
-        assert!(verify_hostname(&email_cert, "login.bank.example").is_err());
+        assert!(
+            email_cert
+                .sans()
+                .unwrap()
+                .verify_hostname(&ReferenceName::parse("login.bank.example").unwrap())
+                .is_err()
+        );
     }
 
     /// Regression: the labels were once read with `str::parse::<u32>`, which
@@ -254,10 +279,16 @@ mod tests {
             ],
         )
         .unwrap();
-        verify_hostname(&cert, "10.0.0.1").unwrap();
-        verify_hostname(&cert, "8.0.0.1").unwrap();
+        cert.sans()
+            .unwrap()
+            .verify_hostname(&ReferenceName::parse("10.0.0.1").unwrap())
+            .unwrap();
+        cert.sans()
+            .unwrap()
+            .verify_hostname(&ReferenceName::parse("8.0.0.1").unwrap())
+            .unwrap();
         for bad in ["010.0.0.1", "+10.0.0.1", "10.0.0.01", "::ffff:010.0.0.1"] {
-            assert!(verify_hostname(&cert, bad).is_err(), "{bad:?}");
+            assert!(ReferenceName::parse(bad).is_err(), "{bad:?}");
         }
         // Still IP-shaped, so still never sent as SNI.
         assert!(looks_like_ip_literal("10.0.0.1"));
@@ -365,8 +396,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(verify_hostname(&cn_leaf, "10.1").is_err());
-        assert!(verify_hostname(&cn_leaf, "10.0.0.1").is_err());
+        assert!(ReferenceName::parse("10.1").is_err());
+        assert!(
+            cn_leaf
+                .sans()
+                .unwrap()
+                .verify_hostname(&ReferenceName::parse("10.0.0.1").unwrap())
+                .is_err()
+        );
     }
 
     /// dns_name_matches must refuse IP-literal patterns and IP-literal

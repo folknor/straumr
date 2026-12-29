@@ -59,8 +59,6 @@ pub use crls::{CrlLimits, CrlRefreshError, CrlStore, PemCrls};
 pub(crate) use error::Fault;
 pub use error::{CertificateReason, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::registry_suffix;
-#[cfg(test)]
-pub(crate) use identity::verify_hostname;
 pub use issuers::IssuerPolicy;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use issuers::is_p256;

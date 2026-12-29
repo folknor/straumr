@@ -618,8 +618,18 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &leaf_exts("pinned.example"),
     )
     .unwrap();
-    verify_hostname(&pinned_cn_other, "pinned.example").unwrap();
-    assert!(verify_hostname(&pinned_cn_other, "other.example").is_err());
+    pinned_cn_other
+        .sans()
+        .unwrap()
+        .verify_hostname(&crate::tls::ReferenceName::parse("pinned.example").unwrap())
+        .unwrap();
+    assert!(
+        pinned_cn_other
+            .sans()
+            .unwrap()
+            .verify_hostname(&crate::tls::ReferenceName::parse("other.example").unwrap())
+            .is_err()
+    );
     let san_dropped = Certificate::self_signed_with_extensions(
         &pinned_signer,
         &cn_other,
@@ -633,7 +643,13 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     )
     .unwrap();
     // This is what makes the re-mint dangerous if it were accepted.
-    assert!(verify_hostname(&san_dropped, "other.example").is_err());
+    assert!(
+        san_dropped
+            .sans()
+            .unwrap()
+            .verify_hostname(&crate::tls::ReferenceName::parse("other.example").unwrap())
+            .is_err()
+    );
     assert_eq!(
         why(check(
             &pinned_cn_other,

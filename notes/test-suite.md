@@ -72,12 +72,6 @@ For EC, move backend comparisons from `key/tests.rs` to engine tests, retain RFC
 
 Keep selector transition and same-read ownership tests in `connection/opening_tests.rs`. Group the message-format cases in its submodule with the shared hello decoder, running the same wire cases through pinned and spanning connections. Keep device cancellation and unwinding in `connection/signer_tests.rs`, especially the panicking destructor cases. Put identity suitability, request planning and the effective offer matrix beside the compiler. Retain end-to-end tests in `tls/tests/configs.rs`, `signing.rs` and `versions.rs` as checks on what the peer sees. Restrict hostile identities, widened policies and unchecked staples to explicit test constructors at the boundary they intend to bypass.
 
-## TST-046 - Fixtures of the path tests fix a policy that is not the default
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-One low-cost cleanup is to retire the test-only `Verifier::new` policy shortcut and `identity::verify_hostname` string adapter in favor of fixtures building the actual request. The former fixes issuer policy to accept P-256 even if the production default changes. The latter turns reference parsing and SAN reading into the same unspecified malformed-certificate error. Keep isolated matcher tests for wildcard and suffix behavior, including both public-suffix feature configurations. These helpers currently make it too easy for a test to exercise a different contract from its caller.
-
 ## TST-047 - PKI tests are not arranged by contract
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*

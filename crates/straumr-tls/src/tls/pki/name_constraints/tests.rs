@@ -4,7 +4,6 @@ use crate::tls::pki::test_support::*;
 use crate::tls::pki::{
     CrlStore, RootCertStore,
     search::{ChainPurpose, Verifier},
-    verify_hostname,
 };
 use crate::tls::pki::{identity::dns_name_matches, is_self_signed};
 use crate::tls::refusal::expect::*;

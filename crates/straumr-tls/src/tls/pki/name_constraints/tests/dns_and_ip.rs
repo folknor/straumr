@@ -98,7 +98,12 @@ fn name_constraints_cn_ignored_when_ip_only_san_present() {
     .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])
     .unwrap();
     // ...and the CN it carries authenticates nothing.
-    assert!(verify_hostname(&leaf, "host.bad.example").is_err());
+    assert!(
+        leaf.sans()
+            .unwrap()
+            .verify_hostname(&crate::tls::ReferenceName::parse("host.bad.example").unwrap())
+            .is_err()
+    );
 }
 
 // ----------------------------------------------------------------------
@@ -173,12 +178,16 @@ fn trailing_dot_san_cannot_escape_excluded_subtree() {
 
     // The trailing-dot SAN still names the excluded host...
     assert_eq!(
-        verify_hostname(&leaf, "secure.example.com."),
+        leaf.sans()
+            .unwrap()
+            .verify_hostname(&crate::tls::ReferenceName::parse("secure.example.com.").unwrap()),
         Ok(()),
         "trailing-dot reference identifier matches the trailing-dot SAN"
     );
     assert_eq!(
-        verify_hostname(&leaf, "secure.example.com"),
+        leaf.sans()
+            .unwrap()
+            .verify_hostname(&crate::tls::ReferenceName::parse("secure.example.com").unwrap()),
         Ok(()),
         "and the same host without the dot"
     );
@@ -518,7 +527,12 @@ fn permitted_cn_does_not_authenticate_a_host() {
             .unwrap();
     let leaf_sans: [GeneralName; 0] = [];
     let (root, int, leaf) = build_chain_with_nc(nc, "host.good.example", &leaf_sans);
-    assert!(verify_hostname(&leaf, "host.good.example").is_err());
+    assert!(
+        leaf.sans()
+            .unwrap()
+            .verify_hostname(&crate::tls::ReferenceName::parse("host.good.example").unwrap())
+            .is_err()
+    );
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der().to_vec()).unwrap();

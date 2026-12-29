@@ -110,7 +110,9 @@ impl<'a> Verifier<'a> {
 
 #[cfg(test)]
 impl<'a> Verifier<'a> {
-    /// For tests that are not about the keys of issuers.
+    /// For tests that are not about issuer keys. Build the real trust request
+    /// with the shipped issuer default, so a change to that policy reaches
+    /// every path fixture without having to repeat it in each graph.
     pub(in crate::tls) fn new(
         roots: &'a RootCertStore,
         crls: &'a CrlStore,

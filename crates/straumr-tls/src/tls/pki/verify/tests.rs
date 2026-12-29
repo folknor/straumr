@@ -1,7 +1,6 @@
 use super::*;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
 use crate::tls::pki::test_support::*;
-use crate::tls::pki::verify_hostname;
 use crate::tls::refusal::expect::*;
 use crate::x509::{Certificate, DistinguishedName, Time};
 use crate::x509::{Validity, oid};
