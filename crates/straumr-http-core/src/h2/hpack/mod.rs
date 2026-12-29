@@ -80,9 +80,9 @@ impl TableSize {
     }
 }
 
+use super::request_meta::Summary;
 use crate::h2::error::ErrorCode;
 use crate::redact::{Hidden, Name};
-use crate::tuning::METHOD_ROOM;
 
 /// The size RFC 7541 and RFC 9113 count for each field on top of its name
 /// and value.
@@ -209,50 +209,6 @@ impl fmt::Debug for HeaderField<'_> {
     }
 }
 
-/// The longest name that is recognised of a field there was no room for.
-const NAME_ROOM: usize = b":authority".len();
-
-#[derive(Clone, Copy)]
-struct LostMethod {
-    len: usize,
-    bytes: [u8; METHOD_ROOM],
-}
-
-/// The first `:method` of a section: its length, and its bytes unless there was
-/// no room for them.
-#[derive(Clone, Copy)]
-pub(crate) struct FirstMethod<'a> {
-    pub(crate) len: usize,
-    pub(crate) bytes: Option<&'a [u8]>,
-}
-
-/// A pseudo-field whose length is known also if there was no room for it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Measured {
-    Path,
-    Authority,
-    Protocol,
-}
-
-/// What is remembered of the fields that were not stored: the first `:method`, and
-/// the length of the first of each that is [`Measured`].
-#[derive(Clone, Copy)]
-struct Lost {
-    method: Option<LostMethod>,
-    path: Option<usize>,
-    authority: Option<usize>,
-    protocol: Option<usize>,
-}
-
-impl Lost {
-    const NOTHING: Self = Self {
-        method: None,
-        path: None,
-        authority: None,
-        protocol: None,
-    };
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Stored {
     at: usize,
@@ -302,10 +258,34 @@ pub struct HeaderList {
     oversized: bool,
     /// Once a field is not stored, no later one is. So a field that was stored came
     /// before any of its name in here.
-    lost: Lost,
+    pub(super) summary: Summary,
+}
+
+/// A section for which no fields were discarded due to the decode budget.
+#[derive(Clone, Copy, Debug)]
+pub struct CompleteSection<'a>(&'a HeaderList);
+impl<'a> CompleteSection<'a> {
+    /// Fields remaining after protocol filtering, in wire order.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = HeaderField<'a>> {
+        self.0.stored_prefix()
+    }
+    /// Size of the fields visible to the application, including per-field overhead.
+    #[must_use]
+    pub fn visible_size(self) -> usize {
+        self.iter().map(|field| field.size()).sum()
+    }
+    pub(crate) fn list(self) -> &'a HeaderList {
+        self.0
+    }
 }
 
 impl HeaderList {
+    /// Returns no section if the decode budget discarded even one field.
+    #[must_use]
+    pub fn complete(&self) -> Option<CompleteSection<'_>> {
+        (!self.oversized).then_some(CompleteSection(self))
+    }
+
     /// An empty list that stores at most `budget` bytes of fields.
     #[must_use]
     pub const fn new(budget: usize) -> Self {
@@ -315,7 +295,7 @@ impl HeaderList {
             budget,
             size: 0,
             oversized: false,
-            lost: Lost::NOTHING,
+            summary: Summary::empty(),
         }
     }
 
@@ -336,7 +316,7 @@ impl HeaderList {
         self.fields.clear();
         self.size = 0;
         self.oversized = false;
-        self.lost = Lost::NOTHING;
+        self.summary = Summary::empty();
     }
 
     /// Empties the list, and lets go of each allocation with room for more than
@@ -381,10 +361,20 @@ impl HeaderList {
         self.oversized
     }
 
-    /// The fields stored, in order. Forwarders must keep
+    /// The complete fields in order, or no fields if oversized. Forwarders must keep
     /// [`HeaderField::sensitive`] per occurrence. Even two fields with the
     /// same name and value can have different never-indexed marks.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
+        let fields = if self.oversized {
+            &[][..]
+        } else {
+            &self.fields[..]
+        };
+        fields.iter().map(|s| s.field(&self.bytes))
+    }
+
+    /// Retained prefix for accounting. Never forward this as a complete section.
+    pub fn stored_prefix(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
         self.fields.iter().map(|s| s.field(&self.bytes))
     }
 
@@ -412,57 +402,11 @@ impl HeaderList {
         !self.oversized
     }
 
-    /// The length of the first value of `which`, also if there was no room for it.
-    /// That tells a target that is too long from headers that are.
-    pub(crate) fn len_of(&self, which: Measured) -> Option<usize> {
-        let (name, lost) = match which {
-            Measured::Path => (":path", self.lost.path),
-            Measured::Authority => (":authority", self.lost.authority),
-            Measured::Protocol => (":protocol", self.lost.protocol),
-        };
-        self.get(name).map(<[u8]>::len).or(lost)
-    }
-
-    /// The first `:method`, also if there was no room for it: what may be answered
-    /// depends on it.
-    pub(crate) fn method(&self) -> Option<FirstMethod<'_>> {
-        let stored = self.get(":method").map(|bytes| FirstMethod {
-            len: bytes.len(),
-            bytes: Some(bytes),
-        });
-        stored.or_else(|| {
-            self.lost.method.as_ref().map(|lost| FirstMethod {
-                len: lost.len,
-                bytes: lost.bytes.get(..lost.len),
-            })
-        })
-    }
-
-    /// Looks at a field that is not to be stored. The name is `None` if it is
-    /// longer than any this side knows. Of a `value` of `len` bytes the end can be
-    /// missing, but not of a `:method` that is no longer than [`METHOD_ROOM`].
-    fn lose(&mut self, name: Option<&[u8]>, value: &[u8], len: usize) {
-        let first = match name {
-            Some(b":path") => &mut self.lost.path,
-            Some(b":authority") => &mut self.lost.authority,
-            Some(b":protocol") => &mut self.lost.protocol,
-            Some(b":method") if self.lost.method.is_none() => {
-                let mut bytes = [0; METHOD_ROOM];
-                for (to, from) in bytes.iter_mut().zip(value) {
-                    *to = *from;
-                }
-                self.lost.method = Some(LostMethod { len, bytes });
-                return;
-            }
-            _ => return,
-        };
-        let _ = first.get_or_insert(len);
-    }
-
     /// Adds a field if it fits the budget; returns whether it was stored.
     pub(crate) fn push(&mut self, field: HeaderField<'_>) -> bool {
         if !self.account(field.size()) {
-            self.lose(Some(field.name), field.value, field.value.len());
+            self.summary
+                .lose(Some(field.name), field.value, field.value.len());
             return false;
         }
         let at = self.bytes.len();

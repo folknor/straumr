@@ -105,7 +105,10 @@ fn test_hpack_bomb_stops_at_the_budget() {
     d.decode(&bomb, &mut list).unwrap();
     assert!(list.is_oversized());
     // Stored at most the budget; counted all of it.
-    let stored: usize = list.iter().map(|f| f.size()).sum();
+    assert!(list.complete().is_none());
+    assert_eq!(list.iter().len(), 0);
+    assert!(list.get("x").is_none());
+    let stored: usize = list.stored_prefix().map(|f| f.size()).sum();
     assert!(stored <= 16 * 1024, "{stored}");
     assert_eq!(list.len(), 4);
     assert_eq!(list.size(), 1000 * (1 + 3960 + 32));

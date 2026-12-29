@@ -28,6 +28,8 @@ pub enum HeaderMapError {
     Value(InvalidHeaderValue),
     /// There are more fields than a map holds.
     Capacity,
+    /// The decode budget discarded part of the section.
+    Incomplete,
 }
 
 impl std::fmt::Display for HeaderMapError {
@@ -35,6 +37,7 @@ impl std::fmt::Display for HeaderMapError {
         f.write_str(match self {
             Self::Name(_) => "a header map does not take the name of a field",
             Self::Value(_) => "a header map does not take the value of a field",
+            Self::Incomplete => "the field section exceeded the decode budget",
             Self::Capacity => "a header map does not hold so many fields",
         })
     }
@@ -48,7 +51,7 @@ where
         match self {
             Self::Name(error) => Some(error),
             Self::Value(error) => Some(error),
-            Self::Capacity => None,
+            Self::Capacity | Self::Incomplete => None,
         }
     }
 }
@@ -87,9 +90,7 @@ impl TryFrom<Headers<'_>> for HeaderMap {
 impl TryFrom<&HeaderList> for HeaderMap {
     type Error = HeaderMapError;
     fn try_from(fields: &HeaderList) -> Result<Self, Self::Error> {
-        if fields.is_oversized() {
-            return Err(HeaderMapError::Capacity);
-        }
+        let fields = fields.complete().ok_or(HeaderMapError::Incomplete)?;
         collect(fields.iter().filter(|field| !field.name.starts_with(b":")))
     }
 }
@@ -126,7 +127,7 @@ mod tests {
         assert!(!list.push(HeaderField::new(b"x", &[0; 256])));
         assert!(matches!(
             HeaderMap::try_from(&list),
-            Err(HeaderMapError::Capacity)
+            Err(HeaderMapError::Incomplete)
         ));
     }
 

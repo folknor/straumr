@@ -338,16 +338,17 @@ impl Connection<Server> {
             return self.refuse(stream, Rejection::TooManyStreams, end_stream);
         }
         let mut s = self.opening_stream(ServerStream::default(), end_stream);
-        let mapped = if self.list.is_oversized() {
-            let most = self.config.get_max_header_list_size();
-            Err(fields::over_budget(&self.list, &self.limits, most))
-        } else {
-            fields::map_request(
-                &self.list,
+        let mapped = match self.list.complete() {
+            None => {
+                let most = self.config.get_max_header_list_size();
+                Err(fields::over_budget(&self.list, &self.limits, most))
+            }
+            Some(section) => fields::map_request(
+                section,
                 end_stream,
                 self.config.connect_protocol,
                 &self.limits,
-            )
+            ),
         };
         let mapped = match mapped {
             Ok(request) => Admission::Accept(request),
@@ -397,10 +398,10 @@ impl Connection<Server> {
     /// are one dictionary, joined with commas (RFC 8941 section 3.2). A list
     /// that is not whole says nothing of it.
     fn field_priority(&self) -> PriorityParams {
-        if self.list.is_oversized() {
+        let Some(section) = self.list.complete() else {
             return PriorityParams::default();
-        }
-        let mut fields = self.list.iter().filter(|f| f.name == b"priority");
+        };
+        let mut fields = section.iter().filter(|f| f.name == b"priority");
         let Some(first) = fields.next() else {
             return PriorityParams::default();
         };

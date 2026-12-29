@@ -20,7 +20,10 @@ use crate::{
 };
 
 use super::error::{Malformed, Rejection};
-use crate::h2::hpack::{HeaderField, HeaderList, Measured};
+use crate::h2::{
+    hpack::{CompleteSection, HeaderField, HeaderList},
+    request_meta::Measured,
+};
 
 pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specific;
 use crate::fields::is_trailer_forbidden;
@@ -262,12 +265,12 @@ fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool
 /// `CONNECT` is written out as the `GET` it replaces (RFC 8441 section 5),
 /// since its target is a path, which HTTP/1.1 does not allow on `CONNECT`.
 pub(crate) fn map_request(
-    list: &HeaderList,
+    list: CompleteSection<'_>,
     end_stream: bool,
     extended: bool,
     limits: &Limits,
 ) -> Result<Mapped, Rejection> {
-    map(list, end_stream, extended, limits).map_err(|reason| match reason {
+    map(list.list(), end_stream, extended, limits).map_err(|reason| match reason {
         Malformed::Http(error) => refusal(error),
         reason => Rejection::Malformed(reason),
     })
@@ -524,7 +527,7 @@ impl From<crate::Status> for StatusField {
 
 /// Checks the leading `:status`, regular fields and response framing.
 pub(super) fn check_response(
-    list: &HeaderList,
+    list: CompleteSection<'_>,
     method: Kind,
 ) -> Result<(StatusField, ResponseFraming), Malformed> {
     let mut status = None;
@@ -989,7 +992,10 @@ mod tests {
                     assert_eq!(receive_trailers(&mut trailers, check).err(), want);
                 }
                 let response = list(&[OK, (b"a", value)]);
-                assert_eq!(check_response(&response, Kind::Get).err(), want);
+                assert_eq!(
+                    check_response(response.complete().unwrap(), Kind::Get).err(),
+                    want
+                );
                 let mut request = BASE.to_vec();
                 request.push((b"a", value));
                 assert_eq!(map(&request, true).err(), want);

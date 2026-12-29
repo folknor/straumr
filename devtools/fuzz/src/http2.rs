@@ -27,7 +27,10 @@ fn hpack(data: &[u8], marks: &mut Marks) {
         if decoder.decode(block, &mut list).is_err() {
             return;
         }
-        let size: usize = list.iter().map(|f| f.name.len() + f.value.len() + 32).sum();
+        let size: usize = list
+            .stored_prefix()
+            .map(|f| f.name.len() + f.value.len() + 32)
+            .sum();
         assert!(size <= BUDGET, "{size}");
         if !list.is_empty() {
             marks.reached("fields");

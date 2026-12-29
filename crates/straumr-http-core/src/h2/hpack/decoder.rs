@@ -5,9 +5,7 @@ use std::ops::Range;
 use super::int::Representation;
 use super::table::Lookup;
 use super::table::Table;
-use super::{
-    FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, METHOD_ROOM, NAME_ROOM, huffman, int,
-};
+use super::{FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, Summary, huffman, int};
 
 /// Where a decoded string's bytes are.
 enum Src<'b, 't> {
@@ -146,7 +144,17 @@ impl Decoder {
     /// changed part way. A list over its budget is not an error; see
     /// [`HeaderList::is_oversized`].
     pub fn decode(&mut self, block: &[u8], list: &mut HeaderList) -> Result<(), HpackError> {
+        self.decode_collect(block, list, Summary::empty())
+    }
+
+    pub(crate) fn decode_collect(
+        &mut self,
+        block: &[u8],
+        list: &mut HeaderList,
+        summary: Summary,
+    ) -> Result<(), HpackError> {
         list.clear();
+        list.summary = summary;
         // Even empty trailers are a field block (RFC 9113 section 4.3.1).
         if self.must_shrink_to.is_some()
             && !block
@@ -202,7 +210,7 @@ impl Decoder {
             let limit = remaining.max(table_limit).saturating_sub(FIELD_OVERHEAD);
             // Enough to recognise a lost field that the list remembers something of,
             // whatever is left.
-            let name_room = limit.max(NAME_ROOM);
+            let name_room = limit.max(list.summary.name_room());
             let decoded = if name_index == 0 {
                 string(block, &mut pos, scratch, name_room)?
             } else {
@@ -222,8 +230,8 @@ impl Decoder {
             let named = decoded.complete(scratch);
             let name = decoded.source;
             let mut value_room = limit.saturating_sub(name_len);
-            if named && name.bytes(scratch) == b":method" {
-                value_room = value_room.max(METHOD_ROOM);
+            if named {
+                value_room = value_room.max(list.summary.value_room(name.bytes(scratch)));
             }
             let DecodedString {
                 source: value,
@@ -235,7 +243,7 @@ impl Decoder {
                 // there may only be a prefix in scratch.
                 list.account(super::field_size(name_len, value_len));
                 let name = named.then(|| name.bytes(scratch));
-                list.lose(name, value.bytes(scratch), value_len);
+                list.summary.lose(name, value.bytes(scratch), value_len);
                 if index_it {
                     table.clear();
                 }
@@ -302,8 +310,11 @@ fn string<'b, 't>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::Measured;
     use super::*;
+    use crate::{
+        h2::request_meta::{Measured, NAME_ROOM},
+        tuning::METHOD_ROOM,
+    };
 
     #[test]
     fn oversized_huffman_literals_bound_scratch_and_keep_table_in_step() {
@@ -419,7 +430,9 @@ mod tests {
                                 .expect("valid HPACK table size"),
                         );
                         let mut list = HeaderList::new(0);
-                        decoder.decode(&block, &mut list).unwrap();
+                        decoder
+                            .decode_collect(&block, &mut list, Summary::request())
+                            .unwrap();
                         assert!(list.is_oversized() && list.is_empty());
                         let found = list.method().unwrap();
                         assert_eq!((found.len, found.bytes), (first.len(), bytes));
@@ -434,7 +447,9 @@ mod tests {
                         };
                         assert_eq!(decoder.table_size(), held);
                         // The next section knows nothing of it.
-                        decoder.decode(b"", &mut list).unwrap();
+                        decoder
+                            .decode_collect(b"", &mut list, Summary::request())
+                            .unwrap();
                         assert!(list.method().is_none());
                         assert_eq!(lengths(&list), [None; 3]);
                     }
@@ -450,7 +465,7 @@ mod tests {
         let host = |n| literal(None, b":authority", &vec![b'h'; n], false);
         let block = [host(5), host(54)].concat();
         Decoder::new(crate::h2::hpack::TableSize::ZERO)
-            .decode(&block, &mut list)
+            .decode_collect(&block, &mut list, Summary::request())
             .unwrap();
         assert_eq!((list.len(), list.is_oversized()), (1, true));
         assert_eq!(lengths(&list), [None, Some(5), None]);
@@ -465,7 +480,7 @@ mod tests {
                 let mut list = HeaderList::new(0);
                 let block = literal(None, name, &[b'a'; 54], coded);
                 Decoder::new(crate::h2::hpack::TableSize::ZERO)
-                    .decode(&block, &mut list)
+                    .decode_collect(&block, &mut list, Summary::request())
                     .unwrap();
                 assert_eq!(list.size(), name.len() + 54 + FIELD_OVERHEAD);
                 assert!(list.method().is_none());
@@ -487,9 +502,13 @@ mod tests {
                 Decoder::new(crate::h2::hpack::TableSize::new(64).expect("valid HPACK table size"));
             let mut list = HeaderList::new(0);
             let seed = literal(None, b":protocol", b"x", false);
-            decoder.decode(&seed, &mut list).unwrap();
+            decoder
+                .decode_collect(&seed, &mut list, Summary::request())
+                .unwrap();
             assert_eq!(decoder.table_size(), 42);
-            decoder.decode(&block, &mut list).unwrap();
+            decoder
+                .decode_collect(&block, &mut list, Summary::request())
+                .unwrap();
             assert!(list.is_empty());
             assert_eq!(lengths(&list), [None, None, Some(len)]);
             assert_eq!(decoder.table_size(), held);

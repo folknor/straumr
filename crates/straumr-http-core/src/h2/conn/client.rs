@@ -73,10 +73,10 @@ impl Connection<Client> {
             self.end_peer(stream);
             return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
         }
-        if self.list.is_oversized() {
+        let Some(section) = self.list.complete() else {
             return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
-        }
-        let (status, framing) = match fields::check_response(&self.list, s.method) {
+        };
+        let (status, framing) = match fields::check_response(section, s.method) {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };

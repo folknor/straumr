@@ -2876,7 +2876,15 @@ impl<R: Role> Connection<R> {
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
         self.decoder
-            .decode(&self.block, &mut self.list)
+            .decode_collect(
+                &self.block,
+                &mut self.list,
+                if !R::CLIENT && !self.streams.contains_key(&stream.value()) {
+                    super::request_meta::Summary::request()
+                } else {
+                    super::request_meta::Summary::empty()
+                },
+            )
             .map_err(ConnErrorKind::Hpack)?;
         let identity = self.identity(stream);
         if identity == Identity::Excluded {

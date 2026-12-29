@@ -87,18 +87,6 @@ Put the pinned body range, decoder and trailer scanner behind one receive operat
 
 # Requests and responses in HTTP/2
 
-## MSG-055 - An incomplete field list looks like a complete one
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Return a complete section or an oversized summary. Today HeaderList::iter and get expose a stored prefix in either case, and every semantic consumer must remember is_oversized. `../http_types.rs::TryFrom<&HeaderList>` explicitly refuses incomplete lists. Make completeness a prerequisite for that conversion and for field_priority, response validation and forwarding. Distinguish received accounting size from visible fields after retain filters trailers. Keep the connection fatal on an HPACK error, since a partly changed table cannot be rolled back by clearing the list.
-
-## MSG-056 - The decoder of HPACK knows the fields of a request
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`hpack/mod.rs` knows LostMethod, FirstMethod, Measured, Lost, NAME_ROOM, :path, :authority and :protocol. decoder.rs gives :method extra Huffman room. Their only HTTP use is to recover enough of an oversized request for `fields::over_budget` and OversizedHead::new. Responses and trailers pay for this request-specific knowledge too. Make decoding report complete fields or measured names and values to a bounded collector. Give a server request collector ownership of which prefixes and lengths it needs, including how much text to preserve. Keep table insertion, eviction, integer and Huffman validation running through the entire block even after the list is full. Keep the existing bounded scratch and dynamic-name reuse. A collector must never require expanding every oversized string.
-
 # Streams and connections of HTTP/2
 
 ## MSG-078 - One module owns every part of a connection
