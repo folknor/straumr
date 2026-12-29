@@ -381,6 +381,10 @@ mod tests {
     use super::*;
     use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
     use proptest::prelude::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     fn map(fields: &[&'static str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -419,7 +423,7 @@ mod tests {
 
     #[test]
     fn which_coding_is_undone() {
-        for advertised in ACCEPTED_CODINGS.split(',').map(str::trim) {
+        for advertised in advertised_codings() {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, HeaderValue::from_str(advertised).unwrap());
             let mut decoded = reader(
@@ -638,36 +642,148 @@ mod tests {
             );
         }
     }
+    fn gzip_member(plain: &[u8]) -> Vec<u8> {
+        let mut deflate = zlib_rs::Deflate::new(6, false, 15);
+        let mut packed = vec![0; plain.len() + 100];
+        deflate
+            .compress(plain, &mut packed, zlib_rs::DeflateFlush::Finish)
+            .unwrap();
+        packed.truncate(usize::try_from(deflate.total_out()).unwrap());
+        [
+            &EMPTY_GZIP[..10],
+            &packed,
+            &crc32fast::hash(plain).to_le_bytes(),
+            &u32::try_from(plain.len()).unwrap().to_le_bytes(),
+        ]
+        .concat()
+    }
+
     proptest! {
         /// Long matches, so there is output without input, and output that fills the buffer.
         #[test]
         fn gzip_gives_all_of_it(plain in prop::collection::vec((any::<u8>(), 1usize..900), 0..12), size in 1usize..700) {
             let plain: Vec<u8> = plain.into_iter().flat_map(|(byte, n)| std::iter::repeat_n(byte, n)).collect();
-            let mut deflate = zlib_rs::Deflate::new(6, false, 15);
-            let mut packed = vec![0; plain.len() + 100];
-            deflate.compress(&plain, &mut packed, zlib_rs::DeflateFlush::Finish).unwrap();
-            packed.truncate(usize::try_from(deflate.total_out()).unwrap());
-            let member = [
-                &EMPTY_GZIP[..10],
-                &packed,
-                &crc32fast::hash(&plain).to_le_bytes(),
-                &u32::try_from(plain.len()).unwrap().to_le_bytes(),
-            ].concat();
+            let member = gzip_member(&plain);
             prop_assert_eq!(gunzip(&member, size), (plain, Ok(())));
         }
     }
+
+    struct Counted {
+        input: Cursor<Vec<u8>>,
+        consumed: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Counted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            out: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = ready!(Pin::new(&mut self.input).poll_read(cx, out))?;
+            self.consumed.fetch_add(n, Ordering::Relaxed);
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    fn advertised_codings() -> impl Iterator<Item = &'static str> {
+        ACCEPTED_CODINGS.split(',').map(str::trim)
+    }
+
+    fn encode_run(coding: &str, plain: &[u8]) -> Vec<u8> {
+        match ContentCoding::parse(coding).unwrap() {
+            ContentCoding::Gzip => gzip_member(plain),
+            ContentCoding::Br => {
+                use async_compression::futures::bufread::BrotliEncoder;
+                let mut encoder = BrotliEncoder::new(Cursor::new(plain));
+                let mut packed = Vec::new();
+                block_on(encoder.read_to_end(&mut packed)).unwrap();
+                packed
+            }
+            ContentCoding::Zstd => {
+                // Single segment, two-byte content size biased by 256, one final RLE block.
+                let size = u16::try_from(plain.len() - 256).unwrap();
+                let block = (u32::try_from(plain.len()).unwrap() << 3) | 3;
+                [
+                    &b"\x28\xb5\x2f\xfd\x60"[..],
+                    &size.to_le_bytes(),
+                    &block.to_le_bytes()[..3],
+                    &plain[..1],
+                ]
+                .concat()
+            }
+            ContentCoding::Identity => panic!("identity advertised for decoding"),
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         #[test]
-        fn arbitrary_codings_are_bounded(bytes in prop::collection::vec(any::<u8>(),0..128), split in 1usize..128) {
-            for coding in ["gzip","br","zstd"] {
-                let mut h = HeaderMap::new();
-                h.insert(CONTENT_ENCODING,HeaderValue::from_static(coding));
-                let source = bounded(Box::new(Cursor::new(bytes.clone())),WireBytes(split as u64));
-                let mut stream = reader(&mut h,source,connection()).take(4096);
-                let mut output = Vec::new();
-                drop(block_on(stream.read_to_end(&mut output)));
-                prop_assert!(output.len()<=4096);
+        fn arbitrary_codings_are_bounded(bytes in prop::collection::vec(any::<u8>(), 0..128), limit in 0usize..128) {
+            for coding in advertised_codings() {
+                let consumed = Arc::new(AtomicUsize::new(0));
+                let input = Counted {
+                    input: Cursor::new(bytes.clone()),
+                    consumed: Arc::clone(&consumed),
+                };
+                let source = bounded(Box::new(input), WireBytes(limit as u64));
+                let mut stream = reader(&mut map(&[coding]), source, connection()).take(4096);
+                let end = block_on(stream.read_to_end(&mut Vec::new()))
+                    .map_err(|e| Error::from_body(e).kind());
+                // The entire cursor fits in the initial fill, before any codec can reject it.
+                prop_assert_eq!(consumed.load(Ordering::Relaxed), bytes.len().min(limit + 1), "{}", coding);
+                let over = Err(ErrorKind::Limit(LimitKind::WireBody));
+                if bytes.len() > limit {
+                    prop_assert_eq!(end, over, "{}", coding);
+                } else {
+                    prop_assert_ne!(end, over, "{}", coding);
+                }
+            }
+        }
+
+        #[test]
+        fn expanding_codings_obey_the_decoded_budget(byte in any::<u8>(), len in 256usize..4096, cut in 0usize..4096) {
+            use crate::limits::{BodyBudget, BodyFailure};
+
+            let plain = vec![byte; len];
+            for coding in advertised_codings() {
+                let packed = encode_run(coding, &plain);
+                prop_assert!(packed.len() < len);
+                let wire = WireBytes(packed.len() as u64);
+                for limit in [len, cut % len] {
+                    let source = bounded(Box::new(Cursor::new(packed.clone())), wire);
+                    let mut stream = reader(&mut map(&[coding]), source, connection());
+                    let mut budget = BodyBudget::new(DecodedBytes(limit as u64), None, BufferedBytes(u64::MAX));
+                    let mut buf = [0; 127];
+                    let mut delivered = 0;
+                    loop {
+                        let max = budget.probe().min(buf.len());
+                        let n = block_on(stream.read(&mut buf[..max])).unwrap();
+                        let accepted = budget.accept(n);
+                        if delivered + n > limit {
+                            prop_assert_eq!(delivered + n, limit + 1);
+                            prop_assert_eq!(accepted, Err(BodyFailure::Limit(LimitKind::DecodedBody)), "{}", coding);
+                            break;
+                        }
+                        prop_assert_eq!(accepted, Ok(()), "{}", coding);
+                        if n == 0 {
+                            prop_assert_eq!(delivered, len, "{}", coding);
+                            break;
+                        }
+                        prop_assert_eq!(&buf[..n], &plain[delivered..delivered + n], "{}", coding);
+                        delivered += n;
+                    }
+                }
+
+                // Cross the wire limit on the last byte after many separate reads.
+                let steps = Steps {
+                    bytes: packed.into_iter(),
+                    waited: false,
+                    cut: false,
+                };
+                let source = bounded(Box::new(steps), WireBytes(wire.0 - 1));
+                let mut stream = reader(&mut map(&[coding]), source, connection());
+                let error = block_on(stream.read_to_end(&mut Vec::new())).unwrap_err();
+                prop_assert_eq!(Error::from_body(error).kind(), ErrorKind::Limit(LimitKind::WireBody), "{}", coding);
             }
         }
     }
