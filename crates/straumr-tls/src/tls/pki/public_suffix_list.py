@@ -6,17 +6,15 @@ matcher in public_suffix.rs are ours. Only the ICANN section is used: a
 wildcard over a private-section suffix (github.io, herokuapp.com) is how
 those operators serve their own subdomains, and browsers accept it.
 
-Download the list at one commit, and name that commit and its date (UTC):
+Use a local publicsuffix/list repository. Review the three unique counts
+(exact, wildcard, exception) and the commit date independently before updating:
 
-    gh api -H "Accept: application/vnd.github.raw" \
-        "repos/publicsuffix/list/contents/public_suffix_list.dat?ref=REVISION" \
-        > public_suffix_list.dat
     python3 -I crates/straumr-tls/src/tls/pki/public_suffix_list.py \
-        --revision REVISION --date YYYY-MM-DD public_suffix_list.dat
+        --repository PATH --revision REVISION --date YYYY-MM-DD \
+        --counts EXACT WILDCARD EXCEPTION public_suffix_list.dat
 
-This rewrites the table beside the script and the source lines in the crate's
-NOTICE. Nothing here can tell whether the input is that of the commit, so take
-both from the same download. Use `--check public_suffix_list.dat` with the
+The input must be byte-identical to the file at that commit. The updater
+runs the Rust suffix tests through brokkr. Use --check with the
 recorded input to verify both files. Nothing is fetched when the crate builds
 or runs. The input is not vendored, so the gate cannot regenerate the table; a
 test in public_suffix.rs holds the header and the NOTICE to the same revision,
@@ -29,7 +27,11 @@ import hashlib
 import pathlib
 import re
 import sys
+import subprocess
+import tempfile
+import os
 
+MIN_EXACT_RULES = 1000
 BEGIN = "// ===BEGIN ICANN DOMAINS==="
 END = "// ===END ICANN DOMAINS==="
 TABLE = pathlib.Path(__file__).resolve().with_suffix(".rs")
@@ -45,6 +47,8 @@ def ascii_name(rule):
             labels.append(label)
         else:
             labels.append("xn--" + label.encode("punycode").decode("ascii"))
+    if not all(re.fullmatch(r"[a-z0-9_-]+", label) for label in labels):
+        sys.exit(f"invalid suffix {rule!r}")
     return ".".join(labels)
 
 
@@ -56,25 +60,77 @@ def recorded(key):
     return found[1]
 
 
+def normalized(path):
+    return path.read_bytes().replace(b"\r\n", b"\n")
+
+
+def replace_pair(outputs, validate):
+    """Stage replacements and backups beside their destinations."""
+    staged, backups, replaced = {}, {}, []
+    try:
+        for path, data in outputs.items():
+            for files, content in ((staged, data), (backups, path.read_bytes())):
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                    files[path] = pathlib.Path(stream.name)
+                    stream.write(content)
+                files[path].chmod(path.stat().st_mode & 0o777)
+        try:
+            for path in outputs:
+                os.replace(staged[path], path)
+                replaced.append(path)
+            for path, data in outputs.items():
+                if path.read_bytes() != data:
+                    raise OSError(f"failed to verify {path}")
+            validate()
+        except BaseException:
+            for path in reversed(replaced):
+                backup = backups.pop(path)
+                try:
+                    os.replace(backup, path)
+                except OSError as error:
+                    print(f"restore {path} from {backup}: {error}", file=sys.stderr)
+            raise
+    finally:
+        for path in (*staged.values(), *backups.values()):
+            path.unlink(missing_ok=True)
+
+
+def check_labels():
+    subprocess.run(["brokkr", "test", "--debug", "-p", "straumr-tls", "public_suffix"],
+                   cwd=TABLE.parents[3], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", type=pathlib.Path)
     parser.add_argument("--check", action="store_true", help="compare with the checked-in files")
+    parser.add_argument("--repository", type=pathlib.Path)
+    parser.add_argument("--counts", nargs=3, type=int)
     parser.add_argument("--revision", help="commit of publicsuffix/list that the input is from")
     parser.add_argument("--date", type=datetime.date.fromisoformat, help="date of that commit")
     args = parser.parse_args()
     if args.check:
-        if args.revision or args.date:
+        if args.revision or args.date or args.repository or args.counts:
             parser.error("--check takes the revision and the date from the table")
         revision, date = recorded("revision"), recorded("date")
     else:
         if not (args.revision and args.date):
             parser.error("name the --revision and the --date of the input")
         revision, date = args.revision, args.date.isoformat()
-        if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            parser.error("the revision is not a full commit hash")
+        if not args.repository or not args.counts:
+            parser.error("supply --repository and the three reviewed --counts")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        parser.error("the revision is not a full commit hash")
+    datetime.date.fromisoformat(date)
     raw = args.input.read_bytes()
+    if not args.check:
+        git = ["git", "--no-replace-objects", "-C", str(args.repository), "show"]
+        if subprocess.check_output([*git, revision + ":public_suffix_list.dat"]) != raw:
+            parser.error("input differs from the requested commit")
+        stamp = int(subprocess.check_output([*git, "-s", "--format=%ct", revision]))
+        if datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).date() != args.date:
+            parser.error("date differs from the requested commit")
     text = raw.decode("utf-8")
     lines = text.splitlines()
     notice = []
@@ -87,6 +143,8 @@ def main():
         end = lines.index(END)
     except ValueError:
         sys.exit("ICANN section markers not found")
+    if start >= end or lines.count(BEGIN) != 1 or lines.count(END) != 1:
+        parser.error("expected one ordered ICANN section")
     exact, wildcard, exception = set(), set(), set()
     for line in lines[start + 1 : end]:
         line = line.strip()
@@ -101,7 +159,10 @@ def main():
             sys.exit(f"unsupported rule {rule!r}")
         else:
             exact.add(ascii_name(rule))
-    if len(exact) < 1000:
+    counts = [len(exact), len(wildcard), len(exception)]
+    if args.counts and counts != args.counts:
+        parser.error(f"reviewed counts differ from {counts}")
+    if len(exact) < MIN_EXACT_RULES:
         sys.exit("implausibly few rules; wrong input?")
 
     def table(name, doc, items):
@@ -130,15 +191,16 @@ def main():
     checksum = hashlib.sha256(data.encode()).hexdigest()
     generated = f"{header}\n// Table SHA-256: {checksum}\n\n{data}"
     source = rf"\g<1>commit {revision} of {date}, input SHA-256\n{digest}."
-    notice, found = SOURCE.subn(source, NOTICE.read_bytes().decode("utf-8"))
+    notice, found = SOURCE.subn(source, normalized(NOTICE).decode("utf-8"))
     if found != 1:
         sys.exit(f"expected one source of the list in {NOTICE.name}, found {found}")
-    # Every check is behind us, so a refused input changes neither file.
-    for path, text in ((TABLE, generated), (NOTICE, notice)):
-        if not args.check:
-            path.write_bytes(text.encode("utf-8"))
-        elif path.read_bytes() != text.encode("utf-8"):
-            sys.exit(f"{path.name} differs from the generated one")
+    outputs = {TABLE: generated.encode(), NOTICE: notice.encode()}
+    if args.check:
+        for path, data in outputs.items():
+            if normalized(path) != data:
+                sys.exit(f"{path.name} differs from the generated one")
+    else:
+        replace_pair(outputs, check_labels)
 
 
 if __name__ == "__main__":

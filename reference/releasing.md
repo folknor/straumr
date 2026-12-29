@@ -55,9 +55,12 @@ out of the packages. A normal or build dependency cannot use this exception.
    Review both TLS data sources for every release. Compare the revision and the
    date of the list at the head of `crates/straumr-tls/src/tls/pki/public_suffix_list.rs`
    with upstream HEAD. Record both commit dates and revisions in the release
-   review. For an update, `public_suffix_list.py` beside it says how to download the
-   list at a commit. Given the revision and the date of that commit, it writes the
-   table and the lines in the crate's `NOTICE`. Then run the suffix check below.
+   review. For an update, follow `public_suffix_list.py` beside the table.
+   Review the exact, wildcard and exception counts. Supply those counts, a
+   local publicsuffix/list repository, the revision, its UTC commit date and
+   the raw list. The updater compares the source bytes to the commit, writes
+   the table and NOTICE and runs the Rust suffix tests. Then run the suffix
+   check below.
    Compare the locked
    `webpki-root-certs` version and publication date with the latest non-yanked
    release on crates.io. Record the versions, dates and reasons for retaining

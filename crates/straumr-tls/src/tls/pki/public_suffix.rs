@@ -74,6 +74,9 @@ mod tests {
     fn tables_are_sorted_for_binary_search() {
         for table in [list::EXACT, list::WILDCARD, list::EXCEPTION] {
             assert!(table.windows(2).all(|w| w[0] < w[1]));
+            for &rule in table {
+                assert_eq!(dns(rule).as_str(), rule);
+            }
         }
     }
 
@@ -103,14 +106,20 @@ mod tests {
         let revision = header("// publicsuffix/list revision:");
         let date = header("// publicsuffix/list date:");
         let digest = header("// Input SHA-256:");
-        assert_eq!(revision.len(), 40);
-        assert_eq!(digest.len(), 64);
-        let notice = include_str!("../../../NOTICE");
-        assert!(
-            notice.contains(&format!("commit {revision} of {date},")),
-            "NOTICE revision and date"
+        for (value, length) in [(revision, 40), (digest, 64)] {
+            assert_eq!(value.len(), length);
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+        }
+        let record = format!(
+            "file public_suffix_list.dat,\ncommit {revision} of {date}, input SHA-256\n{digest}."
         );
-        assert!(notice.contains(digest), "NOTICE digest");
+        let notice = include_str!("../../../NOTICE").replace("\r\n", "\n");
+        assert_eq!(notice.matches("file public_suffix_list.dat,").count(), 1);
+        assert_eq!(notice.matches(&record).count(), 1);
     }
 
     #[cfg(not(feature = "public-suffix"))]

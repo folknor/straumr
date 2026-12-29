@@ -438,15 +438,3 @@ Break the dependency in both directions between system and PKI. `system/staples.
 Group each OS binding with its pure decision module, using symmetric names for Windows and macOS. Keep the pure parts buildable on every test host. Split `system/mod.rs` into backend selection, extra-root admission and native failures. Keep fake-machine tests of path shape, verdict precedence and supplied trust independent of OS integration tests. The tests directly constructing raw paths should remain at the raw-to-checked boundary.
 
 # The public suffix list
-
-## CERT-098 - Two records say where the suffix data came from
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Suffix data has two provenance records by design.** `public_suffix_list.py` writes the Rust header and the crate NOTICE for different audiences. `public_suffix.rs::provenance_agrees_with_notice` hashes normalized table data and checks revision/date and digest in separate substring searches. The generator's external `--check` compares both files byte for byte, requires the original unvendored input and trusts the recorded revision/date. The release guide calls for that check. Match a single NOTICE record and validate the hash syntax. Have the update job verify the input against the requested revision. A local digest alone cannot prove origin.
-
-## CERT-099 - Regenerating the suffix data depends on line endings and the host
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Suffix regeneration has host assumptions.** The Rust test normalizes CRLF, while the generator's NOTICE regex requires LF in raw decoded bytes and its comparison is byte exact. A CRLF checkout can therefore pass the Rust normalization and fail regeneration. Enforce LF for both generated targets in attributes or normalize consistently. Python lowercase plus per-label punycode and runtime UTS 46 in `src/ident.rs` are separate transformations. No mismatch in the recorded list was established. Check generated labels against the Rust parser in the update job and test both line endings. The 1,000 exact-rule plausibility threshold is local to the script. Name it with the input policy and check section order and all three table counts against reviewed update metadata. The two writes are sequential after validation, so an I/O error on NOTICE can leave only the table updated. Stage both in the updater's own checkout beside their destinations, handle replacement failure explicitly and verify the pair afterward. No build-time fetch is needed.
