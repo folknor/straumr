@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use straumr_http::*;
-use straumr_test_support::{Peer, patience, read_head};
+use straumr_test_support::{HandClock, Peer, patience, read_head, watched};
 
 /// Of one read and one write of a server here, and of a whole call.
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
@@ -215,28 +215,39 @@ fn the_second_attempt_takes_no_connection_that_was_idle_at_the_first() {
 /// The error is that of the second attempt, and speaks for both.
 #[test]
 fn a_second_attempt_that_fails_is_the_last() {
+    const HEAD: Duration = Duration::from_secs(1);
     for silent in [false, true] {
-        let origin = Origin::new(vec![
-            stale(b""),
-            Box::new(move |s| {
-                read_head(s);
-                if silent {
-                    drop(io::copy(s, &mut io::sink()));
-                }
-            }),
-        ]);
-        let client = origin.client();
-        warm(&client, &origin.url);
-        let mut request = client.get(&origin.url);
-        if silent {
-            request = request.edit(|r| r.head_timeout = Some(Duration::from_millis(50)));
-        }
-        let error = request.send().err().unwrap();
-        assert_eq!(error.kind() == ErrorKind::HeadTimeout, silent);
-        assert_eq!(error.connection_reused(), Some(false));
-        assert_eq!(error.lost_attempts().len(), 1);
-        assert_eq!(error.lost_attempts()[0].connection_reused(), Some(true));
-        origin.done(client, 2);
+        watched(patience(), move || {
+            let clock = HandClock::new();
+            let second = Arc::clone(&clock);
+            let origin = Origin::new(vec![
+                stale(b""),
+                Box::new(move |s| {
+                    read_head(s);
+                    if silent {
+                        // Neither the pooled attempt nor the new dial spends any head time.
+                        second.advance(HEAD);
+                        drop(io::copy(s, &mut io::sink()));
+                    }
+                }),
+            ]);
+            let client = BlockingClient::new(Config {
+                clock: Some(clock.handle()),
+                total_timeout: HEAD * 2,
+                ..origin.config()
+            });
+            warm(&client, &origin.url);
+            let mut request = client.get(&origin.url);
+            if silent {
+                request = request.edit(|r| r.head_timeout = Some(HEAD));
+            }
+            let error = request.send().err().unwrap();
+            assert_eq!(error.kind() == ErrorKind::HeadTimeout, silent);
+            assert_eq!(error.connection_reused(), Some(false));
+            assert_eq!(error.lost_attempts().len(), 1);
+            assert_eq!(error.lost_attempts()[0].connection_reused(), Some(true));
+            origin.done(client, 2);
+        });
     }
     // Nobody listens any more. The request may have been acted on all the same.
     let origin = Origin::new(vec![stale(b"")]);
@@ -470,7 +481,7 @@ fn a_caller_that_hears_late_of_a_loss_uses_the_connection_there_is() {
 #[test]
 fn both_attempts_share_one_total() {
     const SHARE: Duration = Duration::from_secs(6);
-    let clock = straumr_test_support::HandClock::new();
+    let clock = HandClock::new();
     let [first, second] = [(); 2].map(|()| Arc::clone(&clock));
     let origin = Origin::new(vec![
         Box::new(move |s| {

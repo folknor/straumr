@@ -15,7 +15,7 @@ use straumr_http::{
     Client, Config, Connect, ConnectStage, Connector, Error, ErrorKind, ProtocolPolicy, Request,
     Resolve, Resolver, Target, socket::DialError,
 };
-use straumr_test_support::{ClosedPort, join_woken, patience, woken_within};
+use straumr_test_support::{ClosedPort, HandClock, join_woken, patience, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -130,24 +130,62 @@ async fn a_failure_that_two_share() {
     );
 }
 
-/// Nobody knows what would have become of it, and only its caller hears of it.
+/// The same deadline ends both waits. Only a dial that sees it before its caller
+/// gives up can report a failure.
 async fn a_dial_that_is_given_up() {
-    let connector = failing();
-    let client = client(|config| {
-        config.connector = Arc::<Fails>::clone(&connector);
-        config.total_timeout = Duration::from_millis(50);
-    });
-    let error = client.send(get("http://a.test/")).await.err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::TotalTimeout);
-    let given = connector.given.lock().unwrap().clone();
-    assert_eq!(error.connection().into_iter().collect::<Vec<_>>(), given);
-    // Whether the connector was seen to run out of time first is a matter of the moment.
-    for event in told() {
-        assert!(
-            matches!(event, Event::HttpDialFailed { connection, cause: HttpFailure::Timeout, .. }
-                if given == [connection]),
-            "{event:?}"
-        );
+    const TOTAL: Duration = Duration::from_secs(1);
+
+    struct ExpiresDuringPoll(Arc<Fails>, Arc<HandClock>);
+    impl Connector for ExpiresDuringPoll {
+        fn connect(&self, target: Target) -> Connect<'_> {
+            let pending = self.0.connect(target);
+            Box::pin(async move {
+                // The caller already checked the total at the start of this poll.
+                self.1.advance(TOTAL);
+                pending.await
+            })
+        }
+    }
+
+    for dial_first in [false, true] {
+        let clock = HandClock::new();
+        let connector = failing();
+        let client = client(|config| {
+            config.clock = Some(clock.handle());
+            config.total_timeout = TOTAL;
+            config.connector = if dial_first {
+                Arc::new(ExpiresDuringPoll(
+                    Arc::clone(&connector),
+                    Arc::clone(&clock),
+                ))
+            } else {
+                Arc::<Fails>::clone(&connector)
+            };
+        });
+        let mut send = Box::pin(woken_within(patience(), client.send(get("http://a.test/"))));
+        if !dial_first {
+            // Let the caller see the deadline at the start of the next poll.
+            assert!(futures_lite::future::poll_once(&mut send).await.is_none());
+            assert_eq!(connector.given.lock().unwrap().len(), 1);
+            clock.advance(TOTAL);
+        }
+        let error = send.await.unwrap().err().unwrap();
+        let [connection] = connector.given.lock().unwrap()[..] else {
+            panic!("expected one dial")
+        };
+        assert_eq!(error.kind(), ErrorKind::TotalTimeout);
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
+        assert_eq!(error.connection(), Some(connection));
+        if dial_first {
+            let failed = Event::HttpDialFailed {
+                connection,
+                stage: Some(Stage::Connector),
+                cause: HttpFailure::Timeout,
+            };
+            assert_eq!(told(), [failed]);
+        } else {
+            assert_eq!(told(), []);
+        }
     }
 }
 
