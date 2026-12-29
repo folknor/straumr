@@ -83,6 +83,8 @@ thread_local! {
 /// The sleeps that are waited for. No waker is cloned, woken or dropped under the lock: it is
 /// the code of an executor.
 struct Timers {
+    #[cfg(test)]
+    thread: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
     state: TimersLock<State>,
     changed: Signal,
     spawn: Spawn,
@@ -121,6 +123,8 @@ enum Keeper {
 impl Timers {
     const fn new(spawn: Spawn) -> Self {
         Self {
+            #[cfg(test)]
+            thread: std::sync::Mutex::new(None),
             state: TimersLock::new(State {
                 due: BTreeMap::new(),
                 ids: 0,
@@ -333,7 +337,6 @@ mod tests {
     use futures_lite::future::{block_on, poll_once};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
-        pin::pin,
         sync::{
             atomic::{AtomicUsize, Ordering},
             mpsc,
@@ -346,8 +349,10 @@ mod tests {
     /// For a sleep that is not to end in a test, however patient that is.
     const BEYOND: Duration = Duration::from_secs(3600);
 
-    fn threads(run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-        thread::Builder::new().spawn(run).map(drop)
+    fn threads(service: &'static Timers, run: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        let handle = thread::Builder::new().spawn(run)?;
+        assert!(service.thread.lock().unwrap().replace(handle).is_none());
+        Ok(())
     }
 
     // SystemSleep needs a static registration table. Each test owns one
@@ -357,20 +362,22 @@ mod tests {
         fn drop(&mut self) {
             let mut state = self.0.state.lock();
             state.stop = true;
-            let running = state.keeper == Keeper::Running;
             drop(state);
             self.0.changed.notify_one();
-            if running && !thread::panicking() {
-                straumr_test_wait::eventually("timer thread to exit", || {
-                    self.0.state.lock().keeper == Keeper::None
-                });
+            let keeper = self.0.thread.lock().unwrap().take();
+            if let Some(keeper) = keeper {
+                straumr_test_wait::joined("private timer keeper", patience(), keeper);
             }
         }
     }
 
     fn register(timers: &'static Timers, waker: Waker) {
+        let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
+        trigger(timers, sleep.as_mut(), waker);
+    }
+
+    fn trigger(timers: &'static Timers, mut sleep: Pin<&mut SystemSleep>, waker: Waker) {
         // Register far ahead, then advance just this registration to due.
-        let mut sleep = pin!(SystemSleep::on(timers, Instant::now() + BEYOND));
         assert!(
             sleep
                 .as_mut()
@@ -387,7 +394,7 @@ mod tests {
 
     #[test]
     fn sleeps_end_each_at_its_time_and_not_too_early() {
-        static SERVICE: Timers = Timers::new(threads);
+        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
         let timers = &SERVICE;
         let _stop = Stop(timers);
         let start = Instant::now();
@@ -411,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_sleep_that_is_dropped_leaves_nothing() {
-        static SERVICE: Timers = Timers::new(threads);
+        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
         let timers = &SERVICE;
         let _stop = Stop(timers);
         let mut sleep = Box::pin(SystemSleep::on(timers, Instant::now() + BEYOND));
@@ -432,7 +439,7 @@ mod tests {
                 panic!("a waker of a test");
             }
         }
-        static SERVICE: Timers = Timers::new(threads);
+        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
         let timers = &SERVICE;
         let _stop = Stop(timers);
         let (tx, rx) = mpsc::channel();
@@ -478,7 +485,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        static SERVICE: Timers = Timers::new(threads);
+        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
         let timers = &SERVICE;
         let _stop = Stop(timers);
         timers.state.lock().keeper = Keeper::Running;
@@ -498,7 +505,7 @@ mod tests {
             if ASKED.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            threads(run)
+            threads(&SERVICE, run)
         }
         static SERVICE: Timers = Timers::new(late);
         let timers = &SERVICE;
@@ -537,7 +544,7 @@ mod tests {
     #[test]
     fn a_sleep_that_comes_while_the_thread_starts_is_not_forgotten() {
         static SERVICE: Timers = Timers::new(|run| {
-            threads(run)?;
+            threads(&SERVICE, run)?;
             assert_eq!(SERVICE.state.lock().keeper, Keeper::Starting);
             let mut sleep = Box::pin(SystemSleep::on(&SERVICE, Instant::now() + BEYOND));
             struct Told(mpsc::Sender<()>);
@@ -564,8 +571,17 @@ mod tests {
         let mut late = Box::pin(SystemSleep::on(&SERVICE, Instant::now() + BEYOND));
         assert!(block_on(poll_once(&mut late)).is_none());
         let mut early = EARLY.lock().unwrap().take().unwrap();
-        assert!(block_on(poll_once(&mut early)).is_none());
-        assert!(early.key.is_some());
+        struct Ready(mpsc::Sender<()>);
+        impl Wake for Ready {
+            fn wake(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (send, heard) = mpsc::channel();
+        trigger(&SERVICE, early.as_mut(), Waker::from(Arc::new(Ready(send))));
+        heard.recv_timeout(patience()).unwrap();
+        early.at = Instant::now();
+        assert!(block_on(poll_once(&mut early)).is_some());
     }
 
     /// A task may run inside its wake.
@@ -578,7 +594,7 @@ mod tests {
                 self.1.send(()).unwrap();
             }
         }
-        static SERVICE: Timers = Timers::new(threads);
+        static SERVICE: Timers = Timers::new(|run| threads(&SERVICE, run));
         let timers = &SERVICE;
         let _stop = Stop(timers);
         let (tx, rx) = mpsc::channel();
@@ -603,5 +619,12 @@ mod tests {
         assert_eq!(unix_time(epoch - tick), None);
         assert_eq!(unix_time(epoch), Some(Duration::ZERO));
         assert_eq!(unix_time(epoch + tick), Some(tick));
+        // real-time: compare with the host at the time of the observation.
+        let before = SystemTime::now();
+        let observed = SystemClock.unix();
+        let after = SystemTime::now();
+        if before <= after {
+            assert!((unix_time(before)..=unix_time(after)).contains(&observed));
+        }
     }
 }

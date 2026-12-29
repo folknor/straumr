@@ -817,10 +817,10 @@ mod tests {
             far.read_to_end(&mut all).unwrap();
             all
         });
-        near.set_write_timeout(None);
+        near.set_write_timeout(Some(patience()));
         near.write_all(b"the end").unwrap();
         near.shutdown(Shutdown::Write).unwrap();
-        let all = reader.join().unwrap();
+        let all = joined("socket reader", patience(), reader);
         assert_eq!(all.len(), sent + 7);
         assert!(
             all[..sent]
@@ -925,10 +925,22 @@ mod tests {
         full
     }
 
-    /// Another thread waits at its socket by then, most likely.
-    fn meanwhile() {
-        // real-time: nothing tells that it does. What it hears is the same if not.
-        thread::sleep(MS * 50);
+    fn when_waiting() -> impl FnOnce() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(crate::sockets::ON_WAIT.replace(Some(tx)).is_none());
+        move || rx.recv_timeout(patience()).expect("no socket poll")
+    }
+
+    fn waiting_for<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> thread::JoinHandle<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            crate::sockets::ON_WAIT.set(Some(tx));
+            work()
+        });
+        rx.recv_timeout(patience()).expect("no socket poll");
+        handle
     }
 
     #[test]
@@ -943,34 +955,35 @@ mod tests {
         assert!(matches!(ended, crate::Exchanged::NotNow(_)), "{ended:?}");
         assert!(start.elapsed() >= MS * 60);
 
-        near.set_read_timeout(None);
+        near.set_read_timeout(Some(patience()));
+        let waiting = when_waiting();
         let peer = thread::spawn(move || {
-            meanwhile();
+            waiting();
             far.write_all(b"x").unwrap();
             far
         });
         let ended = crate::exchange(&full, |last| both_ways(&mut near, last, false));
         assert!(matches!(ended, Done("input")), "{ended:?}");
-        let mut far = peer.join().unwrap();
+        let mut far = joined("exchange peer", patience(), peer);
 
         let full = fill(&mut near);
+        let waiting = when_waiting();
         let peer = thread::spawn(move || {
-            meanwhile();
+            waiting();
             io::copy(&mut far, &mut io::sink()).unwrap()
         });
         let ended = crate::exchange(&full, |last| both_ways(&mut near, last, true));
         assert!(matches!(ended, Done("room")), "{ended:?}");
         // Nobody holds on to the socket.
         drop(near.into_inner().unwrap());
-        peer.join().unwrap();
+        joined("exchange peer", patience(), peer);
     }
 
     #[test]
     fn shutting_a_clone_down_ends_a_wait() {
         let (mut near, _far) = pair();
         let clone = near.get_ref().try_clone().unwrap();
-        let waiting = thread::spawn(move || near.read(&mut [0]));
-        meanwhile();
+        let waiting = waiting_for(move || near.read(&mut [0]));
         clone.shutdown(std::net::Shutdown::Both).unwrap();
         assert_eq!(joined("the read", patience(), waiting).unwrap(), 0);
     }
@@ -1010,6 +1023,9 @@ mod tests {
         socket.set_write_timeout(write).unwrap(); // held-peer
         #[expect(clippy::disallowed_methods, reason = "the peer is held here")]
         set_socket_linger(&socket, Some(Duration::from_secs(3))).unwrap();
+        // Kernel ticks can round the requested values up.
+        let [read, write] = socket.timeouts().unwrap();
+        assert!(read.is_some() && write.is_some());
         let mut near = TimedSocket::new(socket).unwrap();
         assert_eq!([near.read_timeout(), near.write_timeout()], [read, write]);
         near.set_read_timeout(None);
@@ -1066,8 +1082,9 @@ mod tests {
         near.set_write_timeout(Some(MS));
         let full = io::copy(&mut io::repeat(0), &mut near).unwrap_err();
         near.set_read_timeout(Some(patience()));
+        let waiting = when_waiting();
         let peer = thread::spawn(move || {
-            meanwhile();
+            waiting();
             far.shutdown(std::net::Shutdown::Read).unwrap();
             far
         });
@@ -1084,7 +1101,7 @@ mod tests {
             panic!("{ended:?}")
         };
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);
-        drop(peer.join().unwrap());
+        drop(joined("exchange peer", patience(), peer));
     }
 
     #[cfg(unix)]
@@ -1100,14 +1117,13 @@ mod tests {
             let clone = near.try_clone().unwrap();
             let mut near = TimedSocket::new(near).unwrap();
             near.set_write_timeout(Some(patience()));
-            let waiting = thread::spawn(move || io::copy(&mut io::repeat(0), &mut near));
-            meanwhile();
+            let waiting = waiting_for(move || io::copy(&mut io::repeat(0), &mut near));
             if by_the_peer {
                 far.shutdown(Shutdown::Read).unwrap();
             } else {
                 clone.shutdown(Shutdown::Write).unwrap();
             }
-            let error = waiting.join().unwrap().unwrap_err();
+            let error = joined("blocked write", patience(), waiting).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::BrokenPipe);
         }
     }

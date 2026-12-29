@@ -169,6 +169,10 @@ pub fn wait<S: Socket>(socket: &S, flags: PollFlags, limit: Duration) -> io::Res
         STEP
     };
     let mut fds = [PollFd::new(socket, flags)];
+    #[cfg(test)]
+    if let Some(entered) = ON_WAIT.take() {
+        entered.send(()).unwrap();
+    }
     // real-time: the system does the waiting.
     let start = Instant::now();
     // real-time: as above.
@@ -263,4 +267,10 @@ fn only_macos_refuses_an_option_for_the_end_of_a_connection() {
     for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::ConnectionReset] {
         assert_eq!(unless_over(Err(kind.into())).unwrap_err().kind(), kind);
     }
+}
+
+// A one-shot signal, local to the thread that must reach the socket poll.
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ON_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
 }

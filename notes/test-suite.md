@@ -108,17 +108,6 @@ The most useful additions would be a handoff partway through quiet accounting, a
 
 # Time, base and diagnostics
 
-## TST-066 - Some timing tests can miss the event that they are about
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-- `system.rs` uses a 5 ms gap between constructing a sleep and asserting its first poll is pending in the panic and nested-wake tests. Descheduling can make that first poll ready. The refusal tests also assume a first poll before half the cooldown elapses. The startup race sleeps for four short intervals and may never exercise the intended ordering. The helper leaks a separate timer service and detached waiting thread for each successful test instance until process exit.
-- `socket.rs::meanwhile` sleeps 50 ms without proving the waiter entered poll. The shutdown and exchange tests can pass when shutdown or data came first. Several joins and unlimited waits have no local hang guard. The takeover test compares requested 40/80 ms kernel options to readback, so a host rounding to coarser ticks can fail a correct snapshot.
-- `unix.rs::full` treats the first pending write as a full socket and asserts a look was armed, although `written` deliberately skips that when Tokio's cooperative budget is exhausted. `a_wait_looks_now_and_then` counts polls under a real timeout, whose final poll can supply the second observation even if no look woke the task. Other tests correctly place the write in a separate task. The HTTP async-io tests repeat much of the fill, shutdown and byte-accounting fixture.
-- `system.rs::the_system_clock_knows_the_date` requires the machine to be past 2020. That neither verifies the conversion near the epoch nor covers the documented unavailable result.
-
-Use registration barriers, a controllable keeper and sample timer, and wake-counting guards independent of the future under test. Give private test keepers a stop and join path. Compare takeover against actual pre-wrap readback. Share the socket scenario table across reactor adapters while keeping Tokio budget cases specific. Test epoch conversion as a pure function and keep a host smoke check relative to bracketing system readings. Enforce with the existing sleep and timeout lints plus explicit checks on the number of observed wakes. No lint can establish that the kernel had actually parked a thread.
-
 ## TST-067 - Tests of time should follow the contracts
 
 *Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*

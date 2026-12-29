@@ -162,10 +162,7 @@ mod tests {
         task::{Wake, Waker},
     };
     use straumr_test_wait::{patience, woken_within};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::timeout,
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn it_can_be_shared_as_tokios_can() {
@@ -182,10 +179,14 @@ mod tests {
             "UnixStream(..) UnixStream(..)"
         );
         let mut sent = 0;
-        while let Some(n) = futures_lite::future::poll_once(near.write(&[1; 1 << 16])).await {
-            sent += n.unwrap();
+        loop {
+            match futures_lite::future::poll_once(near.write(&[1; 1 << 16])).await {
+                Some(n) => sent += n.unwrap(),
+                None if near.look.is_set() => break,
+                // Cooperative exhaustion can defer a write before trying the socket.
+                None => tokio::task::yield_now().await,
+            }
         }
-        assert!(near.look.is_set());
         (near, far, sent)
     }
 
@@ -288,7 +289,7 @@ mod tests {
             Pin::new(&mut near).poll_write(cx, b"x")
         });
         // real-time: a look goes by the system's clock.
-        assert!(timeout(SAMPLE * 7 / 2, write).await.is_err());
+        assert!(woken_within(SAMPLE * 7 / 2, write).await.is_err());
         assert!((2..=6).contains(&polls), "{polls}");
     }
 
