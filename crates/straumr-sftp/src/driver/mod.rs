@@ -41,3 +41,47 @@ fn connect_expired(session: u64, timeout: SessionTimeout) -> Error {
         failure: Failure::of(session),
     }
 }
+
+/// Owns the one terminal report until the transport passes to the client.
+/// Dropping a pending Tokio launch also ends the attempt.
+struct Opening {
+    id: crate::session::SessionId,
+    reason: Option<straumr_diagnostics::SftpEnd>,
+}
+
+impl Opening {
+    fn new(id: crate::session::SessionId) -> Self {
+        Self {
+            id,
+            reason: Some(straumr_diagnostics::SftpEnd::Dropped),
+        }
+    }
+
+    fn ready<T>(mut self, setup: crate::Result<T>) -> crate::Result<T> {
+        match setup {
+            Ok(value) => {
+                self.reason = None;
+                Ok(value)
+            }
+            Err(error) => {
+                self.reason = Some(match &error {
+                    Error::TimedOut { limit, .. } => {
+                        straumr_diagnostics::SftpEnd::TimedOut(limit.kind())
+                    }
+                    _ => straumr_diagnostics::SftpEnd::Local,
+                });
+                Err(error.in_session(self.id.get()))
+            }
+        }
+    }
+}
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(reason) = self.reason {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpEnded {
+                session: self.id.get(),
+                reason
+            });
+        }
+    }
+}

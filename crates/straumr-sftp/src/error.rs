@@ -59,11 +59,11 @@ impl fmt::Display for LocalOp {
 /// that is known to quote nobody. The payload is there for who asks
 /// with `get_ref()`.
 #[derive(Clone)]
-pub struct IoCause(Arc<io::Error>);
+pub struct IoCause(Arc<io::Error>, Option<u64>);
 
 impl From<io::Error> for IoCause {
     fn from(error: io::Error) -> Self {
-        Self(Arc::new(error))
+        Self(Arc::new(error), None)
     }
 }
 
@@ -519,6 +519,7 @@ impl fmt::Display for RequiredBy {
 /// end up in any setting by mistake.
 #[derive(Clone, Debug)]
 pub struct InvalidConfig {
+    session: Option<u64>,
     candidate: Option<Box<(usize, InvalidConfig)>>,
     setting: Setting,
     fault: SettingFault,
@@ -1109,6 +1110,7 @@ impl Error {
 
     pub(crate) fn config(setting: Setting, fault: SettingFault) -> Self {
         Self::InvalidConfig(InvalidConfig {
+            session: None,
             candidate: None,
             setting,
             fault,
@@ -1118,6 +1120,7 @@ impl Error {
 
     pub(crate) fn unresolved(setting: Setting, source: io::Error) -> Self {
         Self::InvalidConfig(InvalidConfig {
+            session: None,
             candidate: None,
             setting,
             fault: SettingFault::Unresolved,
@@ -1127,6 +1130,7 @@ impl Error {
 
     pub(crate) fn unreadable(setting: Setting, source: io::Error) -> Self {
         Self::InvalidConfig(InvalidConfig {
+            session: None,
             candidate: None,
             setting,
             fault: SettingFault::Unreadable,
@@ -1234,7 +1238,7 @@ impl Error {
 
     /// The number of the session that this error ended or kept from opening, as the diagnostic
     /// events about it have it. `None` for one that is about a single call or its arguments,
-    /// that came before there was a connection to speak SFTP on, or that only repeats that
+    /// that came before a transport setup attempt, or that only repeats that
     /// the session is over.
     pub fn session(&self) -> Option<u64> {
         match self {
@@ -1244,6 +1248,10 @@ impl Error {
             | Error::TimedOut { failure, .. }
             | Error::Closed(failure) => failure.session(),
             Error::Protocol { session, .. } => *session,
+            Error::InvalidConfig(invalid) => invalid.session,
+            Error::WorkerSpawn { source, .. }
+            | Error::Spawn { source, .. }
+            | Error::Pipes { source } => source.1,
             Error::DirectoryCheck { source, .. }
             | Error::CommitUnknown { source, .. }
             | Error::Unconfirmed { source, .. }
@@ -1256,8 +1264,15 @@ impl Error {
 
     /// Say whose this is, if that was not known where it was made.
     pub(crate) fn in_session(mut self, id: u64) -> Self {
-        if let Self::Protocol { session, .. } = &mut self {
-            session.get_or_insert(id);
+        match &mut self {
+            Self::Protocol { session, .. } => {
+                session.get_or_insert(id);
+            }
+            Self::InvalidConfig(invalid) => invalid.session = Some(id),
+            Self::WorkerSpawn { source, .. }
+            | Self::Spawn { source, .. }
+            | Self::Pipes { source } => source.1 = Some(id),
+            _ => {}
         }
         self
     }

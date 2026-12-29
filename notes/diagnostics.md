@@ -68,12 +68,6 @@ and rejected self-connections inside one address attempt are not counted.
 
 **The structured channel is used but some events cannot identify the action.** `Session::accept` emits SftpCloseRefused with only a session number for explicit, dropped, directory and transient closes, even with several in flight. `conclude_upload` gives SftpUploadTemporaryRetained a session and confirmed flag. Neither carries a request or upload number or refusal code. A failed entropy attempt emits only the family-wide EntropyUnavailable. No event marks history eviction. Add non-sensitive request or change IDs, numeric status and purpose where known, a session-scoped failure context and an aggregated forgotten count. Ensure the API exposes the same IDs for correlation. Test multiple failures in a single session through the observer and assert level, subject, count and absence of paths, payload and peer text. Do not add direct output. I found no production stdout or stderr bypass in scope.
 
-## DIAG-019 - Failures before the SFTP handshake have no session
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Pre-handshake errors lose correlation.** The guide promises Error::session for failures that kept a session from opening. InvalidConfig can precede ID assignment, WorkerSpawn, Spawn and Pipes carry no ID, and Client::start owns SftpEnded only after setup. Failure to register an already spawned child can produce a stop event with a number the caller cannot recover. Give an opening attempt an ID at one defined boundary and propagate it through setup errors and an exactly-once terminal guard, or narrow the guarantee for pre-attempt validation. Test event and error IDs at each injected refusal. Do not add host or credential text to make up for a missing ID.
-
 # What an event says
 
 ## DIAG-021 - A fault of a certificate becomes two strings

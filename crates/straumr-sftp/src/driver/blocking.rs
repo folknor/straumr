@@ -911,13 +911,27 @@ impl Sftp {
         clock: Arc<dyn Clock>,
         deadline: Deadline,
     ) -> Result<Self> {
+        let session = next_id();
+        let opening = super::Opening::new(session);
+        let pipes = opening.ready(Self::prepare_process(
+            launch, &options, clock, deadline, session,
+        ))?;
+        Self::start(pipes, options, deadline)
+    }
+
+    fn prepare_process(
+        launch: Launch,
+        options: &SessionOptions,
+        clock: Arc<dyn Clock>,
+        deadline: Deadline,
+        session: crate::session::SessionId,
+    ) -> Result<Pipes> {
         let Prepared {
             mut command,
             collects,
             default_program,
             login,
         } = launch.prepare();
-        let session = next_id();
         let tail = Arc::new(KnownLock::new(ProcessFailure::new(
             session.get(),
             collects,
@@ -990,7 +1004,7 @@ impl Sftp {
         }
         give(&reader, stdout)?;
         give(&writer, (stdin, end))?;
-        Self::start(pipes, options, deadline)
+        Ok(pipes)
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -1014,18 +1028,23 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let mut pipes = Pipes::new(clock, next_id());
-        if let Some(interrupt) = interrupt {
-            pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| interrupt())?);
-        }
-        let (reader, writer) = pipes.start_io().inspect_err(|_| {
-            // Before `read` and `write` go: dropping them can wait for the
-            // interrupt.
-            drop(pipes.stop());
-        })?;
-        give(&reader, read)?;
-        give(&writer, (write, None))?;
-        Self::start(pipes, options, deadline)
+        let session = next_id();
+        let opening = super::Opening::new(session);
+        let setup = || {
+            let mut pipes = Pipes::new(clock, session);
+            if let Some(interrupt) = interrupt {
+                pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| interrupt())?);
+            }
+            let (reader, writer) = pipes.start_io().inspect_err(|_| {
+                // Before `read` and `write` go: dropping them can wait for the
+                // interrupt.
+                drop(pipes.stop());
+            })?;
+            give(&reader, read)?;
+            give(&writer, (write, None))?;
+            Ok(pipes)
+        };
+        Self::start(opening.ready(setup())?, options, deadline)
     }
 
     fn start(pipes: Pipes, options: SessionOptions, deadline: Deadline) -> Result<Self> {

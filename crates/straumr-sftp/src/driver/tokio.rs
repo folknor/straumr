@@ -564,9 +564,38 @@ impl Sftp {
         timer: Timer,
         deadline: Deadline,
     ) -> Result<Self> {
-        static STARTS: ::tokio::sync::Semaphore = ::tokio::sync::Semaphore::const_new(32);
         let session = next_id();
-        let timeout = options.connect_timeout;
+        let opening = super::Opening::new(session);
+        let mut timer = timer;
+        let setup = Self::prepare_process(
+            launch,
+            options.connect_timeout,
+            &mut timer,
+            deadline,
+            session,
+        )
+        .await;
+        let (stdout, stdin, process) = opening.ready(setup)?;
+        Self::start(
+            Box::pin(stdout),
+            Box::pin(stdin),
+            Some(process),
+            options,
+            timer,
+            deadline,
+            session,
+        )
+        .await
+    }
+
+    async fn prepare_process(
+        launch: impl FnOnce() -> Result<Launch> + Send + 'static,
+        timeout: crate::SessionTimeout,
+        timer: &mut Timer,
+        deadline: Deadline,
+        session: crate::session::SessionId,
+    ) -> Result<(ChildStdout, ChildStdin, Process)> {
+        static STARTS: ::tokio::sync::Semaphore = ::tokio::sync::Semaphore::const_new(32);
         let clock = Arc::clone(timer.0.cutoff().clock());
         let interested = Arc::new(());
         let caller = Arc::downgrade(&interested);
@@ -612,7 +641,6 @@ impl Sftp {
             .map_err(|e| crate::process::pipes_error(io::Error::other(e)))?
         };
         let mut start = std::pin::pin!(start);
-        let mut timer = timer;
         let (child, stdio, collects, login, stderr) = std::future::poll_fn(|cx| {
             if let Poll::Ready(done) = start.as_mut().poll(cx) {
                 return Poll::Ready(done);
@@ -653,20 +681,15 @@ impl Sftp {
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task =
             stderr.map(|stderr| ::tokio::spawn(stderr::collect(stderr, Arc::clone(&tail))));
-        Self::start(
-            Box::pin(stdout),
-            Box::pin(stdin),
-            Some(Process {
+        Ok((
+            stdout,
+            stdin,
+            Process {
                 child,
                 stderr: tail,
                 stderr_task,
-            }),
-            options,
-            timer,
-            deadline,
-            session,
-        )
-        .await
+            },
+        ))
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a

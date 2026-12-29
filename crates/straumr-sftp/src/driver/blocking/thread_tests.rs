@@ -119,7 +119,20 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
         watched(move || {
             faults::refuse(refused);
             let ends = ends();
-            let result = Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), short());
+            let (result, events) = straumr_test_support::observed(|| {
+                Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), short())
+            });
+            let id = result.as_ref().unwrap_err().session().unwrap();
+            let ended: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    straumr_diagnostics::Event::SftpEnded { session, reason } => {
+                        Some((*session, *reason))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ended, [(id, straumr_diagnostics::SftpEnd::Local)]);
             assert!(
                 matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == refused),
                 "{result:?}"
