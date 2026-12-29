@@ -320,16 +320,6 @@ HTTP core already has `Scheme::transport` and `Transport::{Plain,Tls}`. `Target:
 
 Have the target build one plain or TLS plan using the core transport mapping. Plain carries the fixed protocol and has no asynchronous setup. TLS exposes setup and handshake operations that the direct and proxy drivers wrap with their own deadlines and error annotations. Let Tcp accept only the plain variant. Leave proxy tunnel ownership and late cleanup in the proxy. `held_to` enforcing an outer deadline, including its final poll, serves a different purpose from timing the phases. Keep both.
 
-## CLI-070 - Default ports come from two sources, and features are repeated
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`OriginHost::from_parts` checks the default port through core Scheme transport while from_url uses url's known defaults. Both currently agree for HTTP and HTTPS. Independent parsing at the URL boundary is useful. Pin the mapping with both schemes, omitted and explicit default ports, nondefault ports and IPv6 in a table test. In lib.rs the driver and high-level feature expressions are repeated for module declarations despite driver_items for exports. Group declarations under one gate per feature set. Check driver-only, both drivers, high-level with each driver and the intentional no-driver compile error.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-Default ports have a similar split. `OriginHost::from_url` and proxy `Target::of_url` defer to URL defaults, while `OriginHost::from_parts`, WebSocket URL construction and proxy URL rendering use the core transport default. They agree for HTTP and HTTPS. Derive an omitted web port from the core mapping once. Keep the comparison in from_parts that detects identity changes during URL normalization and retain separate handling for non-web proxy schemes.
-
 ## CLI-071 - The connector layer needs the whole client
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*

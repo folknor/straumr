@@ -126,10 +126,10 @@ impl OriginHost {
     /// sees a normalized path, so keep the original target for the wire.
     pub fn from_parts(scheme: Scheme, authority: &str, target: &str) -> Option<Self> {
         let endpoint = straumr_http_core::Authority::parse(authority)?.endpoint();
-        if endpoint.empty_port() || !target.starts_with('/') {
+        if endpoint.empty_port() {
             return None;
         }
-        let target = straumr_http_core::OriginForm::parse(target)?;
+        let target = straumr_http_core::grammar::PathAndQuery::parse(target)?;
         // A leading // in the path must never replace the authority.
         // budget: caller: the supplied authority and request target
         let url = Url::parse(&format!(
@@ -151,7 +151,7 @@ impl OriginHost {
     /// Returns `None` for schemes other than HTTP and HTTPS or invalid hosts.
     pub fn from_url(url: Url) -> Option<Self> {
         let scheme = http_scheme(&url)?;
-        let port = url.port_or_known_default()?;
+        let port = url.port().unwrap_or(scheme.transport().default_port());
         let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())?;
         if !authority.view().endpoint().host.is_web_host() {
@@ -790,6 +790,31 @@ mod tests {
         }
         let origin = OriginHost::from_parts(Scheme::Https, "A.test:8443", "//b.test/?q").unwrap();
         assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
+    }
+
+    #[test]
+    fn origin_ports_agree_across_url_and_authority_parsing() {
+        use straumr_http_core::h2::conn::Scheme;
+        for (scheme, default) in [(Scheme::Http, 80), (Scheme::Https, 443)] {
+            for host in ["example.test", "[::1]"] {
+                for port in [None, Some(default), Some(4444)] {
+                    let authority = port.map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
+                    let url = Url::parse(&format!("{}://{authority}/", scheme.as_str())).unwrap();
+                    assert_eq!(url.port_or_known_default(), Some(port.unwrap_or(default)));
+                    for origin in [
+                        OriginHost::from_parts(scheme, &authority, "/"),
+                        OriginHost::from_url(url),
+                    ] {
+                        let origin = origin.unwrap();
+                        assert_eq!(origin.port(), port.unwrap_or(default));
+                        assert_eq!(
+                            origin.authority().as_str(),
+                            if port == Some(4444) { &authority } else { host }
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -138,8 +138,12 @@ impl Target {
             url.scheme(),
             url.host_str()
                 .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
-            url.port_or_known_default()
-                .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?,
+            match straumr_http_core::WebScheme::parse(url.scheme()) {
+                Some(web) => url.port().unwrap_or(web.transport().default_port()),
+                None => url
+                    .port_or_known_default()
+                    .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?,
+            },
             path,
         )
     }
