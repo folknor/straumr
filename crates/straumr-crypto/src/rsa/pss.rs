@@ -20,6 +20,33 @@ pub struct PssSpec<S> {
     salt: PssSalt,
 }
 
+/// PSS with the same digest for the message and MGF1, and one digest of salt.
+pub struct DigestPss<D>(PhantomData<D>);
+
+impl<D: crate::hash::IdentifiedDigest> DigestPss<D> {
+    /// The executable scheme.
+    pub const SPEC: PssSpec<super::Mgf1Scheme<D>> = PssSpec::new(PssSalt::Digest);
+
+    /// The parameters to advertise or check for this operation.
+    pub fn parameters() -> crate::keys::PssParams {
+        crate::keys::PssParams::new(
+            D::ID,
+            D::ID,
+            u32::try_from(Self::SPEC.salt_len()).expect("digest length fits in u32"),
+        )
+    }
+
+    /// Sign with one digest of salt supplied by the signer.
+    pub fn sign_with_salt(
+        key: &RsaPrivateKey,
+        msg: &[u8],
+        salt: &D::Output,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Error> {
+        PssSpec::<super::Mgf1Scheme<D>>::sign_with_salt(key, msg, salt.as_ref(), rng)
+    }
+}
+
 impl<S: PssHasher> PssSpec<S> {
     /// Bind a salt policy to this hash and mask pair.
     pub const fn new(salt: PssSalt) -> Self {

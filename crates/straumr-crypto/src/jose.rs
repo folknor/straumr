@@ -1,13 +1,18 @@
 //! JSON Web Signature support.
 use crate::der;
-use crate::hash::{HashId, Sha256};
+use crate::hash::Sha256;
 use crate::keys::{AnyPublicKey, PublicKeyError};
 use crate::rng::{CryptoRng, OsRng, RngCore};
-use crate::rsa::{Error, Mgf1Scheme, PssSalt, PssSpec, RsaPolicy, RsaPrivateKey, RsaPublicKey};
+use crate::rsa::{Error, RsaPolicy, RsaPrivateKey, RsaPublicKey};
+#[cfg(test)]
+use crate::{
+    hash::HashId,
+    rsa::{Mgf1Scheme, PssSalt, PssSpec},
+};
 use alloc::vec::Vec;
 
 /// JOSE PS256: SHA-256, MGF1-SHA256 and a 32-byte salt.
-const PS256: PssSpec<Mgf1Scheme<Sha256>> = PssSpec::new(PssSalt::Digest);
+type Ps256 = crate::rsa::DigestPss<Sha256>;
 
 /// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
 // The ceiling is that of the parsers. What a peer of a connection may have for a key is
@@ -79,7 +84,7 @@ impl Ps256Signer {
         message: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
-        PS256.sign(&self.0, message, rng)
+        Ps256::SPEC.sign(&self.0, message, rng)
     }
 }
 
@@ -100,7 +105,11 @@ impl Ps256Verifier {
     pub fn new(key: AnyPublicKey) -> Result<Self, PublicKeyError> {
         let key = match key {
             AnyPublicKey::Rsa(key) => key,
-            AnyPublicKey::RsaPss(key, restriction) if restriction.permits(HashId::Sha256) => key,
+            AnyPublicKey::RsaPss(key, restriction)
+                if restriction.permits_params(&Ps256::parameters()) =>
+            {
+                key
+            }
             AnyPublicKey::RsaPss(..) => return Err(PublicKeyError::PssRestriction),
             AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => {
                 return Err(PublicKeyError::RsaRequired);
@@ -113,7 +122,7 @@ impl Ps256Verifier {
     /// Checks `signature` over the original message bytes. The salt has to have
     /// exactly 32 bytes (RFC 7518 §3.5).
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-        PS256.verify(&self.0, message, signature)
+        Ps256::SPEC.verify(&self.0, message, signature)
     }
 }
 

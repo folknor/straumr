@@ -6,7 +6,7 @@ use straumr_crypto::algorithm_oid;
 #[cfg(test)]
 use straumr_crypto::rng::OsRng;
 use straumr_crypto::rng::{CryptoRng, RngCore};
-use straumr_crypto::rsa::{Mgf1Scheme, PssSpec};
+use straumr_crypto::rsa::DigestPss;
 
 use super::Error;
 use crate::signature_registry::{ecdsa_oid, pkcs1_oid};
@@ -155,7 +155,7 @@ impl SignatureAlgId {
 /// a public, message-bound derivation keeps PSS issuance deterministic. The
 /// blinding is another matter and takes `rng`: from this derivation it would be
 /// known to everybody.
-fn sign_pss_deterministic<D: Digest>(
+fn sign_pss_deterministic<D: straumr_crypto::hash::IdentifiedDigest>(
     key: &RsaPrivateKey,
     tbs: &[u8],
     rng: &mut (impl RngCore + CryptoRng),
@@ -170,12 +170,7 @@ fn sign_pss_deterministic<D: Digest>(
     .map_err(Error::Entropy)?;
     let mut salt = D::zeroed_output();
     drbg.try_fill_bytes(salt.as_mut()).map_err(Error::Entropy)?;
-    Ok(PssSpec::<Mgf1Scheme<D>>::sign_with_salt(
-        key,
-        tbs,
-        salt.as_ref(),
-        rng,
-    )?)
+    Ok(DigestPss::<D>::sign_with_salt(key, tbs, &salt, rng)?)
 }
 
 /// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via

@@ -75,14 +75,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 # Meaning of keys and DER
 
-## ALG-071 - What a PS256 or PSS key must allow is stated apart from the operation that runs
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`jose.rs::PS256` binds `Mgf1Scheme<Sha256>` and `PssSalt::Digest`. `Ps256Verifier::new` separately says `restriction.permits(HashId::Sha256)`, relying on `keys/pss.rs::PssParams::for_hash` for the mask and salt. The answers agree. Tests with a different mask and short salt are valuable, but changing the specification does not force a change to admission. Have the one JOSE profile supply both the executable `rsa/pss.rs::PssSpec` and the exact checked parameters. Use `permits_params` on that projection. Keep JOSE's modulus floor in its existing single `POLICY`.
-
-The same separation of advertised and executable parameters occurs in TLS `x509/signer.rs` across `SignatureAlgId` encoding, `CertSigner::public_key`, `sign_with_rng` and `sign_pss_deterministic`. Share the digest-matched profile, leaving the choice of salt source with the signer. TLS `signature_registry/{resolve,algorithm}.rs` checks trailer support at resolution, verification and chain suitability. Those are defensive rechecks of a value that can currently be minted invalid. Eliminate that invalid state at construction.
-
 ## ALG-072 - Which key identifier means which encoding is decided by every codec
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

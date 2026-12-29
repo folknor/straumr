@@ -20,7 +20,7 @@ mod pkcs1v15;
 mod private_op;
 mod pss;
 mod work;
-pub use pss::{PssSalt, PssSpec};
+pub use pss::{DigestPss, PssSalt, PssSpec};
 
 pub use key::{ExtraCrt, Factors, PrivateComponents, RsaPrivateKey, RsaPublicKey, SuppliedCrt};
 #[cfg(any(test, straumr_probe))]

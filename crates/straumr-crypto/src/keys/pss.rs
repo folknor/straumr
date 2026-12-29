@@ -129,12 +129,7 @@ impl PssParams {
     /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
     /// a salt as long as the digest output.
     pub fn for_hash(hash: HashId) -> Self {
-        PssParams {
-            hash,
-            mgf1_hash: hash,
-            salt_len: u32::try_from(hash.output_len()).expect("SHA-2 digest length fits u32"),
-            role: core::marker::PhantomData,
-        }
+        crate::with_digest!(hash,D=>crate::rsa::DigestPss::<D>::parameters())
     }
 
     /// Reads the strict `RSASSA-PSS-params` that the parameters of `algorithm` are. The
