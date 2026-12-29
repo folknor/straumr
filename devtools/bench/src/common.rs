@@ -34,6 +34,50 @@ pub const DISTANT: Duration = Duration::from_hours(24);
 
 pub use crate::command::Args;
 
+/// One-based nearest rank in thousandths. An empty sample has no rank.
+pub fn rank(n: u64, per_mille: u64) -> Option<u64> {
+    assert!((1..=1000).contains(&per_mille));
+    (n != 0).then(|| n / 1000 * per_mille + ((n % 1000) * per_mille).div_ceil(1000))
+}
+
+pub fn quantile<T>(sorted: &[T], per_mille: u64) -> Option<&T> {
+    let position = rank(sorted.len() as u64, per_mille)?;
+    sorted.get(usize::try_from(position - 1).ok()?)
+}
+
+#[test]
+fn peer_ranks_agree_at_boundaries() {
+    assert_eq!(rank(0, 500), None);
+    assert_eq!(rank(u64::MAX, 1000), Some(u64::MAX));
+    for n in [1, 2, 3, 99, 100, 101, 200, 1001] {
+        let values: Vec<u64> = (1..=n).collect();
+        for q in [500, 900, 990, 999, 1000] {
+            assert_eq!(quantile(&values, q).copied(), Some((n * q).div_ceil(1000)));
+        }
+    }
+}
+
+#[test]
+fn peer_abandoned_phases_leave_no_sample() {
+    let sink = Markers::at(None);
+    for phase in 0..3 {
+        let mut phases = Phases::start(&sink);
+        if phase > 0 {
+            phases.open_window();
+        }
+        if phase > 1 {
+            phases.close_window();
+        }
+        drop(phases);
+    }
+    let mut phases = Phases::start(&sink);
+    phases.open_window();
+    phases.close_window();
+    let mut report = Report::default();
+    phases.finish(&mut report);
+    assert!(report.frame().unwrap().contains("markers_complete=0"));
+}
+
 /// A complete scalar record with optional sparse histogram bins.
 pub fn counters(
     line: &str,

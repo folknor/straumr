@@ -235,9 +235,8 @@ impl Latencies {
     /// Puts `p50_us`, `p99_us` and `max_us`, by nearest rank.
     pub fn put(mut self, report: &mut Report, prefix: &str) {
         self.0.sort_unstable();
-        let n = self.0.len();
-        for (name, rank) in [("p50", n.div_ceil(2)), ("p99", n - n / 100), ("max", n)] {
-            let ns = self.0.get(rank.saturating_sub(1)).copied().unwrap_or(0);
+        for (name, q) in [("p50", 500), ("p99", 990), ("max", 1000)] {
+            let ns = crate::common::quantile(&self.0, q).copied().unwrap_or(0);
             report.put(
                 &format!("{prefix}{name}_us"),
                 millis(Duration::from_nanos(ns.saturating_mul(1000))),

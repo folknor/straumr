@@ -141,4 +141,4 @@ The previous full gate exceeded its runtime baseline while running more tests. T
 
 ## KIT-066 - What a redesign of the tools should show
 
-Remaining evidence gaps include the scheduler history cases, exhaustive command and peer record round trips beyond the WS plan, consistent percentile ranks across every family, early errors during phase transitions, and child selection with zero matches and wrong case. Keep independent observations of wire results, fixtures and execution. The registry, lanes, fresh JUnit reports, required skips, malformed records, marker transport and exact-count peer teardown now have focused checks.
+The child protocol tests cover zero matches, wrong case, early return, panic and confirmed completion. All four measurement families use nearest rank, and phases have abandonment and marker-loss tests. Remaining gaps are scheduler history cases and exhaustive round trips of every command and peer record beyond the existing selected coverage.

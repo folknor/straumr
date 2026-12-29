@@ -112,7 +112,7 @@ pub fn timed(stream: TcpStream) -> std::io::Result<TimedSocket> {
 pub fn percentiles(name: &str, times: &mut [Duration]) {
     times.sort_unstable();
     for (percent, key) in [(50, "p50"), (99, "p99")] {
-        if let Some(time) = times.get(times.len() * percent / 100) {
+        if let Some(time) = crate::common::quantile(times, percent * 10) {
             println!("{name}_{key}_us={:.3}", time.as_secs_f64() * 1e6);
         }
     }

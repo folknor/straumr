@@ -251,6 +251,9 @@ mod tests {
         for (test, id) in [("absent", "missing"), (NAME, "early"), (NAME, "failure")] {
             assert!(std::panic::catch_unwind(|| run(&mut command(test, id), test, id)).is_err());
         }
+        assert!(
+            std::panic::catch_unwind(|| run(&mut command(NAME, "loud"), NAME, "steps")).is_err()
+        );
         for id in ["failure", "loud"] {
             assert!(
                 std::panic::catch_unwind(|| checked(&mut command(NAME, id), id, 1024)).is_err()

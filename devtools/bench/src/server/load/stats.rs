@@ -76,7 +76,9 @@ impl Histogram {
     /// A value that `of` in a thousand are at or below: the highest of its bucket, or of
     /// all there are.
     pub fn quantile_us(&self, of: u64) -> f64 {
-        let rank = (self.total * of).div_ceil(1000).max(1);
+        let Some(rank) = crate::common::rank(self.total, of) else {
+            return 0.0;
+        };
         let mut seen = 0;
         for (index, count) in self.counts.iter().enumerate() {
             seen += count;

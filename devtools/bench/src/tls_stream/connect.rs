@@ -838,8 +838,7 @@ impl Ended {
 
 /// Of a sorted list.
 fn percentile(sorted: &[Duration], percent: usize) -> Option<Duration> {
-    let last = sorted.len().checked_sub(1)?;
-    sorted.get(last * percent / 100).copied()
+    crate::common::quantile(sorted, percent as u64 * 10).copied()
 }
 
 // ---- abandoned checks ----
