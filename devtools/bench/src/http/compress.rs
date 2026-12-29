@@ -60,7 +60,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let coding = args.choice("coding", &["gzip", "zstd"])?;
     let requests = args.u64("requests")?;
     if requests == 0 {
-        return Err("--requests must be positive".to_owned());
+        return Err(args.reject("--requests must be positive"));
     }
     let length = args.optional("bytes")?;
     let mut optional = |name: &str, choices: &[&str]| -> Result<String, Failure> {
@@ -69,7 +69,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         if choices.contains(&value.as_str()) {
             Ok(value)
         } else {
-            Err(format!("--{name} {value:?}: expected one of {choices:?}"))
+            Err(args.reject(format!("--{name} {value:?}: expected one of {choices:?}")))
         }
     };
     let kind = optional("type", &["json", "png"])?;
@@ -78,7 +78,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let mut data = read_fixture(&path)?;
     if let Some(text) = length {
-        let length = text.parse().map_err(|e| format!("--bytes {text:?}: {e}"))?;
+        let length = text
+            .parse()
+            .map_err(|e| args.reject(format!("--bytes {text:?}: {e}")))?;
         if !(1..=data.len()).contains(&length) {
             return Err(format!("--bytes {length}: the file has {}", data.len()));
         }

@@ -72,10 +72,10 @@ impl Plan {
             ));
         }
         if plan.side == Side::Client && plan.entries > 0 {
-            return Err("--entries is for a server: a client has no such lists".to_owned());
+            return Err(args.reject("--entries is for a server: a client has no such lists"));
         }
         if plan.handshakes == 0 {
-            return Err("--handshakes must be positive".to_owned());
+            return Err(args.reject("--handshakes must be positive"));
         }
         Ok(plan)
     }
@@ -334,7 +334,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
 
     if plan.side == Side::Server && driver == "blocking" && transport == "memory" {
-        return Err("the blocking server accepts on a socket only: use --transport tcp".to_owned());
+        return Err(
+            args.reject("the blocking server accepts on a socket only: use --transport tcp")
+        );
     }
 
     let mut phases = Phases::start(markers);
@@ -411,8 +413,8 @@ impl Work {
         stream: S,
         _: &[&str],
     ) -> Result<blocking::WebSocket<S>, Failure> {
-        let (ws, request) =
-            blocking::accept_with(stream, &self.policy).map_err(|e| e.to_string())?;
+        let (ws, request) = blocking::accept_with(stream, &self.policy)
+            .map_err(|e| format!("accepting a WebSocket: {}", straumr_proxy::WithCauses(&e)))?;
         self.asked(request.target())?;
         Ok(ws)
     }
@@ -423,8 +425,8 @@ impl Work {
         offers: &[&str],
     ) -> Result<blocking::WebSocket<S>, Failure> {
         let handshake = Plan::client(offers, self.nonce)?;
-        let (ws, protocol) =
-            blocking::connect_with(stream, HOST, PATH, &handshake).map_err(|e| e.to_string())?;
+        let (ws, protocol) = blocking::connect_with(stream, HOST, PATH, &handshake)
+            .map_err(|e| format!("opening a WebSocket: {}", straumr_proxy::WithCauses(&e)))?;
         self.selected(protocol.as_deref())?;
         Ok(ws)
     }
@@ -474,16 +476,18 @@ impl Work {
                 phases.open_window();
             }
             let ws = if self.plan.side == Side::Server {
-                let (ws, request) = ws::accept_with(stream, &self.policy)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (ws, request) = ws::accept_with(stream, &self.policy).await.map_err(|e| {
+                    format!("accepting a WebSocket: {}", straumr_proxy::WithCauses(&e))
+                })?;
                 self.asked(request.target())?;
                 ws
             } else {
                 let handshake = Plan::client(&offers, self.nonce)?;
                 let (ws, protocol) = ws::connect_with(stream, HOST, PATH, &handshake)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| {
+                        format!("opening a WebSocket: {}", straumr_proxy::WithCauses(&e))
+                    })?;
                 self.selected(protocol.as_deref())?;
                 ws
             };

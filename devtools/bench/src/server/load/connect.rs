@@ -15,7 +15,7 @@
 
 use super::app::{Helper, Tally};
 use super::serving::{self, Plan};
-use super::{Common, MAX_CONNECTIONS, Shape, within};
+use super::{Common, MAX_CONNECTIONS, Shape};
 use crate::common::{Args, Markers, Outcome, Report, observe};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -61,27 +61,27 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
     let mode = args.choice("mode", &["churn", "queue", "evict"])?;
     let closer = args.choice("closer", &["client", "leaver", "server"])?;
-    let clients = within(args, "clients", 1, 1024)?;
-    let places = within(args, "places", 1, MAX_CONNECTIONS)?;
-    let connections = within(args, "connections", 1, MOST)?;
-    let wait_us = within(args, "wait-us", 1, 10_000_000)?;
+    let clients = args.bounded("clients", 1, 1024)?;
+    let places = args.bounded("places", 1, MAX_CONNECTIONS)?;
+    let connections = args.bounded("connections", 1, MOST)?;
+    let wait_us = args.bounded("wait-us", 1, 10_000_000)?;
     let evicts = mode == "evict";
     if connections < clients {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--connections {connections}: at least one for each client"
-        ));
+        )));
     }
     if mode == "queue" && places >= clients {
-        return Err(format!("--places {places}: nobody queues among {clients}"));
+        return Err(args.reject(format!("--places {places}: nobody queues among {clients}")));
     }
     if mode != "queue" && places < 2 * clients {
-        return Err(format!("--places {places}: twice --clients or more"));
+        return Err(args.reject(format!("--places {places}: twice --clients or more")));
     }
     if closer == "server" && common.h2 {
-        return Err("--closer server: for HTTP/1.1".to_owned());
+        return Err(args.reject("--closer server: for HTTP/1.1"));
     }
     if closer != "client" && evicts {
-        return Err(format!("--closer {closer}: not where nobody closes"));
+        return Err(args.reject(format!("--closer {closer}: not where nobody closes")));
     }
 
     observe(hear)?;

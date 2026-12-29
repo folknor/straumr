@@ -315,7 +315,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let client_auth = args.choice("client-auth", &["no", "yes"])? == "yes";
     let count = args.u64("count")?;
     if count == 0 {
-        return Err("--count must be positive".to_owned());
+        return Err(args.reject("--count must be positive"));
     }
     let mut phases = Phases::start(markers);
     let (client_root, client_leaf) = (args.path("client-root")?, args.path("client-leaf")?);
@@ -330,7 +330,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     // In TLS 1.2 the list of groups is about certificates too, so any other ECDSA
     // identity would be a second reason to refuse.
     if ending == Ending::NoGroup && !server.has_curve(CurveId::P256) {
-        return Err("--outcome no-group needs a P-256 identity".to_owned());
+        return Err(args.reject("--outcome no-group needs a P-256 identity"));
     }
     let setting = Setting {
         versions: versions_of,

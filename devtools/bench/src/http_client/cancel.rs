@@ -177,31 +177,31 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let late = args.u64("late")?;
     let lag = args.u64("lag")?;
     if requests == 0 {
-        return Err("--requests must be positive".to_owned());
+        return Err(args.reject("--requests must be positive"));
     }
     if !wire.h2 && requests > MOST_DIALS {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--requests {requests}: at most {MOST_DIALS} over HTTP/1.1, a connection each"
-        ));
+        )));
     }
     if !wire.h2 && (end != End::Head || late > 0) {
-        return Err("HTTP/1.1 has no streams to reset: only --end head without --late".to_owned());
+        return Err(args.reject("HTTP/1.1 has no streams to reset: only --end head without --late"));
     }
     if end == End::Early && (driver == Driver::Blocking || !requests.is_multiple_of(callers as u64))
     {
         return Err(
-            "--end early needs a Tokio driver, and --requests a multiple of --callers".to_owned(),
+            args.reject("--end early needs a Tokio driver, and --requests a multiple of --callers")
         );
     }
     if late > 0 && !matches!(end, End::Head | End::Early) {
-        return Err("--late goes with --end head or early".to_owned());
+        return Err(args.reject("--late goes with --end head or early"));
     }
     // The credit of a stream has to cover its body and what comes late.
     if size == 0 || size + late * u64::from(LATE_BYTES) > 65_535 {
-        return Err("--size and 1 KiB for each of --late have to fit in 65535 bytes".to_owned());
+        return Err(args.reject("--size and 1 KiB for each of --late have to fit in 65535 bytes"));
     }
     if end == End::Early && complete > 0 {
-        return Err("--end early goes in rounds without --complete".to_owned());
+        return Err(args.reject("--end early goes in rounds without --complete"));
     }
 
     let mut phases = Phases::start(markers);

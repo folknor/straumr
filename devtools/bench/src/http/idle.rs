@@ -72,9 +72,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
     let connections = args.u64("connections")?;
     if connections == 0 || connections > MAX_CONNECTIONS {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--connections {connections}: 1 to {MAX_CONNECTIONS}"
-        ));
+        )));
     }
     let seconds = args.bounded("seconds", 1, 600)?;
     let deadline = args.choice("deadline", &["no", "yes"])? == "yes";

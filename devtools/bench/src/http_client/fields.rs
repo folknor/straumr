@@ -19,7 +19,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let index = args.choice("index", &["yes", "no"])?;
     let requests = args.u64("requests")?;
     if requests == 0 || len < 16 {
-        return Err("--requests must be positive and --value-bytes at least 16".to_owned());
+        return Err(args.reject("--requests must be positive and --value-bytes at least 16"));
     }
 
     let mut phases = Phases::start(markers);

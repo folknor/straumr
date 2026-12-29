@@ -758,7 +758,7 @@ impl Bench {
 fn count(args: &mut Args, name: &str, most: u64) -> Result<usize, Failure> {
     let n = args.u64(name)?;
     if n == 0 || n > most {
-        return Err(format!("--{name} {n}: expected 1 to {most}"));
+        return Err(args.reject(format!("--{name} {n}: expected 1 to {most}")));
     }
     usize::try_from(n).map_err(|e| e.to_string())
 }

@@ -86,12 +86,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let kind = args.choice("resolver", &["fixed", "explicit", "script"])?;
     let paths = args.u64("paths")?;
     if !(1..=MAX_PATHS).contains(&paths) {
-        return Err(format!("--paths {paths}: 1 to {MAX_PATHS}"));
+        return Err(args.reject(format!("--paths {paths}: 1 to {MAX_PATHS}")));
     }
     let reuse = args.choice("reuse", &["yes", "no"])?;
     let requests = args.u64("requests")?;
     if requests < paths * 2 {
-        return Err("--requests has to be at least twice --paths".to_owned());
+        return Err(args.reject("--requests has to be at least twice --paths"));
     }
 
     let mut phases = Phases::start(markers);

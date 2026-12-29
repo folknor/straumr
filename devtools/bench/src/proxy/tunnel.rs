@@ -327,7 +327,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let direction = args.choice("direction", &["down", "up"])?;
     let chunk = args.u64("chunk")?;
     if !(1..=MAX_CHUNK).contains(&chunk) {
-        return Err(format!("--chunk {chunk}: 1 to {MAX_CHUNK}"));
+        return Err(args.reject(format!("--chunk {chunk}: 1 to {MAX_CHUNK}")));
     }
     let chunks = args.u64("chunks")?;
     let total = chunk

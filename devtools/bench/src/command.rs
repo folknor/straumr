@@ -88,11 +88,31 @@ impl Args {
             .ok_or_else(|| self.invalid(Usage::Missing, format!("--{name} is required")))
     }
 
+    /// The runner supplies an absolute iteration directory. Filesystem
+    /// failures on that directory remain execution failures.
+    pub fn scratch(&mut self) -> Result<PathBuf, Failure> {
+        let path = self.path("scratch")?;
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Err(self.reject("--scratch must be absolute"))
+        }
+    }
+
     /// A required unsigned integer.
     pub fn u64(&mut self, name: &str) -> Result<u64, Failure> {
         let text = self.string(name)?;
         text.parse()
             .map_err(|e| self.invalid(Usage::Number, format!("--{name} {text:?}: {e}")))
+    }
+
+    /// An absent option is distinct from an invalid number.
+    pub fn optional_u64(&mut self, name: &str) -> Result<Option<u64>, Failure> {
+        if self.values.contains_key(name) {
+            self.u64(name).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// An unsigned number in the inclusive range.
@@ -125,6 +145,21 @@ impl Args {
             Some(name) => Err(self.invalid(Usage::Unknown, format!("unknown argument --{name}"))),
         }
     }
+}
+
+#[test]
+fn peer_scratch_rejects_relative_paths_before_io() {
+    let mut args = Args::parse(&["--scratch".into(), "relative".into()]).unwrap();
+    assert!(args.scratch().is_err());
+    assert_eq!(args.usage, Some(Usage::Range));
+}
+
+#[test]
+fn peer_optional_number_only_defaults_when_absent() {
+    let mut args = Args::parse(&["--count".into(), "bad".into()]).unwrap();
+    assert_eq!(args.optional_u64("missing").unwrap(), None);
+    assert!(args.optional_u64("count").is_err());
+    assert_eq!(args.usage, Some(Usage::Number));
 }
 
 #[test]

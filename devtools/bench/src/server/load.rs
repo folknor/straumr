@@ -94,7 +94,7 @@ impl Common {
     /// keep all of them, and the bench's own do count as the server's.
     fn enter(args: &mut Args) -> Result<Self, Failure> {
         let driver = args.choice("driver", &["blocking", "tokio", "tokio-multi"])?;
-        let cores = size(within(args, "cores", 1, 1024)?)?;
+        let cores = size(args.bounded("cores", 1, 1024)?)?;
         let cpus = pin::Split::new(cores)?;
         pin::to(&cpus.server)?;
         Ok(Self {
@@ -134,13 +134,13 @@ struct Standing {
 
 impl Standing {
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        let connections = within(args, "connections", 1, MAX_CONNECTIONS)?;
-        let depth = within(args, "depth", 1, MAX_STREAMS)?;
+        let connections = args.bounded("connections", 1, MAX_CONNECTIONS)?;
+        let depth = args.bounded("depth", 1, MAX_STREAMS)?;
         let requests = args.u64("requests")?;
         if !requests.is_multiple_of(connections) || requests / connections < depth {
-            return Err(format!(
+            return Err(args.reject(format!(
                 "--requests {requests}: a multiple of --connections with at least --depth for each"
-            ));
+            )));
         }
         Ok(Self {
             connections,
@@ -170,15 +170,6 @@ impl Standing {
     /// tables and threads to be there.
     fn warmup(&self) -> u64 {
         (self.requests / self.connections / 20).clamp(self.depth, 1000)
-    }
-}
-
-fn within(args: &mut Args, name: &str, least: u64, most: u64) -> Result<u64, Failure> {
-    let value = args.u64(name)?;
-    if (least..=most).contains(&value) {
-        Ok(value)
-    } else {
-        Err(format!("--{name} {value}: {least} to {most}"))
     }
 }
 
@@ -280,14 +271,14 @@ impl Shape {
                 "fill" => Sends::Fill,
                 _ => Sends::Form,
             },
-            sent: size(within(args, "sent", 0, MAX_SIZE)?)?,
+            sent: size(args.bounded("sent", 0, MAX_SIZE)?)?,
             sized,
             close,
             wants: match args.choice("wants", &["fill", "count"])?.as_str() {
                 "fill" => Wants::Fill,
                 _ => Wants::Count,
             },
-            wanted: size(within(args, "wanted", 0, MAX_SIZE)?)?,
+            wanted: size(args.bounded("wanted", 0, MAX_SIZE)?)?,
             wanted_sized,
         })
     }

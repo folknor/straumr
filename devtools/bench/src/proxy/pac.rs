@@ -123,7 +123,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let file = args.path("script")?;
     let count = args.u64("count")?;
     if count == 0 {
-        return Err("--count must be positive".to_owned());
+        return Err(args.reject("--count must be positive"));
     }
 
     let mut phases = Phases::start(markers);

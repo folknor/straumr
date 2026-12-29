@@ -321,7 +321,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
 #[expect(clippy::needless_pass_by_value, reason = "it is given to map_err")]
 fn failed(e: straumr_ws::Error) -> Failure {
-    format!("the measured side: {e}")
+    format!("the measured side: {}", straumr_proxy::WithCauses(&e))
 }
 
 // ---------------------------------------------------------------------------

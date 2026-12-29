@@ -173,15 +173,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let sized = args.choice("length", &["known", "unknown"])? == "known";
     let window = args.u64("peer-window")?;
     if size == 0 || size > MOST || !total.is_multiple_of(size) || total == 0 {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--total {total} is no positive multiple of --size {size}, at most {MOST}"
-        ));
+        )));
     }
     if read == 0 && (pause > 0 || up && !sized) {
-        return Err("--read 0 hands the body over whole: no pause, and its length is known".into());
+        return Err(
+            args.reject("--read 0 hands the body over whole: no pause, and its length is known")
+        );
     }
     if window == 0 {
-        return Err("--peer-window must be positive".to_owned());
+        return Err(args.reject("--peer-window must be positive"));
     }
     let transfers = total / size;
 
@@ -200,7 +202,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         wire,
         url: bench.url.clone(),
         content: Content::pattern(size),
-        read: usize::try_from(read).map_err(|e| format!("--read {read}: {e}"))?,
+        read: usize::try_from(read).map_err(|e| args.reject(format!("--read {read}: {e}")))?,
         pause: Duration::from_micros(pause),
         sized,
         pieces: Arc::default(),
@@ -291,7 +293,7 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let read = super::count(args, "read", 1 << 20)?;
     let requests = args.u64("requests")?;
     if requests == 0 {
-        return Err("--requests must be positive".to_owned());
+        return Err(args.reject("--requests must be positive"));
     }
 
     let mut phases = Phases::start(markers);

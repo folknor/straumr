@@ -135,7 +135,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let connector = args.choice("connector", &["http", "direct", "connect"])?;
     let rounds = args.u64("rounds")?;
     if !(1..=MAX_ROUNDS).contains(&rounds) {
-        return Err(format!("--rounds {rounds}: 1 to {MAX_ROUNDS}"));
+        return Err(args.reject(format!("--rounds {rounds}: 1 to {MAX_ROUNDS}")));
     }
 
     let mut phases = Phases::start(markers);

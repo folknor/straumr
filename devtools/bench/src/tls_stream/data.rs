@@ -57,10 +57,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         bytes: args.u64("bytes")?,
     };
     if work.bytes == 0 || !work.bytes.is_multiple_of(work.write as u64) {
-        return Err("--bytes must be a positive multiple of --write-bytes".to_owned());
+        return Err(args.reject("--bytes must be a positive multiple of --write-bytes"));
     }
     if work.flow == Flow::Duplex && (driver != "tokio" || transport == "choppy") {
-        return Err("--flow duplex needs --driver tokio and memory or tcp".to_owned());
+        return Err(args.reject("--flow duplex needs --driver tokio and memory or tcp"));
     }
     if transport == "tcp" {
         crate::network::own(report)?;
@@ -118,7 +118,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 fn size(args: &mut Args, name: &str) -> Result<usize, Failure> {
     let value = args.u64(name)?;
     if value == 0 || value > MAX_CALL {
-        return Err(format!("--{name} {value}: 1 to {MAX_CALL}"));
+        return Err(args.reject(format!("--{name} {value}: 1 to {MAX_CALL}")));
     }
     usize::try_from(value).map_err(|e| e.to_string())
 }

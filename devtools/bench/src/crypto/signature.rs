@@ -310,9 +310,9 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     let threads = args.u64("threads")?;
     let count = args.u64("count")?;
     if threads == 0 || count == 0 || !count.is_multiple_of(threads) {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--count {count} is not a positive multiple of --threads {threads}"
-        ));
+        )));
     }
     let mut phases = Phases::start(markers);
     let key = load(kind, pem.as_deref().map(Path::new))?;
@@ -424,7 +424,7 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
     let group = args.choice("group", &["x25519", "p256", "p384"])?;
     let count = args.u64("count")?;
     if count == 0 {
-        return Err("--count must be positive".to_owned());
+        return Err(args.reject("--count must be positive"));
     }
     let mut phases = Phases::start(markers);
     let curve = match group.as_str() {

@@ -37,13 +37,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let silence = args.choice("silence", &["connect", "reply"])?;
     let deadline = args.u64("deadline-ms")?;
     if !(100..=MAX_DEADLINE_MS).contains(&deadline) {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--deadline-ms {deadline}: 100 to {MAX_DEADLINE_MS}"
-        ));
+        )));
     }
     let following = args.u64("following")?;
     if !(1..=MAX_FOLLOWING).contains(&following) {
-        return Err(format!("--following {following}: 1 to {MAX_FOLLOWING}"));
+        return Err(args.reject(format!("--following {following}: 1 to {MAX_FOLLOWING}")));
     }
 
     let mut phases = Phases::start(markers);

@@ -30,17 +30,16 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const PER_ADDRESS: usize = 10_000;
 
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    measure(name, args, report, markers).map_err(|e| e.to_string())
+    measure(name, args, report, markers)
+        .map_err(|e| format!("{name}: {}", straumr_proxy::WithCauses(&*e)))
 }
 
 fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Err("ws-idle requires Linux process counters in /proc".into());
     }
-    let count = usize::try_from(args.u64("connections")?)?;
-    if !(1..=PER_ADDRESS * usize::from(u8::MAX)).contains(&count) {
-        return Err("connections outside the loopback address range".into());
-    }
+    let maximum = PER_ADDRESS * usize::from(u8::MAX);
+    let count = usize::try_from(args.bounded("connections", 1, maximum as u64)?)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

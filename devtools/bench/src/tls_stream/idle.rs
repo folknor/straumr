@@ -91,13 +91,13 @@ impl Shared {
         };
         let connections = args.u64("connections")?;
         if !(4..=MAX_CONNECTIONS).contains(&connections) {
-            return Err(format!(
+            return Err(args.reject(format!(
                 "--connections {connections}: 4 to {MAX_CONNECTIONS}"
-            ));
+            )));
         }
         let identity = Identity::from_args(args)?;
         if client_auth && identity.client.is_none() {
-            return Err("--client-auth yes needs the client's identity".to_owned());
+            return Err(args.reject("--client-auth yes needs the client's identity"));
         }
         Ok(Self {
             client,

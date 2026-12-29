@@ -59,7 +59,7 @@ fn read(path: &str) -> Result<String, Failure> {
 /// process starts over. `helpers` names a directory below the scratch one that
 /// is then the whole `PATH`.
 pub fn enter(args: &mut Args, helpers: Option<&str>) -> Result<PathBuf, Failure> {
-    let scratch = args.path("scratch")?;
+    let scratch = args.scratch()?;
     match args.optional("inside")? {
         Some(outside) => check(&outside).map(|()| scratch.join("instrument")),
         None => {

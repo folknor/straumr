@@ -87,7 +87,7 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
             Source::Again { file, held }
         }
         _ => {
-            iteration = crate::common::Iteration::create(args.path("scratch")?)?;
+            iteration = crate::common::Iteration::create(args.scratch()?)?;
             split_bundle(&args.path("bundle")?, iteration.0.clone())?
         }
     };

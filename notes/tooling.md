@@ -27,9 +27,9 @@ place is said in the hygiene accounts.
 
 # Benches
 
-## KIT-001 - Each error of the instruments has an exit code of its own choosing
+## KIT-001 - Non-Unicode arguments can bypass fuzz CLI usage errors
 
-The bench argument reader now classifies missing, non-Unicode text, malformed numbers, choices and leftover flags as usage, and keeps paths in OS strings. Workload-specific range checks and some optional numeric conversions still return runtime failures. Complete the typed usage classification there. The fuzz CLI still collects Unicode arguments.
+The fuzz CLI in devtools/fuzz-engine/src/cli.rs still collects std::env::args() into Unicode strings. A non-Unicode argument can panic before the usage handler runs.
 
 ## KIT-006 - The times of the benches have no plan
 
@@ -41,7 +41,7 @@ The final report has a bounded counted frame and typed Lua decoding, and old rev
 
 ## KIT-015 - Errors of the instruments lose their causes
 
-The HTTP peer now invalidates the sample on unexpected worker errors and treats explicit socket disconnects separately. SFTP's say renders the error chain. The instruments still use String as Failure and lose typed causes before the final boundary. Carry errors with operation and safe subject until rendering, cover nested errors and the process exit in tests, and restrict direct diagnostic writes outside that boundary.
+In http_client/cancel.rs, Caller::complete renders agent.send errors with to_string(). straumr_http::Error has a separate source that Display omits. Decide what is safe to show from that chain for requests to a supplied URL and retain the operation when rendering. Keep the deliberate cancellation outcomes separate.
 
 ## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
 

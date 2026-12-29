@@ -103,7 +103,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
     let fields = args.u64("headers")?;
     if fields > MAX_HEADERS {
-        return Err(format!("--headers {fields}: at most {MAX_HEADERS}"));
+        return Err(args.reject(format!("--headers {fields}: at most {MAX_HEADERS}")));
     }
     let body = match args.choice("body", &["none", "sized", "expect"])?.as_str() {
         "sized" => BodyKind::Sized,
@@ -112,7 +112,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let requests = args.u64("requests")?;
     if requests == 0 {
-        return Err("--requests must be positive".to_owned());
+        return Err(args.reject("--requests must be positive"));
     }
 
     let mut phases = Phases::start(markers);

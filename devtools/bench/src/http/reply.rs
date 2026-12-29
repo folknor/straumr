@@ -391,16 +391,13 @@ fn count(
     otherwise: u64,
     allowed: std::ops::RangeInclusive<u64>,
 ) -> Result<u64, Failure> {
-    let Some(text) = args.optional(name)? else {
+    let Some(value) = args.optional_u64(name)? else {
         return Ok(otherwise);
     };
-    let value = text
-        .parse()
-        .map_err(|e| format!("--{name} {text:?}: {e}"))?;
     if allowed.contains(&value) {
         Ok(value)
     } else {
-        Err(format!("--{name} {value}: not in {allowed:?}"))
+        Err(args.reject(format!("--{name} {value}: not in {allowed:?}")))
     }
 }
 
@@ -411,23 +408,23 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let kind = KINDS
         .iter()
         .find_map(|(known, kind)| (*known == name).then_some(*kind))
-        .ok_or_else(|| format!("--reply {name:?}: no such kind"))?;
+        .ok_or_else(|| args.reject(format!("--reply {name:?}: no such kind")))?;
     let depth = args.u64("depth")?;
     if !(1..=MAX_DEPTH).contains(&depth) {
-        return Err(format!("--depth {depth}: 1 to {MAX_DEPTH}"));
+        return Err(args.reject(format!("--depth {depth}: 1 to {MAX_DEPTH}")));
     }
     let requests = args.u64("requests")?;
     if requests == 0 {
-        return Err("--requests must be positive".to_owned());
+        return Err(args.reject("--requests must be positive"));
     }
     let bytes = count(args, "bytes", kind.natural_length() as u64, 1..=MAX_BYTES)?;
     let length = usize::try_from(bytes).map_err(|e| e.to_string())?;
     let header_count = count(args, "headers", 0, 0..=MAX_FIELDS)?;
     let field_count = count(args, "fields", 0, 0..=MAX_FIELDS)?;
     if depth * (field_count + 1) > MAX_BATCH_FIELDS {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--depth {depth} --fields {field_count}: the requests sent at a time are too long"
-        ));
+        )));
     }
 
     let mut phases = Phases::start(markers);

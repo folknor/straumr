@@ -46,7 +46,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let (fields, len) = (args.u64("fields")?, args.u64("value-bytes")?);
     let blocks = args.u64("blocks")?;
     if !(1..=100).contains(&fields) || !(1..=100).contains(&len) || blocks == 0 {
-        return Err("--fields and --value-bytes go from 1 to 100, --blocks from 1".to_owned());
+        return Err(args.reject("--fields and --value-bytes go from 1 to 100, --blocks from 1"));
     }
     let (count, coded) = (
         usize::try_from(fields).map_err(|e| e.to_string())?,

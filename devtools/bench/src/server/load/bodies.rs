@@ -11,9 +11,7 @@
 use super::app::{self, Tally};
 use super::serving::{self, Plan};
 use super::stats::{resident_kib, us};
-use super::{
-    Common, MAX_CONNECTIONS, MAX_SIZE, MAX_STREAMS, MAX_WORKERS, Shape, size, upload, within,
-};
+use super::{Common, MAX_CONNECTIONS, MAX_SIZE, MAX_STREAMS, MAX_WORKERS, Shape, size, upload};
 use crate::common::{Args, Markers, Outcome, Report};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -23,15 +21,15 @@ use straumr_server::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
     let route = args.choice("route", &["collected", "sync"])?;
-    let connections = within(args, "connections", 1, MAX_CONNECTIONS)?;
-    let depth = within(args, "depth", 1, MAX_STREAMS)?;
-    let bytes = within(args, "size", 2, MAX_SIZE)?;
-    let places = within(args, "places", 1, MAX_WORKERS)?;
-    let queue = within(args, "queue", 0, 1 << 20)?;
+    let connections = args.bounded("connections", 1, MAX_CONNECTIONS)?;
+    let depth = args.bounded("depth", 1, MAX_STREAMS)?;
+    let bytes = args.bounded("size", 2, MAX_SIZE)?;
+    let places = args.bounded("places", 1, MAX_WORKERS)?;
+    let queue = args.bounded("queue", 0, 1 << 20)?;
     // Well within the time that the servers give an upload that stands still.
-    let settle_ms = within(args, "settle-ms", 1, 20_000)?;
+    let settle_ms = args.bounded("settle-ms", 1, 20_000)?;
     if !common.h2 && depth > 1 {
-        return Err("--depth: an upload on HTTP/1.1 has its connection for itself".to_owned());
+        return Err(args.reject("--depth: an upload on HTTP/1.1 has its connection for itself"));
     }
 
     let tally = Arc::new(Tally::default());

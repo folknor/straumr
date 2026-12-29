@@ -45,9 +45,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let offset = args.choice("offset", &["aligned", "straddle"])?;
     let bytes = args.u64("bytes")?;
     if !(64..=1024 * 1024).contains(&feed) {
-        return Err(format!("--feed {feed}: expected 64 to 1048576 bytes"));
+        return Err(args.reject(format!("--feed {feed}: expected 64 to 1048576 bytes")));
     }
-    let payloads = payloads(&packet)?;
+    let payloads = payloads(&packet).map_err(|e| args.reject(e))?;
     let straddle = offset == "straddle";
 
     let mut phases = Phases::start(markers);

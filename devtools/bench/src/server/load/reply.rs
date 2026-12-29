@@ -9,7 +9,7 @@
 
 use super::app::{self, Helper, Tally};
 use super::serving::{self, Plan};
-use super::{Common, MAX_SIZE, MAX_WORKERS, Shape, Standing, size, within};
+use super::{Common, MAX_SIZE, MAX_WORKERS, Shape, Standing, size};
 use crate::common::{Args, Markers, Outcome, Report};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,11 +47,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
     let standing = Standing::parse(args)?;
     let handler = args.choice("handler", &["ready", "wait", "sync"])?;
-    let wait_us = within(args, "wait-us", 1, 10_000_000)?;
-    let places = within(args, "places", 1, MAX_WORKERS)?;
+    let wait_us = args.bounded("wait-us", 1, 10_000_000)?;
+    let places = args.bounded("places", 1, MAX_WORKERS)?;
     let reply = args.choice("reply", &["buffered", "stream", "reader", "writer"])?;
-    let bytes = within(args, "size", 1, MAX_SIZE)?;
-    let layers = within(args, "layers", 0, 256)?;
+    let bytes = args.bounded("size", 1, MAX_SIZE)?;
+    let layers = args.bounded("layers", 0, 256)?;
     let layer_kind = args.choice("layer-kind", &["async", "sync"])?;
     let kind = match reply.as_str() {
         "buffered" => Kind::Buffered,

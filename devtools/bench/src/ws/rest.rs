@@ -72,7 +72,7 @@ impl Quiet {
             ("size", quiet.size, MAX_SIZE),
         ] {
             if !(1..=most).contains(&value) {
-                return Err(format!("--{name} {value}: 1 to {most}"));
+                return Err(args.reject(format!("--{name} {value}: 1 to {most}")));
             }
         }
         Ok(quiet)

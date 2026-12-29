@@ -96,24 +96,24 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         wait: Duration::from_micros(wait_us),
     };
     if concurrent == 0 || concurrent > MAX_CONCURRENT || count < concurrent {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--concurrent {concurrent}: 1 to {MAX_CONCURRENT}, and no more than --count"
-        ));
+        )));
     }
     if setup.client && setup.signer != Signer::InProcess && !client_auth {
-        return Err("a client signs only with --client-auth yes".to_owned());
+        return Err(args.reject("a client signs only with --client-auth yes"));
     }
     if !setup.client && setup.blocks && !client_auth {
-        return Err("a server checks a certificate only with --client-auth yes".to_owned());
+        return Err(args.reject("a server checks a certificate only with --client-auth yes"));
     }
     if abandoned > 0 && (setup.driver == Driver::Blocking || !setup.blocks) {
-        return Err("--abandoned needs an asynchronous driver and a blocking verifier".to_owned());
+        return Err(args.reject("--abandoned needs an asynchronous driver and a blocking verifier"));
     }
 
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     if client_auth && identity.client.is_none() {
-        return Err("--client-auth yes needs the client's identity".to_owned());
+        return Err(args.reject("--client-auth yes needs the client's identity"));
     }
     let options = Options {
         versions: &[ProtocolVersion::TLSv1_3],
@@ -996,6 +996,35 @@ impl Drop for Stuck {
         // A run that failed must not leave them.
         self.gate.open();
     }
+}
+
+#[test]
+fn peer_tls_conflicting_choices_are_usage_errors() {
+    let words = [
+        "--driver",
+        "blocking",
+        "--side",
+        "client",
+        "--client-auth",
+        "no",
+        "--signer",
+        "polled",
+        "--verifier",
+        "built-in",
+        "--wait-us",
+        "0",
+        "--concurrent",
+        "1",
+        "--count",
+        "1",
+        "--abandoned",
+        "0",
+    ]
+    .map(std::ffi::OsString::from);
+    let mut args = Args::parse(&words).unwrap();
+    let result = run(&mut args, &mut Report::default(), &Markers::open());
+    assert!(result.unwrap_err().contains("a client signs"));
+    assert_eq!(args.failure_code(), std::process::ExitCode::from(2));
 }
 
 #[cfg(test)]

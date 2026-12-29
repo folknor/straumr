@@ -11,7 +11,7 @@
 
 use super::app::{self, Tally};
 use super::serving::{self, Plan};
-use super::{Common, MAX_SIZE, MAX_WORKERS, Shape, Standing, size, within};
+use super::{Common, MAX_SIZE, MAX_WORKERS, Shape, Standing, size};
 use crate::common::{Args, Markers, Outcome, Report};
 use futures_lite::AsyncReadExt as _;
 use std::io::{self, Read as _};
@@ -78,25 +78,24 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let standing = Standing::parse(args)?;
     let route = args.choice("route", &["read", "read-sync", "collected", "multipart"])?;
     let framing = args.choice("framing", &["sized", "unsized"])?;
-    let bytes = within(args, "size", 1, MAX_SIZE)?;
-    let places = within(args, "places", 1, MAX_WORKERS)?;
-    let hold_us = within(args, "hold-us", 0, 10_000_000)?;
+    let bytes = args.bounded("size", 1, MAX_SIZE)?;
+    let places = args.bounded("places", 1, MAX_WORKERS)?;
+    let hold_us = args.bounded("hold-us", 0, 10_000_000)?;
     let placed = matches!(route.as_str(), "read-sync" | "collected");
     if hold_us > 0 && !placed {
-        return Err(format!("--hold-us {hold_us}: --route {route} has no place"));
+        return Err(args.reject(format!("--hold-us {hold_us}: --route {route} has no place")));
     }
     if !common.h2 && standing.depth > 1 {
-        return Err("--depth: an upload on HTTP/1.1 has its connection for itself".to_owned());
+        return Err(args.reject("--depth: an upload on HTTP/1.1 has its connection for itself"));
     }
     if route == "read-sync"
         && common.h2
         && places < standing.callers()
         && standing.depth * bytes >= CONNECTION_WINDOW
     {
-        return Err(
-            "--route read-sync: uploads without a place could fill the window of their connection"
-                .to_owned(),
-        );
+        return Err(args.reject(
+            "--route read-sync: uploads without a place could fill the window of their connection",
+        ));
     }
 
     let tally = Arc::new(Tally::default());

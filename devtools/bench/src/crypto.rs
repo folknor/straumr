@@ -372,7 +372,7 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     let order = args.choice("order", &["aes-first", "chacha-first"])?;
     let count = args.u64("count")?;
     if count == 0 {
-        return Err("--count must be positive".to_owned());
+        return Err(args.reject("--count must be positive"));
     }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
@@ -460,7 +460,7 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
     let server_name = args.choice("server", &server_names)?;
     let count = args.u64("count")?;
     if count == 0 {
-        return Err("--count must be positive".to_owned());
+        return Err(args.reject("--count must be positive"));
     }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
@@ -654,13 +654,13 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let op = args.choice("op", &["keygen", "encapsulate", "decapsulate"])?;
     let count = args.u64("count")?;
     if count == 0 {
-        return Err("--count must be positive".to_owned());
+        return Err(args.reject("--count must be positive"));
     }
     // Without --set it is the one that this instrument had before it had two.
     match args.optional("set")?.as_deref() {
         None => mlkem_768(&op, count, report, markers),
         Some("1024") => mlkem_1024(&op, count, report, markers),
-        Some(other) => Err(format!("--set {other:?}: expected 1024 or nothing")),
+        Some(other) => Err(args.reject(format!("--set {other:?}: expected 1024 or nothing"))),
     }
 }
 
@@ -674,7 +674,7 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let equal = args.choice("equal", &["yes", "no"])? == "yes";
     let count = args.u64("count")?;
     if len_arg == 0 || count == 0 {
-        return Err("--len and --count must be positive".to_owned());
+        return Err(args.reject("--len and --count must be positive"));
     }
     let len = to_usize("len", len_arg)?;
     let mut phases = Phases::start(markers);

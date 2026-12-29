@@ -2,7 +2,7 @@
 
 use super::stats::{self, Histogram, Lines, put_times, us};
 use super::wire::{Conn, Got, MOVED, Prepared, Progress, Target, alpn};
-use super::{Shape, pin, size, within};
+use super::{Shape, pin, size};
 use crate::common::{Args, Failure, Outcome, millis, read_fixture};
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -43,7 +43,7 @@ pub fn run(args: &mut Args) -> Outcome {
 }
 
 fn target(args: &mut Args) -> Result<Target, Failure> {
-    let port = u16::try_from(within(args, "port", 1, 65535)?).map_err(|e| e.to_string())?;
+    let port = u16::try_from(args.bounded("port", 1, 65535)?).map_err(|e| e.to_string())?;
     let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
     let tls = match args.raw("root") {
         None => None,

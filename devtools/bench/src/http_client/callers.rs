@@ -97,10 +97,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let size = args.u64("size")?;
     let requests = args.u64("requests")?;
     if requests == 0 {
-        return Err("--requests must be positive".to_owned());
+        return Err(args.reject("--requests must be positive"));
     }
     if stalled && (!wire.h2 || streams >= callers) {
-        return Err("--dial stalled needs h2 and fewer --streams than --callers".to_owned());
+        return Err(args.reject("--dial stalled needs h2 and fewer --streams than --callers"));
     }
     // One round in which every caller has a request open at once, so that the
     // client has all the connections that it needs for that.
@@ -242,13 +242,13 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let bursts = args.u64("bursts")?;
     let pause = args.u64("pause-ms")?;
     if bursts == 0 {
-        return Err("--bursts must be positive".to_owned());
+        return Err(args.reject("--bursts must be positive"));
     }
     if UNDECIDED.contains(&pause) {
-        return Err(format!(
+        return Err(args.reject(format!(
             "--pause-ms {pause}: about as long as an excess connection stays, so nobody can say \
              how many are dialed"
-        ));
+        )));
     }
     let script = [
         ("gather", callers.to_string()),

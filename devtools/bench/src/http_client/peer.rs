@@ -122,26 +122,29 @@ pub struct Script {
 
 impl Script {
     fn from_args(args: &mut Args) -> Result<Self, Failure> {
-        let number = |args: &mut Args, name: &str, default: u64| match args.optional(name)? {
-            Some(text) => text
-                .parse::<u64>()
-                .map_err(|e| format!("--{name} {text:?}: {e}")),
-            None => Ok(default),
+        let number = |args: &mut Args, name: &str, default: u64| {
+            args.optional_u64(name)
+                .map(|value| value.unwrap_or(default))
         };
         let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
         let content = match args.raw("file") {
             Some(path) => Content::file(&PathBuf::from(path))?,
             None => Content::pattern(number(args, "body", 2)?),
         };
-        let small = |name: &str, n: u64| u32::try_from(n).map_err(|e| format!("--{name}: {e}"));
-        let window = small("window", number(args, "window", 1 << 20)?)?;
+        let small = |args: &mut Args, name: &str, default: u64| {
+            u32::try_from(number(args, name, default)?)
+                .map_err(|e| args.reject(format!("--{name}: {e}")))
+        };
+        let window = small(args, "window", 1 << 20)?;
         if window == 0 {
-            return Err("--window 0 never lets an upload begin".to_owned());
+            return Err(args.reject("--window 0 never lets an upload begin"));
         }
         let fields = match args.optional("fields")? {
             None => None,
             Some(count) => Some(Fields {
-                count: count.parse().map_err(|e| format!("--fields: {e}"))?,
+                count: count
+                    .parse()
+                    .map_err(|e| args.reject(format!("--fields: {e}")))?,
                 value: usize::try_from(number(args, "value", 32)?).map_err(|e| e.to_string())?,
                 huffman: args.choice("huffman", &["yes", "no"])? == "yes",
                 index: args.choice("index", &["yes", "no"])? == "yes",
@@ -158,10 +161,11 @@ impl Script {
             upload: Content::pattern(number(args, "upload", 0)?),
             coding: args.optional("coding")?,
             unsized_body: args.optional("unsized")?.is_some(),
-            ends: Ends::parse(&args.optional("ends")?.unwrap_or_else(|| "whole".to_owned()))?,
+            ends: Ends::parse(&args.optional("ends")?.unwrap_or_else(|| "whole".to_owned()))
+                .map_err(|e| args.reject(e))?,
             window,
-            unit: small("unit", number(args, "unit", 0)?)?,
-            late: small("late", number(args, "late", 0)?)?,
+            unit: small(args, "unit", 0)?,
+            late: small(args, "late", 0)?,
             lag: number(args, "lag", 0)?,
             closes,
             fields,

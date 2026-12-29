@@ -201,15 +201,15 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let answer = args.choice("answer", &["gnome", "first", "last", "none", "idle"])?;
     let profiles = args.u64("profiles")?;
     if !(1..=MAX_PROFILES).contains(&profiles) {
-        return Err(format!("--profiles {profiles}: 1 to {MAX_PROFILES}"));
+        return Err(args.reject(format!("--profiles {profiles}: 1 to {MAX_PROFILES}")));
     }
     let linger = args.u64("linger-ms")?;
     if linger > MAX_LINGER_MS {
-        return Err(format!("--linger-ms {linger}: at most {MAX_LINGER_MS}"));
+        return Err(args.reject(format!("--linger-ms {linger}: at most {MAX_LINGER_MS}")));
     }
     let reads = args.u64("reads")?;
     if reads == 0 {
-        return Err("--reads must be positive".to_owned());
+        return Err(args.reject("--reads must be positive"));
     }
 
     let mut phases = Phases::start(markers);

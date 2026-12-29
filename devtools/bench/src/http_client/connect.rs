@@ -91,7 +91,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let callers = count(args, "callers", 256)?;
     let connections = args.u64("connections")?;
     if connections == 0 {
-        return Err("--connections must be positive".to_owned());
+        return Err(args.reject("--connections must be positive"));
     }
 
     let mut phases = Phases::start(markers);
@@ -172,7 +172,7 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let trust = args.choice("trust", &["default", "mozilla", "unchecked"])?;
     let clients = args.u64("clients")?;
     if clients == 0 {
-        return Err("--clients must be positive".to_owned());
+        return Err(args.reject("--clients must be positive"));
     }
 
     let mut phases = Phases::start(markers);

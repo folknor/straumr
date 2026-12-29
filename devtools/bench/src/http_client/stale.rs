@@ -40,7 +40,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let after = args.u64("after")?;
     let requests = args.u64("requests")?;
     if after == 0 || requests == 0 {
-        return Err("--after and --requests must be positive".to_owned());
+        return Err(args.reject("--after and --requests must be positive"));
     }
     // Nobody reads them without TLS.
     let files = Files {

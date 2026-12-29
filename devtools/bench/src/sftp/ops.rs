@@ -231,7 +231,7 @@ fn go(
     report: &mut Report,
     mut phases: Phases<'_>,
 ) -> Outcome {
-    let root = args.path("scratch")?;
+    let root = args.scratch()?;
     let iteration = (!opener.is_io())
         .then(|| crate::common::Iteration::create(root))
         .transpose()?;

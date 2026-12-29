@@ -132,7 +132,7 @@ fn named<T: Copy>(args: &mut Args, name: &str, table: &[(&str, T)]) -> Result<T,
     table
         .iter()
         .find_map(|(known, value)| (*known == given).then_some(*value))
-        .ok_or_else(|| format!("--{name} {given:?}: no such one"))
+        .ok_or_else(|| args.reject(format!("--{name} {given:?}: no such one")))
 }
 fn name_of<T: PartialEq>(table: &[(&'static str, T)], value: &T) -> &'static str {
     let found = table.iter().find(|(_, known)| known == value);
@@ -154,7 +154,7 @@ impl Plan {
             h2: args.choice("protocol", &["h1", "h2"])? == "h2",
             connections: usize::try_from(args.u64("connections")?).map_err(|e| e.to_string())?,
         };
-        plan.check()?;
+        plan.check().map_err(|e| args.reject(e))?;
         Ok(plan)
     }
     /// The script has the same rules, which refuse a run before it is built.

@@ -117,7 +117,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("names", names);
     report.put("bytes", bytes);
 
-    let root = args.path("scratch")?;
+    let root = args.scratch()?;
     let disk = !opener.is_io() || local == "file";
     let iteration = disk
         .then(|| crate::common::Iteration::create(root))
@@ -150,7 +150,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     if written.is_empty() != (target == "none") {
         return Err(
-            "--target is for transfers that write a file here, and those need it".to_owned(),
+            args.reject("--target is for transfers that write a file here, and those need it")
         );
     }
     if target == "existing" {
