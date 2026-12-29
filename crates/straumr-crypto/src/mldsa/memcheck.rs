@@ -72,11 +72,7 @@ fn sign(set: ParameterSet, secret: Secret, seed: u8) -> (usize, [bool; 3]) {
 fn signing() {
     check(|| {
         at_every_level("ML-DSA signing", || {
-            for set in [
-                ParameterSet::MlDsa44,
-                ParameterSet::MlDsa65,
-                ParameterSet::MlDsa87,
-            ] {
+            for &set in ParameterSet::ALL {
                 let mut first = false;
                 let mut retried = false;
                 for seed in 0..32 {

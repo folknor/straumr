@@ -6,10 +6,42 @@ use crate::der::{self, AlgorithmIdentifier, Oid, Reader, pkcs8::PrivateKeyInfo, 
 use crate::keys::SubjectPublicKeyInfo;
 
 impl Poly {
+    pub(super) fn pack_t1(&self, out: &mut [u8]) {
+        self.pack(out, T1_BITS, None);
+    }
+
+    pub(super) fn unpack_negated_t1(&mut self, input: &[u8]) {
+        self.unpack(input, T1_BITS, 0);
+    }
+
+    pub(super) fn pack_t0(&self, out: &mut [u8]) {
+        self.pack(out, ROUND_BITS, Some(LOW_OFFSET));
+    }
+
+    pub(super) fn pack_noise(&self, out: &mut [u8], eta: Eta) {
+        self.pack(out, eta.bits(), Some(eta.value()));
+    }
+
+    pub(super) fn unpack_noise(&mut self, input: &[u8], eta: Eta) {
+        self.unpack(input, eta.bits(), eta.value());
+    }
+
+    pub(super) fn pack_z(&self, out: &mut [u8], p: Params) {
+        self.pack(out, p.z_bits, Some(p.gamma1()));
+    }
+
+    pub(super) fn unpack_z(&mut self, input: &[u8], p: Params) {
+        self.unpack(input, p.z_bits, p.gamma1());
+    }
+
+    pub(super) fn pack_w1(&self, out: &mut [u8], p: Params) {
+        self.pack(out, p.gamma2.bits(), None);
+    }
+
     // Every encoded polynomial has 256 fields and no partial final byte.
     // At most seven residual bits plus a 20-bit field fit in one word.
-    pub(super) fn pack(&self, out: &mut [u8], offset: Option<i32>) {
-        let width = out.len() / 32;
+    fn pack(&self, out: &mut [u8], width: usize, offset: Option<i32>) {
+        assert_eq!(out.len(), N * width / 8);
         let (mut acc, mut bits, mut index) = (0u32, 0, 0);
         for &x in &self.0 {
             let value = offset.map_or(x, |b| b - x);
@@ -24,8 +56,8 @@ impl Poly {
         }
     }
 
-    pub(super) fn unpack(&mut self, input: &[u8], offset: i32) {
-        let width = input.len() / 32;
+    fn unpack(&mut self, input: &[u8], width: usize, offset: i32) {
+        assert_eq!(input.len(), N * width / 8);
         let (mut acc, mut bits, mut index) = (0i32, 0, 0);
         for x in &mut self.0 {
             while bits < width {
@@ -41,20 +73,9 @@ impl Poly {
 }
 
 impl ParameterSet {
-    /// The identifier of the set, which names its keys and its signatures alike (RFC 9881).
-    pub const fn oid(self) -> Oid<'static> {
-        match self {
-            Self::MlDsa44 => crate::algorithm_oid::ID_ML_DSA_44,
-            Self::MlDsa65 => crate::algorithm_oid::ID_ML_DSA_65,
-            Self::MlDsa87 => crate::algorithm_oid::ID_ML_DSA_87,
-        }
-    }
-
     /// The set that this identifier names, if it is one of them.
     pub fn from_oid(oid: Oid<'_>) -> Option<Self> {
-        [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87]
-            .into_iter()
-            .find(|set| set.oid() == oid)
+        Self::ALL.iter().copied().find(|set| set.oid() == oid)
     }
 
     pub(super) fn algorithm(self) -> Vec<u8> {

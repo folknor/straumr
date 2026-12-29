@@ -76,7 +76,7 @@ impl PrivateKey {
                 for j in 0..N {
                     tmp.0[j] = p.high(canonical(v.0[j]));
                 }
-                tmp.pack(packed, None);
+                tmp.pack_w1(packed, p);
                 h.update(packed);
             }
             h.finalize_into(digest);
@@ -103,13 +103,13 @@ impl PrivateKey {
                     let r = canonical(w[i].0[j] - tmp.0[j]);
                     w[i].0[j] = r;
                     let (_, low) = p.decompose(r);
-                    bad |= u64::from(low.abs() >= p.gamma2 - p.beta());
+                    bad |= u64::from(low.abs() >= p.gamma2.value() - p.beta());
                 }
                 acc.add(&c, &key.t0[i]);
                 acc.invert(&mut tmp);
                 for j in 0..N {
                     let ct = tmp.0[j];
-                    bad |= u64::from(ct.abs() >= p.gamma2);
+                    bad |= u64::from(ct.abs() >= p.gamma2.value());
                     let r = w[i].0[j];
                     let hint = i32::from(p.high(r) != p.high(canonical(r + ct)));
                     hints[i].0[j] = hint;
@@ -135,7 +135,7 @@ impl PrivateKey {
             prefix.copy_from_slice(digest);
             let (encoded, h) = rest.split_at_mut(p.l * p.z_bytes());
             for (v, out) in z.iter().zip(encoded.chunks_exact_mut(p.z_bytes())) {
-                v.pack(out, Some(p.gamma1()));
+                v.pack_z(out, p);
             }
             let mut count = 0;
             for (i, v) in hints.iter().enumerate() {
@@ -195,7 +195,7 @@ impl PublicKey {
         let mut z = Vec::with_capacity(p.l);
         let mut tmp = Poly::zero();
         for bytes in encoded.chunks_exact(p.z_bytes()) {
-            tmp.unpack(bytes, p.gamma1());
+            tmp.unpack_z(bytes, p);
             if tmp.0.iter().any(|x| x.abs() >= p.gamma1() - p.beta()) {
                 return Err(Error::Verification);
             }
@@ -222,9 +222,9 @@ impl PublicKey {
             }
             // Offset zero unpacks -t1. Its magnitude after shifting is
             // at most 1023 * 8192 = q-1, within the forward NTT bound.
-            tmp.unpack(row, 0);
+            tmp.unpack_negated_t1(row);
             for x in &mut tmp.0 {
-                *x <<= 13;
+                *x <<= ROUND_BITS;
             }
             entry.transform(&tmp);
             acc.add(&c, &entry);
@@ -232,7 +232,7 @@ impl PublicKey {
             for j in 0..N {
                 tmp.0[j] = p.use_hint(canonical(tmp.0[j]), hints[i].0[j]);
             }
-            tmp.pack(packed, None);
+            tmp.pack_w1(packed, p);
             h.update(packed);
         }
         let mut check = [0; 64];

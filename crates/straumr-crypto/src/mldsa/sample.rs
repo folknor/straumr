@@ -40,7 +40,7 @@ const fn mod5(v: i32) -> i32 {
 
 // Key generation only. The acceptance pattern is independent of the
 // retained coefficients for uniform nibbles. Timing exposes that pattern.
-pub(super) fn noise(seed: &[u8], eta: i32, nonce: u16, out: &mut Poly) {
+pub(super) fn noise(seed: &[u8], eta: Eta, nonce: u16, out: &mut Poly) {
     let mut h = Shake256::new();
     h.update(seed);
     h.update(&nonce.to_le_bytes());
@@ -51,9 +51,13 @@ pub(super) fn noise(seed: &[u8], eta: i32, nonce: u16, out: &mut Poly) {
         xof.read(&mut block[..]);
         for &byte in &block[..] {
             for v in [byte & 15, byte >> 4] {
-                if v < if eta == 2 { 15 } else { 9 } {
-                    let v = i32::from(v);
-                    out.0[i] = eta - if eta == 2 { mod5(v) } else { v };
+                let sample = match eta {
+                    Eta::Two if v < 15 => Some(mod5(i32::from(v))),
+                    Eta::Four if v < 9 => Some(i32::from(v)),
+                    Eta::Two | Eta::Four => None,
+                };
+                if let Some(value) = sample {
+                    out.0[i] = eta.value() - value;
                     i += 1;
                     if i == N {
                         return;
@@ -73,7 +77,7 @@ pub(super) fn masks(p: Params, seed: &[u8; 64], nonce: u16, out: &mut [Poly]) {
             reason = "the mask vector has l entries, at most seven"
         )]
         shake(&[seed, &(nonce + j as u16).to_le_bytes()], bytes);
-        v.unpack(bytes, p.gamma1());
+        v.unpack_z(bytes, p);
     }
 }
 

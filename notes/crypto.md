@@ -324,28 +324,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # ML-KEM and ML-DSA
 
-## ALG-048 - Which parameter sets exist is listed by hand in several places
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**ML-DSA membership.** `mldsa/encoding.rs::from_oid`, `mldsa/tests.rs::SETS` and the all-set loop in `mldsa/memcheck.rs` each list the three sets. Sizes, RFC digests and OpenSSL names are joined to the test list by position with `zip`, which stops at the shorter input. Generate a complete enumeration alongside the enum and use exhaustive matches for independent test expectations keyed by variant. This makes a missing case a build error. Keep external names and expected sizes independent of production encoding. The two examples in the exhaustive rounding test cover two rounding regimes, a different purpose.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-In ML-DSA, `mldsa/mod.rs::ParameterSet` and `params` are exhaustive, `encoding.rs::oid` is exhaustive, but `from_oid` searches another handwritten list. Both `keys/public.rs` and `keys/private.rs` depend on that reverse lookup. Generate the set, parameter row, OID and iterable inventory together. Use that inventory for generic coverage in `mldsa/tests.rs`, `poly.rs` and `memcheck.rs`. Keep independent vector IDs and expected sizes literal. In ML-KEM the supported triples appear in the aliases and the assertion in `Params::PKE_SECRET_BYTES`, and the public families are separately instantiated by `keys!`. Generate the aliases and family from one declaration and retain independent size assertions in `mlkem/tests.rs`.
-
-## ALG-049 - A third ML-DSA parameter set would get defaults that contradict each other
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**ML-DSA parameter regimes.** `Params::w_bytes` in `mldsa/mod.rs` distinguishes one gamma2 value and defaults to the other. The high-part calculation in `mldsa/poly.rs` tests the opposite value and defaults the other way. They agree for all current sets. A third value would get incompatible defaults. Replace the integer choice with a two-variant type owning the value, packing width and rounding selection. Exhaustive matching enforces it. Preserve the independent rounding identities and encoded-size vectors.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Agrees for all three current rows.** Several decisions survive the central `ParameterSet::params` table.
-
-`mod.rs::Params::noise_bytes` and `sample.rs::noise` classify eta with a two-way integer test. `Params::w_bytes` tests for the divisor 88 while `poly.rs::Params::high` tests for 32. For a third value their fallback branches would select opposite existing families. Use exhaustive eta and decomposition enums that own widths and the associated sampling or rounding operation. Derive scratch maxima across all rows instead of using ML-DSA-87 as the proxy for maximum Z width.
-
 ## ALG-050 - The layout of the expanded ML-DSA key is spelled wherever it is used
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
@@ -361,12 +339,6 @@ In ML-DSA, `mldsa/mod.rs::ParameterSet` and `params` are exhaustive, `encoding.r
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
 
 `mod.rs::signature_len`, `sign_mu`, `verify_mu` and `hints` divide commitment, response, hint positions and cumulative ends. The writer indexes ends from omega while the reader splits at omega. Give a signature layout both views and put hint packing beside hint parsing. The response limit is separately written as `gamma1() - beta()` in signing and verification. Derive the bound once, keeping secret aggregation and public early return separate.
-
-## ALG-052 - Shifts and widths of the ML-DSA encodings appear in different forms
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`poly.rs::power2round`, `mod.rs::prepare`, `T0_BYTES`, `T1_BYTES` and `sign.rs::verify_mu` encode the rounding shift, low offset, packed widths and reconstruction shift in different forms. `encoding.rs::Poly::{pack,unpack}` infer width from slice length. Packing with `None` writes a direct value, unpacking with zero yields its negative, intentionally used for T1. Use named polynomial codecs for T1, negated T1, T0, noise, Z and W1. Derive lengths from field widths and coefficient count. Keep the integer bit accumulator private. A reader should see the intentional negation at the call site.
 
 ## ALG-053 - The layout of an ML-KEM key is split by hand in several places
 

@@ -147,8 +147,8 @@ impl Acc {
 }
 
 pub(super) fn power2round(r: i32) -> (i32, i32) {
-    let high = (r + 4095) >> 13;
-    (high, r - (high << 13))
+    let high = (r + super::LOW_OFFSET - 1) >> super::ROUND_BITS;
+    (high, r - (high << super::ROUND_BITS))
 }
 
 impl Params {
@@ -156,16 +156,17 @@ impl Params {
     // multipliers implement nearest division with ties rounded down.
     pub(super) fn high(self, r: i32) -> i32 {
         let x = (r + 127) >> 7;
-        if self.gamma2 == (Q - 1) / 32 {
-            ((x * 1025 + (1 << 21)) >> 22) & 15
-        } else {
-            let h = (x * 11275 + (1 << 23)) >> 24;
-            h & mask(h < 44)
+        match self.gamma2 {
+            super::Gamma2::Div32 => ((x * 1025 + (1 << 21)) >> 22) & 15,
+            super::Gamma2::Div88 => {
+                let h = (x * 11275 + (1 << 23)) >> 24;
+                h & mask(h < 44)
+            }
         }
     }
     pub(super) fn decompose(self, r: i32) -> (i32, i32) {
         let hi = self.high(r);
-        let lo = r - hi * 2 * self.gamma2;
+        let lo = r - hi * 2 * self.gamma2.value();
         (hi, lo - (mask(lo > Q / 2) & Q))
     }
     // Verification only. The hint, coefficient and result are public.
@@ -174,7 +175,7 @@ impl Params {
         if h == 0 {
             return hi;
         }
-        let modulus = (Q - 1) / (2 * self.gamma2);
+        let modulus = (Q - 1) / (2 * self.gamma2.value());
         (hi + if lo > 0 { 1 } else { modulus - 1 }) % modulus
     }
 }
@@ -221,12 +222,9 @@ mod tests {
     #[test]
     #[ignore = "exhaustive FIPS 204 rounding identities"]
     fn all_coefficients() {
-        for set in [
-            super::super::ParameterSet::MlDsa44,
-            super::super::ParameterSet::MlDsa65,
-        ] {
+        for &set in super::super::ParameterSet::ALL {
             let p = set.params();
-            let g = p.gamma2;
+            let g = p.gamma2.value();
             let high = |x: i32| ((x + g - 1) / (2 * g)) % ((Q - 1) / (2 * g));
             for r in 0..Q {
                 let lo = (r + 4095) % 8192 - 4095;

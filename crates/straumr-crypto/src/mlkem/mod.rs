@@ -23,12 +23,10 @@ use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::{SharedSecret, Zeroizing};
 
 struct Params<const K: usize, const DU: usize, const DV: usize>;
-type MlKem768 = Params<3, 10, 4>;
-type MlKem1024 = Params<4, 11, 5>;
 
 impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     const PKE_SECRET_BYTES: usize = {
-        assert!(matches!((K, DU, DV), (3, 10, 4) | (4, 11, 5)));
+        assert!(supported(K, DU, DV));
         poly::POLYBYTES * K
     };
     const ENCAPS_KEY_BYTES: usize = Self::PKE_SECRET_BYTES + 32;
@@ -202,18 +200,22 @@ macro_rules! keys {
     };
 }
 
-keys!(
-    MlKem768,
-    MlKem768DecapsKey,
-    MlKem768EncapsKey,
-    MlKem768Ciphertext
-);
-keys!(
-    MlKem1024,
-    MlKem1024DecapsKey,
-    MlKem1024EncapsKey,
-    MlKem1024Ciphertext
-);
+macro_rules! families {
+    ($($set:ident($k:literal, $du:literal, $dv:literal), $dk:ident, $ek:ident, $ct:ident;)+) => {
+        const fn supported(k: usize, du: usize, dv: usize) -> bool {
+            matches!((k, du, dv), $(($k, $du, $dv))|+)
+        }
+        $(
+            type $set = Params<$k, $du, $dv>;
+            keys!($set, $dk, $ek, $ct);
+        )+
+    };
+}
+
+families! {
+    MlKem768(3, 10, 4), MlKem768DecapsKey, MlKem768EncapsKey, MlKem768Ciphertext;
+    MlKem1024(4, 11, 5), MlKem1024DecapsKey, MlKem1024EncapsKey, MlKem1024Ciphertext;
+}
 
 #[cfg(test)]
 mod tests;

@@ -5,16 +5,13 @@ use crate::rng::OsRng;
 use std::fs;
 use straumr_test_support::Scratch;
 use straumr_test_support::from_hex;
-const SETS: [ParameterSet; 3] = [
-    ParameterSet::MlDsa44,
-    ParameterSet::MlDsa65,
-    ParameterSet::MlDsa87,
-];
+const SETS: &[ParameterSet] = ParameterSet::ALL;
 
 #[test]
 fn sizes_and_round_trips() {
     for (set, sizes) in
-        SETS.into_iter()
+        SETS.iter()
+            .copied()
             .zip([(1312, 2560, 2420), (1952, 4032, 3309), (2592, 4896, 4627)])
     {
         assert_eq!(
@@ -262,7 +259,7 @@ fn rfc9881_encodings() {
             "c71913419ea426e99da06330e3b06b2ab47448f1aff520479358e3cb71f5c1d6",
         ],
     ];
-    for (set, expected) in SETS.into_iter().zip(digests) {
+    for (set, expected) in SETS.iter().copied().zip(digests) {
         let key = PrivateKey::from_seed(set, &core::array::from_fn(|i| u8::try_from(i).unwrap()));
         let expanded = PrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
         let pair = both(&key, key.expanded_bytes());
@@ -293,7 +290,7 @@ impl RngCore for OneDraw {
 
 #[test]
 fn a_signature_takes_one_draw() {
-    for set in SETS {
+    for &set in SETS {
         let key = PrivateKey::from_seed(set, &[42; 32]);
         for rnd in [[0; 32], [1; 32]] {
             let mut rng = OneDraw(Some(rnd));
@@ -328,7 +325,8 @@ fn openssl() {
     let write = |file: &str, data: &[u8]| fs::write(dir.path().join(file), data).unwrap();
     write("msg", msg);
     for (set, name) in SETS
-        .into_iter()
+        .iter()
+        .copied()
         .zip(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
     {
         let generated = run(&["genpkey", "-algorithm", name, "-outform", "DER"]);
@@ -388,7 +386,7 @@ fn small_stack() {
 #[test]
 #[ignore = "decoder mutation sweep"]
 fn decoder_mutations() {
-    for set in SETS {
+    for &set in SETS {
         let sk = PrivateKey::from_seed(set, &[0; 32]);
         let pk = sk.public_key();
         let sig = sk.try_sign(&mut OsRng, b"").unwrap();
@@ -416,8 +414,7 @@ fn decoder_mutations() {
 
 #[test]
 fn compact_debug() {
-    use ParameterSet::*;
-    for set in [MlDsa44, MlDsa65, MlDsa87] {
+    for &set in SETS {
         let key = PublicKey::from_bytes(set, &alloc::vec![0; set.public_key_len()]).unwrap();
         assert!(alloc::format!("{key:?}").len() < 128);
     }
