@@ -273,15 +273,13 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
                 ),
             );
             let identity = Arc::new(identity);
-            let request =
-                CertificateRequestPlan::new(version, &modern, &IssuerPolicy::accept_p256());
             let engine = if version == TLSv1_2 {
                 let mut config = crate::tls::conn::ServerConfig12::new(
                     Arc::clone(&common),
                     identity,
                     &engines.plan,
                 );
-                config.request = request;
+                config.request = Request12::new(&modern);
                 ServerEngine::Tls12(Arc::new(config))
             } else {
                 let mut config = crate::tls::conn::ServerConfig::new(
@@ -291,7 +289,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
                     None,
                     Vec::new(),
                 );
-                config.request = request;
+                config.request = Request13::new(&modern, &IssuerPolicy::accept_p256());
                 ServerEngine::Tls13(Arc::new(config))
             };
             judge.engines = Arc::new(ServerEngines {

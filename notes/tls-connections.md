@@ -59,18 +59,6 @@ Keep the original request for `to_builder`. Replacing a server identity must res
 
 Move `Resolved`, the compilation part of `connection/translate.rs` and the immutable engine options into a configuration compiler. Let its output own the executable offer, verification plan, identity capabilities and per-version projections. The client also retains separate vectors for public offer and plan, and clones ALPN into common options. Use a read-only offer backed by the plan. Keep server ALPN independently replaceable as `with_alpn` permits.
 
-## HND-012 - Planning of signatures takes an input made for something else
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`Wanted` takes a supposedly duplicate-free group slice, optional suite slice and borrowed policies. `CertificateRequestPlan::new` fabricates a `Wanted` with no groups to get its signature methods. Give signature planning a small input of its own. Represent TLS 1.2 requests with certificate types and one scheme list, TLS 1.3 requests with handshake schemes and optional nonempty certificate advice. Today a TLS 1.2 request computes separate advice it cannot send.
-
-## HND-013 - An empty list and an omitted extension are told apart in two places
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`policy.rs::Offer::of` and `codec/extension.rs::certificate_schemes` independently translate an empty list to omitted extension. The latter serves both client engines and the TLS 1.3 server request. They agree. Move presence into the plan as optional nonempty advice, consumed by the encoder and the public offer. The other list copies in `Offer::of` are projections, not independent decisions. Keep `policy/tests.rs::an_offer_is_what_the_hello_says` as an independent wire check.
-
 ## HND-014 - Two values can mean one code, and no type holds only the versions that are spoken
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

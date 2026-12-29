@@ -762,14 +762,14 @@ pub struct Offer {
 
 impl Offer {
     pub(crate) fn of(plan: &ClientPlan) -> Self {
-        let certificates = &plan.certificate_schemes;
+        let certificates = plan.certificate_schemes.list();
         Self {
             versions: plan.versions.each().to_vec(),
             groups: plan.groups.clone(),
             first_shares: plan.shares.clone(),
             cipher_suites: plan.suites.clone(),
             signature_schemes: plan.schemes.clone(),
-            certificate_schemes: (!certificates.is_empty()).then(|| certificates.clone()),
+            certificate_schemes: certificates.map(<[_]>::to_vec),
         }
     }
 }

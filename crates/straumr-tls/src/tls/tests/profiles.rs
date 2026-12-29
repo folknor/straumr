@@ -14,7 +14,7 @@ use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use crate::tls::SupportedCipherSuite as Suite;
 use crate::tls::codec::{self, NamedGroup as Wire, hs_type};
 use crate::tls::pair::run;
-use crate::tls::plan::CertificateRequestPlan;
+use crate::tls::plan::{Request12, Request13};
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError, Connection, Error,
@@ -951,15 +951,19 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
 fn the_exact_terms_of_each_server_profile() {
     type Terms = (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>);
     const PSS: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b];
-    let terms = |groups: &[Wire], suites: Vec<Suite>, request: &CertificateRequestPlan| -> Terms {
+    let terms = |groups: &[Wire],
+                 suites: Vec<Suite>,
+                 handshake: &[SignatureScheme],
+                 advice: &[SignatureScheme]|
+     -> Terms {
         let numbers = |list: &[SignatureScheme]| list.iter().map(|s| s.codepoint()).collect();
         let mut suites: Vec<_> = suites.iter().map(|s| s.codepoint()).collect();
         suites.sort_unstable();
         (
             groups.iter().map(|g| g.codepoint()).collect(),
             suites,
-            numbers(&request.schemes),
-            numbers(&request.certificate_schemes),
+            numbers(handshake),
+            numbers(advice),
         )
     };
     let of = |policy: ServerPolicy, kind| {
@@ -986,9 +990,12 @@ fn the_exact_terms_of_each_server_profile() {
             let request = codec::CertificateRequest12::decode(&request.unwrap()[4..]).unwrap();
             assert_eq!(request.sig_schemes, old.request.schemes);
             assert_eq!((request.cert_types, request.cas), (vec![1, 64], vec![]));
-            let mut terms = terms(&old.groups, ids(&old.cipher_suites), &old.request);
-            terms.3.clear();
-            terms
+            terms(
+                &old.groups,
+                ids(&old.cipher_suites),
+                &old.request.schemes,
+                &[],
+            )
         });
         // The same for TLS 1.3, where the client has to open it first.
         let peer = if matches!(kind, MlDsa(_)) || new.groups == [Wire::numbered(0x11ed)] {
@@ -1031,11 +1038,19 @@ fn the_exact_terms_of_each_server_profile() {
             (Ext::SIGNATURE_ALGORITHMS, plan.schemes.clone()),
             (
                 Ext::SIGNATURE_ALGORITHMS_CERT,
-                plan.certificate_schemes.clone(),
+                plan.certificate_schemes.list().unwrap().to_vec(),
             ),
         ];
         assert_eq!(sent, expected);
-        (terms(&new.groups, ids(&new.cipher_suites), plan), old)
+        (
+            terms(
+                &new.groups,
+                ids(&new.cipher_suites),
+                &plan.schemes,
+                plan.certificate_schemes.list().unwrap(),
+            ),
+            old,
+        )
     };
     let new = || vec![0x1301, 0x1302, 0x1303];
     let of_ecdsa = || vec![0xc02b, 0xc02c, 0xcca9];

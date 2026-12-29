@@ -24,7 +24,7 @@ use crate::tls::crypto::{
     KeySchedule, Secret, SuiteParams, TrafficSecret, Transcript, certificate_verify_content, kex,
 };
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
-use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
+use crate::tls::plan::{Request13, ServerPlan};
 use crate::tls::{
     CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeField as Field,
     HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, ProtocolVersion, SigningKey,
@@ -67,7 +67,7 @@ pub(crate) struct ServerConfig {
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<SuiteParams>,
     /// What is asked of a client that has to authenticate.
-    pub(crate) request: CertificateRequestPlan,
+    pub(crate) request: Request13,
 }
 
 impl ServerConfig {
@@ -97,11 +97,7 @@ impl ServerConfig {
         #[cfg(test)] chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     ) -> Self {
         ServerConfig {
-            request: CertificateRequestPlan::new(
-                ProtocolVersion::TLSv1_3,
-                &common.signature_policy,
-                &common.issuer_policy,
-            ),
+            request: Request13::new(&common.signature_policy, &common.issuer_policy),
             common,
             identity,
             stapled_crl,

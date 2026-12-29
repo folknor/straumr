@@ -34,7 +34,7 @@ use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 #[cfg(test)]
 use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{SigKind, SuiteParams, Transcript};
-use crate::tls::plan::{CertificateRequestPlan, ServerPlan};
+use crate::tls::plan::{Request12, ServerPlan};
 use crate::tls::{
     CertificateMessageLimit, Due, Error, HandshakeMessage as Message, Negotiated,
     ProtocolFault as Fault, ProtocolVersion, SigningKey,
@@ -67,7 +67,7 @@ pub(crate) struct ServerConfig12 {
     /// The groups accepted, best first, as its plan has them.
     pub(crate) groups: Vec<NamedGroup>,
     /// What is asked of a client that has to authenticate.
-    pub(crate) request: CertificateRequestPlan,
+    pub(crate) request: Request12,
 }
 
 impl ServerConfig12 {
@@ -89,11 +89,7 @@ impl ServerConfig12 {
         plan: &ServerPlan,
     ) -> Self {
         ServerConfig12 {
-            request: CertificateRequestPlan::new(
-                ProtocolVersion::TLSv1_2,
-                &common.signature_policy,
-                &common.issuer_policy,
-            ),
+            request: Request12::new(&common.signature_policy),
             common,
             identity,
             // The sentinel is about what the server could have done.
@@ -577,7 +573,7 @@ impl ServerConfig12 {
     /// then refused. The chain is judged by the policy, whatever is listed.
     fn certificate_request(&self) -> Vec<u8> {
         CertificateRequest12 {
-            cert_types: self.request.certificate_types(),
+            cert_types: self.request.certificate_types.clone(),
             sig_schemes: self.request.schemes.clone(),
             cas: Vec::new(),
         }

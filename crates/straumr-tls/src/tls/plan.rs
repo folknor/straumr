@@ -69,19 +69,6 @@ impl Wanted<'_> {
         Versions::from_flags(old, new).ok_or(ConfigError::NoUsableGroups)
     }
 
-    /// Whether some key could sign this in `version`.
-    fn possible(&self, version: ProtocolVersion, usage: Use, scheme: SignatureScheme) -> bool {
-        find_by_tls_scheme(version, usage, scheme)
-            .is_some_and(|id| self.signatures.permits_some(usage, id))
-    }
-
-    /// The schemes for the handshake signature of a peer whose keys can be on any
-    /// curve: that of a server in TLS 1.3, and that of a client.
-    fn schemes(&self, version: ProtocolVersion) -> Vec<SignatureScheme> {
-        let possible = |s: &SignatureScheme| self.possible(version, Use::Handshake, *s);
-        SCHEMES.into_iter().filter(possible).collect()
-    }
-
     /// Whether a server of TLS 1.2 that takes this ECDSA scheme is accepted with
     /// whichever curve it has. That is one of our groups (RFC 8422 section 5.3), so
     /// without a curve among them there is no such server.
@@ -98,11 +85,43 @@ impl Wanted<'_> {
         let first = curves.next();
         first.is_some_and(permitted) && curves.all(permitted)
     }
+}
 
+struct Signatures<'a> {
+    signatures: &'a SignaturePolicy,
+    issuers: &'a IssuerPolicy,
+}
+
+/// Absent when there is no advice. An empty extension is invalid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Advice(Option<Vec<SignatureScheme>>);
+
+impl Advice {
+    fn new(schemes: Vec<SignatureScheme>) -> Self {
+        Self((!schemes.is_empty()).then_some(schemes))
+    }
+    pub(crate) fn list(&self) -> Option<&[SignatureScheme]> {
+        self.0.as_deref()
+    }
+}
+
+fn possible(policy: &SignaturePolicy, version: ProtocolVersion, scheme: SignatureScheme) -> bool {
+    find_by_tls_scheme(version, Use::Handshake, scheme)
+        .is_some_and(|id| policy.permits_some(Use::Handshake, id))
+}
+
+fn handshake_schemes(policy: &SignaturePolicy, version: ProtocolVersion) -> Vec<SignatureScheme> {
+    SCHEMES
+        .into_iter()
+        .filter(|&s| possible(policy, version, s))
+        .collect()
+}
+
+impl Signatures<'_> {
     /// `signature_algorithms_cert` for `versions`. This is advice: a value stays if it
     /// means something permitted in one of them. Authorities with P-256 keys are left
     /// out if they are refused whoever is the anchor.
-    fn certificate_schemes(&self, versions: Versions) -> Vec<SignatureScheme> {
+    fn certificate_schemes(&self, versions: Versions) -> Advice {
         let p256 = !self.issuers.refuses_p256_always();
         let takes = |scheme: &SignatureScheme| {
             versions.each().iter().any(|&version| {
@@ -114,7 +133,7 @@ impl Wanted<'_> {
                 })
             })
         };
-        SCHEMES.into_iter().filter(takes).collect()
+        Advice::new(SCHEMES.into_iter().filter(takes).collect())
     }
 }
 
@@ -130,7 +149,7 @@ pub(crate) struct ClientPlan {
     /// `signature_algorithms`. One list for all versions offered.
     pub schemes: Vec<SignatureScheme>,
     /// `signature_algorithms_cert`. If there are none, there is no such extension.
-    pub certificate_schemes: Vec<SignatureScheme>,
+    pub certificate_schemes: Advice,
 }
 
 impl ClientPlan {
@@ -151,19 +170,23 @@ impl ClientPlan {
         shares: Option<&[NamedGroup]>,
     ) -> Result<Self, ConfigError> {
         let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
+        let signatures = Signatures {
+            signatures: wanted.signatures,
+            issuers: wanted.issuers,
+        };
         let suites = wanted.suites();
         let negotiable = wanted.negotiable(&suites)?;
         let new = if negotiable == Versions::Tls12 {
             Vec::new()
         } else {
-            wanted.schemes(v13)
+            handshake_schemes(wanted.signatures, v13)
         };
         let has =
             |kind| negotiable != Versions::Tls13 && suites.iter().any(|s| s.sig_kind == Some(kind));
 
         let old_rsa: Vec<_> = SCHEMES
             .into_iter()
-            .filter(|s| has(SigKind::Rsa) && s.is_rsa() && wanted.possible(v12, Use::Handshake, *s))
+            .filter(|s| has(SigKind::Rsa) && s.is_rsa() && possible(wanted.signatures, v12, *s))
             .collect();
         let safe = |s: &SignatureScheme| wanted.safe_in_tls12(*s);
         let old_ecdsa: Vec<_> = if !has(SigKind::Ecdsa) {
@@ -211,7 +234,7 @@ impl ClientPlan {
                 .map(|s| s.id)
                 .collect(),
             schemes: SCHEMES.into_iter().filter(listed).collect(),
-            certificate_schemes: wanted.certificate_schemes(versions),
+            certificate_schemes: signatures.certificate_schemes(versions),
         })
     }
 }
@@ -286,49 +309,50 @@ impl ServerPlan {
     }
 }
 
-/// What a server asks of a client in one version.
+/// TLS 1.2 has one list for the handshake and chain. Listing what
+/// is permitted only on certificates could invite an unacceptable proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CertificateRequestPlan {
-    /// For the client's own signature. TLS 1.2 has one list for this and for its
-    /// certificates (RFC 5246 section 7.4.4). Listing what is permitted on certificates
-    /// alone would invite a signature that is then refused.
+pub(crate) struct Request12 {
     pub schemes: Vec<SignatureScheme>,
-    /// TLS 1.3 only.
-    pub certificate_schemes: Vec<SignatureScheme>,
+    pub certificate_types: Vec<u8>,
 }
 
-impl CertificateRequestPlan {
-    pub(crate) fn new(
-        version: ProtocolVersion,
-        signatures: &SignaturePolicy,
-        issuers: &IssuerPolicy,
-    ) -> Self {
-        let versions = if version == ProtocolVersion::TLSv1_2 {
-            Versions::Tls12
-        } else {
-            Versions::Tls13
-        };
-        let wanted = Wanted {
-            versions,
-            groups: &[],
-            suites: None,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Request13 {
+    pub schemes: Vec<SignatureScheme>,
+    pub certificate_schemes: Advice,
+}
+
+impl Request13 {
+    pub(crate) fn new(signatures: &SignaturePolicy, issuers: &IssuerPolicy) -> Self {
+        let plan = Signatures {
             signatures,
             issuers,
         };
         Self {
-            schemes: wanted.schemes(version),
-            certificate_schemes: wanted.certificate_schemes(versions),
+            schemes: handshake_schemes(signatures, ProtocolVersion::TLSv1_3),
+            certificate_schemes: plan.certificate_schemes(Versions::Tls13),
+        }
+    }
+}
+
+impl Request12 {
+    pub(crate) fn new(signatures: &SignaturePolicy) -> Self {
+        let schemes = handshake_schemes(signatures, ProtocolVersion::TLSv1_2);
+        Self {
+            certificate_types: Self::types(&schemes),
+            schemes,
         }
     }
 
     /// `ClientCertificateType` of TLS 1.2 for the kinds of keys in `schemes`.
-    pub(crate) fn certificate_types(&self) -> Vec<u8> {
+    fn types(schemes: &[SignatureScheme]) -> Vec<u8> {
         use crate::tls::codec::handshake12::{ECDSA_SIGN, RSA_SIGN};
         let mut types = Vec::new();
-        if self.schemes.iter().any(|s| s.is_rsa()) {
+        if schemes.iter().any(|s| s.is_rsa()) {
             types.push(RSA_SIGN);
         }
-        if self.schemes.iter().any(|s| s.is_ecdsa()) {
+        if schemes.iter().any(|s| s.is_ecdsa()) {
             types.push(ECDSA_SIGN);
         }
         types
@@ -709,9 +733,9 @@ mod tests {
         let plan = ClientPlan::new(&wanted, None).unwrap();
         assert_eq!(plan.schemes, [SignatureScheme::numbered(P256)]);
         assert!(certificate_schemes(&plan.certificate_schemes).is_none());
-        let request = CertificateRequestPlan::new(ProtocolVersion::TLSv1_3, &only, &refuse);
+        let request = Request13::new(&only, &refuse);
         assert!(certificate_schemes(&request.certificate_schemes).is_none());
-        assert!(certificate_schemes(&plan.schemes).is_some());
+        assert!(certificate_schemes(&Advice::new(plan.schemes)).is_some());
     }
 
     /// Advice about authorities follows the rule for them, as far as one list can.
@@ -727,6 +751,8 @@ mod tests {
             };
             let plan = ClientPlan::new(&wanted, None).unwrap();
             plan.certificate_schemes
+                .list()
+                .unwrap_or_default()
                 .contains(&SignatureScheme::numbered(P256))
         };
         let refuse = IssuerPolicy::refuse_p256();
@@ -743,11 +769,7 @@ mod tests {
 
     #[test]
     fn a_request_names_the_kinds_of_keys_that_can_answer() {
-        let types = |policy: &SignaturePolicy| {
-            let issuers = IssuerPolicy::accept_p256();
-            CertificateRequestPlan::new(ProtocolVersion::TLSv1_2, policy, &issuers)
-                .certificate_types()
-        };
+        let types = |policy: &SignaturePolicy| Request12::new(policy).certificate_types;
         assert_eq!(types(&SignaturePolicy::modern()), [1, 64]);
         let one = |id| types(&SignaturePolicy::empty().permit(id));
         assert_eq!(one(Id::PssRsaeSha256), [1]);
