@@ -1,5 +1,4 @@
 use super::*;
-use crate::admission::Stop;
 #[cfg(feature = "web")]
 use std::task::Wake;
 
@@ -32,7 +31,7 @@ fn wait_resource_pressure_and_listener_context() {
 }
 
 #[cfg(test)]
-use straumr_test_support::{AskedClock, HandClock, patience};
+use straumr_test_support::{AskedClock, patience};
 
 #[cfg(test)]
 #[test]
@@ -120,7 +119,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let (stop, _peer, _seat) = draining();
     let listener = stop.clone();
     let (tx, told) = mpsc::channel();
-    let _listens = std::thread::spawn(move || {
+    let listens = std::thread::spawn(move || {
         let mut sleeper = listener.sleeper(listener.0.clock());
         let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
@@ -138,6 +137,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
     let late = Instant::now() + Duration::from_secs(3600);
     assert!(stop.check(|| late).is_err());
     assert_eq!(told.recv_timeout(patience()), Ok(Some(1)));
+    listens.join().unwrap();
 }
 
 #[cfg(test)]
@@ -177,44 +177,6 @@ fn nobody_is_cut_off_after_a_clean_drain() {
     assert_eq!(told.load(Ordering::Relaxed), 0);
 }
 
-#[cfg(test)]
-#[test]
-fn configuration_and_stop_have_a_single_order() {
-    let clock = HandClock::at(Instant::now() + Duration::from_secs(3600));
-    let ahead = || clock.time();
-    let admission = crate::Admission {
-        drain_timeout: Duration::from_secs(7),
-        head_grace: Duration::from_secs(3),
-        ..Default::default()
-    };
-    for forced in [false, true] {
-        let stop = Events::default().stop;
-        let token = stop.token();
-        assert_eq!(stop.wait(Duration::MAX), 0);
-        assert!(!token.stopping());
-        if forced {
-            stop.abort();
-        } else {
-            stop.shutdown();
-        }
-        assert!(token.stopping());
-        stop.configure(clock.handle(), admission);
-        if forced {
-            assert_eq!(stop.check(ahead), Err(Cancelled::Forced));
-        } else {
-            assert!(matches!(stop.lock().stop, Stop::BeforeStart));
-        }
-    }
-    let stop = Events::default().stop;
-    stop.configure(clock.handle(), admission);
-    let before = ahead();
-    stop.shutdown();
-    let state = stop.lock();
-    assert_eq!(state.grace(), admission.head_grace);
-    assert_eq!(state.drain, admission.drain_timeout);
-    assert!(matches!(state.stop, Stop::Draining(start) if start >= before));
-}
-
 /// Whoever is told by the token finds the server stopped, and the server is done with its part.
 #[cfg(all(test, feature = "web"))]
 #[test]
@@ -245,24 +207,6 @@ fn the_application_hears_of_a_stop_after_the_server() {
         }
         assert!(asks.1.load(Ordering::Relaxed));
     }
-}
-
-#[cfg(test)]
-#[test]
-fn abort_during_clock_sampling_wins() {
-    thread_local! {
-        static HANDLE: std::cell::Cell<Option<ShutdownHandle>> = const { std::cell::Cell::new(None) };
-    }
-    let clock = AskedClock::new(|| {
-        if let Some(stop) = HANDLE.with(std::cell::Cell::take) {
-            stop.abort();
-        }
-    });
-    let stop = Events::default().stop;
-    stop.configure(clock.handle(), crate::Admission::default());
-    HANDLE.with(|handle| handle.set(Some(stop.clone())));
-    stop.shutdown();
-    assert_eq!(stop.check(|| clock.now()), Err(Cancelled::Forced));
 }
 
 /// None before the server serves and none after it, however long somebody keeps a handle.

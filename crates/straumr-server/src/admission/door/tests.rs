@@ -486,3 +486,5 @@ fn linux_retries_pending_errors_and_resource_pressure() {
         assert!(!retryable_accept(&errno.into()));
     }
 }
+
+mod hall;

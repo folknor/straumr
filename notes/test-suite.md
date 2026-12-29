@@ -61,16 +61,6 @@ Split client/pool/tests.rs by path learning, scheduling, eviction, runtime isola
 
 # Server
 
-## TST-100 - Server tests to keep and to move
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-* Keep the pure queue and ticket tests near admission and the cross-driver `../tests/making_room.rs` scenarios. Move the driver-independent first-reason, preconfiguration stop, reentrant clock and clean drain cases from blocking listener tests to Hall tests using the fake driver already present in `admission/door/tests.rs`. Leave descriptor and poll behavior with the adapters.
-* Put head outcome, error origin and close disposition tables beside their shared owners. Keep integration cases checking observable status, exact event count, phase and absence of a second dispatch. The callback fake streams, `blocking/tests/goodbye.rs`, `../tests/blocking.rs` and `../tests/failures.rs` already supply useful independent oracles.
-* Keep cancellation cases for an answer racing abort, a swallowed cancellation, a truncated upload and loss of monitoring descriptors. Add a probe failure distinct from EOF and an output-debt failure. Keep `stop.rs` tests that allow arbitrary waker behavior and caller-clock reentrancy.
-* Separate scripted response serialization tests from fixture accounting tests. Check snapshots during a callback, after a panic, after deliberate disconnect and after an invalid response. Keep the existing retention and zero-cutoff cases.
-* Keep protocol offer order, snapshot contention, signer destruction outside the lock, per-leaf warnings and socket close replay as distinct tests. A single end-to-end TLS success cannot establish any of those invariants.
-
 ## TST-102 - Tests of the web drivers by contract
 
 The server HTTP/1 conformance matrix already compares dispatch, refusal, phase and failure identity for streams, listeners and memory. Check producer poll counts and cancellation in the same cases. Compare with the HTTP/2 expectations for body suppression, reset and trailers. Check owner-thread versus off-thread session teardown when an outbox pump fails.
