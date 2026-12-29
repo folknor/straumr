@@ -60,6 +60,8 @@ pub(super) trait Observed: Send {
     fn is_handshake_complete(&self) -> bool;
     fn fatal_alert_outcome(&self) -> AlertOutcome;
     fn sent_close_notify(&self) -> bool;
+    /// The peer has closed and this protocol requires our write side to close too.
+    fn reply_required(&self) -> bool;
     fn received_close_notify(&self) -> bool;
     fn negotiated(&self) -> EngineReport<'_>;
     fn peer_server_name(&self) -> Option<&str> {
@@ -140,6 +142,9 @@ where
     }
     fn sent_close_notify(&self) -> bool {
         self.records().sent_close_notify()
+    }
+    fn reply_required(&self) -> bool {
+        self.records().reply_required()
     }
     fn received_close_notify(&self) -> bool {
         self.records().received_close_notify()

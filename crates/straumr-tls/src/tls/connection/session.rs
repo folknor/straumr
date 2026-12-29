@@ -167,6 +167,7 @@ struct Remains {
     alert_outcome: AlertOutcome,
     sent_close_notify: bool,
     received_close_notify: bool,
+    reply_required: bool,
 }
 
 impl Remains {
@@ -176,6 +177,7 @@ impl Remains {
             alert_outcome: engine.fatal_alert_outcome(),
             sent_close_notify: engine.sent_close_notify(),
             received_close_notify: engine.received_close_notify(),
+            reply_required: engine.reply_required(),
             peer_server_name: engine.peer_server_name().map(String::from),
             ..Self::default()
         };
@@ -237,6 +239,9 @@ impl Observed for Remains {
     }
     fn sent_close_notify(&self) -> bool {
         self.sent_close_notify
+    }
+    fn reply_required(&self) -> bool {
+        self.reply_required
     }
     fn received_close_notify(&self) -> bool {
         self.received_close_notify

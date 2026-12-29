@@ -634,6 +634,10 @@ impl Connection {
         })
     }
 
+    pub(crate) fn reply_required(&self) -> bool {
+        self.session.seen().reply_required()
+    }
+
     /// Whether [`close`](Self::close) has queued a close_notify, by whatever driver it was called.
     pub(crate) fn said_goodbye(&self) -> bool {
         self.session.seen().sent_close_notify()

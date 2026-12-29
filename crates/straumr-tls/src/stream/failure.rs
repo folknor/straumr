@@ -53,12 +53,62 @@ impl fmt::Display for Panicked {
 
 impl core::error::Error for Panicked where Self: Send + Sync + 'static {}
 
+#[derive(Debug)]
+struct Closed;
+
+impl fmt::Display for Closed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the TLS write side is closed")
+    }
+}
+impl core::error::Error for Closed {}
+
+pub(super) fn closed() -> io::Error {
+    io::Error::new(ErrorKind::BrokenPipe, Closed)
+}
+
+/// Why an operation of this TLS stream failed. Only the immediate layer
+/// is inspected. Pass errors obtained from the stream itself.
+#[non_exhaustive]
+pub enum StreamFailure<'a> {
+    Closed,
+    EarlierPanic,
+    Tls(&'a Error),
+    Transport(&'a io::Error),
+}
+
+impl<'a> StreamFailure<'a> {
+    pub fn of(error: &'a io::Error) -> Self {
+        if let Some(tls) = Error::of(error) {
+            return Self::Tls(tls);
+        }
+        if let Some(cause) = error.get_ref() {
+            if cause.is::<Closed>() {
+                return Self::Closed;
+            }
+            if cause.is::<Panicked>() {
+                return Self::EarlierPanic;
+            }
+        }
+        Self::Transport(transport_error(error).unwrap_or(error))
+    }
+}
+
+/// Whether an application direction remains usable. A failed transport
+/// can still leave earlier authenticated input to collect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamDirection {
+    Open,
+    Closed,
+    Failed,
+}
+
 /// The payloads of this module, for [`crate::known`].
 pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option<Known<'a>> {
     if let Some(TransportError(source)) = error.downcast_ref() {
         return Some(Known::Around("TransportError", source));
     }
-    Known::plain::<Panicked>(error)
+    Known::plain::<Panicked>(error).or_else(|| Known::plain::<Closed>(error))
 }
 
 /// What the transport under a [`TlsStream`](crate::TlsStream) said, if the
@@ -155,7 +205,9 @@ impl Failure {
 /// An error of the transport on its way out, wrapped if it would be taken for
 /// one of this TLS session: the transport may be a TLS stream too.
 pub(super) fn unmistaken(error: io::Error) -> io::Error {
-    if Error::of(&error).is_some() {
+    if !matches!(StreamFailure::of(&error), StreamFailure::Transport(_))
+        || transport_error(&error).is_some()
+    {
         io::Error::new(error.kind(), TransportError(Arc::new(error)))
     } else {
         error
@@ -189,6 +241,28 @@ impl Latch {
 }
 
 impl<S> TlsStream<S> {
+    /// Status of inbound application data, independent of any failed write.
+    pub fn read_status(&self) -> StreamDirection {
+        if self.input.is_set() {
+            StreamDirection::Failed
+        } else if self.eof {
+            StreamDirection::Closed
+        } else {
+            StreamDirection::Open
+        }
+    }
+
+    /// Whether new application writes are allowed. A close may still need flushing.
+    pub fn write_status(&self) -> StreamDirection {
+        if self.output.is_set() {
+            StreamDirection::Failed
+        } else if !self.writes_open() {
+            StreamDirection::Closed
+        } else {
+            StreamDirection::Open
+        }
+    }
+
     /// TLS itself failed: a step that stopped half way leaves nothing sound to
     /// resume, in either direction.
     pub(super) fn fail(&mut self, error: Error) -> io::Error {

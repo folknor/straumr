@@ -270,22 +270,6 @@ Also narrow the saved `Shaking.step`. `shake` extracts WantSigner early, but `ex
 
 Replace `eof` and `answering` with a read phase such as delivering, end with reply to attempt, and end reported without further reader involvement. Keep the engine's receipt of close separate. Decrypted bytes can still precede the end. Also keep the distinction between asking for a close, sealing it, delivering it and shutting down the underlying transport. `Goodbye::Said` means sealed even while bytes remain in `WireQueue`. This matters to `lost_output`, which intentionally excludes an undelivered goodbye. An output failure while answering can leave `answering` true on blocking reads even though `output_owed` is permanently false. A terminal transition should retire that obligation explicitly.
 
-## HND-076 - A caller cannot tell what kind of failure a stream had
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`stream/failure.rs` preserves causes carefully with `Failure`, `Latch` and `TransportError`. The public view loses information. `Panicked` is private, `Other` is shared with unrelated failures, and the only specific public description of an earlier panic is its text. A locally refused write after close is a bare BrokenPipe, indistinguishable by kind from a failed transport write. An operation refusal and a latched failure can even report the same TLS error.
-
-Expose a borrowed stream failure view with local closure, earlier panic, TLS refusal and lower I/O, and a separate per-direction status for whether more operations are possible. Give a local BrokenPipe a private recognizable payload. Keep ordinary I/O kinds, original OS codes and the single-layer rule for nested TLS. A failure view cannot deduce whether an operation is retryable from the error alone. The stream owns that fact. Keep the first cause in each direction and preserve buffered plaintext ahead of failure.
-
-## HND-077 - Which side may write after a close is worked out again by the stream
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/conn/record12.rs::send_application_data` rejects either close. The TLS 1.3 counterpart in `record13.rs` checks local close and write keys, and `receive_alert` leaves the local side open on a peer goodbye. `stream.rs::peer_close_ends_writes` reconstructs the rule from negotiated version, treating everything except TLS 1.3 as requiring a reply and ending writes. `writes_open` and `reached_end` consume that one reconstruction. They agree for the current versions. The independent decision is the version interpretation, not the repeated observation of close at different times.
-
-Have the record implementation report a peer-close disposition through the existing observed connection interface. Preserve it in `tls/connection/session.rs` when the engine is given up. Derive the engine's write gate and the driver's response obligation from the same disposition. The driver still owns when it can send the reply and how to report BrokenPipe. In particular the async waiter change detector should consume the same write status. A new version should require an explicit choice.
-
 ## HND-078 - Whether queued bytes may still go out after a failure is decided in several places
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*

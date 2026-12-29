@@ -347,7 +347,7 @@ impl RecordLayer for Records12 {
     /// The peer's `close_notify` ends our side as well (RFC 5246 §7.2.1).
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_write_error()?;
-        if self.sent_close_notify || self.received_close_notify {
+        if self.sent_close_notify || self.reply_required() {
             return Err(Error::InappropriateState);
         }
         let cap = self
@@ -405,6 +405,9 @@ impl RecordLayer for Records12 {
         self.sent_close_notify
     }
 
+    fn reply_required(&self) -> bool {
+        self.received_close_notify
+    }
     fn received_close_notify(&self) -> bool {
         self.received_close_notify
     }

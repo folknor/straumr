@@ -1074,7 +1074,10 @@ impl RecordLayer for ConnectionCore {
     /// including all required key updates, before emitting its first byte.
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         let open = |traffic: &TrafficSecrets| traffic.write.is_some();
-        if self.sent_close_notify || !self.traffic.as_ref().is_some_and(open) {
+        if self.sent_close_notify
+            || self.reply_required()
+            || !self.traffic.as_ref().is_some_and(open)
+        {
             return Err(Error::InappropriateState);
         }
         self.check_write_error()?;
@@ -1158,6 +1161,9 @@ impl RecordLayer for ConnectionCore {
     }
 
     /// True once the peer's `close_notify` has been processed.
+    fn reply_required(&self) -> bool {
+        self.received_close_notify && self.alerts == InboundAlertPolicy::Unversioned
+    }
     fn received_close_notify(&self) -> bool {
         self.received_close_notify
     }

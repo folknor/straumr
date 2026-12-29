@@ -106,6 +106,9 @@ impl Observed for ServerSelector {
     fn sent_close_notify(&self) -> bool {
         self.sent_close_notify
     }
+    fn reply_required(&self) -> bool {
+        false
+    }
     fn received_close_notify(&self) -> bool {
         false
     }
@@ -242,6 +245,9 @@ impl Observed for ClientSelector {
     }
     fn sent_close_notify(&self) -> bool {
         self.live().sent_close_notify()
+    }
+    fn reply_required(&self) -> bool {
+        self.live().reply_required()
     }
     fn received_close_notify(&self) -> bool {
         self.live().received_close_notify()

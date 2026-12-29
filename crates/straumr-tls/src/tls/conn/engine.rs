@@ -71,6 +71,8 @@ pub(crate) trait RecordLayer {
     fn alert_for(error: &Error) -> AlertDescription;
     fn sent_close_notify(&self) -> bool;
     /// A goodbye before the handshake is complete is none, but an alert that ends it.
+    /// The peer has closed and this protocol requires our write side to close too.
+    fn reply_required(&self) -> bool;
     fn received_close_notify(&self) -> bool;
     /// Both ends sent a `record_size_limit` (RFC 8449).
     fn record_size_limit_negotiated(&self) -> bool;

@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind};
 mod failure;
 pub(crate) use failure::known;
 use failure::{Failure, Latch, unmistaken};
-pub use failure::{failure_cause, transport_error};
+pub use failure::{StreamDirection, StreamFailure, failure_cause, transport_error};
 mod signing;
 pub use signing::{Awaited, SignerPause, SignerWait};
 
@@ -435,22 +435,14 @@ impl<S> TlsStream<S> {
             && self.plain.is_empty()
             && self.conn.client_input_drained()
     }
-    /// Whether the peer's close_notify ends our write side too. TLS 1.3
-    /// lets each side close on its own (RFC 8446 §6.1); every earlier
-    /// version, and a session closed before it chose one, must answer with a
-    /// close_notify of its own and write nothing more.
-    fn peer_close_ends_writes(&self) -> bool {
-        self.conn.negotiated_version() != Some(crate::tls::ProtocolVersion::TLSv1_3)
-    }
     /// Whether neither side's close_notify stands in the way of a write.
     fn writes_open(&self) -> bool {
-        self.goodbye == Goodbye::Unsaid
-            && !(self.conn.received_close_notify() && self.peer_close_ends_writes())
+        self.goodbye == Goodbye::Unsaid && !self.conn.reply_required()
     }
     fn writable(&self) -> io::Result<()> {
         self.output.check()?;
         if !self.writes_open() {
-            return Err(ErrorKind::BrokenPipe.into());
+            return Err(failure::closed());
         }
         Ok(())
     }
@@ -490,7 +482,7 @@ impl<S> TlsStream<S> {
     fn reached_end(&mut self) -> bool {
         if !self.eof && self.conn.received_close_notify() {
             self.eof = true;
-            if self.peer_close_ends_writes() {
+            if self.conn.reply_required() {
                 self.ask_goodbye();
                 self.answering = self.output_owed();
             }

@@ -1124,6 +1124,27 @@ fn endings() -> Vec<(Ending, Verdict)> {
     ]
 }
 
+#[test]
+fn local_closure_and_transport_broken_pipe_are_distinct() {
+    use crate::{StreamDirection, StreamFailure};
+    let mut stream = open(TLS13);
+    stream.ask_goodbye();
+    let error = stream.writable().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert!(matches!(StreamFailure::of(&error), StreamFailure::Closed));
+    assert_eq!(stream.write_status(), StreamDirection::Closed);
+    assert_eq!(stream.read_status(), StreamDirection::Open);
+    assert!(matches!(
+        StreamFailure::of(&io::Error::from(ErrorKind::BrokenPipe)),
+        StreamFailure::Transport(_)
+    ));
+    let nested = failure::unmistaken(error);
+    assert!(matches!(
+        StreamFailure::of(&nested),
+        StreamFailure::Transport(_)
+    ));
+}
+
 /// The peer answered, or said what was wrong, and closed. The write that ran into
 /// that must not hide it from whoever can look without waiting.
 #[test]
