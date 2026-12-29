@@ -2,7 +2,7 @@
 use super::pipe::Room;
 use super::*;
 use crate::locks::SlotsLock;
-use std::{collections::VecDeque, future::poll_fn};
+use std::{collections::VecDeque, future::poll_fn, num::NonZeroU64};
 use straumr_base::{
     RankedGuard,
     wakers::{CallerWaker, handoff},
@@ -26,10 +26,18 @@ pub(crate) struct Slots {
 #[derive(Default)]
 struct Table {
     /// Without a connection while it is being dialed.
-    held: BTreeMap<u64, Option<Arc<dyn Room>>>,
+    held: BTreeMap<NonZeroU64, Option<Arc<dyn Room>>>,
     /// Not empty only while every slot is held.
-    queue: VecDeque<(u64, Option<CallerWaker>)>,
+    queue: VecDeque<(NonZeroU64, Wait)>,
 }
+
+#[derive(Default)]
+struct Wait {
+    claimed: bool,
+    waker: Option<CallerWaker>,
+}
+pub(crate) struct Granted(Slot);
+pub(super) struct Serving(Slot);
 
 /// A slot, or a place in the queue for one. Dropping it gives up either.
 pub(crate) struct Slot {
@@ -68,11 +76,11 @@ impl Slots {
         }
         // What is dialled for this slot has the number from its first step on.
         let connection = ClientConnection::next(self.purpose);
-        let id = connection.id.get();
+        let id = connection.id;
         if free {
             table.held.insert(id, None);
         } else {
-            table.queue.push_back((id, None));
+            table.queue.push_back((id, Wait::default()));
         }
         drop(table);
         Some(Slot {
@@ -87,38 +95,49 @@ impl Slot {
     pub(crate) fn connection(&self) -> ClientConnection {
         self.connection
     }
-    fn id(&self) -> u64 {
-        self.connection.id.get()
+    fn id(&self) -> NonZeroU64 {
+        self.connection.id
     }
 
     pub(crate) fn granted(&self) -> bool {
         self.slots.lock().held.contains_key(&self.id())
     }
 
-    /// Whether a caller waits for a slot, this one or any other.
-    pub(super) fn wanted(&self) -> bool {
-        !self.slots.lock().queue.is_empty()
+    pub(crate) fn grant(self) -> Result<Granted> {
+        if self.granted() {
+            Ok(Granted(self))
+        } else {
+            Err(Error::invariant())
+        }
     }
 
     /// Connections that are leaving are told once that somebody waits, since one may
     /// take its time over that. They see for themselves whether that is still so.
-    pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+    pub(crate) fn wait(&self) -> impl Future<Output = Result<()>> + Send + use<> {
         let (slots, own) = (Arc::clone(&self.slots), self.id());
+        let mut attached = false;
         poll_fn(move |cx| {
             // A caller's waker can run any code when it is cloned or dropped,
             // so that happens outside the lock.
             let mut waker = Some(CallerWaker::new(cx.waker()));
             let mut table = slots.lock();
             if table.held.contains_key(&own) {
-                return Poll::Ready(());
+                return Poll::Ready(Ok(()));
             }
             let mut leaving = Vec::new();
-            if let Some((_, slot)) = table.queue.iter_mut().find(|(id, _)| *id == own) {
-                std::mem::swap(slot, &mut waker);
-                if waker.is_none() {
-                    let held = table.held.values().flatten();
-                    leaving.extend(held.filter(|c| c.leaving()).cloned());
-                }
+            let Some((_, wait)) = table.queue.iter_mut().find(|(id, _)| *id == own) else {
+                drop(table);
+                return Poll::Ready(Err(Error::new(ErrorKind::ConnectionClosed)));
+            };
+            if !attached && std::mem::replace(&mut wait.claimed, true) {
+                drop(table);
+                return Poll::Ready(Err(Error::invariant()));
+            }
+            attached = true;
+            std::mem::swap(&mut wait.waker, &mut waker);
+            if waker.is_none() {
+                let held = table.held.values().flatten();
+                leaving.extend(held.filter(|c| c.leaving()).cloned());
             }
             drop(table);
             discard(waker);
@@ -128,12 +147,30 @@ impl Slot {
             Poll::Pending
         })
     }
+}
 
-    /// The connection this slot is for from now on.
-    pub(super) fn serve(&self, cap: Arc<dyn Room>) {
-        if let Some(held) = self.slots.lock().held.get_mut(&self.id()) {
-            *held = Some(cap);
-        }
+impl Granted {
+    pub(super) fn connection(&self) -> ClientConnection {
+        self.0.connection()
+    }
+    pub(super) fn serve(self, cap: Arc<dyn Room>) -> Serving {
+        // Only dropping the unique claim removes its held entry.
+        let slot = self.0;
+        *slot
+            .slots
+            .lock()
+            .held
+            .get_mut(&slot.id())
+            .expect("held grant") = Some(cap);
+        Serving(slot)
+    }
+}
+impl Serving {
+    pub(super) fn connection(&self) -> ClientConnection {
+        self.0.connection()
+    }
+    pub(super) fn wanted(&self) -> bool {
+        !self.0.slots.lock().queue.is_empty()
     }
 }
 
@@ -144,7 +181,7 @@ impl Drop for Slot {
             let at = table.queue.iter().position(|(id, _)| *id == self.id());
             let given_up = at.and_then(|at| table.queue.remove(at));
             drop(table);
-            discard(given_up);
+            handoff(given_up.and_then(|(_, wait)| wait.waker));
             return;
         };
         let next = table.queue.pop_front();
@@ -153,7 +190,7 @@ impl Drop for Slot {
         }
         drop(table);
         drop(served);
-        handoff(next.and_then(|(_, waker)| waker));
+        handoff(next.and_then(|(_, wait)| wait.waker));
     }
 }
 
@@ -187,7 +224,7 @@ mod tests {
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
         let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
-        held.serve(entry.capacity());
+        let held = held.grant().unwrap().serve(entry.capacity());
         drop(entry);
         let next = slots.claim().unwrap();
         {
@@ -201,13 +238,35 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_wait_ends_on_cancellation_and_cannot_be_displaced() {
+        let slots = Slots::new(1, ClientPurpose::Application);
+        let held = slots.claim().unwrap().grant().unwrap();
+        let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
+        let _held = held.serve(entry.capacity());
+        drop(entry);
+        let claim = slots.claim().unwrap();
+        let mut wait = Box::pin(claim.wait());
+        let heard = Arc::new(Woken::default());
+        let waker = Arc::clone(&heard).into();
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(matches!(block_on(poll_once(claim.wait())), Some(Err(_))));
+        drop(claim);
+        assert!(heard.0.load(SeqCst));
+        assert!(matches!(block_on(poll_once(wait)), Some(Err(_))));
+    }
+
+    #[test]
     fn a_wait_is_backed_by_a_leaving_connection_and_served_in_order() {
         let slots = Slots::new(2, ClientPurpose::Application);
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
         let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
-        slot.serve(entry.capacity());
+        let slot = slot.grant().unwrap().serve(entry.capacity());
         assert!(slots.claim().is_none(), "the connection is in use");
         drop(reservation);
         assert!(slots.claim().is_none(), "the pool has not let go of it");
@@ -241,8 +300,7 @@ mod tests {
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
             let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
-            slot.serve(entry.capacity());
-            slot
+            slot.grant().unwrap().serve(entry.capacity())
         });
         let first = slots.claim().unwrap();
         let second = slots.claim().unwrap();

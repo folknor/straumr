@@ -64,7 +64,7 @@ fn wired_with<E: Engine>(
     let (entry, first, line) = Entry::open(connection, E::PROTOCOL, wire.limit(), None, E::RESET);
     let mut session = Session::new(wire, Arc::new(cfg), entry.capacity());
     session.tls_peer = Some(TlsPeer::Origin);
-    slot.serve(entry.capacity());
+    let slot = slot.grant().unwrap().serve(entry.capacity());
     let io = Box::new(futures_lite::io::Cursor::new(Vec::new()));
     let work = Pump::new(line, session, io, slot);
     let wired = Wired {

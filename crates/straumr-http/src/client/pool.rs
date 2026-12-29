@@ -319,7 +319,7 @@ impl DialTicket {
     }
 
     /// Ready once it is [`granted`](Self::granted).
-    pub fn slot(&self) -> impl Future<Output = ()> + Send + use<> {
+    pub fn slot(&self) -> impl Future<Output = Result<()>> + Send + use<> {
         self.lease.slot.wait()
     }
 
@@ -367,7 +367,7 @@ impl DialTicket {
         } = self;
         let protocol = transport.route.protocol();
         let (entry, reservation) = session::spawn(
-            slot,
+            slot.grant()?,
             transport,
             preferred,
             Arc::clone(cfg),

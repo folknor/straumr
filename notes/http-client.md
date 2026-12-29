@@ -101,18 +101,6 @@ Separately, `WriteSpan.end == None` covers both an end that has yet to be queued
 
 `waiting.rs` uses `u64` for waiter identity, opening order and loss order. `Claim::Waiter` carries a reference but `Waiting::take` compares only its numeric ID, which starts afresh per table. The pool supplies the route association today. Bind the claim to its table and verify that association at consumption. Use distinct waiter and pool order types. `slots.rs` can also retain the original type of `ClientConnection.id` instead of extracting integers for both tables.
 
-## CLI-042 - A slot can be waited for by nobody, and served without being held
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`Slot::wait` returns a `use<>` future holding the table and numeric ID. If the slot disappears before that future is polled again, the ID is in neither collection and the future returns pending without registering a wake. Multiple waits can also overwrite the single waker. `Slot::serve` silently does nothing if the ID is absent from held slots. `client/dial.rs` currently keeps the ticket beside its work, checks `granted` and starts the connector after the wait. That discipline lives in the caller.
-
-Have a queued claim resolve into a granted slot, with only the latter able to serve. Move the claim into the wait or return a terminal cancellation when its owner disappears. Test cancellation on either side of transfer and make double serving impossible with a consuming method.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-A `Slot` can be queued, granted, or serving. `wait` returns a detached future with no lifetime tie to the slot. `serve` silently does nothing if the slot is absent from `held`. Split a pending claim from a granted slot, and require a grant for launch. Account for the concurrent dial owner that needs a separately pollable wait handle. A cancelled claim should have a terminal outcome for that handle. I found no production caller that deliberately serves a queued slot.
-
 ## CLI-045 - Decoding finds its cause by downcasts
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

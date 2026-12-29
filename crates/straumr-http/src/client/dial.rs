@@ -351,12 +351,8 @@ impl Dialing {
             let (deadline, connects) = (deadline.clone(), Arc::clone(&connects));
             Work(Box::pin(async move {
                 if !connects.load(SeqCst) {
-                    let granted = async {
-                        slot.await;
-                        Ok(())
-                    };
                     let late = Error::timeout(ConnectStage::Pool, deadline.end());
-                    deadline.race(granted, late).await?;
+                    deadline.race(slot, late).await?;
                     connects.store(true, SeqCst);
                 }
                 home.run(work).await

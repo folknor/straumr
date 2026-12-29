@@ -300,7 +300,7 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         let free = Arc::new(AtomicBool::new(false));
         let cfg = Arc::new(Settings::new(Config::default()).unwrap());
         let (entry, first, line) = Entry::open(slot.connection(), Protocol::Http1, 1, None, None);
-        slot.serve(entry.capacity());
+        let slot = slot.grant().unwrap().serve(entry.capacity());
         let call = (!idle).then(|| queued(first, Deadline::NEVER, Body::empty()));
         let session = Session::new(
             h1(&cfg, slot.connection(), Instant::now()),

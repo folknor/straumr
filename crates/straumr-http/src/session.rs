@@ -1223,7 +1223,7 @@ impl<E: Engine> Drop for Session<E> {
 /// `slot` comes first, to be dropped last: it counts the socket, also of a
 /// connection that cannot be used.
 pub(super) fn spawn(
-    slot: Slot,
+    slot: slots::Granted,
     transport: Transport,
     preferred: Protocol,
     cfg: Arc<Settings>,
@@ -1266,7 +1266,7 @@ struct Laid {
 }
 
 fn launch<E: Engine>(
-    slot: Slot,
+    slot: slots::Granted,
     wire: E,
     laid: Laid,
     cfg: Arc<Settings>,
@@ -1281,7 +1281,7 @@ fn launch<E: Engine>(
         single,
         E::RESET,
     );
-    slot.serve(entry.capacity());
+    let slot = slot.serve(entry.capacity());
     let mut session = Session::new(wire, cfg, entry.capacity());
     session.tls_peer = laid.tls_peer;
     session.handshake = laid.handshake;
@@ -1314,11 +1314,11 @@ struct Pump<E: Engine> {
     /// It can be an application's, and be dropped after a panic of its own.
     io: Contained<Box<dyn Duplex>>,
     session: Session<E>,
-    slot: Slot,
+    slot: slots::Serving,
     bin: Arc<Bin>,
 }
 impl<E: Engine> Pump<E> {
-    fn new(line: Line, mut session: Session<E>, io: Box<dyn Duplex>, slot: Slot) -> Self {
+    fn new(line: Line, mut session: Session<E>, io: Box<dyn Duplex>, slot: slots::Serving) -> Self {
         let bin = line.bin();
         session.bin = Arc::clone(&bin);
         Self {
@@ -1585,7 +1585,7 @@ fn interrupted<T>(result: &Poll<io::Result<T>>) -> bool {
 /// a caller waits for the `slot`.
 async fn goodbye(
     io: &mut Box<dyn Duplex>,
-    slot: &Slot,
+    slot: &slots::Serving,
     cap: &Capacity,
     hurry: bool,
     clock: &Arc<dyn Clock>,
