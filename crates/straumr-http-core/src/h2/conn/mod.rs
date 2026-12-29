@@ -156,6 +156,7 @@ pub struct Config {
     control_rate: u32,
     max_unread_answers: Option<u32>,
     max_output: u32,
+    growth: WindowGrowth,
     auto_release: bool,
     connect_protocol: bool,
 }
@@ -189,6 +190,7 @@ impl Config {
             control_rate: tuning::CONTROLS_PER_WORK,
             max_unread_answers: None,
             max_output: tuning::OUTPUT,
+            growth: WindowGrowth::DEFAULT,
             auto_release: false,
             connect_protocol: false,
         }
@@ -617,6 +619,17 @@ impl Config {
         self.connect_protocol
     }
 
+    /// Whether timed polls sample throughput. This never reduces an initial window.
+    #[must_use]
+    pub const fn window_growth(mut self, growth: WindowGrowth) -> Self {
+        self.growth = growth;
+        self
+    }
+    #[must_use]
+    pub const fn get_window_growth(&self) -> WindowGrowth {
+        self.growth
+    }
+
     /// Effective [`reset_budget`](Self::reset_budget) as (burst, rate).
     #[must_use]
     pub const fn get_reset_budget(&self) -> ResetBudget {
@@ -864,6 +877,28 @@ pub enum Probe {
     Outstanding,
     /// The connection is over, so there is nothing left to probe.
     Finished,
+}
+
+/// Receive window growth policy for timed polls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGrowth(Option<u32>);
+impl WindowGrowth {
+    pub const FIXED: Self = Self(None);
+    pub const DEFAULT: Self = Self(Some(tuning::WIDEST_WINDOW));
+    /// Grow up to this many bytes. Accepts 1 through 16 MiB.
+    #[must_use]
+    pub const fn adaptive(ceiling: u32) -> Option<Self> {
+        if ceiling == 0 || ceiling > tuning::WIDEST_WINDOW {
+            None
+        } else {
+            Some(Self(Some(ceiling)))
+        }
+    }
+}
+#[derive(Debug)]
+struct Windows {
+    stream_window: u32,
+    connection_window: u32,
 }
 
 /// Reset credits earned per completed response.
@@ -1312,6 +1347,7 @@ pub struct Connection<R: Role> {
     /// The estimate behind the adaptive window, from the first `DATA` whose time
     /// is known.
     bdp: Option<bdp::Bdp>,
+    windows: Windows,
 }
 
 impl<R: Role> std::fmt::Debug for Connection<R> {
@@ -1455,6 +1491,10 @@ impl<R: Role> Connection<R> {
             pending_priority: BTreeMap::new(),
             next_stream: 1,
             bdp: None,
+            windows: Windows {
+                stream_window: config.stream_window,
+                connection_window: config.connection_window,
+            },
         };
         conn.send_preface();
         conn.begun = conn.out.len();
@@ -1506,10 +1546,10 @@ impl<R: Role> Connection<R> {
     /// counting it here at once only lets this side accept those bytes
     /// early.
     fn grow_window(&mut self, window: u32) {
-        let window = window.min(MAX_WINDOW);
-        if window > self.config.stream_window {
-            let delta = i64::from(window - self.config.stream_window);
-            self.config.stream_window = window;
+        let window = window.min(self.config.growth.0.unwrap_or(0));
+        if window > self.windows.stream_window {
+            let delta = i64::from(window - self.windows.stream_window);
+            self.windows.stream_window = window;
             for s in self.streams.values_mut() {
                 s.recv_window += delta;
             }
@@ -1522,9 +1562,9 @@ impl<R: Role> Connection<R> {
             result.expect("internally constructed HTTP/2 frame must fit");
             self.settings_unacked += 1;
         }
-        if window > self.config.connection_window {
-            let increment = window - self.config.connection_window;
-            self.config.connection_window = window;
+        if window > self.windows.connection_window {
+            let increment = window - self.windows.connection_window;
+            self.windows.connection_window = window;
             self.recv_window += i64::from(increment);
             self.write_frame(&Frame::WindowUpdate {
                 stream: StreamId::ZERO,
@@ -1619,7 +1659,7 @@ impl<R: Role> Connection<R> {
             received: 0,
             request_length: None,
             sent: 0,
-            recv_window: i64::from(self.config.stream_window),
+            recv_window: i64::from(self.windows.stream_window),
             credit: ReceiveCredit::default(),
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
@@ -1810,7 +1850,7 @@ impl<R: Role> Connection<R> {
     /// arrives in it, each window that is smaller than twice those bytes, or than one and
     /// a half times the smaller window if that is more, grows to that, by a new
     /// `SETTINGS_INITIAL_WINDOW_SIZE` and a
-    /// connection `WINDOW_UPDATE`, up to 16 MiB. Samples go on as long as
+    /// connection `WINDOW_UPDATE`, subject to [`Config::window_growth`]. Samples go on as long as
     /// bytes do, further apart once the windows hold still. They do not shrink
     /// again. Memory: what the application leaves unreleased, up to the grown window
     /// per stream.
@@ -2408,8 +2448,12 @@ impl<R: Role> Connection<R> {
                 if data.is_empty() && !end_stream {
                     return Ok((Step::Nothing, paid));
                 }
-                let window = self.config.stream_window.min(self.config.connection_window);
+                let window = self
+                    .windows
+                    .stream_window
+                    .min(self.windows.connection_window);
                 if self.state == State::Open
+                    && self.config.growth.0.is_some_and(|ceiling| window < ceiling)
                     && let Some(now) = now
                     && self
                         .bdp
@@ -2790,7 +2834,7 @@ impl<R: Role> Connection<R> {
         self.unreleased = self.unreleased.saturating_add(n);
         if credit_is_due(
             self.unreleased,
-            self.config.connection_window,
+            self.windows.connection_window,
             self.recv_window,
         ) && self.state != State::Closed
         {
@@ -2803,7 +2847,7 @@ impl<R: Role> Connection<R> {
     /// Bytes of a stream's window given back, while the peer is still
     /// sending. See [`credit_is_due`].
     fn stream_released(&mut self, stream: StreamId, n: u32) {
-        let window = self.config.stream_window;
+        let window = self.windows.stream_window;
         let Some(s) = self.streams.get_mut(&stream.value()) else {
             return;
         };

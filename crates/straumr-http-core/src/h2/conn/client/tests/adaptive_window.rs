@@ -42,7 +42,7 @@ fn adaptive_window_keeps_growing_across_samples() {
         Ok(ResponsePlan::Body)
     );
     let chunk = vec![7u8; 1 << 20];
-    let mut windows = vec![c.config.stream_window];
+    let mut windows = vec![c.windows.stream_window];
     let mut per_trip = vec![];
     for _ in 0..12 {
         // One round trip: the server fills what window it has, the client
@@ -54,7 +54,7 @@ fn adaptive_window_keeps_growing_across_samples() {
         now += Duration::from_millis(100);
         to_client(&mut s, &mut c, Some(now));
         to_server(&mut c, &mut s);
-        windows.push(c.config.stream_window);
+        windows.push(c.windows.stream_window);
     }
     // Growth does not stop after the first sample, and it reaches the cap.
     let grown = windows.windows(2).filter(|w| w[1] > w[0]).count();
@@ -64,7 +64,7 @@ fn adaptive_window_keeps_growing_across_samples() {
         Some(&crate::tuning::WIDEST_WINDOW),
         "{windows:?}"
     );
-    assert!(c.config.connection_window >= crate::tuning::WIDEST_WINDOW);
+    assert!(c.windows.connection_window >= crate::tuning::WIDEST_WINDOW);
     // And the server could use it: a round trip carries the window.
     assert!(
         per_trip.last().is_some_and(|n| *n > 8 << 20),
@@ -84,32 +84,40 @@ fn adaptive_window_keeps_growing_across_samples() {
     while s.send_data(stream, &chunk, false).unwrap() > 0 {}
     to_client(&mut s, &mut c, None);
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));
-    assert_eq!(c.config.stream_window, 65_535);
+    assert_eq!(c.windows.stream_window, 65_535);
 }
 
 #[test]
 fn adaptive_window_grows_when_the_connection_limits_the_stream() {
-    let config = Config::new()
-        .try_connection_window(65_535)
-        .unwrap()
-        .auto_release(true);
-    let mut c = ClientConn::new(config);
-    let mut s = ServerConn::new(Config::new());
-    let now = Instant::now();
-    pump(&mut c, &mut s);
-    let stream = c.send_request(&get("/big"), true).unwrap();
-    to_server(&mut c, &mut s);
-    assert_eq!(
-        s.send_headers(stream, crate::status::OK, &[], false),
-        Ok(ResponsePlan::Body)
-    );
-    assert_eq!(s.send_data(stream, &vec![7; 100_000], false), Ok(65_535));
-    assert_eq!(to_client(&mut s, &mut c, Some(now)), 65_535);
-    to_server(&mut c, &mut s);
-    to_client(&mut s, &mut c, Some(now + Duration::from_millis(100)));
-    to_server(&mut c, &mut s);
-    assert_eq!(s.connection_send_window(), 2 * 65_535);
-    assert_eq!(s.stream_send_window(stream), 256 * 1024 - 65_535);
+    for (policy, expected) in [
+        (WindowGrowth::FIXED, 65535),
+        (WindowGrowth::adaptive(80000).unwrap(), 80000),
+        (WindowGrowth::DEFAULT, 2 * 65535),
+    ] {
+        let config = Config::new()
+            .window_growth(policy)
+            .try_connection_window(65_535)
+            .unwrap()
+            .auto_release(true);
+        let mut c = ClientConn::new(config);
+        let mut s = ServerConn::new(Config::new());
+        let now = Instant::now();
+        pump(&mut c, &mut s);
+        let stream = c.send_request(&get("/big"), true).unwrap();
+        to_server(&mut c, &mut s);
+        assert_eq!(
+            s.send_headers(stream, crate::status::OK, &[], false),
+            Ok(ResponsePlan::Body)
+        );
+        assert_eq!(s.send_data(stream, &vec![7; 100_000], false), Ok(65_535));
+        assert_eq!(to_client(&mut s, &mut c, Some(now)), 65_535);
+        to_server(&mut c, &mut s);
+        to_client(&mut s, &mut c, Some(now + Duration::from_millis(100)));
+        to_server(&mut c, &mut s);
+        assert_eq!(s.connection_send_window(), expected);
+        assert_eq!(c.config.connection_window, 65_535);
+        assert_eq!(s.stream_send_window(stream), 256 * 1024 - 65_535);
+    }
 }
 
 /// An answer of which nobody knows when it came says nothing about the round trip. It is
@@ -150,7 +158,7 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
         assert_eq!(pings(&c), usize::from(pinged.is_some()));
         to_server(&mut c, &mut s);
         to_client(&mut s, &mut c, answered);
-        assert_eq!(c.config.stream_window, window);
+        assert_eq!(c.windows.stream_window, window);
         to_server(&mut c, &mut s);
     }
 }
@@ -199,7 +207,7 @@ impl Link {
     }
 
     fn window(&self) -> usize {
-        let config = &self.client.config;
+        let config = &self.client.windows;
         config.stream_window.min(config.connection_window) as usize
     }
 

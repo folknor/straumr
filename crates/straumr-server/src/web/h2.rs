@@ -718,6 +718,11 @@ impl<'a> Conn<'a> {
             since,
         } = start;
         let limits = http2.limits(cfg.exchange.limits);
+        let limits = if http2.adaptive_window {
+            limits
+        } else {
+            limits.window_growth(straumr_http_core::h2::conn::WindowGrowth::FIXED)
+        };
         let stall = Pace::new(cfg.transport.write_timeout);
         Self {
             app,

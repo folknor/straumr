@@ -294,7 +294,7 @@ impl Connection<Server> {
         let code = StreamError::Fields(reason).code();
         let paid = self.pay_for_reset();
         self.answer(&Frame::RstStream { stream, code })?;
-        let window = self.config.stream_window;
+        let window = self.windows.stream_window;
         self.remember_late(Late::unopened(stream, window, end_stream));
         Ok((Step::Nothing, paid))
     }

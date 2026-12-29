@@ -143,16 +143,6 @@ Replace `send_data(..., end_stream: bool) -> Result<usize, SendError>` with a ty
 
 Keep StreamId for the 31-bit wire space including zero. Add nonzero stream IDs for stream-only frames and a client-initiated ID for the live map and scheduling. Represent WINDOW_UPDATE's target as connection or stream and its increment as a checked positive 31-bit value. Leave GOAWAY's last ID and priority's dependency able to name zero. Restrict masking to wire extraction. `next_stream` uses an out-of-range u32 to mean exhausted and `last_peer_stream`, `forgotten`, `last_writable` use zero sentinels. Use an allocator with an exhausted state and typed optional cursors.
 
-## MSG-073 - The growth of the window depends on which poll is called
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Adaptive growth is coupled to the polling method.** `poll_at` opts into growth up to `WIDEST_WINDOW`, `poll` supplies no time and can abandon an active sample. The client adapter always calls `poll_at`. A caller can select a small starting window but cannot give the estimator a smaller ceiling while retaining timed polls. The web server has its own on/off choice. Keep time injectable and put disabled versus adaptive with a ceiling in the connection policy, with the client and server explicitly choosing it. Test identical clock traces with growth disabled, a small cap, unequal initial windows and the default. The delay constants already live in tuning and tests advance supplied instants without sleeping. The two stable samples before backing off in `Bdp::hold` are a separate unnamed threshold alongside the deliberately local growth ratios. Name that threshold and test the precise transition.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Resolve Config into immutable local policy and role-specific startup settings. Put changing advertised windows in flow state. grow_window currently mutates config, mixing the initial choice with the adaptive result. Give fixed and adaptive operation an explicit choice. Switching between poll_at and poll can abandon an outstanding sample. Keep the supplied clock and sans-IO contract.
-
 ## MSG-078 - One module owns every part of a connection
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

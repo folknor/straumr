@@ -44,6 +44,7 @@ pub(super) struct Bdp {
     next_at: Option<Instant>,
 }
 
+const STABLE_SAMPLES: u32 = 2;
 impl Bdp {
     pub(super) const fn new(window: u32) -> Self {
         Self {
@@ -115,7 +116,7 @@ impl Bdp {
     fn hold(&mut self) {
         if self.delay < LONGEST_SAMPLE_DELAY {
             self.stable += 1;
-            if self.stable >= 2 {
+            if self.stable >= STABLE_SAMPLES {
                 self.delay = (self.delay * 4).min(LONGEST_SAMPLE_DELAY);
                 self.stable = 0;
             }
