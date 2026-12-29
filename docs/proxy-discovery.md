@@ -1089,7 +1089,7 @@ credentials in its URL are then handled as without a provider (so Basic can
 still be sent preemptively, over plain HTTP too).
 
 `LoginError::Denied` becomes `Error::LoginDenied` and is remembered as a
-refusal if `LoginProvider::uses_credentials` is true. `LoginError::Other`
+refusal if `LoginProvider::select` chose the configured credentials. `LoginError::Other`
 becomes `Error::LoginProvider` and is not remembered. Negotiate and NTLM prove
 the user to the proxy; only TLS proves the proxy.
 
