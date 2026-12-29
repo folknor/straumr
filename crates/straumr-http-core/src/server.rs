@@ -5,19 +5,17 @@ use crate::{
     UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
-    fields::{
-        check_advertised_protocols, check_response_field, check_trailers, check_upgrade_protocol,
-    },
+    fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
     memchr::find_byte,
     method::Kind,
     out::OutBody,
     parse::{
         interpret::{RequestInfo, interpret_request, parse_version},
-        scanner::{FieldSpan, HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
+        scanner::{FieldSpan, HeadKind, HeadScanner, Scan},
     },
     preface::is_h2_preface,
     status::{HandOff, ResponseKind, response_kind, write_status_line},
-    wire::{push_framing, push_last_chunk_with_trailers, write_field},
+    wire::{push_framing, write_field},
     write::{Announced, BodyPlan, OutgoingBody, Output, ResponseHeadRef},
 };
 
@@ -592,55 +590,43 @@ impl ServerConn {
     }
 
     fn poll_body(&mut self) -> Result<ServerEvent<'_>, PeerError> {
-        // A loop, not a recursive call, so the body path stays inlinable.
-        loop {
-            let mut framing_bytes = 0;
-            let RequestPhase::Active(exchange) = &mut self.state else {
-                unreachable!()
-            };
-            let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
-                unreachable!()
-            };
-            let step = decoder.step(
+        let RequestPhase::Active(exchange) = &mut self.state else {
+            unreachable!()
+        };
+        let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
+            unreachable!()
+        };
+        let crate::body::Progress { consumed, step } = decoder.step(
+            self.buf.unread(),
+            self.buf.is_eof(),
+            &self.limits,
+            &mut self.trailers,
+            self.trailer_mode,
+        );
+        self.buf.consume(consumed);
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => return Err(self.fail(e)),
+        };
+        match step {
+            Step::Data(n) => {
+                let start = self.buf.pos();
+                self.buf.consume(n);
+                *interim = ContinueState::BodyStarted;
+                Ok(ServerEvent::Body(self.buf.range(start, start + n)))
+            }
+            Step::Trailers => Ok(ServerEvent::Trailers(Headers::new(
                 self.buf.unread(),
-                self.buf.is_eof(),
-                &self.limits,
-                &mut self.trailers,
-                self.trailer_mode,
-                &mut framing_bytes,
-            );
-            self.buf.consume(framing_bytes);
-            let step = match step {
-                Ok(step) => step,
-                Err(e) => return Err(self.fail(e)),
-            };
-            return match step {
-                Step::Data(n) => {
-                    let start = self.buf.pos();
-                    self.buf.consume(n);
-                    *interim = ContinueState::BodyStarted;
-                    Ok(ServerEvent::Body(self.buf.range(start, start + n)))
-                }
-                Step::Trailers => {
-                    drop_forbidden_trailers(self.buf.unread(), &mut self.trailers.fields);
-                    if self.trailers.fields.is_empty() {
-                        // Nothing left to report: the next step ends the body.
-                        continue;
-                    }
-                    Ok(ServerEvent::Trailers(Headers::new(
-                        self.buf.unread(),
-                        &self.trailers.fields,
-                    )))
-                }
-                Step::Done => {
-                    exchange.body = BodyRead::Complete;
-                    Ok(ServerEvent::RequestEnd)
-                }
-                Step::NeedMore => {
-                    self.buf.await_body();
-                    Ok(ServerEvent::NeedInput)
-                }
-            };
+                &self.trailers.fields,
+            ))),
+            Step::Done => {
+                exchange.body = BodyRead::Complete;
+                Ok(ServerEvent::RequestEnd)
+            }
+            Step::NeedMore => {
+                self.buf.await_body();
+                Ok(ServerEvent::NeedInput)
+            }
         }
     }
 
@@ -1687,16 +1673,7 @@ impl ServerConn {
         out: &mut O,
     ) -> Result<(), UsageError> {
         let encoder = self.encoder(token)?;
-        if !trailers.is_empty() && !matches!(encoder, Encoder::Chunked | Encoder::CloseDelimited) {
-            return Err(UsageError::TrailerNotAllowed);
-        }
-        match encoder {
-            Encoder::Chunked => push_last_chunk_with_trailers(out, trailers)?,
-            _ => {
-                check_trailers(trailers)?;
-                encoder.finish(out)?;
-            }
-        }
+        encoder.finish_with_trailers(trailers, out)?;
         self.resp = ResponsePhase::Sent;
         self.requests_served += 1;
         Ok(())

@@ -140,18 +140,6 @@ Move the reusable vectors into an opaque storage object. Let copying seal it wit
 
 In `server.rs::HeadPlan`, `Option<Encoder>` and `BodyPlan` can disagree. Commit silently treats a stream without an encoder as sent. A plan should contain a wire announcement and one delivery variant, suppressed, inline bytes due, or stream carrying its encoder and token. A head-only raw write currently marks the response sent and increments `requests_served` before the caller writes the raw bytes. Keep that efficient path but return an explicit obligation with its length or bytes. Preserve HEAD metadata, the difference between unspecified and explicitly empty bodies, and a zero-length stream that still requires completion.
 
-## MSG-035 - The body decoder returns its progress in two ways
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`body.rs::Decoder::step` returns a Step and writes framing consumption through a separate mutable integer. Data, trailers and framing refer to different ranges of the same input. Return a single step with the consumed prefix and the range to lend, including the error path's consumption if needed. Give the standalone decoder an explicit terminal failure state. Today `ChunkedDecoder::decode` relies on the caller dropping it after error.
-
-## MSG-036 - Which trailers may end a body is decided on both sides
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`ClientConn::end_body_with_trailers` and `ServerConn::end_body_with_trailers` each select allowed encoders, validate, emit or finish, and then transition their own state. They agree for length and chunked. The server validates and discards trailers for a close-delimited HTTP/1.0 fallback. Put that distinction in `Encoder::finish_with_trailers`, retaining validation before output and keeping the connection-specific success transitions outside. On input, both `poll_body` implementations filter forbidden fields and suppress an empty filtered event. Put that policy in the shared reporting path. Standalone `ChunkedDecoder` intentionally locates raw trailer bytes and needs a separate projection.
-
 ## MSG-039 - A refused field loses its position
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
@@ -173,14 +161,6 @@ Use one structured field failure with section, insertion or input index and caus
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 `PeerError::UnexpectedUpgrade` covers incomplete upload, absent Connection option, no selection, invalid selection and unoffered protocol. `UsageError::InterimNotAllowed` merges wrong version, final already started, already continued and body started or finished. Use nested reason enums without retaining field values. `BodyLengthMismatch` loses whether a write exceeded the remainder or finish came early. `BodyLength::consume/finish` know the remainder and attempted size.
-
-## MSG-043 - The identity of a body comes from one counter of the process
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`body.rs::BodyToken::issue` uses a function-local static AtomicU64. Request and response planning both issue tokens, including preparations a caller can abandon. Tests cannot choose the starting point or depend on numeric order. Relaxed atomic increment is sufficient for allocation of distinct values before wrap. The source explicitly accepts wrap on lifetime grounds. A target lacking 64-bit atomics cannot compile this implementation. `straumr-base/src/lock.rs` also uses AtomicU64, so a portability promise needs checking across crates. Sandy Bridge supports it.
-
-Keep cross-connection uniqueness, including across reset and replacement. A counter per connection alone loses that property. Isolate issuance behind a shared identity allocator with a testable counter and an explicit supported-target check or locked fallback. Test interleaved connections, abandoned preparations, reset and the chosen exhaustion semantics. Use a target build to enforce portability. There is no evidence of a current race or need for a clock or random source.
 
 ## MSG-044 - What a message means depends on modules of one protocol
 

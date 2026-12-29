@@ -7,19 +7,16 @@ use crate::{
     ResponseHead, TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step, TrailerMode},
     buffer::Buffer,
-    fields::{check_request_field, check_trailers, is_continue},
+    fields::{check_request_field, is_continue},
     grammar::{Protocol, Selection, list_elements},
     memchr::find_byte,
     method::Kind,
     out::{OutBody, request::Continue},
     parse::{
         interpret::{ResponseInfo, check_target, interpret_response},
-        scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
+        scanner::{HeadKind, HeadScanner, Scan},
     },
-    wire::{
-        field_layout, push_framing, push_last_chunk_with_trailers, request_line_len, write_field,
-        write_request_line,
-    },
+    wire::{field_layout, push_framing, request_line_len, write_field, write_request_line},
 };
 
 /// The validated protocols offered by the outstanding request.
@@ -1154,15 +1151,7 @@ impl ClientConn {
     ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         let encoder = upload.encoder(token)?;
-        if !trailers.is_empty() && *encoder != Encoder::Chunked {
-            return Err(UsageError::TrailerNotAllowed);
-        }
-        if *encoder == Encoder::Chunked {
-            push_last_chunk_with_trailers(out, trailers)?;
-        } else {
-            check_trailers(trailers)?;
-            encoder.finish(out)?;
-        }
+        encoder.finish_with_trailers(trailers, out)?;
         *upload = ReqWrite::Sent;
         Ok(())
     }
@@ -1346,51 +1335,39 @@ impl ClientConn {
     }
 
     fn poll_body(&mut self) -> Result<ClientEvent<'_>, PeerError> {
-        // A loop, not a recursive call, so the body path stays inlinable.
-        loop {
-            let mut framing_bytes = 0;
-            let State::Active(_, phase) = &mut self.state else {
-                unreachable!()
-            };
-            let ResponsePhase::Body(info, decoder) = phase else {
-                unreachable!()
-            };
-            let step = decoder.step(
+        let State::Active(_, phase) = &mut self.state else {
+            unreachable!()
+        };
+        let ResponsePhase::Body(info, decoder) = phase else {
+            unreachable!()
+        };
+        let crate::body::Progress { consumed, step } = decoder.step(
+            self.buf.unread(),
+            self.buf.is_eof(),
+            &self.limits,
+            &mut self.trailers,
+            self.trailer_mode,
+        );
+        self.buf.consume(consumed);
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => return Err(self.fail(e)),
+        };
+        match step {
+            Step::Data(n) => {
+                let start = self.buf.pos();
+                self.buf.consume(n);
+                Ok(ClientEvent::Body(self.buf.range(start, start + n)))
+            }
+            Step::Trailers => Ok(ClientEvent::Trailers(Headers::new(
                 self.buf.unread(),
-                self.buf.is_eof(),
-                &self.limits,
-                &mut self.trailers,
-                self.trailer_mode,
-                &mut framing_bytes,
-            );
-            self.buf.consume(framing_bytes);
-            let step = match step {
-                Ok(step) => step,
-                Err(e) => return Err(self.fail(e)),
-            };
-            return match step {
-                Step::Data(n) => {
-                    let start = self.buf.pos();
-                    self.buf.consume(n);
-                    Ok(ClientEvent::Body(self.buf.range(start, start + n)))
-                }
-                Step::Trailers => {
-                    drop_forbidden_trailers(self.buf.unread(), &mut self.trailers.fields);
-                    if self.trailers.fields.is_empty() {
-                        // Nothing left to report: the next step ends the body.
-                        continue;
-                    }
-                    Ok(ClientEvent::Trailers(Headers::new(
-                        self.buf.unread(),
-                        &self.trailers.fields,
-                    )))
-                }
-                Step::Done => {
-                    *phase = ResponsePhase::Complete(*info);
-                    Ok(ClientEvent::ResponseEnd)
-                }
-                Step::NeedMore => Ok(self.need_input()),
-            };
+                &self.trailers.fields,
+            ))),
+            Step::Done => {
+                *phase = ResponsePhase::Complete(*info);
+                Ok(ClientEvent::ResponseEnd)
+            }
+            Step::NeedMore => Ok(self.need_input()),
         }
     }
 

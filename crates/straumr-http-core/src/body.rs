@@ -17,17 +17,43 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BodyToken(u64);
 
-impl BodyToken {
-    // A connection can move, be reset, or be replaced by another with
-    // the same request count, so the numbers are those of the process. That
-    // none comes twice rests on their count alone: at one body per nanosecond
-    // they last for more than 500 years. A check for the end would be an error
-    // that nobody can meet and every caller has to pass on.
-    pub(crate) fn issue() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!("HTTP body identities require 64-bit atomic operations");
+
+struct BodyIdentities(std::sync::atomic::AtomicU64);
+
+impl BodyIdentities {
+    fn next(&self) -> Option<BodyToken> {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[allow(deprecated)] // fetch_update is available on the minimum compiler.
+        self.0
+            .fetch_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .ok()
+            .map(BodyToken)
     }
+}
+
+impl BodyToken {
+    pub(crate) fn issue() -> Self {
+        // Plans can be abandoned, and a connection can be reset or replaced.
+        // No identity is ever recycled, even on exhaustion.
+        static IDS: BodyIdentities = BodyIdentities(std::sync::atomic::AtomicU64::new(0));
+        IDS.next().expect("HTTP body identity space exhausted")
+    }
+}
+
+#[test]
+fn abandoned_body_identities_do_not_wrap() {
+    let ids = BodyIdentities(std::sync::atomic::AtomicU64::new(u64::MAX - 2));
+    let abandoned = ids.next().unwrap();
+    assert_ne!(abandoned, ids.next().unwrap());
+    assert_eq!(ids.next(), None);
+    assert_eq!(ids.next(), None);
+}
+
+pub(crate) struct Progress {
+    pub(crate) consumed: usize,
+    pub(crate) step: Result<Step, PeerError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +170,7 @@ impl Decoder {
         };
     }
 
-    /// Advances over `unread`, consuming framing bytes through `consume` and
+    /// Advances over `unread`, reporting the consumed framing prefix and
     /// stopping at the first data run or when more input is needed.
     /// [`TrailerMode::Locate`] reports a non-empty trailer section as
     /// [`Step::Trailers`] (its length in [`trailer_len`](Self::trailer_len))
@@ -157,155 +183,171 @@ impl Decoder {
         limits: &Limits,
         trailers: &mut HeadScanner,
         mode: TrailerMode,
-        consume: &mut usize,
-    ) -> Result<Step, PeerError> {
-        let store = mode == TrailerMode::Store;
-        loop {
-            let input = unread.get(*consume..).unwrap_or(&[]);
-            match self.state {
-                State::Done => return Ok(Step::Done),
-                State::TrailersReady { len } => {
-                    *consume += len;
-                    self.state = State::Done;
-                    return Ok(Step::Done);
-                }
-                State::Length { remaining } | State::ChunkData { remaining } => {
-                    if input.is_empty() {
-                        return if eof {
-                            Err(PeerError::UnexpectedEof)
-                        } else {
-                            Ok(Step::NeedMore)
-                        };
+    ) -> Progress {
+        let mut consumed = 0;
+        let step = (|| {
+            let store = mode == TrailerMode::Store;
+            loop {
+                let input = unread.get(consumed..).unwrap_or(&[]);
+                match self.state {
+                    State::Done => return Ok(Step::Done),
+                    State::TrailersReady { len } => {
+                        consumed += len;
+                        self.state = State::Done;
+                        return Ok(Step::Done);
                     }
-                    let n = usize::try_from(remaining)
-                        .unwrap_or(usize::MAX)
-                        .min(input.len());
-                    let left = remaining - n as u64;
-                    self.state = match self.state {
-                        State::Length { .. } if left == 0 => State::Done,
-                        State::Length { .. } => State::Length { remaining: left },
-                        _ if left == 0 => State::ChunkDataEnd,
-                        _ => State::ChunkData { remaining: left },
-                    };
-                    return Ok(Step::Data(n));
-                }
-                State::UntilClose => {
-                    if input.is_empty() {
-                        if eof {
-                            self.state = State::Done;
-                            return Ok(Step::Done);
-                        }
-                        return Ok(Step::NeedMore);
-                    }
-                    // Deliver up to the budget and refuse only the byte
-                    // past it, so the events do not depend on how the input
-                    // was split into reads.
-                    let room = limits.max_body().0.saturating_sub(self.total);
-                    if room == 0 {
-                        return Err(limits.max_body().exceeded());
-                    }
-                    let n = usize::try_from(room).unwrap_or(usize::MAX).min(input.len());
-                    self.total += n as u64;
-                    return Ok(Step::Data(n));
-                }
-                State::ChunkSize => {
-                    // The common chunk line, `<hex digits>` CR LF, in one
-                    // pass; anything else (an extension, more than 16
-                    // digits, a line begun on earlier input) takes the
-                    // general path.
-                    let fast = if self.scan == 0 {
-                        bare_chunk_line(input).filter(|&(_, len)| len <= limits.max_chunk_line())
-                    } else {
-                        None
-                    };
-                    let size = if let Some((size, len)) = fast {
-                        *consume += len;
-                        size
-                    } else {
-                        let Some(end) =
-                            find_line(input, 0, &mut self.scan, limits.max_chunk_line(), || {
-                                limits.over_chunk_line()
-                            })?
-                        else {
+                    State::Length { remaining } | State::ChunkData { remaining } => {
+                        if input.is_empty() {
                             return if eof {
                                 Err(PeerError::UnexpectedEof)
                             } else {
                                 Ok(Step::NeedMore)
                             };
-                        };
-                        let (size, ext_len) = parse_chunk_line(&input[..end])?;
-                        self.ext_bytes += ext_len;
-                        if self.ext_bytes > limits.max_chunk_extension_bytes() {
-                            return Err(limits.over_chunk_extensions());
                         }
-                        *consume += end + 2;
-                        size
-                    };
-                    self.scan = 0;
-                    if size == 0 {
-                        trailers.reset();
-                        self.state = State::Trailers;
-                        continue;
-                    }
-                    // Check the declared size against the budget before a
-                    // single data byte is read.
-                    self.total = self
-                        .total
-                        .checked_add(size)
-                        .filter(|&t| t <= limits.max_body().0)
-                        .ok_or_else(|| limits.max_body().exceeded())?;
-                    self.state = State::ChunkData { remaining: size };
-                }
-                State::ChunkDataEnd => match input {
-                    [b'\r', b'\n', ..] => {
-                        *consume += 2;
-                        self.state = State::ChunkSize;
-                    }
-                    [] | [b'\r'] => {
-                        return if eof {
-                            Err(PeerError::UnexpectedEof)
-                        } else {
-                            Ok(Step::NeedMore)
+                        let n = usize::try_from(remaining)
+                            .unwrap_or(usize::MAX)
+                            .min(input.len());
+                        let left = remaining - n as u64;
+                        self.state = match self.state {
+                            State::Length { .. } if left == 0 => State::Done,
+                            State::Length { .. } => State::Length { remaining: left },
+                            _ if left == 0 => State::ChunkDataEnd,
+                            _ => State::ChunkData { remaining: left },
                         };
+                        return Ok(Step::Data(n));
                     }
-                    _ => return Err(PeerError::InvalidChunkTerminator),
-                },
-                State::Trailers => {
-                    match trailers.advance(input, limits, HeadKind::Trailer, store)? {
-                        // Reporting may have been enabled after entire fields
-                        // were discarded. The section is still buffered. Rebuild
-                        // its index once, at completion, so toggling the setting
-                        // between reads cannot cause repeated rescans.
-                        Scan::Done(_)
-                            if store && trailers.fields.len() != trailers.field_count() =>
-                        {
+                    State::UntilClose => {
+                        if input.is_empty() {
+                            if eof {
+                                self.state = State::Done;
+                                return Ok(Step::Done);
+                            }
+                            return Ok(Step::NeedMore);
+                        }
+                        // Deliver up to the budget and refuse only the byte
+                        // past it, so the events do not depend on how the input
+                        // was split into reads.
+                        let room = limits.max_body().0.saturating_sub(self.total);
+                        if room == 0 {
+                            return Err(limits.max_body().exceeded());
+                        }
+                        let n = usize::try_from(room).unwrap_or(usize::MAX).min(input.len());
+                        self.total += n as u64;
+                        return Ok(Step::Data(n));
+                    }
+                    State::ChunkSize => {
+                        // The common chunk line, `<hex digits>` CR LF, in one
+                        // pass; anything else (an extension, more than 16
+                        // digits, a line begun on earlier input) takes the
+                        // general path.
+                        let fast = if self.scan == 0 {
+                            bare_chunk_line(input)
+                                .filter(|&(_, len)| len <= limits.max_chunk_line())
+                        } else {
+                            None
+                        };
+                        let size = if let Some((size, len)) = fast {
+                            consumed += len;
+                            size
+                        } else {
+                            let Some(end) = find_line(
+                                input,
+                                0,
+                                &mut self.scan,
+                                limits.max_chunk_line(),
+                                || limits.over_chunk_line(),
+                            )?
+                            else {
+                                return if eof {
+                                    Err(PeerError::UnexpectedEof)
+                                } else {
+                                    Ok(Step::NeedMore)
+                                };
+                            };
+                            let (size, ext_len) = parse_chunk_line(&input[..end])?;
+                            self.ext_bytes += ext_len;
+                            if self.ext_bytes > limits.max_chunk_extension_bytes() {
+                                return Err(limits.over_chunk_extensions());
+                            }
+                            consumed += end + 2;
+                            size
+                        };
+                        self.scan = 0;
+                        if size == 0 {
                             trailers.reset();
+                            self.state = State::Trailers;
                             continue;
                         }
-                        Scan::Done(n)
-                            if mode != TrailerMode::Discard && trailers.field_count() > 0 =>
-                        {
-                            // Framing bytes before the section are consumed
-                            // now, so the section starts the unread input.
-                            self.state = State::TrailersReady { len: n };
-                            return Ok(Step::Trailers);
+                        // Check the declared size against the budget before a
+                        // single data byte is read.
+                        self.total = self
+                            .total
+                            .checked_add(size)
+                            .filter(|&t| t <= limits.max_body().0)
+                            .ok_or_else(|| limits.max_body().exceeded())?;
+                        self.state = State::ChunkData { remaining: size };
+                    }
+                    State::ChunkDataEnd => match input {
+                        [b'\r', b'\n', ..] => {
+                            consumed += 2;
+                            self.state = State::ChunkSize;
                         }
-                        Scan::Done(n) => {
-                            *consume += n;
-                            self.state = State::Done;
-                            return Ok(Step::Done);
-                        }
-                        Scan::Partial => {
+                        [] | [b'\r'] => {
                             return if eof {
                                 Err(PeerError::UnexpectedEof)
                             } else {
                                 Ok(Step::NeedMore)
                             };
+                        }
+                        _ => return Err(PeerError::InvalidChunkTerminator),
+                    },
+                    State::Trailers => {
+                        match trailers.advance(input, limits, HeadKind::Trailer, store)? {
+                            // Reporting may have been enabled after entire fields
+                            // were discarded. The section is still buffered. Rebuild
+                            // its index once, at completion, so toggling the setting
+                            // between reads cannot cause repeated rescans.
+                            Scan::Done(_)
+                                if store && trailers.fields.len() != trailers.field_count() =>
+                            {
+                                trailers.reset();
+                                continue;
+                            }
+                            Scan::Done(n)
+                                if mode != TrailerMode::Discard && trailers.field_count() > 0 =>
+                            {
+                                // Framing bytes before the section are consumed
+                                // now, so the section starts the unread input.
+                                self.state = State::TrailersReady { len: n };
+                                if store {
+                                    crate::parse::scanner::drop_forbidden_trailers(
+                                        input,
+                                        &mut trailers.fields,
+                                    );
+                                    if trailers.fields.is_empty() {
+                                        continue;
+                                    }
+                                }
+                                return Ok(Step::Trailers);
+                            }
+                            Scan::Done(n) => {
+                                consumed += n;
+                                self.state = State::Done;
+                                return Ok(Step::Done);
+                            }
+                            Scan::Partial => {
+                                return if eof {
+                                    Err(PeerError::UnexpectedEof)
+                                } else {
+                                    Ok(Step::NeedMore)
+                                };
+                            }
                         }
                     }
                 }
             }
-        }
+        })();
+        Progress { consumed, step }
     }
 }
 
@@ -465,14 +507,19 @@ impl Encoder {
         Ok(())
     }
 
-    pub(crate) fn finish<O: Output + ?Sized>(&mut self, out: &mut O) -> Result<(), UsageError> {
+    pub(crate) fn finish_with_trailers<O: Output + ?Sized>(
+        &mut self,
+        trailers: &[(&str, &[u8])],
+        out: &mut O,
+    ) -> Result<(), UsageError> {
         match self {
+            Self::Chunked => crate::wire::push_last_chunk_with_trailers(out, trailers),
+            // HTTP/1.0 fallback still validates every discarded trailer.
+            Self::CloseDelimited => crate::fields::check_trailers(trailers),
+            _ if !trailers.is_empty() => Err(UsageError::TrailerNotAllowed),
             Self::Length(length) => length.finish(),
-            Self::Chunked => {
-                out.put(b"0\r\n\r\n");
-                Ok(())
-            }
-            _ => Ok(()),
+            #[cfg(feature = "client")]
+            Self::Discard => Ok(()),
         }
     }
 }
@@ -522,17 +569,15 @@ mod tests {
         let mut pos = 0;
         let mut body = Vec::new();
         loop {
-            let mut consumed = 0;
-            let step = d.step(
+            let Progress { consumed, step } = d.step(
                 &input[pos..],
                 true,
                 limits,
                 &mut trailers,
                 TrailerMode::Store,
-                &mut consumed,
-            )?;
+            );
             pos += consumed;
-            match step {
+            match step? {
                 Step::Data(n) => {
                     body.extend_from_slice(&input[pos..pos + n]);
                     pos += n;
@@ -627,7 +672,7 @@ mod tests {
         let mut e = Encoder::Chunked;
         e.write(b"", &mut out).unwrap();
         e.write(b"hello world, this is longer", &mut out).unwrap();
-        e.finish(&mut out).unwrap();
+        e.finish_with_trailers(&[], &mut out).unwrap();
         assert_eq!(out, b"1b\r\nhello world, this is longer\r\n0\r\n\r\n");
     }
 
@@ -640,8 +685,11 @@ mod tests {
             Err(UsageError::BodyLengthMismatch)
         );
         e.write(b"ab", &mut out).unwrap();
-        assert_eq!(e.finish(&mut out), Err(UsageError::BodyLengthMismatch));
+        assert_eq!(
+            e.finish_with_trailers(&[], &mut out),
+            Err(UsageError::BodyLengthMismatch)
+        );
         e.write(b"c", &mut out).unwrap();
-        assert_eq!(e.finish(&mut out), Ok(()));
+        assert_eq!(e.finish_with_trailers(&[], &mut out), Ok(()));
     }
 }

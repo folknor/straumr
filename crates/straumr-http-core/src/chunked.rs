@@ -106,6 +106,7 @@ pub struct ChunkedDecoder {
     trailers: HeadScanner,
     limits: Limits,
     total: u64,
+    failure: Option<PeerError>,
     /// The trailer section of the last step was handed to the caller, who
     /// consumes it.
     trailers_handed: bool,
@@ -141,6 +142,7 @@ impl ChunkedDecoder {
             trailers: HeadScanner::new(),
             limits: *limits,
             total: 0,
+            failure: None,
             trailers_handed: false,
         }
     }
@@ -172,19 +174,21 @@ impl ChunkedDecoder {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, PeerError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         if self.trailers_handed {
             self.trailers_handed = false;
             self.decoder.take_trailers();
         }
-        let mut consumed = 0;
-        let step = self.decoder.step(
+        let crate::body::Progress { consumed, step } = self.decoder.step(
             input,
             eof,
             &self.limits,
             &mut self.trailers,
             TrailerMode::Locate,
-            &mut consumed,
-        )?;
+        );
+        let step = step.inspect_err(|&error| self.failure = Some(error))?;
         Ok(match step {
             Step::Data(len) => {
                 self.total += len as u64;
@@ -306,6 +310,19 @@ mod tests {
         assert_eq!(body, b"x");
         assert!(trailers.is_empty());
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn chunk_failure_is_terminal() {
+        let mut decoder = ChunkedDecoder::new(&Limits::new());
+        assert_eq!(
+            decoder.decode(b"x\r\n", false),
+            Err(PeerError::InvalidChunkSize)
+        );
+        assert_eq!(
+            decoder.decode(b"0\r\n\r\n", false),
+            Err(PeerError::InvalidChunkSize)
+        );
     }
 
     #[test]
