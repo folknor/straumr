@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::tls::{Acceptor, Identity};
-use straumr_test_support::eventually;
+use straumr_test_support::{Peer, eventually, patience};
 use straumr_time::{Deadline, TimedSocket};
 use straumr_tls::{
     TlsStream,
@@ -277,54 +277,112 @@ fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
 
 /// A process of its own that runs [`the_child_reads`].
 struct Reader {
-    child: Child,
-    peer: TcpStream,
+    child: Reap,
+    peer: Peer,
 }
 impl Reader {
     fn new(timeout: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "the_child_reads", "--ignored", "--nocapture"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
+        let mut child = Reap(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "the_child_reads", "--ignored", "--nocapture"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = child.0.stdin.take().unwrap();
         let port = listener.local_addr().unwrap().port();
         writeln!(stdin, "{port} {}", timeout.as_millis()).unwrap();
         // It is about to read once this has something.
-        let mut peer = listener.accept().unwrap().0;
-        peer.read_exact(&mut [0]).unwrap();
+        drop(stdin);
+        let mut peer = Peer::accept_within(&listener, patience());
+        let mut hello = [0];
+        peer.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, *b"!");
         Self { child, peer }
     }
     fn signal(&self, signal: Signal) {
         // Nobody has waited for the child yet, so the ID is still its own.
-        kill_process(Pid::from_child(&self.child), signal).unwrap();
+        kill_process(Pid::from_child(&self.child.0), signal).unwrap();
     }
     /// Until not one of its threads runs any more.
     fn stop(&self) {
         self.signal(Signal::STOP);
-        let threads = format!("/proc/{}/task", self.child.id());
+        let threads = format!("/proc/{}/task", self.child.0.id());
         let stopped = || {
-            std::fs::read_dir(&threads).unwrap().all(|thread| {
-                let stat = std::fs::read_to_string(thread.unwrap().path().join("stat")).unwrap();
-                // The state follows the name, which is in brackets.
-                stat.rsplit_once(") ").unwrap().1.starts_with('T')
-            })
+            let tasks =
+                std::fs::read_dir(&threads).unwrap_or_else(|e| panic!("listing {threads}: {e}"));
+            let mut seen = false;
+            for task in tasks {
+                let path = task
+                    .unwrap_or_else(|e| panic!("reading {threads}: {e}"))
+                    .path()
+                    .join("stat");
+                let stat = match std::fs::read_to_string(&path) {
+                    Ok(stat) => stat,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("reading {}: {e}", path.display()),
+                };
+                if !stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, state)| state.starts_with('T'))
+                {
+                    return false;
+                }
+                seen = true;
+            }
+            seen
         };
         eventually("every thread to stop", stopped);
     }
     fn said(mut self) -> String {
+        let mut status = None;
+        eventually("the signal child to exit", || {
+            status = self.child.0.try_wait().unwrap();
+            status.is_some()
+        });
         let mut said = String::new();
-        let mut stdout = self.child.stdout.take().unwrap();
-        stdout.read_to_string(&mut said).unwrap();
+        // No descendant inherits this pipe. A writer filling it would
+        // have failed the exit deadline above.
+        self.child
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .take(8193)
+            .read_to_string(&mut said)
+            .unwrap();
+        assert!(said.len() <= 8192, "oversized child transcript");
+        let status = status.unwrap();
+        assert!(status.success(), "signal child exited {status}: {said}");
         said
     }
 }
-impl Drop for Reader {
+
+struct Reap(Child);
+
+impl Drop for Reap {
     fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
+        let child = &mut self.0;
+        let mut cleanup = || -> io::Result<()> {
+            if child.try_wait()?.is_none() {
+                if let Err(error) = child.kill()
+                    && child.try_wait()?.is_none()
+                {
+                    return Err(error);
+                }
+                child.wait()?;
+            }
+            Ok(())
+        };
+        if let Err(error) = cleanup() {
+            if thread::panicking() {
+                eprintln!("reaping signal child {}: {error}", child.id());
+            } else {
+                panic!("reaping signal child {}: {error}", child.id());
+            }
+        }
     }
 }
 
@@ -353,7 +411,7 @@ fn the_child_reads() {
 fn a_process_that_is_stopped_all_the_time_gets_its_timeout() {
     let mut reader = Reader::new(TIMEOUT);
     eventually("the timeout", || {
-        if reader.child.try_wait().unwrap().is_some() {
+        if reader.child.0.try_wait().unwrap().is_some() {
             return true;
         }
         reader.signal(Signal::STOP);

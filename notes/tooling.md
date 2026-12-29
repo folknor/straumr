@@ -295,12 +295,6 @@ Test TLS properly converts shared date seconds because support cannot depend on 
 
 `freed.rs::search` leaks each marker set for reader lifetime, has two process-global atomics, permits nested or overlapping searches and leaves monitoring active on panic. A single-test binary does not guarantee a single invocation. Use exclusive scoped registration and unwind reset, with reader quiescence before reclamation or a single immutable installation per child. Test overlap, panic and a second search. Its unconditional unsupported-architecture compile_error also excludes every support user on RISC-V even when nobody uses Freed. Gate the special instrument and dependent evidence explicitly, check an ordinary support build there and ensure unsupported evidence is reported separately.
 
-## KIT-052 - The signals test can lose its child
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Family signals::Reader installs its cleanup owner after blocking accept and the initial byte. A child that exits before connecting can strand setup. `said` reads to EOF without checking exit status and drop ignores kill and wait failures. Linux task state inspection depends on readable procfs and stable task entries. Use the guarded process owner, timed handshake and explicit status plus a bounded transcript, and test a child dying at each stage. Include PID and operation in procfs errors.
-
 ## KIT-054 - Private defaults are checked by searching the source
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
