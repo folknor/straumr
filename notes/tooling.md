@@ -277,12 +277,6 @@ Test Server::concurrent starts one scoped thread per connection. Stop is effecti
 
 `tests/common/mod.rs::serve` returns an address and a detachable join handle with an I/O result. `straumr-test-support::Server` instead drains pending connections on drop and propagates panics. These are different completion contracts. Add an exact-count server handle with an explicit finish that joins and propagates errors, and bounded cleanup on abandonment. Keep exact-count and drain-until-empty policies distinct. The existing test for serving everyone queued belongs to the latter. A socket operation timeout alone does not bound an entire handler or a join.
 
-## KIT-048 - Heads are read without a limit and printed whole
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`head.rs` reads until CRLFCRLF with no byte cap, prints the entire partial head on failure, and head_so_far conflates EOF, interruption and other I/O errors. Family common::tunnel and no_descriptors have more unbounded line readers. Use one bounded reader preserving bytes after the delimiter and returning a typed partial outcome. Show length, stage and safe field names only. A partial Authorization, Proxy-Authorization or Cookie value can reach panic output and CI JUnit today. The fixtures I saw were synthetic. I found no evidence of live credentials in the reports. Test with sentinel values, malformed UTF-8, interrupted reads and missing terminators.
-
 ## KIT-049 - The hand clock still reads the wall clock
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

@@ -5,12 +5,7 @@
 //! The limit holds for the whole process, so this file has only the one test.
 #![cfg(target_os = "linux")]
 
-use std::{
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
-    sync::Arc,
-    thread,
-};
+use std::{io::Write, net::TcpListener, sync::Arc, thread};
 use straumr_http::{
     BlockingClient, Client, Config, ConnectStage, ErrorKind, LocalKind, Request, socket,
 };
@@ -36,14 +31,10 @@ fn start_the_reactor() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let served = thread::spawn(move || {
-        let mut peer = BufReader::new(Peer::accept(&listener, patience()));
-        let mut line = String::new();
-        while line != "\r\n" {
-            line.clear();
-            assert_ne!(peer.read_line(&mut line).unwrap(), 0);
-        }
+        let mut peer = Peer::accept_within(&listener, patience());
+        straumr_test_support::read_head(&mut peer);
         let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
-        peer.get_mut().write_all(answer).unwrap();
+        peer.write_all(answer).unwrap();
     });
     let request = Request::get(&format!("http://{address}/")).unwrap();
     let response = BlockingClient::new(Config::default()).send(request);

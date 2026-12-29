@@ -1,7 +1,7 @@
 //! Bounded loopback peers shared by the success and failure tests.
 
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     thread,
     time::Instant,
@@ -48,31 +48,18 @@ pub fn serve(
 
 pub fn tunnel(origin: SocketAddr, count: usize) -> (SocketAddr, Served) {
     serve(count, move |socket| {
-        let mut peer = BufReader::new(Peer::new(socket, patience()));
-        let mut line = String::new();
-        peer.read_line(&mut line)?;
-        if line != format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port()) {
+        let mut peer = Peer::new(socket, patience());
+        let head = straumr_test_support::receive_head(&mut peer).complete()?;
+        let expected = format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port());
+        if !head.starts_with(expected.as_bytes()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unexpected CONNECT request line: {line:?}"),
+                "unexpected CONNECT request line",
             ));
         }
-        loop {
-            line.clear();
-            if peer.read_line(&mut line)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "CONNECT headers did not end with a blank line",
-                ));
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
         let mut upstream = Peer::new(TcpStream::connect_timeout(&origin, patience())?, patience());
-        peer.get_mut()
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        let mut output = peer.get_ref().try_clone()?;
+        peer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        let mut output = peer.try_clone()?;
         let mut input = upstream.try_clone()?;
         thread::scope(|scope| {
             let reply = scope.spawn(move || {
