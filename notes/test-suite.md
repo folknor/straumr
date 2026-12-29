@@ -235,14 +235,6 @@ The first additional cases I would require are a deferred last read with no empt
 
 # HTTP
 
-## TST-071 - The reference parser is independent, and its numbers are compared in one direction
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`crates/straumr-test-http1/src/reference.rs` deliberately duplicates the body default, field count, digit count, forbidden trailer vocabulary and grammar. The differential tests and fuzz targets share this file. Calling production parsing functions from the oracle would defeat the comparison. The current defaults agree. `tests/trailers.rs` enumerates the reference list against both writers and the reader. That direction alone cannot catch every new production-only exclusion.
-
-Keep the oracle independent. In a separate test compare MAX_BODY and MAX_FIELDS to the actual default getters for both heads and trailers. Exercise the digit boundary on each implementation. Check the forbidden list in both directions through a test-only inventory of the production union. Keep explicit contract examples in `limits/tests.rs` and `tests/rfc_cases.rs` where a changed default should fail. Derive ordinary near-limit fixture sizes from getters where the number is incidental, such as the near-16-KiB head in `tests/prop_roundtrip.rs`.
-
 ## TST-073 - Decisions of HTTP/1.1 to test at their boundaries
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*

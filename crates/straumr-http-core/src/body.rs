@@ -531,6 +531,13 @@ mod tests {
 
     #[test]
     fn test_chunk_size_digits() {
+        for (line, expected) in [
+            (&b"0000000000000005"[..], Some(5)),
+            (b"00000000000000005", None),
+        ] {
+            assert_eq!(straumr_test_http1::reference::chunk_size(line), expected);
+            assert_eq!(chunk_size(line).ok().map(|(size, _)| size), expected);
+        }
         for (line, size) in [
             (&b"0"[..], Some((0, 1))),
             (b"1aF;x", Some((0x1af, 3))),

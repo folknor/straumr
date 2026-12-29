@@ -353,14 +353,13 @@ fn test_hundred_thousand_pipelined_requests() {
 
 #[test]
 fn test_large_head_fed_one_byte_at_a_time() {
-    // A head at the full 16 KiB budget, one byte per read: the scanner
-    // resumes where it stopped, so this stays linear.
+    // Leave room for the final padding field and the empty line.
+    let limits = Limits::new().try_with_max_headers(1000).unwrap();
     let mut input = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
-    while input.len() < 16 * 1024 - 64 {
+    while input.len() + 64 < limits.max_header_bytes() {
         input.extend_from_slice(b"X-Pad: 0123456789abcdef0123456789abcdef\r\n");
     }
     input.extend_from_slice(b"\r\n");
-    let limits = Limits::new().try_with_max_headers(1000).unwrap();
     let bytes: Vec<&[u8]> = input.chunks(1).collect();
     let events = drive_server(&bytes, limits);
     assert!(matches!(events[0], Ev::Head { .. }));

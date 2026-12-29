@@ -254,6 +254,22 @@ pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), UsageError> {
 }
 
 #[test]
+fn trailer_exclusions_and_limits_match_the_independent_reference() {
+    use straumr_test_http1::reference;
+    let mut excluded = HOP_BY_HOP.to_vec();
+    excluded.push("content-length");
+    excluded.extend_from_slice(TRAILER_FORBIDDEN);
+    let mut reference_names = reference::TRAILER_FORBIDDEN.to_vec();
+    excluded.sort_unstable();
+    reference_names.sort_unstable();
+    assert_eq!(excluded, reference_names);
+    let limits = crate::Limits::new();
+    assert_eq!(limits.max_headers(), reference::MAX_FIELDS);
+    assert_eq!(limits.max_trailer_fields(), reference::MAX_FIELDS);
+    assert_eq!(limits.max_body().0, reference::MAX_BODY as u64);
+}
+
+#[test]
 fn trailer_errors_follow_field_order_then_name_before_value() {
     let bad = ("host", b"\r".as_slice());
     let other = ("bad name", b"".as_slice());
