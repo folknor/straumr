@@ -81,12 +81,6 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 
 **HTTP head readers are still local in integration tests.** `tests/dials.rs::an_origin_that_makes_room` reads a Tokio byte at a time up to the terminator. `tests/protocols.rs::head` has a blocking variant allowing clean EOF only before the first byte. `straumr-test-support/src/head.rs` has strict and partial blocking readers, neither matching both contracts. Share termination and EOF handling with explicit modes and thin async and blocking readers. Check initial EOF, partial EOF, read failure and preservation of the first body byte. A text rule can flag new terminator loops outside the helper.
 
-## TST-006 - The same stream of numbers is written three times
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The same number stream appears three times.** The async model and `tests/support/soak.rs` implement the same xorshift64* step also embedded in `straumr-test-support/src/random.rs::fill`. Its public xorshift has different shifts. Extract the starred step there and keep each caller's seed handling and bit selection. Pin output sequences and guard the multiplier outside the owner with a test-source rule.
-
 ## TST-007 - Tests read the thread names of the system in several ways
 
 *Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*

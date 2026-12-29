@@ -17,14 +17,35 @@ pub fn xorshift(state: &mut u64) -> u64 {
     *state
 }
 
+/// xorshift64*. The multiplication scrambles the result, not the next state.
+pub fn xorshift64_star(state: &mut u64) -> u64 {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
 pub fn fill(seed: u64, out: &mut [u8]) {
     let mut x = seed | 1;
     for b in out {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *b = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_be_bytes()[0];
+        *b = xorshift64_star(&mut x).to_be_bytes()[0];
     }
+}
+
+#[test]
+fn starred_stream_and_its_high_bytes() {
+    let mut state = 1;
+    let words = [
+        0x47e4_ce4b_896c_dd1d,
+        0xabcf_a6a8_e079_651d,
+        0xb9d1_0d8f_eb73_1f57,
+    ];
+    for word in words {
+        assert_eq!(xorshift64_star(&mut state), word);
+    }
+    let mut bytes = [0; 3];
+    fill(0, &mut bytes);
+    assert_eq!(bytes, [0x47, 0xab, 0xb9]);
 }
 
 pub fn lcg(state: &mut u64) -> u64 {
