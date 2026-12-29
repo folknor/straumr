@@ -470,12 +470,12 @@ fn server_verdict(
     };
     let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
     let key = if common.chain_status == ChainStatus::Verified {
-        let trust = Trust {
-            roots: &common.roots,
-            crls: &common.crls,
+        let trust = Trust::resolved(
+            &common.roots,
+            &common.crls,
             policy,
-            issuers: &common.issuer_policy,
-        };
+            Some(&common.issuer_policy),
+        );
         verify_server(
             &trust,
             chain.as_slice(),
@@ -526,12 +526,12 @@ fn client_verdict(
 ) -> Result<AnyPublicKey, Error> {
     let now =
         crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
-    let trust = Trust {
+    let trust = Trust::resolved(
         roots,
-        crls: &common.crls,
-        policy: &common.signature_policy,
-        issuers: &common.issuer_policy,
-    };
+        &common.crls,
+        &common.signature_policy,
+        Some(&common.issuer_policy),
+    );
     let key = verify_client(&trust, chain.as_slice(), &now, judgement)?;
     run_certificate_verifier(
         &common.peer_verifier,

@@ -49,6 +49,25 @@ impl core::fmt::Debug for P256 {
 }
 
 impl IssuerPolicy {
+    /// Derive a default only if the caller left the choice open.
+    pub(crate) fn resolve<'a>(
+        signatures: &crate::signature_registry::SignaturePolicy,
+        requested: Option<&'a Self>,
+    ) -> Result<&'a Self, crate::tls::ConfigError> {
+        use crate::signature_registry::Use;
+        use crate::tls::{ConfigError, PolicySetting};
+        static DEFAULT: std::sync::LazyLock<IssuerPolicy> =
+            std::sync::LazyLock::new(IssuerPolicy::default);
+        static STRICT: IssuerPolicy = IssuerPolicy::refuse_p256();
+        let p256 = signatures.permits_curve(Use::Chain, CurveId::P256);
+        match requested {
+            None if p256 => Ok(&DEFAULT),
+            None => Ok(&STRICT),
+            Some(rule) if p256 || rule.refuses_p256_always() => Ok(rule),
+            Some(_) => Err(ConfigError::NotInProfile(PolicySetting::Issuers)),
+        }
+    }
+
     /// Accepts issuers with P-256 keys.
     pub const fn accept_p256() -> Self {
         Self(P256::Accepted)
@@ -208,7 +227,9 @@ mod tests {
         for root in roots {
             store.add_der(root.clone()).unwrap();
         }
-        CertificatePolicy::new(store).with_issuer_policy(issuers)
+        CertificatePolicy::new(store)
+            .with_issuer_policy(issuers)
+            .unwrap()
     }
 
     fn judge(policy: &CertificatePolicy, sent: &[Vec<u8>]) -> Result<(), Error> {

@@ -72,11 +72,15 @@ pub fn run(
 }
 
 fn refuse_p256(policy: CertificatePolicy) -> CertificatePolicy {
-    policy.with_issuer_policy(IssuerPolicy::refuse_p256())
+    policy
+        .with_issuer_policy(IssuerPolicy::refuse_p256())
+        .unwrap()
 }
 
 fn accept_p256(policy: CertificatePolicy) -> CertificatePolicy {
-    policy.with_issuer_policy(IssuerPolicy::accept_p256())
+    policy
+        .with_issuer_policy(IssuerPolicy::accept_p256())
+        .unwrap()
 }
 
 fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {

@@ -2,7 +2,7 @@ use super::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519
 use super::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use super::SupportedCipherSuite as Suite;
 use super::*;
-use crate::signature_registry::AlgorithmId;
+use crate::signature_registry::{AlgorithmId, Use};
 use alloc::collections::BTreeMap;
 use alloc::vec;
 
@@ -677,6 +677,44 @@ fn a_rule_for_issuers_replaces_another_and_never_widens() {
         // Nobody is named, so nobody is exempt.
         let nobody = strict.issuers(IssuerPolicy::only_private_p256([]));
         assert!(rule(&nobody).unwrap().refuses_p256_always());
+    }
+    for live in [
+        public(),
+        public().no_256_bit_authentication(),
+        ClientPolicy::private(),
+    ] {
+        for rule in [
+            accept(),
+            refuse(),
+            named(),
+            IssuerPolicy::only_private_p256([]),
+        ] {
+            let offline = crate::tls::CertificatePolicy::new(crate::tls::RootCertStore::new());
+            let signatures = live.0.signatures.clone();
+            let expected = live
+                .clone()
+                .issuers(rule.clone())
+                .0
+                .resolved_issuers()
+                .err();
+            assert_eq!(
+                offline
+                    .clone()
+                    .with_signature_policy(signatures.clone())
+                    .unwrap()
+                    .with_issuer_policy(rule.clone())
+                    .err(),
+                expected
+            );
+            assert_eq!(
+                offline
+                    .with_issuer_policy(rule)
+                    .unwrap()
+                    .with_signature_policy(signatures)
+                    .err(),
+                expected
+            );
+        }
     }
     let late = public().issuers(accept()).no_256_bit_authentication();
     assert_eq!(late.offer(), Err(beyond(PolicySetting::Issuers)));

@@ -239,7 +239,7 @@ fn mixed_issuance_and_revocation() {
             let chain = [leaf.to_der().to_vec()];
             let verifier = CertificatePolicy::new(roots);
             assert!(verifier.verify_server_path(&chain, &now).is_err());
-            let verifier = verifier.with_signature_policy(policy.clone());
+            let verifier = verifier.with_signature_policy(policy.clone()).unwrap();
             verifier.verify_server_path(&chain, &now).unwrap();
             let mut builder =
                 CrlBuilder::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
@@ -320,7 +320,9 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
     let mut roots = RootCertStore::new();
     roots.add_der(certificate(legal)).unwrap();
     let policy = SignaturePolicy::empty().permit(AlgorithmId::MlDsa44);
-    let verify = CertificatePolicy::new(roots).with_signature_policy(policy);
+    let verify = CertificatePolicy::new(roots)
+        .with_signature_policy(policy)
+        .unwrap();
     for (bits, bit) in [
         (Ku::KEY_ENCIPHERMENT, KeyEncipherment),
         (Ku::DATA_ENCIPHERMENT, DataEncipherment),
@@ -418,7 +420,9 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
     let policy = SignaturePolicy::empty()
         .permit(AlgorithmId::MlDsa44)
         .permit(AlgorithmId::MlDsa65);
-    let verifier = CertificatePolicy::new(roots).with_signature_policy(policy.clone());
+    let verifier = CertificatePolicy::new(roots)
+        .with_signature_policy(policy.clone())
+        .unwrap();
     let now = Time::from_unix(100);
     let sign = |bytes: &[u8], change| {
         let mut message = bytes.to_vec();

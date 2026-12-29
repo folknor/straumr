@@ -203,12 +203,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 **Separate resources from search.** Currently the CRL store imports a name key from constraint evaluation, the root store imports a key from search, revocation depends on search's signature work, and name constraints mutate the whole search's comparison counter. Put prepared keys and name comparison in small shared modules. Put the per-judgement budget, caches and diagnostic trail behind narrow methods. Keep one budget across branches. Move the public OCSP checking implementation beside the X.509 OCSP types, taking shared evidence and policy primitives. Keep TLS-specific responder distrust, CRL coverage and error projection in PKI. Move platform path extraction to the system adapter so PKI need not accept `system::Server` directly.
 
-## CERT-054 - The offline and the live policy treat contradictory settings differently
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Offline and live policy construction disagree about contradictory settings.** `verify::CertificatePolicy::new` selects modern signatures and the default issuer rule. Its two setters replace fields independently and always succeed. In `src/tls/policy.rs`, `Requested::resolved_issuers` derives a refusal rule when chain signatures exclude P-256 and rejects an explicit incompatible issuer rule. The offline API can represent that combination without warning. This is a difference in configuration feedback, not evidence that a signature check is skipped. Move resolution into a shared constructor for the pair, preserve the distinction between default and explicit, and require the resolved pair in `Trust`. Table-test both setter orders and both entry points, including an empty private set. Keep the ability to ask an offline policy about an empty store, which the integration tests use.
-
 # Names
 
 # Stores and roots

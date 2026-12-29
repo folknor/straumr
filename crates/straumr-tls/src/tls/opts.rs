@@ -117,7 +117,9 @@ impl EngineCommon {
         super::CertificatePolicy::new(roots.clone())
             .with_crls(self.crls.clone())
             .with_signature_policy(self.signature_policy.clone())
+            .expect("implicit issuer policy")
             .with_issuer_policy(self.issuer_policy.clone())
+            .expect("resolved issuer policy")
     }
 }
 

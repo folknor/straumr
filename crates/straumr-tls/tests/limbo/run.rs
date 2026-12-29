@@ -135,7 +135,8 @@ fn prepare(case: &Case, roots: RootCertStore) -> Result<Request<'_>, Vec<Failure
         .permit(AlgorithmId::MlDsa87);
     let policy = CertificatePolicy::new(roots)
         .with_crls(crls)
-        .with_signature_policy(signatures);
+        .with_signature_policy(signatures)
+        .unwrap();
     Ok(Request {
         policy,
         chain,

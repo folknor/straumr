@@ -17,7 +17,7 @@ use super::identity::Identity;
 use super::pki::IssuerPolicy;
 use super::plan::{ClientPlan, ServerPlan, Wanted};
 use super::{ProtocolVersion, SupportedCipherSuite};
-use crate::signature_registry::{SignaturePolicy, Use};
+use crate::signature_registry::SignaturePolicy;
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
 
@@ -266,13 +266,7 @@ impl Requested {
     /// The rule for issuers. Where no signature with P-256 is permitted on a certificate,
     /// one that accepts such issuers would promise what cannot be.
     fn resolved_issuers(&self) -> Result<IssuerPolicy, ConfigError> {
-        let p256 = self.signatures.permits_curve(Use::Chain, CurveId::P256);
-        match &self.issuers {
-            None if p256 => Ok(IssuerPolicy::default()),
-            None => Ok(IssuerPolicy::refuse_p256()),
-            Some(rule) if p256 || rule.refuses_p256_always() => Ok(rule.clone()),
-            Some(_) => Err(ConfigError::NotInProfile(PolicySetting::Issuers)),
-        }
+        IssuerPolicy::resolve(&self.signatures, self.issuers.as_ref()).cloned()
     }
 
     /// The chosen shares are held against what the groups that are left share by default,

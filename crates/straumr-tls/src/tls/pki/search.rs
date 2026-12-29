@@ -73,13 +73,8 @@ impl<'a> Verifier<'a> {
         purpose: ChainPurpose,
         judgement: Judgement,
     ) -> Self {
-        // By name, so that nothing trust depends on is left out.
-        let Trust {
-            roots,
-            crls,
-            policy,
-            issuers,
-        } = *trust;
+        let (policy, issuers) = trust.policies();
+        let (roots, crls) = (trust.roots, trust.crls);
         Self {
             rules: Rules {
                 roots,
@@ -120,14 +115,7 @@ impl<'a> Verifier<'a> {
         policy: &'a SignaturePolicy,
         purpose: ChainPurpose,
     ) -> Self {
-        static DEFAULT: std::sync::LazyLock<IssuerPolicy> =
-            std::sync::LazyLock::new(IssuerPolicy::default);
-        let trust = Trust {
-            roots,
-            crls,
-            policy,
-            issuers: &DEFAULT,
-        };
+        let trust = Trust::resolved(roots, crls, policy, None);
         Self::of(&trust, time, purpose, Judgement::begin())
     }
 }

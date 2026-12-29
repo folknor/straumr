@@ -46,8 +46,31 @@ pub(crate) struct Trust<'a> {
     /// The one that whoever judges was given, and never what it has in common with
     /// another. Fewer signatures are not always stricter: a list that revokes would no
     /// longer count if its own were left out.
-    pub(crate) policy: &'a SignaturePolicy,
-    pub(crate) issuers: &'a IssuerPolicy,
+    policy: &'a SignaturePolicy,
+    issuers: &'a IssuerPolicy,
+}
+
+impl<'a> Trust<'a> {
+    /// The engines and offline setters have validated the pair before storing it.
+    pub(crate) fn resolved(
+        roots: &'a RootCertStore,
+        crls: &'a CrlStore,
+        policy: &'a SignaturePolicy,
+        requested: Option<&'a IssuerPolicy>,
+    ) -> Self {
+        let issuers =
+            IssuerPolicy::resolve(policy, requested).expect("validated certificate policy");
+        Self {
+            roots,
+            crls,
+            policy,
+            issuers,
+        }
+    }
+
+    pub(super) fn policies(self) -> (&'a SignaturePolicy, &'a IssuerPolicy) {
+        (self.policy, self.issuers)
+    }
 }
 
 /// What a server stapled to its certificates, unjudged.
@@ -291,12 +314,9 @@ pub(crate) fn supplied_path(
     policy: &SignaturePolicy,
 ) -> Result<(), CertificateError> {
     // The anchor comes with the path. A configuration with this trust has no lists.
-    let trust = Trust {
-        roots: &RootCertStore::new(),
-        crls: &CrlStore::new(),
-        policy,
-        issuers,
-    };
+    let roots = RootCertStore::new();
+    let crls = CrlStore::new();
+    let trust = Trust::resolved(&roots, &crls, policy, Some(issuers));
     Verifier::of(
         &trust,
         server.time().instant(),
@@ -351,7 +371,7 @@ pub struct CertificatePolicy {
     roots: RootCertStore,
     crls: CrlStore,
     signature_policy: SignaturePolicy,
-    issuer_policy: IssuerPolicy,
+    issuer_policy: Option<IssuerPolicy>,
 }
 
 impl CertificatePolicy {
@@ -362,7 +382,7 @@ impl CertificatePolicy {
             roots,
             crls: CrlStore::new(),
             signature_policy: SignaturePolicy::modern(),
-            issuer_policy: IssuerPolicy::default(),
+            issuer_policy: None,
         }
     }
 
@@ -372,28 +392,37 @@ impl CertificatePolicy {
         self
     }
 
-    /// Replaces the signature-algorithm policy.
-    pub fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
+    /// Changes permitted signatures. An explicit issuer rule allowing a
+    /// prohibited curve is a configuration error in either setter order.
+    pub fn with_signature_policy(
+        mut self,
+        policy: SignaturePolicy,
+    ) -> Result<Self, crate::tls::ConfigError> {
+        IssuerPolicy::resolve(&policy, self.issuer_policy.as_ref())?;
         self.signature_policy = policy;
-        self
+        Ok(self)
     }
 
-    /// Replaces the rule for the keys of issuers.
-    pub fn with_issuer_policy(mut self, policy: IssuerPolicy) -> Self {
-        self.issuer_policy = policy;
-        self
+    /// Replaces the rule for issuer keys. Rejects exceptions for a curve
+    /// excluded from the configured chain signatures.
+    pub fn with_issuer_policy(
+        mut self,
+        policy: IssuerPolicy,
+    ) -> Result<Self, crate::tls::ConfigError> {
+        IssuerPolicy::resolve(&self.signature_policy, Some(&policy))?;
+        self.issuer_policy = Some(policy);
+        Ok(self)
     }
 
     pub(crate) fn trust(&self) -> Trust<'_> {
-        Trust {
-            roots: &self.roots,
-            crls: &self.crls,
-            policy: &self.signature_policy,
-            issuers: &self.issuer_policy,
-        }
+        Trust::resolved(
+            &self.roots,
+            &self.crls,
+            &self.signature_policy,
+            self.issuer_policy.as_ref(),
+        )
     }
 
-    /// `then` is what is left to check of a path that holds.
     fn judge_server(
         &self,
         chain: &[Vec<u8>],
