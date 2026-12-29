@@ -243,12 +243,28 @@ pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, Usa
 /// call fails the same way whatever framing the peer forced.
 pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), UsageError> {
     for &(name, value) in trailers {
-        if is_trailer_forbidden(name.as_bytes()) {
-            return Err(UsageError::TrailerNotAllowed);
-        }
-        validate_field(name, value)?;
+        validate_trailer(name, value)?;
     }
     Ok(())
+}
+
+/// Checks one outgoing trailer before storing or writing it.
+///
+/// # Errors
+/// A forbidden name takes precedence over a malformed value.
+pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), UsageError> {
+    if is_trailer_forbidden(name.as_bytes()) {
+        return Err(UsageError::TrailerNotAllowed);
+    }
+    validate_field(name, value)
+}
+
+#[test]
+fn trailer_errors_follow_field_order_then_name_before_value() {
+    let bad = ("host", b"\r".as_slice());
+    let other = ("bad name", b"".as_slice());
+    assert_eq!(check_trailers(&[bad, other]), Err(UsageError::TrailerNotAllowed));
+    assert_eq!(check_trailers(&[other, bad]), validate_field(other.0, other.1));
 }
 
 /// Check an individual HTTP field before adding it to a head.

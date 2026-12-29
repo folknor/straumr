@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll},
 };
-use straumr_http_core::fields::{is_trailer_forbidden, validate_field};
+use straumr_http_core::fields::validate_trailer;
 
 /// An asynchronous body, or a synchronous one that runs on a worker.
 pub(crate) enum Reader {
@@ -292,12 +292,7 @@ impl Trailers {
     #[must_use]
     pub fn field(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         let value = value.as_ref();
-        let checked = if is_trailer_forbidden(name.as_bytes()) {
-            Err(crate::UsageError::TrailerNotAllowed)
-        } else {
-            validate_field(name, value)
-        };
-        match checked {
+        match validate_trailer(name, value) {
             Ok(()) => self.fields.push((name.to_ascii_lowercase(), value.into())),
             Err(error) => {
                 self.error.get_or_insert(error);
@@ -467,6 +462,10 @@ impl Reply {
     /// [`Config::silence`](super::Config::silence). An error breaks the reply
     /// off, so whoever only wants to say that something went wrong does so in a
     /// field.
+    ///
+    /// Attach trailers before asking for compression. Compression skips replies
+    /// with pending trailers because a digest may describe the original bytes.
+    /// Trailers added after compression must describe the encoded bytes.
     ///
     /// On HTTP/2 they follow any body, but not a reply that is known to have
     /// none, which ends with its head. A buffered error kept after a failed

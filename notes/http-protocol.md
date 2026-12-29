@@ -129,12 +129,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 
 `router.rs::Router::resolve` implements the fallback when choosing a handler. `straumr-http-core/src/method.rs::MethodSet::allows` does it for membership and hence `write_allow`. `web/files.rs` uses the set. These agree today. `../tests/router.rs::get_only_route_allows_and_advertises_head` checks both surfaces. Put the ordered eligible methods on Method in HTTP core, or provide a method match returning Exact, Fallback or None there. Derive both membership and handler choice from it. Preserve the router's path precedence before method exactness. A literal GET currently beats a parameter HEAD for the literal path.
 
-## MSG-008 - A trailer is checked by the same two steps in two places
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Trailer validation is the same two-step procedure twice.** `reply.rs::Trailers::field` and HTTP core `fields::check_trailers` both prefer TrailerNotAllowed over `validate_field`. The web builder needs to remember the first error immediately and core must also serve callers supplying raw slices. Have both call a public single-trailer check in core. Test a forbidden name with an invalid value and multiple bad fields for error precedence.
-
 ## MSG-009 - What makes a valid target is spelled in several places
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
