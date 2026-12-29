@@ -22,16 +22,22 @@ use straumr_crypto::rsa::{RsaPrivateKey, RsaPublicKey};
 /// Issuers and requests can additionally certify an entire leftmost wildcard
 /// label.
 pub(in crate::x509) fn names_from_strings(
-    names: &[&str],
+    names: impl IntoIterator<Item = impl AsRef<str>>,
     allow_wildcards: bool,
 ) -> Result<Vec<GeneralName>, Error> {
     use crate::ident::ReferenceName;
 
     let mut result = Vec::new();
-    for &host in names {
+    let mut seen = std::collections::HashSet::new();
+    for (index, host) in names.into_iter().enumerate() {
+        crate::x509::ParseLimit::Hosts.check(index + 1)?;
+        let host = host.as_ref();
         let wildcard = allow_wildcards && host.starts_with("*.");
         let value = if wildcard { &host[2..] } else { host };
         let name = ReferenceName::parse(value).ok_or(Error::Malformed(Fault::HostName))?;
+        if !seen.insert((wildcard, name.clone())) {
+            continue;
+        }
         let san = match name {
             ReferenceName::Dns(dns) if wildcard => {
                 // Even a one-byte label needs room for itself and the dot.
@@ -47,9 +53,7 @@ pub(in crate::x509) fn names_from_strings(
             }
             ReferenceName::Ip(ip) => GeneralName::Ip(ip),
         };
-        if !result.contains(&san) {
-            result.push(san);
-        }
+        result.push(san);
     }
     Ok(result)
 }
@@ -69,6 +73,15 @@ fn normalized_certificate_names() {
             GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
             GeneralName::Dns("*.example.org".into()),
         ]
+    );
+    let repeated = core::iter::repeat_n("host.example", 4096);
+    assert_eq!(
+        names_from_strings(repeated.clone(), false).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        names_from_strings(repeated.chain(["host.example"]), false),
+        Err(Error::LimitExceeded(crate::x509::ParseLimit::Hosts))
     );
     let refused = |names: &[&str], wildcards| names_from_strings(names, wildcards).err();
     assert_eq!(

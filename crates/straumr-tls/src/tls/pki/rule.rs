@@ -35,7 +35,7 @@ pub(super) fn named(error: Option<&Error>) -> CertificateFault {
         Error::Ec(error) => of_ec(error),
         Error::MlDsa(error) => of_mldsa(error),
         Error::LimitExceeded(limit) => name!(limit, "Limit.", ParseLimit [
-            Extensions CertificatePolicies PolicyMappings Scts
+            Extensions CertificatePolicies PolicyMappings Hosts Scts
         ]),
         Error::Entropy(_) => "Entropy",
         Error::UnsupportedAlgorithm => "UnsupportedAlgorithm",

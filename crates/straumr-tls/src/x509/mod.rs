@@ -130,6 +130,8 @@ pub enum ParseLimit {
     CertificatePolicies,
     /// Pairs of `policyMappings`.
     PolicyMappings,
+    /// Host inputs to a certificate or request, including duplicates.
+    Hosts,
     /// Entries of a list of signed certificate timestamps, [`MAX_SCTS`].
     Scts,
 }
@@ -159,6 +161,7 @@ impl ParseLimit {
             Self::CertificatePolicies | Self::PolicyMappings => {
                 limits::VERIFY_LIMITS.policy_entries
             }
+            Self::Hosts => limits::HOSTS,
             Self::Scts => MAX_SCTS,
         }
     }
@@ -220,6 +223,7 @@ impl core::fmt::Display for Error {
                     ParseLimit::Extensions => "X.509 extensions",
                     ParseLimit::CertificatePolicies => "certificate policies",
                     ParseLimit::PolicyMappings => "policy mappings",
+                    ParseLimit::Hosts => "host inputs",
                     ParseLimit::Scts => "signed certificate timestamps",
                 };
                 write!(f, "more {entries} than the {} that are read", limit.max())

@@ -185,12 +185,26 @@ fn loopback_identities_are_for_a_time_that_comes() {
         Err(Error::Malformed(Fault::ValidityOrder))
     ));
 
-    let names = ["host.test", "::1"];
-    let (ec, _) = Certificate::loopback_server_with_rng(&validity(), &names, &mut rng()).unwrap();
-    let (ml, _) =
-        Certificate::loopback_mldsa_with_rng(set, &validity(), &names, &mut rng()).unwrap();
-    for cert in [ec, ml] {
-        Certificate::parse_der(cert.to_der()).unwrap();
+    let extras = ["host.test", "::1", "127.0.0.1"];
+    for names in [&[][..], &extras[..]] {
+        let (ec, _) =
+            Certificate::loopback_server_with_rng(&validity(), names, &mut rng()).unwrap();
+        let (ml, _) =
+            Certificate::loopback_mldsa_with_rng(set, &validity(), names, &mut rng()).unwrap();
+        for cert in [ec, ml] {
+            let parsed = Certificate::parse_der(cert.to_der()).unwrap();
+            assert_eq!(
+                parsed.subject().unwrap(),
+                DistinguishedName::common_name("127.0.0.1")
+                    .to_name()
+                    .unwrap()
+            );
+            let mut ips = vec!["127.0.0.1".parse::<core::net::IpAddr>().unwrap()];
+            if !names.is_empty() {
+                ips.push("::1".parse().unwrap());
+            }
+            assert_eq!(parsed.subject_alt_ips().unwrap(), ips);
+        }
     }
 }
 

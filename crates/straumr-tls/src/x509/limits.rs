@@ -78,3 +78,7 @@ pub(super) const EXTENSION_RESERVE: usize = 16;
 // octets even if the INTEGER has an additional sign pad.
 pub(super) const INTEGER_OCTETS: usize = 20;
 pub(super) const MAGNITUDE_OCTETS: usize = INTEGER_OCTETS;
+
+/// Bound normalization and duplicate detection for caller-supplied host
+/// lists. A repeated input still costs one normalization.
+pub(super) const HOSTS: usize = 4096;

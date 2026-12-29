@@ -49,11 +49,11 @@ impl Certificate {
         extra_names: &[&str],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, EcdsaPrivateKey), Error> {
-        let extensions = loopback_extensions(validity, extra_names)?;
+        let (name, extensions) = loopback_profile(validity, extra_names)?;
         let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let cert = Self::self_signed_with_extensions(
             &CertSigner::Ecdsa(&key),
-            &DistinguishedName::common_name(&Ipv4Addr::LOCALHOST.to_string()),
+            &name,
             validity,
             serial(rng)?,
             &extensions,
@@ -79,10 +79,9 @@ impl Certificate {
         extra_names: &[&str],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, PrivateKey), Error> {
-        let extensions = loopback_extensions(validity, extra_names)?;
+        let (name, extensions) = loopback_profile(validity, extra_names)?;
         let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
         let signer = CertSigner::MlDsa(&key);
-        let name = DistinguishedName::common_name(&Ipv4Addr::LOCALHOST.to_string());
         let prepared = Self::prepare(
             signer.algorithm(),
             &name,
@@ -103,21 +102,24 @@ fn serial(rng: &mut (impl RngCore + CryptoRng)) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(serial).max(1))
 }
 
-fn loopback_extensions(
+fn loopback_profile(
     validity: &Validity,
     extra_names: &[&str],
-) -> Result<Vec<super::Extension>, Error> {
+) -> Result<(DistinguishedName, Vec<super::Extension>), Error> {
     // Before anything is drawn for it. It is refused on issuing in any case.
     if !validity.is_ordered() {
         return Err(Error::Malformed(Fault::ValidityOrder));
     }
-    let mut hosts = vec!["127.0.0.1"];
-    hosts.extend_from_slice(extra_names);
-    let names = super::cert::names_from_strings(&hosts, false)?;
-    Ok(vec![
-        extension::basic_constraints(false, None)?,
-        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)?,
-        extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH])?,
-        extension::subject_alt_name(&names)?,
-    ])
+    let address = Ipv4Addr::LOCALHOST.to_string();
+    let hosts = core::iter::once(address.as_str()).chain(extra_names.iter().copied());
+    let names = super::cert::names_from_strings(hosts, false)?;
+    Ok((
+        DistinguishedName::common_name(&address),
+        vec![
+            extension::basic_constraints(false, None)?,
+            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)?,
+            extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH])?,
+            extension::subject_alt_name(&names)?,
+        ],
+    ))
 }

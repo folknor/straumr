@@ -147,18 +147,6 @@ Current representation: `extension::name_constraints` takes two interchangeable 
 
 Proposed contract: An issuance constraint set with named permitted and excluded lists and encodable subtree values. Support prefixes using `IpSubtree`. A URI constraint names a host. Empty DNS has meaning here. Keep invalid and unsupported observations in the read model. The mapped-address asymmetry is exercised in `extension/tests.rs` and `cert/parse/tests/constraints.rs`.
 
-## CERT-030 - The loopback certificate spells its address twice
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Loopback identity has two address spellings.** Both constructors derive the common name from Ipv4Addr::LOCALHOST. `loopback_extensions` starts its SAN inputs with the string `127.0.0.1`. They agree. Construct one loopback profile with the typed address and derive the textual name from it. Assert both the decoded CN and IP SAN for both algorithms, with and without extra names. Keep independent expected addresses in tests.
-
-## CERT-031 - The list of names for a certificate is copied and scanned
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Repeated host processing.** `cert/build.rs::names_from_strings` scans all previous normalized names for every new name. `identity.rs` first copies the slice of extra names into another vector to prepend loopback. Neither the extension count nor the number of certificates limits the number of names inside one SAN. Accept an iterator and use a membership index alongside the ordered output for large lists. Test normalized duplicates, order and wildcard handling. A caller assembling very large orders needs a total name or byte budget. A test can enforce that budget, while performance claims require measurement.
-
 # Signatures, OCSP and SCTs
 
 ## CERT-032 - Admission by policy and verification of a signature are sequenced in several places, and one loses the stage
