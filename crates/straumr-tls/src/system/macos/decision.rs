@@ -1,6 +1,6 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
-use super::machine::AcceptedPath;
-use super::{Extra, PlatformError, PlatformOperation};
+use crate::system::machine::AcceptedPath;
+use crate::system::{Extra, PlatformError, PlatformOperation};
 use crate::tls::pki::Judgement;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
@@ -26,7 +26,7 @@ fn may_supply_anchor(mut settings: impl FnMut(u32) -> i32) -> bool {
 ///
 /// Query only eligible anchors. An exact pin still needs a valid leaf,
 /// but a CA used solely to issue other certificates is outside the path.
-pub(super) fn anchors<'a, T>(
+pub(in crate::system) fn anchors<'a, T>(
     extras: &'a [Extra],
     leaf: &[u8],
     time: &Time,
@@ -57,7 +57,7 @@ pub(super) fn anchors<'a, T>(
 /// By whose trust macOS accepted `path`. It asks the anchors it was `given` before its own
 /// settings and roots, so a path that ends at one of them counts because of it. An extra
 /// root that was left to macOS is not among them.
-pub(super) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -> AcceptedPath<'a> {
+pub(in crate::system) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -> AcceptedPath<'a> {
     let supplied = given
         .iter()
         .find(|extra| path.last().is_some_and(|last| *last == extra.der));
@@ -152,14 +152,14 @@ fn status_codes_match_security_headers() {
 
 /// Whether a refusal reads as a name mismatch. macOS names the most serious
 /// fault only, so this is a reason to look closer and never one to accept.
-pub(super) fn names_another_host(code: Option<isize>) -> bool {
+pub(in crate::system) fn names_another_host(code: Option<isize>) -> bool {
     code == Some(HOST_NAME_MISMATCH)
 }
 
 /// What `SecTrustCopyExceptions` recorded: every fault of the path macOS
 /// chose, one dictionary per certificate from the leaf up, without trailing
 /// empty ones.
-pub(super) struct Faults {
+pub(in crate::system) struct Faults {
     /// Dictionaries in the array.
     pub certificates: usize,
     /// Entries in the first one.
@@ -178,7 +178,7 @@ pub(super) struct Faults {
 
 /// The name comparison is the one thing wrong with the path. The layout is
 /// Apple's own and not documented, so anything unexpected is a no.
-pub(super) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
+pub(in crate::system) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
     faults.certificates == 1
         && faults.digest.as_deref() == Some(straumr_crypto::hash::sha1(leaf).as_slice())
         && faults.hostname == Some(false)
@@ -207,7 +207,7 @@ const OPERATIONAL: &[(&str, isize)] = &[
 
 /// What `SecTrustEvaluateWithError` said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Evaluation {
+pub(in crate::system) enum Evaluation {
     Trusted,
     /// Not, with the code of the error if it gave one.
     Not(Option<isize>),
@@ -224,7 +224,7 @@ pub(super) enum Evaluation {
 ///
 /// The code behind a refusal is told as part of `judgement`, since most have a reason of ours
 /// in place of it.
-pub(super) fn verdict(
+pub(in crate::system) fn verdict(
     judgement: Judgement,
     first: Evaluation,
     name_exempt: bool,
@@ -283,8 +283,8 @@ fn refusal(code: Option<isize>) -> CertificateError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::stand_in;
     use super::*;
+    use crate::system::tests::stand_in;
     use alloc::vec;
 
     #[test]

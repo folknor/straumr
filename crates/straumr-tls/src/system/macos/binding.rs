@@ -1,9 +1,9 @@
 //! Evaluate each server chain with the current keychain trust settings.
 #![allow(unsafe_code)]
-use super::{
+use crate::system::{
     Extra, PlatformError, PlatformOperation,
     machine::{AcceptedPath, PathVerifier, Server},
-    macos_decide::{self, Evaluation},
+    macos::decision::{self as macos_decide, Evaluation},
 };
 use crate::tls::{CertificateError, CertificateReason, VerifierError};
 use alloc::string::ToString;
@@ -342,7 +342,7 @@ impl Drop for Owned {
     }
 }
 
-pub(super) struct Verifier;
+pub(in crate::system) struct Verifier;
 
 impl PathVerifier for Verifier {
     fn accepted_path<'a>(

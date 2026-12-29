@@ -1,30 +1,39 @@
 //! Trust from the platform verifier or an installed root bundle.
 #[cfg(not(any(windows, target_os = "macos")))]
 use crate::tls::RootCertStore;
-use crate::tls::pki::{Origin, RootInput};
+use crate::tls::Trust;
 #[cfg(any(windows, target_os = "macos", test))]
 use crate::tls::trust::PlatformVerifier;
-use crate::tls::{StoreError, Trust, pki::TrustAnchor};
-use crate::x509::Validity;
 #[cfg(any(windows, target_os = "macos", test))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::io;
 
-#[cfg(any(windows, test))]
-mod decide;
+mod extra;
+mod failure;
+#[cfg(any(windows, target_os = "macos", test))]
+use extra::Extra;
+use extra::collect_extras;
+pub use extra::{ExtraRootError, ExtraRootFault};
+pub use failure::{PlatformError, PlatformOperation};
 #[cfg(any(windows, target_os = "macos", test))]
 mod machine;
-#[cfg(target_os = "macos")]
-mod macos;
 #[cfg(any(target_os = "macos", test))]
-mod macos_decide;
+mod macos {
+    #[cfg(target_os = "macos")]
+    pub(super) mod binding;
+    pub(super) mod decision;
+}
 #[cfg(any(windows, target_os = "macos", test))]
 mod path;
 #[cfg(any(windows, target_os = "macos", test))]
 mod staples;
-#[cfg(windows)]
-mod windows;
+#[cfg(any(windows, test))]
+mod windows {
+    #[cfg(windows)]
+    pub(super) mod binding;
+    pub(super) mod decision;
+}
 
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) use machine::{Machine, Server};
@@ -134,12 +143,12 @@ impl SystemTrust {
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let machine = Machine::new(windows::Verifier, collect_extras(roots)?);
+            let machine = Machine::new(windows::binding::Verifier, collect_extras(roots)?);
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(target_os = "macos")]
         {
-            let machine = Machine::new(macos::Verifier, collect_extras(roots)?);
+            let machine = Machine::new(macos::binding::Verifier, collect_extras(roots)?);
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -195,289 +204,6 @@ impl Trust {
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             Backend::BuiltIn { roots, .. } => Self::installed(roots.clone()),
-        }
-    }
-}
-
-/// A root the caller supplied.
-pub(crate) struct Extra {
-    #[cfg(any(windows, target_os = "macos", test))]
-    der: Vec<u8>,
-    /// Whether it may issue, and the limits it sets for what is below it.
-    anchor: TrustAnchor,
-    #[cfg(any(target_os = "macos", test))]
-    validity: Validity,
-}
-
-/// A root handed to [`SystemTrust`] that it does not take. It is the payload of
-/// the `InvalidInput` that the constructors return.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraRootError {
-    index: usize,
-    fault: ExtraRootFault,
-}
-
-/// What is wrong with an extra root.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ExtraRootFault {
-    /// It is not a certificate that can be a trust anchor.
-    Refused(StoreError),
-    /// Its subject and issuer differ, so it is not a root.
-    NotSelfIssued,
-    /// Too many entries, including duplicates.
-    Count,
-    /// The total input would exceed the root bundle allowance.
-    Bytes,
-}
-
-impl ExtraRootError {
-    fn input(index: usize, fault: ExtraRootFault) -> io::Error {
-        io::Error::new(io::ErrorKind::InvalidInput, Self { index, fault })
-    }
-
-    /// Which of the roots it is, counting from 0.
-    pub fn index(&self) -> usize {
-        self.index
-    }
-
-    /// What is wrong with it.
-    pub fn fault(&self) -> &ExtraRootFault {
-        &self.fault
-    }
-}
-
-impl core::fmt::Display for ExtraRootError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let index = self.index;
-        match self.fault {
-            ExtraRootFault::Count => write!(f, "too many extra roots at index {index}"),
-            ExtraRootFault::Bytes => {
-                write!(f, "extra roots exceed the byte limit at index {index}")
-            }
-            ExtraRootFault::Refused(_) => write!(f, "the extra root at index {index} is unusable"),
-            ExtraRootFault::NotSelfIssued => {
-                write!(
-                    f,
-                    "the extra root at index {index} has another issuer than itself"
-                )
-            }
-        }
-    }
-}
-
-impl core::error::Error for ExtraRootError
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match &self.fault {
-            ExtraRootFault::Refused(cause) => Some(cause),
-            ExtraRootFault::NotSelfIssued | ExtraRootFault::Bytes | ExtraRootFault::Count => None,
-        }
-    }
-}
-
-/// Every extra root comes through here, whoever verifies with it. Subject and issuer have
-/// to be the same name, which a `RootCertStore` does not ask of a pin.
-fn parse_extra(input: RootInput<'_>) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
-    input.anchor(Origin::Manual, |parsed| {
-        if !parsed.fields.self_issued {
-            return Err(ExtraRootFault::NotSelfIssued);
-        }
-        Ok(parsed.fields.validity.clone())
-    })
-}
-
-impl From<StoreError> for ExtraRootFault {
-    fn from(error: StoreError) -> Self {
-        Self::Refused(error)
-    }
-}
-
-/// A platform call or local processing step in certificate verification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PlatformOperation {
-    /// CFArrayCreate.
-    CFArrayCreate,
-    /// CFDataCreate.
-    CFDataCreate,
-    /// CFDateCreate.
-    CFDateCreate,
-    /// CFStringCreateWithBytes.
-    CFStringCreateWithBytes,
-    /// CertAddEncodedCertificateToStore.
-    CertAddEncodedCertificateToStore,
-    /// CertAddEncodedCertificateToStore for an extra root.
-    CertAddEncodedCertificateToStoreExtraRoot,
-    /// CertGetCertificateChain.
-    CertGetCertificateChain,
-    /// CertOpenStore.
-    CertOpenStore,
-    /// CertSetCertificateContextProperty.
-    CertSetCertificateContextProperty,
-    /// CertVerifyCertificateChainPolicy.
-    CertVerifyCertificateChainPolicy,
-    /// A length as a DWORD.
-    Length,
-    /// Reading the CERT_CHAIN_CONTEXT.
-    ReadChain,
-    /// Reading the path the system chose.
-    ReadPath,
-    /// SecCertificateCopyData.
-    SecCertificateCopyData,
-    /// SecCertificateCreateWithData for an extra root.
-    SecCertificateCreateWithDataExtraRoot,
-    /// SecPolicyCreateSSL.
-    SecPolicyCreateSSL,
-    /// SecTrustCreateWithCertificates.
-    SecTrustCreateWithCertificates,
-    /// SecTrustEvaluateWithError.
-    SecTrustEvaluateWithError,
-    /// SecTrustGetCertificateAtIndex.
-    SecTrustGetCertificateAtIndex,
-    /// SecTrustGetCertificateCount.
-    SecTrustGetCertificateCount,
-    /// SecTrustSetAnchorCertificates.
-    SecTrustSetAnchorCertificates,
-    /// SecTrustSetAnchorCertificatesOnly.
-    SecTrustSetAnchorCertificatesOnly,
-    /// SecTrustSetOCSPResponse.
-    SecTrustSetOCSPResponse,
-    /// SecTrustSetVerifyDate.
-    SecTrustSetVerifyDate,
-    /// The server name as a wide string.
-    ServerName,
-    /// The verification time, which has to be between 1970 and the end of 9999.
-    VerificationTime,
-}
-
-impl core::fmt::Display for PlatformOperation {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::CFArrayCreate => "CFArrayCreate",
-            Self::CFDataCreate => "CFDataCreate",
-            Self::CFDateCreate => "CFDateCreate",
-            Self::CFStringCreateWithBytes => "CFStringCreateWithBytes",
-            Self::CertAddEncodedCertificateToStore => "CertAddEncodedCertificateToStore",
-            Self::CertAddEncodedCertificateToStoreExtraRoot => {
-                "CertAddEncodedCertificateToStore for an extra root"
-            }
-            Self::CertGetCertificateChain => "CertGetCertificateChain",
-            Self::CertOpenStore => "CertOpenStore",
-            Self::CertSetCertificateContextProperty => "CertSetCertificateContextProperty",
-            Self::CertVerifyCertificateChainPolicy => "CertVerifyCertificateChainPolicy",
-            Self::Length => "a length as a DWORD",
-            Self::ReadChain => "reading the CERT_CHAIN_CONTEXT",
-            Self::ReadPath => "reading the path the system chose",
-            Self::SecCertificateCopyData => "SecCertificateCopyData",
-            Self::SecCertificateCreateWithDataExtraRoot => {
-                "SecCertificateCreateWithData for an extra root"
-            }
-            Self::SecPolicyCreateSSL => "SecPolicyCreateSSL",
-            Self::SecTrustCreateWithCertificates => "SecTrustCreateWithCertificates",
-            Self::SecTrustEvaluateWithError => "SecTrustEvaluateWithError",
-            Self::SecTrustGetCertificateAtIndex => "SecTrustGetCertificateAtIndex",
-            Self::SecTrustGetCertificateCount => "SecTrustGetCertificateCount",
-            Self::SecTrustSetAnchorCertificates => "SecTrustSetAnchorCertificates",
-            Self::SecTrustSetAnchorCertificatesOnly => "SecTrustSetAnchorCertificatesOnly",
-            Self::SecTrustSetOCSPResponse => "SecTrustSetOCSPResponse",
-            Self::SecTrustSetVerifyDate => "SecTrustSetVerifyDate",
-            Self::ServerName => "the server name as a wide string",
-            Self::VerificationTime => "the verification time",
-        })
-    }
-}
-
-/// The machine's own certificate verification could not be asked: a call to
-/// Windows or macOS failed, or could not be made. It is the cause of a
-/// [`VerifierUnavailable`](crate::tls::VerifierUnavailable) and says nothing
-/// about the server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlatformError {
-    operation: PlatformOperation,
-    code: Option<i64>,
-}
-
-impl PlatformError {
-    #[cfg(any(windows, target_os = "macos", test))]
-    fn failed(operation: PlatformOperation, code: Option<i64>) -> crate::tls::VerifierError {
-        crate::tls::VerifierError::unavailable(Self { operation, code })
-    }
-
-    /// The system function that failed, or what could not be handed to it.
-    pub fn operation(&self) -> PlatformOperation {
-        self.operation
-    }
-
-    /// The system's own code: an `OSStatus` of macOS, a `GetLastError` of
-    /// Windows. `None` where it gives none.
-    pub fn code(&self) -> Option<i64> {
-        self.code
-    }
-}
-
-impl core::fmt::Display for PlatformError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self.operation {
-            PlatformOperation::VerificationTime => {
-                f.write_str("the verification time is not between 1970 and the end of 9999")?;
-            }
-            PlatformOperation::ServerName => {
-                f.write_str("the server name cannot be handed to the system")?;
-            }
-            PlatformOperation::Length => {
-                f.write_str("the input is too long for the system")?;
-            }
-            op => write!(f, "could not verify the certificate chain at {op}")?,
-        }
-        self.code.map_or(Ok(()), |code| write!(f, " (code {code})"))
-    }
-}
-
-impl core::error::Error for PlatformError where Self: Send + Sync + 'static {}
-
-fn collect_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {
-    use crate::x509::limits::{EXTRA_ROOTS, ROOT_BUNDLE_BYTES};
-    let mut left = ROOT_BUNDLE_BYTES;
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut extras = Vec::new();
-    for (index, der) in roots.into_iter().enumerate() {
-        if index >= EXTRA_ROOTS {
-            return Err(ExtraRootError::input(index, ExtraRootFault::Count));
-        }
-        left = left
-            .checked_sub(der.len() as u64)
-            .ok_or_else(|| ExtraRootError::input(index, ExtraRootFault::Bytes))?;
-        let input = RootInput::new(&der);
-        if seen.insert(input.digest()) {
-            let parsed = parse_extra(input).map_err(|error| ExtraRootError::input(index, error))?;
-            extras.push(Extra::from_input(der, parsed));
-        }
-    }
-    Ok(extras)
-}
-
-impl Extra {
-    #[cfg(test)]
-    fn parse(der: Vec<u8>) -> Result<Self, ExtraRootFault> {
-        let parsed = parse_extra(RootInput::new(&der))?;
-        Ok(Self::from_input(der, parsed))
-    }
-
-    fn from_input(der: Vec<u8>, (anchor, validity): (TrustAnchor, Validity)) -> Self {
-        #[cfg(not(any(windows, target_os = "macos", test)))]
-        let _ = der;
-        // Windows judges the validity of a pin by itself.
-        #[cfg(not(any(target_os = "macos", test)))]
-        let _ = validity;
-        Self {
-            #[cfg(any(target_os = "macos", test))]
-            validity,
-            #[cfg(any(windows, target_os = "macos", test))]
-            der,
-            anchor,
         }
     }
 }

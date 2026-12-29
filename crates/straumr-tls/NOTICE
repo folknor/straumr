@@ -20,7 +20,7 @@ certificate validation, bounded issuer search, identity and revocation
 checks, and trust configuration. Session resumption, pre-shared keys, early
 data and raw public keys were removed.
 
-CryptoAPI calls in src/system/windows.rs adapted from
+CryptoAPI calls in src/system/windows/binding.rs adapted from
 https://github.com/rustls/rustls-platform-verifier 0.7.1, commit
 252e25161a91af476cbea620e29d277592d27ec7, src/verification/windows.rs.
 Copyright (c) 2022 1Password. MIT OR Apache-2.0, used under MIT, see

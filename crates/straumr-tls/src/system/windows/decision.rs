@@ -1,12 +1,12 @@
 //! What to make of an answer from Windows. No system calls, so that all of it
 //! is tested on any host.
-use super::machine::CheckedTime;
-use super::{Extra, PlatformError, PlatformOperation};
+use crate::system::machine::CheckedTime;
+use crate::system::{Extra, PlatformError, PlatformOperation};
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use alloc::vec::Vec;
 
-/// Values from winerror.h. `windows.rs` compares them with the real ones.
-pub(super) mod code {
+/// Values from winerror.h. the Windows binding compares them with the real ones.
+pub(in crate::system) mod code {
     pub const EXPIRED: u32 = 0x800B_0101;
     pub const VALIDITY_NESTING: u32 = 0x800B_0102;
     pub const WRONG_PURPOSE: u32 = 0x800B_0106;
@@ -30,7 +30,7 @@ pub(super) mod code {
 }
 
 /// Bits of `CERT_TRUST_STATUS.dwErrorStatus`, compared in the same way.
-pub(super) mod trust {
+pub(in crate::system) mod trust {
     pub const UNTRUSTED_ROOT: u32 = 0x20;
     pub const REVOCATION_UNKNOWN: u32 = 0x40;
     pub const REVOCATION_OFFLINE: u32 = 0x0100_0000;
@@ -38,7 +38,7 @@ pub(super) mod trust {
 
 /// What the SSL policy says about a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Answer {
+pub(in crate::system) struct Answer {
     /// `dwError`. Zero accepts.
     pub code: u32,
     /// The simple chain and the element in it that it is about, if it is about
@@ -48,14 +48,14 @@ pub(super) struct Answer {
 
 impl Answer {
     /// `lChainIndex` and `lElementIndex`, where -1 stands for no single one.
-    pub(super) fn new(code: u32, chain: i32, element: i32) -> Self {
+    pub(in crate::system) fn new(code: u32, chain: i32, element: i32) -> Self {
         let place = u32::try_from(chain).ok().zip(u32::try_from(element).ok());
         Self { code, place }
     }
 }
 
 /// The path Windows chose, and what it thinks of it.
-pub(super) struct Report {
+pub(in crate::system) struct Report {
     /// The SSL policy, asked with nothing allowed.
     pub policy: Answer,
     /// Everything found wrong with the path.
@@ -70,7 +70,7 @@ pub(super) struct Report {
 
 /// Faults the SSL policy is told not to mind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Allowed {
+pub(in crate::system) struct Allowed {
     pub root: bool,
     pub name: bool,
 }
@@ -78,10 +78,10 @@ pub(super) struct Allowed {
 /// `SECURITY_FLAG_IGNORE_CERT_CN_INVALID` for `fdwChecks`: the comparison with
 /// the server name. `CERT_CHAIN_POLICY_IGNORE_INVALID_NAME_FLAG` is about
 /// name constraints and must never be used for this.
-pub(super) const IGNORE_NAME: u32 = 0x1000;
+pub(in crate::system) const IGNORE_NAME: u32 = 0x1000;
 
 impl Allowed {
-    pub(super) fn checks(self) -> u32 {
+    pub(in crate::system) fn checks(self) -> u32 {
         if self.name { IGNORE_NAME } else { 0 }
     }
 }
@@ -98,7 +98,7 @@ impl Allowed {
 ///
 /// An accept comes with the supplied root it took, and with none if Windows trusts the
 /// path by itself.
-pub(super) fn verdict<'a>(
+pub(in crate::system) fn verdict<'a>(
     report: &Report,
     extras: &'a [Extra],
     name_exempt: bool,
@@ -130,7 +130,7 @@ pub(super) fn verdict<'a>(
 
 /// A refusal by the SSL policy. The reason is what the code says and no more
 /// than that. Where it leaves open what is wrong, the code itself is the reason.
-pub(super) fn refusal(code: u32) -> CertificateError {
+pub(in crate::system) fn refusal(code: u32) -> CertificateError {
     use AlertDescription as Alert;
     use CertificateReason as Reason;
     let other = Reason::Verifier {
@@ -161,7 +161,7 @@ pub(super) fn refusal(code: u32) -> CertificateError {
 
 /// Whether a certificate was turned down for its encoding, as opposed to the
 /// call having failed.
-pub(super) fn malformed(code: u32) -> bool {
+pub(in crate::system) fn malformed(code: u32) -> bool {
     (code::ASN1..=code::ASN1_LAST).contains(&code)
         && code != code::ASN1_INTERNAL
         && code != code::ASN1_MEMORY
@@ -170,7 +170,7 @@ pub(super) fn malformed(code: u32) -> bool {
 /// The instant of the configured clock as the words of a Windows FILETIME, low
 /// first: 100 ns ticks since 1601-01-01 UTC. Those of the last second of 9999 fit the
 /// signed number that Windows reads them as.
-pub(super) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
+pub(in crate::system) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
     use core::time::Duration;
     use straumr_base::calendar::filetime as checked_ticks;
     const _: () = assert!(
@@ -184,7 +184,7 @@ pub(super) fn filetime(time: CheckedTime<'_>) -> (u32, u32) {
 
 /// The name as a NUL-terminated wide string. It arrives normalised, so a
 /// final dot or a NUL in it is a mistake.
-pub(super) fn wide(name: &str) -> Result<Vec<u16>, VerifierError> {
+pub(in crate::system) fn wide(name: &str) -> Result<Vec<u16>, VerifierError> {
     if name.is_empty() || name.ends_with('.') || name.contains('\0') {
         return Err(PlatformError::failed(PlatformOperation::ServerName, None));
     }

@@ -1,7 +1,7 @@
 use super::{
     Extra, SystemTrust,
-    decide::{self, Allowed, Answer, Report, code, trust},
     machine::{AcceptedPath, CheckedTime, Machine, PathVerifier, Server},
+    windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
 use crate::test_dates::validity;
 use crate::{
@@ -467,9 +467,9 @@ fn platform(
         .map(|c| Extra::parse(c.to_der().to_vec()).unwrap())
         .collect();
     #[cfg(windows)]
-    let machine = Machine::new(super::windows::Verifier, extras);
+    let machine = Machine::new(super::windows::binding::Verifier, extras);
     #[cfg(target_os = "macos")]
-    let machine = Machine::new(super::macos::Verifier, extras);
+    let machine = Machine::new(super::macos::binding::Verifier, extras);
     machine.verify(
         peer,
         issuers,

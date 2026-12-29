@@ -171,7 +171,7 @@ Have `IssuerPolicy` classify a key once and bind a policy to each anchor. The bo
 
 `TrustAnchor::issues()`, `LeafKind::ExactAnchor`, `platform_leaf(supplied: bool)`, `start(exact: bool)` and `anchor_allows_path(issues, exact_leaf)` express different parts of one relationship. Model the possible uses as issuing for a child, an exact self-issued leaf, or an exact externally issued pin. Construct these cases from the anchor and checked candidate. An exact self-issued leaf still needs its signature checked. An external pin has no issuer for OCSP. Neither consumes an issuer-policy exception. An externally issued certificate capable of issuing is admitted as an authority only. Keep the distinction between self-issued and self-signed.
 
-`search_anchors` decides eligibility through the direct and pins iterators, `try_anchor` recomputes exactness, `start` combines it with issuance and leaf kind, `check_chosen` infers it from path length, `check_completed` reconstructs lack of an issuer and `refused_issuer` exempts the same case. `platform_leaf` uses prior local supply. The Windows and macOS selectors in `system/decide.rs` and `system/macos_decide.rs` share `anchor_allows_path`, which alone does not capture the external-pin rule.
+`search_anchors` decides eligibility through the direct and pins iterators, `try_anchor` recomputes exactness, `start` combines it with issuance and leaf kind, `check_chosen` infers it from path length, `check_completed` reconstructs lack of an issuer and `refused_issuer` exempts the same case. `platform_leaf` uses prior local supply. The Windows and macOS selectors in `system/windows/decision.rs` and `system/macos/decision.rs` share `anchor_allows_path`, which alone does not capture the external-pin rule.
 
 I found no demonstrated conflict on reachable supplied roots. `system/mod.rs::parse_extra` rejects a non-self-issued extra before these selectors run, and `system/path.rs::leads_to` checks the endpoints and uniqueness before replay. Make the grant-use constructor above the owner. Pass a checked path with its endpoints bound through the platform boundary. Preserve both the preflight test for local supply and the final check of the selected path.
 
@@ -191,7 +191,7 @@ Put the check and precedence in a PKI limits function over an exact count and an
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
 
-`system/windows.rs::Path::certificates` materializes all simple chains and copies each DER. `report` copies the last certificate even before the verdict and `position` copies another to locate a refusal. `system/macos.rs::evaluated` collects every certificate before returning. Only then does `system/path.rs::check_path_size` enforce count, per-certificate and aggregate limits. The earlier `Server::of` bounds the peer's input only. The OS can add certificates. The current limits therefore bound what gets judged, with no corresponding bound on the Rust copies made to get there.
+`system/windows/binding.rs::Path::certificates` materializes all simple chains and copies each DER. `report` copies the last certificate even before the verdict and `position` copies another to locate a refusal. `system/macos/binding.rs::evaluated` collects every certificate before returning. Only then does `system/path.rs::check_path_size` enforce count, per-certificate and aggregate limits. The earlier `Server::of` bounds the peer's input only. The OS can add certificates. The current limits therefore bound what gets judged, with no corresponding bound on the Rust copies made to get there.
 
 Use a shared checked path collector that charges counts and lengths before reserving or copying, across all simple chains. Compare borrowed encodings where only identity or position is needed. Share the numerical checks with `tls/pki/mod.rs::check_chain_size`, keeping separate allowances, position mapping and error precedence. The peer count is checked up front while the platform loop can return a size error before reaching the count limit. Feed a mock collector oversized lengths and multiple chains and assert which copies were attempted. The existing `system_counts_all_simple_chains_together` checks the finished path.
 
@@ -237,7 +237,7 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
 
-`system/macos.rs` and `straumr-proxy/src/system/cfnetwork.rs` both declare Core Foundation handles, release, string creation, type and collection access and UTF-8 value `0x0800_0100`. Put the common declarations and ownership rules in one macOS-only lower layer. Enforce with a dependency rule and a ban on duplicate extern declarations. Keep framework-specific policy in each adapter.
+`system/macos/binding.rs` and `straumr-proxy/src/system/cfnetwork.rs` both declare Core Foundation handles, release, string creation, type and collection access and UTF-8 value `0x0800_0100`. Put the common declarations and ownership rules in one macOS-only lower layer. Enforce with a dependency rule and a ban on duplicate extern declarations. Keep framework-specific policy in each adapter.
 
 ## CERT-091 - An answer of the system, a usable path and a verdict are close to one type
 
@@ -270,11 +270,5 @@ Windows `Answer` has an untyped policy code and optional pair of equally typed i
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
 
 Break the dependency in both directions between system and PKI. `system/staples.rs` builds PKI pairs while `tls/pki/platform_staples.rs` imports `system::Server`, as does `pki/verify.rs::supplied_path`. Put the presented-chain view and verification inputs in PKI. Pass time, staples, judgement and policies through those inputs. Keep platform path extraction and provenance in system. Move `path::Parts` beside X.509 field reading as a deliberately partial view with fallible accessors. Preserve the ability to read only what an OS-accepted pair needs. Requiring full built-in decoding here would change the behavior tested by `a_revocation_counts_below_an_issuer_that_only_the_platform_reads`.
-
-## CERT-097 - The bindings and the decisions of the systems are not grouped
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-Group each OS binding with its pure decision module, using symmetric names for Windows and macOS. Keep the pure parts buildable on every test host. Split `system/mod.rs` into backend selection, extra-root admission and native failures. Keep fake-machine tests of path shape, verdict precedence and supplied trust independent of OS integration tests. The tests directly constructing raw paths should remain at the raw-to-checked boundary.
 
 # The public suffix list

@@ -4,11 +4,11 @@
 //! dropped in reverse order: the chain, then the leaf, then the store.
 #![allow(unsafe_code)]
 
-use super::{
+use crate::system::{
     Extra, PlatformError, PlatformOperation,
-    decide::{self, Allowed, Answer, Report, code, trust},
     machine::{AcceptedPath, PathVerifier, Server},
     staples,
+    windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
 use crate::tls::{CertificateError, CertificateReason, VerifierError};
 use alloc::string::ToString;
@@ -76,7 +76,7 @@ fn last_error(operation: PlatformOperation) -> VerifierError {
     PlatformError::failed(operation, Some(code.into()))
 }
 
-pub(super) struct Verifier;
+pub(in crate::system) struct Verifier;
 
 impl PathVerifier for Verifier {
     fn accepted_path<'a>(
