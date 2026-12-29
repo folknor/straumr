@@ -195,7 +195,7 @@ fn a_transport_timeout_is_not_the_drivers() {
                     Decision::ReadBody(|_, _| panic!("nobody waits for this"))
                 })
                 .unwrap_err()
-                .error;
+                .into_error();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert!(!crate::exchange::phase_timeout(&error));
         }
