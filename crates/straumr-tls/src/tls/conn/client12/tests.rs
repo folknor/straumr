@@ -802,8 +802,8 @@ fn unchecked_client(
     verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
 ) -> ClientConnection12 {
     let config = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
-        opts.chain_status = crate::tls::config::ChainStatus::Unchecked;
-        opts.peer_verifier = verifier;
+        opts.verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None };
+        *opts.verification.extra_mut() = verifier;
     });
     let mut rng = crate::test_util::drbg(seed, b"nonce");
     ClientConnection12::new(config, loopback(), &mut rng).unwrap()

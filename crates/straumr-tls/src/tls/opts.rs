@@ -6,7 +6,8 @@
 use super::ProtocolVersion;
 use super::SigningKey;
 use super::codec::SignatureScheme;
-use super::config::{CertificateVerification, ChainStatus, Common, NameCheck};
+use super::config::Common;
+use super::trust::VerificationPlan;
 use super::{
     CertificateMessageLimit, CertificateVerifier, ClientAuth, CrlStore, Error, Identity,
     IssuerPolicy, KeyLog, RecordSizeLimit, RootCertStore, WallClock,
@@ -29,9 +30,6 @@ pub(crate) struct EngineCommon {
     pub record_size_limit: Option<RecordSizeLimit>,
     pub key_log: Option<Arc<dyn KeyLog>>,
     pub require_extended_master_secret: bool,
-
-    /// The verifier that this engine asks about its peer, whichever role it has.
-    pub peer_verifier: Option<Arc<dyn CertificateVerifier>>,
 }
 
 /// What the client engines have. There is no value to start from but in tests: a setting
@@ -40,11 +38,9 @@ pub(crate) struct EngineCommon {
 pub(crate) struct ClientCommon {
     pub core: EngineCommon,
     pub alpn_protocols: Vec<Vec<u8>>,
-    pub roots: RootCertStore,
+    pub verification: VerificationPlan,
     pub request_stapled_crl: bool,
     pub certificate_message: CertificateMessageLimit,
-    pub chain_status: ChainStatus,
-    pub name_check: NameCheck,
     pub identity: Option<Arc<EngineIdentity>>,
 }
 
@@ -53,6 +49,7 @@ pub(crate) struct ClientCommon {
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerCommon {
+    pub peer_verifier: Option<Arc<dyn CertificateVerifier>>,
     pub core: EngineCommon,
     pub client_auth: Option<ClientAuth>,
     pub stapled_ocsp_response: Option<Arc<[u8]>>,
@@ -79,15 +76,7 @@ macro_rules! has_core {
 has_core!(ClientCommon, ServerCommon);
 
 impl EngineCommon {
-    /// Each role says which verifier its engine runs. It is an argument, so that none can
-    /// forget it: a client with a platform verifier must not run the callback in `common`,
-    /// and a server without its callback would accept what that refuses.
-    pub(crate) fn new(
-        common: &Common,
-        peer_verifier: Option<Arc<dyn CertificateVerifier>>,
-        signatures: SignaturePolicy,
-        issuers: IssuerPolicy,
-    ) -> Self {
+    pub(crate) fn new(common: &Common, signatures: SignaturePolicy, issuers: IssuerPolicy) -> Self {
         // Exhaustive, so that no setting is forgotten.
         let Common {
             clock,
@@ -107,7 +96,6 @@ impl EngineCommon {
             verification_time: *verification_time,
             record_size_limit: *record_size_limit,
             key_log: key_log.clone(),
-            peer_verifier,
             require_extended_master_secret: *require_extended_master_secret,
         }
     }
@@ -129,17 +117,9 @@ impl ClientCommon {
     /// check could judge none: a certificate trusted as itself has no issuer that
     /// could sign one. A server that staples it unasked breaks the protocol.
     pub(crate) fn requests_ocsp(&self) -> bool {
-        self.chain_status == ChainStatus::Unchecked || self.roots.has_issuer()
-    }
-
-    /// What the client engines have established about a server's X.509 chain
-    /// once their own checks passed.
-    pub(crate) fn server_verification(&self) -> CertificateVerification {
-        match (self.chain_status, self.name_check) {
-            (ChainStatus::Unchecked, _) => CertificateVerification::Unchecked,
-            (ChainStatus::Verified, NameCheck::Exempt) => CertificateVerification::Chain,
-            (ChainStatus::Verified, NameCheck::Required) => CertificateVerification::ChainAndName,
-        }
+        self.verification
+            .roots()
+            .is_none_or(RootCertStore::has_issuer)
     }
 }
 
@@ -148,7 +128,6 @@ impl Default for EngineCommon {
     fn default() -> Self {
         Self::new(
             &Common::default(),
-            None,
             SignaturePolicy::modern(),
             IssuerPolicy::default(),
         )
@@ -161,11 +140,13 @@ impl Default for ClientCommon {
         Self {
             core: EngineCommon::default(),
             alpn_protocols: Vec::new(),
-            roots: RootCertStore::new(),
+            verification: VerificationPlan::Builtin {
+                roots: RootCertStore::new(),
+                names: super::trust::NameCheck::Required,
+                extra: None,
+            },
             request_stapled_crl: false,
             certificate_message: CertificateMessageLimit::DEFAULT,
-            chain_status: ChainStatus::Verified,
-            name_check: NameCheck::Required,
             identity: None,
         }
     }

@@ -27,20 +27,6 @@ place is said in the hygiene accounts.
 
 # Configuration and policy
 
-## HND-002 - The choice of trust is taken apart on its way to the engine
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`trust.rs::ServerAuth` owns a useful sum type. `ClientEngines::new` projects it through `roots`, `chain_status`, `name_check` and a separate verifier match. Missing roots become an empty store. Both platform and dangerous mode become `Unchecked`. Dangerous mode carries `NameCheck::Required` even though `requires_name()` is false, because exemption and absence of a check have different meanings. `Connection::client` still asks the original trust about the name. `ClientCommon::requests_ocsp`, `server_verification` and `ClientConfig::server_policy` interpret different subsets. The existing projections agree on their intended meanings. Their types allow combinations that the builder cannot express.
-
-Compile one engine trust enum with roots in the built-in case, a mandatory delegate in the platform case and explicit unchecked mode. Let it answer the name, OCSP, policy and verification questions. Keep the exemption distinct for callbacks. Exhaustive matches plus the mode matrix in `tests/options/verification.rs` and `trust.rs` can enforce the correspondence. The current exhaustive destructuring catches added fields but permits ignored ones.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/trust.rs` already has the right starting sum type in `ServerAuth`. `connection/translate.rs::ClientEngines::new` flattens it into roots (an empty store when absent), `ChainStatus`, `NameCheck` and an optional verifier in `EngineCommon`. Platform and dangerous both become `Unchecked`. The distinction survives in the installed verifier and the original config. An additional verifier can also be present with dangerous trust. Looking for a callback cannot recover the original choice.
-
-Carry a compiled server verification plan with three variants through `opts.rs` into `conn/peer.rs::server_verdict`. Built-in owns an anchored store and name rule, delegated owns a mandatory verifier and name rule, explicitly unchecked permits an absent name. Keep an additional check only on variants allowing one. Derive the public built-in policy, OCSP request rule, required name, callback blocking hint and evidence of built-in checks from that plan. Preserve the distinction between explicitly exempt names and dangerous trust with no exemption. A subsequent `verify_server_with` cares about it.
-
 ## HND-007 - Why an identity fits no version is not told
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

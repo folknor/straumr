@@ -15,7 +15,7 @@ use super::keylog::KeyLog;
 use super::pki::CrlStore;
 use super::plan::{ClientPlan, ServerPlan};
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
-pub(crate) use super::trust::{ChainStatus, NameCheck};
+pub(crate) use super::trust::NameCheck;
 use super::trust::{ClientAuth, ServerAuth, Trust};
 use super::version::ProtocolVersion;
 use crate::tls::SupportedCipherSuite;
@@ -425,7 +425,10 @@ impl ClientConfig {
     /// additional [`CertificateVerifier`] stay with the configuration.
     pub fn server_policy(&self) -> Option<super::CertificatePolicy> {
         let common = &self.engines.common;
-        (common.chain_status == ChainStatus::Verified).then(|| common.policy_over(&common.roots))
+        common
+            .verification
+            .roots()
+            .map(|roots| common.policy_over(roots))
     }
 
     /// The ALPN protocols offered, in preference order.

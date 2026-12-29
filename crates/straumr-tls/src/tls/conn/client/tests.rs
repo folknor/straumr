@@ -762,8 +762,9 @@ fn every_extension_of_a_server_certificate_is_judged() {
     for (index, (entries, expected)) in cases.iter().enumerate() {
         let mut rng = crate::test_util::drbg(b"certificate-extensions", b"nonce");
         // Without a CA to trust it would not ask for OCSP responses.
-        let config = ClientConfig::trusting(RootCertStore::new())
-            .configure(|opts| opts.chain_status = crate::tls::config::ChainStatus::Unchecked);
+        let config = ClientConfig::trusting(RootCertStore::new()).configure(|opts| {
+            opts.verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None }
+        });
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         client.await_certificate();
         let raw = message(hs_type::CERTIFICATE, &certificate_body(entries));

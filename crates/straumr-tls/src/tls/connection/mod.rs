@@ -195,12 +195,12 @@ impl Connection {
     /// Fails with [`Error::MissingServerName`] for a configuration that verifies and has no
     /// name, and with [`Error::Entropy`] if there is no randomness for the first hello.
     pub fn client(config: &ClientConfig) -> Result<Self, Error> {
-        if config.trust.auth().requires_name() && config.server_name.is_none() {
+        if config.engines.common.verification.requires_name() && config.server_name.is_none() {
             return Err(Error::MissingServerName);
         }
         let engines = &config.engines;
         let name = config.server_name.clone();
-        let blocks = engines.common.peer_verifier.as_ref();
+        let blocks = engines.common.verification.verifier();
         let engine: Box<dyn SessionEngine> = match engines.plan.versions {
             // When the configuration can do TLS 1.2 and 1.3, the client speaks first and so must offer
             // both versions in one ClientHello and pick the engine from the

@@ -72,7 +72,11 @@ impl ClientConfig12 {
     #[cfg(test)]
     pub fn trusting(roots: RootCertStore) -> Self {
         let common = ClientCommon {
-            roots,
+            verification: crate::tls::trust::VerificationPlan::Builtin {
+                roots,
+                names: crate::tls::trust::NameCheck::Required,
+                extra: None,
+            },
             ..Default::default()
         };
         let plan = ClientPlan::of_defaults(&common, Versions::Tls12);

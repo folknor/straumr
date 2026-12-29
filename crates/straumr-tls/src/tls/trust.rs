@@ -5,9 +5,12 @@
 
 use alloc::sync::Arc;
 
-use super::CertificateVerifier;
 use super::config::{CertificateMessageLimit, ConfigError};
 use super::pki::RootCertStore;
+use super::{
+    AlertDescription, CertificateError, CertificateReason, CertificateVerification,
+    CertificateVerifier, Error, VerifierError,
+};
 
 /// How a client decides whether a server is the one it asked for.
 ///
@@ -68,6 +71,7 @@ impl PlatformVerifier {
 }
 
 impl ServerAuth {
+    #[cfg(any(test, feature = "ureq"))]
     pub(crate) fn name_check(&self) -> NameCheck {
         match self {
             Self::Builtin { names, .. } | Self::Platform { names, .. } => *names,
@@ -75,15 +79,7 @@ impl ServerAuth {
             Self::Dangerous => NameCheck::Required,
         }
     }
-    pub(crate) fn requires_name(&self) -> bool {
-        !matches!(self, Self::Dangerous)
-    }
-    pub(crate) fn chain_status(&self) -> ChainStatus {
-        match self {
-            Self::Builtin { .. } => ChainStatus::Verified,
-            Self::Dangerous | Self::Platform { .. } => ChainStatus::Unchecked,
-        }
-    }
+    #[cfg(test)]
     /// What the built-in verification trusts, where there is any.
     pub(crate) fn roots(&self) -> Option<&RootCertStore> {
         match self {
@@ -93,12 +89,152 @@ impl ServerAuth {
     }
 }
 
-/// Whether the built-in path check applies. Platform verification runs
-/// separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChainStatus {
-    Verified,
-    Unchecked,
+/// A platform verifier with what the configuration adds to it.
+struct Platform {
+    verifier: PlatformVerifier,
+    /// The signatures this configuration accepts. They judge the path that the system
+    /// accepted, and tell whether the leaf of a refused one signed itself.
+    policy: crate::signature_registry::SignaturePolicy,
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    issuers: super::IssuerPolicy,
+}
+impl Platform {
+    /// The answer of a verifier that cannot say that a leaf signed itself. Look at the
+    /// certificate then, but only for an answer that is about the chain as a whole or about
+    /// its leaf, and that says no more than that the issuer is unknown.
+    fn explained(&self, leaf: &[u8], answer: VerifierError) -> VerifierError {
+        match answer {
+            VerifierError::Refused(refusal)
+                if issuer_unknown(&refusal)
+                    && crate::x509::Certificate::parse_der(leaf)
+                        .is_ok_and(|c| super::pki::is_self_signed(&c, &self.policy)) =>
+            {
+                VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
+            }
+            answer => answer,
+        }
+    }
+}
+impl CertificateVerifier for Platform {
+    fn blocks(&self) -> bool {
+        match &self.verifier {
+            PlatformVerifier::Opaque(verifier) => verifier.blocks(),
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            PlatformVerifier::System(machine) => machine.blocks(),
+        }
+    }
+    fn verify(&self, peer: &super::PeerCertificates<'_>) -> Result<(), VerifierError> {
+        let leaf = peer.chain.leaf();
+        let explained = |answer| self.explained(leaf, answer);
+        match &self.verifier {
+            PlatformVerifier::Opaque(verifier) => {
+                // Not reached without one: `Connection::client` refuses a configuration that
+                // needs a name and has none. It is never the fault of the certificate.
+                let server = peer.server().ok_or(Error::InappropriateState)?;
+                let name = server.name.ok_or(Error::MissingServerName)?;
+                // Nobody tells what a verifier of the caller's trusts.
+                super::pki::platform_leaf(leaf, name, server.check, false)?;
+                verifier.verify(peer).map_err(explained)
+            }
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            PlatformVerifier::System(machine) => {
+                machine.verify(peer, &self.issuers, &self.policy, explained)
+            }
+        }
+    }
+}
+
+fn issuer_unknown(refusal: &CertificateError) -> bool {
+    refusal.alert() == AlertDescription::UnknownCa
+        && match refusal.reason() {
+            CertificateReason::UnknownIssuer => matches!(refusal.position(), None | Some(0)),
+            CertificateReason::Verifier { code: None } => refusal.position().is_none(),
+            _ => false,
+        }
+}
+
+type Check = Arc<dyn CertificateVerifier>;
+#[derive(Clone)]
+pub(crate) enum VerificationPlan {
+    Builtin {
+        roots: RootCertStore,
+        names: NameCheck,
+        extra: Option<Check>,
+    },
+    Platform {
+        delegate: Check,
+        names: NameCheck,
+    },
+    Unchecked {
+        extra: Option<Check>,
+    },
+}
+impl VerificationPlan {
+    pub(crate) fn compile(
+        auth: &ServerAuth,
+        extra: Option<Check>,
+        policy: &crate::signature_registry::SignaturePolicy,
+        _issuers: &super::IssuerPolicy,
+    ) -> Self {
+        match auth {
+            ServerAuth::Builtin { roots, names } => Self::Builtin {
+                roots: roots.clone(),
+                names: *names,
+                extra,
+            },
+            ServerAuth::Dangerous => Self::Unchecked { extra },
+            ServerAuth::Platform { verifier, names } => Self::Platform {
+                names: *names,
+                delegate: Arc::new(Platform {
+                    verifier: verifier.clone(),
+                    policy: policy.clone(),
+                    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+                    issuers: _issuers.clone(),
+                }),
+            },
+        }
+    }
+    pub(crate) fn verifier(&self) -> Option<&Check> {
+        match self {
+            Self::Builtin { extra, .. } | Self::Unchecked { extra } => extra.as_ref(),
+            Self::Platform { delegate, .. } => Some(delegate),
+        }
+    }
+    pub(crate) fn requires_name(&self) -> bool {
+        !matches!(self, Self::Unchecked { .. })
+    }
+    pub(crate) fn roots(&self) -> Option<&RootCertStore> {
+        match self {
+            Self::Builtin { roots, .. } => Some(roots),
+            Self::Platform { .. } | Self::Unchecked { .. } => None,
+        }
+    }
+    pub(crate) fn names(&self) -> NameCheck {
+        match self {
+            Self::Builtin { names, .. } | Self::Platform { names, .. } => *names,
+            Self::Unchecked { .. } => NameCheck::Required,
+        }
+    }
+    pub(crate) fn established(&self) -> CertificateVerification {
+        match self {
+            Self::Builtin {
+                names: NameCheck::Required,
+                ..
+            } => CertificateVerification::ChainAndName,
+            Self::Builtin {
+                names: NameCheck::Exempt,
+                ..
+            } => CertificateVerification::Chain,
+            Self::Unchecked { .. } | Self::Platform { .. } => CertificateVerification::Unchecked,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn extra_mut(&mut self) -> &mut Option<Check> {
+        match self {
+            Self::Builtin { extra, .. } | Self::Unchecked { extra } => extra,
+            Self::Platform { .. } => panic!("a delegated verifier is mandatory"),
+        }
+    }
 }
 
 /// Fails for a store without an anchor, by which every peer would be of an unknown issuer.
@@ -314,7 +450,7 @@ mod tests {
 
         let roots = Trust::in_a_stranger();
         let lax = roots.clone().dangerously_accept_invalid_hostnames();
-        assert_eq!(lax.auth().chain_status(), ChainStatus::Verified);
+        assert!(matches!(lax.auth(), ServerAuth::Builtin { .. }));
         assert_eq!(lax.auth().roots().map(RootCertStore::len), Some(1));
         assert_eq!(lax.auth().name_check(), NameCheck::Exempt);
         // Its copy was made before.

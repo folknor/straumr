@@ -201,7 +201,7 @@ fn no_staple_handshake_unchanged() {
     drive_pair(&mut client, &mut server);
 }
 
-/// With `chain_status = crate::tls::config::ChainStatus::Unchecked` the stapled CRL is ignored
+/// With `verification = crate::tls::trust::VerificationPlan::Unchecked{extra:None}` the stapled CRL is ignored
 /// (no enforcement). Even when the staple would revoke the leaf, the
 /// handshake completes.
 #[test]
@@ -227,7 +227,7 @@ fn stapled_crl_skipped_when_verification_disabled() {
     server_config = server_config.with_stapled_crl(crl.to_der().to_vec());
 
     let mut config = client_config(RootCertStore::new());
-    config.options().chain_status = crate::tls::config::ChainStatus::Unchecked;
+    config.options().verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None };
     config.options().request_stapled_crl = true;
     let mut crng = crate::test_util::drbg(b"staple-noverify-c", b"nonce");
     let srng = crate::test_util::drbg(b"staple-noverify-s", b"nonce");
@@ -307,7 +307,8 @@ fn stapled_ocsp_good() {
     let mut config = client_config(roots);
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
-    config.options().peer_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
+    *config.options().verification.extra_mut() =
+        Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
 
     let mut crng = crate::test_util::drbg(b"ocsp-good-c", b"nonce");
     let srng = crate::test_util::drbg(b"ocsp-good-s", b"nonce");
@@ -466,7 +467,8 @@ fn tls12_stapled_ocsp_good() {
     let mut cfg = client_config12(roots);
     cfg.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     let seen = alloc::sync::Arc::new(fixtures::SeenStaple::default());
-    cfg.options().peer_verifier = Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
+    *cfg.options().verification.extra_mut() =
+        Some(std::sync::Arc::<fixtures::SeenStaple>::clone(&seen));
 
     let mut crng = crate::test_util::drbg(b"tls12-ocsp-good-c", b"nonce");
     let srng = crate::test_util::drbg(b"tls12-ocsp-good-s", b"nonce");
@@ -606,7 +608,7 @@ fn client12_before_the_flight(
     roots.add_der(root_der).unwrap();
     let config = ClientConfig12::trusting(roots).configure(|opts| {
         opts.clock = std::sync::Arc::<ScriptedClock>::clone(clock);
-        opts.peer_verifier = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
+        *opts.verification.extra_mut() = Some(std::sync::Arc::<SeenTimes>::clone(verifier));
     });
     let mut crng = crate::test_util::drbg(b"one-judgement-c", b"nonce");
     let srng = crate::test_util::drbg(b"one-judgement-s", b"nonce");
@@ -859,7 +861,14 @@ fn ed25519_is_refused_from_either_role() {
         };
         let server = judge_server(common, loopback().as_ref(), &evidence, |_| Ok(()));
         assert_eq!(why_err(server.err().unwrap()), expected);
-        let client = judge_client(common, &roots, &evidence.chain);
+        let client = judge_client(
+            &crate::tls::opts::ServerCommon {
+                core: common.core.clone(),
+                ..Default::default()
+            },
+            &roots,
+            &evidence.chain,
+        );
         assert_eq!(why_err(client.err().unwrap()), expected);
     }
 }

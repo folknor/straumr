@@ -6,82 +6,15 @@ use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 use straumr_crypto::rng::EntropySource;
 
+use super::super::HandshakeSigner;
 use super::super::config::{ClientSettings, ServerSettings, Versions};
 use super::super::conn;
-use super::super::error::{AlertDescription, Error};
+use super::super::error::Error;
 use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommon};
 use super::super::plan::{ClientPlan, ServerPlan};
 use super::super::policy::{Offer, Resolved};
-use super::super::trust::{PlatformVerifier, ServerAuth};
-use super::super::{
-    CertificateError, CertificateReason, CertificateVerifier, HandshakeSigner, RootCertStore,
-    VerifierError,
-};
+use super::super::trust::{ServerAuth, VerificationPlan};
 use super::ConfigRng;
-
-/// A platform verifier with what the configuration adds to it.
-struct Platform {
-    verifier: PlatformVerifier,
-    /// The signatures this configuration accepts. They judge the path that the system
-    /// accepted, and tell whether the leaf of a refused one signed itself.
-    policy: crate::signature_registry::SignaturePolicy,
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    issuers: super::super::IssuerPolicy,
-}
-impl Platform {
-    /// The answer of a verifier that cannot say that a leaf signed itself. Look at the
-    /// certificate then, but only for an answer that is about the chain as a whole or about
-    /// its leaf, and that says no more than that the issuer is unknown.
-    fn explained(&self, leaf: &[u8], answer: VerifierError) -> VerifierError {
-        match answer {
-            VerifierError::Refused(refusal)
-                if issuer_unknown(&refusal)
-                    && crate::x509::Certificate::parse_der(leaf)
-                        .is_ok_and(|c| super::super::pki::is_self_signed(&c, &self.policy)) =>
-            {
-                VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
-            }
-            answer => answer,
-        }
-    }
-}
-impl CertificateVerifier for Platform {
-    fn blocks(&self) -> bool {
-        match &self.verifier {
-            PlatformVerifier::Opaque(verifier) => verifier.blocks(),
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-            PlatformVerifier::System(machine) => machine.blocks(),
-        }
-    }
-    fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
-        let leaf = peer.chain.leaf();
-        let explained = |answer| self.explained(leaf, answer);
-        match &self.verifier {
-            PlatformVerifier::Opaque(verifier) => {
-                // Not reached without one: `Connection::client` refuses a configuration that
-                // needs a name and has none. It is never the fault of the certificate.
-                let server = peer.server().ok_or(Error::InappropriateState)?;
-                let name = server.name.ok_or(Error::MissingServerName)?;
-                // Nobody tells what a verifier of the caller's trusts.
-                super::super::pki::platform_leaf(leaf, name, server.check, false)?;
-                verifier.verify(peer).map_err(explained)
-            }
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-            PlatformVerifier::System(machine) => {
-                machine.verify(peer, &self.issuers, &self.policy, explained)
-            }
-        }
-    }
-}
-
-fn issuer_unknown(refusal: &CertificateError) -> bool {
-    refusal.alert() == AlertDescription::UnknownCa
-        && match refusal.reason() {
-            CertificateReason::UnknownIssuer => matches!(refusal.position(), None | Some(0)),
-            CertificateReason::Verifier { code: None } => refusal.position().is_none(),
-            _ => false,
-        }
-}
 
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
 pub(crate) struct ClientEngines {
@@ -114,31 +47,21 @@ impl ClientEngines {
             request_stapled_crl,
             certificate_message,
         } = settings;
-        // The verifier that runs: that of the platform with what this adds to it, or the
-        // one of the caller's that stands beside the built-in check.
-        let verifier: Option<Arc<dyn CertificateVerifier>> = match trust {
-            ServerAuth::Platform { verifier, .. } => Some(Arc::new(Platform {
-                verifier: verifier.clone(),
-                policy: signatures.clone(),
-                #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-                issuers: issuers.clone(),
-            })),
-            _ => common.certificate_verifier.clone(),
-        };
+        let verification = VerificationPlan::compile(
+            trust,
+            common.certificate_verifier.clone(),
+            &signatures,
+            &issuers,
+        );
         let identity = identity.as_ref();
         let own = identity.map(|id| Arc::new(EngineIdentity::new(id, signing)));
         Self {
             common: Arc::new(ClientCommon {
-                core: EngineCommon::new(common, verifier, signatures, issuers),
+                core: EngineCommon::new(common, signatures, issuers),
                 alpn_protocols: alpn_protocols.clone(),
-                // The other sources never ask for these.
-                roots: trust
-                    .roots()
-                    .map_or_else(RootCertStore::new, RootCertStore::clone),
+                verification,
                 request_stapled_crl: *request_stapled_crl,
                 certificate_message: *certificate_message,
-                chain_status: trust.chain_status(),
-                name_check: trust.name_check(),
                 identity: own,
             }),
             offer: Arc::new(Offer::of(&plan)),
@@ -242,7 +165,8 @@ impl ServerEngines {
         let own = Arc::new(EngineIdentity::new(identity.identity(), signing));
         let verifier = common.certificate_verifier.clone();
         let shared = Arc::new(ServerCommon {
-            core: EngineCommon::new(common, verifier, signatures, issuers),
+            core: EngineCommon::new(common, signatures, issuers),
+            peer_verifier: verifier,
             client_auth: client_auth.clone(),
             stapled_ocsp_response: identity.ocsp_response.clone(),
             prefer_client_order: policy.follows_client_order(),
