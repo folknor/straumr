@@ -271,6 +271,49 @@ Bench: NONE - needs Windows; http-callers with TCP there would show it.
 
   A larger architectural opportunity is for the engine to surface a suspended verification request, so only actual verifier calls reserve check capacity. Currently `take_in_async` moves the whole connection and buffer to a worker on every nonempty pre-completion feed for a blocking verifier. Even input that never reaches verification can receive VerifierUnavailable. Moving that boundary requires a real engine continuation that retains the unconsumed input and resumes the same handshake exactly once.
 
+  *Second design hunt, scope `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
+
+  Signing is modelled properly: `Connection::drive` returns `Step::WantSigner`, the operation is an
+  object, and the session stays with the driver. Verification is modelled as "`feed` may block":
+  `CertificateVerifier::verify` is called synchronously deep in the engine
+  (`run_certificate_verifier` in `tls/conn/peer/evaluate.rs`), and `Connection::verifier_blocks` is a
+  bool fixed at construction.
+
+  Since nobody outside can tell which input leads to the verifier, `take_in_async` in
+  `stream/asynchronous/handshake.rs` moves the whole `Connection` to another thread for every non-empty
+  input until the handshake is complete. The comment on `Checks` says this openly. The results:
+
+  - One thread round trip for each read during the handshake. A peer that sends a byte at a time costs
+    a handoff for each byte. The step budget limits these per poll, not in total.
+  - Admission is charged for input that never reaches a verifier, so an unrelated ServerHello can be
+    refused with `VerifierUnavailable`.
+  - An abandoned handshake leaves its complete session, with its handshake secrets, on a hung thread
+    for as long as the verifier hangs. The job closure owns the `Connection`.
+  - While a check runs the driver cannot hear the peer leave, send anything or tell the peer anything.
+  - The blocking driver has none of this. A blocking verifier there runs in place, past any deadline,
+    while a signer has `new_awaiting` to end the wait.
+
+  **Move.** Add a verification step. The engine stops when the evidence is complete and hands out an owned
+  `VerificationJob` (chain, staples, name, time, judgement id). The driver runs it wherever it wants
+  and returns a sealed `Verdict` that only the job can create, bound to this session:
+
+  ```rust
+  Step::WantVerifier(VerificationJob)          // Send + 'static, no traffic secrets
+  conn.provide_verdict(verdict)                // Verdict is minted only by VerificationJob::run
+  ```
+
+  What must hold for safety: the engine opens no further epoch and reports no completion before the
+  verdict is there; a job dropped or panicked is `VerifierUnavailable`, never acceptance; a verdict of
+  another session is refused; `judge_server` and `judge_client` stay the only place where the built-in
+  checks and the callback are combined; both keep one clock reading. The type of `Verdict` carries most
+  of that.
+
+  With it `take_in_async`, the `Completed` struct, `Connection::verifier_blocks`, the `blocks` field,
+  and the "any such piece can be refused" caveat go away. The limit counts checks and nothing else.
+  Blocking and async drivers share one concept, "external work is outstanding", with
+  `signer | verifier` as its two kinds, and `new_awaiting` can bound both. The engine side belongs to the
+  reader of `src/tls/`; the need for it is visible only from here.
+
 ## Settled: leave as it is
 
 - **TLS without resumption, pre-shared keys, early data, raw public keys and

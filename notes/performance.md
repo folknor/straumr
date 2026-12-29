@@ -162,11 +162,23 @@ The entries from here on are from the hygiene hunt and the design hunt of 2026-1
 
 One concrete cost is visible in `open_fused`. It computes `tag_mask` before `fused_bulk` can return `None`. The fallback then calls `tag`, which computes it again. This is a redundant AES operation in the source on the software GHASH route, including AES-only x86. Choose the route first or pass one mask to both continuations. No timing claim.
 
+*Second design hunt, scope `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
+
+**Portable AES-GCM opens compute `E_K(J0)` twice.** `Gcm::open_fused` computes `tag_mask` before
+`fused_bulk` says that there is no engine, and then `decrypt_j0` calls `Gcm::tag`, which computes it
+again. The order is deliberate for the fused path. Choosing the engine first (a finding of its own) removes the waste.
+
 ## PERF-189 - The transcript of a handshake is kept and hashed again for each use
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
 
 `crypto/hash.rs::Transcript` retains and rehashes every message. The raw TLS 1.2 client-auth signature input justifies buffering on that path. TLS 1.3 can switch to a streaming digest after suite selection, snapshot for `hash_with`, and restart with the synthetic retry message. This removes repeated traversal and retention of large certificate messages. Verify snapshot support and compare against the current concatenation and retry vectors before changing representation.
+
+*Second design hunt, scope `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
+
+`Transcript` (`crypto/hash.rs`) buffers every message and hashes the whole buffer for each `current_hash` or `hash_with`. A TLS 1.3 server does that five times in a plain handshake: after its ServerHello, through Certificate, through CertificateVerify, through Finished, and for the client's Finished. With client authentication there are more. A post-quantum chain makes the buffer tens of KiB, and the target CPU has no SHA-NI.
+
+Once the suite is known, a live digest that is cloned for each reading makes this linear. The raw bytes are needed only before the suite is known and for the `CertificateVerify` of TLS 1.2. `Transcript<()>` already marks the first of these. `hash_with` becomes a clone and one update.
 
 ## PERF-190 - Extensions of a hello are copied to be compared
 
@@ -186,6 +198,12 @@ One concrete cost is visible in `open_fused`. It computes `tag_mask` before `fus
 
 `hpack/encoder.rs::string` computes encoded_len and huffman::encode computes it again to reserve. Pass the known length into an internal writer. Table::find linearly searches dynamic entries, so any indexing change should be measured against actual configured sizes. No timing claims here.
 
+*Second design hunt, scope `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
+
+**`Table::find` compares against every dynamic entry for every field encoded.** With 4 KiB tables that is
+at most a hundred or so comparisons. `encoder_table_size` can be set up to 256 MiB if the peer agrees, and
+the cost grows with it. A name index, or a much lower ceiling for the encoder, would do.
+
 ## PERF-193 - A path is copied for a route that will not be remembered
 
 *Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -198,6 +216,20 @@ One concrete cost is visible in `open_fused`. It computes `tag_mask` before `fus
 
 `Router::resolve` also allocates rank and capture vectors while scanning losing candidates. Precompute pattern specificity and gather captures for the winner only, while still collecting all allowed methods. No timing claim here.
 
+*Second design hunt, scope `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+
+`Router::resolve` in `src/router.rs` (outside the scope, but it is what routing in the web layer is) walks
+all routes, and for each one builds a `Vec<Specificity>` that gets its first entry with the empty segment
+before the first slash. That is at least one allocation per registered route for every request, matching or
+not, plus one for each candidate with captures. `web_alloc.rs` measures layers and connections, always with
+a handful of routes, so it does not show.
+
+The specificity is a constant of the pattern. Compute it at registration, keep the routes sorted, collect the
+allowed methods on the way, and build captures only for the winner. A tree of segments is the same work and
+also makes lookup independent of the number of routes.
+
+The router allocates for every route in the table on every request.
+
 ## PERF-195 - Ordering of proxies moves lists and builds addresses again and again
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
@@ -209,6 +241,14 @@ One concrete cost is visible in `open_fused`. It computes `tag_mask` before `fus
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
 
 Live settings are cloned for each lookup and again for the previous reading in News. Inline text is also a String cache key and `Cache::evaluate` clones Source before joining even an already completed flight. A shared immutable reading and shared redacted script text would avoid copying whole scripts and unrelated proxy data on warm requests. Make manual matching accept the explicit bypass policy so it need not mutate a cloned reading.
+
+*Second design hunt, scope `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
+
+`settings_with` clones the whole `Snapshot` for every
+lookup: the settings, the script text (twice, in `settings.pac` and `named`), all
+proxies with their logins, and the bypass list. `Cache::evaluate` then clones the
+`Source` again and hashes it as map key. With an inline script of up to 1 MiB that is
+several megabytes copied for each connection.
 
 ## PERF-197 - One board wakes every waiting lookup and script
 
