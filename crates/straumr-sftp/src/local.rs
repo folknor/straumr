@@ -367,7 +367,6 @@ mod tests {
     use std::future::poll_fn;
     use std::io::Write;
     use std::task::Poll;
-    use std::time::Duration;
 
     fn runtime() -> ::tokio::runtime::Runtime {
         ::tokio::runtime::Builder::new_current_thread()
@@ -385,9 +384,10 @@ mod tests {
 
         for upload in [false, true] {
             let held = gate.try_hold().unwrap();
-            let known = Arc::strong_count(&gate);
+            let (sender, waiting) = std::sync::mpsc::channel();
             let to = path.clone();
             let other = std::thread::spawn(move || {
+                gate::WAITING.set(Some(sender));
                 if upload {
                     open_blocking_upload(&to, 0).map(drop).unwrap();
                 } else {
@@ -395,13 +395,9 @@ mod tests {
                     file.write_all(b"new").unwrap();
                 }
             });
-            // It has found the gate.
-            straumr_test_support::eventually("the gate", || Arc::strong_count(&gate) != known);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "nothing tells that the other thread waits at the gate"
-            )]
-            std::thread::sleep(Duration::from_millis(30));
+            waiting
+                .recv_timeout(straumr_test_support::patience())
+                .unwrap();
             assert!(!other.is_finished());
             if !upload {
                 assert_eq!(std::fs::read(&path).unwrap(), b"older");

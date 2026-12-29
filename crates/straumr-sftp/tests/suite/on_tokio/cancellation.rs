@@ -4,17 +4,28 @@ use super::*;
 /// Returns its output if it ended before that.
 async fn drop_after<T>(times: usize, future: impl Future<Output = T>) -> Option<T> {
     let mut future = std::pin::pin!(future);
-    for _ in 0..times {
-        if let Poll::Ready(value) = once(future.as_mut()).await {
-            return Some(value);
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the server is a process, and nothing tells how far it has come"
-        )]
-        tokio::time::sleep(Duration::from_micros(200)).await;
-    }
-    None
+    let mut left = times;
+    straumr_test_support::woken_within(
+        straumr_test_support::patience(),
+        std::future::poll_fn(|cx| {
+            if left == 0 {
+                return Poll::Ready(None);
+            }
+            match future.as_mut().poll(cx) {
+                Poll::Ready(value) => Poll::Ready(Some(value)),
+                Poll::Pending => {
+                    left -= 1;
+                    if left == 0 {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        }),
+    )
+    .await
+    .expect("transfer wakes after each pending poll")
 }
 
 #[test]

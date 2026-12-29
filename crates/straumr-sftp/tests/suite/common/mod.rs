@@ -100,10 +100,12 @@ pub fn split(body: &[u8]) -> (&[u8], &[u8]) {
     (&body[4..4 + length], &body[4 + length..])
 }
 
+/// Protocol time on a hand clock or a runtime. Hang guards use test patience.
 pub fn quick() -> SessionOptions {
+    let phase = straumr_sftp::SessionTimeout::new(Duration::from_secs(5)).unwrap();
     SessionOptions {
-        connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_secs(5)).unwrap(),
-        idle_timeout: straumr_sftp::SessionTimeout::new(Duration::from_secs(5)).unwrap(),
+        connect_timeout: phase,
+        idle_timeout: phase,
         ..SessionOptions::default()
     }
 }

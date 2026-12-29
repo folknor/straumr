@@ -112,8 +112,8 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
     straumr_test_support::watched(straumr_test_support::patience(), || {
         // By hand here and below: a bound on real time would fail on a busy machine.
         let clock = HandClock::new();
-        clock.run_out(Duration::from_secs(5), || true);
         let options = on(&clock);
+        clock.run_out(options.connect_timeout.get(), || true);
         let error = silent(options).unwrap_err();
         assert!(
             matches!(
@@ -208,7 +208,7 @@ fn a_server_that_stops_reading_cannot_hold_an_upload() {
             write.write_all(&handle(open.id, b"h"))?;
             // Leave the upload in the pipe until the client has timed out.
             expect_request(read)?;
-            clock.run_out(Duration::from_secs(5), || true);
+            clock.run_out(quick().idle_timeout.get(), || true);
             let _released = stopped.recv();
             Ok(())
         })
@@ -339,8 +339,8 @@ fn the_interrupt_is_called_when_the_session_ends() {
         let (client_read, _server_write) = io::pipe().unwrap();
         let (sender, called) = mpsc::channel();
         let clock = HandClock::new();
-        clock.run_out(Duration::from_secs(5), || true);
         let options = on(&clock);
+        clock.run_out(options.connect_timeout.get(), || true);
         let interrupt = Box::new(move || sender.send(()).unwrap());
         let result =
             straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);

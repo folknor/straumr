@@ -11,6 +11,11 @@ use std::thread::Thread;
 
 use ::tokio::sync::Notify;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static WAITING: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const {std::cell::Cell::new(None)};
+}
+
 pub(super) struct Gate {
     name: PathBuf,
     held: AtomicBool,
@@ -83,6 +88,10 @@ impl Gate {
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
         {
+            #[cfg(test)]
+            if let Some(sender) = WAITING.take() {
+                sender.send(()).unwrap();
+            }
             std::thread::park();
         }
     }

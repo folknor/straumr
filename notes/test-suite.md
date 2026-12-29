@@ -247,12 +247,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 
 # SFTP
 
-## TST-120 - Timeouts and sleeps of the SFTP tests are guesses
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Timeout fixtures and sleeps encode scheduling assumptions.** `common::quick` writes five seconds twice and `common::on` inherits it. Hand-clock tests in `tests/suite/hostile.rs` and `tests/suite/on_tokio/deadlines.rs` advance a literal five seconds. Derive advances from the configured phase and distinguish a hang guard from a protocol budget. `local.rs` sleeps 30 ms after observing a gate reference, `tests/suite/hostile/uploads.rs` sleeps 50 ms per source read hoping the pipe reader has seen EOF, and `tests/suite/on_tokio/cancellation.rs` samples an external process with 200 microsecond sleeps. The local exceptions have reasons under the existing Clippy policy. Replace internal timing guesses with a gate-wait or EOF observation and use the staged peer for exact cancellation points. Keep process sampling as interop evidence only. Enforce new exceptions through the existing method bans and run deterministic cases with the hand clock.
-
 ## TST-122 - SFTP tests should follow contracts
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

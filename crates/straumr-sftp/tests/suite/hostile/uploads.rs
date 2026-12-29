@@ -272,24 +272,26 @@ fn chunks_are_sent_while_the_source_blocks() {
 
 #[test]
 fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
-    struct Slow(u32);
-    impl Read for Slow {
+    struct Source(bool);
+    impl Read for Source {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0 += 1;
-            assert!(self.0 < 20, "still reading long after the end");
-            // Give the real pipe reader time to observe EOF on another thread.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "give the pipe reader time to observe EOF"
-            )]
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !std::mem::replace(&mut self.0, true),
+                "read beyond the unacknowledged window"
+            );
             Ok(buf.len())
         }
     }
-    let mut sftp = answering(quick(), &[], |r| {
-        (r.kind == OPEN).then(|| handle(r.id, b"h"))
+    let mut options = quick();
+    options.window = straumr_sftp::TransferWindow::new(1).unwrap();
+    let mut sftp = answering(options, &[], |r| match r.kind {
+        OPEN => Some(handle(r.id, b"h")),
+        WRITE => None,
+        unexpected => panic!("unexpected request {unexpected}"),
     });
-    let error = sftp.upload(common::remote("/a"), Slow(0)).unwrap_err();
+    let error = sftp
+        .upload(common::remote("/a"), Source(false))
+        .unwrap_err();
     assert!(matches!(error, Error::Closed(_)), "{error}");
 }
 

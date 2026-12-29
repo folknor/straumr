@@ -329,7 +329,7 @@ fn without_a_clock_a_session_runs_on_the_time_of_its_runtime() {
         std::thread::sleep(Duration::from_millis(20));
         // The time stands still until all wait, so this ends together with the
         // idle timeout, which is then the one that is told.
-        sftp.set_deadline(Duration::from_secs(5));
+        sftp.set_deadline(quick().idle_timeout.get());
         let begun = tokio::time::Instant::now();
         let error = sftp.stat(common::remote("/a")).await.unwrap_err();
         assert!(
@@ -343,7 +343,7 @@ fn without_a_clock_a_session_runs_on_the_time_of_its_runtime() {
             "{error}"
         );
         let took = begun.elapsed();
-        let idle = Duration::from_secs(5);
+        let idle = quick().idle_timeout.get();
         assert!(took >= idle && took < idle + Duration::from_millis(5));
     });
 }
@@ -455,7 +455,7 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
         })
         .await;
         // Dropped before it sees that its time is up.
-        clock.advance(Duration::from_secs(5));
+        clock.advance(quick().idle_timeout.get());
         assert_eq!(clock.sleeps(), 1, "it is there until it is dropped");
         drop(stat);
         assert_eq!(clock.sleeps(), 0);
