@@ -17,7 +17,10 @@ fn system_staples_veto_a_revoked_path() {
         let sent = crate::tls::CertChain::new(sent.to_vec()).unwrap();
         let policy = crate::signature_registry::SignaturePolicy::modern();
         let peer = peer(&sent, &name, false, ocsp, Some(&now));
-        let refusal = super::super::staples::refusal(&server(&peer), &[path.to_vec()], &policy)?;
+        let server = server(&peer);
+        let paths = [path.to_vec()];
+        let path = super::super::path::MachinePath::new(&server, &paths).unwrap();
+        let refusal = super::super::staples::refusal(&server, path, &policy)?;
         assert_eq!(refusal.reason(), &Reason::Revoked);
         Some((
             refusal.position().unwrap(),
@@ -122,7 +125,8 @@ fn vet_under(
             policy,
         )
         .unwrap();
-        let verdict = super::super::staples::judge(&mut checks, &server.sent, &path, policy);
+        let path = super::super::path::MachinePath::new(&server, &path).unwrap();
+        let verdict = super::super::staples::judge(&mut checks, &server.sent, path, policy);
         (verdict, checks.spent())
     });
     let skipped = events.into_iter().map(|event| match event {
@@ -224,7 +228,7 @@ fn the_staples_of_a_path_share_one_allowance() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let said = super::super::judge(
         &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
-        &AcceptedPath::Machine(vec![first.to_vec(), second.to_vec()]),
+        &PlatformPath::Machine(vec![first.to_vec(), second.to_vec()]),
         &IssuerPolicy::accept_p256(),
         &crate::signature_registry::SignaturePolicy::modern(),
     );
@@ -387,7 +391,7 @@ fn a_staple_that_is_passed_over_is_told() {
         super::super::judge(
             &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
             // The second time around there is nothing new to tell.
-            &AcceptedPath::Machine(vec![path.to_vec(), path.to_vec()]),
+            &PlatformPath::Machine(vec![path.to_vec(), path.to_vec()]),
             &IssuerPolicy::accept_p256(),
             &crate::signature_registry::SignaturePolicy::modern(),
         )

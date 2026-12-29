@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 use crate::system::{
     Extra, PlatformError, PlatformOperation,
-    machine::{AcceptedPath, PathVerifier, Server},
+    machine::{PathVerifier, PlatformPath, Server},
     macos::decision::{self as macos_decide, Evaluation},
 };
 use crate::tls::{CertificateError, CertificateReason, VerifierError};
@@ -358,7 +358,7 @@ impl PathVerifier for Verifier {
         &self,
         server: &Server<'_>,
         extras: &'a [Extra],
-    ) -> Result<AcceptedPath<'a>, VerifierError> {
+    ) -> Result<PlatformPath<'a>, VerifierError> {
         let sent = server.chain().as_slice();
         let leaf = server.chain().leaf();
         let time = server.time();

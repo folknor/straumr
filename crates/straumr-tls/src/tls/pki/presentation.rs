@@ -73,3 +73,35 @@ fn duplicates_share_a_position_and_keep_sparse_responses() {
     assert_eq!(row.responses, [2]);
     assert!(Presentation::new(&chain[..2], &evidence).is_err());
 }
+
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+pub(crate) struct SuppliedPath<'a> {
+    pub(super) sent: &'a Presentation<'a>,
+    pub(super) path: &'a [Vec<u8>],
+    pub(super) anchor: &'a super::TrustAnchor,
+}
+
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+impl<'a> Presentation<'a> {
+    pub(crate) fn supplied(
+        &'a self,
+        path: &'a [Vec<u8>],
+        anchor: &'a super::TrustAnchor,
+    ) -> Result<Option<SuppliedPath<'a>>, Fault> {
+        let mut meter = super::Collection::default();
+        meter.room(path.len())?;
+        for cert in path {
+            meter.charge(cert.len(), || self.first_sent(cert))?;
+        }
+        let bound = path.first() == self.chain.first()
+            && path.last().is_some_and(|last| {
+                crate::CertSha256(straumr_crypto::hash::sha256(last)) == anchor.cert_sha256
+            })
+            && (1..path.len()).all(|i| !path[..i].contains(&path[i]));
+        Ok(bound.then_some(SuppliedPath {
+            sent: self,
+            path,
+            anchor,
+        }))
+    }
+}

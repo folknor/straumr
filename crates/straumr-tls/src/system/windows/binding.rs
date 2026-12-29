@@ -6,7 +6,7 @@
 
 use crate::system::{
     Extra, PlatformError, PlatformOperation,
-    machine::{AcceptedPath, PathVerifier, Server},
+    machine::{PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
 use crate::tls::{CertificateError, CertificateReason, VerifierError};
@@ -82,14 +82,14 @@ impl PathVerifier for Verifier {
         &self,
         server: &Server<'_>,
         extras: &'a [Extra],
-    ) -> Result<AcceptedPath<'a>, VerifierError> {
+    ) -> Result<PlatformPath<'a>, VerifierError> {
         check(server, extras)
     }
 }
 
 /// Ask Windows about the chain a server sent, for its name and time. An
 /// exemption drops the comparison with the name, which Windows is still told.
-fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<AcceptedPath<'a>, VerifierError> {
+fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a>, VerifierError> {
     let chain = server.chain().as_slice();
     let (low, high) = decide::filetime(server.time());
     let at = windows_sys::Win32::Foundation::FILETIME {
@@ -142,11 +142,11 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<AcceptedPath<'a
     };
     let chains = path.certificates(server)?;
     let Some(extra) = supplied else {
-        return Ok(AcceptedPath::Machine(chains));
+        return Ok(PlatformPath::Machine(chains));
     };
     // The verdict takes a supplied root for a single chain only.
     let [path] = <[_; 1]>::try_from(chains).map_err(|_| unread())?;
-    Ok(AcceptedPath::Supplied {
+    Ok(PlatformPath::Supplied {
         path,
         anchor: &extra.anchor,
     })

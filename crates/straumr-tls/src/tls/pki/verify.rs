@@ -306,11 +306,9 @@ pub(crate) fn platform_leaf(
 /// with none on it twice.
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) fn supplied_path(
-    sent: &super::Presentation<'_>,
+    chosen: super::presentation::SuppliedPath<'_>,
     time: &Time,
     judgement: Judgement,
-    path: &[Vec<u8>],
-    anchor: &super::TrustAnchor,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), CertificateError> {
@@ -319,7 +317,7 @@ pub(crate) fn supplied_path(
     let crls = CrlStore::new();
     let trust = Trust::resolved(&roots, &crls, policy, Some(issuers));
     Verifier::of(&trust, time, ChainPurpose::Server, judgement)
-        .verify_chosen(sent, path, anchor)
+        .verify_chosen(chosen)
         .map_err(CertificateError::from)
 }
 

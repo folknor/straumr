@@ -1,7 +1,7 @@
 //! What TLS adds to a platform's verdict: checks of the path it accepted. They
 //! can only turn an accept into a refusal, which is final. No system calls, so
 //! that all of it is tested on any host.
-use super::machine::{AcceptedPath, Server};
+use super::machine::{PlatformPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
 use crate::tls::pki::Collection;
@@ -32,16 +32,16 @@ use straumr_diagnostics::TlsSystemVerdict;
 /// into it would search the machine's settings otherwise.
 pub(super) fn judge(
     server: &Server<'_>,
-    accepted: &AcceptedPath<'_>,
+    accepted: &PlatformPath<'_>,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
     let (said, verdict) = match accepted {
-        AcceptedPath::Machine(path) => (
+        PlatformPath::Machine(path) => (
             TlsSystemVerdict::Trusted,
             judge_machine(server, path, issuers, policy),
         ),
-        AcceptedPath::Supplied { path, anchor } => (
+        PlatformPath::Supplied { path, anchor } => (
             TlsSystemVerdict::ExtraRoot,
             judge_supplied(server, path, anchor, issuers, policy),
         ),
@@ -77,32 +77,48 @@ fn judge_supplied(
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
-    check_path_size(server, path.iter())?;
-    if !leads_to(path, server.chain().leaf(), anchor) {
-        return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
-    }
+    let chosen = server
+        .sent
+        .supplied(path, anchor)
+        .map_err(CertificateError::from)?
+        .ok_or_else(|| PlatformError::failed(PlatformOperation::ReadPath, None))?;
     Ok(supplied_path(
-        &server.sent,
+        chosen,
         server.time().instant(),
         server.judgement(),
-        path,
-        anchor,
         issuers,
         policy,
     )?)
 }
 
-/// Whether `path` is one from `leaf` to `anchor` at all, with no certificate on it twice.
-/// If not, the platform has given something else than it says, and the server is not to blame.
-fn leads_to(path: &[Vec<u8>], leaf: &[u8], anchor: &TrustAnchor) -> bool {
-    let is_anchor = |cert: &Vec<u8>| {
-        crate::CertSha256(straumr_crypto::hash::sha256(cert)) == anchor.cert_sha256
-    };
-    path.first().is_some_and(|first| first == leaf)
-        && path.last().is_some_and(is_anchor)
-        && (1..path.len()).all(|i| !path[..i].contains(&path[i]))
-}
+#[derive(Clone, Copy)]
+pub(super) struct MachinePath<'a>(&'a [Vec<Vec<u8>>]);
 
+impl<'a> MachinePath<'a> {
+    pub(super) fn new(
+        server: &Server<'_>,
+        path: &'a [Vec<Vec<u8>>],
+    ) -> Result<Self, VerifierError> {
+        let begins = path.first().and_then(|chain| chain.first());
+        if begins.is_none_or(|leaf| leaf != server.chain().leaf()) || path.iter().any(Vec::is_empty)
+        {
+            return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
+        }
+        check_path_size(server, path.iter().flatten())?;
+        Ok(Self(path))
+    }
+    pub(super) fn pairs(self) -> impl Iterator<Item = &'a [Vec<u8>]> {
+        self.0.iter().flat_map(|chain| chain.windows(2))
+    }
+    fn chains(self) -> impl Iterator<Item = (&'a [Vec<u8>], &'a [u8])> {
+        self.0.iter().map(|chain| {
+            (
+                chain.as_slice(),
+                chain.last().expect("checked chain").as_slice(),
+            )
+        })
+    }
+}
 /// Within the path limits a revocation comes first, wherever in the path,
 /// since it says more, and the rule for issuers last.
 fn judge_machine(
@@ -111,11 +127,7 @@ fn judge_machine(
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Result<(), VerifierError> {
-    let begins = path.first().and_then(|chain| chain.first());
-    if begins.is_none_or(|leaf| leaf != server.chain().leaf()) || path.iter().any(Vec::is_empty) {
-        return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
-    }
-    check_path_size(server, path.iter().flatten())?;
+    let path = MachinePath::new(server, path)?;
     staples::refusal(server, path, policy)
         .or_else(|| refused_path(server, path, issuers, policy))
         .map_or(Ok(()), |refusal| Err(refusal.into()))
@@ -125,14 +137,13 @@ fn judge_machine(
 /// precedence over a bad signature, and either over an issuer restriction.
 fn refused_path(
     server: &Server<'_>,
-    path: &[Vec<Vec<u8>>],
+    path: MachinePath<'_>,
     issuers: &IssuerPolicy,
     policy: &SignaturePolicy,
 ) -> Option<CertificateError> {
     let mut signature = None;
     let mut issuer = None;
-    for (index, chain) in path.iter().enumerate() {
-        let anchor = chain.last()?;
+    for (index, (chain, anchor)) in path.chains().enumerate() {
         let mut child = None;
         for cert in chain {
             let parts = Parts::of(cert);

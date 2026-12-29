@@ -1005,24 +1005,18 @@ impl Verifier<'_> {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(super) fn verify_chosen(
         &self,
-        sent: &Presentation<'_>,
-        path: &[Vec<u8>],
-        anchor: &TrustAnchor,
+        chosen: super::presentation::SuppliedPath<'_>,
     ) -> Result<(), Fault> {
-        debug_assert!(!path.is_empty() && path.first() == sent.chain.first());
-        self.check_chosen(sent, path, anchor).map_err(|mut fault| {
+        let sent = chosen.sent;
+        self.check_chosen(chosen).map_err(|mut fault| {
             fault.position = fault.position.filter(|&index| index < sent.chain.len());
             fault
         })
     }
 
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    fn check_chosen(
-        &self,
-        sent: &Presentation<'_>,
-        path: &[Vec<u8>],
-        anchor: &TrustAnchor,
-    ) -> Result<(), Fault> {
+    fn check_chosen(&self, chosen: super::presentation::SuppliedPath<'_>) -> Result<(), Fault> {
+        let super::presentation::SuppliedPath { sent, path, anchor } = chosen;
         let exact = path.len() == 1;
         let below = if exact { path } else { &path[..path.len() - 1] };
         // Each has a number of its own, and the leaf alone has 0. Those from the peer have

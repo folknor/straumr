@@ -25,11 +25,11 @@ fn judge_both(
     let judge = |accepted| super::super::judge(&server(&peer), &accepted, issuers, &policy);
     let extra = Extra::parse(ders(&path[path.len() - 1..]).remove(0)).unwrap();
     Judged {
-        supplied: judge(AcceptedPath::Supplied {
+        supplied: judge(PlatformPath::Supplied {
             path: ders(path),
             anchor: &extra.anchor,
         }),
-        machine: judge(AcceptedPath::Machine(vec![ders(path)])),
+        machine: judge(PlatformPath::Machine(vec![ders(path)])),
     }
 }
 
@@ -167,7 +167,7 @@ fn a_supplied_root_needs_a_path() {
     let judge = |path: &[&Certificate]| {
         super::super::judge(
             &server(&peer(&sent, &name, false, &[], Some(&now))),
-            &AcceptedPath::Supplied {
+            &PlatformPath::Supplied {
                 path: path.iter().map(|c| c.to_der().to_vec()).collect(),
                 anchor: &extra.anchor,
             },

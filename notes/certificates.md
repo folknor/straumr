@@ -206,14 +206,6 @@ macOS `Owned` represents strings, data, policies, dates, certificates, arrays an
 
 `system/macos/binding.rs` and `straumr-proxy/src/system/cfnetwork.rs` both declare Core Foundation handles, release, string creation, type and collection access and UTF-8 value `0x0800_0100`. Put the common declarations and ownership rules in one macOS-only lower layer. Enforce with a dependency rule and a ban on duplicate extern declarations. Keep framework-specific policy in each adapter.
 
-## CERT-091 - An answer of the system, a usable path and a verdict are close to one type
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`AcceptedPath` already distinguishes whose trust was used. Its machine payload is `Vec<Vec<Vec<u8>>>`, and the supplied payload is a freely paired vector and anchor reference. It is possible to construct an empty outer set, an empty simple chain or an unrelated anchor. The useful invariants are enforced later by `judge_machine` and `leads_to`. The macOS test for `accepted` even classifies an empty path as machine trust before that later check.
-
-Use a raw platform result and private constructors for a bounded, nonempty set of nonempty simple chains beginning at the peer leaf, or a single supplied path with the matching anchor and no repeats. Preserve the different repeat rules. Expose leaf, anchor and child/issuer iteration directly. Have `supplied_path` consume the checked supplied type. It currently depends on a comment for the preconditions behind indexing in `check_chosen`. Distinguish an extra that matches the leaf from an extra on which the OS actually relied. `Machine::supplied` answers the former before the OS is called. Windows requires an actual root relaxation and macOS checks the last certificate against the anchors actually offered. Those are different facts.
-
 ## CERT-093 - The exceptions of macOS are read as counts and optional flags
 
 *Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*

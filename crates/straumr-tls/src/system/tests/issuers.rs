@@ -22,7 +22,7 @@ fn system_judges_the_issuers_of_the_path() {
             .collect();
         super::super::judge(
             &server(&peer(&sent, &name, false, &[], Some(&now))),
-            &AcceptedPath::Machine(path),
+            &PlatformPath::Machine(path),
             issuers,
             &crate::signature_registry::SignaturePolicy::modern(),
         )
@@ -43,7 +43,7 @@ fn system_judges_the_issuers_of_the_path() {
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
     let denied = super::super::judge(
         &server(&peer(&sent, &name, false, &[], Some(&now))),
-        &AcceptedPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
+        &PlatformPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
         &strict,
         &crate::signature_registry::SignaturePolicy::empty(),
     );
@@ -128,7 +128,7 @@ fn system_counts_all_simple_chains_together() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let now = wall();
     let judge = |second| {
-        let path = AcceptedPath::Machine(vec![vec![leaf.clone()], second]);
+        let path = PlatformPath::Machine(vec![vec![leaf.clone()], second]);
         super::super::judge(
             &server(&peer(&sent, &name, false, &[], Some(&now))),
             &path,
@@ -175,7 +175,7 @@ fn system_reports_a_revocation_before_an_issuer() {
         Some(response(&now, &pki.middle, &pki.root, &pki.ca, false)),
     ];
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
-    let path = AcceptedPath::Machine(vec![
+    let path = PlatformPath::Machine(vec![
         vec![der(&leaf), der(&pki.middle)],
         vec![der(&pki.middle), der(&pki.root)],
     ]);

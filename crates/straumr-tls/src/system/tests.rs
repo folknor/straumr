@@ -1,6 +1,6 @@
 use super::{
     Extra, SystemTrust,
-    machine::{AcceptedPath, CheckedTime, Machine, PathVerifier, Server},
+    machine::{CheckedTime, Machine, PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
 use crate::test_dates::validity;
@@ -77,7 +77,7 @@ fn platform_backend_reports_blocking_without_skipped_files() {
             &self,
             _: &Server<'_>,
             _: &'a [Extra],
-        ) -> Result<AcceptedPath<'a>, VerifierError> {
+        ) -> Result<PlatformPath<'a>, VerifierError> {
             Err(Alert::UnknownCa.into())
         }
     }
@@ -721,11 +721,11 @@ fn a_leaf_that_says_ca_has_to_be_a_supplied_root() {
             &self,
             server: &Server<'_>,
             extras: &'a [Extra],
-        ) -> Result<AcceptedPath<'a>, VerifierError> {
+        ) -> Result<PlatformPath<'a>, VerifierError> {
             let path = vec![server.chain().leaf().to_vec()];
             Ok(match extras {
-                [] => AcceptedPath::Machine(vec![path]),
-                [extra, ..] => AcceptedPath::Supplied {
+                [] => PlatformPath::Machine(vec![path]),
+                [extra, ..] => PlatformPath::Supplied {
                     path,
                     anchor: &extra.anchor,
                 },
@@ -867,11 +867,11 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
             &self,
             server: &Server<'_>,
             extras: &'a [Extra],
-        ) -> Result<AcceptedPath<'a>, VerifierError> {
+        ) -> Result<PlatformPath<'a>, VerifierError> {
             let [extra] = extras else {
                 return Err(CertificateError::new(Reason::UnknownIssuer).into());
             };
-            Ok(AcceptedPath::Supplied {
+            Ok(PlatformPath::Supplied {
                 path: vec![server.chain().leaf().to_vec(), extra.der.clone()],
                 anchor: &extra.anchor,
             })
@@ -919,8 +919,8 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             &self,
             _: &Server<'_>,
             _: &'a [Extra],
-        ) -> Result<AcceptedPath<'a>, VerifierError> {
-            Ok(AcceptedPath::Machine(self.0.clone()))
+        ) -> Result<PlatformPath<'a>, VerifierError> {
+            Ok(PlatformPath::Machine(self.0.clone()))
         }
     }
     let (cert, key) = Certificate::loopback_server(&validity(), &["localhost"]).unwrap();

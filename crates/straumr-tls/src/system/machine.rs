@@ -104,7 +104,7 @@ impl<'a> CheckedTime<'a> {
 
 /// The path on which a platform accepted a server, and by whose trust. It goes from the
 /// server's certificate up to a trust anchor, each followed by its issuer.
-pub(crate) enum AcceptedPath<'a> {
+pub(crate) enum PlatformPath<'a> {
     /// The machine trusts the anchor, by its own rules and with whatever these make of the
     /// limits in it. More chains follow the first if the anchor is trusted because of
     /// another one, see `CERT_CHAIN_CONTEXT` of Windows.
@@ -126,7 +126,7 @@ pub(crate) trait PathVerifier: Send + Sync {
         &self,
         server: &Server<'_>,
         extras: &'a [Extra],
-    ) -> Result<AcceptedPath<'a>, VerifierError>;
+    ) -> Result<PlatformPath<'a>, VerifierError>;
 }
 
 /// The verifier of this machine with the roots that the caller added.
@@ -163,7 +163,7 @@ impl Machine {
         let server = Server::of(peer)?;
         let check = server.check;
         let leaf = server.chain().leaf();
-        crate::tls::pki::platform_leaf(leaf, server.name(), check, self.supplied(leaf))?;
+        crate::tls::pki::platform_leaf(leaf, server.name(), check, self.is_extra_leaf(leaf))?;
         // Only the native refusal may need a self-signed explanation.
         let path = self
             .verifier
@@ -174,7 +174,7 @@ impl Machine {
 
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.
-    fn supplied(&self, cert: &[u8]) -> bool {
+    fn is_extra_leaf(&self, cert: &[u8]) -> bool {
         !self.extras.is_empty()
             && self
                 .by_digest
@@ -191,7 +191,7 @@ impl Machine {
                 &self,
                 _: &Server<'_>,
                 _: &'a [Extra],
-            ) -> Result<AcceptedPath<'a>, VerifierError> {
+            ) -> Result<PlatformPath<'a>, VerifierError> {
                 panic!("nobody asks here")
             }
         }

@@ -1,5 +1,5 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
-use crate::system::machine::AcceptedPath;
+use crate::system::machine::PlatformPath;
 use crate::system::{Extra, PlatformError, PlatformOperation};
 use crate::tls::pki::Judgement;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
@@ -57,16 +57,16 @@ pub(in crate::system) fn anchors<'a, T>(
 /// By whose trust macOS accepted `path`. It asks the anchors it was `given` before its own
 /// settings and roots, so a path that ends at one of them counts because of it. An extra
 /// root that was left to macOS is not among them.
-pub(in crate::system) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -> AcceptedPath<'a> {
+pub(in crate::system) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -> PlatformPath<'a> {
     let supplied = given
         .iter()
         .find(|extra| path.last().is_some_and(|last| *last == extra.der));
     match supplied {
-        Some(extra) => AcceptedPath::Supplied {
+        Some(extra) => PlatformPath::Supplied {
             path,
             anchor: &extra.anchor,
         },
-        None => AcceptedPath::Machine(alloc::vec![path]),
+        None => PlatformPath::Machine(alloc::vec![path]),
     }
 }
 
@@ -364,11 +364,11 @@ mod tests {
         let supplier = |path: &[u8], given: &[&Extra]| {
             let path: Vec<Vec<u8>> = path.iter().map(|&cert| vec![cert]).collect();
             match accepted(path.clone(), given) {
-                AcceptedPath::Machine(chains) => {
+                PlatformPath::Machine(chains) => {
                     assert_eq!(chains, [path]);
                     None
                 }
-                AcceptedPath::Supplied {
+                PlatformPath::Supplied {
                     path: same,
                     anchor: by,
                 } => {
