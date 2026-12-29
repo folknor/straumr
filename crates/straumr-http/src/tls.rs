@@ -703,8 +703,9 @@ mod tests {
             Arc::new(straumr_crypto::rng::OsRng);
         for policy in [
             TlsPolicy::with_trust(a_root()),
-            TlsPolicy::custom(|_, _| {
+            TlsPolicy::custom(|name, _| {
                 ClientConfig::builder(ClientPolicy::public(), unchecked())
+                    .server_name(name)
                     .build()
                     .map_err(unusable)
             }),
@@ -720,8 +721,9 @@ mod tests {
     /// What the setting does in a TLS 1.2 handshake is straumr-tls's to test.
     #[test]
     fn extended_master_secret_switch_reaches_every_config() {
-        let lax = |b: bool| {
+        let lax = |name: &str, b: bool| {
             ClientConfig::builder(ClientPolicy::public(), unchecked())
+                .server_name(name)
                 .require_extended_master_secret(b)
                 .build()
                 .map_err(unusable)
@@ -738,10 +740,9 @@ mod tests {
             Trust::dangerously_accept_invalid_certificates()
         )
         .require_extended_master_secret(false)));
-        assert!(!ems(&TlsPolicy::custom(move |_, _| lax(false))));
-        assert!(ems(
-            &TlsPolicy::custom(move |_, _| lax(false)).require_extended_master_secret(true)
-        ));
+        assert!(!ems(&TlsPolicy::custom(move |name, _| lax(name, false))));
+        assert!(ems(&TlsPolicy::custom(move |name, _| lax(name, false))
+            .require_extended_master_secret(true)));
     }
 
     /// The rule of the client policy reaches a handshake whomever is trusted, and that of a
