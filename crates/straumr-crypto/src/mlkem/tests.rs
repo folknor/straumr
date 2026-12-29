@@ -128,7 +128,8 @@ macro_rules! acvp_mlkem_tests {
             for mut row in $kgf.rows(20) {
                 let (d, z, ek_exp, dk_exp) =
                     row.keygen::<{ <$ek_ty>::BYTES }, { <$dk_ty>::BYTES }>();
-                let (dk, ek) = <$dk_ty>::from_seeds(&d, &z);
+                let (dk, ek) =
+                    <$dk_ty>::from_seeds(KeySeeds::import(SeedMaterial { d: &d, z: &z }));
                 equal(&row, "ek", &ek.to_bytes(), &ek_exp);
                 equal(&row, "dk", dk.as_bytes(), &dk_exp);
             }
@@ -143,7 +144,7 @@ macro_rules! acvp_mlkem_tests {
                 let c = row.hex::<{ <$ct_ty>::BYTES }>("c");
                 let expected = row.hex::<32>("k");
                 row.end();
-                let (ct, k) = ek.encapsulate_deterministic(&m);
+                let (ct, k) = ek.encapsulate_deterministic(EncapsulationRandomness(&m));
                 equal(&row, "ciphertext", &ct.to_bytes(), &c);
                 equal(&row, "shared secret", &k[..], &expected);
             }
@@ -242,7 +243,10 @@ acvp_mlkem_keycheck_tests!(
 /// select) to a value nothing in this crate produced.
 #[test]
 fn implicit_rejection_matches_openssl_768() {
-    let (dk, _ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
+    let (dk, _ek) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+        d: &[0u8; 32],
+        z: &[0u8; 32],
+    }));
     let ct = openssl_ciphertext();
     for (idx, mask, want) in [
         (
@@ -306,7 +310,10 @@ fn roundtrip_768() {
 /// `d = z = 0³²`). The refactor must produce identical bytes.
 #[test]
 fn openssl_interop_768_unchanged_after_refactor() {
-    let (dk, ek) = MlKem768DecapsKey::from_seeds(&[0u8; 32], &[0u8; 32]);
+    let (dk, ek) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+        d: &[0u8; 32],
+        z: &[0u8; 32],
+    }));
 
     let e = ek.to_bytes();
     equal(
@@ -449,10 +456,13 @@ fn mlkem1024_checked_imports() {
             equal(
                 "import",
                 "ciphertext",
-                &loaded.encapsulate_deterministic(&[7; 32]).0.to_bytes(),
+                &loaded
+                    .encapsulate_deterministic(EncapsulationRandomness(&[7; 32]))
+                    .0
+                    .to_bytes(),
                 &public
                     .unwrap()
-                    .encapsulate_deterministic(&[7; 32])
+                    .encapsulate_deterministic(EncapsulationRandomness(&[7; 32]))
                     .0
                     .to_bytes(),
             );
@@ -472,13 +482,22 @@ fn mlkem1024_rng_errors() {
             Ok(())
         }
     }
+    let mut once = FailAfter(1);
+    let seeds = KeySeeds::reserve(&mut once).unwrap();
+    assert_eq!(once.0, 0);
+    let (_, reserved) = MlKem1024DecapsKey::from_seeds(*seeds);
+    let (_, generated) = MlKem1024DecapsKey::try_generate(&mut FailAfter(2)).unwrap();
+    assert_eq!(reserved, generated);
     for n in [0, 1] {
         assert!(matches!(
             MlKem1024DecapsKey::try_generate(&mut FailAfter(n)),
             Err(RngError::Unavailable)
         ));
     }
-    let (_, ek) = MlKem1024DecapsKey::from_seeds(&[0; 32], &[1; 32]);
+    let (_, ek) = MlKem1024DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+        d: &[0; 32],
+        z: &[1; 32],
+    }));
     assert!(matches!(
         ek.try_encapsulate(&mut FailAfter(0)),
         Err(RngError::Unavailable)
@@ -500,8 +519,9 @@ fn acvp_seed() -> ([u8; 32], [u8; 32]) {
 #[test]
 fn mlkem1024_openssl_answers() {
     let (d, z) = acvp_seed();
-    let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
-    let (ct, k) = ek.encapsulate_deterministic(&core::array::from_fn(|i| i as u8));
+    let (dk, ek) = MlKem1024DecapsKey::from_seeds(KeySeeds::import(SeedMaterial { d: &d, z: &z }));
+    let (ct, k) =
+        ek.encapsulate_deterministic(EncapsulationRandomness(&core::array::from_fn(|i| i as u8)));
     equal(
         "OpenSSL",
         "answer",
@@ -558,7 +578,7 @@ fn mlkem1024_openssl_both_directions() {
     let dir = scratch.path();
     let run = |args: &[&str]| openssl.checked(dir, args, 0);
     let (d, z) = acvp_seed();
-    let (dk, ek) = MlKem1024DecapsKey::from_seeds(&d, &z);
+    let (dk, ek) = MlKem1024DecapsKey::from_seeds(KeySeeds::import(SeedMaterial { d: &d, z: &z }));
     // Seed-only PKCS#8 and SubjectPublicKeyInfo for id-alg-ml-kem-1024.
     let mut key = from_hex_vec("3054020100300b060960864801650304040304428040");
     key.extend_from_slice(&d);
@@ -599,7 +619,7 @@ fn mlkem1024_openssl_both_directions() {
         &dk.decapsulate(&ct)[..],
         &fs::read(dir.join("ss")).unwrap(),
     );
-    let (ct, k) = ek.encapsulate_deterministic(&[0x42; 32]);
+    let (ct, k) = ek.encapsulate_deterministic(EncapsulationRandomness(&[0x42; 32]));
     fs::write(dir.join("ours"), ct.to_bytes()).unwrap();
     run(&[
         "pkeyutl", "-decap", "-inkey", "key.der", "-in", "ours", "-out", "peer-ss",

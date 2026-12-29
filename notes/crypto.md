@@ -75,12 +75,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 # ML-KEM and ML-DSA
 
-## ALG-054 - The seeds of ML-KEM can be swapped, and TLS restates how they are kept
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mlkem/mod.rs` gives the caller distinct key and ciphertext types per set, yet `from_seeds(d,z)` accepts two interchangeable arrays. TLS repeats the representation as `Box<Zeroizing<[[u8; 32]; 2]>>` in `straumr-tls/src/tls/crypto/kex/tls13.rs`. Both hybrid arms of `Reserved::share` destructure it again. Let crypto own a wiping seed pair with named fields, random generation and explicit deterministic import. TLS can still reserve the seed before expansion and consume it later. Preserve the TLS single fill and the crypto generator's two fills where callers observe RNG behavior. Give deterministic encapsulation randomness its own type. Internally pass the encapsulation key and its cached digest as one borrowed view to `kem::encaps`, including for re-encryption.
-
 ## ALG-055 - An ML-KEM polynomial does not say which representation it is in
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

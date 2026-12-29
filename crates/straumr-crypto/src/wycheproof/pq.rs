@@ -31,7 +31,10 @@ macro_rules! kem_set {
             type Ek = crate::mlkem::$ek;
             type Ct = crate::mlkem::$ct;
             fn from_seeds(d: &[u8; 32], z: &[u8; 32]) -> (Self::Dk, Self::Ek) {
-                Self::Dk::from_seeds(d, z)
+                Self::Dk::from_seeds(crate::mlkem::KeySeeds::import(crate::mlkem::SeedMaterial {
+                    d: d,
+                    z: z,
+                }))
             }
             fn ek(b: &[u8]) -> Option<Self::Ek> {
                 Self::Ek::from_bytes_validated(b.try_into().ok()?).ok()
@@ -55,7 +58,7 @@ macro_rules! kem_set {
                 ct.to_bytes().to_vec()
             }
             fn encaps(ek: &Self::Ek, m: &[u8; 32]) -> (Self::Ct, crate::SharedSecret<32>) {
-                ek.encapsulate_deterministic(m)
+                ek.encapsulate_deterministic(crate::mlkem::EncapsulationRandomness(m))
             }
             fn decaps(dk: &Self::Dk, ct: &Self::Ct) -> crate::SharedSecret<32> {
                 dk.decapsulate(ct)

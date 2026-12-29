@@ -8,7 +8,7 @@ use crate::tls::{Error, HandshakeMessage, KeyShareRule, ProtocolFault};
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::mlkem::{
-    MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
+    KeySeeds, MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
     MlKem1024DecapsKey, MlKem1024EncapsKey,
 };
 use straumr_crypto::rng::{CryptoRng, RngCore};
@@ -24,7 +24,7 @@ enum Reserved {
     P384MlKem1024(EcdheKey, Seeds),
 }
 
-type Seeds = Box<Zeroizing<[[u8; 32]; 2]>>;
+type Seeds = Box<KeySeeds>;
 
 /// Expand only keys that go on the wire. A reservation is consumed in
 /// doing so and its seeds are wiped. The expanded keys wipe on drop.
@@ -32,13 +32,6 @@ enum Sent {
     Ecdhe(EcdheKey),
     X25519MlKem768(EcdheKey, Box<MlKem768DecapsKey>),
     P384MlKem1024(EcdheKey, Box<MlKem1024DecapsKey>),
-}
-
-fn seeds(rng: &mut impl RngCore) -> Result<Seeds, Error> {
-    let mut bytes = Box::new(Zeroizing::new([[0; 32]; 2]));
-    rng.try_fill_bytes(bytes.as_flattened_mut())
-        .map_err(Error::Entropy)?;
-    Ok(bytes)
 }
 
 /// The input to HKDF-Extract that a group makes.
@@ -52,12 +45,14 @@ impl Reserved {
             return EcdheKey::generate(curve, rng).map(Self::Ecdhe);
         }
         Ok(match group {
-            Group::X25519MLKEM768 => {
-                Self::X25519MlKem768(EcdheKey::generate(Curve::X25519, rng)?, seeds(rng)?)
-            }
-            Group::SECP384R1MLKEM1024 => {
-                Self::P384MlKem1024(EcdheKey::generate(P384, rng)?, seeds(rng)?)
-            }
+            Group::X25519MLKEM768 => Self::X25519MlKem768(
+                EcdheKey::generate(Curve::X25519, rng)?,
+                KeySeeds::reserve(rng).map_err(Error::Entropy)?,
+            ),
+            Group::SECP384R1MLKEM1024 => Self::P384MlKem1024(
+                EcdheKey::generate(P384, rng)?,
+                KeySeeds::reserve(rng).map_err(Error::Entropy)?,
+            ),
             _ => return Err(Error::Internal(crate::tls::InternalFault::UnsupportedGroup)),
         })
     }
@@ -66,14 +61,12 @@ impl Reserved {
         match self {
             Self::Ecdhe(key) => (key.share(), Sent::Ecdhe(key)),
             Self::X25519MlKem768(key, seed) => {
-                let [d, z] = &**seed;
-                let (dk, ek) = MlKem768DecapsKey::from_seeds(d, z);
+                let (dk, ek) = MlKem768DecapsKey::from_seeds(*seed);
                 let share = [&ek.to_bytes()[..], &key.share()].concat();
                 (share, Sent::X25519MlKem768(key, Box::new(dk)))
             }
             Self::P384MlKem1024(key, seed) => {
-                let [d, z] = &**seed;
-                let (dk, ek) = MlKem1024DecapsKey::from_seeds(d, z);
+                let (dk, ek) = MlKem1024DecapsKey::from_seeds(*seed);
                 let share = [&key.share()[..], &ek.to_bytes()].concat();
                 (share, Sent::P384MlKem1024(key, Box::new(dk)))
             }

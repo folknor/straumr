@@ -5,10 +5,13 @@ use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
 use crate::{SharedSecret, Zeroizing};
 
-pub(super) struct Parts<'a> {
-    pke: &'a [u8],
+pub(super) struct Public<'a> {
     pub(super) ek: &'a [u8],
     pub(super) hash: &'a [u8; 32],
+}
+pub(super) struct Parts<'a> {
+    pke: &'a [u8],
+    pub(super) public: Public<'a>,
     z: &'a [u8; 32],
 }
 
@@ -17,8 +20,10 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
     pub(super) fn parts(dk: &[u8]) -> Parts<'_> {
         Parts {
             pke: &dk[Self::PKE],
-            ek: &dk[Self::EK],
-            hash: dk[Self::HASH].try_into().unwrap(),
+            public: Public {
+                ek: &dk[Self::EK],
+                hash: dk[Self::HASH].try_into().unwrap(),
+            },
             z: dk[Self::REJECTION].try_into().unwrap(),
         }
     }
@@ -48,17 +53,16 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
 
     pub(super) fn check_dk(dk: &[u8]) -> Result<(), KeyValidationError> {
         let parts = Self::parts(dk);
-        if sha3_256(parts.ek) != *parts.hash {
+        if sha3_256(parts.public.ek) != *parts.public.hash {
             return Err(KeyValidationError);
         }
         // A matching digest alone does not establish canonical coefficients.
-        Self::check_ek(parts.ek)
+        Self::check_ek(parts.public.ek)
     }
 
     /// Algorithm 17. G(m ‖ H(ek)) supplies both the candidate key and coins.
     pub(super) fn encaps<const C: usize>(
-        ek: &[u8],
-        hash: &[u8; 32],
+        Public { ek, hash }: Public<'_>,
         m: &[u8; 32],
         ct: &mut [u8; C],
     ) -> SharedSecret<{ super::SHARED_SECRET_BYTES }> {
@@ -81,7 +85,7 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         let parts = Self::parts(dk);
         let message = Zeroizing::new(Self::decrypt(parts.pke, ct));
         let mut comparison = Zeroizing::new([0; C]);
-        let candidate = Self::encaps::<C>(parts.ek, parts.hash, &message, &mut comparison);
+        let candidate = Self::encaps::<C>(parts.public, &message, &mut comparison);
         let mut fallback = Zeroizing::new([0; 32]);
         let mut shake = Shake256::new();
         shake.update(parts.z);

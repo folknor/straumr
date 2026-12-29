@@ -549,8 +549,15 @@ macro_rules! mlkem_set {
     ($name:ident, $key:ident) => {
         fn $name(op: &str, count: u64, report: &mut Report, markers: &Markers) -> Outcome {
             let mut phases = Phases::start(markers);
-            let (dk, ek) = $key::from_seeds(&[1; 32], &[2; 32]);
-            let (ct, shared) = ek.encapsulate_deterministic(&[3; 32]);
+            let (dk, ek) = $key::from_seeds(straumr_crypto::mlkem::KeySeeds::import(
+                straumr_crypto::mlkem::SeedMaterial {
+                    d: &[1; 32],
+                    z: &[2; 32],
+                },
+            ));
+            let (ct, shared) = ek.encapsulate_deterministic(
+                straumr_crypto::mlkem::EncapsulationRandomness(&[3; 32]),
+            );
             // Decapsulation recovers the encapsulated secret, outside the window.
             if dk.decapsulate(&ct)[..] != shared[..] {
                 return Err("decapsulation did not recover the shared secret".to_owned());
@@ -564,13 +571,20 @@ macro_rules! mlkem_set {
             match op {
                 "keygen" => {
                     for i in 0..count {
-                        let (dk, ek) = $key::from_seeds(&seed(1, i), &[2; 32]);
+                        let (dk, ek) = $key::from_seeds(straumr_crypto::mlkem::KeySeeds::import(
+                            straumr_crypto::mlkem::SeedMaterial {
+                                d: &seed(1, i),
+                                z: &[2; 32],
+                            },
+                        ));
                         fold ^= black_box(&dk).as_bytes()[0] ^ black_box(ek).to_bytes()[0];
                     }
                 }
                 "encapsulate" => {
                     for i in 0..count {
-                        let (ct, ss) = black_box(&ek).encapsulate_deterministic(&seed(3, i));
+                        let (ct, ss) = black_box(&ek).encapsulate_deterministic(
+                            straumr_crypto::mlkem::EncapsulationRandomness(&seed(3, i)),
+                        );
                         fold ^= black_box(ct).to_bytes()[0] ^ ss[0];
                     }
                 }

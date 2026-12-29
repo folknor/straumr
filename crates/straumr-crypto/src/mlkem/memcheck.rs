@@ -12,7 +12,10 @@ fn secret(byte: u8) -> [u8; 32] {
 
 macro_rules! round_trip {
     ($set:ident, $dk:ident, $ct:ident) => {{
-        let (dk, ek) = $dk::from_seeds(&secret(1), &secret(2));
+        let (dk, ek) = $dk::from_seeds(KeySeeds::import(SeedMaterial {
+            d: &secret(1),
+            z: &secret(2),
+        }));
         assert_eq!(hidden(&ek.to_bytes()), 0);
         let mut encoded = *dk.as_bytes();
         // ŝ and z. What is between them is the encapsulation key and its hash.
@@ -22,7 +25,7 @@ macro_rules! round_trip {
         let read = $dk::from_bytes_validated(&encoded).unwrap();
         reveal(&mut encoded);
 
-        let (ct, shared) = ek.encapsulate_deterministic(&secret(3));
+        let (ct, shared) = ek.encapsulate_deterministic(EncapsulationRandomness(&secret(3)));
         assert_eq!(hidden(&ct.to_bytes()), 0);
         assert!(all_hidden(&shared[..]));
 
@@ -66,11 +69,17 @@ fn each_seed_of_a_key() {
         refused[0] = 0;
         let refused = MlKem768Ciphertext::from_bytes(refused);
         // The selection between the two secrets depends on ŝ, and so do both results.
-        let (dk, ek) = MlKem768DecapsKey::from_seeds(&secret(1), &[2; 32]);
-        let (ct, _) = ek.encapsulate_deterministic(&[3; 32]);
+        let (dk, ek) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+            d: &secret(1),
+            z: &[2; 32],
+        }));
+        let (ct, _) = ek.encapsulate_deterministic(EncapsulationRandomness(&[3; 32]));
         assert!(all_hidden(&dk.decapsulate(&ct)[..]));
         assert!(all_hidden(&dk.decapsulate(&refused)[..]));
-        let (dk, _) = MlKem768DecapsKey::from_seeds(&[1; 32], &secret(2));
+        let (dk, _) = MlKem768DecapsKey::from_seeds(KeySeeds::import(SeedMaterial {
+            d: &[1; 32],
+            z: &secret(2),
+        }));
         assert!(all_hidden(&dk.decapsulate(&refused)[..]));
     });
 }

@@ -61,6 +61,37 @@ impl core::fmt::Display for KeyValidationError {
 
 impl core::error::Error for KeyValidationError where Self: Send + Sync + 'static {}
 
+/// Named deterministic inputs for FIPS 203 Algorithm 16.
+pub struct SeedMaterial<'a> {
+    pub d: &'a [u8; 32],
+    pub z: &'a [u8; 32],
+}
+/// Wiped on drop, including when a reserved exchange is abandoned.
+pub struct KeySeeds(Zeroizing<[[u8; 32]; 2]>);
+impl KeySeeds {
+    pub fn import(SeedMaterial { d, z }: SeedMaterial<'_>) -> Self {
+        Self(Zeroizing::new([*d, *z]))
+    }
+    /// Reserve both halves with a single fill for the TLS driver.
+    pub fn reserve(
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<alloc::boxed::Box<Self>, RngError> {
+        let mut pair = alloc::boxed::Box::new(Self(Zeroizing::new([[0; 32]; 2])));
+        rng.try_fill_bytes(pair.0.as_flattened_mut())?;
+        Ok(pair)
+    }
+    /// The standalone generator requests each seed independently.
+    pub fn try_generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, RngError> {
+        let mut pair = Self(Zeroizing::new([[0; 32]; 2]));
+        for seed in pair.0.iter_mut() {
+            rng.try_fill_bytes(seed)?
+        }
+        Ok(pair)
+    }
+}
+/// Borrowed secret randomness for FIPS 203 Algorithm 17.
+pub struct EncapsulationRandomness<'a>(pub &'a [u8; 32]);
+
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
 
@@ -115,13 +146,12 @@ macro_rules! keys {
             pub fn try_generate<R: RngCore + CryptoRng>(
                 rng: &mut R,
             ) -> Result<(Self, $ek), RngError> {
-                let d = draw(rng)?;
-                let z = draw(rng)?;
-                Ok(Self::from_seeds(&d, &z))
+                Ok(Self::from_seeds(KeySeeds::try_generate(rng)?))
             }
 
             /// ML-KEM.KeyGen_internal for deterministic tests. Both seeds are secret.
-            pub fn from_seeds(d: &[u8; 32], z: &[u8; 32]) -> (Self, $ek) {
+            pub fn from_seeds(seeds: KeySeeds) -> (Self, $ek) {
+                let [d, z] = &*seeds.0;
                 let mut dk = Self(Zeroizing::new([0; Self::BYTES]));
                 $set::keygen(d, z, &mut dk.0[..]);
                 let ek = dk.encapsulation_key();
@@ -131,7 +161,7 @@ macro_rules! keys {
             /// The matching encapsulation key.
             pub fn encapsulation_key(&self) -> $ek {
                 let parts = $set::parts(&self.0[..]);
-                $ek(parts.ek.try_into().unwrap(), *parts.hash)
+                $ek(parts.public.ek.try_into().unwrap(), *parts.public.hash)
             }
 
             /// Returns a shared secret, using implicit rejection for invalid ciphertexts.
@@ -166,16 +196,23 @@ macro_rules! keys {
                 rng: &mut R,
             ) -> Result<($ct, SharedSecret<SHARED_SECRET_BYTES>), RngError> {
                 let m = draw(rng)?;
-                Ok(self.encapsulate_deterministic(&m))
+                Ok(self.encapsulate_deterministic(EncapsulationRandomness(&m)))
             }
 
             /// ML-KEM.Encaps_internal for deterministic tests. The message is secret.
             pub fn encapsulate_deterministic(
                 &self,
-                m: &[u8; 32],
+                EncapsulationRandomness(m): EncapsulationRandomness<'_>,
             ) -> ($ct, SharedSecret<SHARED_SECRET_BYTES>) {
                 let mut ct = $ct([0; $ct::BYTES]);
-                let shared = $set::encaps(&self.0, &self.1, m, &mut ct.0);
+                let shared = $set::encaps(
+                    kem::Public {
+                        ek: &self.0,
+                        hash: &self.1,
+                    },
+                    m,
+                    &mut ct.0,
+                );
                 // Public here alone: decapsulation compares the same bytes in secret.
                 crate::ct::declassify_mut(&mut ct.0);
                 (ct, shared)

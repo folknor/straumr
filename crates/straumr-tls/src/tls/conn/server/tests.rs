@@ -405,7 +405,12 @@ fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
             .as_bytes()
             .to_vec(),
         _ => {
-            let (_, key) = straumr_crypto::mlkem::MlKem768DecapsKey::from_seeds(&[1; 32], &[2; 32]);
+            let (_, key) = straumr_crypto::mlkem::MlKem768DecapsKey::from_seeds(
+                straumr_crypto::mlkem::KeySeeds::import(straumr_crypto::mlkem::SeedMaterial {
+                    d: &[1; 32],
+                    z: &[2; 32],
+                }),
+            );
             let mut share = key.to_bytes().to_vec();
             share.extend_from_slice(&valid_share(NamedGroup::X25519).1);
             share
