@@ -607,12 +607,6 @@ Give an output queue ownership of frame boundaries, started units, capacity, con
 
 Retain a small conductor that runs one transition and lends its result. Today Step, Queued and Event encode overlapping vocabularies, especially Writable, with conversion in next_event and Queued::into_event. Partition borrowed payloads from owned notifications and make client and server event sets exhaustive for their drivers. Both adapters currently have catch-all branches for irrelevant events that would also swallow a new relevant one.
 
-## MSG-079 - A probe counts as delivered although it may still be queued
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Move probe tracking into a component with distinct normal, shutdown and adaptive purposes. Keep the Bdp growth policy separate. Queue position and delivery evidence are different states. Today ping and shutdown record written(), which includes queued bytes, and handle promotes matching acknowledgments without consulting consumed. The public acknowledged contract describes peer-read progress and the server's confirmed uses it to decide when it can finish. Model queued, handed to transport and acknowledged separately, and state precisely what the driver can rely on. The existing acknowledgment order test consumes the output before checking either order.
-
 # Frames, settings and HPACK
 
 ## MSG-080 - What a frame's number means is written in several directions, and its size is refused in two places

@@ -1038,9 +1038,38 @@ struct Block {
 }
 
 const SHUTDOWN_PING: [u8; 8] = *b"straum\x00\x01";
-/// The adaptive window's round-trip sample.
 const _: () = assert!(tuning::MAX_DEBUG + 8 <= frame::DEFAULT_MAX_FRAME_SIZE as usize);
+/// The adaptive window's round-trip sample.
 const BDP_PING: [u8; 8] = *b"straum\x00\x02";
+
+/// Positions include queued bytes. Only a probe entirely handed to the
+/// transport can be answered. An early ACK spends ordinary control credit.
+#[derive(Default, Debug)]
+struct Probes {
+    normal: Option<([u8; 8], u64)>,
+    shutdown: Option<u64>,
+    adaptive: Option<u64>,
+    acknowledged: u64,
+    sequence: u64,
+}
+
+impl Probes {
+    fn confirm(&mut self, payload: [u8; 8], consumed: u64) -> bool {
+        let at = if payload == SHUTDOWN_PING {
+            self.shutdown.take_if(|end| *end <= consumed)
+        } else {
+            self.normal
+                .take_if(|(sent, end)| *sent == payload && *end <= consumed)
+                .map(|(_, end)| end)
+        };
+        if let Some(at) = at {
+            self.acknowledged = self.acknowledged.max(at);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 mod sealed {
     use super::*;
@@ -1185,15 +1214,7 @@ pub struct Connection<R: Role> {
     ledger: Ledger,
     /// The peer's latest `GOAWAY`.
     peer_goaway: Option<PeerGoAway>,
-    /// The payload of the probe that waits for its ACK, and where it ends in all
-    /// the bytes ever written.
-    probe: Option<([u8; 8], u64)>,
-    /// Where the `PING` of the shutdown ends, until it has its ACK.
-    shutdown_ping: Option<u64>,
-    /// Up to where the ACKs of the peer say that it has read.
-    acknowledged: u64,
-    /// Probes sent so far, each one's payload.
-    probes: u64,
+    probes: Probes,
     events: VecDeque<Queued>,
     /// Shared capacity increased, so streams may have a pending write that
     /// can go on. Checked at delivery, since the caller can use the space or
@@ -1328,10 +1349,7 @@ impl<R: Role> Connection<R> {
             send_window: i64::from(frame::INITIAL_WINDOW_SIZE),
             ledger: Ledger::new(&config),
             peer_goaway: None,
-            probe: None,
-            shutdown_ping: None,
-            acknowledged: 0,
-            probes: 0,
+            probes: Probes::default(),
             events: VecDeque::new(),
             check_writable: false,
             last_writable: 0,
@@ -1605,24 +1623,24 @@ impl<R: Role> Connection<R> {
         if self.state == State::Closed || (R::CLIENT && self.is_done()) {
             return Probe::Finished;
         }
-        if self.probe.is_some() {
+        if self.probes.normal.is_some() {
             return Probe::Outstanding;
         }
         // The top byte stays zero, which none of this connection's other
         // pings has: an ACK always finds the ping it answers.
-        self.probes = (self.probes + 1) & (u64::MAX >> 8);
-        let payload = self.probes.to_be_bytes();
+        self.probes.sequence = (self.probes.sequence + 1) & (u64::MAX >> 8);
+        let payload = self.probes.sequence.to_be_bytes();
         self.write_frame(&Frame::Ping {
             ack: false,
             payload,
         });
-        self.probe = Some((payload, self.written()));
+        self.probes.normal = Some((payload, self.written()));
         Probe::Queued
     }
 
     /// Whether the outstanding probe still needs its matching ACK.
     pub fn awaiting_ping(&self) -> bool {
-        self.probe.is_some()
+        self.probes.normal.is_some()
     }
 
     /// Where the [`output`](Self::output) ends, counted in all the bytes that ever
@@ -1637,9 +1655,12 @@ impl<R: Role> Connection<R> {
     /// [`output_end`](Self::output_end), going by the ACK of each
     /// [`ping`](Self::ping) and that of the `PING` of a
     /// [`shutdown`](Self::shutdown). It never goes back.
+    /// Only ACKs received after the driver consumes the entire probe count.
+    /// This is the peer’s report, assuming an honest peer and a driver that
+    /// consumes only output handed to the transport.
     #[must_use]
     pub const fn acknowledged(&self) -> u64 {
-        self.acknowledged
+        self.probes.acknowledged
     }
 
     /// The number of open streams.
@@ -1849,7 +1870,7 @@ impl<R: Role> Connection<R> {
             ack: false,
             payload: SHUTDOWN_PING,
         });
-        self.shutdown_ping = Some(self.written());
+        self.probes.shutdown = Some(self.written());
         self.state = State::Draining { last: None };
     }
 
@@ -2276,6 +2297,7 @@ impl<R: Role> Connection<R> {
                         ack: false,
                         payload: BDP_PING,
                     });
+                    self.probes.adaptive = Some(self.written());
                 }
                 let payload_at = at + frame::HEADER_LEN + usize::from(padding.is_some());
                 if self.config.auto_release {
@@ -2440,14 +2462,22 @@ impl<R: Role> Connection<R> {
             Frame::PushPromise { .. } => Err(ConnErrorKind::Protocol(Violation::PushPromise)),
             Frame::Ping { ack, payload } => {
                 if ack {
-                    if let Some((_, at)) = self.probe.take_if(|(sent, _)| *sent == payload) {
-                        self.acknowledged = self.acknowledged.max(at);
+                    if self.probes.confirm(payload, self.consumed) {
+                        // The reset budget can have run out in between.
+                        if payload == SHUTDOWN_PING && !self.is_cut_off() {
+                            self.cut_off("");
+                        }
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
                     // Our own sample's answer, at most one per one sent.
                     if payload == BDP_PING
                         && let Some(b) = &mut self.bdp
                         && b.sampling()
+                        && self
+                            .probes
+                            .adaptive
+                            .take_if(|end| *end <= self.consumed)
+                            .is_some()
                     {
                         if let Some(now) = now {
                             if let Some(window) = b.pong(now) {
@@ -2455,16 +2485,6 @@ impl<R: Role> Connection<R> {
                             }
                         } else {
                             b.abandon();
-                        }
-                        return Ok((Step::Nothing, Paid::by(Bound::Once)));
-                    }
-                    if payload == SHUTDOWN_PING
-                        && let Some(at) = self.shutdown_ping.take()
-                    {
-                        self.acknowledged = self.acknowledged.max(at);
-                        // The reset budget can have run out in between.
-                        if !self.is_cut_off() {
-                            self.cut_off("");
                         }
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }

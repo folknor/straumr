@@ -436,6 +436,36 @@ fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
     assert!(reader.read(&mut conn).is_empty());
 }
 
+#[test]
+fn queued_probes_cannot_confirm_delivery() {
+    let (mut conn, _) = open(Config::new());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
+    conn.shutdown();
+    assert_eq!(conn.ping(), Probe::Queued);
+    let acks = [SHUTDOWN_PING, 1u64.to_be_bytes()].map(|payload| {
+        Client::bare()
+            .frame(&Frame::Ping { ack: true, payload })
+            .take()
+    });
+    for ack in &acks {
+        assert!(run(&mut conn, ack).is_empty());
+        assert_eq!(conn.acknowledged(), 0);
+        assert!(conn.awaiting_ping());
+        assert!(!conn.is_cut_off());
+    }
+    let end = conn.output_end();
+    conn.consume_output(conn.output().len() - 1);
+    assert!(run(&mut conn, &acks[1]).is_empty());
+    assert!(conn.awaiting_ping());
+    conn.consume_output(1);
+    for ack in &acks {
+        assert!(run(&mut conn, ack).is_empty());
+    }
+    assert_eq!(conn.acknowledged(), end);
+    assert!(!conn.awaiting_ping());
+    assert!(conn.is_cut_off());
+}
+
 /// Each ACK says that all before its own `PING` was read, and no more than that,
 /// in whatever order they come.
 #[test]
