@@ -247,7 +247,7 @@ fn a_wrong_password_can_open_a_cbc_envelope() {
         assert_ne!(*opened.unwrap(), inner);
     }
     assert_eq!(
-        decrypt_private_key(&blob, wrong, &limits, |_| ()),
+        decrypt_private_key(&blob, wrong, &limits, |_, _| ()),
         Err(Error::Decryption)
     );
 }

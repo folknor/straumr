@@ -29,6 +29,10 @@ use crate::zeroize::SecretBytes;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateKeyError {
+    /// A plaintext key was supplied where encryption was required.
+    EncryptionRequired,
+    /// The key family differs from the requested family.
+    WrongKind,
     /// Input text or decoded DER exceeds its configured byte budget.
     TooLarge {
         /// Maximum bytes for this representation.
@@ -88,6 +92,8 @@ impl From<crate::mldsa::Error> for PrivateKeyError {
 impl core::fmt::Display for PrivateKeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::EncryptionRequired => "this reader requires an encrypted key",
+            Self::WrongKind => "unexpected private key family",
             Self::TooLarge { limit } => {
                 return write!(f, "private key exceeds the {limit}-byte limit");
             }
@@ -119,7 +125,9 @@ where
             Self::X25519(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
             Self::Decryption(cause) => Some(cause),
-            Self::TooLarge { .. }
+            Self::EncryptionRequired
+            | Self::WrongKind
+            | Self::TooLarge { .. }
             | Self::UnsupportedAlgorithm
             | Self::PemLabelMismatch
             | Self::Pkcs8FirstTag
@@ -185,6 +193,49 @@ fn check_size(len: usize, limit: usize) -> Result<(), PrivateKeyError> {
     }
 }
 
+/// Family an importer may require.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateKeyKind {
+    /// RSA.
+    Rsa,
+    /// ECDSA.
+    Ecdsa,
+    /// X25519.
+    X25519,
+    /// ML-DSA.
+    MlDsa,
+}
+
+/// Container and protection actually observed by the reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOrigin {
+    /// Plain PKCS#1.
+    Pkcs1,
+    /// Plain SEC 1.
+    Sec1,
+    /// Plain PKCS#8.
+    Pkcs8,
+    /// Encrypted PKCS#8. CBC provides no authentication.
+    Encrypted(pbes2::CipherChoice),
+}
+
+/// An imported key together with its source.
+#[derive(Debug)]
+pub struct LoadedPrivateKey {
+    /// Imported key.
+    pub key: AnyPrivateKey,
+    /// Protection and container.
+    pub origin: KeyOrigin,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Requirement {
+    #[default]
+    Mixed,
+    Encrypted,
+    Authenticated,
+}
+
 /// Options controlling how a private key is read: the limits for an RSA key, the password used to
 /// decrypt a PBES2 `EncryptedPrivateKeyInfo`, and what such an envelope may
 /// ask for. Build with [`PrivateKeyReadOptions::new`] and the chained setters.
@@ -192,6 +243,8 @@ fn check_size(len: usize, limit: usize) -> Result<(), PrivateKeyError> {
 pub struct PrivateKeyReadOptions<'a> {
     password: Option<&'a [u8]>,
     budget: KeyBudget,
+    requirement: Requirement,
+    expected: Option<PrivateKeyKind>,
     limits: Pbes2Limits,
     rsa_policy: crate::rsa::RsaPolicy,
 }
@@ -221,6 +274,29 @@ impl<'a> PrivateKeyReadOptions<'a> {
     /// plaintext key.
     pub fn password(mut self, password: &'a [u8]) -> Self {
         self.password = Some(password);
+        self
+    }
+
+    /// Require a password-protected envelope, permitting CBC if the limits allow it.
+    pub fn encrypted(password: &'a [u8]) -> Self {
+        Self {
+            requirement: Requirement::Encrypted,
+            ..Self::new().password(password)
+        }
+    }
+
+    /// Require a successfully authenticated GCM envelope. Changing the limits
+    /// cannot re-enable CBC on this reader.
+    pub fn authenticated(password: &'a [u8]) -> Self {
+        Self {
+            requirement: Requirement::Authenticated,
+            ..Self::new().password(password)
+        }
+    }
+
+    /// Restrict the family in either DER or PEM input.
+    pub fn expected(mut self, kind: PrivateKeyKind) -> Self {
+        self.expected = Some(kind);
         self
     }
 
@@ -264,26 +340,7 @@ impl AnyPrivateKey {
         der: &[u8],
         opts: PrivateKeyReadOptions,
     ) -> Result<Self, PrivateKeyError> {
-        check_size(der.len(), opts.budget.input.min(opts.budget.decoded))?;
-        Self::load(der, is_encrypted_pkcs8(der)?, &opts)
-    }
-
-    fn load(
-        der: &[u8],
-        encrypted: bool,
-        opts: &PrivateKeyReadOptions,
-    ) -> Result<Self, PrivateKeyError> {
-        if encrypted {
-            let password = opts.password.ok_or(PrivateKeyError::PasswordRequired)?;
-            return pbes2::decrypt_private_key(der, password, &opts.limits, |info| {
-                Self::import(info, opts)
-            })
-            .map_err(|error| match error {
-                pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
-                cause => PrivateKeyError::Decryption(cause),
-            })?;
-        }
-        Self::import(&PrivateKeyInfo::parse(der)?, opts)
+        Ok(opts.read_der(der)?.key)
     }
 
     fn import(
@@ -330,27 +387,106 @@ impl AnyPrivateKey {
         reason = "The public parser takes its options by value like the DER entry point"
     )]
     pub fn from_pem(pem: &str, opts: PrivateKeyReadOptions) -> Result<Self, PrivateKeyError> {
-        check_size(pem.len(), opts.budget.input)?;
+        Ok(opts.read_pem(pem)?.key)
+    }
+}
+
+enum Envelope<'a> {
+    Plain(&'a [u8]),
+    Encrypted(&'a [u8]),
+}
+
+impl PrivateKeyReadOptions<'_> {
+    fn permit_plain(&self) -> Result<(), PrivateKeyError> {
+        if matches!(self.requirement, Requirement::Mixed) {
+            Ok(())
+        } else {
+            Err(PrivateKeyError::EncryptionRequired)
+        }
+    }
+
+    fn finish(
+        &self,
+        key: AnyPrivateKey,
+        origin: KeyOrigin,
+    ) -> Result<LoadedPrivateKey, PrivateKeyError> {
+        let kind = match &key {
+            AnyPrivateKey::Rsa(_) => PrivateKeyKind::Rsa,
+            AnyPrivateKey::Ecdsa(_) => PrivateKeyKind::Ecdsa,
+            AnyPrivateKey::X25519(_) => PrivateKeyKind::X25519,
+            AnyPrivateKey::MlDsa(_) => PrivateKeyKind::MlDsa,
+        };
+        if self.expected.is_some_and(|expected| kind != expected) {
+            return Err(PrivateKeyError::WrongKind);
+        }
+        Ok(LoadedPrivateKey { key, origin })
+    }
+
+    fn load(&self, envelope: Envelope<'_>) -> Result<LoadedPrivateKey, PrivateKeyError> {
+        match envelope {
+            Envelope::Plain(der) => {
+                self.permit_plain()?;
+                self.finish(
+                    AnyPrivateKey::import(&PrivateKeyInfo::parse(der)?, self)?,
+                    KeyOrigin::Pkcs8,
+                )
+            }
+            Envelope::Encrypted(der) => {
+                let password = self.password.ok_or(PrivateKeyError::PasswordRequired)?;
+                let limits = if matches!(self.requirement, Requirement::Authenticated) {
+                    self.limits.gcm_only()
+                } else {
+                    self.limits
+                };
+                pbes2::decrypt_private_key(der, password, &limits, |info, cipher| {
+                    self.finish(
+                        AnyPrivateKey::import(info, self)?,
+                        KeyOrigin::Encrypted(cipher),
+                    )
+                })
+                .map_err(|error| match error {
+                    pbes2::Error::UnsupportedAlgorithm => PrivateKeyError::UnsupportedAlgorithm,
+                    cause => PrivateKeyError::Decryption(cause),
+                })?
+            }
+        }
+    }
+
+    /// Read a PKCS#8 DER envelope and report the protection used.
+    pub fn read_der(&self, der: &[u8]) -> Result<LoadedPrivateKey, PrivateKeyError> {
+        check_size(der.len(), self.budget.input.min(self.budget.decoded))?;
+        self.load(classify(der)?)
+    }
+
+    /// Read the sole private key in a PEM bundle.
+    pub fn read_pem(&self, pem: &str) -> Result<LoadedPrivateKey, PrivateKeyError> {
+        use crate::der::PrivateFormat;
+        check_size(pem.len(), self.budget.input)?;
         let der_error = crate::der::Error::from;
         let block = only_private_key(pem).map_err(der_error)?;
-        check_size(block.decoded_len().map_err(der_error)?, opts.budget.decoded)?;
-        let der = || block.decode_secret().map_err(der_error);
-        let (der, encrypted) = match block.format {
-            crate::der::PrivateFormat::Pkcs8 => (der()?, false),
-            crate::der::PrivateFormat::Encrypted => (der()?, true),
-            crate::der::PrivateFormat::Sec1 => {
-                let key = EcdsaPrivateKey::from_sec1_der(&der()?).map_err(ec_error)?;
-                return Ok(Self::Ecdsa(key));
+        check_size(block.decoded_len().map_err(der_error)?, self.budget.decoded)?;
+        let der = block.decode_secret().map_err(der_error)?;
+        match block.format {
+            PrivateFormat::Sec1 => {
+                self.permit_plain()?;
+                let key = EcdsaPrivateKey::from_sec1_der(&der).map_err(ec_error)?;
+                self.finish(AnyPrivateKey::Ecdsa(key), KeyOrigin::Sec1)
             }
-            crate::der::PrivateFormat::Pkcs1 => {
-                let key = RsaPrivateKey::from_pkcs1_der_with_policy(&der()?, &opts.rsa_policy)?;
-                return Ok(Self::Rsa(key));
+            PrivateFormat::Pkcs1 => {
+                self.permit_plain()?;
+                let key = RsaPrivateKey::from_pkcs1_der_with_policy(&der, &self.rsa_policy)?;
+                self.finish(AnyPrivateKey::Rsa(key), KeyOrigin::Pkcs1)
             }
-        };
-        if is_encrypted_pkcs8(&der)? != encrypted {
-            return Err(PrivateKeyError::PemLabelMismatch);
+            format => {
+                let envelope = classify(&der)?;
+                if matches!(envelope, Envelope::Encrypted(_))
+                    != (format == PrivateFormat::Encrypted)
+                {
+                    return Err(PrivateKeyError::PemLabelMismatch);
+                }
+                self.load(envelope)
+            }
         }
-        Self::load(&der, encrypted, &opts)
     }
 }
 
@@ -380,11 +516,11 @@ fn ec_error(error: crate::ec::Error) -> PrivateKeyError {
 /// Distinguishes a plaintext `PrivateKeyInfo` (first inner element is the
 /// version `INTEGER`) from an `EncryptedPrivateKeyInfo` (first inner element is
 /// the PBES2 `AlgorithmIdentifier` `SEQUENCE`).
-fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, PrivateKeyError> {
+fn classify(der: &[u8]) -> Result<Envelope<'_>, PrivateKeyError> {
     let seq = Reader::only_sequence(der)?;
     match seq.peek_tag() {
-        Some(tag::INTEGER) => Ok(false),
-        Some(tag::SEQUENCE) => Ok(true),
+        Some(tag::INTEGER) => Ok(Envelope::Plain(der)),
+        Some(tag::SEQUENCE) => Ok(Envelope::Encrypted(der)),
         _ => Err(PrivateKeyError::Pkcs8FirstTag),
     }
 }

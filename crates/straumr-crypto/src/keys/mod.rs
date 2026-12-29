@@ -11,7 +11,10 @@ mod private;
 mod pss;
 mod public;
 
-pub use private::{AnyPrivateKey, PrivateKeyError, PrivateKeyReadOptions};
+pub use private::{
+    AnyPrivateKey, KeyOrigin, LoadedPrivateKey, PrivateKeyError, PrivateKeyKind,
+    PrivateKeyReadOptions,
+};
 pub use pss::{PssParams, PssParamsError, PssRestriction, PssRule};
 pub use public::{AnyPublicKey, PublicKeyError};
 

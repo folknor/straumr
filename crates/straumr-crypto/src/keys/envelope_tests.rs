@@ -499,6 +499,26 @@ fn every_type_of_key_is_written_in_every_form() {
 
             assert_eq!(*pbes2::decrypt(&sealed, b"p").unwrap(), *der);
             assert_eq!(*pbes2::decrypt_pem(&sealed_pem, b"p").unwrap(), *der);
+            let required = PrivateKeyReadOptions::authenticated(b"p");
+            for plain in [required.read_der(&der), required.read_pem(&pem)] {
+                assert_eq!(plain.unwrap_err(), PrivateKeyError::EncryptionRequired);
+            }
+            for read in [required.read_der(&sealed), required.read_pem(&sealed_pem)] {
+                assert_eq!(
+                    read.unwrap().origin,
+                    KeyOrigin::Encrypted(CipherChoice::Aes256Gcm)
+                );
+            }
+            let strict =
+                required.limits(pbes2::Pbes2Limits::new(8, 20_000, 30_000, false).unwrap());
+            for read in [strict.read_der(&sealed), strict.read_pem(&sealed_pem)] {
+                assert!(matches!(
+                    read,
+                    Err(PrivateKeyError::Decryption(
+                        pbes2::Error::IterationsOutOfRange { .. }
+                    ))
+                ));
+            }
             let options = || PrivateKeyReadOptions::new().password(b"p");
             for read in [
                 AnyPrivateKey::from_pkcs8_der(&der, options()),

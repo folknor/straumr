@@ -477,6 +477,14 @@ pub fn decrypt_with_limits(
     password: &[u8],
     limits: &Pbes2Limits,
 ) -> Result<SecretBytes, Error> {
+    open_envelope(encrypted_pkcs8_der, password, limits).map(|(plain, _)| plain)
+}
+
+fn open_envelope(
+    encrypted_pkcs8_der: &[u8],
+    password: &[u8],
+    limits: &Pbes2Limits,
+) -> Result<(SecretBytes, CipherChoice), Error> {
     // ---- EncryptedPrivateKeyInfo ----
     let mut outer = Reader::only_sequence(encrypted_pkcs8_der)?;
     let scheme = AlgorithmIdentifier::read(&mut outer)?;
@@ -519,7 +527,7 @@ pub fn decrypt_with_limits(
             drop(key);
             gcm.try_decrypt(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
-            Ok(SecretBytes::new(buf))
+            Ok((SecretBytes::new(buf), CipherChoice::Aes256Gcm))
         }
         CipherParams::Aes256Cbc { iv } => {
             if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
@@ -535,7 +543,7 @@ pub fn decrypt_with_limits(
             let len = crate::cipher::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
             crate::zeroize::Zeroize::zeroize(&mut buf[len..]);
             buf.truncate(len);
-            Ok(SecretBytes::new(buf))
+            Ok((SecretBytes::new(buf), CipherChoice::Aes256Cbc))
         }
     }
 }
@@ -551,13 +559,13 @@ pub(crate) fn decrypt_private_key<T>(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-    import: impl FnOnce(&super::PrivateKeyInfo<'_>) -> T,
+    import: impl FnOnce(&super::PrivateKeyInfo<'_>, CipherChoice) -> T,
 ) -> Result<T, Error> {
-    let plain = decrypt_with_limits(encrypted_pkcs8_der, password, limits)?;
+    let (plain, cipher) = open_envelope(encrypted_pkcs8_der, password, limits)?;
     let info = super::PrivateKeyInfo::parse(&plain).map_err(|_| Error::Decryption)?;
     // Import while the guard owns the plaintext. Only framing errors above
     // are indistinguishable from an incorrect password.
-    Ok(import(&info))
+    Ok(import(&info, cipher))
 }
 
 /// PEM-wrapped variant of [`encrypt`] using the RFC 7468 §11
@@ -578,9 +586,18 @@ pub fn encrypt_pem(
 /// either, and from a CBC envelope `Ok` can come with a wrong password and other
 /// octets than were encrypted.
 pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<SecretBytes, Error> {
+    decrypt_pem_with_limits(pem, password, &Pbes2Limits::DEFAULT)
+}
+
+/// Open one encrypted PEM block under caller-selected limits.
+pub fn decrypt_pem_with_limits(
+    pem: &str,
+    password: &[u8],
+    limits: &Pbes2Limits,
+) -> Result<SecretBytes, Error> {
     // It can be a key in the open under the wrong label.
     let der = pem_decode_secret(pem, PEM_LABEL)?;
-    decrypt(&der, password)
+    decrypt_with_limits(&der, password, limits)
 }
 
 // ---- Internals ----------------------------------------------------------

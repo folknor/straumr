@@ -250,25 +250,9 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # Private keys and their envelopes
 
-## ALG-062 - The ways to open an encrypted key offer different controls
+## ALG-063 - Raw envelope inputs
 
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`decrypt_with_limits` accepts a policy, while `decrypt_pem` calls `decrypt` with defaults. The concrete encrypted readers in `rsa/codec.rs` and `ec/key.rs` hardwire the same defaults. Even RSA's `from_pkcs8_der_encrypted_with_policy` controls only RSA. Both concrete readers document the detour through `AnyPrivateKey`. The generic reader accepts custom limits but also accepts plaintext and ignores a supplied password there. Its `limits` documentation explains that distinction. These are different contracts. A caller wanting both a required encrypted key of one kind and custom limits has to assemble the checks.
-
-Use a single configured reader with explicit envelope requirements, an expected key kind and common PEM and DER entry points. Keep raw decryption separate from loading a key. Have default conveniences delegate to that reader. Extend `keys/envelope_tests.rs` with a format x key kind x policy matrix checking the same custom refusals, plaintext requirements and error kinds. A dependency rule can confine direct use of the default limits to construction.
-
-## ALG-063 - A key does not say how it was protected, and a password given is no evidence that one was needed
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`keys/private.rs` takes a password independently of what the caller expects to read. `from_pkcs8_der` classifies the first tag, `from_pem` checks a label against that classification, and `load` gets a slice and an independent `encrypted: bool`. The SEC1 and PKCS#1 arms return before `load`. Supplying a password permits plaintext in all three formats. Setting `allow_cbc = false` restricts encrypted input, while still admitting plaintext. A caller wanting evidence that a password was required cannot get it from the result.
-
-There is another loss inside `der/pkcs8/pbes2.rs`. Both cipher arms of `decrypt_with_limits` yield the same `SecretBytes`. That type promises storage hygiene. It says nothing about authentication. Read the two CBC tests `a_wrong_password_can_open_a_cbc_envelope` and `a_changed_cbc_envelope_can_hold_another_key`. Even successfully importing a key cannot supply the missing evidence. This is a documented property of the current API. I found no reason to infer that a particular application requires authentication.
-
-* Have one classifier return a borrowed envelope with variants for plain PKCS#8 and encrypted PKCS#8. PEM supplies an expected kind to that classifier. Keep the first-tag and label-mismatch errors distinct and in their current order.
-* Make the entry contract explicit. Offer a plaintext import, a password-required authenticated import, and a mixed-format import with explicit legacy CBC permission. Give mixed import a result carrying the actual origin, including standalone SEC1 and PKCS#1. The authenticated entry can return a narrower result. A requested policy and evidence of what was actually read are different facts.
-* Have PBES2 carry the protection through opening. Keep the public octet API separate from importing a key. Represent password and plaintext DER with distinct borrowed types. Today the first two arguments of `encrypt`, `encrypt_pem`, `decrypt` and `decrypt_with_limits` are interchangeable slices. Keep password debug output redacted.
+Give password and plaintext DER distinct borrowed types in the raw PBES2 encrypt and decrypt APIs. Keep password debug output redacted.
 
 ## ALG-064 - Refusals of the parameters of an envelope lose what was refused
 

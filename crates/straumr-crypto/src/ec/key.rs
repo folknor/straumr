@@ -446,8 +446,10 @@ impl EcdsaPrivateKey {
     /// for other limits use [`AnyPrivateKey`](crate::keys::AnyPrivateKey).
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
         use crate::der::pkcs8::pbes2::{Pbes2Limits, decrypt_private_key};
-        decrypt_private_key(der, password, &Pbes2Limits::DEFAULT, Self::from_pkcs8_info)
-            .map_err(Error::Decryption)?
+        decrypt_private_key(der, password, &Pbes2Limits::DEFAULT, |info, _| {
+            Self::from_pkcs8_info(info)
+        })
+        .map_err(Error::Decryption)?
     }
 
     #[cfg(test)]
