@@ -123,9 +123,8 @@ impl Established {
         server: PeerFinished<VerifiedServer>,
     ) -> Result<Self, Error> {
         let verify = handshake.finished_verify_data(&transcript.current_hash());
-        records.emit_handshake(&Finished(verify.as_slice()).encode());
+        records.emit_handshake(&Finished(verify.as_slice()).encode())?;
         // The whole flight must be queued before the handshake may count as complete.
-        records.check_write_error()?;
         records.open_application_write(application)?;
         Ok(Self::new(server, Exporter::Tls13(exporter)))
     }
@@ -162,10 +161,9 @@ impl Established {
         write: Box<RecordCrypter12>,
         client: PeerFinished<ClientIdentity>,
     ) -> Result<Self, Error> {
-        records.change_write_key(write);
+        records.change_write_key(write)?;
         let finished = keys.finished(Label::SERVER_FINISHED, &transcript);
-        send(records, &mut transcript, &finished);
-        records.check_write_error()?;
+        send(records, &mut transcript, &finished)?;
         records.open_application()?;
         Ok(Self::new(client, Exporter::of(keys)))
     }

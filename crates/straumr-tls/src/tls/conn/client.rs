@@ -292,8 +292,7 @@ impl ClientConnection {
         let (hello, extensions) = side.hello(random, &suites, &groups, &exchange, None)?;
         let mut transcript = Transcript::new();
         transcript.update(&hello);
-        records.emit_handshake(&hello);
-        records.check_write_error()?;
+        records.emit_handshake(&hello)?;
         let offered = Offered {
             exchange,
             signing_seed,
@@ -607,7 +606,7 @@ fn on_server_hello(
     cx.records
         .install_handshake_read(Message::ServerHello, server.secret.crypter(), None)?;
     cx.records.set_write(client.crypter());
-    cx.records.emit_ccs(); // middlebox compatibility
+    cx.records.emit_ccs()?; // middlebox compatibility
     cx.records.settle_version();
     cx.observed.suite = Some(suite.id);
     let keyed = Keyed {
@@ -705,8 +704,7 @@ fn on_hello_retry_request(
         ..
     } = *offered;
     let (hello, extensions) = cx.side.hello(random, &suites, &groups, &exchange, cookie)?;
-    send(cx.records, &mut transcript, &hello);
-    cx.records.check_write_error()?;
+    send(cx.records, &mut transcript, &hello)?;
     cx.records.settle_version();
     let group = selected_group.and_then(crate::tls::NamedGroup::from_wire);
     let request = group.map_or(RetryRequest::Cookie, RetryRequest::Group);
@@ -895,7 +893,7 @@ fn on_finished(
         // The empty one goes out without a CertificateVerify, and the
         // server's policy decides (RFC 8446 §4.4.2).
         CertificateAnswer::Without => {
-            send(cx.records, &mut tail.transcript, &certificate_message(&[]));
+            send(cx.records, &mut tail.transcript, &certificate_message(&[]))?;
             return tail.finish(cx);
         }
         CertificateAnswer::Under(scheme, identity) => (scheme, identity),
@@ -928,10 +926,10 @@ impl UnsignedFlight {
     /// The only place where our certificate is sent: with the signature that goes with it.
     fn finish(self, cx: &mut Cx<'_, Client13>, signature: &[u8]) -> Step<Client13> {
         let mut tail = self.tail;
-        send(cx.records, &mut tail.transcript, &self.certificate);
+        send(cx.records, &mut tail.transcript, &self.certificate)?;
         let scheme = self.unsigned.scheme;
         let verify = CertificateVerify { scheme, signature }.encode();
-        send(cx.records, &mut tail.transcript, &verify);
+        send(cx.records, &mut tail.transcript, &verify)?;
         tail.finish(cx)
     }
 }

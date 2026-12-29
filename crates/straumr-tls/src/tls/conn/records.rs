@@ -111,12 +111,45 @@ pub(crate) struct RecordBuffers {
     /// records costs one memmove rather than one per record. No room is kept
     /// once all is consumed.
     pub(super) in_off: usize,
-    pub(super) outbuf: Vec<u8>,
+    pub(super) output: Output,
     /// Reassembly buffer for handshake-message bytes spanning records.
     pub(super) hs_pending: HandshakeReassembly,
     /// Decrypted application data awaiting the application.
     pub(super) app_in: Vec<u8>,
     pub(super) budget: ReceiveBudget,
+}
+
+/// The queued prefix remains readable after a gap. No subsequent flight
+/// can extend it, even under a fresh write key.
+#[derive(Default)]
+pub(super) struct Output {
+    bytes: Vec<u8>,
+    first: Option<Error>,
+}
+
+impl Output {
+    pub(super) fn check(&self) -> Result<(), Error> {
+        self.first
+            .as_ref()
+            .map_or(Ok(()), |error| Err(error.clone()))
+    }
+
+    pub(super) fn fail(&mut self, error: Error) {
+        self.first.get_or_insert(error);
+    }
+
+    pub(super) fn append(
+        &mut self,
+        write: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.check()?;
+        write(&mut self.bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffer(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
 }
 
 impl RecordBuffers {
@@ -146,27 +179,27 @@ impl RecordBuffers {
 
     #[cfg(test)]
     pub(super) fn write_tls(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.outbuf)
+        core::mem::take(&mut self.output.bytes)
     }
 
     pub(crate) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
-        drain_into(&mut self.outbuf, out)
+        drain_into(&mut self.output.bytes, out)
     }
 
     pub(crate) fn wants_write(&self) -> bool {
-        !self.outbuf.is_empty()
+        !self.output.bytes.is_empty()
     }
 
     pub(crate) fn pending_output(&self) -> usize {
-        self.outbuf.len()
+        self.output.bytes.len()
     }
 
     /// An empty queue takes one write of any size so draining always
     /// makes a retry possible. Otherwise count the entire wire image
     /// before sealing anything or advancing a sequence number.
     pub(super) fn check_output(&self, wire_bytes: usize) -> Result<(), Error> {
-        if !self.outbuf.is_empty()
-            && self.outbuf.len().saturating_add(wire_bytes) > MAX_PENDING_OUTPUT
+        if !self.output.bytes.is_empty()
+            && self.output.bytes.len().saturating_add(wire_bytes) > MAX_PENDING_OUTPUT
         {
             return Err(Error::OutputBufferFull);
         }

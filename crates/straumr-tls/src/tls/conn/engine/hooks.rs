@@ -126,7 +126,7 @@ impl<S: Side<Records = ConnectionCore>> Engine<S> {
 
     pub(crate) fn emit_post_handshake(&mut self, message: &[u8]) {
         assert!(self.is_handshake_complete());
-        self.records.emit_handshake(message);
+        self.records.emit_handshake(message).unwrap();
     }
 
     pub(crate) fn set_write_seq_for_test(&mut self, seq: u64) {

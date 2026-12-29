@@ -49,18 +49,19 @@ fn a_record_that_was_not_built_is_the_first_failure() {
 #[test]
 fn a_failed_fragment_stops_the_flight() {
     let mut core = ConnectionCore::new_client(false);
-    core.emit_handshake(b"hello");
-    let prefix = core.io.outbuf.clone();
+    core.emit_handshake(b"hello").unwrap();
+    let prefix = core.io.output.buffer().clone();
     let mut key = crypter(&TrafficSecret::aes128([1; 32]));
     key.fail_seals_for_test();
     core.set_write(key);
-    core.emit_handshake(&alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1]);
+    core.emit_handshake(&alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1])
+        .unwrap_err();
     let first = core.check_write_error().unwrap_err();
     // Only the first fragment attempted a seal.
     assert_eq!(core.write_seq(), Some(1));
     core.set_write(crypter(&TrafficSecret::aes128([2; 32])));
-    core.emit_ccs();
-    core.emit_handshake(b"later");
+    core.emit_ccs().unwrap_err();
+    core.emit_handshake(b"later").unwrap_err();
     assert_eq!(core.write_seq(), Some(0));
     assert_eq!(core.write_tls(), prefix);
     assert_eq!(core.check_write_error(), Err(first));
@@ -76,7 +77,8 @@ fn a_write_that_no_key_carries_is_refused_before_the_queue() {
         crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
     );
     core.io
-        .outbuf
+        .output
+        .buffer()
         .resize(crate::tls::limits::MAX_PENDING_OUTPUT, 0);
     assert_eq!(core.send_application_data(b"x"), Err(FULL));
     core.set_write_seq_for_test(0);
@@ -209,7 +211,7 @@ fn emit_paths_fragment_at_the_record_cap() {
     // at most 2^14 bytes, and the peer's limit does not apply.
     let mut core = ConnectionCore::new_client(false);
     core.set_peer_record_size_limit(crate::tls::RecordSizeLimit::new(64).unwrap());
-    core.emit_handshake(&alloc::vec![0u8; 40_000]);
+    core.emit_handshake(&alloc::vec![0u8; 40_000]).unwrap();
     assert!(core.check_write_error().is_ok());
     let recs = records(&core.write_tls());
     assert_eq!(
@@ -226,7 +228,7 @@ fn emit_paths_fragment_at_the_record_cap() {
     let secret = TrafficSecret::aes128([0x77u8; 32]);
     core.set_write(crypter(&secret));
     core.set_peer_record_size_limit(crate::tls::RecordSizeLimit::new(100).unwrap());
-    core.emit_handshake(&alloc::vec![0u8; 1000]);
+    core.emit_handshake(&alloc::vec![0u8; 1000]).unwrap();
     assert!(core.check_write_error().is_ok());
     let recs = records(&core.write_tls());
     assert_eq!(recs.len(), 1000_usize.div_ceil(99));
@@ -733,7 +735,7 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
         // Two records of 63 and 1 bytes, plus one five-byte KeyUpdate.
         let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
         let pending = MAX_PENDING_OUTPUT - (64 + KeyUpdate::ENCODED_LEN + 3 * overhead);
-        core.io.outbuf.resize(pending, 0);
+        core.io.output.buffer().resize(pending, 0);
         assert_eq!(
             core.send_application_data(&[0; 65]),
             Err(Error::OutputBufferFull)
@@ -774,9 +776,9 @@ fn there_is_a_last_key_update() {
     let spent = Err(Error::Limit(TlsLimit::SentKeyUpdates));
     assert_eq!(core.request_key_update(), spent);
     // Even a write that has failed before does not come first.
-    core.write_error = Some(FULL);
+    core.io.output.fail(FULL);
     assert_eq!(core.request_key_update(), spent);
-    core.write_error = None;
+    core.io.output = Default::default();
     assert_eq!(core.traffic().unwrap().sent, MAX_SENT_KEY_UPDATES.max());
     core.write_tls();
     for _ in 0..2 {

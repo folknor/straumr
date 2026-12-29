@@ -55,10 +55,11 @@ pub(crate) trait RecordLayer {
     /// What is left to do when there is nothing more to read for now. Reports a record that
     /// could not be built.
     fn end_drain(&mut self) -> Result<(), Error>;
-    /// Queues a handshake message under whatever protection there is. A failure is kept for
-    /// [`check_write_error`](Self::check_write_error), which ends every flight.
-    fn emit_handshake(&mut self, message: &[u8]);
-    fn check_write_error(&self) -> Result<(), Error>;
+    /// A flight can advance only after queueing the complete handshake message.
+    fn emit_handshake(&mut self, message: &[u8]) -> Result<(), Error>;
+    fn check_write_error(&self) -> Result<(), Error> {
+        self.io().output.check()
+    }
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error>;
     fn send_close_notify(&mut self) -> Result<(), Error>;
     /// Queues a fatal alert, unless we have said goodbye.
@@ -153,9 +154,14 @@ impl<'a> Received<'a> {
 }
 
 /// One of our messages that goes into the transcript and out.
-pub(super) fn send(records: &mut impl RecordLayer, transcript: &mut Transcript, message: &[u8]) {
+pub(super) fn send(
+    records: &mut impl RecordLayer,
+    transcript: &mut Transcript,
+    message: &[u8],
+) -> Result<(), Error> {
+    records.emit_handshake(message)?;
     transcript.update(message);
-    records.emit_handshake(message);
+    Ok(())
 }
 
 /// What the peer and we have settled, from when each was. It is here to be told and for

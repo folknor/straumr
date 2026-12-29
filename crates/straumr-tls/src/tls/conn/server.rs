@@ -7,9 +7,7 @@
 //! application traffic keys.
 
 use super::completion::{Established, PeerFinished};
-use super::engine::{
-    Cx, Engine, Progress, Received, RecordLayer, Retry, Side, Step, Unsigned, send,
-};
+use super::engine::{Cx, Engine, Progress, Received, Retry, Side, Step, Unsigned, send};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record13::ConnectionCore;
 use super::records::RecordBuffers;
@@ -657,13 +655,12 @@ fn ask_again<R: RngCore + CryptoRng>(
         extensions: alloc::vec![ext::hrr_key_share(group), ext::server_supported_versions()],
     }
     .encode();
-    send(cx.records, &mut transcript, &hrr);
+    send(cx.records, &mut transcript, &hrr)?;
     // RFC 8446 §D.4: right after our first handshake message, which is
     // this one, for a client in middlebox compatibility mode.
     if !session_id.is_empty() {
-        cx.records.emit_ccs();
+        cx.records.emit_ccs()?;
     }
-    cx.records.check_write_error()?;
     cx.observed.retry = Some(Retry::Sent);
     cx.observed.suite = Some(suite.id);
     let asked = Asked {
@@ -718,7 +715,7 @@ fn start_flight<R: RngCore + CryptoRng>(
     // Derive handshake traffic secrets over Hash(CH..SH).
     let mut schedule = KeySchedule::new(suite.id);
     schedule.enter_handshake(&shared);
-    send(cx.records, &mut transcript, &server_hello);
+    send(cx.records, &mut transcript, &server_hello)?;
     // Until ServerHello, the group is only a candidate. The peer's share
     // or our source of randomness can still prevent the exchange.
     cx.observed.group = Some(group);
@@ -741,7 +738,7 @@ fn start_flight<R: RngCore + CryptoRng>(
         .install_handshake_read(Message::ClientHello, client.crypter(), inbound_limit)?;
     // Unless it went out behind the HelloRetryRequest.
     if !retried || ch.session_id.is_empty() {
-        cx.records.emit_ccs();
+        cx.records.emit_ccs()?;
     }
 
     // Encrypted server flight. With mTLS we also emit CertificateRequest
@@ -755,13 +752,13 @@ fn start_flight<R: RngCore + CryptoRng>(
         extensions.push(ext::record_size_limit(limit.bytes()));
     }
     let extensions = EncryptedExtensions(extensions).encode();
-    send(cx.records, &mut transcript, &extensions);
+    send(cx.records, &mut transcript, &extensions)?;
     let demand = Demand::of(&config.common);
     if matches!(demand, Demand::Certificate(_)) {
         let request = config.certificate_request();
-        send(cx.records, &mut transcript, &request);
+        send(cx.records, &mut transcript, &request)?;
     }
-    send(cx.records, &mut transcript, &config.certificate(wants));
+    send(cx.records, &mut transcript, &config.certificate(wants))?;
     Ok(Signing {
         transcript,
         random: ch.random,
@@ -832,12 +829,11 @@ impl Signing {
             demand,
         } = self;
         let verify = CertificateVerify { scheme, signature }.encode();
-        send(cx.records, &mut transcript, &verify);
+        send(cx.records, &mut transcript, &verify)?;
         let data = keys.server.finished_verify_data(&transcript.current_hash());
         let finished = Finished(data.as_slice()).encode();
-        send(cx.records, &mut transcript, &finished);
+        send(cx.records, &mut transcript, &finished)?;
         // The whole flight must be queued before it counts as sent.
-        cx.records.check_write_error()?;
 
         keys.schedule.enter_master();
         let th = transcript.current_hash();

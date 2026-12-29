@@ -86,8 +86,6 @@ pub(crate) struct Records12 {
     read: ReadEpoch12,
     /// The first byte of a two-byte alert split across records.
     alert_level: Option<AlertLevel>,
-    /// First failure to queue a record from an infallible send operation.
-    write_error: Option<Error>,
     /// We queued our `close_notify`; nothing but it follows (RFC 5246 §7.2.1).
     sent_close_notify: bool,
     received_close_notify: bool,
@@ -121,7 +119,6 @@ impl Records12 {
             write: None,
             read: ReadEpoch12::FirstFlight(peer),
             alert_level: None,
-            write_error: None,
             sent_close_notify: false,
             received_close_notify: false,
             declined_renegotiation: false,
@@ -171,11 +168,12 @@ impl Records12 {
 
     /// Sends our `ChangeCipherSpec` and protects everything after it under
     /// `write`.
-    pub(super) fn change_write_key(&mut self, write: Box<RecordCrypter12>) {
+    pub(super) fn change_write_key(&mut self, write: Box<RecordCrypter12>) -> Result<(), Error> {
         self.emit_plain(ContentType::ChangeCipherSpec, &[0x01]);
-        if self.write_error.is_none() {
+        if self.check_write_error().is_ok() {
             self.write = Some(write);
         }
+        self.check_write_error()
     }
 
     /// Answers a request to renegotiate with a warning (RFC 5746 §4.2), once, and passes over
@@ -189,14 +187,16 @@ impl Records12 {
 
     /// Frames `payload` unprotected, in records of at most 2^14 bytes.
     fn emit_plain(&mut self, ct: ContentType, payload: &[u8]) {
-        if self.write_error.is_some() {
+        if self.check_write_error().is_err() {
             return;
         }
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            if let Err(error) =
-                write_record(&mut self.io.outbuf, ct, ProtocolVersion::TLSv1_2, chunk)
+            if let Err(error) = self
+                .io
+                .output
+                .append(|out| write_record(out, ct, ProtocolVersion::TLSv1_2, chunk))
             {
-                self.write_error = Some(error);
+                self.io.output.fail(error);
                 break;
             }
         }
@@ -207,7 +207,9 @@ impl Records12 {
     pub(super) fn emit_encrypted(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
         self.check_write_error()?;
         let crypter = self.write.as_mut().ok_or(Error::InappropriateState)?;
-        crypter.encrypt_into(ct, payload, &mut self.io.outbuf)
+        self.io
+            .output
+            .append(|out| crypter.encrypt_into(ct, payload, out))
     }
 
     /// Queues an alert, protected once our write key is in.
@@ -325,19 +327,13 @@ impl RecordLayer for Records12 {
         self.check_write_error()
     }
 
-    fn check_write_error(&self) -> Result<(), Error> {
-        match &self.write_error {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
-        }
-    }
-
-    fn emit_handshake(&mut self, message: &[u8]) {
+    fn emit_handshake(&mut self, message: &[u8]) -> Result<(), Error> {
         if self.write.is_none() {
             self.emit_plain(ContentType::Handshake, message);
         } else if let Err(error) = self.emit_encrypted(ContentType::Handshake, message) {
-            self.write_error.get_or_insert(error);
+            self.io.output.fail(error);
         }
+        self.check_write_error()
     }
 
     /// Protects application data, in records of at most 2^14 bytes or the
@@ -380,7 +376,7 @@ impl RecordLayer for Records12 {
         if !self.sent_close_notify {
             self.emit_alert(Alert::warning(AlertDescription::CloseNotify))
                 .inspect_err(|error| {
-                    self.write_error.get_or_insert(error.clone());
+                    self.io.output.fail(error.clone());
                 })?;
             self.sent_close_notify = true;
         }
@@ -508,7 +504,7 @@ mod tests {
             assert_eq!(records.send_application_data(b"x"), seal);
             records.check_write_error().unwrap();
             if flight {
-                records.emit_handshake(&[20, 0, 0, 0]);
+                assert_eq!(records.emit_handshake(&[20, 0, 0, 0]), seal);
             } else {
                 assert_eq!(records.send_close_notify(), seal);
             }
@@ -526,7 +522,7 @@ mod tests {
         let mut records = Records12::of_client();
         records.write = Some(write);
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
-        records.io.outbuf.resize(full, 0);
+        records.io.output.buffer().resize(full, 0);
         assert_eq!(
             records.send_application_data(b"x"),
             Err(Error::OutputBufferFull)

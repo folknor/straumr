@@ -276,8 +276,7 @@ impl ClientConnection12 {
         let mut transcript = Transcript::new();
         transcript.update(&hello);
         let mut records = Records12::of_client();
-        records.emit_handshake(&hello);
-        records.check_write_error()?;
+        records.emit_handshake(&hello)?;
         let offered = Offered12 {
             offer,
             random,
@@ -737,16 +736,15 @@ fn on_server_hello_done(
         CertificateAnswer12::NotAsked | CertificateAnswer12::Without => None,
     };
     for message in certificate.iter().chain([&cke]).chain(&verify) {
-        cx.records.emit_handshake(message);
+        cx.records.emit_handshake(message)?;
     }
 
     // ChangeCipherSpec is outside the transcript. Everything after it is protected, starting
     // with our Finished, and the server's comes under the other key.
-    cx.records.change_write_key(pair.client);
+    cx.records.change_write_key(pair.client)?;
     cx.records.expect_change(pair.server)?;
     let finished = keys.finished(Label::CLIENT_FINISHED, &transcript);
-    send(cx.records, &mut transcript, &finished);
-    cx.records.check_write_error()?;
+    send(cx.records, &mut transcript, &finished)?;
     let flown = Flown12 {
         keys,
         transcript,

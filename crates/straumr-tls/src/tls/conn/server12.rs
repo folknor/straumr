@@ -14,7 +14,7 @@
 //! never echoed.
 
 use super::completion::{Established, PeerFinished};
-use super::engine::{Cx, Engine, Progress, Received, RecordLayer, Side, Step, send};
+use super::engine::{Cx, Engine, Progress, Received, Side, Step, send};
 use super::keys12::{Hello12, Keys12};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record12::Records12;
@@ -462,8 +462,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     // ServerHelloDone. Per RFC 5246 §7.3, CertificateRequest comes
     // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
     let server_hello = config.server_hello(&hello, &wants, alpn.as_deref());
-    send(cx.records, &mut transcript, &server_hello);
-    cx.records.check_write_error()?;
+    send(cx.records, &mut transcript, &server_hello)?;
     cx.observed.alpn = alpn;
     // Only the queued ServerHello can acknowledge the client's offer.
     if limit.is_some() {
@@ -472,22 +471,21 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     }
     let chain = config.identity.chain();
     let certificate = CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new());
-    send(cx.records, &mut transcript, &certificate);
+    send(cx.records, &mut transcript, &certificate)?;
     if let Some(ocsp) = &common.stapled_ocsp_response
         && wants.ocsp
     {
         let status = crate::tls::codec::handshake12::encode_certificate_status(ocsp);
-        send(cx.records, &mut transcript, &status);
+        send(cx.records, &mut transcript, &status)?;
     }
     let (own, exchange) = config.key_exchange(&hello, group, scheme, &mut cx.side.rng)?;
-    send(cx.records, &mut transcript, &exchange);
+    send(cx.records, &mut transcript, &exchange)?;
     let demand = Demand::of(common);
     if matches!(demand, Demand::Certificate(_)) {
         let request = config.certificate_request();
-        send(cx.records, &mut transcript, &request);
+        send(cx.records, &mut transcript, &request)?;
     }
-    send(cx.records, &mut transcript, &ServerHelloDone.encode());
-    cx.records.check_write_error()?;
+    send(cx.records, &mut transcript, &ServerHelloDone.encode())?;
 
     let exchanging = Box::new(Exchanging12 {
         hello,

@@ -292,9 +292,6 @@ pub(crate) struct ConnectionCore {
     /// By which rule an alert is judged. Each one is, since a hello before it in the same read
     /// can have settled the version.
     alerts: InboundAlertPolicy,
-    /// The first failed record write. A flight may emit several records
-    /// before its caller checks the result. No later success can fill a gap.
-    write_error: Option<Error>,
 }
 
 impl ConnectionCore {
@@ -335,7 +332,6 @@ impl ConnectionCore {
             received_close_notify: false,
             peer_record_size_limit: None,
             alerts: InboundAlertPolicy::Tls13,
-            write_error: None,
         }
     }
 
@@ -579,10 +575,11 @@ impl ConnectionCore {
     /// Deliberately bypasses the write crypter: the engines emit it right
     /// after installing the handshake write key, and RFC 8446 §5 wants it
     /// unprotected.
-    pub(crate) fn emit_ccs(&mut self) {
-        if self.write_error.is_none() {
+    pub(crate) fn emit_ccs(&mut self) -> Result<(), Error> {
+        if self.check_write_error().is_ok() {
             self.emit_plaintext_record(ContentType::ChangeCipherSpec, &[1]);
         }
+        self.check_write_error()
     }
 
     /// Test hook: emits `data` as a single protected `application_data`
@@ -762,10 +759,10 @@ impl ConnectionCore {
     /// and the message would never reach the wire. Alerts are two bytes and
     /// never split.
     pub(crate) fn emit_record(&mut self, ct: ContentType, payload: &[u8]) {
-        // A flight checks its result only at the end. Stop at the first
+        // Stop at the first
         // gap, even if the next message would use a fresh key.
         for chunk in fragments(payload, self.outbound_fragment_cap()) {
-            if self.write_error.is_some() {
+            if self.check_write_error().is_err() {
                 break;
             }
             self.emit_one_record(ct, chunk);
@@ -776,7 +773,11 @@ impl ConnectionCore {
     /// already bounded it (see [`Self::emit_record`]).
     fn emit_one_record(&mut self, ct: ContentType, payload: &[u8]) {
         match &mut self.write {
-            Some(crypter) => match crypter.encrypt_into(ct, payload, &mut self.io.outbuf) {
+            Some(crypter) => match self
+                .io
+                .output
+                .append(|out| crypter.encrypt_into(ct, payload, out))
+            {
                 Ok(()) => {}
                 Err(e) => {
                     // The only failures here are the per-key sequence cap
@@ -789,7 +790,7 @@ impl ConnectionCore {
                     // `send_close_notify` as no-ops that still report
                     // success. Latch the error so the engines can surface
                     // it.
-                    self.write_error.get_or_insert(e);
+                    self.io.output.fail(e);
                 }
             },
             None => self.emit_plaintext_record(ct, payload),
@@ -801,8 +802,12 @@ impl ConnectionCore {
     /// [`Self::outbound_fragment_cap`] never is; should it ever happen the
     /// failure latches like a protection failure rather than vanishing.
     fn emit_plaintext_record(&mut self, ct: ContentType, payload: &[u8]) {
-        if let Err(e) = write_record(&mut self.io.outbuf, ct, ProtocolVersion::TLSv1_2, payload) {
-            self.write_error.get_or_insert(e);
+        if let Err(e) = self
+            .io
+            .output
+            .append(|out| write_record(out, ct, ProtocolVersion::TLSv1_2, payload))
+        {
+            self.io.output.fail(e);
         }
     }
 
@@ -1006,25 +1011,17 @@ impl RecordLayer for ConnectionCore {
         self.check_write_error()
     }
 
-    /// The error is sticky: the record stream has a gap, so the connection cannot
-    /// meaningfully continue.
-    fn check_write_error(&self) -> Result<(), Error> {
-        match &self.write_error {
-            Some(e) => Err(e.clone()),
-            None => Ok(()),
-        }
-    }
-
     /// A message longer than one record's plaintext cap - a certificate
     /// chain of a few large certificates runs past 2¹⁴ bytes - spans as
     /// many records as it takes (RFC 8446 §5.1); the peer reassembles.
-    fn emit_handshake(&mut self, message: &[u8]) {
+    fn emit_handshake(&mut self, message: &[u8]) -> Result<(), Error> {
         self.emit_record(ContentType::Handshake, message);
+        self.check_write_error()
     }
 
     fn send_alert(&mut self, description: AlertDescription) {
         // Nothing follows our goodbye, nor a gap.
-        if self.sent_close_notify || self.write_error.is_some() {
+        if self.sent_close_notify || self.check_write_error().is_err() {
             return;
         }
         let body = Alert::fatal(description).encode();

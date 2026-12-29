@@ -375,16 +375,6 @@ Separately, TLS `crypto/aead12.rs::fixed_iv_len` and `RecordCrypter12::new` inde
 
 # Records
 
-## HND-062 - A failure of output is latched by convention in both record layers
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Output failure is a convention across two record layers.** `conn/engine.rs::RecordLayer` exposes an infallible handshake emit followed by a separate check. Both record layers keep an `Option<Error>`, clone the first error in nearly identical checks and decide individually when to record it. TLS 1.2 uses assignment in plain output, insertion in encrypted handshake output and `inspect_err` on close. TLS 1.3 records failures in its emit helpers. A new flight has to remember where the deferred check happens, especially outside `end_drain`. Put first-error retention and queued bytes behind a common writer, with fallible emits or a flight object whose successful finish is required to advance state. Keep version-specific protection and close rules separate. Enforce by hiding mutable output and requiring the finished result. Use the existing seal failure and write-cap fixtures to check the first error survives subsequent operations on both versions.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Make a flight's result explicit.** `engine::send` updates a transcript and invokes a void `emit_handshake`. Both layers latch errors and callers choose checkpoints for `check_write_error`. The TLS 1.2 client stages messages for signing, the TLS 1.3 client uses `hash_with`, and the TLS 1.3 server can queue part of a flight before suspension. Give each flight a fallible append and an explicit finish or suspend result. Only a successful final append should authorize the relevant transition. Preserve the first write failure, queued prefixes that really went out, and the separate all-or-nothing application write contract. Keep `PeerFinished` and private `Established` construction as the final proof boundary.
-
 ## HND-063 - Nobody learns whether a fatal alert was queued
 
 *Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
