@@ -176,6 +176,61 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
         .or_else(|| straumr_time::known(error))
 }
 
+/// Why a decoded response cannot satisfy a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mismatch {
+    /// Wrong response type, including success without a required body.
+    Kind,
+    /// A name lookup requires exactly one name.
+    Names(usize),
+    /// A nonempty data reply must fit the request.
+    Data {
+        /// Requested length.
+        asked: u32,
+        /// Actual reply length.
+        received: usize,
+    },
+    /// Malformed extension payload.
+    Extension(Box<Violation>),
+}
+
+/// Local file and adapter contract failures carried inside an I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFault {
+    /// The opened object is not a regular file.
+    NotRegular,
+    /// A checkpoint requires a longer prefix.
+    ShortPrefix {
+        /// Minimum required bytes.
+        required: u64,
+        /// Observed length.
+        actual: u64,
+    },
+    /// Adapter reported more bytes than its buffer.
+    Count {
+        /// Buffer length.
+        offered: usize,
+        /// Reported progress.
+        claimed: usize,
+    },
+}
+impl fmt::Display for LocalFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRegular => f.write_str("expected a regular local file"),
+            Self::ShortPrefix { required, actual } => write!(
+                f,
+                "checkpoint requires {required} bytes but the file has {actual}"
+            ),
+            Self::Count { offered, claimed } => write!(
+                f,
+                "adapter reported {claimed} bytes for a buffer of {offered}"
+            ),
+        }
+    }
+}
+impl std::error::Error for LocalFault where Self: Send + Sync + 'static {}
+
 /// How the server broke the protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -204,7 +259,7 @@ pub enum Violation {
     /// A reply to a request that has not been sent.
     EarlyReply(Op),
     /// A reply of the wrong kind, or with contents that do not fit the request.
-    UnfitReply(Op),
+    UnfitReply(Op, Mismatch),
     /// A status that only a client may make up for itself, such as a lost
     /// connection. It does not say what became of the request.
     ClientStatus(Op, StatusCode),
@@ -232,7 +287,10 @@ impl fmt::Display for Violation {
             Self::EarlyReply(op) => {
                 write!(f, "a reply to a request for {op} that was not yet sent")
             }
-            Self::UnfitReply(op) => write!(f, "a reply that does not fit the request for {op}"),
+            Self::UnfitReply(op, why) => write!(
+                f,
+                "a reply that does not fit the request for {op} ({why:?})"
+            ),
             Self::ClientStatus(op, code) => write!(
                 f,
                 "status {} in reply to {op}, which a server must not send",
@@ -995,7 +1053,7 @@ pub enum Error {
         session: Option<u64>,
     },
     /// A directory listing contained an unsafe name.
-    UnsafeName(ForeignText),
+    UnsafeName(ForeignText, PathFault),
     /// The server refused a request.
     Status {
         /// The server's outcome code.
@@ -1006,6 +1064,8 @@ pub enum Error {
         operation: Op,
         /// The remote path involved.
         path: RemotePath,
+        /// Both operands and their roles for link and rename requests.
+        operands: Option<Box<Mutation>>,
     },
     /// The session ended after the server was sent this and before it answered.
     /// The change may have been made or not.
@@ -1020,6 +1080,13 @@ pub enum Error {
         /// The original refusal, including the directory name.
         creation: Box<Error>,
         /// The failure of STAT or OPENDIR.
+        source: Box<Error>,
+    },
+    /// A positional read failed after delivering a prefix.
+    PartialRead {
+        /// Number of bytes copied into the caller's buffer.
+        delivered: usize,
+        /// What prevented reading the rest.
         source: Box<Error>,
     },
     /// `write_at` failed after part of the data was written.
@@ -1089,6 +1156,8 @@ pub enum Error {
     /// after all, or somebody else removed the file. The session can go on after
     /// that.
     CommitUnknown {
+        /// The intended final name.
+        target: RemotePath,
         /// The temporary remote name.
         temporary: RemotePath,
         /// What ended the session, or [`Error::Status`] with the refusal of the
@@ -1214,6 +1283,7 @@ impl Error {
             Self::Status { .. } => "Status",
             Self::Unconfirmed { .. } => "Unconfirmed",
             Self::DirectoryCheck { .. } => "DirectoryCheck",
+            Self::PartialRead { .. } => "PartialRead",
             Self::PartialWrite { .. } => "PartialWrite",
             Self::Unsettled { .. } => "Unsettled",
             Self::NotADirectory { .. } => "NotADirectory",
@@ -1254,6 +1324,7 @@ impl Error {
             Error::DirectoryCheck { source, .. }
             | Error::CommitUnknown { source, .. }
             | Error::Unconfirmed { source, .. }
+            | Error::PartialRead { source, .. }
             | Error::PartialWrite { source, .. } => source.session(),
             Error::Unsettled { source, .. } => source.as_deref().and_then(Error::session),
             _ => None,
@@ -1273,7 +1344,9 @@ impl Error {
         match self {
             Error::Status { code, .. } => Some(*code),
             Error::DirectoryCheck { creation, .. } => creation.status(),
-            Error::PartialWrite { source, .. } => source.status(),
+            Error::PartialRead { source, .. } | Error::PartialWrite { source, .. } => {
+                source.status()
+            }
             _ => None,
         }
     }
@@ -1321,7 +1394,7 @@ impl fmt::Display for Error {
             }
             Error::Closed(failure) => write!(f, "the SFTP connection closed: {failure}"),
             Error::Disconnected => f.write_str("the SFTP session has already ended"),
-            Error::UnsafeName(name) => {
+            Error::UnsafeName(name, _) => {
                 write!(f, "a directory listing holds the unsafe name \"{name}\"")
             }
             Error::Protocol { violation, .. } => write!(f, "SFTP protocol error: {violation}"),
@@ -1330,8 +1403,13 @@ impl fmt::Display for Error {
                 message,
                 operation,
                 path,
+                operands,
             } => {
-                write!(f, "{operation} {path}: ")?;
+                if let Some(change) = operands {
+                    write!(f, "{change}: ")?;
+                } else {
+                    write!(f, "{operation} {path}: ")?;
+                }
                 let code = code.as_raw();
                 if message.is_empty() {
                     write!(f, "SFTP status {code}")
@@ -1345,6 +1423,9 @@ impl fmt::Display for Error {
             ),
             Error::DirectoryCheck { creation, .. } => {
                 write!(f, "{creation}, then checking the directory failed")
+            }
+            Error::PartialRead { delivered, .. } => {
+                write!(f, "read {delivered} bytes before the failure")
             }
             Error::PartialWrite { confirmed, .. } => {
                 write!(f, "writing failed after {confirmed} bytes")
@@ -1424,6 +1505,7 @@ where
             Error::DirectoryCheck { source, .. }
             | Error::CommitUnknown { source, .. }
             | Error::Unconfirmed { source, .. }
+            | Error::PartialRead { source, .. }
             | Error::PartialWrite { source, .. } => Some(source.as_ref()),
             Error::Unsettled { source, .. } => source.as_deref().map(|source| source as _),
             _ => None,
@@ -1453,7 +1535,7 @@ impl From<Error> for io::Error {
             Error::Closed(_) => io::ErrorKind::ConnectionAborted,
             Error::Disconnected => io::ErrorKind::NotConnected,
             Error::Protocol { .. }
-            | Error::UnsafeName(_)
+            | Error::UnsafeName(..)
             | Error::Changed(_)
             | Error::SizeMismatch { .. } => io::ErrorKind::InvalidData,
             Error::Status { code, .. } => code.io_kind(),
@@ -1463,6 +1545,7 @@ impl From<Error> for io::Error {
             | Error::HostKey(_)
             | Error::Unconfirmed { .. }
             | Error::DirectoryCheck { .. }
+            | Error::PartialRead { .. }
             | Error::PartialWrite { .. }
             | Error::Unsettled { .. }
             | Error::CommitUnknown { .. }

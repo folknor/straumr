@@ -204,8 +204,8 @@ impl RemoteName {
     }
 
     pub(crate) fn from_server(name: Vec<u8>) -> Result<Self> {
-        if Self::validate(&name).is_err() {
-            return Err(Error::UnsafeName(ForeignText::new(name)));
+        if let Err(reason) = Self::validate(&name) {
+            return Err(Error::UnsafeName(ForeignText::new(name), reason));
         }
         Ok(Self(name))
     }

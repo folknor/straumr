@@ -167,7 +167,7 @@ mod tests {
         let raw = format!("{side}\u{1f600}middle\u{1f600}{side}");
         let text = ForeignText::new(raw.as_bytes());
         let name = crate::RemoteName::new(&raw).unwrap();
-        let error = crate::Error::UnsafeName(text.clone());
+        let error = crate::Error::UnsafeName(text.clone(), crate::PathFault::InvalidComponent);
         let expected = format!(r#""{side}...[14 bytes omitted]...{side}""#);
         assert_eq!(format!("{name:?}"), expected);
         assert_eq!(format!("{text:?}"), expected);

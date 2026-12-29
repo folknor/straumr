@@ -251,7 +251,8 @@ macro_rules! shared_methods {
         }
 
         /// Read from an open file until `buf` is full or the file ends.
-        /// Returns the number of bytes read.
+        /// Returns the number of bytes read. If a later request fails,
+        /// [`Error::PartialRead`](crate::Error::PartialRead) reports the prefix copied.
         pub $($async)? fn read_at(
             &mut self,
             file: &$crate::RemoteFile,

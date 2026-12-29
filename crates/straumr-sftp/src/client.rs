@@ -722,6 +722,14 @@ impl<T: Transport> Client<T> {
             (Some(entry), Fate::Refused(code, message)) => Error::Status {
                 code,
                 message,
+                operands: matches!(
+                    entry.change,
+                    Mutation::Rename { .. }
+                        | Mutation::PosixRename { .. }
+                        | Mutation::HardLink { .. }
+                        | Mutation::Symlink { .. }
+                )
+                .then(|| Box::new(entry.change.clone())),
                 operation: entry.change.operation(),
                 path: subject.unwrap_or_else(|| entry.change.path()).clone(),
             }
@@ -1106,25 +1114,39 @@ impl<T: Transport> Client<T> {
         self.check_file(file)?;
         let mut filled = 0;
         let mut next = offset;
-        while filled < buf.len() {
-            // At the largest file size we can still ask for EOF, but no
-            // returned byte could fit. Check even the reply that fills buf.
-            let wanted = u32::try_from(buf.len() - filled)
-                .unwrap_or(u32::MAX)
-                .min(self.read_chunk());
-            let range = ReadRange::new(next, wanted, u64::MAX);
-            let request = calls::read(&file.handle, next, range.len);
-            match self.call(request).await? {
-                (_, Ok(Some(data))) => {
-                    next = advance(next, data.len() as u64)?;
-                    buf[filled..filled + data.len()].copy_from_slice(&data);
-                    filled += data.len();
-                    self.session.recycle(data);
+        let result: Res<()> = async {
+            while filled < buf.len() {
+                // At the largest file size we can still ask for EOF, but no
+                // returned byte could fit. Check even the reply that fills buf.
+                let wanted = u32::try_from(buf.len() - filled)
+                    .unwrap_or(u32::MAX)
+                    .min(self.read_chunk());
+                let range = ReadRange::new(next, wanted, u64::MAX);
+                let request = calls::read(&file.handle, next, range.len);
+                match self.call(request).await? {
+                    (_, Ok(Some(data))) => {
+                        next = advance(next, data.len() as u64)?;
+                        buf[filled..filled + data.len()].copy_from_slice(&data);
+                        filled += data.len();
+                        self.session.recycle(data);
+                    }
+                    (_, Ok(None)) => break,
+                    (op, Err(status)) => return Err(refused(op, status, &file.path)),
                 }
-                (_, Ok(None)) => break,
-                (op, Err(status)) => return Err(refused(op, status, &file.path)),
             }
+            Ok(())
         }
+        .await;
+        result.map_err(|fault| {
+            if filled == 0 {
+                fault
+            } else {
+                fault.within(|source| Error::PartialRead {
+                    delivered: filled,
+                    source,
+                })
+            }
+        })?;
         Ok(filled)
     }
 
@@ -1417,6 +1439,7 @@ fn advance(offset: u64, by: u64) -> Result<u64> {
 
 fn refused(operation: Op, status: Status, path: &RemotePath) -> Fault {
     Error::Status {
+        operands: None,
         code: status.code,
         message: ForeignText::new(status.message),
         operation,

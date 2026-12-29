@@ -93,7 +93,10 @@ fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
                 .unwrap_err();
             assert_eq!(error.status(), None);
             assert!(!error.is_not_found());
-            let Error::CommitUnknown { temporary, source } = &error else {
+            let Error::CommitUnknown {
+                temporary, source, ..
+            } = &error
+            else {
                 panic!("{error}");
             };
             assert!(
@@ -135,7 +138,10 @@ fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
     let error = sftp
         .upload_atomic(common::remote("/a"), &b"x"[..], &options)
         .unwrap_err();
-    let Error::CommitUnknown { temporary, source } = &error else {
+    let Error::CommitUnknown {
+        temporary, source, ..
+    } = &error
+    else {
         panic!("{error}");
     };
     assert!(matches!(**source, Error::Closed(_)));

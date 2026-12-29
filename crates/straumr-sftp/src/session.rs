@@ -625,14 +625,19 @@ impl Session {
         if pending.end > sent {
             return Err(protocol(Violation::EarlyReply(operation)));
         }
-        let mismatch = || protocol(Violation::UnfitReply(operation));
+        use crate::Mismatch;
+        let mismatch = |why| protocol(Violation::UnfitReply(operation, why));
+        let extension = |error| match error {
+            Error::Protocol { violation, .. } => mismatch(Mismatch::Extension(Box::new(violation))),
+            other => other,
+        };
         let outcome = match reply {
             Reply::Status(status) => match (status.code, pending.expect) {
                 (code, _) if code.client_only() => {
                     return Err(protocol(Violation::ClientStatus(operation, code)));
                 }
                 (StatusCode::Ok, Expect::Status) => Ok(Answer::Done),
-                (StatusCode::Ok, _) => return Err(mismatch()),
+                (StatusCode::Ok, _) => return Err(mismatch(Mismatch::Kind)),
                 (StatusCode::Eof, Expect::Data(_)) => Ok(Answer::Data(None)),
                 (StatusCode::Eof, Expect::Name) => Ok(Answer::Name(None)),
                 _ => Err(status),
@@ -648,17 +653,26 @@ impl Session {
                     Answer::OneName(names.remove(0).filename)
                 }
                 (Reply::Extended(payload), Expect::StatVfs) => {
-                    Answer::StatVfs(StatVfs::decode(&payload).map_err(|_| mismatch())?)
+                    Answer::StatVfs(StatVfs::decode(&payload).map_err(extension)?)
                 }
                 (Reply::Extended(payload), Expect::Limits) => {
-                    Answer::Limits(Limits::decode(&payload).map_err(|_| mismatch())?)
+                    Answer::Limits(Limits::decode(&payload).map_err(extension)?)
                 }
                 (Reply::Data(data), Expect::Data(asked))
                     if !data.is_empty() && data.len() <= asked as usize =>
                 {
                     Answer::Data(Some(data))
                 }
-                _ => return Err(mismatch()),
+                (Reply::Name(names), Expect::OneName) => {
+                    return Err(mismatch(Mismatch::Names(names.len())));
+                }
+                (Reply::Data(data), Expect::Data(asked)) => {
+                    return Err(mismatch(Mismatch::Data {
+                        asked,
+                        received: data.len(),
+                    }));
+                }
+                _ => return Err(mismatch(Mismatch::Kind)),
             }),
         };
         let abandoned = pending.abandoned;

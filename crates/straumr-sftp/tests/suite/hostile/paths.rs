@@ -96,7 +96,7 @@ fn names_that_are_paths_are_refused() {
         b"a\0b",
     ] {
         let error = listing_of(name).unwrap_err();
-        assert!(matches!(error, Error::UnsafeName(_)), "{name:?}: {error}");
+        assert!(matches!(error, Error::UnsafeName(..)), "{name:?}: {error}");
     }
     // Harmless on the server, not all of them here.
     for (name, local) in [

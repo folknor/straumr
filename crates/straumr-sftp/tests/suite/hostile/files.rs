@@ -31,7 +31,9 @@ fn read_at_accepts_only_eof_at_the_largest_file_size() {
         if eof {
             assert_eq!(result.unwrap(), 1);
         } else {
-            assert!(matches!(result, Err(Error::LimitExceeded(Limit::Offset))));
+            assert!(
+                matches!(result,Err(Error::PartialRead{delivered:1,source}) if matches!(*source,Error::LimitExceeded(Limit::Offset)))
+            );
         }
         assert_eq!(&buf, b"a\0");
         sftp.close_file(file).unwrap();

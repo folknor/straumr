@@ -69,6 +69,7 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
             source: closed(),
         },
         Error::CommitUnknown {
+            target: crate::RemotePath::new("/target").unwrap(),
             temporary: path,
             source: closed(),
         },
@@ -115,6 +116,7 @@ fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
             source: closed(),
         },
         Error::CommitUnknown {
+            target: crate::RemotePath::new("/target").unwrap(),
             temporary: path,
             source: closed(),
         },

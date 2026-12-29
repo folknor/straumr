@@ -89,12 +89,6 @@ Where: `Owner`, `Times`, `Limits`, `StatVfs`
 
 Representation and proposed invariant: Distinguish user and group IDs, epoch seconds and byte lengths. Named access and modification fields should survive conversion to checkpoint evidence. Decode optional peer ceilings to nonzero values with packet, payload and handle-count units. Separate block counts, fragment bytes and file counts in StatVfs. Keep saturating available-byte multiplication in that owner.
 
-## SFT-013 - Failures are hidden in text or dropped
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-**Failures still hidden in text or discarded.** `local::open_at` uses InvalidInput for nonregular files and InvalidData for a shorter local prefix. `Error::LocalFile` preserves the I/O error but cannot identify those conditions unambiguously or give the two lengths. On download even the opening step is labelled WriteSink or FlushSink. Return a typed local file fault for kind, short prefix, seek, truncate and ordinary I/O with its source. Include offered and claimed counts for invalid adapter results. `RemoteName::from_server` discards PathFault when constructing UnsafeName. `Session::accept` flattens both extension decoders' Truncated and TrailingBytes errors into UnfitReply, also used for wrong kinds, cardinality and DATA lengths. Keep an operation plus a typed mismatch reason.
-
 ## SFT-014 - Wire format, session and records import each other
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
@@ -109,7 +103,7 @@ A single slot table keyed by RequestId can express Awaiting with disposition or 
 
 *Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
 
-**Refusal context depends on the route through the client.** `refused` clones a status message into ForeignText, `Fate::from` moves it, `Client::refusal` rebuilds the error and atomic commit builds it again. Ordinary rename and hard-link refusals retain only the old path while atomic rename names only the target. `CommitUnknown` itself names only the temporary path. `Changed`, `SizeMismatch`, listing budget and unsafe-name errors omit the remote subject. `read_at` can fill part of a buffer and then return an error with no count, unlike the confirmed count for a partial write. Give the error builder a structured subject and operation, carry both operands where applicable and report the delivered read prefix. Keep host attribution with the caller as documented. Table-test fields and formatting across normal, atomic, partial and dropped operations. Use owned status conversion to avoid copying potentially packet-sized messages.
+Refusals now preserve operands and partial reads include the delivered count. Changed, SizeMismatch, listing budget and unsafe-name errors still omit the remote subject.
 
 ## SFT-018 - Failures of cleanup lose their details
 

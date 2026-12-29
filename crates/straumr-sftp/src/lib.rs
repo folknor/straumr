@@ -32,8 +32,8 @@ pub use client::FileEvidence;
 pub use driver::blocking::Sftp;
 pub use error::{
     Capability, Change, Error, Expired, Failure, InternalFault, InvalidConfig, IoCause, Limit,
-    LocalOp, Op, PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault,
-    StopFailure, StopOp, Timeout, Violation,
+    LocalFault, LocalOp, Mismatch, Op, PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting,
+    SettingFault, StopFailure, StopOp, Timeout, Violation,
 };
 pub use local::LocalPath;
 pub use login::LoginMarks;

@@ -77,12 +77,15 @@ fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> io::Error {
 /// A regular file that goes on at `offset`, and its length.
 fn open_at(path: &Path, options: &mut OpenOptions, offset: u64) -> io::Result<(File, u64)> {
     let (mut file, length) = open_regular(path, options)?.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "expected a regular local file")
+        io::Error::new(io::ErrorKind::InvalidInput, crate::LocalFault::NotRegular)
     })?;
     if length < offset {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "the local file is shorter than the checkpoint",
+            crate::LocalFault::ShortPrefix {
+                required: offset,
+                actual: length,
+            },
         ));
     }
     if offset != 0 {

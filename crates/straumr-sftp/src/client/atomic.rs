@@ -241,7 +241,11 @@ impl<T: Transport> Client<T> {
                     record.id == id && record.publication == Publication::Unknown
                 }) =>
             {
-                Err(fault.within(|source| Error::CommitUnknown { temporary, source }))
+                Err(fault.within(|source| Error::CommitUnknown {
+                    target: path.clone(),
+                    temporary,
+                    source,
+                }))
             }
             Err(fault) => Err(fault),
         }

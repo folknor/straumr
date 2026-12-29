@@ -196,7 +196,10 @@ pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
         return Err(io::ErrorKind::WriteZero.into());
     }
     if count > offered {
-        return Err(io::Error::other("the writer took more bytes than offered"));
+        return Err(io::Error::other(crate::LocalFault::Count {
+            offered,
+            claimed: count,
+        }));
     }
     Ok(count)
 }
@@ -205,7 +208,10 @@ pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
 /// over from earlier reads.
 pub(crate) fn checked_read(count: usize, room: usize) -> io::Result<usize> {
     if count > room {
-        return Err(io::Error::other("the reader gave more bytes than asked"));
+        return Err(io::Error::other(crate::LocalFault::Count {
+            offered: room,
+            claimed: count,
+        }));
     }
     Ok(count)
 }
