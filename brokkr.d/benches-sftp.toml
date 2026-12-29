@@ -71,9 +71,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP uploads and downloads of large files, by driver, server, chunk size and window"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-29
+changelog = [
+    { version = 1, date = 2026-12-25, note = "First version" },
+    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+]
 params.direction = { choices = ["upload", "download"], default = "upload", help = "which way the data goes" }
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
 params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
@@ -95,9 +98,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP uploads and downloads of many small files, one after another"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-29
+changelog = [
+    { version = 1, date = 2026-12-25, note = "First version" },
+    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+]
 params.direction = { choices = ["upload", "download"], default = "upload", help = "which way the data goes" }
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
 params.transport = { choices = ["io", "process"], default = "process", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
@@ -119,9 +125,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP requests of one round trip each: stat, chmod or rename"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-29
+changelog = [
+    { version = 1, date = 2026-12-25, note = "First version" },
+    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+]
 params.op = { choices = ["stat", "chmod", "rename"], default = "stat", help = "stat asks; chmod and rename are changes, which the session accounts for" }
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
 params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
@@ -137,9 +146,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP listings of a directory with many entries"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-29
+changelog = [
+    { version = 1, date = 2026-12-25, note = "First version" },
+    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+]
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
 params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }
 params.entries = { integer = "u32", min = 1, max = 1000000, default = "10000", help = "files in the directory" }
@@ -155,9 +167,12 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Letting go of remote files that were open for writing: closed one by one, or dropped"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-29
+changelog = [
+    { version = 1, date = 2026-12-25, note = "First version" },
+    { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
+]
 params.how = { choices = ["close", "drop"], default = "drop", help = "close_file for each, or drop them and leave the closes to the next call" }
 params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
 params.transport = { choices = ["io", "process"], default = "io", help = "io: a server thread in the instrument, over pipes; process: sftp-server, over pipes" }

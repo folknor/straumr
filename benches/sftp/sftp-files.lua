@@ -74,6 +74,7 @@ function bench(params, keys)
         target = params.target or "new"
     end
     local r = binary_with(result.options(), "sftp-transfer", {
+        scratch = scratch("sftp"),
         direction = params.direction,
         driver = params.driver,
         transport = params.transport,

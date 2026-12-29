@@ -117,7 +117,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("names", names);
     report.put("bytes", size * files);
 
-    let dir = std::env::current_dir().map_err(say)?;
+    let root = args.path("scratch")?;
+    let disk = !opener.is_io() || local == "file";
+    let iteration = disk
+        .then(|| crate::common::Iteration::create(root))
+        .transpose()?;
+    let dir = iteration
+        .as_ref()
+        .map_or(Path::new("/memory"), |d| d.0.as_path());
     let (near, far) = (dir.join("local"), dir.join("remote"));
     let paths = |dir: &Path| -> Vec<PathBuf> {
         (0..names)
@@ -125,7 +132,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .collect()
     };
     let (local, remote) = (paths(&near), paths(&far));
-    for dir in [&near, &far] {
+    for dir in [&near, &far].into_iter().filter(|_| disk) {
         std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     // What is read has to be there.
@@ -149,8 +156,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if target == "existing" {
         // None of these contents is right for any transfer.
         for path in &written {
-            std::fs::write(path, vec![0; 4096.min(usize::try_from(size).map_err(say)?)])
-                .map_err(say)?;
+            crate::common::write_new(
+                path,
+                &vec![0; 4096.min(usize::try_from(size).map_err(say)?)],
+            )
+            .map_err(say)?;
         }
     }
     opener.plan.size = size;
@@ -216,9 +226,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     opener.put_clock(report);
     check_written(&work)?;
-    for dir in [&near, &far] {
-        std::fs::remove_dir_all(dir).map_err(say)?;
-    }
     phases.finish(report);
     Ok(())
 }
@@ -227,7 +234,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 fn make(paths: &[PathBuf], size: u64) -> Outcome {
     for (n, path) in paths.iter().enumerate() {
         let mut source = Memory::new(n as u64, size);
-        let mut file = std::fs::File::create(path).map_err(say)?;
+        let mut file = std::fs::File::create_new(path).map_err(say)?;
         io::copy(&mut source, &mut file).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())

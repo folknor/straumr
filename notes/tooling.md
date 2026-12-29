@@ -117,12 +117,6 @@ Move host discovery to a leaf test utility without diagnostics. The bench curren
 
 # Files and scratch space
 
-## KIT-026 - SFTP benches work in the current directory
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-SFTP ops and transfer assume cwd is brokkr's iteration directory. A direct call puts local and remote under whatever directory the operator is in. Exclusive mkdir protects existing directories, but failure creating the second, an invalid target, or a failed session leaves earlier output. Make the iteration directory explicit as proxy and roots-load do, create one instrument-owned child there and use a guard on all paths. Use synthetic names for in-memory operations. Test a pre-existing remote, partial setup and a failed transfer without disturbing unrelated files.
-
 ## KIT-027 - Some benches write into a folder that may be in use
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

@@ -50,6 +50,7 @@ end
 function bench(params, keys)
     local count = params.count or "5000000"
     local r = binary_with(result.options(), "sftp-ops", {
+        scratch = scratch("sftp"),
         op = params.op,
         driver = params.driver,
         transport = params.transport,

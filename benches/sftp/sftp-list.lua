@@ -48,6 +48,7 @@ end
 function bench(params, keys)
     local lists = params.lists or "5000"
     local r = binary_with(result.options(), "sftp-list", {
+        scratch = scratch("sftp"),
         driver = params.driver,
         transport = params.transport,
         ["sftp-server"] = params.sftp_server,

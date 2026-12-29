@@ -53,8 +53,8 @@ fn remote(path: &std::path::Path) -> Result<RemotePath, Failure> {
 }
 
 impl Place {
-    fn new(work: Work, opener: &Opener) -> Result<Self, Failure> {
-        let dir = std::env::current_dir().map_err(say)?.join("remote");
+    fn new(work: Work, opener: &Opener, root: &std::path::Path) -> Result<Self, Failure> {
+        let dir = root.join("remote");
         let count = match work {
             Work::Close { held, .. } | Work::Drop { held, .. } => held as u64,
             Work::List { entries, .. } => entries,
@@ -64,7 +64,7 @@ impl Place {
         if !opener.is_io() {
             std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for name in &names {
-                std::fs::write(name, b"x").map_err(say)?;
+                crate::common::write_new(name, b"x").map_err(say)?;
             }
         }
         let used = if matches!(work, Work::List { .. }) {
@@ -83,7 +83,7 @@ impl Place {
         })
     }
 
-    /// Looks at the disk whether the last call was carried out, and cleans up.
+    /// Looks at the disk whether the last call was carried out.
     fn finish(&self, work: Work) -> Outcome {
         let file = self.dir.join(entry_name(0));
         let right = match work {
@@ -102,7 +102,7 @@ impl Place {
         if !right {
             return Err("the last change is not on the disk".to_owned());
         }
-        std::fs::remove_dir_all(&self.dir).map_err(say)
+        Ok(())
     }
 }
 
@@ -163,7 +163,7 @@ pub fn ops(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     // The renames are requests of an extension, and so is one for the limits.
     let wanted = count + u64::from(kind == kinds::EXTENDED);
-    go(opener, work, &[(kind, wanted)], report, phases)
+    go(args, opener, work, &[(kind, wanted)], report, phases)
 }
 
 /// Runs `sftp-list`.
@@ -177,6 +177,7 @@ pub fn list(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     opener.plan.entries = entries;
     let wanted = [(kinds::OPENDIR, lists), (kinds::CLOSE, lists)];
     go(
+        args,
         opener,
         Work::List { lists, entries },
         &wanted,
@@ -208,7 +209,7 @@ pub fn release(args: &mut Args, report: &mut Report, markers: &Markers) -> Outco
         (kinds::CLOSE, files),
         (kinds::STAT, batches),
     ];
-    go(opener, work, &wanted, report, phases)
+    go(args, opener, work, &wanted, report, phases)
 }
 
 fn positive(args: &mut Args, name: &str) -> Result<u64, Failure> {
@@ -221,13 +222,21 @@ fn positive(args: &mut Args, name: &str) -> Result<u64, Failure> {
 /// Runs `work`, and checks that the in-process server was asked `wanted` times
 /// for each of those kinds.
 fn go(
+    args: &mut Args,
     mut opener: Opener,
     work: Work,
     wanted: &[(u8, u64)],
     report: &mut Report,
     mut phases: Phases<'_>,
 ) -> Outcome {
-    let place = Place::new(work, &opener)?;
+    let root = args.path("scratch")?;
+    let iteration = (!opener.is_io())
+        .then(|| crate::common::Iteration::create(root))
+        .transpose()?;
+    let base = iteration
+        .as_ref()
+        .map_or(std::path::Path::new("/memory"), |dir| dir.0.as_path());
+    let place = Place::new(work, &opener, base)?;
     opener.plan.targets = place.files.clone().into();
     let runtime = (opener.driver == Driver::Tokio).then(runtime).transpose()?;
     let server = match &runtime {

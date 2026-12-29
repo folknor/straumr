@@ -55,6 +55,7 @@ end
 function bench(params, keys)
     local batches = params.batches or "40000"
     local r = binary_with(result.options(), "sftp-release", {
+        scratch = scratch("sftp"),
         how = params.how,
         driver = params.driver,
         transport = params.transport,
