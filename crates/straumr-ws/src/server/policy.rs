@@ -15,7 +15,7 @@ use crate::{
     RequestRefusal, ServerHandshake,
     conn::settings::ConnectionSettings,
     grammar::{Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
-    limits::Budget,
+    limits::HeadBudget,
     url::{Endpoint, Transport},
 };
 
@@ -606,7 +606,7 @@ impl AcceptPolicy {
     /// # Ok::<(), straumr_ws::InvalidLimit>(())
     /// ```
     pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        self.max_request_head = Budget::MaxRequestHead.head(bytes)?;
+        self.max_request_head = HeadBudget::Request.head(bytes)?;
         Ok(self)
     }
 

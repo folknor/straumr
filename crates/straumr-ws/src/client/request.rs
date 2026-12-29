@@ -1,5 +1,5 @@
 use crate::fields;
-use crate::limits::Budget;
+use crate::limits::HeadBudget;
 use core::{fmt, time::Duration};
 use std::sync::Arc;
 use straumr_crypto::rng::{EntropySource, OsRng};
@@ -195,7 +195,7 @@ impl<K> ClientRequest<K> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, ConfigError> {
-        self.max_request_head = Budget::MaxRequestHead
+        self.max_request_head = HeadBudget::Request
             .head(bytes)
             .map_err(ConfigError::Limit)?;
         self.minimum_size()?;
@@ -233,7 +233,7 @@ impl<K> ClientRequest<K> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn try_with_max_response_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        self.max_response_head = Budget::MaxResponseHead.head(bytes)?;
+        self.max_response_head = HeadBudget::Response.head(bytes)?;
         Ok(self)
     }
 

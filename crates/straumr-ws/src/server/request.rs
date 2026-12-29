@@ -11,7 +11,7 @@ use crate::{
     grammar::{self, HostPort, Listed, Singleton},
     head::{self, is_visible},
     keys::EncodedNonce,
-    limits::Budget,
+    limits::HeadBudget,
 };
 
 /// A validated opening request, ready to be accepted.
@@ -510,7 +510,7 @@ impl HeadReader<RequestRefusal> {
     ///
     /// [`InvalidLimit`] outside 256 bytes through 16 MiB.
     pub fn try_with_max_request_head(mut self, bytes: usize) -> Result<Self, InvalidLimit> {
-        self.max_request = Budget::MaxRequestHead.head(bytes)?;
+        self.max_request = HeadBudget::Request.head(bytes)?;
         Ok(self)
     }
 

@@ -75,12 +75,6 @@ Outgoing frame sizes and receive mask checks still project direction separately 
 4. **Give the queue ownership of its tail transitions.** `pong_at` is a one-based optional offset, `data_end` separates counted bytes from the automatic suffix, and a deferred boxed reply holds a mask, array and independent length. Queueing, replacement, commit, partial advance, compaction, withdrawal and reset each maintain parts of that relationship. Encapsulate the replaceable suffix and bounded deferred reply, with one operation to rebase offsets. Keep the contiguous output slice and transactional rollback on mask failure. An earlier automatic suffix becomes counted when a caller frame commits. The property that automatic frames take no room specifically starts from an empty queue. Preserve that qualification.
 5. **Divide receive by responsibility.** Extract an input window owning position, filled extent, promotion and outstanding loans. Put the frame cursor and reassembly into a data receiver whose text variant owns the UTF-8 carry. Keep the complete-frame borrowing path and moving or swapping large buffers as delivery strategies over the same completion result. Isolate control effects from delivery. Move general wiped storage out of `conn::memory` because opening buffers, extra headers, refusal values and handshake text all depend on it. Keep growth claims with reassembly. HTTP core's internal FieldBlock is not directly interchangeable with wiped refusal storage. Preserve order, case, arbitrary field bytes and wiping on growth.
 
-## WSK-031 - Settings leave Limits as plain numbers
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`Limits` already hides its fields. The more useful type boundary is where they leave it. Separate incoming frame ceiling, message ceiling, outgoing fragment size, encoded queue bytes and head budgets by direction. `Budget::head` can currently be invoked on a frame budget. `Option<NonZeroU64>` for the receive frame ceiling means "follow message size with a control floor" or "fixed". Give that relationship a name. Preserve live replacement and the rechecks in `poll_inner` for a frame already begun and UTF-8 bytes already held. Those are necessary rechecks.
-
 # Timers
 
 ## WSK-032 - A keepalive that could not be sent looks as if none was due

@@ -743,14 +743,14 @@ fn poll_inner<'r>(
     // Limits can change between polls, after the header was consumed.
     if reader.in_message() {
         let remaining = if let Some(frame) = reader.frame {
-            if frame.payload_len > limits.max_frame() {
+            if !limits.accepts_frame(frame.payload_len) {
                 return Err(writer.on_error(WsError::FrameTooLarge));
             }
             frame.remaining
         } else {
             0
         };
-        if (reader.message_len() as u64).saturating_add(remaining) > limits.max_message() {
+        if !limits.accepts_message((reader.message_len() as u64).saturating_add(remaining)) {
             return Err(writer.on_error(WsError::MessageTooLarge));
         }
     }
@@ -851,7 +851,7 @@ fn poll_inner<'r>(
                 (Role::Client, Some(_)) => return Err(writer.on_error(WsError::MaskedFrame)),
                 _ => {}
             }
-            if header.payload_len > limits.max_frame() {
+            if !limits.accepts_frame(header.payload_len) {
                 return Err(writer.on_error(WsError::FrameTooLarge));
             }
             let available = unread.len() - header_len;
@@ -929,7 +929,7 @@ fn poll_inner<'r>(
                 (Kind::Control(_), _) => unreachable!("control frames returned above"),
             };
             let total = (reader.message_len() as u64).saturating_add(header.payload_len);
-            if total > limits.max_message() {
+            if !limits.accepts_message(total) {
                 return Err(writer.on_error(WsError::MessageTooLarge));
             }
 

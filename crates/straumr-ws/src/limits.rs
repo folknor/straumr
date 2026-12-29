@@ -44,13 +44,20 @@ pub enum Budget {
     MaxResponseHead,
 }
 
-impl Budget {
+pub(crate) enum HeadBudget {
+    Request,
+    Response,
+}
+impl HeadBudget {
     /// `bytes`, if it can be one of the two for the heads of an opening.
     pub(crate) const fn head(self, bytes: usize) -> Result<usize, InvalidLimit> {
         use crate::tuning::{HEAD_MIN, HEAD_MOST};
         if bytes < HEAD_MIN || bytes > HEAD_MOST {
             return Err(InvalidLimit {
-                budget: self,
+                budget: match self {
+                    Self::Request => Budget::MaxRequestHead,
+                    Self::Response => Budget::MaxResponseHead,
+                },
                 value: bytes as u64,
                 min: HEAD_MIN as u64,
                 max: HEAD_MOST as u64,
@@ -71,6 +78,18 @@ impl core::fmt::Display for Budget {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FrameCeiling {
+    FollowMessage,
+    Fixed(core::num::NonZeroU64),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MessageBytes(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FragmentBytes(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QueueBytes(u64);
 
 /// The size budgets of a connection. Those of the HTTP heads that open it are not here: see
 /// [`AcceptPolicy::try_with_max_request_head`](crate::AcceptPolicy::try_with_max_request_head) and
@@ -109,12 +128,11 @@ impl core::fmt::Display for Budget {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
-    /// Never zero, and `None` follows `message`. In this type that takes no more room.
-    frame: Option<core::num::NonZeroU64>,
-    message: u64,
+    frame: FrameCeiling,
+    message: MessageBytes,
     /// Outgoing frame payload size, when set.
-    send_frame: u64,
-    output: u64,
+    send_frame: FragmentBytes,
+    output: QueueBytes,
     input: usize,
     retain: usize,
     send_ahead: usize,
@@ -142,6 +160,19 @@ const fn frame_budget(budget: Budget, bytes: u64) -> Result<(), InvalidLimit> {
 }
 
 impl Limits {
+    pub(crate) fn accepts_frame(&self, n: u64) -> bool {
+        n <= self.max_frame()
+    }
+    pub(crate) fn accepts_message(&self, n: u64) -> bool {
+        n <= self.message.0
+    }
+    pub(crate) fn accepts_fragment(&self, n: u64) -> bool {
+        n <= self.send_frame.0
+    }
+    pub(crate) fn accepts_output(&self, n: u64) -> bool {
+        n <= self.output.0
+    }
+
     /// Extra output bytes reserved for automatic frames and the Close.
     ///
     /// # Examples
@@ -187,10 +218,10 @@ impl Limits {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            frame: None,
-            message: Self::DEFAULT_MAX_MESSAGE,
-            send_frame: Self::DEFAULT_SEND_FRAME,
-            output: Self::DEFAULT_MAX_OUTPUT,
+            frame: FrameCeiling::FollowMessage,
+            message: MessageBytes(Self::DEFAULT_MAX_MESSAGE),
+            send_frame: FragmentBytes(Self::DEFAULT_SEND_FRAME),
+            output: QueueBytes(Self::DEFAULT_MAX_OUTPUT),
             input: Self::DEFAULT_INPUT_BUFFER,
             send_ahead: Self::DEFAULT_SEND_AHEAD,
             close_search: Self::DEFAULT_CLOSE_SEARCH,
@@ -214,7 +245,9 @@ impl Limits {
         if let Err(e) = frame_budget(Budget::MaxFrame, bytes) {
             return Err(e);
         }
-        self.frame = core::num::NonZeroU64::new(bytes);
+        self.frame = FrameCeiling::Fixed(
+            core::num::NonZeroU64::new(bytes).expect("validated positive frame limit"),
+        );
         Ok(self)
     }
 
@@ -233,7 +266,7 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn with_max_message(mut self, bytes: u64) -> Self {
-        self.message = bytes;
+        self.message = MessageBytes(bytes);
         self
     }
 
@@ -247,9 +280,11 @@ impl Limits {
     #[must_use]
     pub const fn max_frame(&self) -> u64 {
         match self.frame {
-            Some(bytes) => bytes.get(),
-            None if self.message < MAX_CONTROL_PAYLOAD as u64 => MAX_CONTROL_PAYLOAD as u64,
-            None => self.message,
+            FrameCeiling::Fixed(bytes) => bytes.get(),
+            FrameCeiling::FollowMessage if self.message.0 < MAX_CONTROL_PAYLOAD as u64 => {
+                MAX_CONTROL_PAYLOAD as u64
+            }
+            FrameCeiling::FollowMessage => self.message.0,
         }
     }
 
@@ -262,7 +297,7 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn max_message(&self) -> u64 {
-        self.message
+        self.message.0
     }
 
     /// Sets the largest outgoing frame payload.
@@ -282,7 +317,7 @@ impl Limits {
         if let Err(e) = frame_budget(Budget::SendFrame, bytes) {
             return Err(e);
         }
-        self.send_frame = bytes;
+        self.send_frame = FragmentBytes(bytes);
         Ok(self)
     }
 
@@ -297,7 +332,7 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn send_frame(&self) -> u64 {
-        self.send_frame
+        self.send_frame.0
     }
 
     /// Sets the pending-output budget: a send that would take the bytes
@@ -321,7 +356,7 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn with_max_output(mut self, bytes: u64) -> Self {
-        self.output = bytes;
+        self.output = QueueBytes(bytes);
         self
     }
 
@@ -334,7 +369,7 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn max_output(&self) -> u64 {
-        self.output
+        self.output.0
     }
 
     /// Sets the input buffer capacity.

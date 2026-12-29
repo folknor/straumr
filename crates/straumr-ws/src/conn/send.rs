@@ -100,7 +100,10 @@ impl OutputQueue {
 
     fn check_data_room(&self, extra: usize) -> Result<(), WsError> {
         let counted = self.pending() - self.automatic(self.out.len());
-        if (counted as u64).saturating_add(extra as u64) <= self.limits.max_output() {
+        if self
+            .limits
+            .accepts_output((counted as u64).saturating_add(extra as u64))
+        {
             Ok(())
         } else {
             Err(WsError::OutputFull)
@@ -147,7 +150,7 @@ impl OutputQueue {
     fn queue_ping(&mut self, payload: &[u8]) -> Result<bool, WsError> {
         let size = self.frame_size(payload.len());
         let total = (self.pending() as u64).saturating_add(size as u64);
-        if total > self.limits.max_output() || self.automatic(self.out.len()) + size > AUTOMATIC {
+        if !self.limits.accepts_output(total) || self.automatic(self.out.len()) + size > AUTOMATIC {
             return Ok(false);
         }
         self.raw_control(Opcode::Ping, payload)?;
@@ -492,7 +495,7 @@ impl Writer {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
         self.check_whole()?;
-        if message.largest_frame() > self.queue.limits.send_frame() {
+        if !self.queue.limits.accepts_fragment(message.largest_frame()) {
             return Err(WsError::Refused(CallRefusal::PreparedFrameTooLarge));
         }
         self.queue.prepared(message.as_bytes()).map_err(unsent)?;
