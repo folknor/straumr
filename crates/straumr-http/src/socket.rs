@@ -169,11 +169,47 @@ fn ask_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     found.map(Iterator::collect)
 }
 
+/// Evidence of local resource exhaustion alongside a resolver failure.
+/// The OS code is a hint left by the resolver, not a guaranteed diagnosis.
+#[cfg(unix)]
+pub struct ResolverShortage {
+    pub resolver: io::Error,
+    pub shortage: io::Error,
+}
+#[cfg(unix)]
+impl std::fmt::Debug for ResolverShortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverShortage")
+            .field("resolver", &self.resolver.kind())
+            .field("code", &self.shortage.raw_os_error())
+            .finish()
+    }
+}
+#[cfg(unix)]
+impl std::fmt::Display for ResolverShortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("resolver failed with evidence of a local resource shortage")
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for ResolverShortage {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.resolver)
+    }
+}
+
 /// The shortage, unless the error is one of the system already.
 #[cfg(unix)]
 fn short_of(said: io::Error, left: io::Error) -> io::Error {
     if said.raw_os_error().is_none() && straumr_time::tcp::exhausted(&left) {
-        left
+        DialError::Local(io::Error::new(
+            left.kind(),
+            ResolverShortage {
+                resolver: said,
+                shortage: left,
+            },
+        ))
+        .into()
     } else {
         said
     }
@@ -783,8 +819,14 @@ mod tests {
         let said = || io::Error::other("no such name");
         for code in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM] {
             let error = short_of(said(), os(code));
-            assert_eq!(error.raw_os_error(), Some(code.raw_os_error()));
-            assert!(matches!(DialError::lookup(error), DialError::Local(_)));
+            let dial = DialError::lookup(error);
+            assert_eq!(dial.raw_os_error(), Some(code.raw_os_error()));
+            let DialError::Local(local) = dial else {
+                panic!("expected local failure")
+            };
+            let pair = local.downcast::<ResolverShortage>().unwrap();
+            assert_eq!(pair.resolver.to_string(), "no such name");
+            assert_eq!(pair.shortage.raw_os_error(), Some(code.raw_os_error()));
             // The error of the system itself is better evidence.
             let error = short_of(os(Errno::TIMEDOUT), os(code));
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);

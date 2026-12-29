@@ -288,12 +288,6 @@ Use a validated, nonempty address set with a single conversion error, and keep B
 
 `DialContext::resolve`, the exhausted-with-no-failure branch of `socket.rs::race`, and proxy `Attempt::lookup` for `Found::Addresses` all manufacture Unreachable with NotFound. The same proxy function lowers `Found::ByName` to an empty list when allowed, and `SystemNetwork::connect` reports Local with InvalidInput for an empty list. These are legitimate different outcomes for different facts. The representation hides the difference. Normalize an empty address answer once at the raw lookup boundary and never send a by-name request through an address-only dial. Preserve known-host bypass at both entry points. They already call one owner, `known_host`, before handing work to different extension points.
 
-## CLI-065 - A shortage while resolving is guessed from errno
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`socket.rs::short_of` clears errno before lookup, then substitutes a shortage for a resolver error without a raw code. Its comment correctly calls this heuristic. A libc that leaves no evidence can yield Unreachable instead of Local, affecting proxy decisions. Incidental shortage evidence can suppress failover. Substitution loses the original resolver error. Keep both in a typed cause with the selected classification, preserve the raw code accessor and exercise both outcomes with injected pairs. The glibc-only no_descriptors test is evidence for one host. No lint can establish a portable errno guarantee.
-
 ## CLI-067 - A route is chosen with more than its cache key
 
 *Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*

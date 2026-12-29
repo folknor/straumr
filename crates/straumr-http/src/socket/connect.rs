@@ -100,6 +100,19 @@ impl DialError {
         }
     }
 
+    /// The OS code, including a shortage observed alongside a failed lookup.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        let error = self.io()?;
+        #[cfg(unix)]
+        if let Some(pair) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<super::ResolverShortage>())
+        {
+            return pair.shortage.raw_os_error();
+        }
+        error.raw_os_error()
+    }
+
     /// What the system or the resolver said, which is the `source()` too.
     pub fn io(&self) -> Option<&io::Error> {
         match self {

@@ -21,7 +21,7 @@ fn exercise() {
         block_on(context.resolve("name.invalid", 80, &DialWaitObserver::default()))
     });
     match found.unwrap_err() {
-        DialError::Local(error) => {
+        error @ DialError::Local(_) => {
             let code = rustix::io::Errno::MFILE.raw_os_error();
             assert_eq!(error.raw_os_error(), Some(code), "{error:?}");
         }
