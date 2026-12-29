@@ -43,6 +43,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 )]
 pub struct Threads(Arc<Pool>);
 struct Pool {
+    host: crate::clock::HostTime,
     idle_timeout: Duration,
     spare: SpareLock<Idle>,
     ids: AtomicU64,
@@ -65,10 +66,10 @@ struct Idle {
 impl Idle {
     /// The newest, if there are more than `left` whose time is not over. The newest entry has
     /// the latest deadline, and a worker can still be waiting for the lock when its time is up.
-    fn take(&mut self, left: usize) -> Option<Worker> {
+    fn take(&mut self, left: usize, now: Instant) -> Option<Worker> {
         let last = self.workers.len().checked_sub(left + 1)?;
         // real-time: see `Threads::rest`.
-        if self.workers[last].until.passed(Instant::now()) {
+        if self.workers[last].until.passed(now) {
             return None;
         }
         self.workers.pop().map(|spare| spare.worker)
@@ -115,6 +116,7 @@ impl Threads {
     /// The server hears if the system gives it no threads.
     pub(crate) fn of_server(idle_timeout: Duration, events: WeakSink) -> Self {
         Self(Arc::new(Pool {
+            host: Default::default(),
             idle_timeout,
             spare: SpareLock::default(),
             ids: AtomicU64::new(0),
@@ -164,7 +166,7 @@ impl Threads {
     fn rest(&self, worker: Worker, notify: bool) -> Deadline {
         let mut spare = self.spare();
         // real-time: servers with clocks of their own can share the threads.
-        let until = Deadline::after(Instant::now(), self.0.idle_timeout);
+        let until = Deadline::after(self.0.host.now(), self.0.idle_timeout);
         // The deadline lives here. One outstanding notice suffices until the
         // receiver asks for the latest deadline under this same lock.
         if !self.0.idle_timeout.is_zero()
@@ -183,7 +185,7 @@ impl Threads {
     /// yet. Only that can fail.
     #[cfg(feature = "web")]
     pub(crate) fn reserve(&self) -> io::Result<Reserved> {
-        let spare = self.spare().take(0);
+        let spare = self.spare().take(0, self.0.host.now());
         self.reserved(spare)
     }
     /// An idle thread, or a new one, for a connection that has just come. It takes no spare
@@ -193,14 +195,14 @@ impl Threads {
         let spare = {
             let mut spare = self.spare();
             let owed = spare.owed;
-            spare.take(owed)
+            spare.take(owed, self.0.host.now())
         };
         self.reserved(spare)
     }
     /// An idle thread if there is one. This starts none and tells nobody, so a waker can do it.
     #[cfg(feature = "web")]
     pub(crate) fn reserve_spare(&self) -> Option<Reserved> {
-        let worker = self.spare().take(0)?;
+        let worker = self.spare().take(0, self.0.host.now())?;
         Some(self.holding(worker))
     }
     fn reserved(&self, spare: Option<Worker>) -> io::Result<Reserved> {
@@ -249,9 +251,10 @@ impl Threads {
         // One idle notice and one guaranteed slot for the unique reservation.
         let (tx, rx) = mpsc::sync_channel(2);
         let pool = Arc::downgrade(&self.0);
+        let host = self.0.host;
         straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Worker).spawn(
             move || {
-                Self::work(&pool, id, &rx);
+                Self::work(&pool, id, &rx, host);
             },
         )?;
         Ok(Worker {
@@ -274,12 +277,17 @@ impl Threads {
     }
     /// A thread of the pool: run jobs until none comes for a while. A
     /// panicking job ends its thread, which was in no idle list at the time.
-    fn work(pool: &Weak<Pool>, id: u64, jobs: &mpsc::Receiver<Message>) {
+    fn work(
+        pool: &Weak<Pool>,
+        id: u64,
+        jobs: &mpsc::Receiver<Message>,
+        host: crate::clock::HostTime,
+    ) {
         // A reservation lasts until its owner sends a job or gives it back.
         let mut until = Deadline::NEVER;
         loop {
             // real-time: see `rest`.
-            let next = match until.step(Instant::now()) {
+            let next = match until.step(host.now()) {
                 None => jobs.recv().map_err(Into::into),
                 // real-time: as above.
                 Some(step) => jobs.recv_timeout(step),
@@ -310,7 +318,7 @@ impl Threads {
                     };
                     until = spare.workers[at].until;
                     // real-time: see `rest`.
-                    if until.passed(Instant::now()) {
+                    if until.passed(host.now()) {
                         spare.workers.remove(at);
                         return;
                     }

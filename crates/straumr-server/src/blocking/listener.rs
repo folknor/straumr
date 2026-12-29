@@ -742,7 +742,7 @@ impl Server {
 
     pub(crate) fn into_listener(self) -> (Listen, Config) {
         let config = self.config;
-        let idle = crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT;
+        let idle = config.worker_idle_timeout;
         let listen = Listen {
             threads: Threads::of_server(idle, self.events.sink.weak()),
             sources: vec![Source::Tcp(self.listener, self.security)],
@@ -838,6 +838,7 @@ impl Ready {
         // The application's, whose drop may look at the stop or wait for it. So that is told
         // first, also if this unwinds.
         let starter = Starter {
+            host: Default::default(),
             run: Arc::new(run),
             workers,
             events: events.clone(),
@@ -889,6 +890,7 @@ impl Drop for Bells<'_> {
 
 /// What gives each connection its first thread, and waits for the next.
 struct Starter<R> {
+    host: crate::clock::HostTime,
     run: Arc<R>,
     workers: Threads,
     events: Events,
@@ -971,7 +973,7 @@ where
                     }
                     // Without a wait nobody is accepted either, whatever a listener's own
                     // pause says.
-                    stop.pause(wait.until, Self::retry_at(self.listener_poll_retry));
+                    stop.pause(wait.until, self.retry_at(self.listener_poll_retry));
                     continue;
                 }
             }
@@ -985,9 +987,9 @@ where
     }
 
     /// When to try again what the system has refused, by its own time.
-    fn retry_at(pause: crate::NonZeroDuration) -> Instant {
+    fn retry_at(&self, pause: crate::NonZeroDuration) -> Instant {
         // real-time: a clock that stands still must not keep the server from it.
-        crate::admission::retry_at(Instant::now(), pause)
+        crate::admission::retry_at(self.host.now(), pause)
     }
 
     /// Start a connection.
@@ -1037,7 +1039,7 @@ where
                 // The peer is not to wait for the end of the pause.
                 drop(slot);
                 // Not past the end of anybody's wait.
-                stop.pause(door.next_deadline(), Self::retry_at(self.worker_retry));
+                stop.pause(door.next_deadline(), self.retry_at(self.worker_retry));
             }
         }
     }

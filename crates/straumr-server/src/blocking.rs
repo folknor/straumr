@@ -166,6 +166,8 @@ pub struct Config {
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
     pub admission: crate::Admission,
+    /// How long an unused connection worker stays available for reuse.
+    pub worker_idle_timeout: Duration,
     /// Independent maximum bytes to collect after admission.
     pub collection_limit: BodyLimit,
     /// Time to collect an admitted body, including interim output.
@@ -187,6 +189,7 @@ impl Default for Config {
             transport: crate::TransportConfig::default(),
             exchange: crate::ExchangeConfig::default(),
             admission: crate::Admission::default(),
+            worker_idle_timeout: crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
             collection_limit: crate::Limits::new().max_body(),
             body_timeout: crate::tuning::DEFAULT_BODY_TIMEOUT,
             cancel_on_disconnect: false,

@@ -138,3 +138,21 @@ pub(crate) mod hand {
         }
     }
 }
+
+/// Host recovery and worker lifetime always advance independently of the
+/// application's clock. Only internal tests can replace this sample.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostTime {
+    #[cfg(test)]
+    pub sample: Option<fn() -> Instant>,
+}
+impl HostTime {
+    pub fn now(self) -> Instant {
+        #[cfg(test)]
+        if let Some(sample) = self.sample {
+            return sample();
+        }
+        // real-time: the system recovers even when request time stands still.
+        Instant::now()
+    }
+}

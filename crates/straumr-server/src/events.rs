@@ -543,18 +543,25 @@ pub(crate) struct Failing(Option<Instant>);
 impl Failing {
     /// Whether this is the first one.
     pub fn failed(&mut self) -> bool {
+        self.failed_at(crate::clock::HostTime::default().now())
+    }
+    pub fn failed_at(&mut self, now: Instant) -> bool {
         let first = self.0.is_none();
-        // real-time: what the system refuses comes back by its own.
-        self.0.get_or_insert_with(Instant::now);
+        self.0.get_or_insert(now);
         first
     }
     /// One has succeeded. What there is to tell of that, if any had failed.
     pub fn succeeded(&mut self, from: Streak) -> Option<ListenerEvent> {
+        if self.0.is_none() {
+            return None;
+        }
+        self.succeeded_at(from, crate::clock::HostTime::default().now())
+    }
+    pub fn succeeded_at(&mut self, from: Streak, now: Instant) -> Option<ListenerEvent> {
         let first = self.0.take()?;
         Some(ListenerEvent::Recovered {
             from,
-            // real-time: as above.
-            since_first_failure: Instant::now().saturating_duration_since(first),
+            since_first_failure: now.saturating_duration_since(first),
         })
     }
 }
@@ -1106,10 +1113,13 @@ fn only_a_streak_has_an_end() {
     let mut failing = Failing::default();
     for _ in 0..2 {
         assert!(failing.succeeded(from).is_none());
-        assert!(failing.failed());
-        assert!(!failing.failed());
-        let ended = failing.succeeded(from);
-        assert!(matches!(ended, Some(ListenerEvent::Recovered { from: told, .. }) if told == from));
+        let start = Instant::now();
+        assert!(failing.failed_at(start));
+        assert!(!failing.failed_at(start + Duration::from_secs(1)));
+        let ended = failing.succeeded_at(from, start + Duration::from_secs(3));
+        assert!(
+            matches!(ended, Some(ListenerEvent::Recovered { from: told, since_first_failure }) if told == from && since_first_failure==Duration::from_secs(3))
+        );
     }
 }
 

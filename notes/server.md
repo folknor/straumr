@@ -33,12 +33,6 @@ place is said in the hygiene accounts.
 
 `Arrival.id`, `Seat.id`, `Whose.id`, server numbers, worker numbers, stop waiter numbers and queue ordinals are all u64. `Place.evicted: Option<u64>` is particularly opaque. The payload is the last queue ticket this eviction can cover, **not** a connection identifier. Give the shared diagnostic identity ConnectionId, ServerId and ListenerNumber, with a separate caller-supplied or unassigned origin for standalone connections. `events.rs` already constructs `straumr_diagnostics::ServerConnection`. Reuse a single identity from acceptance through reporting instead of rebuilding triples. Keep Peer out of the process-wide projection.
 
-## SRV-014 - Worker lifetime and recovery read the time themselves
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Worker lifetime and recovery use ambient time even in policy decisions.** The separation in `src/clock.rs` is intentional. A frozen application clock must not strand host recovery. But `Idle::take`, `Threads::rest/work`, `events.rs::Failing`, `Door::accepted/next` and `Starter::retry_at` sample system time directly. The callback server and stub always use `DEFAULT_WORKER_IDLE_TIMEOUT` through `Server::into_listener`, while the web drivers expose it. `threads/tests.rs` sleeps for 20 ms to check a refreshed deadline and spins with `yield_now` without a deadline awaiting an idle thread. Supply a separate host-time source or pass samples into the pure state transitions, retain real system waits at the edge, and expose worker idle lifetime consistently. Test expiry and recovery with controlled samples, bound the idle observation with the shared patience helper and keep a real wait integration test. The existing real-time comment rule documents the calls but does not make them controllable.
-
 # Exchanges and failures
 
 ## SRV-015 - What happens after a head is decided by both drivers

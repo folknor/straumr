@@ -48,9 +48,7 @@ fn an_idle_thread_ends_with_its_pool() {
             seen.recv_timeout(straumr_test_support::patience()),
             Ok("ran")
         );
-        while threads.idle() == 0 {
-            std::thread::yield_now();
-        }
+        straumr_test_support::eventually("an idle worker", || threads.idle() > 0);
         drop(threads.reserve().unwrap());
         assert_eq!(threads.started(), 1);
         // real-time: a wait for so long that ends too early does so at once, most likely.
@@ -66,16 +64,21 @@ fn an_idle_thread_ends_with_its_pool() {
 /// Time spent reserved is not idle time.
 #[test]
 fn a_reservation_given_back_starts_the_idle_time_again() {
-    let threads = Threads::new(Duration::from_secs(3600));
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static ELAPSED: AtomicU64 = AtomicU64::new(0);
+    let mut threads = Threads::new(Duration::from_secs(3600));
+    let start = *START.get_or_init(Instant::now);
+    Arc::get_mut(&mut threads.0).unwrap().host.sample =
+        Some(|| *START.get().unwrap() + Duration::from_secs(ELAPSED.load(Ordering::Relaxed)));
     drop(threads.reserve().unwrap());
-    let since = threads.spare().workers[0].until.instant().unwrap();
     let reserved = threads.reserve().unwrap();
-    let held = Duration::from_millis(20);
-    // real-time: that is what the pool goes by.
-    std::thread::sleep(held);
+    ELAPSED.store(20, Ordering::Relaxed);
     drop(reserved);
     assert_eq!(threads.started(), 1);
-    assert!(threads.spare().workers[0].until.instant().unwrap() >= since + held);
+    let end = start + Duration::from_secs(3620);
+    let mut spare = threads.spare();
+    assert_eq!(spare.workers[0].until, Deadline::at(end));
+    assert!(spare.take(0, end).is_none());
 }
 
 #[test]
