@@ -827,6 +827,14 @@ impl CertificateRevocationList {
         self.0.signed.within(&self.0.der).verify(issuer_key)
     }
 
+    pub(crate) fn admit_signature<'a>(
+        &'a self,
+        key: &'a AnyPublicKey,
+        policy: &crate::signature_registry::SignaturePolicy,
+    ) -> Result<super::Admitted<'a>, super::AdmissionFailure> {
+        self.0.signed.within(&self.0.der).admit(key, policy)
+    }
+
     /// [`verify_signature_with`](Self::verify_signature_with) for what `policy` permits. A
     /// signature or a key that it does not permit is [`Error::DisallowedAlgorithm`] or
     /// [`Error::DisallowedKey`], and is not checked. This is about the signature alone: whether
@@ -836,9 +844,10 @@ impl CertificateRevocationList {
         &self,
         issuer_key: &AnyPublicKey,
         policy: &SignaturePolicy,
-    ) -> Result<(), Error> {
-        let signature = self.0.signed.within(&self.0.der);
-        Ok(signature.verify_with_policy(issuer_key, policy)?)
+    ) -> Result<(), super::Unverified> {
+        self.admit_signature(issuer_key, policy)?
+            .verify()
+            .map_err(super::Unverified::Failed)
     }
 
     /// Require readable signature parameters and a valid list number.

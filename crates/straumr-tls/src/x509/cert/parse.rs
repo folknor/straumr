@@ -452,12 +452,14 @@ impl Certificate {
         &self,
         issuer: &straumr_crypto::keys::AnyPublicKey,
         policy: &crate::signature_registry::SignaturePolicy,
-    ) -> Result<(), Error> {
+    ) -> Result<(), crate::x509::Unverified> {
         let signature = self
-            .consistent()?
+            .consistent()
+            .map_err(crate::x509::Unverified::Unchecked)?
             .envelope
-            .signed_within(&self.document.der)?;
-        Ok(signature.verify_with_policy(issuer, policy)?)
+            .signed_within(&self.document.der)
+            .map_err(crate::x509::Unverified::Unchecked)?;
+        signature.verify_with_policy(issuer, policy)
     }
 
     /// The OID of the certificate's outer `signatureAlgorithm` field,

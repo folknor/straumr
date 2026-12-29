@@ -272,7 +272,13 @@ fn a_policy_refuses_before_the_signature_is_checked() {
     let modern = SignaturePolicy::modern();
     crl.verify_signature_with_policy(&keys[0], &modern).unwrap();
     let not_by_it = crl.verify_signature_with_policy(&keys[1], &modern);
-    assert!(matches!(not_by_it, Err(Error::Rsa(_))), "{not_by_it:?}");
+    assert!(
+        matches!(
+            not_by_it,
+            Err(crate::x509::Unverified::Failed(Error::Rsa(_)))
+        ),
+        "{not_by_it:?}"
+    );
     for (policy, refusal) in [
         (
             SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384),
@@ -281,7 +287,10 @@ fn a_policy_refuses_before_the_signature_is_checked() {
         (modern.with_min_rsa_bits(4096), Error::DisallowedKey),
     ] {
         for key in &keys {
-            assert_eq!(crl.verify_signature_with_policy(key, &policy), Err(refusal));
+            assert_eq!(
+                crl.verify_signature_with_policy(key, &policy),
+                Err(crate::x509::Unverified::Unchecked(refusal))
+            );
         }
     }
 }

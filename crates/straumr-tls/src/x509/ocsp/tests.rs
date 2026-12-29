@@ -1252,7 +1252,7 @@ fn who_cannot_check_a_signature_says_why() {
     let large = SignaturePolicy::modern().with_min_rsa_bits(4096);
     assert_eq!(
         response.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&large, &at)),
-        Err(OcspCheckError::SignaturePolicy)
+        Err(OcspCheckError::KeyPolicy)
     );
 
     let public = issuer.subject_public_key().unwrap();

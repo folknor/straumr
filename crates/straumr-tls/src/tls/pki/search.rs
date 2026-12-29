@@ -360,15 +360,14 @@ impl SignatureWork {
     pub fn check_crl(
         &mut self,
         id: TlsCrl,
-        crl: &crate::x509::CertificateRevocationList,
-        key: &AnyPublicKey,
+        crl: crate::x509::Admitted<'_>,
         digest: Fingerprint,
     ) -> Result<bool, CertificateReason> {
         if let Some((_, _, ok)) = self.crls.iter().find(|(i, k, _)| *i == id && *k == digest) {
             return Ok(*ok);
         }
         self.charge()?;
-        let ok = crl.verify_signature_with(key).is_ok();
+        let ok = crl.verify().is_ok();
         self.crls.push((id, digest, ok));
         Ok(ok)
     }

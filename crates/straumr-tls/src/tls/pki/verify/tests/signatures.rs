@@ -44,7 +44,7 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
     assert_eq!(cert.verify_signature_with(&other), unsupported);
     assert_eq!(
         cert.verify_signature_with_policy(&other, &modern),
-        unsupported
+        Err(crate::x509::Unverified::Failed(mismatch))
     );
     let now = Time::fixture();
     let crl = CrlBuilder::new(&name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))

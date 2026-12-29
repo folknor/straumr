@@ -103,7 +103,8 @@ fn of_response(error: &OcspError) -> StapleRejection {
 
 fn of_check(error: &OcspCheckError) -> StapleRejection {
     match error {
-        OcspCheckError::SignaturePolicy
+        OcspCheckError::KeyPolicy
+        | OcspCheckError::SignaturePolicy
         | OcspCheckError::SignatureLimit
         | OcspCheckError::X509(Error::UnsupportedAlgorithm) => StapleRejection::Algorithm,
         OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,

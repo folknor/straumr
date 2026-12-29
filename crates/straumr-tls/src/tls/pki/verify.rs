@@ -74,10 +74,9 @@ pub(super) fn verify_cert_against_issuer(
     issuer_key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Result<(), SignatureFault> {
-    policy
-        .check_chain_signature(issuer_key, &cert.algorithm)
-        .map_err(SignatureFault::Refused)?;
-    cert.verify_signature_with(issuer_key)
+    crate::x509::Admitted::new(cert.algorithm, cert.tbs, cert.signature, issuer_key, policy)
+        .map_err(SignatureFault::Refused)?
+        .verify()
         .map_err(SignatureFault::Invalid)
 }
 

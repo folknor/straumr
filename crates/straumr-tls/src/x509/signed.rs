@@ -3,7 +3,7 @@
 //! 6960 §4.2.1). It is read here and nowhere else.
 
 use super::{Error, Fault, KeptAlgorithm, SignatureAlgorithmIdentifier};
-use crate::signature_registry::{self, SignaturePolicy};
+use crate::signature_registry::{self, SignaturePolicy, SignatureRefusal};
 use core::ops::Range;
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
 use straumr_crypto::keys::AnyPublicKey;
@@ -191,7 +191,67 @@ pub(crate) struct Evidence<'a> {
     signature: &'a [u8],
 }
 
-impl Evidence<'_> {
+/// Evidence paired with the exact key that passed policy admission.
+/// The caller can consult a cache or charge its budget before execution.
+pub(crate) struct Admitted<'a> {
+    key: &'a AnyPublicKey,
+    algorithm: SignatureAlgorithmIdentifier<'a>,
+    tbs: &'a [u8],
+    signature: &'a [u8],
+}
+
+impl<'a> Admitted<'a> {
+    pub(crate) fn new(
+        algorithm: SignatureAlgorithmIdentifier<'a>,
+        tbs: &'a [u8],
+        signature: &'a [u8],
+        key: &'a AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<Self, SignatureRefusal> {
+        policy.check_chain_signature(key, &algorithm)?;
+        Ok(Self {
+            key,
+            algorithm,
+            tbs,
+            signature,
+        })
+    }
+
+    pub(crate) fn verify(self) -> Result<(), Error> {
+        signature_registry::verify(self.key, &self.algorithm, self.tbs, self.signature)
+    }
+}
+
+pub(crate) enum AdmissionFailure {
+    Algorithm(Error),
+    Policy(SignatureRefusal),
+}
+
+impl From<AdmissionFailure> for Unverified {
+    fn from(refusal: AdmissionFailure) -> Self {
+        Self::Unchecked(match refusal {
+            AdmissionFailure::Algorithm(error) => error,
+            AdmissionFailure::Policy(reason) => reason.into(),
+        })
+    }
+}
+
+impl<'a> Evidence<'a> {
+    pub(crate) fn admit(
+        self,
+        key: &'a AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<Admitted<'a>, AdmissionFailure> {
+        Admitted::new(
+            self.algorithm.map_err(AdmissionFailure::Algorithm)?,
+            self.tbs,
+            self.signature,
+            key,
+            policy,
+        )
+        .map_err(AdmissionFailure::Policy)
+    }
+
     /// Verifies the signature by `key`. No strength is asked for.
     pub(crate) fn verify(&self, key: &AnyPublicKey) -> Result<(), Error> {
         signature_registry::verify(key, &self.algorithm?, self.tbs, self.signature)
@@ -203,11 +263,9 @@ impl Evidence<'_> {
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<(), Unverified> {
-        let algorithm = self.algorithm.map_err(Unverified::Unchecked)?;
-        policy
-            .check_chain_signature(key, &algorithm)
-            .map_err(|refusal| Unverified::Unchecked(refusal.into()))?;
-        self.verify(key).map_err(Unverified::Failed)
+        self.admit(key, policy)?
+            .verify()
+            .map_err(Unverified::Failed)
     }
 }
 
@@ -215,17 +273,26 @@ impl Evidence<'_> {
 /// does not tell: a key of another kind than the algorithm is `UnsupportedAlgorithm` too, and
 /// once the policy has passed the two, that means that the signature is not by this key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unverified {
+pub enum Unverified {
     /// Nobody here verifies such a signature, or the policy does not permit it.
     Unchecked(Error),
     /// It is not a signature of this by the key.
     Failed(Error),
 }
 
-impl From<Unverified> for Error {
-    fn from(error: Unverified) -> Self {
-        match error {
-            Unverified::Unchecked(error) | Unverified::Failed(error) => error,
+impl core::fmt::Display for Unverified {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Unchecked(_) => "signature was not checked",
+            Self::Failed(_) => "signature verification failed",
+        })
+    }
+}
+
+impl core::error::Error for Unverified {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Unchecked(error) | Self::Failed(error) => Some(error),
         }
     }
 }

@@ -333,7 +333,9 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
     let modern = crate::signature_registry::SignaturePolicy::modern();
     assert_eq!(
         cert.verify_signature_with_policy(&pub_key, &modern),
-        Err(Error::Malformed(Fault::SignatureAlgorithms))
+        Err(crate::x509::Unverified::Unchecked(Error::Malformed(
+            Fault::SignatureAlgorithms
+        )))
     );
     assert_eq!(
         cert.check_well_formed(),
@@ -1535,7 +1537,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
     ] {
         assert_eq!(
             cert.verify_signature_with_policy(&key, &policy),
-            Err(Error::DisallowedKey)
+            Err(crate::x509::Unverified::Unchecked(Error::DisallowedKey))
         );
     }
     let legacy = SignaturePolicy::modern().with_min_rsa_bits(512);
@@ -1560,7 +1562,9 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         .with_min_rsa_bits(512);
     assert_eq!(
         cert.verify_signature_with_policy(&key, &narrow),
-        Err(Error::DisallowedAlgorithm)
+        Err(crate::x509::Unverified::Unchecked(
+            Error::DisallowedAlgorithm
+        ))
     );
     // A different key never verifies.
     let other = Certificate::self_signed(

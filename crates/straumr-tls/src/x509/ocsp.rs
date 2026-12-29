@@ -520,6 +520,8 @@ pub enum OcspCheckError {
     /// The signature policy does not permit the key of the issuer, or a signature of the
     /// response or of the responder's certificate. Nothing was verified with it.
     SignaturePolicy,
+    /// The key is outside the signature policy.
+    KeyPolicy,
     /// The signature verification budget ran out.
     SignatureLimit,
     /// The signature of the response does not verify with the key of the signer that was tried.
@@ -551,7 +553,8 @@ impl From<Error> for OcspCheckError {
     /// The one place that tells a refusal by the policy from what cannot be used by anybody.
     fn from(error: Error) -> Self {
         match error {
-            Error::DisallowedAlgorithm | Error::DisallowedKey => Self::SignaturePolicy,
+            Error::DisallowedAlgorithm => Self::SignaturePolicy,
+            Error::DisallowedKey => Self::KeyPolicy,
             error => Self::X509(error),
         }
     }
@@ -570,6 +573,7 @@ impl core::fmt::Display for OcspCheckError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::X509(_) => "a certificate, key or algorithm for the OCSP check cannot be used",
+            Self::KeyPolicy => "OCSP key outside policy",
             Self::SignaturePolicy => "OCSP signature outside policy",
             Self::SignatureLimit => "OCSP signature verification limit exceeded",
             Self::InvalidSignature(_) => "the signature of the OCSP response does not verify",

@@ -498,14 +498,17 @@ pub(super) fn check_revocation(
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
-        let Ok(crl_sig_alg) = crl.signature_algorithm() else {
-            work.skipped(id, CrlRejection::InvalidAlgorithm);
-            continue;
+        let admitted = match crl.admit_signature(issuer_key, policy) {
+            Ok(admitted) => admitted,
+            Err(crate::x509::AdmissionFailure::Policy(reason)) => {
+                work.skipped(id, reason.into());
+                continue;
+            }
+            Err(crate::x509::AdmissionFailure::Algorithm(_)) => {
+                work.skipped(id, CrlRejection::InvalidAlgorithm);
+                continue;
+            }
         };
-        if let Err(reason) = policy.check_chain_signature(issuer_key, &crl_sig_alg) {
-            work.skipped(id, reason.into());
-            continue;
-        }
         if crl.required_number().is_err() {
             work.skipped(id, CrlRejection::MissingOrInvalidNumber);
             continue;
@@ -516,7 +519,7 @@ pub(super) fn check_revocation(
             work.skipped(id, CrlRejection::OutsideValidity);
             continue;
         }
-        if !work.check_crl(id, crl, issuer_key, issuer_digest)? {
+        if !work.check_crl(id, admitted, issuer_digest)? {
             work.skipped(id, CrlRejection::InvalidSignature);
             continue;
         }

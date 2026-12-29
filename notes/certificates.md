@@ -149,18 +149,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 # Signatures, OCSP and SCTs
 
-## CERT-032 - Admission by policy and verification of a signature are sequenced in several places, and one loses the stage
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`pki/verify.rs::verify_cert_against_issuer` and `x509/signed.rs::Evidence::verify_with_policy` both gate then verify and distinguish refusal before verification from failed verification. They agree on that order and share the actual registry policy. The former preserves `SignatureRefusal` while the latter converts it to X.509 error. `revocation::check_revocation` performs the gate separately so it can skip lists before charging for signature work. Give signed evidence a typed policy admission result which can be verified later. Let each consumer map the error and choose when to charge.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`signed.rs::Evidence::verify_with_policy` and `tls/pki/verify.rs::verify_cert_against_issuer` both sequence policy admission then verification and classify the stage that failed. The second uses `CertFields::verify_signature_with` after the strict reader has unpacked the signature into three fields. CRL path processing splits the same sequence between `tls/pki/revocation.rs::check_revocation` and `tls/pki/search.rs` for accounting and memoization. The actual policy and cryptographic checks already have common owners. Keep the ability to charge only for the work performed.
-
-The outcomes differ. PKI keeps `SignatureFault::Refused` distinct from `Invalid`. `Evidence` distinguishes `Unverified::Unchecked` and `Failed`, then `From<Unverified> for Error` erases the stage for certificate and CRL callers. The same `UnsupportedAlgorithm` can mean either stage. OCSP retains invalid signature separately but maps disallowed key and disallowed algorithm to one `SignaturePolicy`. Give evidence a policy admission operation producing an admitted verification with a typed refusal on failure. Execution can be charged or memoized by the caller and return a typed failure. Use that result for public policy-aware methods too. Most faults here already have structured causes. The loss happens in conversion.
-
 ## CERT-034 - Which OCSP signer may speak and when the search stops is decided in two loops
 
 *Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
