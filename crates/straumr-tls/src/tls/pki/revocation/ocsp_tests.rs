@@ -418,6 +418,30 @@ fn staple_against_in_chain_intermediate() {
     let staple = good_staple(&leaf, &intermediate, &CertSigner::Rsa(&int_key));
     check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now()).unwrap();
 
+    // The same path and issuer, with the revocation on the intermediate.
+    // The certificate position and the entry carrying the response are
+    // separate observations when the peer repeats a certificate.
+    let revoked = revoked_staple(&intermediate, &p.root, &CertSigner::Rsa(&p.root_key));
+    for entry in [1, 2] {
+        let mut sent = chain.clone();
+        if entry == 2 {
+            sent.insert(2, der(&intermediate));
+        }
+        let mut responses = vec![Some(staple.clone()), None, None];
+        responses[entry] = Some(revoked.clone());
+        let presentation = crate::tls::pki::Presentation::new(&sent, &responses).unwrap();
+        let result = Verifier::new(
+            &p.store,
+            &CrlStore::new(),
+            &now(),
+            &policy,
+            ChainPurpose::Server,
+        )
+        .presented(&presentation)
+        .map(|_| ());
+        assert_eq!(why(result), why_err(stapled(Reason::Revoked, 1, entry)));
+    }
+
     let staple = good_staple(&leaf, &p.root, &CertSigner::Rsa(&p.root_key));
     let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
     assert_eq!(

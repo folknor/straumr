@@ -31,12 +31,6 @@ place is said in the hygiene accounts.
 
 # TLS and certificates
 
-## TST-047 - PKI tests are not arranged by contract
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-**Organize tests around contracts.** Retain the independent policy tree and generated comparisons in a dedicated policy test module. Move the depth and alternative-path cases currently in `policy.rs` to traversal tests and the extension entry-cap cases to decoding tests. Share small graph fixtures across `verify/tests/anchors.rs`, `issuers.rs`, `search/tests.rs` and `system/tests/supplied_roots.rs`. Keep the independent OpenSSL and Limbo consumers in the integration suite. Extend the selected-path comparisons to cover first versus later staple positions, platform-only intermediates, exact versus issuing grants, and limit precedence. Compare the same fixed path only where contracts coincide. A search may find a different valid route, and machine trust has a different OCSP contract. Keep tests for these differences alongside the shared cases.
-
 ## TST-053 - Tests of X.509 should cross the views
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
