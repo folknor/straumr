@@ -60,6 +60,7 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
             let dropped = sftp.take_dropped_changes();
             assert!(dropped.changes.is_empty(), "{dropped:?}");
             let [upload] = dropped.uploads.try_into().expect("one upload");
+            assert_eq!(upload.id, open.id);
             assert_eq!(upload.temporary, open.temporary);
             assert_eq!(upload.publication, publication);
             assert_eq!(upload.leftover, Leftover::None);
@@ -128,6 +129,7 @@ fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
                 dropped.uploads
             };
             let [upload] = uploads.try_into().expect("one upload");
+            assert_eq!(upload.id, open.id);
             assert_eq!(upload.temporary, open.temporary);
             assert_eq!(upload.publication, Publication::Unknown);
             assert_eq!(upload.leftover, Leftover::None);
@@ -299,6 +301,60 @@ fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgo
         stage.go.notify_one();
         stat(&mut one).await.unwrap();
         assert!(checkpoint.created());
+    });
+}
+
+#[test]
+fn reused_temporary_names_have_distinct_attempts() {
+    with_peers(async |peers| {
+        let settings = SessionOptions {
+            entropy: straumr_sftp::straumr_crypto::rng::entropy_source(|bytes| {
+                bytes.fill(0);
+                Ok(())
+            }),
+            ..quick()
+        };
+        let mut sftp = common::scripted_async_with(peers, settings, EXTENSIONS, |r| async move {
+            Some(if r.kind == EXTENDED {
+                status(r.id, 4)
+            } else {
+                done(r.kind, r.id)
+            })
+        })
+        .await;
+        let mut previous = None;
+        for _ in 0..2 {
+            let result = sftp
+                .upload_atomic(remote("/a"), &b"x"[..], &UploadOptions::default())
+                .await;
+            assert!(matches!(result, Err(Error::Status { .. })));
+            let record = sftp.interrupted_upload().unwrap();
+            assert_eq!(record.leftover, Leftover::None);
+            if let Some((id, name)) = previous {
+                assert_eq!(record.temporary, name);
+                assert_ne!(record.id, id);
+            }
+            previous = Some((record.id, record.temporary));
+        }
+    });
+}
+
+#[test]
+fn oversized_publication_never_opens_or_reads() {
+    with_peers(async |peers| {
+        let mut sftp = scripted_async(peers, EXTENSIONS, |r| async move {
+            assert_eq!(r.kind, STAT);
+            Some(done(r.kind, r.id))
+        })
+        .await;
+        let long = remote(&"x".repeat(300_000));
+        for options in [exclusive(), UploadOptions::default()] {
+            let mut source = &b"untouched"[..];
+            let result = sftp.upload_atomic(&long, &mut source, &options).await;
+            assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
+            assert_eq!(source, b"untouched");
+        }
+        stat(&mut sftp).await.unwrap();
     });
 }
 

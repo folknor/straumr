@@ -4,7 +4,21 @@
 //! nobody else's business. So its requests are no changes that a caller is told
 //! about one by one: this is their account, whichever call moves it on.
 use super::*;
-use crate::change::Entry;
+
+#[derive(Clone, Copy)]
+enum Publish {
+    Exclusive,
+    Replace,
+}
+
+impl Publish {
+    fn call(self, paths: PathPair<'_>) -> Call<'_, ()> {
+        match self {
+            Self::Exclusive => calls::rename(paths),
+            Self::Replace => calls::posix_rename(paths),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Atomic {
@@ -43,6 +57,7 @@ impl Atomic {
 
     fn outcome(&self, publication: Publication, leftover: Leftover) -> InterruptedUpload {
         InterruptedUpload {
+            id: self.id,
             path: self.path.clone(),
             temporary: self.temporary.clone(),
             publication,
@@ -140,12 +155,22 @@ impl<T: Transport> Client<T> {
         options: &UploadOptions,
     ) -> Res<u64> {
         self.settle().await?;
-        if !options.exclusive {
-            self.session.require_extension(Extension::POSIX_RENAME)?;
+        let publish = if options.exclusive {
+            Publish::Exclusive
+        } else {
+            Publish::Replace
+        };
+        // The selector depends only on the publication policy.
+        if let Some(extension) = publish
+            .call(PathPair {
+                from: path,
+                to: path,
+            })
+            .extension()
+        {
+            self.session.require_extension(extension)?;
         }
-        if options.fsync {
-            self.session.require_extension(Extension::FSYNC)?;
-        }
+        self.check_sync(options)?;
         let temporary = path.temporary(|dest| {
             self.options
                 .entropy
@@ -155,36 +180,11 @@ impl<T: Transport> Client<T> {
                 })
                 .map_err(Error::RandomUnavailable)
         })?;
-        let result = self
-            .upload_atomic_inner(path, temporary.clone(), source, options)
-            .await;
-        let result = self.finish(result).await;
-        match result {
-            Ok(sent) => {
-                // Until now it said that this one was published.
-                self.interrupted = None;
-                Ok(sent)
-            }
-            Err(fault) if self.commit_unknown(&temporary) => {
-                Err(fault.within(|source| Error::CommitUnknown { temporary, source }))
-            }
-            Err(fault) => Err(fault),
-        }
-    }
-
-    fn commit_unknown(&self, temporary: &RemotePath) -> bool {
-        self.interrupted.as_ref().is_some_and(|record| {
-            record.temporary == *temporary && record.publication == Publication::Unknown
-        })
-    }
-
-    async fn upload_atomic_inner<S: Source>(
-        &mut self,
-        path: &RemotePath,
-        temporary: RemotePath,
-        source: &mut S,
-        options: &UploadOptions,
-    ) -> Res<u64> {
+        let commit = publish.call(PathPair {
+            from: &temporary,
+            to: path,
+        });
+        commit.check_size()?;
         let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write().create_new();
         let change = Mutation::Open {
@@ -202,48 +202,58 @@ impl<T: Transport> Client<T> {
             phase: Phase::Opening,
             rename_refused: false,
         });
+        let result = self
+            .upload_atomic_inner(id, &temporary, path, source, options, commit)
+            .await;
+        let result = self.finish(result).await;
+        match result {
+            Ok(sent) => {
+                // Until now it said that this one was published.
+                self.interrupted = None;
+                Ok(sent)
+            }
+            Err(fault)
+                if self.interrupted.as_ref().is_some_and(|record| {
+                    record.id == id && record.publication == Publication::Unknown
+                }) =>
+            {
+                Err(fault.within(|source| Error::CommitUnknown { temporary, source }))
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+
+    async fn upload_atomic_inner<S: Source>(
+        &mut self,
+        id: u64,
+        temporary: &RemotePath,
+        path: &RemotePath,
+        source: &mut S,
+        options: &UploadOptions,
+        commit: Call<'_, ()>,
+    ) -> Res<u64> {
         self.accepted(id).await?;
         let handle = self.transient.last().cloned().ok_or(NO_HANDLE)?;
 
         let mut sent = 0;
-        self.send_file(&temporary, &handle, source, options, &mut sent)
+        self.send_file(temporary, &handle, source, options, &mut sent)
             .await?;
 
         // The protocol's own rename is to refuse an existing target, and needs no
         // extension. OpenSSH can miss one where it cannot make a hard link. The
         // hard link extension never would, but not every server has it, and there
         // it would fail for good.
-        let paths = PathPair {
-            from: &temporary,
-            to: path,
-        };
         let (from, to) = (temporary.clone(), path.clone());
-        let id = if options.exclusive {
-            let change = Mutation::Rename { from, to };
-            self.ask_step(AtomicStep::Commit, change, calls::rename(paths))
-                .await?
+        let change = if commit.extension().is_some() {
+            Mutation::PosixRename { from, to }
         } else {
-            let change = Mutation::PosixRename { from, to };
-            self.ask_step(AtomicStep::Commit, change, calls::posix_rename(paths))
-                .await?
+            Mutation::Rename { from, to }
         };
+        let id = self.ask_step(AtomicStep::Commit, change, commit).await?;
         self.set_phase(Phase::Committing);
         match self.answer(id).await? {
             Ok(()) => Ok(sent),
-            Err(fate) => {
-                // The caller knows the target, not the temporary name.
-                let operation = self.changes.get(id).map(Entry::operation);
-                Err(match (operation, fate) {
-                    (Some(operation), Fate::Refused(code, message)) => Error::Status {
-                        code,
-                        message,
-                        operation,
-                        path: path.clone(),
-                    }
-                    .into(),
-                    (_, fate) => self.refusal(id, fate),
-                })
-            }
+            Err(fate) => Err(self.refusal(id, fate, Some(path))),
         }
     }
 

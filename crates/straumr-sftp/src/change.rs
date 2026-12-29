@@ -232,7 +232,7 @@ impl DroppedChange {
 pub struct DroppedChanges {
     /// Single changes, the oldest first.
     pub changes: Vec<DroppedChange>,
-    /// Atomic uploads, the oldest first. Their temporary names tell them apart.
+    /// Atomic uploads, the oldest first. Their opening change numbers tell them apart.
     pub uploads: Vec<InterruptedUpload>,
     /// How many more there were. The session keeps about a thousand of each, and
     /// first lets go of changes that were made, and of uploads that were
@@ -398,10 +398,6 @@ impl Entry {
             },
             Fate::Unknown => Outcome::Unknown,
         }
-    }
-
-    pub(crate) fn operation(&self) -> Op {
-        self.change.operation()
     }
 
     fn is_final(&self) -> bool {
@@ -671,6 +667,7 @@ mod tests {
         let mut dropped = DroppedChanges::default();
         for (target, leftover) in [("/clean", Leftover::None), ("/retained", Leftover::Present)] {
             dropped.uploads.push(InterruptedUpload {
+                id: dropped.uploads.len() as u64,
                 path: path(target),
                 temporary: path("/part"),
                 publication: Publication::NotPublished,
@@ -706,6 +703,7 @@ mod tests {
             changes.upload_ended(
                 id,
                 InterruptedUpload {
+                    id,
                     path: path("/a"),
                     temporary: path("/b"),
                     publication: Publication::Unknown,

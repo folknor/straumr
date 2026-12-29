@@ -88,6 +88,10 @@ impl<R> Clone for Call<'_, R> {
 }
 
 impl<'a, R> Call<'a, R> {
+    pub(crate) fn check_size(&self) -> Result<()> {
+        self.request.encode(0, &mut Vec::new())
+    }
+
     /// Erase the result type for collections of different operations.
     pub fn erase(self) -> Call<'a, Answer> {
         Call {

@@ -615,17 +615,17 @@ impl<T: Transport> Client<T> {
     async fn accepted(&mut self, id: u64) -> Res<()> {
         match self.answer(id).await? {
             Ok(()) => Ok(()),
-            Err(fate) => Err(self.refusal(id, fate)),
+            Err(fate) => Err(self.refusal(id, fate, None)),
         }
     }
 
-    fn refusal(&self, id: u64, fate: Fate) -> Fault {
+    fn refusal(&self, id: u64, fate: Fate, subject: Option<&RemotePath>) -> Fault {
         match (self.changes.get(id), fate) {
             (Some(entry), Fate::Refused(code, message)) => Error::Status {
                 code,
                 message,
                 operation: entry.change.operation(),
-                path: entry.change.path().clone(),
+                path: subject.unwrap_or_else(|| entry.change.path()).clone(),
             }
             .into(),
             _ => Error::Internal(crate::InternalFault::MissingRequest).into(),
@@ -862,13 +862,12 @@ impl<T: Transport> Client<T> {
         attrs: &Attrs,
     ) -> Res<RemoteFile> {
         self.settle().await?;
-        let request = calls::open(path, options, attrs);
         let handle = if options.changes() {
             self.open_changing(path, options, attrs, None).await?;
             // From here on it is the caller's, in the poll that returns it.
             self.transient.pop().ok_or(NO_HANDLE)?
         } else {
-            match self.call(request).await? {
+            match self.call(calls::open(path, options, attrs)).await? {
                 (_, Ok(handle)) => handle,
                 (op, Err(status)) => return Err(refused(op, &status, path)),
             }
@@ -1171,6 +1170,13 @@ impl<T: Transport> Client<T> {
         self.finish(result).await
     }
 
+    fn check_sync(&self, options: &UploadOptions) -> Result<()> {
+        if options.fsync {
+            self.session.require_extension(Extension::FSYNC)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn upload<S: Source>(
         &mut self,
         path: &RemotePath,
@@ -1180,9 +1186,7 @@ impl<T: Transport> Client<T> {
     ) -> Res<u64> {
         self.settle().await?;
         checkpoint.bind(path, options.exclusive)?;
-        if options.fsync {
-            self.session.require_extension(Extension::FSYNC)?;
-        }
+        self.check_sync(options)?;
         let result = self.upload_inner(path, source, options, checkpoint).await;
         if invalidates(&result) {
             // That an exclusive upload made the file goes too. Keeping it would let

@@ -173,24 +173,6 @@ A single slot table keyed by RequestId can express Awaiting with disposition or 
 
 **Validation of named downloads is delayed beyond a known failure.** `BlockingFile::new` and `TokioFile::new` store an error from `Place::new` until a write or flush. An empty local path is already known to be invalid but remote open, metadata and reads can run first, and a remote error can mask it. The blocking implementation replaces a stored error with NotFound, so an Interrupted error retried there loses its reason. Named uploads instead open the source before checkpoint binding or checking FSYNC support. Return path-resolution errors at the boundary, keep creation and truncation lazy, and separate pure preflight from settling and opening. Test no remote work for a bad local name and no local open for an incompatible checkpoint, preserving the existing untouched-destination cases.
 
-## SFT-020 - A target of an atomic upload can turn out too long at the end
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Atomic destination validation is incomplete before work starts.** `RemotePath::temporary` replaces the last component with a fixed-size name. A very long final component can therefore yield a valid temporary OPEN and a locally unencodable final RENAME. The entire source can be consumed and uploaded before `RequestBody` refuses the pair. Check the exact final operation with the generated temporary path before any OPEN, using the encoder's size accounting. Test both rename forms with a counting source and no requests observed on refusal. The long-path test in `tests/suite/changes/publication.rs` covers direct upload and remove.
-
-## SFT-021 - Atomic uploads are told apart by a name that can repeat
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Two notions of atomic identity coexist.** Internally the opening change ID identifies an upload, but `DroppedChanges::uploads` strips it and promises that temporary names distinguish records. `commit_unknown` compares temporary paths. A caller-supplied entropy source can repeat a name, and after successful cleanup a later exclusive open can use it again. Preserve the ID publicly and correlate outcomes by ID. Test two dropped attempts on the same path with fixed entropy and cleanup between attempts. Preserve the separate rule tested in `an_atomic_upload_that_begins_too_late_keeps_the_last_record`.
-
-## SFT-022 - What an upload needs is checked in two places
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`Client::upload` and `upload_atomic` independently preflight fsync. Atomic preflight selects POSIX_RENAME from exclusive, then `upload_atomic_inner` selects the rename again. They agree. Build a direct or atomic plan with the chosen commit operation and optional sync, and derive prerequisites from those operations. Keep the session's actual admission check. `UploadMode::creation_attrs/final_attrs` already centralize two different moments of permission application.
-
 ## SFT-023 - The state of an upload is optional fields and booleans
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
@@ -282,12 +264,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
 
 `read_dir_inner` computes the retained cost of an entry by walking the internals of extended attributes. Move that calculation to the retained representation so a future owned field must participate. Preserve separate accounting for seen names including dots, retained entries, and retained bytes. The present byte limit excludes spare capacity and the temporary decoded batch.
-
-## SFT-036 - The call to open is built twice
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-There is redundant live work in `Client::open`, which constructs a Call before branching and constructs it again in `open_changing` for mutating opens. Construct it once on the selected path. `Entry::operation` only forwards to Mutation for the atomic refusal path while ordinary refusal accesses the mutation directly. A common refusal builder removes the need for that forwarding method. Compiler dead-code checks can catch leftover private items after consolidation, but cannot establish that an exported API has no users.
 
 # Local files
 

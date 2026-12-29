@@ -485,6 +485,8 @@ pub enum Leftover {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InterruptedUpload {
+    /// Opening change number, unique within this session even if a name recurs.
+    pub id: u64,
     /// The path that was to be replaced.
     pub path: RemotePath,
     /// The temporary name next to it.
