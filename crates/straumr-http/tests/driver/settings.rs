@@ -335,3 +335,22 @@ fn rejected_pin_is_available_only_on_request() {
     assert_eq!(setting.rejected_host(), Some("PRIVATE:80"));
     assert!(!format!("{setting} {setting:?} {error:?}").contains("PRIVATE"));
 }
+
+/// A loopback URL can bypass the configured connector. Route an ordinary
+/// host to the peer instead, leaving the connector and clock at their defaults.
+#[test]
+fn documented_defaults_reach_the_peer_directly() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = BlockingClient::new(Config {
+        addresses: [("example.test".into(), listener.local_addr().unwrap())].into(),
+        ..Config::default()
+    });
+    let peer = thread::spawn(move || {
+        let mut s = accept(&listener);
+        assert!(head(&mut s).starts_with("get /here http/1.1\r\n"));
+        s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+    });
+    let request = Request::get("http://example.test/here").unwrap();
+    assert_eq!(client.send(request).unwrap().status, 204);
+    peer.join().unwrap();
+}

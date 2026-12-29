@@ -1689,14 +1689,15 @@ async fn eviction_in_another_origin_can_require_a_fresh_lookup() {
 async fn settings_path_budget_counts_both_homes() {
     let mut ways = Ways::new(Config::default());
     let [one, two] = two_ways();
+    ways.open(&one).await;
     ways.learn(ways.ask("/same"), &one);
     for i in 1..KNOWN_PATHS {
         ways.learn(ways.ask(&format!("/{i}")), &one);
     }
-    assert!(ways.known_way("/same") == Some(one));
+    assert!(ways.known_way("/same").as_ref() == Some(&one));
     ways.home = Home::Thread;
     ways.learn(ways.ask("/same"), &two);
-    assert!(ways.known_way("/same") == Some(two));
+    assert!(ways.known_way("/same").as_ref() == Some(&two));
     ways.home = home();
     assert!(ways.known_way("/same").is_none());
     assert_eq!(ways.pool.lock()[&ways.key].paths.len(), KNOWN_PATHS);

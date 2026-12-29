@@ -34,13 +34,13 @@ pub(crate) const CHUNK: usize = 16 * 1024;
 #[cfg(feature = "blocking")]
 pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
 pub(crate) const DECODE_BUFFER: usize = 8 * 1024;
+// One poll's worth of work also bounds the interval between deadline
+// checks when a transport repeatedly yields partway through a poll.
 pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
 /// One scheduling turn for gate admission, dial help, waiting for room
 /// and accepting a stream offer. Keeping these equal lets each layer give
 /// a stalled caller the same chance before another caller takes over.
-/// HANDOVER_TIME bounds the entire succession of such turns.
-/// How long a place on a connection is kept for the caller it is offered to. One
-/// that is polled takes it long before that.
+/// A completed dial can wait through several such turns up to [`HANDOVER_TIME`].
 pub(crate) const OFFER_TIME: std::time::Duration = std::time::Duration::from_millis(50);
 /// How long an idle connection beyond [`IdlePool::max_per_host`](crate::IdlePool::max_per_host)
 /// is there for the next burst of requests. Without this each burst dials for all but those few,
