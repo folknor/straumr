@@ -245,6 +245,7 @@ impl Event {
             }
             Self::HttpPortRejected { connection, .. }
             | Self::HttpAlternateAddress { connection, .. }
+            | Self::HttpTransportClosed { connection, .. }
             | Self::HttpConnectionOpened { connection, .. }
             | Self::HttpConnectionRetired {
                 connection,

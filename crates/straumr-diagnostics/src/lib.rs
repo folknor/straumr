@@ -141,7 +141,7 @@ impl std::fmt::Display for ProcessStopOp {
 }
 
 mod event;
-pub use event::Event;
+pub use event::{Event, HttpShutdown};
 
 /// The one log target of the whole family, so that a single filter turns the
 /// diagnostics on and [`enabled`] asks the logger about all of them at once.

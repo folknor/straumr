@@ -45,28 +45,6 @@ ClientSetting now identifies refused limits and InvalidSetting retains the proto
 
 # Sessions
 
-## CLI-053 - Interrupted calls and shutdown are handled at many places
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`pump`, `Session::write`, `flush`, `goodbye`, `farewell` and `body::Blocking` separately classify interruptions, dispose of errors and decide when to poll again. A put-off read must preserve uncertainty about silence. A blocking upload retries after yielding. A fallible chunk stream promises that an error ends the exchange. These differences must survive consolidation. `plain` strips shutdown errors down to kinds and both shutdown paths silently end on terminal errors. The retirement event already went out, so it cannot tell whether the close or final GOAWAY got through.
-
-Use a common interruption classifier with contained payload disposal and explicit phase-specific actions. A bare substitution of `straumr_time::poll_again` would drop the original error directly. Return a typed best-effort shutdown outcome for a debug diagnostic with connection and phase, without changing settled request results. Test interrupts through the deadline, pending close with a waiting slot, write zero, terminal close error and a payload that panics on drop. Whether every abandoned close merits an event needs human judgement.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`body::Blocking::poll_read` independently implements the discard, self-wake and Pending behavior already in `straumr_time::poll_again`, which `session::goodbye` uses after bounded immediate retries. These agree. Use the existing helper after recovering the original blocking error and retain the quiet waker. Keep the pump's explicit Interrupted and PutOff branches. They decide whether a read allowed an upload or admission and when a verdict is due, which the helper cannot express.
-
-## CLI-054 - The pump combines several protocols and procedures
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`session.rs` mixes protocol adaptation, scheduling, exchange accounting, connection launch, failed-write recovery and two shutdown procedures. `Engine::exclusive` currently chooses read-ahead, the admission read barrier, output backlog applicability, progress attribution, withdrawal and error classification before a write. The return type is an optional key and byte count. Adding a bounded read policy should not implicitly choose all of those behaviors.
-
-Make protocol capabilities explicit for serial versus multiplexed admission, upload cancellation and input credit. Put proxy preparation in the serial admission path. Leave the shared pump in charge of ordering and fairness. Model a read turn with a disposition derived from `Asked` plus the independent write loss, replacing `nothing`, `unheard` and `put_off`. Preserve a held read as a separate case. Keep pre-I/O total expiry and post-I/O peer judgment separate, including the forced judgment on continuously ready work.
-
-Group `dead`, `search_end`, per-exchange last waits and the pause on read backpressure under failed-write recovery. Keep transport usability for shutdown separate from whether a saved error has been taken. Use a shutdown choice of skip, ordinary close with urgency, or protocol farewell with a byte budget. This keeps an H2 fault's final output independent from an ordinary close that can yield a slot to another dial.
-
 # Offloaded work
 
 ## CLI-059 - TLS source selection and reference names

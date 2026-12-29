@@ -11,10 +11,8 @@ pub(crate) const IDLE_RETENTION: std::time::Duration = std::time::Duration::from
 pub(crate) const IDLE_PER_HOST: usize = 8;
 pub(crate) const PER_HOST: usize = 64;
 
-// The upload allowance is per reader. Closing and flushing share a per-poll
-// fairness budget even when no stream remains to drive the pump.
+// The upload allowance is per reader.
 pub(crate) const EMPTY_CHUNKS: usize = 32;
-pub(crate) const SHUTDOWN_STEPS: usize = 32;
 pub(crate) const DECODE_TURNS: u8 = 16;
 pub(crate) const ZSTD_WINDOW_LOG: u8 = 24;
 
@@ -34,9 +32,6 @@ pub(crate) const CHUNK: usize = 16 * 1024;
 #[cfg(feature = "blocking")]
 pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
 pub(crate) const DECODE_BUFFER: usize = 8 * 1024;
-// One poll's worth of work also bounds the interval between deadline
-// checks when a transport repeatedly yields partway through a poll.
-pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
 /// One scheduling turn for gate admission, dial help, waiting for room
 /// and accepting a stream offer. Keeping these equal lets each layer give
 /// a stalled caller the same chance before another caller takes over.
@@ -50,11 +45,6 @@ pub(crate) const EXCESS_TIME: std::time::Duration = std::time::Duration::from_se
 /// looks after the connection meanwhile. Each caller that is not polled either costs it an
 /// [`OFFER_TIME`].
 pub(crate) const HANDOVER_TIME: std::time::Duration = std::time::Duration::from_secs(1);
-/// The time that a connection has to close its transport, and before that to tell the
-/// peer why it failed if it did. In that case it reads meanwhile, but no more than
-/// this, so that the system does not throw the reason away with a reset.
-pub(crate) const FAREWELL_TIME: std::time::Duration = std::time::Duration::from_secs(1);
-pub(crate) const FAREWELL_BYTES: usize = 1024 * 1024;
 pub(crate) const DEFAULT_REPRESENTATION_LIMIT: u64 = 2 << 30;
 /// The paths of one origin whose route is remembered, and the longest of them. The route of any
 /// other is asked for with each request.

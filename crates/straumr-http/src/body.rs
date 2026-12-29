@@ -362,14 +362,15 @@ impl<R: io::Read + Send + 'static> AsyncRead for Blocking<R> {
         });
         // Unblock has returned the reader to idle. Retry there on the next
         // poll so repeated interruptions still allow cancellation.
-        if let Poll::Ready(Err(error)) = &read
-            && error.kind() == io::ErrorKind::Interrupted
-        {
-            straumr_base::panics::discard(read);
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        read
+        let read = read.map_err(|error| {
+            if error.kind() == io::ErrorKind::Interrupted {
+                straumr_time::discard_foreign(error);
+                io::ErrorKind::Interrupted.into()
+            } else {
+                error
+            }
+        });
+        straumr_time::poll_again(read, &cx)
     }
 }
 

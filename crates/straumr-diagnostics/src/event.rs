@@ -1,6 +1,22 @@
 //! Shared event vocabulary and the fields included in a log line.
 use super::*;
 
+/// Outcome of closing a client transport after all requests have settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpShutdown {
+    /// Finished all requested operations.
+    Complete,
+    /// Yielded the slot instead of waiting for a pending close.
+    Yielded,
+    /// The time allowance ended.
+    Expired,
+    /// Read the entire drain allowance.
+    DrainLimit,
+    /// A transport operation failed.
+    Failed(std::io::ErrorKind),
+}
+
 macro_rules! events {
     ($($(#[$doc:meta])* $name:ident $({$($(#[$field_doc:meta])* $field:ident: $ty:ty,)*})?,)*) => {
         /// A diagnostic emitted by a member of the straumr family.
@@ -611,6 +627,12 @@ events! {
     ThreadStartFailed {
         role: ThreadRole,
         kind: std::io::ErrorKind,
+    },
+    /// Best effort close after retirement. A farewell also sends final protocol output.
+    HttpTransportClosed {
+        connection: ClientConnection,
+        farewell: bool,
+        outcome: HttpShutdown,
     },
     /// A configured HTTP trust load. Queueing is reported after settlement so a
     /// synchronous observer can use the same policy. No source paths are exposed.
