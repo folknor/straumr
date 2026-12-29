@@ -114,8 +114,8 @@ pub fn put_all(report: &mut Report, lines: Lines) {
     }
 }
 
-/// A count that many threads add to without sharing a cache line, so that the
-/// evidence costs no contention of its own.
+/// Spread writers over separate cache lines. Thread indices wrap after
+/// SHARDS assignments, so long-lived and replacement workers can share.
 pub struct Count([Shard; SHARDS]);
 const SHARDS: usize = 64;
 #[derive(Default)]

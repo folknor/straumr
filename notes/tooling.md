@@ -89,12 +89,6 @@ HTTP idle and SFTP open match `straumr-http-`, `straumr-read` and `straumr-stder
 
 **Worker names cross crate boundaries.** Blocking owns read/write/stderr/intr, diagnostics adds the straumr- prefix, and devtools/bench/src/sftp/open.rs reconstructs full names for counters. `process::reaper` independently calls the diagnostics worker "reaper" in WorkerSpawn. A rename can break measurements or misidentify a refusal. Share named worker descriptors and formatting in diagnostics or check the external names in a workspace test. The instrument's observed counts help detect drift only when it runs.
 
-## KIT-018 - Pinning takes a partial set of CPUs for whole cores
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Server load pinning reads Linux sibling lists and groups only allowed logical CPUs. A partial cpuset still counts as a whole core. A single group refuses all runs. Missing topology files fail, CPU numbering alone says nothing about NUMA placement, and the generator always gets the last half. `stats::Count` maps threads modulo 64 with 128-byte alignment while load permits 128 workers. The claim of no contention cannot hold for more than 64 active writers. Record partial groups and placement, check requested affinity after setting it, validate parsed peer CPU indices before CpuSet::set, and size shards for the participating workers or state the sharing. Test sparse, partial, odd and large topologies with supplied data.
-
 ## KIT-019 - Isolation depends on tools of Linux, and elsewhere it is none
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

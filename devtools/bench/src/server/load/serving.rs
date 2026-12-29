@@ -303,6 +303,7 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
     common.put(report);
     report.put("server_cpus", pin::list(&cpus.server));
     report.put("client_cpus", pin::list(&cpus.generator));
+    report.put("excluded_partial_cpus", pin::list(&cpus.partial));
     report.put("runtime_workers", workers);
     let answered: u64 = lines
         .iter()
@@ -358,6 +359,7 @@ mod tests {
                 cpus: pin::Split {
                     server: Vec::new(),
                     generator: Vec::new(),
+                    partial: Vec::new(),
                 },
                 driver,
                 cores: 1,
