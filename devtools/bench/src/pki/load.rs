@@ -48,7 +48,7 @@ impl Source {
                 store.add_native_roots_from(Some(first), Some(directories))
             }
         };
-        if let Some(e) = loaded.source_error {
+        if let Err(e) = loaded.outcome() {
             return Err(format!("the roots were not read: {e}"));
         }
         if let Some(skipped) = loaded.skipped.first() {
