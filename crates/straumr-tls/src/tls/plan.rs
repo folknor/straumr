@@ -336,15 +336,11 @@ impl Request12 {
 
     /// `ClientCertificateType` of TLS 1.2 for the kinds of keys in `schemes`.
     fn types(schemes: &[SignatureScheme]) -> Vec<u8> {
-        use crate::tls::codec::handshake12::{ECDSA_SIGN, RSA_SIGN};
-        let mut types = Vec::new();
-        if schemes.iter().any(|s| s.is_rsa()) {
-            types.push(RSA_SIGN);
-        }
-        if schemes.iter().any(|s| s.is_ecdsa()) {
-            types.push(ECDSA_SIGN);
-        }
-        types
+        [SigKind::Rsa, SigKind::Ecdsa]
+            .into_iter()
+            .filter(|kind| schemes.iter().any(|&scheme| kind.accepts(scheme)))
+            .map(SigKind::certificate_type)
+            .collect()
     }
 }
 

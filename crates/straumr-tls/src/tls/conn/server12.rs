@@ -33,7 +33,7 @@ use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 #[cfg(test)]
 use crate::tls::crypto::sign::LeafRsaForm;
-use crate::tls::crypto::{SigKind, SuiteParams, Transcript};
+use crate::tls::crypto::{SuiteParams, Transcript};
 use crate::tls::plan::{Request12, ServerPlan};
 use crate::tls::{
     CertificateMessageLimit, Due, Error, HandshakeMessage as Message, Negotiated,
@@ -77,7 +77,9 @@ impl ServerConfig12 {
             crate::tls::CertChain::new(cert_chain).unwrap(),
             key,
         );
-        let plan = ServerPlan::of_defaults(crate::tls::Versions::Tls12);
+        let mut plan = ServerPlan::of_defaults(crate::tls::Versions::Tls12);
+        let kind = identity.signing.tls12.as_ref().map(|cap| cap.source);
+        plan.suites.retain(|suite| suite.sig_kind == kind);
         Self::new(Arc::default(), Arc::new(identity), &plan)
     }
 
@@ -122,19 +124,11 @@ impl ServerConfig12 {
         Self::from_key(cert_chain, SigningKey::Ecdsa(key))
     }
 
-    /// Which signature family the configured server key belongs to. Drives
-    /// suite negotiation: an RSA key can only sign RSA suites, an ECDSA key
-    /// only ECDSA suites.
-    fn sig_kind(&self) -> Option<SigKind> {
-        match self.identity.key() {
-            SigningKey::Rsa(_) => Some(SigKind::Rsa),
-            SigningKey::Ecdsa(_) => Some(SigKind::Ecdsa),
-            SigningKey::MlDsa(_) | SigningKey::External { .. } => None,
-        }
-    }
-
     /// RFC 5246 §7.4.3 requires a pair from the client's signature_algorithms.
     fn signature_scheme(&self, offered: &[SignatureScheme]) -> Result<SignatureScheme, Error> {
+        if self.identity.signing.tls12.is_none() {
+            return Err(Error::UnsupportedKeyType);
+        }
         self.identity
             .negotiate(crate::tls::version::Version::Tls12, offered)
             .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))
@@ -416,11 +410,8 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     let group = ours
         .find(|g| groups.as_ref().is_none_or(|gs| gs.contains(g)))
         .ok_or(Error::NothingInCommon(Negotiated::Group))?;
-    let sig_kind = config.sig_kind().ok_or(Error::UnsupportedKeyType)?;
-    let ours = config.cipher_suites.iter().copied();
-    let candidates: Vec<SuiteParams> = ours.filter(|p| p.sig_kind == Some(sig_kind)).collect();
     let suite = super::choose_suite(
-        &candidates,
+        &config.cipher_suites,
         |p| p.suite,
         &ch.cipher_suites,
         common.prefer_client_order,

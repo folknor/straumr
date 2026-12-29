@@ -50,7 +50,10 @@ fn server12_rsa_scheme_follows_the_client_offer() {
     let form = LeafRsaForm::RsaPss(straumr_crypto::keys::PssRestriction::for_hash(
         straumr_crypto::hash::HashId::Sha256,
     ));
-    identity.schemes12 = identity.key.schemes(ProtocolVersion::TLSv1_2, Some(form));
+    identity.signing.tls12 = crate::tls::policy::Capability::new(
+        crate::tls::crypto::SigKind::Rsa,
+        identity.key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
+    );
     assert!(matches!(
         pss.signature_scheme(&s(&[0x0401, 0x0804])),
         Err(Error::NothingInCommon(Negotiated::SignatureScheme))
@@ -168,7 +171,7 @@ fn hello_without_a_local_signing_kind() {
     let mut config = test_rsa_server_config();
     let identity = Arc::make_mut(&mut config.identity);
     identity.key = Arc::new(SigningKey::External {
-        schemes: identity.schemes12.clone(),
+        schemes: identity.signing.tls12.take().unwrap().schemes().collect(),
     });
     let rng = crate::test_util::drbg(b"no-signing-kind", b"nonce");
     let mut server = ServerConnection12::new(config, rng);

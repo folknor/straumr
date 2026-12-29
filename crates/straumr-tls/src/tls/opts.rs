@@ -160,13 +160,15 @@ pub(crate) struct EngineIdentity {
     /// Signing key paired with the leaf certificate.
     pub(crate) key: Arc<SigningKey>,
     /// What it signs with and the policy permits, by version. Its own order counts.
-    pub(crate) schemes12: Vec<SignatureScheme>,
-    pub(crate) schemes13: Vec<SignatureScheme>,
+    pub(crate) signing: super::policy::SigningSchemes,
     /// See [`chain_is_listed`](Self::chain_is_listed). `None` within if nothing that a
     /// server lists would do.
     needed: Option<Vec<SignatureScheme>>,
     /// The key of the leaf. `None` only in tests, for one that signs with another key.
+    #[cfg(test)]
     leaf: Option<AnyPublicKey>,
+    #[cfg(not(test))]
+    leaf: AnyPublicKey,
     /// Signs with the first scheme it has, whatever the peer offered.
     #[cfg(test)]
     insists: bool,
@@ -175,12 +177,14 @@ pub(crate) struct EngineIdentity {
 impl EngineIdentity {
     pub(crate) fn new(identity: &Identity, signing: super::policy::SigningSchemes) -> Self {
         Self {
-            schemes12: signing.tls12,
-            schemes13: signing.tls13,
+            signing,
             chain: identity.chain().clone(),
             key: Arc::clone(identity.key()),
             needed: identity.shown().schemes(),
+            #[cfg(test)]
             leaf: identity.leaf_key().cloned(),
+            #[cfg(not(test))]
+            leaf: identity.leaf_key().clone(),
             #[cfg(test)]
             insists: identity.insists(),
         }
@@ -191,8 +195,22 @@ impl EngineIdentity {
     pub(crate) fn from_key(chain: crate::tls::CertChain, key: SigningKey) -> Self {
         let form = key.leaf_form(chain.as_slice());
         Self {
-            schemes12: key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
-            schemes13: key.schemes(ProtocolVersion::TLSv1_3, Some(form)),
+            signing: super::policy::SigningSchemes {
+                tls12: key
+                    .public_key()
+                    .as_ref()
+                    .and_then(super::crypto::SigKind::of)
+                    .and_then(|kind| {
+                        super::policy::Capability::new(
+                            kind,
+                            key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
+                        )
+                    }),
+                tls13: super::policy::Capability::new(
+                    super::policy::Source13::of(&key),
+                    key.schemes(ProtocolVersion::TLSv1_3, Some(form)),
+                ),
+            },
             needed: super::shown::ShownChain::of(&super::shown::read_chain(chain.as_slice()))
                 .unwrap()
                 .schemes(),
@@ -234,15 +252,17 @@ impl EngineIdentity {
         version: super::version::Version,
         offered: &[SignatureScheme],
     ) -> Option<SignatureScheme> {
-        let own = match version {
-            super::version::Version::Tls12 => &self.schemes12,
-            super::version::Version::Tls13 => &self.schemes13,
+        let accepted = |scheme: &SignatureScheme| {
+            #[cfg(test)]
+            if self.insists {
+                return true;
+            }
+            offered.contains(scheme)
         };
-        #[cfg(test)]
-        if self.insists {
-            return own.first().copied();
+        match version {
+            super::version::Version::Tls12 => self.signing.tls12.as_ref()?.schemes().find(accepted),
+            super::version::Version::Tls13 => self.signing.tls13.as_ref()?.schemes().find(accepted),
         }
-        own.iter().copied().find(|s| offered.contains(s))
     }
 
     /// Whether `signature`, which came from outside of this crate, is by the key of the leaf.
@@ -255,13 +275,12 @@ impl EngineIdentity {
         content: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
+        #[cfg(test)]
         let Some(leaf) = &self.leaf else {
-            return if cfg!(test) {
-                Ok(())
-            } else {
-                Err(Error::OwnSignatureInvalid)
-            };
+            return Ok(());
         };
+        #[cfg(not(test))]
+        let leaf = &self.leaf;
         // Only TLS 1.3 waits for one. Whether the policy permits it was settled when the
         // scheme was chosen. The message has 16 bits for the length.
         let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)

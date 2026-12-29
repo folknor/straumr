@@ -18,7 +18,6 @@ use crate::tls::codec::{
 };
 use crate::tls::config::PeerRole;
 use crate::tls::crypto::Sender;
-use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
 use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
@@ -178,7 +177,7 @@ impl ServerCertificates {
         let key = judge_server(common, name, &self, |key| {
             // The leaf's key family must match the suite's signature half.
             let kind = hello.suite.sig_kind;
-            if !kind.is_some_and(|kind| key_matches_sig_kind(key, kind)) {
+            if kind.is_none() || SigKind::of(key) != kind {
                 return Err(ProtocolFault::CertificateSuite.into());
             }
             match key {
@@ -228,26 +227,6 @@ fn verify_message13<'a>(
         return Err(ProtocolFault::UnofferedScheme(HandshakeMessage::CertificateVerify).into());
     }
     Ok(verify)
-}
-
-/// Whether the leaf's public key is compatible with `kind` (matches what the
-/// negotiated suite's signature half requires).
-fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
-    match (key, kind) {
-        // A PSS-restricted leaf still authenticates `ECDHE-RSA-*` suites:
-        // the ServerKeyExchange signature is verified through the registry
-        // under the scheme the server chose, and the `rsa_pss_*` entries
-        // honour the restriction while `rsa_pkcs1_*` refuse the key.
-        (AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..), SigKind::Rsa) => true,
-        (_, SigKind::Ecdsa) => key_fits_ecdhe_ecdsa(key),
-        // Any other pairing fits no suite: reject explicitly so the
-        // connection visibly fails rather than misinterpreting the leaf
-        // later.
-        (
-            AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_),
-            SigKind::Rsa,
-        ) => false,
-    }
 }
 
 /// Whether a client with these groups can be shown a certificate on `curve`. RFC 8422

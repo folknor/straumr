@@ -334,6 +334,12 @@ impl Identity {
         &self.shown
     }
 
+    #[cfg(not(test))]
+    pub(crate) fn leaf_key(&self) -> &AnyPublicKey {
+        &self.leaf
+    }
+
+    #[cfg(test)]
     /// The key that a peer checks the handshake with. `None` for one that means to be
     /// caught.
     pub(crate) fn leaf_key(&self) -> Option<&AnyPublicKey> {
@@ -356,11 +362,7 @@ impl Identity {
 
     /// The suites of TLS 1.2 that the leaf goes with.
     pub(crate) fn sig_kind(&self) -> Option<SigKind> {
-        match self.leaf {
-            AnyPublicKey::Ecdsa(_) => Some(SigKind::Ecdsa),
-            AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..) => Some(SigKind::Rsa),
-            AnyPublicKey::MlDsa(_) | AnyPublicKey::X25519(_) => None,
-        }
+        SigKind::of(&self.leaf)
     }
 
     /// What this identity can sign a handshake of `version` with and `policy` permits, in

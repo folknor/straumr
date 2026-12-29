@@ -39,28 +39,6 @@ place is said in the hygiene accounts.
 
 Leave engine construction, RNG adaptation and downgrade adoption in connection code. Move `translate::Platform`, `issuer_unknown` and the self-signed explanation beside trust delegation. Move `PeerCertificates` and its verification entry points beside peer evidence. Move size types next to their bounds. Split the stream scheduling constants in `limits.rs` from protocol and buffering bounds, retaining the cross-bound compile-time assertions. `config.rs` should describe requests, validated configurations and builders. It currently also implements peer verification, version sets, size arithmetic and most configuration error rendering.
 
-# Identities and signing
-
-## HND-018 - What an identity can do in each version is not a value
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Have identity resolution produce an optional TLS 1.2 capability containing a direct key, its authentication family and a nonempty preference list, and an optional TLS 1.3 capability containing its signing source and a nonempty list. Require at least one for a configured identity. Bind them to the checked leaf. Keep a real leaf mandatory in production. Today `Identity::leaf_key`, `EngineIdentity::leaf` and the missing-leaf branch in `check_own_signature` exist for test identities.
-
-## HND-019 - Which keys and certificate types do TLS 1.2 is decided in many places
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`Identity::sig_kind` classifies the certified public key. `ServerPolicy::resolve` passes that to `ServerPlan::new`, which filters suites. `conn/server12.rs::ServerConfig12::sig_kind` classifies the signing key again and the ClientHello path filters the configured suites again, allocating a candidate vector. `conn/peer.rs::key_matches_sig_kind` and `crypto/sign.rs::key_fits_ecdhe_ecdsa` classify the remote leaf for the same family relation. `conn/client12.rs::answer_to` maps the signing key to certificate type, while `CertificateRequestPlan::certificate_types` maps the scheme families to those same bytes. `SigningKey::supports_signing_version` separately names the two direct variants usable in 1.2.
-
-The classifications agree on usable production 1.2 identities. They differ on an external signer with an RSA or EC leaf, for which the leaf has a family but the signing key supplies none. Version filtering currently makes that difference unreachable in 1.2. Make a TLS 1.2 authentication family own the leaf relation, certificate type and scheme-family conversion. Derive the local capability once and hand the already compatible suites to the server. Keep checking the actual peer leaf and actual offers. The duplicate is the independent family definition, not checking a peer. Test-only `ServerPlan::of_defaults` intentionally admits every suite irrespective of the key and currently benefits from the late filter. Replace that fixture before removing the filter.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`identity.rs::Identity::sig_kind` and `conn/peer.rs::key_matches_sig_kind` plus `crypto/sign.rs::key_fits_ecdhe_ecdsa` classify public keys. Both RSA forms are RSA and only ECDSA is ECDSA. `ServerConfig12::sig_kind` classifies the private signer again. `crypto/sign.rs::supports_signing_version` and `client12::answer_to` repeat the RSA/ECDSA local capability set. `plan.rs::CertificateRequestPlan::certificate_types` maps the scheme families back to the same two certificate type codes that `answer_to` selects. These agree for supported local keys. An external signer with an RSA leaf can have an RSA family while having no TLS 1.2 signing capability. Preserve both axes.
-
-Own the family projection on `SigKind` from an actual public key, the certificate type on that family, and local capability on the prepared signer. `ServerPlan::new` already filters suites by family. `server12::on_client_hello` allocates a fresh filtered candidate list from a second classification. Production should carry the resolved compatible suites. The test-only `ServerConfig12::from_key` uses a plan of defaults, so make that constructor resolve the family too. The peer's proof against the negotiated suite is an independent obligation and stays.
-
 # What reaches a verifier
 
 ## HND-029 - Positions, entries and judgements are plain integers of one type

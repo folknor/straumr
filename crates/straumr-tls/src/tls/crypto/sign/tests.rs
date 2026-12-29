@@ -899,6 +899,7 @@ fn verifiers_refuse_by_cause() {
             "{what}"
         );
     }
-    assert!(key_fits_ecdhe_ecdsa(&key));
-    assert!(!key_fits_ecdhe_ecdsa(&rsa));
+    use crate::tls::crypto::SigKind;
+    assert_eq!(SigKind::of(&key), Some(SigKind::Ecdsa));
+    assert_eq!(SigKind::of(&rsa), Some(SigKind::Rsa));
 }

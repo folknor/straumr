@@ -120,14 +120,20 @@ impl PreparedSigner {
         let Some(identity) = cert else {
             return Ok(None);
         };
-        let mode = match identity.key() {
-            SigningKey::Rsa(_) | SigningKey::MlDsa(_) => {
+        use crate::tls::policy::Source13;
+        let source = identity
+            .signing
+            .tls13
+            .as_ref()
+            .map_or_else(|| Source13::of(identity.key()), |cap| cap.source);
+        let mode = match source {
+            Source13::Seeded => {
                 let mut seed = Box::new(Zeroizing::new([0; 32]));
                 rng.try_fill_bytes(&mut seed[..]).map_err(Error::Entropy)?;
                 SigningMode::Seeded(seed)
             }
-            SigningKey::Ecdsa(_) => SigningMode::Deterministic,
-            SigningKey::External { .. } => SigningMode::External,
+            Source13::Deterministic => SigningMode::Deterministic,
+            Source13::External => SigningMode::External,
         };
         Ok(Some(Self {
             identity: Arc::clone(identity),
@@ -402,13 +408,6 @@ pub(crate) fn verify_signature(
         }
         Err(cause) => Err(Error::PeerSignatureInvalid(cause)),
     }
-}
-
-/// Whether a leaf key of this type can authenticate a TLS 1.2
-/// `ECDHE_ECDSA` cipher suite (RFC 8422 §2.2, §5.3). That RFC also allows
-/// EdDSA keys, which are not supported here.
-pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
-    matches!(key, AnyPublicKey::Ecdsa(_))
 }
 
 #[cfg(test)]

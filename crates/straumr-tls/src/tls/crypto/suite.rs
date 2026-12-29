@@ -14,6 +14,32 @@ pub(crate) enum SigKind {
     Rsa,
 }
 
+impl SigKind {
+    /// A PSS-restricted leaf still authenticates ECDHE-RSA. The signature
+    /// registry enforces its restrictions on the actual proof.
+    pub(crate) fn of(key: &straumr_crypto::keys::AnyPublicKey) -> Option<Self> {
+        use straumr_crypto::keys::AnyPublicKey::*;
+        match key {
+            Ecdsa(_) => Some(Self::Ecdsa),
+            Rsa(_) | RsaPss(..) => Some(Self::Rsa),
+            MlDsa(_) | X25519(_) => None,
+        }
+    }
+    pub(crate) fn certificate_type(self) -> u8 {
+        use crate::tls::codec::handshake12::{ECDSA_SIGN, RSA_SIGN};
+        match self {
+            Self::Rsa => RSA_SIGN,
+            Self::Ecdsa => ECDSA_SIGN,
+        }
+    }
+    pub(crate) fn accepts(self, scheme: crate::tls::codec::SignatureScheme) -> bool {
+        match self {
+            Self::Rsa => scheme.is_rsa(),
+            Self::Ecdsa => scheme.is_ecdsa(),
+        }
+    }
+}
+
 /// The parameters of a supported TLS cipher suite.
 #[derive(Copy, Clone)]
 pub(crate) struct SuiteParams {

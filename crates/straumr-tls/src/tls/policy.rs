@@ -294,7 +294,7 @@ impl Requested {
         let issuers = self.resolved_issuers()?;
         let signing = SigningSchemes::new(identity, self.versions, &self.signatures);
         let versions = if identity.is_some() {
-            Versions::from_flags(!signing.tls12.is_empty(), !signing.tls13.is_empty())
+            Versions::from_flags(signing.tls12.is_some(), signing.tls13.is_some())
                 .ok_or(ConfigError::IdentityNotPermitted)?
         } else {
             self.versions
@@ -320,27 +320,71 @@ impl Requested {
     }
 }
 
-/// Local preferences computed once for each requested version.
+/// The preferred scheme is always present. A capability belongs to one
+/// certified identity, independent of which schemes the peer later offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SigningSchemes {
-    pub tls12: Vec<SignatureScheme>,
-    pub tls13: Vec<SignatureScheme>,
+pub(crate) struct Capability<T> {
+    pub source: T,
+    first: SignatureScheme,
+    rest: Vec<SignatureScheme>,
+}
+impl<T> Capability<T> {
+    pub(crate) fn new(source: T, schemes: Vec<SignatureScheme>) -> Option<Self> {
+        let mut schemes = schemes.into_iter();
+        Some(Self {
+            source,
+            first: schemes.next()?,
+            rest: schemes.collect(),
+        })
+    }
+    pub(crate) fn schemes(&self) -> impl Iterator<Item = SignatureScheme> + '_ {
+        core::iter::once(self.first).chain(self.rest.iter().copied())
+    }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source13 {
+    Deterministic,
+    Seeded,
+    External,
+}
+impl Source13 {
+    pub(crate) fn of(key: &super::SigningKey) -> Self {
+        use super::SigningKey::*;
+        match key {
+            Ecdsa(_) => Self::Deterministic,
+            Rsa(_) | MlDsa(_) => Self::Seeded,
+            External { .. } => Self::External,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct SigningSchemes {
+    pub tls12: Option<Capability<super::crypto::SigKind>>,
+    pub tls13: Option<Capability<Source13>>,
+}
 impl SigningSchemes {
     pub(crate) fn new(
         identity: Option<&Identity>,
         versions: Versions,
         policy: &SignaturePolicy,
     ) -> Self {
+        let Some(id) = identity else {
+            return Self::default();
+        };
         let list = |v| {
-            identity
-                .filter(|_| versions.each().contains(&v))
-                .map_or_else(Vec::new, |id| id.schemes(v, policy))
+            if versions.each().contains(&v) {
+                id.schemes(v, policy)
+            } else {
+                Vec::new()
+            }
         };
         Self {
-            tls12: list(ProtocolVersion::TLSv1_2),
-            tls13: list(ProtocolVersion::TLSv1_3),
+            tls12: id
+                .sig_kind()
+                .and_then(|kind| Capability::new(kind, list(ProtocolVersion::TLSv1_2))),
+            tls13: Capability::new(Source13::of(id.key()), list(ProtocolVersion::TLSv1_3)),
         }
     }
 }

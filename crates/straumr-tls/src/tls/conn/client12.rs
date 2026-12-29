@@ -42,7 +42,7 @@ use crate::tls::opts::{ClientCommon, EngineIdentity};
 use crate::tls::{
     CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeField as Field,
     HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion, ReferenceName,
-    SigningKey, SupportedCipherSuite, VersionFault,
+    SupportedCipherSuite, VersionFault,
 };
 #[cfg(test)]
 use crate::tls::{RootCertStore, Versions};
@@ -778,13 +778,13 @@ fn answer_to(
     let Some(own) = identity else {
         return Ok(CertificateAnswer12::Without);
     };
-    let cert_type = match own.key() {
-        SigningKey::Rsa(_) => crate::tls::codec::handshake12::RSA_SIGN,
-        SigningKey::Ecdsa(_) => crate::tls::codec::handshake12::ECDSA_SIGN,
-        SigningKey::MlDsa(_) | SigningKey::External { .. } => {
-            return Err(Error::UnsupportedKeyType);
-        }
-    };
+    let cert_type = own
+        .signing
+        .tls12
+        .as_ref()
+        .ok_or(Error::UnsupportedKeyType)?
+        .source
+        .certificate_type();
     // RFC 5246 §7.4.4: the list is for our certificates as well. To send others
     // would reveal in the clear who we are, and can end a handshake that goes on
     // without a certificate. A server that accepts more than it lists loses by
